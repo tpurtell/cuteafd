@@ -649,14 +649,17 @@ def _native_bf16_output(seq, params, geom, latent, kv_b_override, exact_content_
     for start in range(0, count, step):
         stop = min(start + step, count)
         rows = torch.arange(start, stop, device=query.device)
-        slots = torch.arange(stop, device=query.device)
+        # Keep the native key reduction extent across query tiles. Shortening it
+        # at every causal boundary changes the SDPA accumulation order.
+        width = stop if protect else count
+        slots = torch.arange(width, device=query.device)
         if seq.allowed_mask is not None:
-            allowed = seq.allowed_mask[start:stop, :stop]
+            allowed = seq.allowed_mask[start:stop, :width]
         else:
             allowed = slots[None, :] <= rows[:, None]
             if seq.sparse_selection is not None:
-                allowed &= seq.sparse_selection.tile_mask(start, stop, 0, stop, rows)
-        key, value = keys[:stop], values[:stop]
+                allowed &= seq.sparse_selection.tile_mask(start, stop, 0, width, rows)
+        key, value = keys[:width], values[:width]
         if protect:
             # Put one exact or one quantized version of each key in the same softmax.
             # Only sink/recent regions can be selected from the exact copy in this tile.
