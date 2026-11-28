@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hy4_flash import engram, export, recipe
 from kimi_k3.uniform_k2.storage import read_header
+from test_hy4_engram import bf16_reference
 import mc_package as package
 
 
@@ -39,6 +40,7 @@ def test_direct_hy4_engram_and_drafter_indexes(tmp_path, monkeypatch, drafter_bi
     monkeypatch.setattr(family_recipe, 'reviewed_expert_modules', lambda: experts)
     monkeypatch.setattr(recipe, 'ENGRAM_TABLES', {table: 2})
     monkeypatch.setattr(engram, 'TABLE_ROWS', {1: 2})
+    monkeypatch.setattr(engram, 'vendor_round_trip', lambda: bf16_reference)
     native = {
         base + '.weight': torch.ones((128, 128), dtype=torch.bfloat16),
         draft + '.weight': torch.ones((128, 128), dtype=torch.bfloat16),
