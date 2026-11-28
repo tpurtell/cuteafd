@@ -81,6 +81,8 @@ def run(checkpoint, corpus_dir, output, device):
     if reader.source != {"repo": source["base_repo"], "revision": source["base_revision"]}:
         raise ValueError("MC upstream source identity differs from calibration provenance")
     provenance = manifest["calibration_provenance"]
+    if provenance.get("forward_attention_arithmetic") != MCModel.attention_arithmetic:
+        raise ValueError("transfer requires transforms fitted with the MC native content cache")
     if provenance.get("forward_view_fingerprint") != reader.original_fingerprint:
         raise ValueError("transfer requires transforms fitted on this MC original view")
     records, panel = load_pinned_qmla_corpus(corpus_dir, panel_revision=provenance["dataset_revision"],

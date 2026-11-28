@@ -398,7 +398,8 @@ def calibrate_hy4_flash_from_banks(
         "renderer_template_sha256": renderer_template_sha256,
         "thinking_mode": thinking_mode,
         "measurement_reference": f"{source['calibrated_view']} 0:0",
-        **{k: corpus_provenance[k] for k in ("forward_view_fingerprint", "forward_revision", "forward_config_sha256")
+        **{k: corpus_provenance[k] for k in ("forward_view_fingerprint", "forward_revision", "forward_config_sha256",
+                                              "forward_attention_arithmetic")
            if k in corpus_provenance},
         "measurement_split": "test",
         "combination_measurements": {key: shipped_summary(row) for key, row in combinations.items()},
@@ -640,6 +641,9 @@ def check_reused_captures(
     if splits["seed"] != seed:
         raise ValueError(f"capture split seed {splits['seed']} differs from the requested seed {seed}")
     for bank in banks.values():
+        if ("forward_attention_arithmetic" in forward_identity
+                and bank.params.attention_arithmetic != forward_identity["forward_attention_arithmetic"]):
+            raise ValueError(f"capture content cache arithmetic differs at layer {bank.geometry.layer_id}")
         if bank.provenance != corpus_provenance:
             raise ValueError(f"capture provenance differs at layer {bank.geometry.layer_id}")
         for name in SPLIT_NAMES:
@@ -886,6 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("MC snapshot or upstream source identity differs from the calibration request")
         model = MCModel(reader)
         forward_identity["forward_view_fingerprint"] = reader.variant["fingerprint"]
+        forward_identity["forward_attention_arithmetic"] = model.attention_arithmetic
     else:
         reader = hy4_forward.Reader(checkpoint, device=args.device)
         model = hy4_forward.Model(reader)
@@ -895,9 +900,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Standalone --long-eval against an existing --sidecar (no refitting).
     if args.sidecar is not None:
         sidecar_manifest, _, _ = load_sidecar_transforms(args.sidecar, strict=True)
-        if (args.checkpoint_kind == "mc" and sidecar_manifest["calibration_provenance"].get("forward_view_fingerprint")
-                != forward_identity["forward_view_fingerprint"]):
-            raise ValueError("sidecar was not fitted on this MC original view")
+        if args.checkpoint_kind == "mc":
+            calibration = sidecar_manifest["calibration_provenance"]
+            for key in ("forward_view_fingerprint", "forward_attention_arithmetic"):
+                if calibration.get(key) != forward_identity[key]:
+                    raise ValueError(f"MC original sidecar {key} differs from the requested forward")
         expected_source = {
             "repo": args.source_repo,
             "revision": args.source_revision,
