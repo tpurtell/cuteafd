@@ -251,7 +251,7 @@ New CuteAFD quant families are built by copying the previous family's working pi
   - `qmla_capture.py` *(mode-agnostic)*: `Hy4FlashCaptureAdapter` wiring Hy4-flash's geometry (12 DSA + 30 SWA layers, interleaved 3D M-RoPE `[12,10,10]`, compressed-indexer group top-k masks, gated MLA, learnable sinks, `post_proj_norm`, and DFly2 target taps) into `quantization/qmla/capture.py` — reusable in both full MC causal passes and standalone incremental passes.
   - `qmla_run.py` / `qmla_publish.py`: CLI driver exposing `--pilot` / `--layers` / `--train-sequences` / `--val-sequences` / `--modes` for short pilots and full runs, invoking `quantization/qmla/` for fit/validate/sidecar/publish.
 - **What the next family (`quantization/glm5_flash/`) needs to add:** only its geometry descriptor (11 NoPE MLA layers, `qk_rope_dim=0`, 4-token pooled DSA indexer), its capture hook wrapping GLM-5.3-Flash's forward, and its thin CLI entrypoint — zero duplicated fitting, validation, sidecar, or publishing code.
-- **Docs templates (`docs/quantization/brief-template.md` and `docs/quantization/qmla-incremental-template.md`):** describe this exact working pipeline and point directly at `quantization/qmla/` + `quantization/hy4_flash/` as the reference to copy.
+- **Docs template (`docs/quantization/qmla-incremental-template.md`):** QMLA runs only as this standalone incremental step on a published checkpoint, never inside an MC weight quant; the template describes this exact working pipeline and point directly at `quantization/qmla/` + `quantization/hy4_flash/` as the reference to copy.
 
 ### 8.2 Runtime Engine Consolidation (`rust/` and `b12x`)
 Current engine audit reveals concrete duplication across MLA families that runtime QMLA (Phases 3–5) will touch anyway:
