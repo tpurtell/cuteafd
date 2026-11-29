@@ -259,8 +259,10 @@ def _assert_private_cache_root(home: Path) -> None:
     spec.loader.exec_module(cuteafd_paths)
     expected = home.resolve() / ".cache/cuteafd"
     helper = SCRIPTS / "lib/peerswarm.sh"
-    shell = subprocess.run(["bash", "-c", f'source "{helper}"; cuteafd_cache_root'],
-                           capture_output=True, text=True, check=True).stdout.strip()
+    # Session fixtures run before no_shell_startup_files: this shell gets no startup file.
+    env = {name: value for name, value in os.environ.items() if name not in SHELL_STARTUP_VARIABLES}
+    shell = subprocess.run(["bash", "--noprofile", "--norc", "-c", f'source "{helper}"; cuteafd_cache_root'],
+                           env=env, capture_output=True, text=True, check=True).stdout.strip()
     resolved = {"cuteafd_paths.cache_root": cuteafd_paths.cache_root(),
                 "cuteafd_paths.builds_root": cuteafd_paths.builds_root().parent,
                 "peerswarm.sh cuteafd_cache_root": Path(shell).resolve()}
