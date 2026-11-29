@@ -92,6 +92,7 @@ fn device_fit(layout: &MemoryLayout) -> Vec<(String, f64)> {
 }
 
 #[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_views_classify_every_tensor() {
     for view in VIEWS {
         let selected = CheckpointView::select(&snapshot(), view).unwrap();
@@ -133,6 +134,7 @@ fn installed_ernie55_views_classify_every_tensor() {
 }
 
 #[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
     for view in VIEWS {
         let report = plan_view(view, 2, 0);
@@ -149,6 +151,7 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
 }
 
 #[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
     for sparks in 1..=8 {
         let report = plan_view(CoreView::K8Compact, 1, sparks);
@@ -174,6 +177,7 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
 }
 
 #[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_spark_only_experts_need_two_sparks() {
     // RTX_EXPERT_LAYERS=0: every routed layer on the Sparks (Spark-scaling cards).
     let zero = Some(crate::placement::OnboardSetting::Layers(0));
@@ -190,6 +194,7 @@ fn installed_ernie55_spark_only_experts_need_two_sparks() {
 }
 
 #[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_refuses_unplanned_layouts() {
     for (rtx, sparks, needle) in [(1, 0, "one RTX cannot hold"), (2, 2, "2 RTX + 2 Sparks")] {
         let report = plan_view(CoreView::K8Compact, rtx, sparks);

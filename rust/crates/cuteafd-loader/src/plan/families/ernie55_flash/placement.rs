@@ -40,21 +40,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    let maximum = model.cfg.max_position;
-    let context = if opts.context_tokens > 0 { opts.context_tokens.min(maximum) } else { maximum };
-    let mut kv = match cuteafd_core::memory_policy::MemoryPolicy::current().kv(context) {
-        Ok(kv) => kv,
-        Err(error) => return refused(report, format!("ERNIE 5.5 Flash KV bounds refused: {error}"), "Fix KV_TARGET/KV_MIN/KV_MAX."),
-    };
-    if let Some(target) = opts.target_pool_tokens.filter(|&t| t > 0) { kv.target = target.max(kv.min); }
+    let context = crate::placement::planner::Context::resolve(model.cfg.max_position,
+        (opts.context_tokens > 0).then_some(opts.context_tokens));
+    let mut pool = crate::placement::PoolFacts::new(context, opts.pool_tokens, crate::families::ernie55_flash::kv::UNIT_TOKENS);
+    pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
     let routed = model.cfg.routed_layers().len();
     let request = fit::FitRequest {
         gpu_bytes: opts.rtx_bytes.clone(),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
         drafter: opts.native_mtp_layers > 0,
         formats,
-        kv,
-        pool_tokens: opts.pool_tokens,
+        pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
         decode_rows: report.decode_rows,
         prefill_rows: prefill.unit_rows * prefill.waves,

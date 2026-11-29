@@ -15,7 +15,6 @@
 //! runtime yet (prefill activations, decode graphs) are labelled estimates.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, ItemLifetime};
-use cuteafd_core::memory_policy::KvBounds;
 use cuteafd_core::tp_units::LayerShard;
 
 use super::config::Ernie55FlashConfig;
@@ -162,9 +161,9 @@ pub struct FitRequest {
     pub spark_bytes: Vec<u64>,
     pub drafter: bool,
     pub formats: KvFormats,
-    pub kv: KvBounds,
-    /// An explicit pool (`POOL_TOKENS`); `None` sizes it.
-    pub pool_tokens: Option<u64>,
+    /// Context and operator pool inputs (`POOL_TOKENS`, `KV_*_TOKENS`); the
+    /// solver supplies each GPU's memory to the shared pool policy.
+    pub pool: crate::placement::PoolFacts,
     pub onboard: Onboard,
     /// Verify rows the F32 head scores per step.
     pub decode_rows: u32,
@@ -249,7 +248,14 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
         if gpus == 2 { l.rank_bytes(intermediate / 2, intermediate) } else { Ok(l.whole()) }
     };
     let free = |gpu: usize, used: u64| request.gpu_bytes[gpu] as i128 - used as i128;
-    let pool_floor = request.pool_tokens.filter(|&t| t > 0).map_or(request.kv.target, |t| t).div_ceil(UNIT_TOKENS) * UNIT_TOKENS;
+    // The one shared pool policy (`placement::prepare_pool`) over each GPU's free bytes.
+    let policy = |memory: Vec<crate::placement::PoolMemory>| crate::placement::prepare_pool(
+        crate::placement::PoolFacts { memory, unit_rows: UNIT_TOKENS, ..request.pool.clone() })
+        .map_err(|error| anyhow::anyhow!("KV pool policy: {error}"));
+    let memory = |fixed: &[u64]| (0..gpus).map(|gpu| crate::placement::PoolMemory {
+        available_bytes: u64::try_from(free(gpu, fixed[gpu]).max(0)).unwrap_or(0),
+        bytes_per_unit: kv[gpu].unit_bytes() }).collect::<Vec<_>>();
+    let target = policy(memory(&fixed))?.target();
     let onboarded = if ranks == 0 {
         for gpu in 0..gpus {
             fixed[gpu] += routed.iter().map(|&l| gpu_layer_bytes(l)).sum::<Result<u64>>()?;
@@ -257,7 +263,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
         routed.len()
     } else {
         // GPU0 only: the pool target first, then whole layers in what is left.
-        let after_pool = free(0, fixed[0] + kv[0].pool_bytes(pool_floor));
+        let after_pool = free(0, fixed[0] + kv[0].pool_bytes(target));
         let layer = gpu_layer_bytes(routed[0])?;
         let fit = if after_pool > 0 { (after_pool as u64 / layer) as usize } else { 0 }.min(routed.len());
         let onboarded = match request.onboard { Onboard::Auto => fit, Onboard::Layers(n) => n };
@@ -265,21 +271,14 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
         fixed[0] += routed[..onboarded].iter().map(|&l| gpu_layer_bytes(l)).sum::<Result<u64>>()?;
         onboarded
     };
-    // The pool: the explicit size, else every remaining unit up to the policy maximum.
-    // Every coordinator GPU holds records for every pool token.
-    let available = (0..gpus).map(|gpu| match free(gpu, fixed[gpu]) {
-        headroom if headroom > 0 => kv[gpu].pool_tokens_in(headroom as u64),
-        _ => 0,
-    }).min().unwrap_or(0);
-    let pool_tokens = match request.pool_tokens.filter(|&t| t > 0) {
-        Some(explicit) => pool_floor.max(explicit),
-        None => request.kv.max.map_or(available, |max| available.min(max / UNIT_TOKENS * UNIT_TOKENS)),
-    };
-    let minimum = request.pool_tokens.filter(|&t| t > 0).map_or(request.kv.min, |_| pool_tokens);
-    ensure!(available >= minimum,
+    // The pool grows into what the fixed layout leaves, up to the policy maximum.
+    let pool = policy(memory(&fixed))?;
+    let available = pool.ceiling();
+    let pool_tokens = pool.max().map_or(available, |max| available.min(max));
+    ensure!(pool.floor() <= pool_tokens,
         "{} holds a {available}-token pool after weights, {onboarded} onboarded routed layers and reserves; \
-         the layout needs at least {minimum}",
-        if gpus == 2 { "each coordinator GPU" } else { "the coordinator GPU" });
+         the layout needs at least {}",
+        if gpus == 2 { "each coordinator GPU" } else { "the coordinator GPU" }, pool.floor());
 
     for (gpu, device) in devices.iter_mut().enumerate() {
         let k = &kv[gpu];
