@@ -51,7 +51,7 @@ pub fn required_tensors(checkpoint: &Checkpoint, role: ReadRole) -> Result<BTree
         ReadRole::Coordinator { speculator: true, .. } | ReadRole::Drafter =>
             super::spec::DraftOwnership::selected(family.id(),
                 match family.id() {
-                    "deepseek_v4" | "deepseek_v41" => "dspark",
+                    "deepseek_v4" | "deepseek_v41" | "ernie55_flash" => "dspark",
                     "hy4" | "hy4_flash" => "dfly2",
                     _ => "mtp",
                 }),

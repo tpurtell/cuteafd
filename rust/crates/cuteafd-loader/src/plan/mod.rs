@@ -1323,7 +1323,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         let native = options.layout.as_ref().is_none_or(|layout| layout.native_mtp_layers > 0);
         spec::DraftOwnership::selected(family.id(), if !native { "off" }
             else if family.id() == "mimo_v2" && checkpoint.snapshot.join("dflash").is_dir() { "dflash2" }
-            else if matches!(family.id(), "deepseek_v4" | "deepseek_v41") { "dspark" }
+            else if matches!(family.id(), "deepseek_v4" | "deepseek_v41" | "ernie55_flash") { "dspark" }
             else { "mtp" })
     });
     if !checkpoint.missing_shards.is_empty() {

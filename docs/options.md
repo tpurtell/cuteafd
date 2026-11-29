@@ -484,6 +484,39 @@ cap; the extra/cap keys do not apply to measured working-set layouts.
 Other layouts retain the zero-base policy and can opt in with an explicit
 reserve. The K4 MC checkpoint does not fit either zero-Spark RTX layout.
 
+### ERNIE 5.5 Flash (planned)
+
+ERNIE 5.5 Flash (`ernie55_flash`, `ernie5_5_moe`, #23) is planned: `cuteafd plan`
+describes `wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC` and lays out its
+memory, but no serve command or launcher path exists yet, so `./run.sh` refuses it.
+`CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core:
+the stored BF16, K8 and K6 trellis cores, or `fp8-compact` converted at load from
+exactly the original `core_tensors` (block-128 E4M3, `kv_a_proj_with_mqa` padded
+576 to 640; the bundled dSpark drafter's dense core follows the view like the
+target's). `kv_b_proj`, embeddings, `lm_head`, routers, indexers, mHC, VHA U/V and
+every vector stay native BF16/F32 in all four views. Routed experts are EXL3 K4
+MUL1 (`ernie55f`, 2048 latent x 2048 intermediate, top-10 of 512, SiTU 4/25).
+
+Layouts: 2 RTX with every routed layer TP2-split on the pair (0 Sparks), or 1 RTX
+with 1..8 Spark ranks holding TP slices of the routed layers the RTX does not
+onboard (`RTX_EXPERT_LAYERS=auto` onboards after the 2M pool target; with
+`RTX_EXPERT_LAYERS=0` the minimum is 2 Sparks). 2 RTX + Sparks has no plan yet.
+`ATTENTION_PLACEMENT=auto|layers`: on a pair the six MLA-DSA layers are owned per
+GPU (records and indexer keys, three each) while HCA splits heads and keeps its
+compressed pool, SWA-128 rings and compressor pending planes replicated;
+`heads` and `context` are refused.
+
+KV caches. `KV_CACHE` is not an ERNIE key (explicit `--kv-cache` is refused).
+MLA-DSA records use the shared MLA record (656 B FP8 default, 1152 B BF16) and its
+FP8 indexer keys (132 B); `MLA_KV_CACHE` selects them once that shared key lands.
+The HCA cache has no KV key: a fixed checkpoint-native 584 B record (576 payload +
+8 scale) in pages of 1,728 B per 256 tokens, plus per-slot SWA-128 rings
+(37 x 128 x 584 B) and compressor pending planes (1 MiB per HCA layer). The
+bundled dSpark context rings (3 x 128 x 528 B per slot) are FP8 only:
+`DRAFT_KV_CACHE=bf16` is refused because `v41_dspark_attention` reads FP8 rings;
+until `DRAFT_KV_CACHE` reaches ERNIE an explicit `--draft-kv-cache` is refused.
+Per-slot state is charged for all 64 decode slots, not the default concurrency.
+
 ### MiniMax Serving
 
 MiniMax M3.1 Flash supports public `cuteafd serve --family minimax_m3` and

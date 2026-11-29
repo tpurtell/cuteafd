@@ -2,6 +2,7 @@
 
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+pub mod ernie55_flash;
 pub mod glm5;
 pub mod glm5_flash;
 pub mod hy4;

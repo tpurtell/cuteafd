@@ -1,6 +1,7 @@
 pub mod deepseek;
 pub mod dflash;
 pub mod dspark;
+pub mod ernie55_flash;
 pub mod glm;
 pub mod hy4;
 pub mod hy4_flash;

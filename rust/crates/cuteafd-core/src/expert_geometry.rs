@@ -376,6 +376,10 @@ impl ExpertGeometry {
     /// EXL3 K4 MUL1 only (#2550). Distinguished from [`Self::GLM5`] (unclamped SiLU)
     /// by `activation: ExpertActivation::SiluClamp10`.
     pub const HY4: Self = Self { hidden: 6144, experts: 256, topk: 8, intermediate: 2048, layers: 78, activation: ExpertActivation::SiluClamp10 };
+    /// ERNIE 5.5 Flash (`ernie5_5_moe`): latent MoE experts see the 2048-wide
+    /// `fc1_latent_proj` stream (not the 4096 residual); routed layers 1..43
+    /// (42 layers, layer 0 dense), sigmoid top-10 of 512, SiTU (4/25).
+    pub const ERNIE55_FLASH: Self = Self { hidden: 2048, experts: 512, topk: 10, intermediate: 2048, layers: 43, activation: ExpertActivation::Situ4_25 };
 
     /// Construct a geometry from legacy 5-tuple wire dimensions (such as
     /// `WorkerIdentity`'s fixed `[u32; 5]` field, where the checkpoint digest
@@ -392,7 +396,7 @@ impl ExpertGeometry {
             | (4096, 256, 8, 4096) => ExpertActivation::SiluUnclamped,
             (4096, 352, 8, 1536) => ExpertActivation::SiluPostClamp7,
             (6144, 128, 4, 3072) => ExpertActivation::SwigluOai7,
-            (3584, 896, 16, 3072) | (4608, 384, 8, 2304) | (2304, 128, 8, 1152) => ExpertActivation::Situ4_25,
+            (3584, 896, 16, 3072) | (4608, 384, 8, 2304) | (2304, 128, 8, 1152) | (2048, 512, 10, 2048) => ExpertActivation::Situ4_25,
             _ => ExpertActivation::SiluClamp10,
         };
         Self { hidden, experts, topk, intermediate, layers, activation }
@@ -490,6 +494,7 @@ impl ExpertGeometry {
             (Self::INKLING2_MINI, "inkling2_mini"),
             (Self::HY4_FLASH, "hy4f"),
             (Self::HY4, "hy4"),
+            (Self::ERNIE55_FLASH, "ernie55f"),
         ]
         .into_iter()
         .find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
@@ -849,6 +854,20 @@ mod tests {
     }
 
     #[test]
+    fn ernie55_wire_dims_select_situ_not_the_clamp_fallback() {
+        let wire = ExpertGeometry::from_wire_dims(2048, 512, 10, 2048, 43);
+        assert_eq!(wire, ExpertGeometry::ERNIE55_FLASH);
+        assert_eq!(wire.activation, ExpertActivation::Situ4_25);
+        assert_ne!(wire.activation, ExpertActivation::SiluClamp10);
+        assert_eq!(wire.swiglu_limit(), None);
+        assert_eq!(wire.family(), Some("ernie55f"));
+        // The latent stream sizes BF16 ingress, not the 4096 residual.
+        assert_eq!(wire.row_bytes(), 4096);
+        for (tp, slice) in [(2, 1024), (4, 512), (8, 256)] { assert_eq!(wire.slice(tp), Some(slice)); }
+        assert_eq!(Exl3RowPolicy::for_geometry(wire), Exl3RowPolicy::Nearest);
+    }
+
+    #[test]
     fn glm5_and_hy4_are_distinct_and_all_family_consts_map_cleanly() {
         use crate::FfnActivation;
         // GLM5 and HY4 share identical (hidden, experts, topk, intermediate, layers)
@@ -894,6 +913,7 @@ mod tests {
             (ExpertGeometry::MUSE_SPARK, "muse", None, FfnActivation::SiluBf16Product { limit: None }, true),
             (ExpertGeometry::HY4_FLASH, "hy4f", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
             (ExpertGeometry::HY4, "hy4", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
+            (ExpertGeometry::ERNIE55_FLASH, "ernie55f", None, FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) }, false),
         ];
         for (i, &(g, fam, limit, act, partial)) in expected.iter().enumerate() {
             assert_eq!(g.family(), Some(fam), "family mismatch for {fam}");

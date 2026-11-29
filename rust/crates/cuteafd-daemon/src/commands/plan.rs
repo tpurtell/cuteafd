@@ -404,14 +404,18 @@ const KV_CACHE_FAMILIES: [&str; 9] = ["qwen4", "qwen3_5", "kimi_k3", "step5", "m
 const DRAFT_KV_CACHE_FAMILIES: [&str; 7] = ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash",
     "mimo_v2", "muse_spark"];
 /// Families whose target records their kernels fix (no serve option), with that precision.
-const FIXED_KV_FAMILIES: [(&str, cuteafd_core::KvPrecision); 4] = [("glm5", cuteafd_core::KvPrecision::Fp8),
+/// ERNIE 5.5 Flash plans its family defaults (MLA fp8, dSpark rings fp8) until the shared
+/// MLA_KV_CACHE / DRAFT_KV_CACHE keys reach it; it never reads KV_CACHE.
+const FIXED_KV_FAMILIES: [(&str, cuteafd_core::KvPrecision); 5] = [("glm5", cuteafd_core::KvPrecision::Fp8),
     ("glm5_flash", cuteafd_core::KvPrecision::Fp8), ("mistral_large4", cuteafd_core::KvPrecision::Fp8),
-    ("minimax_m3", cuteafd_core::KvPrecision::Fp8)];
+    ("minimax_m3", cuteafd_core::KvPrecision::Fp8), ("ernie55_flash", cuteafd_core::KvPrecision::Fp8)];
 /// Drafters whose own ring their kernels fix, with that precision: ML4's bundled `mtp_dspark`
 /// (FP8), MiniMax's bundled dSpark and dense Qwen's DSpark/MTP (BF16). Qwen4/Step-5 native MTP
-/// and Hy4 DFly2 keep no ring of their own (they read target records).
-const FIXED_DRAFT_KV_FAMILIES: [(&str, cuteafd_core::KvPrecision); 3] = [("mistral_large4", cuteafd_core::KvPrecision::Fp8),
-    ("minimax_m3", cuteafd_core::KvPrecision::Bf16), ("qwen3_5", cuteafd_core::KvPrecision::Bf16)];
+/// and Hy4 DFly2 keep no ring of their own (they read target records). ERNIE's dSpark rings
+/// are FP8 only (`v41_dspark_attention` reads FP8).
+const FIXED_DRAFT_KV_FAMILIES: [(&str, cuteafd_core::KvPrecision); 4] = [("mistral_large4", cuteafd_core::KvPrecision::Fp8),
+    ("minimax_m3", cuteafd_core::KvPrecision::Bf16), ("qwen3_5", cuteafd_core::KvPrecision::Bf16),
+    ("ernie55_flash", cuteafd_core::KvPrecision::Fp8)];
 
 fn fixed(families: &[(&str, cuteafd_core::KvPrecision)], family: &str) -> Option<cuteafd_core::KvPrecision> {
     families.iter().find(|(name, _)| *name == family).map(|&(_, precision)| precision)
@@ -2097,6 +2101,33 @@ mod tests {
                 assert_eq!(kv_refusal, refused, "KV_CACHE={value} settings_only={settings_only}: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn ernie55_flash_accepts_no_kv_cache_key() {
+        use cuteafd_core::{GqaPlaneKvLayout, KvPrecision};
+        let model = std::path::Path::new("/model");
+        let configured = [("KV_CACHE".into(), "bf16".into()), ("DRAFT_KV_CACHE".into(), "bf16".into())].into_iter().collect();
+        let mut request = args(model, 6, false);
+        request.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+        resolve_family_config(&mut request, "ernie55_flash", &configured).unwrap();
+        assert_eq!(request.kv_format, None, "KV_CACHE never reaches ERNIE");
+        assert_eq!(request.draft_kv_cache, GqaPlaneKvLayout::Fp8, "DRAFT_KV_CACHE never reaches ERNIE");
+        // An explicit value is accepted only when it names the fixed format (MLA fp8, dSpark fp8).
+        let mut kv = args(model, 6, false);
+        kv.kv_format = Some(KvPrecision::Bf16);
+        assert!(resolve_family_config(&mut kv, "ernie55_flash", &Default::default()).unwrap_err()
+            .to_string().contains("--kv-cache bf16 is unsupported"));
+        let mut kv = args(model, 6, false);
+        kv.kv_format = Some(KvPrecision::Fp8);
+        resolve_family_config(&mut kv, "ernie55_flash", &Default::default()).unwrap();
+        let mut draft = args(model, 6, false);
+        draft.draft_kv_cache = GqaPlaneKvLayout::Bf16;
+        draft.explicit_settings.insert("draft_kv_cache".into());
+        assert!(resolve_family_config(&mut draft, "ernie55_flash", &Default::default()).unwrap_err()
+            .to_string().contains("--draft-kv-cache bf16 is unsupported"));
+        draft.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+        resolve_family_config(&mut draft, "ernie55_flash", &Default::default()).unwrap();
     }
 
     #[test]

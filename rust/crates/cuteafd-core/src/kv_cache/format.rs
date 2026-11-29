@@ -14,6 +14,7 @@
 //! | [`GqaPlaneKvLayout`] | separate K and V planes, each row its codes then head descales | Step-5, GQA drafter rings (`draft_kv.cuh`) |
 //! | [`GqaPagePlaneKvLayout`] | separate K and V pages: every row's codes, then every row's descales | MiniMax M3 |
 //! | [`MimoKvLayout`] | K (192) and V (128) with grouped FP32 scales | MiMo V2 / V2.6 |
+//! | [`DsparkRingKvLayout`] | one 512-dim KV head, E4M3 with E8M0 K32 scales | ERNIE 5.5 Flash dSpark rings |
 //!
 //! [`PhysicalKvLayout::resolve`] maps a logical choice to the one existing
 //! layout that stores it and fails closed otherwise: a choice no layout stores
@@ -140,6 +141,11 @@ impl KvFormatSet {
 
     pub fn mimo_swa(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
         self.swa.map_or(Ok(default), |p| MimoKvLayout::resolve(GqaKvFormat::uniform(p)))
+    }
+
+    /// The drafter's single-head dSpark context ring (`v41_dspark_attention` records).
+    pub fn dspark_ring(&self, default: DsparkRingKvLayout) -> Result<DsparkRingKvLayout, KvFormatError> {
+        self.draft.map_or(Ok(default), DsparkRingKvLayout::resolve)
     }
 }
 
@@ -438,6 +444,44 @@ impl PhysicalKvLayout for MimoKvLayout {
 }
 parse_layout!(MimoKvLayout, GqaKvFormat::uniform);
 
+/// One 512-dim KV head per row as `v41_dspark_attention` reads its committed
+/// rings (`cuteafd_v41_dspark_attention.h`): 512 E4M3 bytes then 16 E8M0
+/// scales, one per 32 dims (version 1). The kernel reads FP8 rings only, so a
+/// BF16 ring has no layout until a BF16 reader exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DsparkRingKvLayout {
+    Fp8,
+}
+
+/// Dims of one dSpark ring row.
+pub const DSPARK_RING_DIMS: usize = 512;
+/// Dims sharing one E8M0 scale in [`DsparkRingKvLayout::Fp8`].
+pub const DSPARK_RING_SCALE_GROUP: usize = 32;
+
+impl DsparkRingKvLayout {
+    /// One ring row: 528 B FP8.
+    pub const fn record_bytes(self) -> usize {
+        match self { Self::Fp8 => DSPARK_RING_DIMS + DSPARK_RING_DIMS / DSPARK_RING_SCALE_GROUP }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self { Self::Fp8 => "fp8" }
+    }
+}
+
+impl PhysicalKvLayout for DsparkRingKvLayout {
+    type Format = KvPrecision;
+    const ALL: &'static [Self] = &[Self::Fp8];
+    const CACHE: &'static str = "dSpark ring";
+    const SUPPORTED: &'static str = "fp8";
+    fn format(self) -> KvPrecision {
+        match self { Self::Fp8 => KvPrecision::Fp8 }
+    }
+    fn label(self) -> &'static str { DsparkRingKvLayout::label(self) }
+}
+parse_layout!(DsparkRingKvLayout, std::convert::identity);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +500,7 @@ mod tests {
         round_trips::<GqaRowKvLayout>();
         round_trips::<MimoKvLayout>();
         round_trips::<GqaPagePlaneKvLayout>();
+        round_trips::<DsparkRingKvLayout>();
         for precision in KvPrecision::ALL {
             assert_eq!(precision.label().parse::<KvPrecision>(), Ok(precision));
             assert_eq!(precision.to_string(), precision.label());
@@ -533,6 +578,17 @@ mod tests {
         assert_eq!(MimoKvLayout::Int8.record_bytes(8, 192, 128), 2880);
         assert_eq!(MimoKvLayout::Fp8.record_bytes(8, 192, 128), 2720);
         assert_eq!(MimoKvLayout::ALL.iter().map(|l| l.program_tag()).collect::<Vec<_>>(), ["", "_kvint8", "_kvfp8"]);
+    }
+
+    #[test]
+    fn dspark_rings_are_fp8_only() {
+        // v41_dspark_attention: [slots, 128, 528], 512 E4M3 then 16 E8M0 K32 scales.
+        assert_eq!(DsparkRingKvLayout::Fp8.record_bytes(), 528);
+        assert!(matches!("bf16".parse::<DsparkRingKvLayout>(),
+            Err(KvFormatError::Unsupported { cache: "dSpark ring", supported: "fp8", .. })));
+        let bf16 = KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() };
+        assert!(bf16.dspark_ring(DsparkRingKvLayout::Fp8).is_err());
+        assert_eq!(KvFormatSet::default().dspark_ring(DsparkRingKvLayout::Fp8), Ok(DsparkRingKvLayout::Fp8));
     }
 
     #[test]
