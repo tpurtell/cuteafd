@@ -67,12 +67,11 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let decode_rows = if decode_rows_req > 64 { 128 } else { 64 };
         anyhow::ensure!(ranks == 1 || decode_rows_req <= 64, "a head split takes --decode-rows <= 64");
         let draft_config = if options.glmf_drafter_disabled || options.drafter_bytes > 0 { None } else {
-            let path = options.glmf_drafter_snapshot.clone().or_else(|| {
-                let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| "/mnt/sparknest/hf-home".into());
-                crate::resolve_snapshot_at_revision("incoai/GLM-5.3-Flash-DFlash2", Some(&home), None)
-                    .ok().and_then(|r| r.snapshot_path)
-            }).context("DFlash2 config missing: provide --glmf-drafter-snapshot or disable the drafter")?;
+            let path = match options.glmf_drafter_snapshot.clone() {
+                Some(path) => path,
+                None => crate::installed_drafter_snapshot("incoai/GLM-5.3-Flash-DFlash2",
+                    "provide --glmf-drafter-snapshot or disable the drafter")?,
+            };
             let config = serde_json::from_slice::<serde_json::Value>(&std::fs::read(path.join("config.json"))?)?;
             let (slots, batch) = crate::families::glm5::draft_representation::flash_serving_draft_limits(
                 usize::try_from(sequences)?, usize::try_from(options.glm_draft_sequences())?,

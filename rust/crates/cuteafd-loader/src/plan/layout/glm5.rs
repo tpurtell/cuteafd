@@ -381,6 +381,17 @@ fn failure_hint(mode: crate::placement::AttentionPlacement) -> String {
     }
 }
 
+/// GLM 5.3's DFlash2 drafter snapshot: the explicit one, else the installed default.
+/// Admission reads its physical checkpoint headers, so a failed lookup is an error
+/// that says why (a timeout is not a missing checkpoint, #35).
+fn glm5_drafter_snapshot(options: &LayoutOptions) -> anyhow::Result<std::path::PathBuf> {
+    match &options.glm5_drafter_snapshot {
+        Some(snapshot) => Ok(snapshot.clone()),
+        None => crate::installed_drafter_snapshot("incoai/GLM-5.3-DFlash2",
+            "GLM 5.3 admission reads its physical checkpoint headers: supply its snapshot or disable speculation"),
+    }
+}
+
 fn drafter_admission(options: &LayoutOptions, checkpoint: &Checkpoint)
     -> anyhow::Result<(Option<usize>, Option<usize>)> {
     if options.glm5_drafter_disabled { return Ok((None, None)); }
@@ -394,12 +405,7 @@ fn drafter_admission(options: &LayoutOptions, checkpoint: &Checkpoint)
             &checkpoint.snapshot, slots, sequences, context, 1, options.ml4_draft_kv)?;
         return Ok((Some(layout.capacity().block_rows / sequences), Some(layout.capacity().block_rows)));
     }
-    let snapshot = options.glm5_drafter_snapshot.clone().or_else(|| {
-        let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
-        crate::resolve_snapshot_at_revision("incoai/GLM-5.3-DFlash2", Some(&home), None).ok()
-            .and_then(|resolved| resolved.snapshot_path)
-    }).context("GLM drafter checkpoint unavailable; supply its snapshot or disable speculation")?;
+    let snapshot = glm5_drafter_snapshot(options)?;
     let config = crate::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
     let (_, block) = crate::families::glm5::draft_representation::draft_geometry(&config)?;
     let block = usize::try_from(block)?;
@@ -466,12 +472,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         }
         facts
     } else {
-        let snapshot = options.glm5_drafter_snapshot.clone().or_else(|| {
-            let home = std::env::var_os("HF_HOME").map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
-            crate::resolve_snapshot_at_revision("incoai/GLM-5.3-DFlash2", Some(&home), None).ok()
-                .and_then(|resolved| resolved.snapshot_path)
-        }).context("GLM shared admission needs the drafter's physical checkpoint headers; disable speculation or supply its snapshot")?;
+        let snapshot = glm5_drafter_snapshot(options)?;
         let draft = crate::families::glm5::draft_physical::GlmDflashConfig::read(&snapshot)?;
         let representation = if options.glm5_draft_bf16 { GlmDraftRepresentation::Bf16Only }
             else { GlmDraftRepresentation::Fp8Only };

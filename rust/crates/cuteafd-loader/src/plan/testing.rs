@@ -471,6 +471,31 @@ pub fn glm5_config() -> Value {
     })
 }
 
+/// The geometry of GLM 5.3's default DFlash2 drafter (`incoai/GLM-5.3-DFlash2`
+/// config.json), so GLM admission tests never read the shared HF home (#35).
+pub fn glm5_dflash2_config() -> Value {
+    json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "vocab_size": 154880,
+        "hidden_size": 6144, "intermediate_size": 12288, "num_hidden_layers": 6,
+        "num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 1000000, "rope_type": "default"}, "sliding_window": 2048,
+        "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 154856, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [5, 19, 33, 47, 61, 75]}
+    })
+}
+
+/// A GLM 5.3 DFlash2 drafter snapshot: `glm5_dflash2_config` and its BF16
+/// `model.safetensors` (every tensor the loader requires, sparse payload).
+pub fn write_glm5_dflash2_drafter(dir: &Path) {
+    let config = glm5_dflash2_config();
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let shapes = crate::families::glm5::draft_physical::GlmDflashConfig::from_value(&config).unwrap().tensor_shapes();
+    write_safetensors(&dir.join("model.safetensors"),
+        &shapes.iter().map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+}
+
 /// Every tensor serve-glm stages for `glm5_config`; `expert` supplies layer
 /// 1's routed expert 0 (`model.layers.1.mlp.experts.0`).
 pub fn glm5_tensors(expert: impl Fn(&str, usize, usize) -> Vec<Tensor>) -> Vec<Tensor> {

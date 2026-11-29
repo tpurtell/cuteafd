@@ -80,8 +80,8 @@ pub use formats::expert_format::{
     NativeFp4TpProjectionShard, NativeFp4TpTensorWindow, NATIVE_FP4_K_BLOCK,
 };
 pub use snapshot::{
-    default_hf_home, empty_catalog_for_snapshot, model_cache_dir, resolve_snapshot,
-    resolve_snapshot_at_revision, SnapshotResolution,
+    default_hf_home, empty_catalog_for_snapshot, installed_drafter_snapshot, model_cache_dir,
+    resolve_snapshot, resolve_snapshot_at_revision, SnapshotResolution,
 };
 pub use tensors::{
     dtype_byte_width, load_tensor_bytes, load_tensor_bytes_with_options, load_tensor_rows,

@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotResolution {
@@ -43,7 +44,16 @@ pub fn resolve_snapshot_at_revision(
     let model_cache = model_cache_dir(&cache_root, model_id);
     let snapshots_root = model_cache.join("snapshots");
     let mut snapshots = Vec::new();
-    if snapshots_root.is_dir() {
+    // Only absence means "not installed": any other stat failure (EIO, ETIMEDOUT from a
+    // network or FUSE mount) is the lookup failing and propagates (#35).
+    let snapshots_dir = match fs::metadata(&snapshots_root) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", snapshots_root.display()))
+        }
+    };
+    if snapshots_dir {
         for entry in fs::read_dir(&snapshots_root)
             .with_context(|| format!("reading {}", snapshots_root.display()))?
         {
@@ -114,6 +124,40 @@ pub fn resolve_snapshot_at_revision(
     })
 }
 
+/// The cluster-shared Hugging Face home planners fall back to without `HF_HOME`.
+pub const SHARED_HF_HOME: &str = "/mnt/sparknest/hf-home";
+
+/// The installed snapshot of a family's default drafter, from `HF_HOME` or else
+/// [`SHARED_HF_HOME`], for planners that read its headers.
+///
+/// Only a lookup that completes and finds no snapshot reports the checkpoint unavailable.
+/// A lookup that fails (an I/O error, or a timeout on a network or FUSE mount) is
+/// reported as that failure, with the time it took, so it is never mistaken for a
+/// missing checkpoint (#35). `remedy` is the caller's way around a missing drafter.
+pub fn installed_drafter_snapshot(model_id: &str, remedy: &str) -> Result<PathBuf> {
+    let home = env::var_os("HF_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(SHARED_HF_HOME));
+    locate_drafter(model_id, &home, remedy, |home| resolve_snapshot_at_revision(model_id, Some(home), None))
+}
+
+fn locate_drafter(model_id: &str, home: &Path, remedy: &str,
+    resolve: impl FnOnce(&Path) -> Result<SnapshotResolution>) -> Result<PathBuf> {
+    let started = Instant::now();
+    let resolved = resolve(home);
+    let elapsed = started.elapsed().as_secs_f64();
+    match resolved {
+        Ok(SnapshotResolution { snapshot_path: Some(path), .. }) => Ok(path),
+        Ok(resolution) => anyhow::bail!("drafter checkpoint unavailable: no {model_id} snapshot under {}; {remedy}",
+            resolution.model_cache.display()),
+        Err(error) => {
+            let timed_out = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|cause| cause.kind() == ErrorKind::TimedOut);
+            let outcome = if timed_out { "timed out" } else { "failed" };
+            Err(error.context(format!("looking up drafter {model_id} under {} {outcome} after {elapsed:.1} s \
+                (the lookup failed; the checkpoint may still be installed); {remedy}", home.display())))
+        }
+    }
+}
+
 pub fn empty_catalog_for_snapshot(model_id: &str, snapshot_path: &Path) -> TensorCatalog {
     TensorCatalog {
         model_id: model_id.to_owned(),
@@ -123,5 +167,63 @@ pub fn empty_catalog_for_snapshot(model_id: &str, snapshot_path: &Path) -> Tenso
             ..ModelFacts::default()
         },
         tensors: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REMEDY: &str = "supply its snapshot or disable speculation";
+
+    fn resolution(home: &Path, snapshot_path: Option<PathBuf>) -> SnapshotResolution {
+        SnapshotResolution { model_id: "org/drafter".into(), cache_root: home.into(),
+            model_cache: model_cache_dir(home, "org/drafter"), snapshot_path, snapshots: Vec::new() }
+    }
+
+    #[test]
+    fn drafter_lookup_timeout_says_timeout_not_unavailable() {
+        let home = Path::new("/mnt/slow-mount/hf-home");
+        let error = locate_drafter("org/drafter", home, REMEDY, |home| {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Err(anyhow::Error::new(std::io::Error::from(ErrorKind::TimedOut))
+                .context(format!("reading {}", model_cache_dir(home, "org/drafter").join("refs/main").display())))
+        }).unwrap_err();
+        let top = error.to_string();
+        assert!(top.contains("looking up drafter org/drafter under /mnt/slow-mount/hf-home timed out after"), "{top}");
+        let elapsed = top.split("timed out after ").nth(1).and_then(|rest| rest.split(" s").next())
+            .and_then(|seconds| seconds.parse::<f64>().ok()).unwrap_or_else(|| panic!("no elapsed seconds: {top}"));
+        assert!(elapsed >= 0.1, "{top}");
+        assert!(top.contains(REMEDY) && !top.contains("unavailable"), "{top}");
+        let full = format!("{error:#}");
+        assert!(full.contains("refs/main") && full.contains("timed out"), "{full}");
+    }
+
+    #[test]
+    fn drafter_lookup_io_failure_is_not_reported_missing() {
+        let home = Path::new("/mnt/broken/hf-home");
+        let error = locate_drafter("org/drafter", home, REMEDY,
+            |_| Err(std::io::Error::other("Input/output error").into())).unwrap_err();
+        let top = error.to_string();
+        assert!(top.contains("under /mnt/broken/hf-home failed after") && !top.contains("unavailable"), "{top}");
+        assert!(format!("{error:#}").contains("Input/output error"));
+    }
+
+    #[test]
+    fn drafter_lookup_reports_absent_and_present_snapshots() {
+        let home = Path::new("/hf");
+        let error = locate_drafter("org/drafter", home, REMEDY, |home| Ok(resolution(home, None))).unwrap_err();
+        assert_eq!(error.to_string(), format!("drafter checkpoint unavailable: no org/drafter snapshot under \
+            /hf/hub/models--org--drafter; {REMEDY}"));
+        let snapshot = PathBuf::from("/hf/hub/models--org--drafter/snapshots/abc");
+        assert_eq!(locate_drafter("org/drafter", home, REMEDY,
+            |home| Ok(resolution(home, Some(snapshot.clone())))).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn absent_model_cache_resolves_to_no_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let resolved = resolve_snapshot_at_revision("org/drafter", Some(home.path()), None).unwrap();
+        assert!(resolved.snapshot_path.is_none() && resolved.snapshots.is_empty());
     }
 }

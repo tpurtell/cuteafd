@@ -410,6 +410,10 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
         &testing::glm5_tensors(|name, n, k| testing::fp8(name, n, k, None)), None);
     let manifest = snapshot.path().join("PROGRAMS.json");
     std::fs::write(&manifest, testing::glm5_native_programs().to_string()).unwrap();
+    // The default drafter's geometry from a fixture, never the shared HF home: a
+    // stalled network mount under gate load is not this contract (#35).
+    let drafter = snapshot.path().join("drafter");
+    testing::write_glm5_dflash2_drafter(&drafter);
     use cuteafd_loader::plan::{deployment::{DeploymentOptions, DeploymentSpec},
         layout::LayoutOptions, MediaMode, PlanInput, PlanOptions};
     let input = PlanInput::open(snapshot.path()).unwrap();
@@ -419,7 +423,8 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
             // Shape contracts must not depend on the test runner's live cgroup.
             host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
             rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
-            head_split: true, workspace_manifest: Some(manifest), ..Default::default()
+            head_split: true, workspace_manifest: Some(manifest), glm5_drafter_snapshot: Some(drafter),
+            ..Default::default()
         }), ..Default::default()
     };
     let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
