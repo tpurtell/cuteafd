@@ -373,3 +373,68 @@ fn installed_target_catalog_selects_native_exl3_owners() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "reads installed selected checkpoint headers only"]
+fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
+    use crate::families::ernie55_flash::projections::{TargetWeightPlan, LinearStorage};
+    for view in VIEWS {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        for ranks in [1,2] {
+            for rank in 0..ranks {
+                let plan = TargetWeightPlan::read(&cfg,&checkpoint,rank,ranks)?;
+                let groups = (0..8).filter(|g| g*ranks/8 == rank).collect::<Vec<_>>();
+                for g in 0..8 {
+                    let stem = format!("model.layers.0.self_attn.linear_o_group_proj.groups.{g}");
+                    assert_eq!(plan.linears.contains_key(&stem),groups.contains(&g));
+                    if let Some(p) = plan.linears.get(&stem) {
+                        assert_eq!(p.shape,[1024,4096]); assert!(!p.partial);
+                        if let LinearStorage::Bf16(t) = &p.storage { assert_eq!(t.rows,g*1024..(g+1)*1024); }
+                    }
+                }
+                for layer in cfg.mla_layers() {
+                    let stem = format!("model.layers.{layer}.self_attn.kv_a_proj_with_mqa");
+                    assert_eq!(plan.linears.contains_key(&stem), cfg.mla_owner(layer,ranks)==Some(rank));
+                    if let Some(p) = plan.linears.get(&stem) {
+                        assert_eq!(p.logical_outputs,576);
+                        assert_eq!(p.shape,[if view == CoreView::Original {576} else {640},4096]);
+                        assert!(!p.partial);
+                        let kvb=format!("model.layers.{layer}.self_attn.kv_b_proj");
+                        assert!(plan.absorbed.contains_key(&kvb));
+                        assert_eq!(plan.arena.view(&format!("{kvb}.uk")).unwrap().bytes(),64*512*192*2);
+                        assert_eq!(plan.arena.view(&format!("{kvb}.uv")).unwrap().bytes(),64*256*512*2);
+                    }
+                }
+                let p = &plan.linears["model.layers.0.self_attn.o_proj"];
+                assert_eq!(p.shape,[4096,8192/ranks]); assert_eq!(p.partial,ranks==2);
+                assert_eq!(plan.tensors["model.layers.0.self_attn.vha_postmix_U"].bytes(),64/ranks*16*2);
+                assert_eq!(plan.tensors["model.layers.0.self_attn.core_attention.attn_sink"].bytes(),64/ranks*4);
+                assert!(plan.linears.keys().chain(plan.tensors.keys()).all(|s| !s.starts_with("model.mtp.")));
+                assert!(plan.arena.views().values().all(|v| v.offset()%256==0));
+                assert_eq!(plan.mhc_scales.len(), 86);
+                let scales=&plan.mhc_scales["model.layers.0.self_attention_hyper_connection.scale"];
+                assert!(scales.iter().zip(["alpha_pre","alpha_post","alpha_res"]).all(|(t,s)| t.source.ends_with(s)&&t.bytes()==4));
+                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,false)?;
+                assert_eq!(charges[rank].target+charges[rank].embedding,plan.arena.bytes() as u64);
+                if view.compact() {
+                    if let Ok(path)=std::env::var("CUTEAFD_ERNIE_E2_MANIFEST") {
+                        let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
+                        let mut tested=std::collections::BTreeSet::new();
+                        for linear in plan.linears.values() {
+                            let LinearStorage::Trellis(w)=&linear.storage else {continue};
+                            let [n,k]=linear.shape;
+                            let side=if linear.partial {2}else{1};
+                            if tested.insert((k,n,side,w.bits)) {
+                                cuteafd_ffi::dense_trellis::validate_package_geometry_bits(&manifest,k,n,side,w.bits,"mul1",4096,
+                                    cuteafd_ffi::dense_trellis::TrellisDType::Bf16)?;
+                            }
+                        }
+                        assert!(!tested.is_empty());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

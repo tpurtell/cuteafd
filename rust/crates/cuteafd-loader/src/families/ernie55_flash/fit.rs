@@ -146,14 +146,19 @@ pub fn tensor_charges(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, name: &
 pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, drafter: bool)
     -> Result<Vec<CoordinatorWeights>> {
     let mut out = vec![CoordinatorWeights::default(); gpus];
-    for tensor in &checkpoint.tensors {
-        let name = tensor.meta.name.as_str();
-        if expert_member(name).is_some() { continue; }
-        let draft = name.starts_with(super::weights::MTP_PREFIX);
-        if draft && !drafter { continue; }
-        let embedding = crate::plan::format::split_stem(name).0 == super::weights::EMBED_STEM;
-        for (slot, bytes) in out.iter_mut().zip(tensor_charges(cfg, checkpoint, name, tensor.meta.byte_length, gpus)?) {
-            if embedding { slot.embedding += bytes } else if draft { slot.drafter += bytes } else { slot.target += bytes }
+    for (rank, slot) in out.iter_mut().enumerate() {
+        let plan = super::projections::TargetWeightPlan::read(cfg, checkpoint, rank, gpus)?;
+        // Embedding is a view of this backing, not a second device allocation.
+        slot.embedding = plan.tensors.get("model.embed_tokens.weight").map_or(0, |t| t.bytes() as u64);
+        slot.target = plan.arena.bytes() as u64 - slot.embedding;
+    }
+    if drafter {
+        for tensor in &checkpoint.tensors {
+            let name = tensor.meta.name.as_str();
+            if !name.starts_with(super::weights::MTP_PREFIX) || expert_member(name).is_some() { continue; }
+            for (slot, bytes) in out.iter_mut().zip(tensor_charges(cfg, checkpoint, name, tensor.meta.byte_length, gpus)?) {
+                slot.drafter += bytes;
+            }
         }
     }
     Ok(out)

@@ -88,3 +88,48 @@ mod tests {
         }
     }
 }
+
+/// One ordinary target unit's rowwise workspaces. Rank-local, and distinct
+/// from the static weight arena, projection route scratch, cache, global
+/// phase table, and expert-transport owners. DSA scratch is not claimed here.
+pub fn ordinary_unit_layout(rows: usize, ranks: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!((1..=4096).contains(&rows) && matches!(ranks,1|2), "ERNIE ordinary unit geometry");
+    let bf = |width:usize| rows*width*2;
+    let fp = |width:usize| rows*width*4;
+    let local_heads=64/ranks;
+    let local_groups=8/ranks;
+    let partial=if ranks==2 {4} else {2};
+    let planes=[
+        ("residual",bf(4*4096)),("residual_next",bf(4*4096)),("normalized",bf(4096)),
+        ("post",fp(4)),("comb",fp(16)),("mhc_scratch",fp(64*25)),
+        ("q_down",bf(1024)),("q_latent",bf(1024)),("q_raw",bf(local_heads*512)),
+        ("query",bf(local_heads*512)),("kv",bf(512)),("compress_kv",bf(512)),("compress_gate",bf(512)),
+        ("attention",bf(local_heads*512)),("lse",fp(local_heads)),("vha_partial",fp(16*512)),
+        ("vha_sum",fp(16*512)),("mixed",bf(local_heads*512)),
+        ("group_in",bf(4096)),("group_out",bf(1024)),("grouped",bf(local_groups*1024)),
+        ("gate_logits",bf(local_groups*1024)),("gated",bf(local_groups*1024)),
+        ("ffn_gate",bf(14336/ranks)),("ffn_up",bf(14336/ranks)),("ffn_activated",bf(14336/ranks)),
+        ("partial",rows*4096*partial),("sum",fp(4096)),("delta",bf(4096)),
+        ("route_ids",fp(10)),("route_weights",fp(10)),("router_scratch",rows*4096),
+        ("latent",bf(2048)),("latent_partial",fp(2048)),("latent_sum",fp(2048)),
+        ("latent_norm",bf(2048)),("latent_output",bf(4096)),
+    ];
+    crate::serving_capacity::WeightArenaLayout::new("ernie55_flash.ordinary_unit",planes.into_iter().map(|(n,b)|(n.into(),b)))
+}
+
+#[test]
+fn ordinary_unit_views_match_target_geometry() -> Result<()> {
+    for rows in [1,64,2752,4096] {
+        for ranks in [1,2] {
+            let plan=ordinary_unit_layout(rows,ranks)?;
+            assert_eq!(plan.view("vha_partial").unwrap().bytes(),rows*16*512*4);
+            assert_eq!(plan.view("query").unwrap().bytes(),rows*64/ranks*512*2);
+            assert_eq!(plan.view("group_in").unwrap().bytes(),rows*4096*2);
+            assert_eq!(plan.view("latent_sum").unwrap().bytes(),rows*2048*4);
+            assert_eq!(plan.view("ffn_activated").unwrap().bytes(),rows*14336/ranks*2);
+            assert_eq!(plan.view("partial").unwrap().bytes(),rows*4096*if ranks==1 {2}else{4});
+            assert_eq!(plan.payload_bytes()+plan.padding_bytes(),plan.bytes());
+        }
+    }
+    Ok(())
+}

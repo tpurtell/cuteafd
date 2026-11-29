@@ -267,7 +267,8 @@ pub fn share(cfg: &Ernie55FlashConfig, name: &str, gpus: usize) -> Share {
         (CoreSplit::Output, "suh") | (CoreSplit::Input, "svh") => Share::Replicated,
         (CoreSplit::Output | CoreSplit::Input, _) => Share::Split,
         // The native o-group matrix is group-major rows: halves are whole groups.
-        (CoreSplit::Whole, _) if tail == "self_attn.linear_o_group_proj" => Share::Split,
+        (CoreSplit::Whole, _) if tail == "self_attn.linear_o_group_proj"
+            || (!name.starts_with(MTP_PREFIX) && matches!(tail, "self_attn.vha_postmix_U" | "self_attn.vha_postmix_V" | "self_attn.core_attention.attn_sink")) => Share::Split,
         (CoreSplit::Whole, _) => Share::Replicated,
     }
 }
