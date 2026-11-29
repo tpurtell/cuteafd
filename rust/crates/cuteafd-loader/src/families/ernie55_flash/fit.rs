@@ -123,7 +123,26 @@ pub struct CoordinatorWeights {
     pub drafter: u64,
 }
 
-/// Non-expert weights of each coordinator GPU (opt-in FlashIndexer excluded).
+/// One non-expert tensor's resident bytes on each of `gpus` coordinator GPUs in
+/// the selected view (opt-in FlashIndexer tensors charge nothing).
+pub fn tensor_charges(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, name: &str, stored: u64, gpus: usize)
+    -> Result<Vec<u64>> {
+    let bytes = resident_bytes(checkpoint, name, stored)?;
+    let mut out = vec![0u64; gpus];
+    match share(cfg, name, gpus) {
+        Share::Optional => {}
+        Share::Owner(gpu) => out[gpu] = bytes,
+        Share::Entry => out[0] = bytes,
+        Share::Replicated => out.iter_mut().for_each(|b| *b = bytes),
+        Share::Split => {
+            ensure!(bytes % gpus as u64 == 0, "{name}: {bytes} B does not split evenly over {gpus} GPUs");
+            out.iter_mut().for_each(|b| *b = bytes / gpus as u64);
+        }
+    }
+    Ok(out)
+}
+
+/// Non-expert weights of each coordinator GPU.
 pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, drafter: bool)
     -> Result<Vec<CoordinatorWeights>> {
     let mut out = vec![CoordinatorWeights::default(); gpus];
@@ -132,21 +151,9 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
         if expert_member(name).is_some() { continue; }
         let draft = name.starts_with(super::weights::MTP_PREFIX);
         if draft && !drafter { continue; }
-        let bytes = resident_bytes(checkpoint, name, tensor.meta.byte_length)?;
         let embedding = crate::plan::format::split_stem(name).0 == super::weights::EMBED_STEM;
-        let mut charge = |gpu: usize, bytes: u64| {
-            let slot = &mut out[gpu];
+        for (slot, bytes) in out.iter_mut().zip(tensor_charges(cfg, checkpoint, name, tensor.meta.byte_length, gpus)?) {
             if embedding { slot.embedding += bytes } else if draft { slot.drafter += bytes } else { slot.target += bytes }
-        };
-        match share(cfg, name, gpus) {
-            Share::Optional => {}
-            Share::Owner(gpu) => charge(gpu, bytes),
-            Share::Entry => charge(0, bytes),
-            Share::Replicated => (0..gpus).for_each(|gpu| charge(gpu, bytes)),
-            Share::Split => {
-                let half = bytes.div_ceil(gpus as u64);
-                (0..gpus).for_each(|gpu| charge(gpu, half));
-            }
         }
     }
     Ok(out)
@@ -255,7 +262,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
     let memory = |fixed: &[u64]| (0..gpus).map(|gpu| crate::placement::PoolMemory {
         available_bytes: u64::try_from(free(gpu, fixed[gpu]).max(0)).unwrap_or(0),
         bytes_per_unit: kv[gpu].unit_bytes() }).collect::<Vec<_>>();
-    let target = policy(memory(&fixed))?.target();
+    // Onboarding reserves the pool the layout is sized for: an explicit pool, else the target.
+    let sized = policy(memory(&fixed))?;
+    let target = sized.requested().unwrap_or(sized.target());
     let onboarded = if ranks == 0 {
         for gpu in 0..gpus {
             fixed[gpu] += routed.iter().map(|&l| gpu_layer_bytes(l)).sum::<Result<u64>>()?;

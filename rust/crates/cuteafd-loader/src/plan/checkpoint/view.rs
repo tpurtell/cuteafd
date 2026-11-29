@@ -174,8 +174,11 @@ impl CheckpointView {
             weight_map: BTreeMap::new(), tensors: Vec::new(), missing_shards: Vec::new(), shard_bytes: 0 };
         let family = crate::plan::family::detect(&metadata);
         let eager_core = family.is_some_and(|family| family.eager_native_core_headers());
+        // fp8-compact validates every selected conversion's BF16 header (`validate_fp8_roles`),
+        // so the conversion inventory itself selects those classification headers.
         self.weight_map.iter().flat_map(|weights| weights.keys()).map(String::as_str)
             .filter(move |name| family.is_some_and(|family| family.eager_expert_header(name))
+                || eager_core && self.converts_to_fp8(name)
                 || eager_core && !name.contains(".experts.") && !name.contains(".mtp.")
                 && (name.ends_with(".weight") || name.ends_with(".weight_scale_inv") || name.ends_with(".qscale_weight")
                     || name.ends_with(".weight_scale") || name.ends_with(".input_scale"))

@@ -68,7 +68,16 @@ fn tensor_roles_follow_the_reference_contract() {
     assert_eq!(weights::share(&cfg, "model.layers.7.self_attn.core_attention.indexer.wk.weight", 2), Share::Owner(0));
     assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_kv_proj.weight", 2), Share::Replicated);
     assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_q_up_proj.weight", 2), Share::Split);
-    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_o_group_proj.groups.3.trellis", 2), Share::Split);
+    // Compact o-groups are whole projections, four per GPU; the native matrix halves by group.
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_o_group_proj.groups.3.trellis", 2), Share::Owner(0));
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_o_group_proj.groups.4.svh", 2), Share::Owner(1));
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_o_group_proj", 2), Share::Split);
+    // EXL3 vectors: an output split keeps suh whole, an input split keeps svh whole.
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_q_up_proj.trellis", 2), Share::Split);
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_q_up_proj.suh", 2), Share::Replicated);
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.linear_q_up_proj.svh", 2), Share::Split);
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.o_proj.suh", 2), Share::Split);
+    assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.o_proj.svh", 2), Share::Replicated);
     assert_eq!(weights::share(&cfg, "model.layers.7.self_attn.core_attention.indexer.linear_gate.weight", 2), Share::Optional);
     assert_eq!(weights::share(&cfg, "model.embed_tokens.weight", 2), Share::Entry);
     assert_eq!(weights::share(&cfg, "lm_head.weight", 2), Share::Split);
@@ -176,7 +185,8 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
         eprintln!("ernie55 2x RTX + 0 Sparks {view}: pool {} tokens, {used:?}", layout.pool_tokens);
         assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Layers);
         assert_eq!(report.onboard_layers, Some(42));
-        if view != CoreView::Original { assert!(layout.pool_tokens >= 2 << 20, "{view}: {}", layout.pool_tokens); }
+        // RFC v2.1 §4: every view, original included, holds at least the 2M-token pool.
+        assert!(layout.pool_tokens >= 2 << 20, "{view}: {}", layout.pool_tokens);
         // Planned: a layout, never a serving claim.
         assert!(!report.fits && !report.placement_supported);
     }
@@ -223,6 +233,116 @@ fn installed_ernie55_spark_only_experts_need_two_sparks() {
         eprintln!("ernie55 1x RTX + {sparks} Sparks k8, RTX_EXPERT_LAYERS=0: {used:?}");
         assert_eq!(report.onboard_layers, Some(0));
     }
+}
+
+/// The published manifest's original core minus the dSpark drafter: what fp8-compact converts.
+fn manifest_fp8_core() -> std::collections::BTreeSet<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot().join("cuteafd-mc.json")).unwrap()).unwrap();
+    let original = manifest["variants"].as_array().unwrap().iter().find(|v| v["name"] == "original").unwrap();
+    original["core_tensors"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_owned())
+        .filter(|name| !name.starts_with("model.mtp.")).collect()
+}
+
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_role_inventories_open_every_view() {
+    use crate::plan::files::{required_tensors, ReadRole};
+    let expected = manifest_fp8_core();
+    assert_eq!(expected.len(), 539);
+    for view in VIEWS {
+        let selected = CheckpointView::select(&snapshot(), view).unwrap();
+        let derived: std::collections::BTreeSet<String> = selected.fp8_tensors().iter().cloned().collect();
+        assert_eq!(derived, if view == CoreView::Fp8Compact { expected.clone() } else { Default::default() }, "{view}");
+        // A role-only inventory carries every conversion header (classification only, no payload).
+        let inventory = Checkpoint::inventory_view(&selected).unwrap();
+        for name in &derived {
+            assert!(inventory.header(name).is_some(), "{view}: {name} header missing from the role inventory");
+            assert!(!inventory.tensors.iter().any(|t| &t.meta.name == name), "{view}: {name} became payload");
+        }
+        if view == CoreView::Fp8Compact {
+            // The conversions the attention/MLP name selection never matched: 37 bare
+            // o-group matrices and 84 latent projections.
+            let groups = derived.iter().filter(|n| n.ends_with(".self_attn.linear_o_group_proj")).count();
+            let latent = derived.iter().filter(|n| n.ends_with("_latent_proj.weight")).count();
+            assert_eq!((groups, latent), (37, 84));
+        }
+        for role in [ReadRole::Coordinator { local_experts: true, speculator: true },
+            ReadRole::Coordinator { local_experts: false, speculator: false },
+            ReadRole::Spark { rank: 0, world: 2 }, ReadRole::Drafter] {
+            let names = required_tensors(&inventory, role).unwrap_or_else(|e| panic!("{view} {role:?}: {e:#}"));
+            let draft = names.iter().any(|n| n.starts_with("model.mtp."));
+            assert_eq!(draft, matches!(role, ReadRole::Drafter | ReadRole::Coordinator { speculator: true, .. }), "{view} {role:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_tp2_core_residency_matches_trellis_split_arithmetic() {
+    use crate::families::ernie55_flash::fit::tensor_charges;
+    use crate::formats::trellis_core::CoreSplit;
+    for view in [CoreView::K8Compact, CoreView::K6Compact] {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view).unwrap()).unwrap();
+        let model = Model::open(&checkpoint).unwrap();
+        let header = |name: &str| checkpoint.header(name).unwrap_or_else(|| panic!("{name}")).byte_length;
+        for (stem, projection) in &model.core {
+            let mut ranks = [0u64; 2];
+            for member in ["trellis", "suh", "svh"] {
+                let name = format!("{stem}.{member}");
+                for (rank, bytes) in tensor_charges(&model.cfg, &checkpoint, &name, header(&name), 2).unwrap().into_iter().enumerate() {
+                    ranks[rank] += bytes;
+                }
+            }
+            let whole = projection.resident_bytes(1).unwrap();
+            match weights::share(&model.cfg, &format!("{stem}.trellis"), 2) {
+                // MLA-DSA layers and compact o-groups: whole on one GPU.
+                weights::Share::Owner(gpu) => assert_eq!(ranks[gpu], whole, "{view} {stem}"),
+                weights::Share::Replicated => assert_eq!(ranks, [whole; 2], "{view} {stem}"),
+                share => {
+                    // The shared trellis arithmetic: halved payload and split-axis vector, other vector whole.
+                    assert!(matches!(projection.split, CoreSplit::Output | CoreSplit::Input), "{view} {stem} {share:?}");
+                    assert_eq!(ranks, [projection.resident_bytes(2).unwrap(); 2], "{view} {stem}");
+                }
+            }
+            assert_eq!(ranks.iter().filter(|&&b| b == 0).count(),
+                usize::from(matches!(weights::share(&model.cfg, &format!("{stem}.trellis"), 2), weights::Share::Owner(_))), "{view} {stem}");
+        }
+        if view == CoreView::K8Compact {
+            // Review #28's q_up: trellis/2 + whole suh + svh/2.
+            let stem = "model.layers.1.self_attn.linear_q_up_proj";
+            let per_rank: u64 = ["trellis", "suh", "svh"].iter().map(|m| {
+                let name = format!("{stem}.{m}");
+                tensor_charges(&model.cfg, &checkpoint, &name, header(&name), 2).unwrap()[0]
+            }).sum();
+            assert_eq!(per_rank, 16_777_216 + 2_048 + 32_768);
+        }
+    }
+}
+
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_onboarding_reserves_a_pinned_pool() {
+    let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected).unwrap());
+    let plan = |pool: Option<u64>| {
+        let mut options = testing::SimCluster::rtx_pro(1, 2).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.host_cache_bytes = Some(0);
+        layout.pool_tokens = pool;
+        let report = input.plan(&options).unwrap();
+        let layout = report.memory_layout.clone().unwrap();
+        assert!(!layout.devices.is_empty(), "{pool:?}: {:?}", report.hints);
+        device_fit(&layout);
+        (layout.pool_tokens, report.onboard_layers.unwrap())
+    };
+    let (auto_pool, auto_layers) = plan(None);
+    // Above and below the 2M target: onboarding moves with the pin, the pool is exact.
+    let (above, above_layers) = plan(Some(4 << 20));
+    let (below, below_layers) = plan(Some(1 << 20));
+    assert_eq!((above, below), (4 << 20, 1 << 20));
+    assert!(above_layers < auto_layers && auto_layers <= below_layers, "{above_layers} {auto_layers} {below_layers}");
+    assert!(auto_pool >= 2 << 20);
+    eprintln!("ernie55 1x RTX + 2 Sparks pinned pools: auto {auto_pool}/{auto_layers}, 4M/{above_layers}, 1M/{below_layers}");
 }
 
 #[test]

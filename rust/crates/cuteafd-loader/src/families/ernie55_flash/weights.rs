@@ -256,7 +256,18 @@ pub fn share(cfg: &Ernie55FlashConfig, name: &str, gpus: usize) -> Share {
             return Share::Owner(cfg.mla_owner(layer, gpus).unwrap_or(0));
         }
     }
-    let projection = tail.strip_prefix("self_attn.linear_o_group_proj").is_some()
-        || core_split(stem) != CoreSplit::Whole;
-    if projection { Share::Split } else { Share::Replicated }
+    // A compact view stores each o-group as its own EXL3 projection: whole groups per GPU.
+    if let Some(group) = tail.strip_prefix("self_attn.linear_o_group_proj.groups.").and_then(|g| g.parse::<usize>().ok()) {
+        return Share::Owner(group * gpus / cfg.o_groups);
+    }
+    // EXL3 Hadamard vectors follow their own axis: an output split keeps the input-side
+    // `suh` whole on every GPU, an input split keeps the output-side `svh` whole.
+    let suffix = name.rsplit_once('.').map_or("", |(_, suffix)| suffix);
+    match (core_split(stem), suffix) {
+        (CoreSplit::Output, "suh") | (CoreSplit::Input, "svh") => Share::Replicated,
+        (CoreSplit::Output | CoreSplit::Input, _) => Share::Split,
+        // The native o-group matrix is group-major rows: halves are whole groups.
+        (CoreSplit::Whole, _) if tail == "self_attn.linear_o_group_proj" => Share::Split,
+        (CoreSplit::Whole, _) => Share::Replicated,
+    }
 }

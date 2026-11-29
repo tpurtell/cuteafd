@@ -1185,6 +1185,11 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
+        // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
+        // weights, experts and context rings. Its runtime is planned (E4).
+        "ernie55_flash" if args.native_mtp_layers > 0
+            && cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
+                &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
         _ => "off",
     };
     if family == "glm5_flash" && !args.no_speculator {
@@ -1223,7 +1228,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "step5", "mtp")
-        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini", "dspark") => true,
+        | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
@@ -2020,6 +2025,37 @@ mod tests {
         assert_eq!(options(&args).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16);
         args.draft_fp8 = Some(true);
         assert!(resolve_family_config(&mut args, "inkling2", &config).is_err());
+    }
+
+    #[test]
+    fn ernie55_flash_defaults_to_its_bundled_dspark_and_honors_off() {
+        use cuteafd_loader::plan::spec::DraftOwnership;
+        let snapshot = tempfile::tempdir().unwrap();
+        std::fs::write(snapshot.path().join("config.json"),
+            include_str!("../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")).unwrap();
+        let resolve = |speculator: &str, depth: usize, include: bool, cfg: &std::collections::BTreeMap<String, String>| {
+            let mut request = args(snapshot.path(), 2, false);
+            request.speculator = speculator.into();
+            request.native_mtp_layers = depth;
+            request.include_speculator = include;
+            resolve_speculator(&mut request, snapshot.path(), "ernie55_flash", cfg).map(|()| request.speculator)
+        };
+        let none = Default::default();
+        for (speculator, expected) in [("auto", "dspark"), ("dspark", "dspark"), ("off", "off")] {
+            let resolved = resolve(speculator, 3, false, &none).unwrap();
+            assert_eq!(resolved, expected);
+            assert_eq!(DraftOwnership::selected("ernie55_flash", &resolved).uses_checkpoint(), expected == "dspark");
+        }
+        assert_eq!(DraftOwnership::selected("ernie55_flash", "dspark"), DraftOwnership::BundledDspark);
+        // --include-speculator selects the bundled drafter over a configured SPECULATOR=off.
+        let off = [("SPECULATOR".into(), "off".into())].into_iter().collect();
+        assert_eq!(resolve("auto", 3, false, &off).unwrap(), "off");
+        assert_eq!(resolve("auto", 3, true, &off).unwrap(), "dspark");
+        // No native drafter stages requested: automatic selection is off.
+        assert_eq!(resolve("auto", 0, false, &none).unwrap(), "off");
+        for other in ["dflash2", "dfly2", "mtp"] {
+            assert!(resolve(other, 3, false, &none).is_err(), "{other}");
+        }
     }
 
     #[test]

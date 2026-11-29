@@ -1555,3 +1555,40 @@ fn installed_pe_min_max_plans_charge_one_native_tower_arena() {
         }
     }
 }
+
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_public_planner_selects_the_bundled_dspark() {
+    let home = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required"));
+    let snapshot = home.join("hub/models--wrldsuksgo2mars--ERNIE-5.5-Flash-Preview-EXL3-K4-MC/snapshots")
+        .join("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423");
+    assert!(snapshot.is_dir(), "missing {}", snapshot.display());
+    let plan = |extra: &[&str]| {
+        let output = test_command(env!("CARGO_BIN_EXE_cuteafd"))
+            .arg("plan").arg(&snapshot)
+            .args(["--layout", "--rtx", "1", "--spark-ranks", "2", "--core-view", "k8-compact", "--json"])
+            .args(extra).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("invalid plan JSON: {error}; {stderr}"));
+        let report = value.get("report").cloned().unwrap_or(value);
+        let drafter: u64 = report.pointer("/memory_layout/devices").and_then(serde_json::Value::as_array).unwrap()
+            .iter().flat_map(|device| device["items"].as_array().unwrap().iter())
+            .filter(|item| item["category"] == "drafter")
+            .map(|item| item["bytes"].as_u64().unwrap()).sum();
+        let draft_status: Vec<String> = report["components"].as_array().unwrap().iter()
+            .filter(|c| matches!(c["component"].as_str(), Some("speculator" | "speculator_expert")))
+            .map(|c| c["status"].as_str().unwrap_or_default().to_owned()).collect();
+        (drafter, draft_status, stderr.into_owned())
+    };
+    // Default and explicit dSpark charge the drafter's core and experts; off removes them.
+    for extra in [&[][..], &["--speculator", "dspark"][..], &["--include-speculator"][..]] {
+        let (drafter, status, stderr) = plan(extra);
+        assert!(drafter > 9 << 30, "{extra:?}: drafter bytes {drafter}; {stderr}");
+        assert!(status.iter().all(|s| s == "planned"), "{extra:?}: {status:?}");
+    }
+    let (drafter, status, stderr) = plan(&["--speculator", "off"]);
+    assert_eq!(drafter, 0, "{stderr}");
+    assert!(!status.is_empty() && status.iter().all(|s| s == "disabled"), "{status:?}");
+}

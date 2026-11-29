@@ -137,6 +137,11 @@ impl Ernie55FlashConfig {
                 archs.iter().any(|a| a.as_str() == Some("Ernie5_5_MoeForCausalLM")))
     }
 
+    /// Whether the checkpoint bundles its dSpark drafter (`model.mtp.*`, one stage per tap).
+    pub fn bundled_dspark(config: &Value) -> bool {
+        config.get("dspark_target_layer_ids").and_then(Value::as_array).is_some_and(|taps| !taps.is_empty())
+    }
+
     pub fn from_hf(config: &Value) -> Result<Self> {
         let raw: Raw = serde_json::from_value(config.clone()).context("ERNIE 5.5 Flash config.json")?;
         ensure!(raw.model_type == "ernie5_5_moe", "ERNIE 5.5 Flash requires model_type ernie5_5_moe, found {}", raw.model_type);
