@@ -1662,8 +1662,10 @@ mod tests {
         assert!(mc.trim_start().starts_with("### Multi-core views"));
         let measured: BTreeSet<_> = matrix.mc_views.iter().flat_map(|entry| entry.views.ordered())
             .filter_map(|(_, path)| path).collect();
+        let pending = matrix.mc_views.iter().flat_map(|entry| entry.views.ordered())
+            .filter(|(_, path)| path.is_none()).count();
         assert_eq!(mc.matches("<img ").count(), measured.len());
-        assert!(mc.contains(">pending</td>"));
+        assert_eq!(mc.matches(">pending</td>").count(), pending);
         assert!(rest.contains("### Supplemental layouts"));
         let index = std::fs::read_to_string(root.join("benchmarks/README.md")).unwrap();
         for dir in measured {

@@ -129,17 +129,27 @@ INSTALLED_PLANNERS = (
     'installed_example_deployments_publish_executable_prefill_shapes',
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
 )
-MERGE_INSTALLED_PLANNERS = ('installed_mimo_min_onboarding_is_eligible',)
+MERGE_INSTALLED_PLANNERS = (
+    'installed_mimo_min_onboarding_is_eligible',
+    'installed_launcher_and_direct_config_resolver_parity',
+    'installed_pe_min_max_plans_charge_one_native_tower_arena',
+    'families::glm5::weights::inventory_tests::ml4_non_native_index_query_is_refused_before_upload',
+    'families::glm5::weights::inventory_tests::official_ml4_native_inventory_keeps_expert_package_refusal',
+    'families::kimi_k3::admission::tests::k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation',
+    'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory',
+    'families::kimi_k3::startup::tests::single_gpu_k31_startup_resolves_whole_kda_and_binds_state_owners',
+    'plan::families::inkling2::tests::installed_native_measured_five_sparks_fit_with_exact_ledgers',
+    'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
+)
 INSTALLED_INPUT_TESTS = (
     *MERGE_INSTALLED_PLANNERS,
     *LIVE_PLANNERS,
     *INSTALLED_PLANNERS,
-    'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
 )
 PLACEMENT_INPUT_ERROR = re.compile(
     r'stale V4 placement inputs:[^\n]*?regenerate inputs'
     r'|missing live V4 inputs at [^\n]+'
-    r'|required (?:installed )?PROGRAMS(?:\.json)? missing: [^\n]+'
+    r'|required (?:installed )?PROGRAMS(?:\.json)?(?: missing)?: [^\n]+'
     r'|missing placement (?:provenance|input) [^\n]+'
     r'|stale placement inputs: [^\n]+'
 )

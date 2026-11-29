@@ -1171,3 +1171,14 @@ def test_placement_key_matches_the_real_checkout_and_its_current_publication():
     assert set(fingerprints) == {'all', 'v4'}
     assert set(fingerprints['v4']['engine_sources_sha256']) <= set(fingerprints['all']['engine_sources_sha256'])
     assert publications.inputs_key(fingerprints['all']) == publications.inputs_key(json.loads(json.dumps(fingerprints['all'])))
+
+
+def test_merge_installed_planners_are_unique_in_input_tests_and_match_programs_errors():
+    assert len(gate.MERGE_INSTALLED_PLANNERS) == len(set(gate.MERGE_INSTALLED_PLANNERS))
+    assert set(gate.MERGE_INSTALLED_PLANNERS) <= set(gate.INSTALLED_INPUT_TESTS)
+    assert not set(gate.MERGE_INSTALLED_PLANNERS).intersection(gate.FULL_TESTS)
+    for sample in (
+        'required installed PROGRAMS.json missing: /tmp/PROGRAMS.json',
+        'required installed PROGRAMS.json: /tmp/PROGRAMS.json',
+    ):
+        assert gate.PLACEMENT_INPUT_ERROR.search(sample) is not None

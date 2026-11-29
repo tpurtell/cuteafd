@@ -360,6 +360,23 @@ mod tests {
 
     #[test]
     fn refusals_and_extra_descriptors_close_every_received_fd() {
+        // Count /proc/self/fd in an isolated child process so sibling threads under
+        // `cargo test` cannot open or close descriptors concurrently.
+        const CHILD: &str = "CUTEAFD_ATTIC_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["attic::tests::refusals_and_extra_descriptors_close_every_received_fd", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated fd check failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (client, server) = pair();
         let client = Client::from_socket(client, KEY.into()).unwrap();
         let before = open_fds();
