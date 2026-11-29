@@ -17,7 +17,7 @@ import re
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4')
+SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -289,6 +289,9 @@ def requirements(repo, matrix, scope):
             programs = {'hy4f', 'dense_trellis_k6'} | ({'hy4f2'} if dual else set())
         elif family == 'hy4':
             programs = {'hy4', 'dense_trellis_k6'} | ({'hy42'} if dual else set())
+        elif family == 'ernie55_flash':
+            # Both HCA head geometries already share this target-only table.
+            programs = {'ernie55f', 'dense_trellis_k6'}
         elif family == 'muse_spark':
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
@@ -406,6 +409,11 @@ def check_inventory(root, role, wanted, symbols=None):
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
+                if entry['family'] == 'ernie55_flash':
+                    # This shared checker is needed only by the local
+                    # coordinator inventory, never the stdin-only Spark leg.
+                    require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
+                            'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
                 if entry['context_split']:
                     context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'

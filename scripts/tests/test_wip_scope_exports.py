@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -82,6 +83,8 @@ def test_release_all_scope_is_unchanged_by_wip_only_switches():
     spec.loader.exec_module(module)
     derived, _ = module.derive(ROOT, ROOT / module.DEFAULT_MATRIX, 'all', {})
     assert not any(key.endswith(('_V41_AOT', '_VISION_ATTENTION_AOT')) for key in derived)
+    assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'OFF'
+    assert 'ernie55f:' not in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES']
     # The release builder keeps both always on.
     release = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
     assert '-DCUTEAFD_ENABLE_V41_EXPERT_AOT=ON \\' in release
@@ -153,6 +156,52 @@ def test_vision_family_flags_enable_vision_only():
     assert all(flags[f'CUTEAFD_ENABLE_{flag}_AOT'] == 'OFF' for flag in V41_COORDINATOR + ('V41_EXPERT',))
 
 
+def test_ernie_target_scope_uses_only_backbone_codebooks(tmp_path):
+    model = tmp_path / 'ernie'
+    model.mkdir()
+    (model / 'config.json').write_text(json.dumps({'model_type': 'ernie5_5_moe',
+                                                  'quantization_config': {'quant_method': 'exl3', 'bits': 4}}))
+    target = 'model.layers.1.block_sparse_moe.experts.0.w1'
+    draft = 'model.mtp.layers.0.block_sparse_moe.experts.0.w1'
+    index = model / 'model.safetensors.index.json'
+    def write_index(codebook):
+        index.write_text(json.dumps({'weight_map': {f'{stem}.{marker}': 'weights.safetensors'
+                                                   for stem, markers in ((target, ('trellis', codebook)),
+                                                                         (draft, ('trellis', 'mcg')))
+                                                   for marker in markers}}))
+    write_index('mul1')
+    values = {'MODEL_ID': str(model), 'FAMILY': 'ernie55_flash', 'RTX_GPUS': '2', 'SPARK_COUNT': '0'}
+    family, local = aot.config_scopes(values)
+    assert family == 'ernie55_flash'
+    assert local == {'CUTEAFD_WIP_ERNIE55F_AOT': 'ON',
+                     'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': 'ernie55f:exl3-k45-mul1',
+                     'CUTEAFD_WIP_EXPERT_FAMILIES': '', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': '',
+                     'CUTEAFD_WIP_SPARK_TP_ROLES': ''}
+    _, spark = aot.config_scopes({**values, 'SPARK_COUNT': '8'})
+    assert spark['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'ernie55f:exl3-k45-mul1'
+    assert spark['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'ernie55f=8'
+    for role, flag in (('coordinator', 'ON'), ('expert', 'OFF')):
+        flags = cmake_flags(role, spark)
+        assert flags['CUTEAFD_ENABLE_ERNIE55F_AOT'] == flag
+        assert flags['CUTEAFD_ENABLE_V41_EXPERT_AOT'] == 'OFF'
+    assert cmake_flags('coordinator', {})['CUTEAFD_ENABLE_ERNIE55F_AOT'] == 'OFF'
+    write_index('mcg')
+    with pytest.raises(ValueError, match='MUL1 only'):
+        aot.config_scopes(values)
+    write_index('mul1')
+    (model / 'config.json').write_text(json.dumps({'model_type': 'ernie5_5_moe',
+                                                  'quantization_config': {'quant_method': 'exl3', 'bits': 5}}))
+    with pytest.raises(ValueError, match='K4 expert metadata'):
+        aot.config_scopes(values)
+
+
+def test_ernie_scope_seal_refuses_unrelated_programs(tmp_path):
+    manifest = tmp_path / 'PROGRAMS.json'
+    manifest.write_text(json.dumps({'programs': [{'family': 'glm'}]}))
+    with pytest.raises(ValueError, match='target-only ERNIE programs'):
+        aot.check_programs('ernie55_flash', manifest)
+
+
 @pytest.mark.parametrize('key', ['CUTEAFD_WIP_V41_AOT', 'CUTEAFD_WIP_VISION_ATTENTION_AOT'])
 def test_invalid_switch_values_are_refused(tmp_path, key):
     result = subprocess.run(['bash', str(ROOT / 'scripts/build/build-wip-artifacts.sh'), str(ROOT), 'expert', '121',
@@ -178,7 +227,7 @@ def test_wip_forwards_both_switches_to_both_legs_and_the_build_key():
     assert 'VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do' in wip
 
 
-def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON'):
+def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None):
     """build-wip-artifacts.sh's wip_native_key over SOURCE (environment held fixed)."""
     script = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
     start = script.index('wip_native_key() {')
@@ -191,6 +240,8 @@ def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON'
            'expert_families': families, 'bf16_families': bf16, 'spark_tp_roles': tp_roles,
            'coordinator_aot': 'ON', 'xgrammar': 'ON', 'v41_expert_aot': 'OFF', 'v41_coordinator_aot': 'OFF',
            'v41_nvfp4_aot': 'OFF', 'vision_attention_aot': 'OFF'}
+    if ernie55f is not None:
+        env['CUTEAFD_WIP_ERNIE55F_AOT'] = ernie55f
     command = ('set -euo pipefail\nsource "$source_dir/scripts/build/wip-native-store.sh"\n'
                'host_isas=(x86-64-v4)\n' + function + 'wip_native_key\n')
     result = subprocess.run(['bash', '-c', command],
@@ -248,6 +299,12 @@ def test_exporter_and_build_inputs_change_the_native_key(source_copy, tmp_path, 
 def test_native_key_binds_resolved_export_scope(source_copy, tmp_path, scope):
     # These are resolved shell variables, not CUTEAFD_WIP_* environment values.
     assert native_key(source_copy, tmp_path, **scope) != native_key(source_copy, tmp_path)
+
+
+def test_native_key_binds_ernie_candidate_only_when_on(source_copy, tmp_path):
+    baseline = native_key(source_copy, tmp_path)
+    assert native_key(source_copy, tmp_path, ernie55f='OFF') == baseline
+    assert native_key(source_copy, tmp_path, ernie55f='ON') != baseline
 
 
 def test_native_key_covers_every_rust_source_the_native_build_reads():

@@ -9,6 +9,13 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+The ERNIE 5.5 Flash E2 target-only AOT table is a candidate build scope, not a
+shipping/runtime option. It uses `CUTEAFD_WIP_ERNIE55F_AOT=ON` or
+`CUTEAFD_RELEASE_ERNIE55F_AOT=ON` (both default OFF; derived on an explicitly
+selected ERNIE build config/card). The native expert export scope is
+`ernie55f:exl3-k45-mul1`. Candidate builds require the corresponding staged
+source revision; this does not enable ERNIE serving or bundled drafting.
+
 ## Benchmark panel configuration
 
 Before any timed profile or sweep, the server runs one untimed, authenticated

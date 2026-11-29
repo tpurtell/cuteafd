@@ -31,7 +31,8 @@ DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3', muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
-                        inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4')
+                        inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
+                        ernie55_flash='ERNIE55F')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
@@ -412,6 +413,10 @@ def exl3_codebook_suffix(family, values):
     for name in tensor_names:
         if not isinstance(name, str) or not is_routed_tensor(name):
             continue
+        # ERNIE's bundled dSpark has its own routed weights. E2 scopes only
+        # the target backbone, never model.mtp.* or its codebook inventory.
+        if family == 'ernie55_flash' and not re.match(r'^model\.layers\.\d+\.block_sparse_moe\.experts\.\d+\.', name):
+            continue
         stem, sep, suffix = name.rpartition('.')
         if not sep:
             continue
@@ -614,6 +619,22 @@ def family_scopes(cards, config_reader):
             scopes.add('hy4:exl3-k45-mul1')
             if count:
                 counts.add(f"hy4={count}")
+        if family == 'ernie55_flash':
+            # The explicitly selected candidate uses the target-only E2 AOT
+            # table, not a dSpark build. E1's K4 MUL1 expert inventory lives in
+            # the standard two-tier K4/K5 package on both device roles.
+            config = checkpoint_config(values, default_model='') or {}
+            if (config_quant_format(config) != 'exl3'
+                    or config.get('quantization_config', {}).get('bits') != 4):
+                raise ValueError('ernie55_flash target AOT requires published EXL3 K4 expert metadata')
+            if exl3_codebook_suffix(family, values) != '-mul1':
+                raise ValueError('ernie55_flash target routed EXL3 checkpoints ship MUL1 only')
+            env['CUTEAFD_WIP_ERNIE55F_AOT'] = 'ON'
+            scopes.add('ernie55f:exl3-k45-mul1')
+            if count:
+                if not 1 <= count <= 8:
+                    raise ValueError(f'invalid Spark TP {count}')
+                counts.add(f"ernie55f={count}")
         # EXLR8 checkpoints retain family coordinator programs without expert packages.
         exlr8 = bool(values.get('EXLR8_MANIFEST'))
         if exlr8:
@@ -692,7 +713,10 @@ def config_family(values):
     model = values.get('MODEL_ID', DEFAULT_MODEL_ID)
     config = checkpoint_config(values)
     if config is not None:
-        detected = checkpoint_family.describe(config)[0]
+        # Build-scope recognition alone must not add ERNIE to the launcher's
+        # runtime dispatch table. The E3 target runtime is still pending.
+        detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
+                    else checkpoint_family.describe(config)[0])
         require_mapping(detected)
         if declared and declared != detected:
             raise ValueError(f'FAMILY={declared} does not match checkpoint family {detected}')
@@ -721,25 +745,60 @@ def config_scopes(values):
     return family, scopes
 
 
+def ernie55_target_manifest_ok(manifest):
+    """Seal only the qualified E2 coordinator inventory, including shared aliases.
+
+    The expected keys are the isolated target receipt's contract, independent
+    of the combined exporter (which can select an earlier family's name for a
+    shared dense geometry). Do not import CUDA or candidate fork code here.
+    """
+    target = [p for p in manifest.get('programs', []) if p.get('family') == 'ernie55f']
+    expected = {'mhc_pre', 'mhc_head', 'swa', 'pool', 'commit', 'phase_target', 'router', 'multimax'}
+    expected.update(f'hca{heads}' for heads in (64, 32))
+    expected.update(f'vha_{op}_{heads}_{dim}' for op in ('partial', 'apply')
+                    for heads in (64, 32) for dim in (512, 256))
+    expected.update(f'gate{width}' for width in (4096, 8192, 16384))
+    families = manifest.get('families', {})
+    dense = families.get('dense_trellis_k6', {})
+    required_shapes = {(4096, 1024, 1), (4096, 512, 1), (4096, 640, 1),
+                       (1024, 32768, 1), (1024, 16384, 1), (1024, 8192, 1), (1024, 4096, 1),
+                       (8192, 4096, 1), (4096, 4096, 2), (16384, 4096, 1),
+                       (4096, 2048, 1), (2048, 4096, 1), (1024, 4096, 2),
+                       (4096, 14336, 1), (14336, 4096, 1), (4096, 7168, 1), (7168, 4096, 2)}
+    dense_programs = {p.get('name') for p in manifest.get('programs', []) if p.get('family') == 'dense_trellis_k6'}
+    present = {(p.get('input_features'), p.get('output_features'), p.get('sharded_side'), p.get('bits', 6))
+               for p in dense.get('row_policies', []) if p.get('codebook') == 'mul1'
+               and all(f'dense_trellis_k6_{p.get(member)}' in dense_programs
+                       for member in ('native_program', 'native_input', 'output_program'))}
+    return (len(target) == len(expected) == 21
+            and {p.get('name') for p in target} == {f'ernie55f_{name}' for name in expected}
+            and families.get('ernie55f', {}).get('target_only') is True
+            and 'ernie55f' in dense.get('architectures', [])
+            and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
+
+
 def check_programs(family, path):
     require_mapping(family)
     switch = PROGRAM_SWITCHES.get(family)
     if switch is None:
         return  # V4.1 uses separate native manifests, not PROGRAMS.json.
     try:
-        programs = json.loads(Path(path).read_text()).get('programs')
+        manifest = json.loads(Path(path).read_text())
+        programs = manifest.get('programs')
     except (OSError, ValueError, AttributeError):
         programs = None
     if not isinstance(programs, list) or not programs:
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
+    if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
-    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values())) or None
+    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--check-programs', type=Path)
     parser.add_argument('--print-hf-home', action='store_true')

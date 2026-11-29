@@ -153,7 +153,9 @@ def test_target_manifest_matches_qualified_components():
 def test_expert_manifest_preserves_target_geometry():
     package = runpy.run_path(str(AOT / "package_exl3_aot.py"))
     root = Path(os.environ["CUTEAFD_ERNIE55_EXPERT_PACKAGE"])
-    manifest = package["verify"](root)
+    target_path = os.getenv("CUTEAFD_ERNIE55_TARGET_MANIFEST")
+    revision = json.loads(Path(target_path).read_text())["sparkinfer_revision"] if target_path else None
+    manifest = package["verify"](root, revision=revision)
     assert manifest["geometry"] == "ernie55f"
     assert manifest["codebook"] == "mul1"
     role = manifest["role"]

@@ -154,6 +154,35 @@ def test_selectors_and_explicit(fixture_repo):
         SCOPE.derive(repo, path, 'missing', {})
 
 
+def test_ernie_target_candidate_release_scope(fixture_repo):
+    repo, path = fixture_repo
+    ordinary, _ = SCOPE.derive(repo, path, 'all', {})
+    assert ordinary[P + 'ERNIE55F_AOT'] == 'OFF'
+    assert 'ernie55f:' not in ordinary[P + 'EXPERT_FAMILIES']
+    model = repo / 'ernie'
+    write_json(model / 'config.json', {'model_type': 'ernie5_5_moe',
+                                       'quantization_config': {'quant_method': 'exl3', 'bits': 4}})
+    stem = 'model.layers.1.block_sparse_moe.experts.0.w1'
+    write_json(model / 'model.safetensors.index.json', {'weight_map': {
+        f'{stem}.{suffix}': 'weights.safetensors' for suffix in ('trellis', 'mul1')}})
+    (repo / 'ernie.config').write_text(f'MODEL_ID={model}\nSPARK_COUNT=3\nRTX_GPUS=2\n')
+    write_json(path, {'entries': [{'name': 'ernie-target', 'family': 'ernie55_flash', 'config': 'ernie.config'}]})
+    target, _ = SCOPE.derive(repo, path, 'ernie-target', {})
+    assert target[P + 'ERNIE55F_AOT'] == 'ON'
+    assert all(v == 'OFF' for k, v in target.items() if k.endswith('_AOT') and k != P + 'ERNIE55F_AOT')
+    assert target[P + 'EXPERT_FAMILIES'] == 'ernie55f:exl3-k45-mul1'
+    assert target[P + 'GENERIC_SPARK_COUNTS'] == 'ernie55f=3'
+    wanted = SCOPE.requirements(repo, path, 'ernie-target')[0]
+    assert wanted['programs'] == ['dense_trellis_k6', 'ernie55f']
+    assert wanted['experts'] == wanted['spark_experts'] == ['ernie55f:exl3-k45-mul1']
+    assert wanted['spark_layouts'] == {'ernie55f:exl3-k45-mul1': [f'tp3-compact-rank{r}' for r in range(3)]}
+    assert wanted['dual'] is True
+    root = repo / 'test-release'
+    write_json(root / 'share/PROGRAMS.json', {'programs': [dict(family='dense_trellis_k6'), dict(family='ernie55f')]})
+    with pytest.raises(ValueError, match='target-only ERNIE programs'):
+        SCOPE.check_inventory(root, 'coordinator', [wanted], symbols=set())
+
+
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value))
