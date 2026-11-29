@@ -531,8 +531,8 @@ def main():
     parser.add_argument('--image')
     parser.add_argument('--root', type=Path)
     parser.add_argument('--requirements')
-    parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/cuteafd/builds/release-inventory',
-                        help='check-image: parent of the copied image inventory')
+    parser.add_argument('--scratch', type=Path,
+                        help="check-image: parent of the copied image inventory (the host's builds/release-inventory)")
     args = parser.parse_args()
     if args.action == 'default-matrix':
         print(DEFAULT_MATRIX)
@@ -560,6 +560,7 @@ def main():
             wanted = json.loads(args.requirements) if args.requirements else requirements(args.repo, matrix, args.scope)
             require(args.role is not None, '--role is required')
             if args.action == 'check-image':
+                require(args.scratch is not None, '--scratch is required')
                 check_image(args.image, args.role, wanted, args.scratch)
             else:
                 check_inventory(args.root, args.role, wanted)

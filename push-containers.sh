@@ -219,6 +219,7 @@ python3 "$repo_root/scripts/build/release-scope.py" check-image --role coordinat
   --scratch "$(cuteafd_cache_root)/builds/release-inventory"
 release_ssh "$spark_host" python3 - check-image --role expert \
   --image "$SPARK_EXPERT_DOCKER_INFERENCE" --requirements "$(printf '%q' "$release_scope_requirements")" \
+  --scratch "$(release_remote_cache_root)/builds/release-inventory" \
   <"$repo_root/scripts/build/release-scope.py"
 
 

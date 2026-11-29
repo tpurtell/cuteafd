@@ -399,6 +399,12 @@ release_configure_ssh_transport() {
   _release_ssh_transport_configured=1
 }
 
+# The canonical cache root on a Spark or build seed, single-quoted so that host's
+# shell expands it: the same <checkout>/peerswarm.state/caches layout as raptor's.
+release_remote_cache_root() {
+  printf '%s\n' '$HOME/Developer/cuteafd/peerswarm.state/caches'
+}
+
 release_ssh() {
   release_configure_ssh_transport
   # The guarded expansion is deliberate: on bash 4.2 an empty "${array[@]}" aborts
