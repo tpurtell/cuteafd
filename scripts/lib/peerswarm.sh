@@ -48,6 +48,9 @@ peerswarm_bin() {
   return 1
 }
 
+# Same resolution order as scripts/lib/cuteafd_paths.py cache_root: explicit
+# override, PeerSwarm's exported caches, the owning PeerSwarm repository's
+# peerswarm.state/caches when that repository lives under $HOME, else ~/.cache/cuteafd.
 cuteafd_cache_root() {
   if [[ -n "${CUTEAFD_CACHE_ROOT:-}" ]]; then
     printf '%s\n' "$CUTEAFD_CACHE_ROOT"
@@ -59,8 +62,8 @@ cuteafd_cache_root() {
   fi
   local root home_real
   root="$(peerswarm_repo_root)"
-  home_real="$(cd "${HOME:-/}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-}")"
-  if [[ -f "$root/peerswarm.toml" && ( -z "$home_real" || "$root" == "$home_real"/* || "$root" == "$home_real" ) ]]; then
+  home_real="$(cd "${HOME:-/}" 2>/dev/null && pwd -P)"
+  if [[ -f "$root/peerswarm.toml" && -n "$home_real" && "$root/" == "${home_real%/}/"* ]]; then
     printf '%s\n' "$root/peerswarm.state/caches"
     return 0
   fi

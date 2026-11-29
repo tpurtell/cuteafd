@@ -50,24 +50,6 @@ def repo_root() -> Path:
         cur = cur.parent
 
 
-def cache_root() -> Path:
-    for var in ('CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES'):
-        val = os.environ.get(var)
-        if val:
-            return Path(val).expanduser()
-    root = repo_root()
-    if (root / 'peerswarm.toml').is_file():
-        return root / 'peerswarm.state' / 'caches'
-    return Path.home() / '.cache' / 'cuteafd'
-
-
-def build_root() -> Path:
-    val = os.environ.get('CUTEAFD_BUILD_ROOT')
-    if val:
-        return Path(val).expanduser()
-    return cache_root() / 'builds'
-
-
 def peerswarm_bin() -> str:
     env_bin = os.environ.get('PEERSWARM_BIN')
     if env_bin and os.access(env_bin, os.X_OK):

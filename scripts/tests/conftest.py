@@ -24,6 +24,11 @@ LOCK_DIR_ATTRIBUTES = ("LOCK_DIR", "LOCKS_DIR", "LOCK_ROOT")
 # itself, without end. No script test needs a startup file, so none gets one.
 SHELL_STARTUP_VARIABLES = ("BASH_ENV", "ENV")
 
+# Explicit cache/build root overrides (an operator's, or the ones PeerSwarm jobs and
+# sessions export) point at the shared peerswarm.state tree; tests derive theirs from HOME.
+CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWARM_CACHES", "PEERSWARM_ROOT")
+SCRIPTS = Path(__file__).resolve().parents[1]
+
 
 def _is_real_lock_path(path) -> bool:
     """Whether `path` is a real hardware lock file or fair-queue entry."""
@@ -196,22 +201,48 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(scope="session", autouse=True)
 def no_live_cache(tmp_path_factory):
-    """One worker-private HOME for all script subprocesses and cache defaults."""
+    """One worker-private HOME for all script subprocesses and cache defaults.
+
+    Cache and build roots derive from HOME (scripts/lib/cuteafd_paths.py): the
+    checkout under test is outside the simulated HOME, so it never resolves into its
+    repository's shared peerswarm.state/caches, and a test that moves HOME moves
+    every derived path with it. The overrides PeerSwarm jobs and sessions export
+    would bypass that, so no test inherits them."""
     root = tmp_path_factory.mktemp("simulated-home")
     patch = pytest.MonkeyPatch()
     patch.setenv("HOME", str(root))
     patch.setenv("XDG_CACHE_HOME", str(root / ".cache"))
-    patch.setenv("CUTEAFD_CACHE_ROOT", str(root / ".cache/cuteafd"))
-    patch.setenv("CUTEAFD_BUILD_ROOT", str(root / "builds"))
-    patch.setenv("CUTEAFD_TEST_BUILD_ROOT", str(root / "builds"))
+    for name in CACHE_OVERRIDE_VARIABLES:
+        patch.delenv(name, raising=False)
+    patch.setenv("CUTEAFD_TEST_BUILD_ROOT", str(root / ".cache/cuteafd/builds"))
     from launcher_sandbox import SimCluster, seed_checkpoint_metadata
     patch.setenv("CUTEAFD_TEST_HOST", SimCluster().env()["CUTEAFD_TEST_HOST"])
     hub = root / ".cache/huggingface"
     seed_checkpoint_metadata(hub)
     patch.setenv("HF_HOME", str(hub))
     patch.setenv("HF_HUB_OFFLINE", "1")
+    _assert_private_cache_root(root)
     yield root
     patch.undo()
+
+
+def _assert_private_cache_root(home: Path) -> None:
+    """Both resolvers (Python and shell) must land in the simulated HOME."""
+    import importlib.util
+    import subprocess
+    spec = importlib.util.spec_from_file_location("cuteafd_paths_guard", SCRIPTS / "lib/cuteafd_paths.py")
+    cuteafd_paths = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cuteafd_paths)
+    expected = home.resolve() / ".cache/cuteafd"
+    helper = SCRIPTS / "lib/peerswarm.sh"
+    shell = subprocess.run(["bash", "-c", f'source "{helper}"; cuteafd_cache_root'],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    resolved = {"cuteafd_paths.cache_root": cuteafd_paths.cache_root(),
+                "cuteafd_paths.builds_root": cuteafd_paths.builds_root().parent,
+                "peerswarm.sh cuteafd_cache_root": Path(shell).resolve()}
+    escaped = {name: str(path) for name, path in resolved.items() if path != expected}
+    if escaped:
+        pytest.exit(f"script tests would use a shared cache root instead of {expected}: {escaped}", returncode=3)
 
 
 @pytest.fixture
