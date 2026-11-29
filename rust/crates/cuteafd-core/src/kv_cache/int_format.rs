@@ -1,0 +1,446 @@
+//! Integer KV record layouts, version 1: the frozen K1 binary format (sparkinfer
+//! `b12x/attention/_shared/kv_int_quant.py` at `b61817af`), specified and signed
+//! in `docs/architecture/kv-int-record-layout.md`.
+//!
+//! Every quantized component is split into groups of [`KV_INT_GROUP`] values,
+//! each stored as unsigned codes `q` in `0..=qmax` with an FP16 scale `s`
+//! (rounded up) and an unsigned zero point `zp` in the code domain, and read
+//! back as `(q - zp) * s`. Records are payload first, metadata last: every
+//! head's codes start 16 B aligned, metadata is naturally aligned, and the
+//! record is zero-padded to [`KV_INT_RECORD_ALIGN`].
+//!
+//! | Layout | Records | Choices |
+//! |---|---|---|
+//! | [`MlaIntKvLayout`] | 512 latent codes, RoPE (BF16, `i8`, or none), then scales, RoPE pair, zero points | `i8`/`i4` content x `bf16`/`i8`/NoPE RoPE |
+//! | [`GqaRowIntKvLayout`] | one row: K codes, V codes, K scales, V scales, K zero points, V zero points | `i8`, `i8:i4`, `i4` |
+//! | [`GqaPlaneIntKvLayout`] | separate K and V planes, each its codes, scales, zero points | `i8`, `i8:i4`, `i4` |
+//! | [`SwaIntKvLayout`] | the main cache's record kind, `i8` only | `i8` |
+//! | [`DraftIntKvLayout`] | uniform K and V planes | windowed `i8`; full-context `i8`, `i4` |
+//!
+//! These are definitions only, and no family can select them yet: they are not
+//! [`PhysicalKvLayout`](super::PhysicalKvLayout)s, they parse from no launch
+//! value and deserialize from nothing, [`KvPrecision`](super::KvPrecision) names
+//! no `i4` or split component, and every [`KvFormatSet`](super::KvFormatSet)
+//! resolver returns one of the existing layout types. Launching `i8`/`i4`
+//! therefore fails closed exactly as before (MiMo keeps its legacy `int8`,
+//! [`MimoKvLayout::Int8`](super::MimoKvLayout::Int8), which is a different
+//! record). A family gains one of these when its P3 lane wires the kernels and
+//! maps that family's launch value to it.
+use super::format::{KvFormatError, MLA_LATENT_DIMS, MLA_ROPE_DIMS};
+
+/// Version of every layout in this module (K1 `KV_INT_LAYOUT_VERSION`).
+pub const KV_INT_LAYOUT_VERSION: u32 = 1;
+/// Values sharing one scale and zero point.
+pub const KV_INT_GROUP: usize = 64;
+/// Every record, and every head's codes within it, starts at a multiple of this.
+pub const KV_INT_RECORD_ALIGN: usize = 16;
+/// Alignment of the MLA RoPE `i8` FP32 (scale, offset) pair.
+pub const KV_INT_ROPE_PAIR_ALIGN: usize = 8;
+/// Bytes of one FP16 group scale.
+const SCALE_BYTES: usize = 2;
+
+const fn align_up(value: usize, align: usize) -> usize { value.div_ceil(align) * align }
+
+const fn check_dims(dims: usize) {
+    assert!(dims > 0 && dims % KV_INT_GROUP == 0, "integer KV components are whole 64-value groups");
+}
+
+/// Code width of one quantized component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvIntCode {
+    /// `u8` codes `0..=255`, one `u8` zero point per group.
+    I8,
+    /// `u4` codes `0..=15`, two per byte (low nibble is the even element), and
+    /// `u4` zero points two per byte (low nibble is the even group).
+    I4,
+}
+
+impl KvIntCode {
+    pub const ALL: [Self; 2] = [Self::I8, Self::I4];
+
+    pub const fn label(self) -> &'static str {
+        match self { Self::I8 => "i8", Self::I4 => "i4" }
+    }
+
+    /// Largest code; the scale is `span / qmax` rounded up to FP16.
+    pub const fn qmax(self) -> u32 {
+        match self { Self::I8 => 255, Self::I4 => 15 }
+    }
+
+    /// Bytes of `dims` codes.
+    pub const fn payload_bytes(self, dims: usize) -> usize {
+        match self { Self::I8 => dims, Self::I4 => dims / 2 }
+    }
+
+    /// Bytes of `groups` zero points (an odd `i4` count leaves the last high nibble 0).
+    pub const fn zp_bytes(self, groups: usize) -> usize {
+        match self { Self::I8 => groups, Self::I4 => groups.div_ceil(2) }
+    }
+
+    /// One K or V plane of `kv_heads` heads of `head_dim` dims: every head's
+    /// codes, then every head's FP16 scales, then every head's zero points
+    /// (each head's own bytes, so per-head writers never share a byte), then
+    /// zero padding to 16 B. K1 `gqa_plane_layout`.
+    pub const fn plane(self, kv_heads: usize, head_dim: usize) -> GqaIntPlaneRecord {
+        assert!(kv_heads > 0, "a plane holds at least one KV head");
+        let section = GqaIntSection::new(self, kv_heads, head_dim, 0);
+        let unaligned_bytes = section.zps.end();
+        GqaIntPlaneRecord { kv_heads, section, unaligned_bytes, record_bytes: align_up(unaligned_bytes, KV_INT_RECORD_ALIGN) }
+    }
+}
+
+/// A field's bytes within one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvByteRange {
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+impl KvByteRange {
+    pub const fn end(self) -> usize { self.offset + self.bytes }
+}
+
+/// RoPE key storage of an integer MLA record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MlaIntRope {
+    /// 64 BF16 values.
+    Bf16,
+    /// 64 `u8` codes plus one FP32 scale and one FP32 offset: `q * scale + offset`.
+    I8,
+    /// No RoPE key (GLM Flash, ML4 NoPE owners).
+    NoPe,
+}
+
+impl MlaIntRope {
+    pub const fn dims(self) -> usize {
+        match self { Self::NoPe => 0, Self::Bf16 | Self::I8 => MLA_ROPE_DIMS }
+    }
+
+    const fn payload_bytes(self) -> usize {
+        match self { Self::Bf16 => 2 * MLA_ROPE_DIMS, Self::I8 => MLA_ROPE_DIMS, Self::NoPe => 0 }
+    }
+
+    /// The FP32 (scale, offset) pair.
+    const fn pair_bytes(self) -> usize {
+        match self { Self::I8 => 8, Self::Bf16 | Self::NoPe => 0 }
+    }
+}
+
+/// An integer MLA record: latent codes, RoPE payload, latent FP16 scales,
+/// RoPE FP32 pair (8 B aligned), latent zero points, zero padding to 16 B
+/// (version 1; K1 `mla_record_layout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MlaIntKvLayout {
+    pub content: KvIntCode,
+    pub rope: MlaIntRope,
+}
+
+/// Byte map of one [`MlaIntKvLayout`] record. Bytes outside every field are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MlaIntRecord {
+    pub latent_dims: usize,
+    pub rope_dims: usize,
+    pub groups: usize,
+    pub latent_payload: KvByteRange,
+    pub rope_payload: KvByteRange,
+    pub latent_scales: KvByteRange,
+    /// FP32 scale then FP32 offset; empty unless the RoPE key is `i8`.
+    pub rope_pair: KvByteRange,
+    pub latent_zps: KvByteRange,
+    /// End of the last field, before padding.
+    pub unaligned_bytes: usize,
+    pub record_bytes: usize,
+}
+
+impl MlaIntKvLayout {
+    pub const ALL: [Self; 6] = [
+        Self::new(KvIntCode::I8, MlaIntRope::Bf16), Self::new(KvIntCode::I8, MlaIntRope::I8),
+        Self::new(KvIntCode::I4, MlaIntRope::Bf16), Self::new(KvIntCode::I4, MlaIntRope::I8),
+        Self::new(KvIntCode::I8, MlaIntRope::NoPe), Self::new(KvIntCode::I4, MlaIntRope::NoPe),
+    ];
+
+    pub const fn new(content: KvIntCode, rope: MlaIntRope) -> Self { Self { content, rope } }
+
+    /// The record over `latent_dims` latent dims (a multiple of 64).
+    pub const fn record_for(self, latent_dims: usize) -> MlaIntRecord {
+        check_dims(latent_dims);
+        let groups = latent_dims / KV_INT_GROUP;
+        let latent_payload = KvByteRange { offset: 0, bytes: self.content.payload_bytes(latent_dims) };
+        let rope_payload = KvByteRange { offset: latent_payload.end(), bytes: self.rope.payload_bytes() };
+        let latent_scales = KvByteRange { offset: align_up(rope_payload.end(), SCALE_BYTES), bytes: SCALE_BYTES * groups };
+        let pair = self.rope.pair_bytes();
+        let rope_pair = KvByteRange {
+            offset: if pair > 0 { align_up(latent_scales.end(), KV_INT_ROPE_PAIR_ALIGN) } else { latent_scales.end() },
+            bytes: pair,
+        };
+        let latent_zps = KvByteRange { offset: rope_pair.end(), bytes: self.content.zp_bytes(groups) };
+        let unaligned_bytes = latent_zps.end();
+        MlaIntRecord {
+            latent_dims, rope_dims: self.rope.dims(), groups, latent_payload, rope_payload, latent_scales,
+            rope_pair, latent_zps, unaligned_bytes, record_bytes: align_up(unaligned_bytes, KV_INT_RECORD_ALIGN),
+        }
+    }
+
+    /// The shipping 512-latent record.
+    pub const fn record(self) -> MlaIntRecord { self.record_for(MLA_LATENT_DIMS) }
+
+    /// 512 + 64: `i8:bf16` 672, `i8:i8` 608, `i4:bf16` 416, `i4:i8` 352; NoPE `i8` 544, `i4` 288.
+    pub const fn record_bytes(self) -> usize { self.record().record_bytes }
+
+    /// The canonical K2 format string (`canonical_mla_kv_cache`): content, then
+    /// `:rope` unless the record has no RoPE key.
+    pub const fn label(self) -> &'static str {
+        match (self.content, self.rope) {
+            (KvIntCode::I8, MlaIntRope::Bf16) => "i8:bf16",
+            (KvIntCode::I8, MlaIntRope::I8) => "i8:i8",
+            (KvIntCode::I4, MlaIntRope::Bf16) => "i4:bf16",
+            (KvIntCode::I4, MlaIntRope::I8) => "i4:i8",
+            (KvIntCode::I8, MlaIntRope::NoPe) => "i8",
+            (KvIntCode::I4, MlaIntRope::NoPe) => "i4",
+        }
+    }
+
+    /// The symbol-safe K2 program tag (`mla_kv_cache_tag`): BF16 and absent RoPE
+    /// drop out, `i8` RoPE joins with `_`. Hy4 names its programs with it
+    /// (`hy4_mla_rank_norm_pack_{tag}`, as `bf16`/`fp8` today).
+    pub const fn program_tag(self) -> &'static str {
+        match (self.content, self.rope) {
+            (KvIntCode::I8, MlaIntRope::Bf16 | MlaIntRope::NoPe) => "i8",
+            (KvIntCode::I8, MlaIntRope::I8) => "i8_i8",
+            (KvIntCode::I4, MlaIntRope::Bf16 | MlaIntRope::NoPe) => "i4",
+            (KvIntCode::I4, MlaIntRope::I8) => "i4_i8",
+        }
+    }
+
+    /// Program-name suffix in the [`MlaKvLayout::program_suffix`](super::MlaKvLayout::program_suffix)
+    /// convention (`""` BF16, `"_fp8"` FP8): `_` + [`Self::program_tag`].
+    pub const fn program_suffix(self) -> &'static str {
+        match (self.content, self.rope) {
+            (KvIntCode::I8, MlaIntRope::Bf16 | MlaIntRope::NoPe) => "_i8",
+            (KvIntCode::I8, MlaIntRope::I8) => "_i8_i8",
+            (KvIntCode::I4, MlaIntRope::Bf16 | MlaIntRope::NoPe) => "_i4",
+            (KvIntCode::I4, MlaIntRope::I8) => "_i4_i8",
+        }
+    }
+}
+
+/// One component (K or V) of a GQA record or plane: every head's codes, every
+/// head's FP16 scales (`[heads, groups]`), every head's zero points (`[heads,
+/// zp_bytes_per_head]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GqaIntSection {
+    pub code: KvIntCode,
+    pub dims: usize,
+    pub groups_per_head: usize,
+    pub head_payload_bytes: usize,
+    pub zp_bytes_per_head: usize,
+    pub payload: KvByteRange,
+    pub scales: KvByteRange,
+    pub zps: KvByteRange,
+}
+
+impl GqaIntSection {
+    /// A lone section (a plane): codes from `payload_offset`, scales and zero points right after.
+    const fn new(code: KvIntCode, kv_heads: usize, dims: usize, payload_offset: usize) -> Self {
+        let s = Self::codes(code, kv_heads, dims, payload_offset);
+        let scales = KvByteRange { offset: align_up(s.payload.end(), SCALE_BYTES), bytes: s.scales.bytes };
+        let zps = KvByteRange { offset: scales.end(), bytes: s.zps.bytes };
+        Self { scales, zps, ..s }
+    }
+
+    /// Geometry and payload; scale and zero-point offsets are placed by the caller.
+    const fn codes(code: KvIntCode, kv_heads: usize, dims: usize, payload_offset: usize) -> Self {
+        check_dims(dims);
+        let groups_per_head = dims / KV_INT_GROUP;
+        let head_payload_bytes = code.payload_bytes(dims);
+        let zp_bytes_per_head = code.zp_bytes(groups_per_head);
+        Self {
+            code, dims, groups_per_head, head_payload_bytes, zp_bytes_per_head,
+            payload: KvByteRange { offset: payload_offset, bytes: kv_heads * head_payload_bytes },
+            scales: KvByteRange { offset: 0, bytes: kv_heads * groups_per_head * SCALE_BYTES },
+            zps: KvByteRange { offset: 0, bytes: kv_heads * zp_bytes_per_head },
+        }
+    }
+}
+
+/// Byte map of one [`GqaRowIntKvLayout`] record. Bytes outside every field are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GqaIntRowRecord {
+    pub kv_heads: usize,
+    pub k: GqaIntSection,
+    pub v: GqaIntSection,
+    pub unaligned_bytes: usize,
+    pub record_bytes: usize,
+}
+
+/// Byte map of one K or V plane record. Bytes outside every field are zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GqaIntPlaneRecord {
+    pub kv_heads: usize,
+    pub section: GqaIntSection,
+    pub unaligned_bytes: usize,
+    pub record_bytes: usize,
+}
+
+/// The curated GQA K:V integer choices (#2942).
+macro_rules! gqa_int_kv {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            I8,
+            /// `i8` keys, `i4` values.
+            I8I4,
+            I4,
+        }
+
+        impl $name {
+            pub const ALL: [Self; 3] = [Self::I8, Self::I8I4, Self::I4];
+
+            pub const fn k(self) -> KvIntCode {
+                match self { Self::I8 | Self::I8I4 => KvIntCode::I8, Self::I4 => KvIntCode::I4 }
+            }
+
+            pub const fn v(self) -> KvIntCode {
+                match self { Self::I8 => KvIntCode::I8, Self::I8I4 | Self::I4 => KvIntCode::I4 }
+            }
+
+            /// The K:V launch spelling: one code when K and V agree.
+            pub const fn label(self) -> &'static str {
+                match self { Self::I8 => "i8", Self::I8I4 => "i8:i4", Self::I4 => "i4" }
+            }
+
+            /// Symbol-safe tag (the K2 rule: `:` becomes `_`).
+            pub const fn program_tag(self) -> &'static str {
+                match self { Self::I8 => "i8", Self::I8I4 => "i8_i4", Self::I4 => "i4" }
+            }
+
+            /// Program-name suffix in the [`GqaRowKvLayout::program_suffix`](super::GqaRowKvLayout::program_suffix)
+            /// convention (`"_kv_fp8"`). No GQA integer program is exported yet: K3 names them.
+            pub const fn program_suffix(self) -> &'static str {
+                match self { Self::I8 => "_kv_i8", Self::I8I4 => "_kv_i8_i4", Self::I4 => "_kv_i4" }
+            }
+        }
+    };
+}
+
+gqa_int_kv!(
+    /// GQA records as one row per token: K codes of every head, V codes of every
+    /// head, K scales, V scales, K zero points, V zero points, zero padding to
+    /// 16 B (version 1; K1 `gqa_record_layout`). Rows of Qwen4, dense Qwen,
+    /// Muse, Inkling; K and V dims may differ (MiMo K 192, V 128).
+    GqaRowIntKvLayout
+);
+
+gqa_int_kv!(
+    /// GQA records as separate K and V planes, each one row per token laid out
+    /// by [`KvIntCode::plane`] (version 1; K1 `gqa_plane_layout`). Step-5's planes.
+    GqaPlaneIntKvLayout
+);
+
+impl GqaRowIntKvLayout {
+    /// One token's row of `kv_heads` heads with `k_dim` key and `v_dim` value dims.
+    pub const fn record(self, kv_heads: usize, k_dim: usize, v_dim: usize) -> GqaIntRowRecord {
+        assert!(kv_heads > 0, "a record holds at least one KV head");
+        let k = GqaIntSection::codes(self.k(), kv_heads, k_dim, 0);
+        let v = GqaIntSection::codes(self.v(), kv_heads, v_dim, k.payload.end());
+        let k_scales = KvByteRange { offset: align_up(v.payload.end(), SCALE_BYTES), bytes: k.scales.bytes };
+        let v_scales = KvByteRange { offset: align_up(k_scales.end(), SCALE_BYTES), bytes: v.scales.bytes };
+        let k_zps = KvByteRange { offset: v_scales.end(), bytes: k.zps.bytes };
+        let v_zps = KvByteRange { offset: k_zps.end(), bytes: v.zps.bytes };
+        let unaligned_bytes = v_zps.end();
+        GqaIntRowRecord {
+            kv_heads,
+            k: GqaIntSection { scales: k_scales, zps: k_zps, ..k },
+            v: GqaIntSection { scales: v_scales, zps: v_zps, ..v },
+            unaligned_bytes,
+            record_bytes: align_up(unaligned_bytes, KV_INT_RECORD_ALIGN),
+        }
+    }
+
+    /// 8 heads, K and V of `head_dim`: `i8` 1072/2144/3216/4288, `i4` 560/1104/1664/2208 (64..256).
+    pub const fn record_bytes(self, kv_heads: usize, k_dim: usize, v_dim: usize) -> usize {
+        self.record(kv_heads, k_dim, v_dim).record_bytes
+    }
+}
+
+impl GqaPlaneIntKvLayout {
+    /// The K plane of `kv_heads` heads of `head_dim` dims.
+    pub const fn k_plane(self, kv_heads: usize, head_dim: usize) -> GqaIntPlaneRecord { self.k().plane(kv_heads, head_dim) }
+
+    /// The V plane of `kv_heads` heads of `head_dim` dims.
+    pub const fn v_plane(self, kv_heads: usize, head_dim: usize) -> GqaIntPlaneRecord { self.v().plane(kv_heads, head_dim) }
+}
+
+/// A main-model sliding-window ring's integer layout (#2942: `bf16` or `i8`, no
+/// `i4`). Rings follow their attention kind: a GQA ring stores the main
+/// cache's `i8` record, Hy4-flash's MLA SWA-512 ring an `i8` latent with the
+/// main cache's RoPE storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwaIntKvLayout {
+    I8,
+}
+
+impl SwaIntKvLayout {
+    pub const ALL: [Self; 1] = [Self::I8];
+
+    pub const fn label(self) -> &'static str { match self { Self::I8 => "i8" } }
+
+    /// The ring as one row per token (Muse, Inkling, MiMo).
+    pub const fn row(self) -> GqaRowIntKvLayout { match self { Self::I8 => GqaRowIntKvLayout::I8 } }
+
+    /// The ring as K and V planes (Step-5).
+    pub const fn planes(self) -> GqaPlaneIntKvLayout { match self { Self::I8 => GqaPlaneIntKvLayout::I8 } }
+
+    /// The ring as MLA records whose RoPE key is stored as `rope` (Hy4-flash).
+    pub const fn mla(self, rope: MlaIntRope) -> MlaIntKvLayout {
+        match self { Self::I8 => MlaIntKvLayout::new(KvIntCode::I8, rope) }
+    }
+}
+
+/// Which drafter ring a [`DraftIntKvLayout`] stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftRing {
+    /// A sliding-window drafter ring: `bf16`, `fp8`, `i8`.
+    Windowed,
+    /// A full-context drafter ring: `bf16`, `fp8`, `i8`, `i4`.
+    FullContext,
+}
+
+/// A drafter ring's integer layout: uniform K and V planes ([`KvIntCode::plane`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftIntKvLayout {
+    I8,
+    /// Full-context rings only.
+    I4,
+}
+
+impl DraftIntKvLayout {
+    pub const ALL: [Self; 2] = [Self::I8, Self::I4];
+
+    /// The layout of `code` for `ring`; a windowed `i4` ring fails closed.
+    pub fn resolve(ring: DraftRing, code: KvIntCode) -> Result<Self, KvFormatError> {
+        match (ring, code) {
+            (_, KvIntCode::I8) => Ok(Self::I8),
+            (DraftRing::FullContext, KvIntCode::I4) => Ok(Self::I4),
+            (DraftRing::Windowed, KvIntCode::I4) => Err(KvFormatError::Unsupported {
+                cache: "windowed drafter", choice: code.label().into(), supported: "bf16, fp8, i8" }),
+        }
+    }
+
+    pub const fn code(self) -> KvIntCode { match self { Self::I8 => KvIntCode::I8, Self::I4 => KvIntCode::I4 } }
+
+    pub const fn label(self) -> &'static str { self.code().label() }
+
+    /// The K plane, and equally the V plane.
+    pub const fn plane(self, kv_heads: usize, head_dim: usize) -> GqaIntPlaneRecord { self.code().plane(kv_heads, head_dim) }
+
+    /// The drafter's planes as a K:V choice (both components `code`).
+    pub const fn planes(self) -> GqaPlaneIntKvLayout {
+        match self { Self::I8 => GqaPlaneIntKvLayout::I8, Self::I4 => GqaPlaneIntKvLayout::I4 }
+    }
+}
+
+#[cfg(test)]
+#[path = "int_format_tests.rs"]
+mod tests;

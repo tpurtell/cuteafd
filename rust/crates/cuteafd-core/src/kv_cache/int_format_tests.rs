@@ -1,0 +1,479 @@
+use super::*;
+use crate::kv_cache::format::{
+    GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatSet, KvPrecision, MimoKvLayout,
+    MlaKvFormat, MlaKvLayout, PhysicalKvLayout,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// K1's layouts and oracle records (`python/tools/kv_int_record_fixture.py` over sparkinfer b61817af).
+const FIXTURE: &str = include_str!("../../../../../scripts/fixtures/kv-int-records.json");
+/// The signed binary layout spec.
+const SPEC: &str = include_str!("../../../../../docs/architecture/kv-int-record-layout.md");
+/// SHA-256 of [`layout_table`], as the spec states it.
+const LAYOUT_TABLE_SHA256: &str = "068744544d0b837ccee82a9db2618b96b5f04ceddec0510d91167d0a04bc8ca1";
+const TABLE_BEGIN: &str = "<!-- kv-int-layout-table:begin -->\n";
+const TABLE_END: &str = "<!-- kv-int-layout-table:end -->";
+
+fn fixture() -> Value { serde_json::from_str(FIXTURE).unwrap() }
+
+fn code(label: &str) -> KvIntCode {
+    KvIntCode::ALL.into_iter().find(|c| c.label() == label).unwrap_or_else(|| panic!("code {label}"))
+}
+
+fn range(value: &Value) -> KvByteRange {
+    KvByteRange { offset: value[0].as_u64().unwrap() as usize, bytes: value[1].as_u64().unwrap() as usize }
+}
+
+fn n(value: &Value) -> usize { value.as_u64().unwrap() as usize }
+
+fn mla(content: &str, rope: &Value) -> MlaIntKvLayout {
+    let rope = match rope.as_str() { Some("bf16") => MlaIntRope::Bf16, Some("i8") => MlaIntRope::I8, None => MlaIntRope::NoPe,
+        other => panic!("rope {other:?}") };
+    MlaIntKvLayout::new(code(content), rope)
+}
+
+fn row(k: &str, v: &str) -> GqaRowIntKvLayout {
+    GqaRowIntKvLayout::ALL.into_iter().find(|l| l.k() == code(k) && l.v() == code(v)).unwrap()
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// IEEE binary16 to binary32 (exact).
+fn f16(bits: u16) -> f32 {
+    let (sign, exp, man) = (bits >> 15, u32::from((bits >> 10) & 0x1f), u32::from(bits & 0x3ff));
+    let magnitude = match exp {
+        0 => man as f32 * 2f32.powi(-24),
+        31 => if man == 0 { f32::INFINITY } else { f32::NAN },
+        _ => f32::from_bits(((exp + 112) << 23) | (man << 13)),
+    };
+    if sign == 1 { -magnitude } else { magnitude }
+}
+
+/// binary32 to BF16, round to nearest even (`cvt.rn.bf16.f32`; the records hold no NaN).
+fn bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 { u16::from_le_bytes([bytes[at], bytes[at + 1]]) }
+
+fn f32_at(bytes: &[u8], at: usize) -> f32 { f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
+
+/// The `index`th `code` value of a packed array starting at `base`.
+fn unpack(bytes: &[u8], base: usize, index: usize, code: KvIntCode) -> u32 {
+    match code {
+        KvIntCode::I8 => u32::from(bytes[base + index]),
+        KvIntCode::I4 => u32::from(bytes[base + index / 2] >> (4 * (index % 2)) & 0xf),
+    }
+}
+
+/// One head's (or the latent's) groups as little-endian BF16: `(q - zp) * s`.
+fn dequant(record: &[u8], code: KvIntCode, dims: usize, payload: usize, scales: usize, zps: usize, out: &mut Vec<u8>) {
+    for i in 0..dims {
+        let group = i / KV_INT_GROUP;
+        let q = unpack(record, payload, i, code) as f32;
+        let zp = unpack(record, zps, group, code) as f32;
+        out.extend(bf16((q - zp) * f16(u16_at(record, scales + 2 * group))).to_le_bytes());
+    }
+}
+
+/// Every byte outside `fields` (alignment gaps and tail padding) is zero.
+fn assert_zero_outside(record: &[u8], fields: &[KvByteRange], what: &str) {
+    for (at, &byte) in record.iter().enumerate() {
+        if !fields.iter().any(|f| (f.offset..f.end()).contains(&at)) {
+            assert_eq!(byte, 0, "{what}: byte {at} is outside every field but nonzero");
+        }
+    }
+}
+
+fn mla_fields(r: &MlaIntRecord) -> [KvByteRange; 5] {
+    [r.latent_payload, r.rope_payload, r.latent_scales, r.rope_pair, r.latent_zps]
+}
+
+fn section_fields(s: &GqaIntSection) -> [KvByteRange; 3] { [s.payload, s.scales, s.zps] }
+
+/// Fields in order, disjoint, inside the record; codes 16 B aligned per head.
+fn assert_ordered(fields: &[KvByteRange], unaligned: usize, record: usize, what: &str) {
+    let mut end = 0;
+    for field in fields {
+        assert!(field.offset >= end, "{what}: {field:?} overlaps the previous field");
+        end = field.end();
+    }
+    assert_eq!(end, unaligned, "{what}");
+    assert!(record >= unaligned && record - unaligned < KV_INT_RECORD_ALIGN && record % KV_INT_RECORD_ALIGN == 0, "{what}");
+}
+
+fn assert_section_aligned(s: &GqaIntSection, heads: usize, what: &str) {
+    for head in 0..heads {
+        assert_eq!((s.payload.offset + head * s.head_payload_bytes) % KV_INT_RECORD_ALIGN, 0, "{what} head {head}");
+    }
+    assert_eq!(s.scales.offset % 2, 0, "{what}");
+}
+
+#[test]
+fn records_keep_the_k1_freeze_sizes() {
+    // K1 `mla_record_layout` docstring and plan v2.4 §1: unpadded -> padded.
+    let mla = |c, r| MlaIntKvLayout::new(c, r).record();
+    use {KvIntCode::*, MlaIntRope as R};
+    for (layout, unaligned, padded) in [(mla(I8, R::Bf16), 664, 672), (mla(I8, R::I8), 608, 608),
+        (mla(I4, R::Bf16), 404, 416), (mla(I4, R::I8), 348, 352), (mla(I8, R::NoPe), 536, 544), (mla(I4, R::NoPe), 276, 288)] {
+        assert_eq!((layout.unaligned_bytes, layout.record_bytes), (unaligned, padded), "{layout:?}");
+    }
+    // i8:bf16 field by field: 512 codes, 64 BF16 RoPE, 8 FP16 scales, 8 zero points, 8 B pad.
+    let r = mla(I8, R::Bf16);
+    assert_eq!(mla_fields(&r).map(|f| (f.offset, f.bytes)), [(0, 512), (512, 128), (640, 16), (656, 0), (656, 8)]);
+    // i4:i8: 256 B of nibbles, 64 RoPE codes, scales, the FP32 pair at 336, 4 B of zero-point nibbles.
+    assert_eq!(mla_fields(&mla(I4, R::I8)).map(|f| (f.offset, f.bytes)), [(0, 256), (256, 64), (320, 16), (336, 8), (344, 4)]);
+    // GQA rows, 8 KV heads, K and V of one head dim (review #13).
+    for (dim, i8_bytes, i4_bytes) in [(64, 1072, 560), (128, 2144, 1104), (192, 3216, 1664), (256, 4288, 2208)] {
+        assert_eq!(GqaRowIntKvLayout::I8.record_bytes(8, dim, dim), i8_bytes, "D={dim}");
+        assert_eq!(GqaRowIntKvLayout::I4.record_bytes(8, dim, dim), i4_bytes, "D={dim}");
+    }
+    // Plan v2.4 §1: per-head metadata of D=64 i8 is 64 + 3 B, of D=192 i8 is 192 + 9 B.
+    for (dim, meta) in [(64, 3), (192, 9)] {
+        let k = GqaRowIntKvLayout::I8.record(1, dim, dim).k;
+        assert_eq!(k.head_payload_bytes + k.groups_per_head * 2 + k.zp_bytes_per_head, dim + meta);
+    }
+    // i8:i4 at D=128: K 1024 + V 512 codes, 32 + 32 B scales, 16 + 8 B zero points -> 1624 -> 1632.
+    let split = GqaRowIntKvLayout::I8I4.record(8, 128, 128);
+    assert_eq!((split.unaligned_bytes, split.record_bytes), (1624, 1632));
+    assert_eq!((split.v.payload, split.v.zps), (KvByteRange { offset: 1024, bytes: 512 }, KvByteRange { offset: 1616, bytes: 8 }));
+    // Planes (Step-5, drafter rings), 8 heads x 128: i8 1024 + 32 + 16 -> 1072; i4 512 + 32 + 8 -> 560.
+    assert_eq!((KvIntCode::I8.plane(8, 128).record_bytes, KvIntCode::I4.plane(8, 128).record_bytes), (1072, 560));
+    // An odd group count packs a lone i4 zero point per head: D=192 has 3 groups, 2 bytes per head.
+    assert_eq!(KvIntCode::I4.plane(4, 192).section.zps, KvByteRange { offset: 384 + 24, bytes: 8 });
+}
+
+#[test]
+fn layouts_match_the_k1_layout_functions() {
+    let data = fixture();
+    assert_eq!(data["layout_version"].as_u64(), Some(u64::from(KV_INT_LAYOUT_VERSION)));
+    let mla_rows = data["mla_layouts"].as_array().unwrap();
+    assert_eq!(mla_rows.len(), 7 * MlaIntKvLayout::ALL.len());
+    for want in mla_rows {
+        let got = mla(want["content"].as_str().unwrap(), &want["rope"]).record_for(n(&want["latent_dim"]));
+        let what = format!("{want}");
+        assert_eq!(got.rope_dims, n(&want["rope_dim"]), "{what}");
+        assert_eq!(mla_fields(&got), ["latent_payload", "rope_payload", "latent_scales", "rope_meta", "latent_zps"]
+            .map(|key| range(&want[key])), "{what}");
+        assert_eq!((got.unaligned_bytes, got.record_bytes), (n(&want["unaligned_bytes"]), n(&want["record_bytes"])), "{what}");
+    }
+    let section = |got: &GqaIntSection, want: &Value, what: &str| {
+        assert_eq!((got.code, got.dims, got.groups_per_head, got.head_payload_bytes, got.zp_bytes_per_head),
+            (code(want["fmt"].as_str().unwrap()), n(&want["dim"]), n(&want["groups_per_head"]),
+                n(&want["head_payload_bytes"]), n(&want["zp_bytes_per_head"])), "{what}");
+        assert_eq!(section_fields(got), ["payload", "scales", "zps"].map(|key| range(&want[key])), "{what}");
+    };
+    let rows = data["gqa_row_layouts"].as_array().unwrap();
+    assert_eq!(rows.len(), 5 * 5 * GqaRowIntKvLayout::ALL.len());
+    for want in rows {
+        let what = format!("{want}");
+        let got = row(want["k"]["fmt"].as_str().unwrap(), want["v"]["fmt"].as_str().unwrap())
+            .record(n(&want["kv_heads"]), n(&want["k"]["dim"]), n(&want["v"]["dim"]));
+        section(&got.k, &want["k"], &what);
+        section(&got.v, &want["v"], &what);
+        assert_eq!((got.unaligned_bytes, got.record_bytes), (n(&want["unaligned_bytes"]), n(&want["record_bytes"])), "{what}");
+    }
+    let planes = data["gqa_plane_layouts"].as_array().unwrap();
+    assert_eq!(planes.len(), 5 * 4 * KvIntCode::ALL.len());
+    for want in planes {
+        let what = format!("{want}");
+        let got = code(want["fmt"].as_str().unwrap()).plane(n(&want["kv_heads"]), n(&want["dim"]));
+        section(&got.section, want, &what);
+        assert_eq!((got.unaligned_bytes, got.record_bytes), (n(&want["unaligned_bytes"]), n(&want["record_bytes"])), "{what}");
+    }
+}
+
+#[test]
+fn rust_decoder_reproduces_the_k1_oracle_records() {
+    let data = fixture();
+    let tokens = |want: &Value, bytes: usize| {
+        let records = hex(want["records"].as_str().unwrap());
+        assert_eq!(records.len(), n(&want["tokens"]) * bytes, "{}", want["records"].as_str().unwrap().len());
+        records
+    };
+    let mla_sets = data["mla_records"].as_array().unwrap();
+    assert_eq!(mla_sets.len(), MlaIntKvLayout::ALL.len());
+    for want in mla_sets {
+        let layout = mla(want["content"].as_str().unwrap(), &want["rope"]);
+        let r = layout.record_for(n(&want["latent_dim"]));
+        let (mut latent, mut rope) = (Vec::new(), Vec::new());
+        for record in tokens(want, r.record_bytes).chunks(r.record_bytes) {
+            assert_zero_outside(record, &mla_fields(&r), layout.label());
+            dequant(record, layout.content, r.latent_dims, r.latent_payload.offset, r.latent_scales.offset,
+                r.latent_zps.offset, &mut latent);
+            match layout.rope {
+                MlaIntRope::Bf16 => rope.extend_from_slice(&record[r.rope_payload.offset..r.rope_payload.end()]),
+                MlaIntRope::I8 => {
+                    let (scale, offset) = (f32_at(record, r.rope_pair.offset), f32_at(record, r.rope_pair.offset + 4));
+                    for &q in &record[r.rope_payload.offset..r.rope_payload.end()] {
+                        rope.extend(bf16(f32::from(q).mul_add(scale, offset)).to_le_bytes());
+                    }
+                }
+                MlaIntRope::NoPe => {}
+            }
+        }
+        assert_eq!(sha256_hex(&latent), want["latent_sha256"].as_str().unwrap(), "{} latent", layout.label());
+        assert_eq!(want["rope_sha256"].as_str().map(str::to_owned), (layout.rope != MlaIntRope::NoPe).then(|| sha256_hex(&rope)),
+            "{} RoPE", layout.label());
+    }
+    let heads = |out: &mut Vec<u8>, record: &[u8], s: &GqaIntSection, kv_heads: usize| {
+        for head in 0..kv_heads {
+            dequant(record, s.code, s.dims, s.payload.offset + head * s.head_payload_bytes,
+                s.scales.offset + head * s.groups_per_head * 2, s.zps.offset + head * s.zp_bytes_per_head, out);
+        }
+    };
+    let row_sets = data["gqa_row_records"].as_array().unwrap();
+    assert_eq!(row_sets.len(), 5 * GqaRowIntKvLayout::ALL.len());
+    for want in row_sets {
+        let layout = row(want["k_fmt"].as_str().unwrap(), want["v_fmt"].as_str().unwrap());
+        let kv_heads = n(&want["kv_heads"]);
+        let r = layout.record(kv_heads, n(&want["k_dim"]), n(&want["v_dim"]));
+        let what = format!("{} {kv_heads} x {}/{}", layout.label(), r.k.dims, r.v.dims);
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        for record in tokens(want, r.record_bytes).chunks(r.record_bytes) {
+            assert_zero_outside(record, &[section_fields(&r.k), section_fields(&r.v)].concat(), &what);
+            heads(&mut k, record, &r.k, kv_heads);
+            heads(&mut v, record, &r.v, kv_heads);
+        }
+        assert_eq!(sha256_hex(&k), want["k_sha256"].as_str().unwrap(), "{what} K");
+        assert_eq!(sha256_hex(&v), want["v_sha256"].as_str().unwrap(), "{what} V");
+    }
+    let plane_sets = data["gqa_plane_records"].as_array().unwrap();
+    assert_eq!(plane_sets.len(), 4 * KvIntCode::ALL.len());
+    for want in plane_sets {
+        let kv_heads = n(&want["kv_heads"]);
+        let p = code(want["fmt"].as_str().unwrap()).plane(kv_heads, n(&want["dim"]));
+        let what = format!("{} plane {kv_heads} x {}", p.section.code.label(), p.section.dims);
+        let mut values = Vec::new();
+        for record in tokens(want, p.record_bytes).chunks(p.record_bytes) {
+            assert_zero_outside(record, &section_fields(&p.section), &what);
+            heads(&mut values, record, &p.section, kv_heads);
+        }
+        assert_eq!(sha256_hex(&values), want["values_sha256"].as_str().unwrap(), "{what}");
+    }
+}
+
+#[test]
+fn every_field_is_ordered_disjoint_and_aligned() {
+    for layout in MlaIntKvLayout::ALL {
+        for latent in (64..=1024).step_by(64) {
+            let r = layout.record_for(latent);
+            assert_ordered(&mla_fields(&r), r.unaligned_bytes, r.record_bytes, layout.label());
+            assert_eq!((r.latent_payload.offset % 16, r.rope_payload.offset % 16, r.latent_scales.offset % 2),
+                (0, 0, 0), "{} {latent}", layout.label());
+            assert!(r.rope_pair.bytes == 0 || r.rope_pair.offset % KV_INT_ROPE_PAIR_ALIGN == 0, "{} {latent}", layout.label());
+        }
+    }
+    for kv_heads in 1..=16 {
+        for k_dim in [64, 128, 192, 256] {
+            for v_dim in [64, 128, 192, 256] {
+                for layout in GqaRowIntKvLayout::ALL {
+                    let r = layout.record(kv_heads, k_dim, v_dim);
+                    let what = format!("{} {kv_heads} x {k_dim}/{v_dim}", layout.label());
+                    let fields = [r.k.payload, r.v.payload, r.k.scales, r.v.scales, r.k.zps, r.v.zps];
+                    assert_ordered(&fields, r.unaligned_bytes, r.record_bytes, &what);
+                    assert_section_aligned(&r.k, kv_heads, &what);
+                    assert_section_aligned(&r.v, kv_heads, &what);
+                }
+            }
+            for code in KvIntCode::ALL {
+                let p = code.plane(kv_heads, k_dim);
+                assert_ordered(&section_fields(&p.section), p.unaligned_bytes, p.record_bytes, code.label());
+                assert_section_aligned(&p.section, kv_heads, code.label());
+            }
+        }
+    }
+}
+
+#[test]
+fn names_follow_the_k2_canonical_forms() {
+    // K2 R2 (kv-mla-k2-fork 5429e3c2) `canonical_mla_kv_cache` / `mla_kv_cache_tag`.
+    let names: Vec<_> = MlaIntKvLayout::ALL.iter().map(|l| (l.label(), l.program_tag(), l.program_suffix())).collect();
+    assert_eq!(names, [("i8:bf16", "i8", "_i8"), ("i8:i8", "i8_i8", "_i8_i8"), ("i4:bf16", "i4", "_i4"),
+        ("i4:i8", "i4_i8", "_i4_i8"), ("i8", "i8", "_i8"), ("i4", "i4", "_i4")]);
+    for l in MlaIntKvLayout::ALL {
+        assert_eq!(l.program_suffix(), format!("_{}", l.program_tag()));
+        assert_eq!(l.program_tag(), match l.label().split_once(':') {
+            Some((content, "bf16")) => content.to_owned(),
+            Some((content, rope)) => format!("{content}_{rope}"),
+            None => l.label().to_owned(),
+        });
+        assert_ne!(l.program_suffix(), MlaKvLayout::Fp8.program_suffix());
+    }
+    for (row, plane) in GqaRowIntKvLayout::ALL.into_iter().zip(GqaPlaneIntKvLayout::ALL) {
+        assert_eq!((row.k(), row.v(), row.label(), row.program_tag(), row.program_suffix()),
+            (plane.k(), plane.v(), plane.label(), plane.program_tag(), plane.program_suffix()));
+        assert_eq!(row.program_tag(), row.label().replace(':', "_"));
+        assert_eq!(row.program_suffix(), format!("_kv_{}", row.program_tag()));
+        assert_ne!(row.program_suffix(), GqaRowKvLayout::Fp8.program_suffix());
+    }
+}
+
+#[test]
+fn value_sets_follow_2942() {
+    // Main-model SWA: i8 only, stored as the main cache's record kind.
+    assert_eq!(SwaIntKvLayout::ALL.map(|l| (l.row(), l.planes(), l.mla(MlaIntRope::Bf16))),
+        [(GqaRowIntKvLayout::I8, GqaPlaneIntKvLayout::I8, MlaIntKvLayout::new(KvIntCode::I8, MlaIntRope::Bf16))]);
+    // Drafters: windowed rings refuse i4, full-context rings take both.
+    assert_eq!(DraftIntKvLayout::resolve(DraftRing::Windowed, KvIntCode::I8), Ok(DraftIntKvLayout::I8));
+    assert!(matches!(DraftIntKvLayout::resolve(DraftRing::Windowed, KvIntCode::I4),
+        Err(KvFormatError::Unsupported { cache: "windowed drafter", .. })));
+    for code in KvIntCode::ALL {
+        let layout = DraftIntKvLayout::resolve(DraftRing::FullContext, code).unwrap();
+        assert_eq!((layout.code(), layout.label(), layout.plane(8, 128)), (code, code.label(), code.plane(8, 128)));
+        assert_eq!((layout.planes().k(), layout.planes().v()), (code, code));
+    }
+    assert_eq!(GqaPlaneIntKvLayout::I8I4.v_plane(4, 192), KvIntCode::I4.plane(4, 192));
+}
+
+#[test]
+fn no_family_resolves_an_integer_layout() {
+    // Every spelling of the new layouts is refused by every existing layout kind, except
+    // MiMo's legacy int8 if a spelling coincides with it.
+    let spellings = MlaIntKvLayout::ALL.map(MlaIntKvLayout::label).into_iter()
+        .chain(GqaRowIntKvLayout::ALL.map(GqaRowIntKvLayout::label))
+        .chain(DraftIntKvLayout::ALL.map(DraftIntKvLayout::label))
+        .chain(SwaIntKvLayout::ALL.map(SwaIntKvLayout::label));
+    for label in spellings {
+        let mimo_legacy = label == MimoKvLayout::Int8.label();
+        let json = format!("\"{label}\"");
+        assert!(label.parse::<MlaKvLayout>().is_err() && serde_json::from_str::<MlaKvLayout>(&json).is_err(), "{label}");
+        assert!(label.parse::<GqaRowKvLayout>().is_err() && serde_json::from_str::<GqaRowKvLayout>(&json).is_err(), "{label}");
+        assert!(label.parse::<GqaPlaneKvLayout>().is_err() && serde_json::from_str::<GqaPlaneKvLayout>(&json).is_err(), "{label}");
+        assert!(label.parse::<GqaPagePlaneKvLayout>().is_err(), "{label}");
+        assert_eq!(label.parse::<MimoKvLayout>().is_ok(), mimo_legacy, "{label}");
+        if let Ok(precision) = label.parse::<KvPrecision>() {
+            assert!(mimo_legacy && precision == KvPrecision::Int8, "{label}");
+        }
+    }
+    // Every precision a launch value can name, through every resolver a family uses: only
+    // the existing layouts come back, and MiMo is the only cache storing an integer.
+    for precision in KvPrecision::ALL {
+        let set = KvFormatSet { main: Some(precision), swa: Some(precision), draft: Some(precision) };
+        let integer = precision == KvPrecision::Int8;
+        assert_eq!(set.mla(MlaKvLayout::Fp8).is_err(), integer, "{precision}");
+        assert_eq!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err(), integer, "{precision}");
+        assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
+        assert_eq!(set.draft(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
+        assert_eq!(set.mimo_swa(MimoKvLayout::Fp8).map(PhysicalKvLayout::format), Ok(GqaKvFormat::uniform(precision)));
+        assert!(GqaPagePlaneKvLayout::resolve(GqaKvFormat::uniform(precision)).is_ok() == (precision == KvPrecision::Fp8));
+        for rope in KvPrecision::ALL.into_iter().filter(|&r| r != KvPrecision::Bf16) {
+            assert!(MlaKvLayout::resolve(MlaKvFormat { content: precision, rope }).is_err());
+        }
+    }
+}
+
+/// Byte-map cell: `offset +bytes`.
+fn cell(r: KvByteRange) -> String { format!("{} +{}", r.offset, r.bytes) }
+
+fn codes_encoding(code: KvIntCode, shape: &str) -> String {
+    match code {
+        KvIntCode::I8 => format!("{shape} u8"),
+        KvIntCode::I4 => format!("{shape} u4, two per byte, low nibble = even element"),
+    }
+}
+
+fn zps_encoding(code: KvIntCode, shape: &str) -> String {
+    match code {
+        KvIntCode::I8 => format!("{shape} u8"),
+        KvIntCode::I4 => format!("{shape} u4, two per byte, low nibble = even group, odd tail high nibble 0"),
+    }
+}
+
+/// The canonical layout table the spec embeds and signs: byte maps of every shipping
+/// geometry (MLA 512 latent; GQA 8 KV heads at D = 64..256 and MiMo's K 192 / V 128).
+fn layout_table() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    out.push_str("### MLA records (512 latent dims, 8 groups)\n");
+    for layout in MlaIntKvLayout::ALL {
+        let r = layout.record();
+        let rope = match layout.rope {
+            MlaIntRope::Bf16 => " + 64 BF16 RoPE",
+            MlaIntRope::I8 => " + 64 i8 RoPE",
+            MlaIntRope::NoPe => ", NoPE",
+        };
+        writeln!(out, "\n#### MLA `{}`{rope}: {} B, program tag `{}`\n", layout.label(), r.record_bytes, layout.program_tag()).unwrap();
+        out.push_str("| Offset | Bytes | Field | Encoding |\n|---:|---:|---|---|\n");
+        let fields = [
+            (r.latent_payload, "latent codes", codes_encoding(layout.content, "[512]")),
+            (r.rope_payload, "RoPE key", match layout.rope {
+                MlaIntRope::Bf16 => "[64] BF16".into(), _ => "[64] u8".into() }),
+            (r.latent_scales, "latent scales", "[8] FP16".into()),
+            (r.rope_pair, "RoPE scale, offset", "FP32, FP32".into()),
+            (r.latent_zps, "latent zero points", zps_encoding(layout.content, "[8]")),
+        ];
+        let mut end = 0;
+        for (field, name, encoding) in fields.into_iter().filter(|(f, ..)| f.bytes > 0) {
+            if field.offset > end {
+                writeln!(out, "| {end} | {} | gap | zero |", field.offset - end).unwrap();
+            }
+            writeln!(out, "| {} | {} | {name} | {encoding} |", field.offset, field.bytes).unwrap();
+            end = field.end();
+        }
+        if r.record_bytes > end {
+            writeln!(out, "| {end} | {} | padding | zero |", r.record_bytes - end).unwrap();
+        }
+    }
+    let row_dims = [(64, 64), (128, 128), (192, 192), (256, 256), (192, 128)];
+    out.push_str("\n### GQA row records (8 KV heads; each cell is `offset +bytes`)\n");
+    for layout in GqaRowIntKvLayout::ALL {
+        writeln!(out, "\n#### GQA row `{}`: program tag `{}`\n", layout.label(), layout.program_tag()).unwrap();
+        out.push_str("| Field | Encoding | D 64 | D 128 | D 192 | D 256 | K 192 / V 128 |\n|---|---|---|---|---|---|---|\n");
+        let records = row_dims.map(|(k, v)| layout.record(8, k, v));
+        let fields: [(&str, String, fn(&GqaIntRowRecord) -> KvByteRange); 6] = [
+            ("K codes", codes_encoding(layout.k(), "[H, Dk]"), |r| r.k.payload),
+            ("V codes", codes_encoding(layout.v(), "[H, Dv]"), |r| r.v.payload),
+            ("K scales", "[H, Dk/64] FP16".into(), |r| r.k.scales),
+            ("V scales", "[H, Dv/64] FP16".into(), |r| r.v.scales),
+            ("K zero points", zps_encoding(layout.k(), "[H, Dk/64]"), |r| r.k.zps),
+            ("V zero points", zps_encoding(layout.v(), "[H, Dv/64]"), |r| r.v.zps),
+        ];
+        for (name, encoding, get) in fields {
+            writeln!(out, "| {name} | {encoding} | {} |", records.iter().map(|r| cell(get(r))).collect::<Vec<_>>().join(" | ")).unwrap();
+        }
+        writeln!(out, "| padding | zero | {} |", records.iter()
+            .map(|r| cell(KvByteRange { offset: r.unaligned_bytes, bytes: r.record_bytes - r.unaligned_bytes }))
+            .collect::<Vec<_>>().join(" | ")).unwrap();
+        writeln!(out, "| record | | {} |", records.map(|r| r.record_bytes.to_string()).join(" | ")).unwrap();
+    }
+    out.push_str("\n### GQA plane records (one K or V plane, 8 KV heads; each cell is `offset +bytes`)\n");
+    for code in KvIntCode::ALL {
+        writeln!(out, "\n#### GQA plane `{}`\n", code.label()).unwrap();
+        out.push_str("| Field | Encoding | D 64 | D 128 | D 192 | D 256 |\n|---|---|---|---|---|---|\n");
+        let planes = [64, 128, 192, 256].map(|d| code.plane(8, d));
+        let fields: [(&str, String, fn(&GqaIntPlaneRecord) -> KvByteRange); 3] = [
+            ("codes", codes_encoding(code, "[H, D]"), |p| p.section.payload),
+            ("scales", "[H, D/64] FP16".into(), |p| p.section.scales),
+            ("zero points", zps_encoding(code, "[H, D/64]"), |p| p.section.zps),
+        ];
+        for (name, encoding, get) in fields {
+            writeln!(out, "| {name} | {encoding} | {} |", planes.iter().map(|p| cell(get(p))).collect::<Vec<_>>().join(" | ")).unwrap();
+        }
+        writeln!(out, "| padding | zero | {} |", planes.iter()
+            .map(|p| cell(KvByteRange { offset: p.unaligned_bytes, bytes: p.record_bytes - p.unaligned_bytes }))
+            .collect::<Vec<_>>().join(" | ")).unwrap();
+        writeln!(out, "| record | | {} |", planes.map(|p| p.record_bytes.to_string()).join(" | ")).unwrap();
+    }
+    out
+}
+
+#[test]
+fn signed_layout_spec_matches_the_rust_layouts() {
+    let table = layout_table();
+    let digest = sha256_hex(table.as_bytes());
+    let begin = SPEC.find(TABLE_BEGIN).expect("spec marks its layout table") + TABLE_BEGIN.len();
+    let end = SPEC.find(TABLE_END).expect("spec closes its layout table");
+    assert_eq!(&SPEC[begin..end], table, "regenerate the spec's table from layout_table()");
+    let stated = SPEC.lines().find_map(|line| line.strip_prefix("Layout table SHA-256: `")?.strip_suffix('`'))
+        .expect("spec states its table hash");
+    assert_eq!((digest.as_str(), stated), (LAYOUT_TABLE_SHA256, LAYOUT_TABLE_SHA256));
+}

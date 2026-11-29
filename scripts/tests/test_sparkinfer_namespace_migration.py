@@ -95,6 +95,8 @@ def test_standalone_tools_bootstrap_pinned_source_before_b12x_imports() -> None:
         "compare_v41_upstream_attention.py",
         "compare_v41_vocab_upstream.py",
         "compare_v41_wo_b_fusion.py",
+        # Reads K1's oracle from a SparkInfer tree that is not pinned yet (pin bump #2).
+        "kv_int_record_fixture.py",
     }
     tools_root = ROOT / "python" / "tools"
     for path in sorted(tools_root.rglob("*.py")):
