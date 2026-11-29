@@ -376,33 +376,37 @@ fn value_sets_follow_2942() {
 #[test]
 fn no_family_resolves_an_integer_layout() {
     // Every spelling of the new layouts is refused by every existing layout kind, except
-    // MiMo's legacy int8 if a spelling coincides with it.
+    // MiMo's existing s8/g32 `i8` record (`i8`, `i8:i8`), a different layout.
     let spellings = MlaIntKvLayout::ALL.map(MlaIntKvLayout::label).into_iter()
         .chain(GqaRowIntKvLayout::ALL.map(GqaRowIntKvLayout::label))
         .chain(DraftIntKvLayout::ALL.map(DraftIntKvLayout::label))
         .chain(SwaIntKvLayout::ALL.map(SwaIntKvLayout::label));
     for label in spellings {
-        let mimo_legacy = label == MimoKvLayout::Int8.label();
+        let mimo = matches!(label, "i8" | "i8:i8");
         let json = format!("\"{label}\"");
         assert!(label.parse::<MlaKvLayout>().is_err() && serde_json::from_str::<MlaKvLayout>(&json).is_err(), "{label}");
         assert!(label.parse::<GqaRowKvLayout>().is_err() && serde_json::from_str::<GqaRowKvLayout>(&json).is_err(), "{label}");
         assert!(label.parse::<GqaPlaneKvLayout>().is_err() && serde_json::from_str::<GqaPlaneKvLayout>(&json).is_err(), "{label}");
         assert!(label.parse::<GqaPagePlaneKvLayout>().is_err(), "{label}");
-        assert_eq!(label.parse::<MimoKvLayout>().is_ok(), mimo_legacy, "{label}");
+        assert_eq!(label.parse::<MimoKvLayout>().is_ok(), mimo, "{label}");
         if let Ok(precision) = label.parse::<KvPrecision>() {
-            assert!(mimo_legacy && precision == KvPrecision::Int8, "{label}");
+            assert!(matches!(precision, KvPrecision::I8 | KvPrecision::I4), "{label}");
         }
     }
     // Every precision a launch value can name, through every resolver a family uses: only
-    // the existing layouts come back, and MiMo is the only cache storing an integer.
+    // the existing layouts come back, and MiMo is the only cache storing an integer (i8).
     for precision in KvPrecision::ALL {
-        let set = KvFormatSet { main: Some(precision), swa: Some(precision), draft: Some(precision) };
-        let integer = precision == KvPrecision::Int8;
+        let set = KvFormatSet { mla: Some(MlaKvFormat::content(precision)), gqa: Some(GqaKvFormat::uniform(precision)),
+            swa: Some(precision), draft: Some(precision) };
+        let integer = matches!(precision, KvPrecision::I8 | KvPrecision::I4);
         assert_eq!(set.mla(MlaKvLayout::Fp8).is_err(), integer, "{precision}");
         assert_eq!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err(), integer, "{precision}");
         assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
-        assert_eq!(set.draft(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
-        assert_eq!(set.mimo_swa(MimoKvLayout::Fp8).map(PhysicalKvLayout::format), Ok(GqaKvFormat::uniform(precision)));
+        assert_eq!(crate::kv_cache::parse_single_kv::<GqaPlaneKvLayout>(precision.label()).is_err(), integer, "{precision}");
+        match set.mimo_swa(MimoKvLayout::Fp8) {
+            Ok(layout) => assert_eq!(PhysicalKvLayout::format(layout), GqaKvFormat::uniform(precision)),
+            Err(_) => assert_eq!(precision, KvPrecision::I4),
+        }
         assert!(GqaPagePlaneKvLayout::resolve(GqaKvFormat::uniform(precision)).is_ok() == (precision == KvPrecision::Fp8));
         for rope in KvPrecision::ALL.into_iter().filter(|&r| r != KvPrecision::Bf16) {
             assert!(MlaKvLayout::resolve(MlaKvFormat { content: precision, rope }).is_err());

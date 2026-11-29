@@ -96,9 +96,15 @@ release_kv_cache() {
       ;;
     GQA_KV_CACHE) [[ "$value" != *:* || "${value%%:*}" != "${value#*:}" ]] || value="${value%%:*}" ;;
   esac
-  [[ " $default $values " == *" $value "* ]] ||
-    release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
-  _release_kv_value="$value"
+  # Exactly one allowed token: a value with spaces is never a member, even if each word is.
+  local allowed
+  for allowed in $default $values; do
+    if [[ "$value" == "$allowed" ]]; then
+      _release_kv_value="$value"
+      return
+    fi
+  done
+  release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
 }
 # Set VAR to SWA_KV_CACHE for a family whose sliding-window layers store its
 # full-attention format today: it must equal MAIN (that key's canonical value).

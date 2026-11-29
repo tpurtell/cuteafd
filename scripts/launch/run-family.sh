@@ -1421,6 +1421,9 @@ fi
 # A KV cache key for a kind of cache this family does not store is refused by name
 # before any value is read; each family below reads its own keys' values.
 release_reject_kv_kinds "$family" "$checkpoint_family"
+# Muse's drafter cache is validated whether or not this launch drafts (SPECULATOR=off still
+# refuses a bad DRAFT_KV_CACHE); it is forwarded only when the DFlash2 drafter is served.
+[[ "$family" != muse_spark ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -1892,7 +1895,7 @@ case "$speculator" in
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
-        if [[ "$family" == kimi_k3 ]]; then muse_draft_kv="$kimi_draft_kv"; else release_kv_cache muse_draft_kv DRAFT_KV_CACHE; fi
+        [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
         draft_args+=(--draft-kv-cache "$muse_draft_kv")
       fi
     elif [[ $family == mimo_v2 ]]; then
@@ -2561,7 +2564,7 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     # The serve command's partial-reply overrides and drafter rings, so plan == serve admission.
     [[ -z "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)" ]] || plan_draft_args+=(--expert-partial-bf16-max-rows "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)")
-    [[ "$speculator" != dflash2 ]] || plan_draft_args+=(--draft-kv-cache "${muse_draft_kv:-fp8}")
+    [[ "$speculator" != dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
   fi
   if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
     plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")

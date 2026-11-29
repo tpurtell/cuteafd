@@ -466,6 +466,10 @@ fn swa_follows(family: &str, swa: Option<cuteafd_core::KvPrecision>, default: cu
 /// that kind stores, or a non-default value for a fixed cache is refused, never ignored.
 fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     use cuteafd_core::{KvPrecision, PhysicalKvLayout};
+    // The launcher refuses an unknown key; a direct planner config must too, rather than
+    // plan the family default as if no KV cache had been named.
+    anyhow::ensure!(cfg.get("KV_CACHE").is_none_or(|v| v.is_empty()), "unknown configuration key KV_CACHE \
+        (KV caches are set with {MLA_KV_CACHE}, {GQA_KV_CACHE}, {SWA_KV_CACHE}, {DRAFT_KV_CACHE})");
     let set = cuteafd_core::KvFormatSet {
         mla: kv_choice(args.mla_kv_cache, MLA_KV_CACHE, cfg)?,
         gqa: kv_choice(args.gqa_kv_cache, GQA_KV_CACHE, cfg)?,
@@ -2254,6 +2258,34 @@ mod tests {
     }
 
     #[test]
+    fn unknown_kv_cache_config_key_is_refused_on_every_planner_path() {
+        // `KV_CACHE` is an unknown key: refused, never ignored, so `KV_CACHE=bf16` cannot
+        // quietly plan the family's FP8 default.
+        for family in ["qwen4", "kimi_k3", "mimo_v2", "glm5", "deepseek_v4"] {
+            let cfg = [("KV_CACHE".into(), "bf16".into())].into_iter().collect();
+            let error = format!("{:#}", resolve_family_config(&mut args(std::path::Path::new("/model"), 6, false), family, &cfg)
+                .unwrap_err());
+            assert!(error.contains("unknown configuration key KV_CACHE") && error.contains("MLA_KV_CACHE")
+                && error.contains("GQA_KV_CACHE") && error.contains("SWA_KV_CACHE") && error.contains("DRAFT_KV_CACHE"),
+                "{family}: {error}");
+        }
+        // End to end through --config, on the settings-only and storage-only paths too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"),
+            serde_json::to_vec(&cuteafd_loader::plan::testing::qwen4_config(4)).unwrap()).unwrap();
+        let config = dir.path().join("launch.config");
+        std::fs::write(&config, "KV_CACHE=bf16\n").unwrap();
+        for settings_only in [true, false] {
+            let mut request = args(dir.path(), 0, false);
+            request.config = Some(config.clone());
+            request.layout = false;
+            request.resolve_settings_only = settings_only;
+            let error = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}")).unwrap_err();
+            assert!(error.contains("unknown configuration key KV_CACHE"), "settings_only={settings_only}: {error}");
+        }
+    }
+
+    #[test]
     fn configured_kv_cache_without_a_layout_fails_closed_on_every_planner_path() {
         let model = std::path::Path::new("/model");
         for (family, key) in [("qwen4", "GQA_KV_CACHE"), ("qwen3_5", "GQA_KV_CACHE"), ("kimi_k3", "MLA_KV_CACHE"),
@@ -2309,36 +2341,27 @@ mod tests {
     #[test]
     fn integer_kv_layouts_are_selectable_by_no_family_yet() {
         // The v1 i8/i4 records are defined in cuteafd-core but no family maps a launch value to
-        // them until its kernels are wired: every spelling fails closed on every KV key a family
-        // serves (MiMo's legacy int8 resolves only if a spelling is that value), and keys a
-        // family does not serve leave its caches as they were.
-        let model = std::path::Path::new("/model");
+        // them until its kernels are wired: every spelling fails closed on every KV key, whether
+        // the family stores that kind (no layout) or not (wrong kind). Only MiMo's existing i8
+        // (its legacy s8/g32 record, a different layout) resolves, on its GQA and SWA keys.
         let spellings = cuteafd_core::MlaIntKvLayout::ALL.map(cuteafd_core::MlaIntKvLayout::label).into_iter()
             .chain(cuteafd_core::GqaRowIntKvLayout::ALL.map(cuteafd_core::GqaRowIntKvLayout::label));
-        let families = KV_CACHE_FAMILIES.into_iter().chain(DRAFT_KV_CACHE_FAMILIES)
-            .chain(FIXED_KV_FAMILIES.map(|(name, _)| name)).chain(FIXED_DRAFT_KV_FAMILIES.map(|(name, _)| name))
-            .chain(["mimo_v2"]);
-        let untouched = args(model, 6, false);
+        let families = ["glm5", "glm5_flash", "mistral_large4", "kimi_k3", "ernie55_flash", "hy4", "hy4_flash", "qwen4",
+            "qwen3_5", "minimax_m3", "step5", "muse_spark", "inkling2", "inkling2_mini", "mimo_v2", "deepseek_v4"];
         for label in spellings {
-            let mimo_legacy = label == cuteafd_core::MimoKvLayout::Int8.label();
-            for family in families.clone() {
-                for key in ["KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
-                    let serves = match key {
-                        "KV_CACHE" => KV_CACHE_FAMILIES.contains(&family) || family == "mimo_v2",
-                        "SWA_KV_CACHE" => family == "mimo_v2",
-                        _ => DRAFT_KV_CACHE_FAMILIES.contains(&family),
+            for family in families {
+                for key in [MLA_KV_CACHE, GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE] {
+                    let result = resolved_kv(family, &[(key, label)]);
+                    let mimo_i8 = family == "mimo_v2" && match key {
+                        GQA_KV_CACHE => matches!(label, "i8" | "i8:i8"),
+                        SWA_KV_CACHE => label == "i8",
+                        _ => false,
                     };
-                    let cfg = [(key.into(), label.into())].into_iter().collect();
-                    let mut request = args(model, 6, false);
-                    let result = resolve_family_config(&mut request, family, &cfg);
-                    let what = format!("{family} {key}={label}");
-                    if serves && !(mimo_legacy && family == "mimo_v2" && key != "DRAFT_KV_CACHE") {
-                        assert!(result.is_err(), "{what} must fail closed");
-                    } else if !serves {
-                        result.unwrap();
-                        assert_eq!((request.kv_format, request.draft_kv_cache, request.mimo_kv_cache, request.mimo_swa_kv_cache),
-                            (untouched.kv_format, untouched.draft_kv_cache, untouched.mimo_kv_cache, untouched.mimo_swa_kv_cache),
-                            "{what} is not a key this family serves");
+                    if mimo_i8 {
+                        let mimo = result.unwrap().mimo;
+                        assert!(mimo.full == cuteafd_core::MimoKvLayout::I8 || mimo.sliding == cuteafd_core::MimoKvLayout::I8);
+                    } else {
+                        assert!(result.is_err(), "{family} {key}={label} must fail closed");
                     }
                 }
             }

@@ -1368,7 +1368,9 @@ has; `= KEY`: sliding-window layers that store that key's format today):
 | `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (fixed) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | ✗ |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
-its own value spelled out and refuses any other. `i8` and `i4` have no layout
+its own value spelled out and refuses any other. A value is exactly one of the listed
+tokens. `KV_CACHE` is an unknown key: the launcher and `cuteafd plan --config`
+refuse it. `i8` and `i4` have no layout
 outside MiMo's existing `i8` (symmetric, FP32 scale per 32 dims) and are refused
 until their kernels land, as are split K:V pairs and non-`bf16` RoPE components.
 Equivalent spellings are one choice: launch argv, logs, report settings and cards

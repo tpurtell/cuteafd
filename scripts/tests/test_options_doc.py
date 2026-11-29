@@ -618,6 +618,18 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(family: str, 
     assert f"(its KV cache keys: {keys})" in result.stderr
 
 
+@pytest.mark.parametrize("key,value", [("GQA_KV_CACHE", "fp8 bf16"), ("GQA_KV_CACHE", "bf16 fp8"),
+    ("GQA_KV_CACHE", " fp8"), ("MLA_KV_CACHE", "fp8 bf16"), ("SWA_KV_CACHE", "bf16 fp8"), ("DRAFT_KV_CACHE", "fp8 bf16")])
+def test_kv_cache_values_match_one_allowed_token_exactly(key: str, value: str):
+    """Several whitespace-separated tokens (or padding) are not a value, even when each is allowed."""
+    family = {"GQA_KV_CACHE": "qwen4", "MLA_KV_CACHE": "kimi_k3", "SWA_KV_CACHE": "mimo_v2", "DRAFT_KV_CACHE": "glm5"}[key]
+    script = (f'family={family}; checkpoint_family={family}; declare -A cfg=([{key}]="$1"); '
+              'get() { printf %s "${cfg[$1]:-${2:-}}"; }; release_kv_cache selected ' + key + '; printf %s "$selected"')
+    result = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", value], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2, (value, result.stdout, result.stderr)
+    assert f"is not a {family} KV cache format" in result.stderr
+
+
 def test_removed_kv_cache_spellings_are_unknown():
     for key in ("KV_CACHE", "MIMO_KV_CACHE"):
         assert run_bash(f"release_known_key {key}").returncode != 0, key

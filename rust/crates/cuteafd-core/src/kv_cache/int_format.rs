@@ -22,8 +22,8 @@
 //! value and deserialize from nothing, [`KvPrecision`](super::KvPrecision) names
 //! no `i4` or split component, and every [`KvFormatSet`](super::KvFormatSet)
 //! resolver returns one of the existing layout types. Launching `i8`/`i4`
-//! therefore fails closed exactly as before (MiMo keeps its legacy `int8`,
-//! [`MimoKvLayout::Int8`](super::MimoKvLayout::Int8), which is a different
+//! therefore fails closed exactly as before (MiMo keeps its legacy s8/g32 `i8`,
+//! [`MimoKvLayout::I8`](super::MimoKvLayout::I8), which is a different
 //! record). A family gains one of these when its P3 lane wires the kernels and
 //! maps that family's launch value to it.
 use super::format::{KvFormatError, MLA_LATENT_DIMS, MLA_ROPE_DIMS};
