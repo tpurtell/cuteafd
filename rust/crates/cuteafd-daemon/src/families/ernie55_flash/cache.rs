@@ -95,11 +95,12 @@ impl HcaBatch {
                 "ERNIE HCA requires one nonempty span per state slot");
             seen[span.slot] = true;
             let end = span.start.checked_add(span.rows).context("ERNIE span extent")?;
-            ensure!(end.div_ceil(HCA_SOURCE_PAGE) <= span.pages.len() && span.pages.len() <= table_stride,
+            let live_pages = end.div_ceil(HCA_SOURCE_PAGE);
+            ensure!(live_pages <= span.pages.len() && live_pages <= table_stride,
                 "ERNIE HCA span has insufficient page table");
             let first = batch.positions.len();
             let last = first + span.rows;
-            for (dst, &page) in batch.compressed_pages[seq * table_stride..].iter_mut().zip(span.pages) {
+            for (dst, &page) in batch.compressed_pages[seq * table_stride..].iter_mut().zip(&span.pages[..live_pages]) {
                 *dst = i32::try_from(page)?;
             }
             for pos in span.start..end {
@@ -259,13 +260,22 @@ impl<'a> CacheRank<'a> {
         let bank = self.swa_bank(layer)?;
         ensure!(batch.positions.len() <= self.stage_rows, "ERNIE SWA unit exceeds staging capacity");
         let ring_records = self.geometry.slots * WINDOW;
-        for &(from, to) in &batch.swa_commit {
+        let mut runs = batch.swa_commit.iter().peekable();
+        while let Some(&(from,to)) = runs.next() {
             let (from, to) = (usize::try_from(from)?, usize::try_from(to)?);
-            ensure!(from >= ring_records && to < ring_records, "ERNIE SWA copy geometry");
-            let src = slice_buf(bank, from * HCA_RECORD_BYTES, HCA_RECORD_BYTES)?;
-            let dst = slice_buf(bank, to * HCA_RECORD_BYTES, HCA_RECORD_BYTES)?;
-            // SAFETY: disjoint ring and staging views of the retained owner.
-            unsafe { stream.device.library.copy_d2d_async(dst, src, HCA_RECORD_BYTES, stream.raw)? };
+            let mut count = 1usize;
+            while runs.peek().is_some_and(|&&(next_from, next_to)|
+                next_from as usize == from + count && next_to as usize == to + count) {
+                runs.next();
+                count += 1;
+            }
+            ensure!(from >= ring_records && to + count <= ring_records, "ERNIE SWA copy geometry");
+            let bytes = count * HCA_RECORD_BYTES;
+            let src = slice_buf(bank, from * HCA_RECORD_BYTES, bytes)?;
+            let dst = slice_buf(bank, to * HCA_RECORD_BYTES, bytes)?;
+            // SAFETY: disjoint ring and staging views of the retained owner;
+            // contiguous runs stop at every wrap or noncontiguous span.
+            unsafe { stream.device.library.copy_d2d_async(dst, src, bytes, stream.raw)? };
         }
         Ok(())
     }
@@ -399,7 +409,8 @@ impl<'a> TargetPrefix<'a> {
     }
     fn validate(&self, p: &Placement, len: usize) -> Result<()> {
         ensure!(p.slot < self.ranks[0].geometry.slots && len.div_ceil(HCA_SOURCE_PAGE) <= p.units.len()
-            && p.units.iter().all(|&page| (page as usize) < self.layout.pages),
+            && p.units.iter().all(|&page| (page as usize) < self.layout.pages)
+            && p.units.iter().collect::<std::collections::BTreeSet<_>>().len() == p.units.len(),
             "ERNIE placement differs from admitted capacity");
         Ok(())
     }
