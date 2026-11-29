@@ -16,7 +16,7 @@ pub(crate) struct ServeArgs {
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// Target and drafter share the exact selected MLA record.
     /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16).
-    #[arg(long = "mla-kv-cache", default_value = "fp8")] pub kv_cache: cuteafd_core::MlaKvLayout,
+    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,

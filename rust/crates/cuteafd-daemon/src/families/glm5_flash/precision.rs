@@ -175,6 +175,7 @@ mod tests {
             routed_scale: 2.5, swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4,
             kda_heads: 64, kda_head_dim: 128, heads: 64, q_lora_rank: 1536, kv_lora_rank: 512,
             qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048, index_kpool: 4, eos: vec![],
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8,
         };
         let mut tensors = Vec::new();
         let mut add = |name: String, rows: usize, cols: usize| {

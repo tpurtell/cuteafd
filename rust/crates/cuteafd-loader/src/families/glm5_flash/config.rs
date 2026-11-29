@@ -40,6 +40,10 @@ pub struct GlmNextConfig {
     pub index_topk: usize,
     pub index_kpool: usize,
     pub eos: Vec<u32>,
+    /// The NoPE latent records of the MLA layers this launch stores (`MLA_KV_CACHE`,
+    /// [`cuteafd_core::MlaKvLayout::glm`]): a launch choice, not checkpoint metadata.
+    /// [`Self::from_hf`] reads FP8, the shipping record; every record size derives from it.
+    pub kv_cache: cuteafd_core::MlaKvLayout,
 }
 
 impl GlmNextConfig {
@@ -125,8 +129,21 @@ impl GlmNextConfig {
             index_topk: int(v, "index_topk")?,
             index_kpool: int(v, "index_kpool").unwrap_or(1),
             eos,
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8,
         })
     }
+
+    /// This configuration storing `kv_cache` NoPE latent records. A RoPE storage choice
+    /// (`i8:i8`, `i4:i8`) names a key the records do not hold and is refused.
+    pub fn with_kv_cache(mut self, kv_cache: cuteafd_core::MlaKvLayout) -> Result<Self> {
+        use cuteafd_core::PhysicalKvLayout;
+        kv_cache.format().nope().map_err(anyhow::Error::from)?;
+        self.kv_cache = kv_cache;
+        Ok(self)
+    }
+
+    /// One MLA layer's NoPE latent record in [`Self::kv_cache`]: FP8 528, BF16 1024, `i8` 544, `i4` 288.
+    pub fn record_bytes(&self) -> usize { self.kv_cache.nope_record_bytes() }
 
     /// Longest context whose DSA selection is every earlier token (no indexer needed).
     pub fn dense_context(&self) -> usize {

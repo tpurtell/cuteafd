@@ -17,16 +17,20 @@
 //! | [`SwaIntKvLayout`] | the main cache's record kind, `i8` only | `i8` |
 //! | [`DraftIntKvLayout`] | uniform K and V planes (GQA drafters) or MLA records (MLA drafters) | windowed `i8`; full-context `i8`, `i4` |
 //!
-//! These are definitions only, and no family can select them yet: they are not
-//! [`PhysicalKvLayout`](super::PhysicalKvLayout)s, they parse from no launch
-//! value and deserialize from nothing. [`KvPrecision`](super::KvPrecision) spells
-//! `i8` and `i4` and the composite MLA/GQA values spell split components, but
-//! those are logical choices only: every [`KvFormatSet`](super::KvFormatSet)
-//! resolver returns one of the existing layout types, none of which stores `i4`
-//! or a split K:V. Launching `i8`/`i4` therefore fails closed (MiMo keeps its legacy s8/g32 `i8`,
-//! [`MimoKvLayout::I8`](super::MimoKvLayout::I8), which is a different
-//! record). A family gains one of these when its P3 lane wires the kernels and
-//! maps that family's launch value to it.
+//! The MLA records are physical layouts through [`MlaKvLayout`](super::MlaKvLayout)
+//! (`I8`, `I8RopeI8`, `I4`, `I4RopeI8`: a RoPE layer's record, the NoPE layer of the same
+//! launch stores the latent alone). The launch spelling is U0's (`i8` keeps the BF16
+//! RoPE key); [`MlaIntKvLayout::label`] stays the identity and kernel spelling
+//! (`i8:bf16`). The GLM families (P3-A) map their `MLA_KV_CACHE` to them and refuse
+//! them until the K2 kernels land ([`MlaKvLayout::glm`](super::MlaKvLayout::glm)); every
+//! other MLA family keeps BF16/FP8 ([`MlaKvLayout::float`](super::MlaKvLayout::float)).
+//! The GQA, SWA and drafter-plane records are definitions only, and no family can
+//! select them yet: they parse from no launch value and deserialize from nothing, and
+//! every GQA [`KvFormatSet`](super::KvFormatSet) resolver returns one of the existing
+//! layout types, none of which stores `i4` or a split K:V (MiMo keeps its legacy s8/g32
+//! `i8`, [`MimoKvLayout::I8`](super::MimoKvLayout::I8), which is a different record). A
+//! family gains one of these when its P3 lane wires the kernels and maps that family's
+//! launch value to it.
 use super::format::{KvFormatError, MLA_LATENT_DIMS, MLA_ROPE_DIMS};
 
 /// Version of every layout in this module (K1 `KV_INT_LAYOUT_VERSION`).

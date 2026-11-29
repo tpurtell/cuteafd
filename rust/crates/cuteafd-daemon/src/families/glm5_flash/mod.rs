@@ -988,7 +988,7 @@ mod draft_cli_tests {
             dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048, routed_scale: 2.5,
             swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4, kda_heads: 64, kda_head_dim: 128, heads: 64,
             q_lora_rank: 1536, kv_lora_rank: 512, qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048,
-            index_kpool: 4, eos: vec![] };
+            index_kpool: 4, eos: vec![], kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         assert!(wide_decode_programs(&parse(&[]), &cfg).is_empty());
         let base = ["glmf_mhc_post_pre_m128", "glmf_mla_producer_m128", "glmf_o_m128", "glmf_sparse_mla_decode_m128",
             "glmf_index_producer_m128", "glmf_index_topk_decode_m128", "glmf_ffn_i2048_m128", "glmf_ffn_i12288_m128"];

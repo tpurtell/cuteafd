@@ -374,9 +374,11 @@ fn value_sets_follow_2942() {
 }
 
 #[test]
-fn no_family_resolves_an_integer_layout() {
-    // Every spelling of the new layouts is refused by every existing layout kind, except
-    // MiMo's existing s8/g32 `i8` record (`i8`, `i8:i8`), a different layout.
+fn only_mla_resolves_an_integer_layout() {
+    // Every spelling of the new layouts is refused by every GQA layout kind, except MiMo's
+    // existing s8/g32 `i8` record (`i8`, `i8:i8`), a different layout. MLA resolves its v1
+    // records (`i8`, `i8:bf16`, `i8:i8`, `i4`, `i4:bf16`, `i4:i8`); which family serves them is
+    // that family's own resolution (`MlaKvLayout::glm`, `MlaKvLayout::float`).
     let spellings = MlaIntKvLayout::ALL.map(MlaIntKvLayout::label).into_iter()
         .chain(GqaRowIntKvLayout::ALL.map(GqaRowIntKvLayout::label))
         .chain(DraftIntKvLayout::ALL.map(DraftIntKvLayout::label))
@@ -384,7 +386,12 @@ fn no_family_resolves_an_integer_layout() {
     for label in spellings {
         let mimo = matches!(label, "i8" | "i8:i8");
         let json = format!("\"{label}\"");
-        assert!(label.parse::<MlaKvLayout>().is_err() && serde_json::from_str::<MlaKvLayout>(&json).is_err(), "{label}");
+        let mla = label.parse::<MlaKvLayout>();
+        if label == "i8:i4" { assert!(mla.is_err(), "{label}"); } else {
+            let layout = mla.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(layout.int().map(|int| int.content.label()), Some(&label[..2]), "{label}");
+            assert!(layout.float().is_err(), "{label}");
+        }
         assert!(label.parse::<GqaRowKvLayout>().is_err() && serde_json::from_str::<GqaRowKvLayout>(&json).is_err(), "{label}");
         assert!(label.parse::<GqaPlaneKvLayout>().is_err() && serde_json::from_str::<GqaPlaneKvLayout>(&json).is_err(), "{label}");
         assert!(label.parse::<GqaPagePlaneKvLayout>().is_err(), "{label}");
@@ -393,13 +400,21 @@ fn no_family_resolves_an_integer_layout() {
             assert!(matches!(precision, KvPrecision::I8 | KvPrecision::I4), "{label}");
         }
     }
-    // Every precision a launch value can name, through every resolver a family uses: only
-    // the existing layouts come back, and MiMo is the only cache storing an integer (i8).
+    // Every MLA integer layout is the K1 record of that launch: RoPE layers its RoPE choice,
+    // NoPE layers the latent alone.
+    for &layout in MlaKvLayout::ALL {
+        let Some(int) = layout.int() else { continue };
+        assert_eq!(MlaIntKvLayout::ALL.iter().filter(|&&l| l == int).count(), 1);
+        assert_eq!(layout.record_bytes(), int.record_bytes());
+        assert_eq!(layout.nope_record_bytes(), MlaIntKvLayout::new(int.content, MlaIntRope::NoPe).record_bytes());
+    }
+    // Every precision a launch value can name, through every GQA resolver a family uses: only
+    // the existing layouts come back, and MiMo is the only GQA cache storing an integer (i8).
     for precision in KvPrecision::ALL {
         let set = KvFormatSet { mla: Some(MlaKvFormat::content(precision)), gqa: Some(GqaKvFormat::uniform(precision)),
             swa: Some(precision), draft: Some(precision) };
         let integer = matches!(precision, KvPrecision::I8 | KvPrecision::I4);
-        assert_eq!(set.mla(MlaKvLayout::Fp8).is_err(), integer, "{precision}");
+        assert_eq!(set.mla(MlaKvLayout::Fp8).unwrap().int().is_some(), integer, "{precision}");
         assert_eq!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err(), integer, "{precision}");
         assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
         assert_eq!(crate::kv_cache::parse_single_kv::<GqaPlaneKvLayout>(precision.label()).is_err(), integer, "{precision}");
@@ -409,7 +424,9 @@ fn no_family_resolves_an_integer_layout() {
         }
         assert!(GqaPagePlaneKvLayout::resolve(GqaKvFormat::uniform(precision)).is_ok() == (precision == KvPrecision::Fp8));
         for rope in KvPrecision::ALL.into_iter().filter(|&r| r != KvPrecision::Bf16) {
-            assert!(MlaKvLayout::resolve(MlaKvFormat { content: precision, rope }).is_err());
+            // Only an integer latent has an i8 RoPE record.
+            let resolved = MlaKvLayout::resolve(MlaKvFormat { content: precision, rope });
+            assert_eq!(resolved.is_ok(), integer && rope == KvPrecision::I8, "{precision}:{rope}");
         }
     }
 }

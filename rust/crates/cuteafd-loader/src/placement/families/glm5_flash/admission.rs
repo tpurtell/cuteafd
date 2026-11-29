@@ -894,7 +894,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         // driver granule: charge those backings instead of the flat payload.
         let layers = facts.mla_layers[gpu];
         let mut unit: u64 = 0;
-        for (name, per_layer) in cache::glm_flash_mla_unit_pieces(i.index, i.attention.mode) {
+        for (name, per_layer) in cache::glm_flash_mla_unit_pieces(i.cfg, i.index, i.attention.mode) {
             let piece = per_layer.checked_mul(layers).ok_or(p::Refusal::Overflow("GLM Flash KV piece"))?;
             unit = unit.checked_add(piece).ok_or(p::Refusal::Overflow("GLM Flash KV unit"))?;
             if piece == 0 { continue; }

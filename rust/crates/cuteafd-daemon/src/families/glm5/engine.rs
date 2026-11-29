@@ -108,8 +108,10 @@ pub(crate) const PAGE_ROWS: usize = 64;
 
 /// Statuses follow the ids in a decode workspace's `select` buffer at a fixed offset.
 const SELECT_STATUS_OFFSET: usize = DECODE_ROWS * 4;
-/// One latent record ([`cuteafd_loader::families::glm5::KV_LAYOUT`] with RoPE, 656 B).
-pub(crate) const RECORD_BYTES: usize = cuteafd_loader::families::glm5::KV_LAYOUT.record_bytes();
+/// One FP8 latent record with RoPE (656 B): the only records this engine stores. A launch
+/// naming any other `MLA_KV_CACHE` is refused before serving ([`cuteafd_core::MlaKvLayout::glm`]
+/// until the K2 kernels land) and [`GlmEngine::new`] refuses a configuration that names one.
+pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.record_bytes();
 const RECORD_PAGE_BYTES: usize = PAGE_ROWS * RECORD_BYTES;
 pub(crate) const INDEX_PAGE_BYTES: usize = 8448;
 /// Most Spark ranks a step's partials come from (the compact reducer's limit).
@@ -761,6 +763,9 @@ impl<'a> GlmEngine<'a> {
         embedding: TokenEmbedding<'a>, depth: crate::shared::prefill_depth::PrefillDepth,
         context_mode: Option<GlmContext>, cos_sin: Dev<'a>) -> Result<Self> {
         let stream = stream_owner.raw;
+        // The engine's pages, staging and programs are the FP8 record's ([`RECORD_BYTES`]).
+        ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
+            "the GLM engine stores fp8 latent records, not {} (#2942 K2 wiring)", cfg.kv_cache);
         let prefill_lanes = depth.waves;
         ensure!((1..=4).contains(&prefill_lanes), "GLM prefill lanes must match admitted inventory");
         ensure!(depth.unit_rows == prefill_rows, "GLM prefill depth runs {}-row units, the engine {prefill_rows}",

@@ -24,7 +24,7 @@ const SOURCE: [(&str, &str); 3] = [
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    #[arg(long = "mla-kv-cache", default_value = "fp8")] kv_cache: cuteafd_core::MlaKvLayout,
+    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)] kv_cache: cuteafd_core::MlaKvLayout,
     /// Prefill unit rows for scoring chunks; unset uses the shared serving policy.
     #[arg(long)] prefill_rows: Option<usize>,
     /// Prefill units in flight while scoring; unset uses the shared serving policy.

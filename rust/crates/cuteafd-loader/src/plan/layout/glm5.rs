@@ -17,7 +17,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     let checkpoint = input.checkpoint();
     let mut fallback_note = None;
     let mut context_programs = None;
-    if let Ok(cfg) = GlmDsaConfig::from_hf(&checkpoint.config) {
+    if let Ok(cfg) = GlmDsaConfig::from_hf(&checkpoint.config).map(|cfg| cfg.with_kv_cache(options.mla_kv)) {
         let gpus = if options.head_split { options.rtx_bytes.len().clamp(1, 2) } else { 1 };
         let manifest = options.workspace_manifest.as_deref().or_else(|| {
             let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
@@ -486,7 +486,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     };
     let host = super::recipe_host_memory(options)?;
     let cache = if let Some(ml4) = cfg.variant.ml4() {
-        crate::serving_capacity::mistral_large4_cache_geometry(ml4, 1)?
+        crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, 1)?
     } else { crate::serving_capacity::glm_cache_geometry(cfg, cfg.layers, 1)? };
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks[0].persistent_unit_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
@@ -510,7 +510,8 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     use crate::placement::{families::glm5 as glm, planner::*};
     use glm::{admission::*, local_physical::*};
     let checkpoint = input.checkpoint();
-    let cfg = crate::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?;
+    // The launch's latent records (`MLA_KV_CACHE`) size the pool; the checkpoint config reads FP8.
+    let cfg = crate::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv);
     let spark_ranks = match report.placement { ExpertPlacement::Sparks { ranks } => ranks, ExpertPlacement::Local => 0 };
     let lanes = options.prefill_waves;
     anyhow::ensure!(report.requested_attention != Some(crate::placement::AttentionPlacement::Layers)
@@ -550,7 +551,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     let mut pool_facts = crate::placement::PoolFacts::new(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)),
         options.pool_tokens, page_tokens);
     let cache = match cfg.variant.ml4() {
-        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, gpus)?,
+        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, gpus)?,
         None => crate::serving_capacity::glm_cache_geometry(&cfg, cfg.layers, gpus)?,
     };
     // Whole-layer attention splits the replicated record slope between the
@@ -680,7 +681,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     anyhow::ensure!(attention == crate::placement::AttentionPlacement::Heads
         || (split && matches!(attention, crate::placement::AttentionPlacement::Context | crate::placement::AttentionPlacement::Layers)),
         "GLM EXLR8 requires heads or two-GPU context/layers attention");
-    let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?;
+    let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv);
     let rows = if options.prefill_rows == 0 { 4096 } else { options.prefill_rows };
     let context = if options.context_tokens == 0 { 1 << 20 } else { options.context_tokens };
     let (active_drafts, _) = drafter_admission(options, checkpoint)?;
@@ -756,7 +757,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     let mut pool_facts = crate::placement::PoolFacts::new(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)),
         options.pool_tokens, page_tokens);
     let cache = match cfg.variant.ml4() {
-        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, gpu_count)?,
+        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, gpu_count)?,
         None => crate::serving_capacity::glm_cache_geometry(&cfg, cfg.layers, gpu_count)?,
     };
     // Whole-layer attention splits the replicated record slope between the

@@ -145,6 +145,7 @@ mod tests {
             index_topk: 2048,
             index_kpool: 4,
             eos: vec![],
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8,
         };
         // Actual official Flash KDA header shapes; no payload or GPU is needed.
         let mut tensors: Vec<_> = [

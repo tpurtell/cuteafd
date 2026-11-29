@@ -25,11 +25,15 @@
 //!
 //! [`PhysicalKvLayout::resolve`] maps a logical choice to the one existing
 //! layout that stores it and fails closed otherwise: a choice no layout stores
-//! (MLA `i8`, a split `fp8:bf16` K:V, Qwen `i8`, any `i4`) is an error at parse,
-//! plan and admission, never a fallback to another layout. Record bytes, program
-//! suffixes and prefix identities derive from the physical layout only.
-//! Defaults are per family; no format here has a default.
+//! (a split `fp8:bf16` K:V, Qwen `i8`, GQA `i4`, an `fp8:i8` MLA RoPE) is an error at
+//! parse, plan and admission, never a fallback to another layout. A layout that
+//! exists but whose kernels a family or build lacks is refused by that family's own
+//! resolution (MLA integer records: [`MlaKvLayout::glm`], [`MlaKvLayout::float`]).
+//! Record bytes, program suffixes and prefix identities derive from the physical
+//! layout only. Defaults are per family; no format here has a default.
 use serde::{Deserialize, Serialize};
+
+use super::int_format::{KvIntCode, MlaIntKvLayout, MlaIntRope};
 
 /// Precision of one stored KV component, as a launch value names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,12 +41,12 @@ use serde::{Deserialize, Serialize};
 pub enum KvPrecision {
     Bf16,
     Fp8,
-    /// 8-bit integer. Today only MiMo stores it ([`MimoKvLayout::I8`]: symmetric s8, FP32
-    /// scale per 32 dims); every other cache refuses it until its layout lands.
+    /// 8-bit integer: MiMo's legacy record ([`MimoKvLayout::I8`]: symmetric s8, FP32 scale per
+    /// 32 dims) and the v1 MLA records ([`MlaKvLayout::I8`], [`MlaKvLayout::I8RopeI8`]); every
+    /// other cache refuses it until its layout lands.
     I8,
-    /// 4-bit integer: a logical launch spelling only. No [`PhysicalKvLayout`] stores it yet
-    /// (the v1 integer records in `int_format` are definitions no family selects), so every
-    /// resolver refuses it.
+    /// 4-bit integer: the v1 MLA records ([`MlaKvLayout::I4`], [`MlaKvLayout::I4RopeI8`]); every
+    /// other cache refuses it until its layout lands.
     I4,
 }
 
@@ -87,6 +91,10 @@ pub enum KvFormatError {
     /// A RoPE precision for MLA records that store no RoPE key.
     #[error("MLA records here have no RoPE key (NoPE): {0} names a {1} RoPE component; only bf16 (or a bare value) is accepted")]
     NoRope(String, KvPrecision),
+    /// A record whose kernels this build does not carry yet ([`K2_MLA_KV_KERNELS`]).
+    #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2), \
+        which this build does not carry; {family} stores fp8 until they land")]
+    NeedsK2Kernels { family: String, choice: String },
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -209,9 +217,15 @@ impl KvFormatSet {
         self.draft.map_or(Ok(default), |p| GqaRowKvLayout::resolve(GqaKvFormat::uniform(p)))
     }
 
-    /// The drafter's MLA cache (Kimi MLA DFlash2, Mistral Large 4 mtp_dspark).
-    pub fn draft_mla(&self, default: MlaKvLayout) -> Result<MlaKvLayout, KvFormatError> {
-        self.draft.map_or(Ok(default), |p| MlaKvLayout::resolve(MlaKvFormat::content(p)))
+    /// The drafter's MLA cache (Kimi MLA DFlash2, Mistral Large 4 mtp_dspark): the single
+    /// `DRAFT_KV_CACHE` value names the latent (the RoPE key stays BF16), and a windowed
+    /// `ring` refuses `i4` ([`DraftIntKvLayout::resolve`](super::DraftIntKvLayout::resolve)).
+    pub fn draft_mla(&self, default: MlaKvLayout, ring: super::DraftRing) -> Result<MlaKvLayout, KvFormatError> {
+        self.draft.map_or(Ok(default), |p| {
+            let layout = MlaKvLayout::resolve(MlaKvFormat::content(p))?;
+            if let Some(int) = layout.int() { super::DraftIntKvLayout::resolve(ring, int.content)?; }
+            Ok(layout)
+        })
     }
 
     pub fn mimo_swa(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
@@ -290,6 +304,12 @@ macro_rules! parse_layout {
 }
 
 /// The shared 512-latent + 64-RoPE MLA record (version 1 of each layout).
+///
+/// The integer layouts are the v1 K1 records ([`MlaIntKvLayout`]): the launch choice names
+/// the latent code and the RoPE layers' key storage; a NoPE layer of the same launch stores
+/// the latent alone ([`Self::record_bytes_for`] with `rope` 0). Whether a family serves a
+/// layout is the family's own resolution (GLM families: [`Self::glm`]); generic consumers
+/// that only run BF16/FP8 records take [`Self::float`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MlaKvLayout {
@@ -298,6 +318,16 @@ pub enum MlaKvLayout {
     /// E4M3 latent, one FP32 scale per 128 latent dims, then the BF16 RoPE key
     /// (the GLM "DS" record).
     Fp8,
+    /// `i8` latent, BF16 RoPE key (K1 `i8:bf16`, 672 B; NoPE 544 B).
+    I8,
+    /// `i8` latent, `i8` RoPE key with an FP32 scale and offset (K1 `i8:i8`, 608 B; NoPE 544 B).
+    #[serde(rename = "i8:i8")]
+    I8RopeI8,
+    /// `i4` latent, BF16 RoPE key (K1 `i4:bf16`, 416 B; NoPE 288 B).
+    I4,
+    /// `i4` latent, `i8` RoPE key (K1 `i4:i8`, 352 B; NoPE 288 B).
+    #[serde(rename = "i4:i8")]
+    I4RopeI8,
 }
 
 /// MLA latent width of every existing record.
@@ -307,45 +337,172 @@ pub const MLA_ROPE_DIMS: usize = 64;
 /// Latent dims sharing one FP32 scale in [`MlaKvLayout::Fp8`].
 pub const MLA_FP8_SCALE_GROUP: usize = 128;
 
+/// Whether this build's sparkinfer pin carries the K2 MLA record kernels (#2942 K2/K4:
+/// BF16 GLM-family MLA and the v1 `i8`/`i4` readers and writers). The one switch that
+/// flips with Pin Bump #2: while it is off, every layout that needs them is refused at
+/// plan and launch ([`MlaKvLayout::glm`]) with [`KvFormatError::NeedsK2Kernels`].
+pub const K2_MLA_KV_KERNELS: bool = false;
+
 impl MlaKvLayout {
+    /// The v1 integer record of a RoPE layer; `None` for BF16 and FP8.
+    pub const fn int(self) -> Option<MlaIntKvLayout> {
+        match self {
+            Self::Bf16 | Self::Fp8 => None,
+            Self::I8 => Some(MlaIntKvLayout::new(KvIntCode::I8, MlaIntRope::Bf16)),
+            Self::I8RopeI8 => Some(MlaIntKvLayout::new(KvIntCode::I8, MlaIntRope::I8)),
+            Self::I4 => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::Bf16)),
+            Self::I4RopeI8 => Some(MlaIntKvLayout::new(KvIntCode::I4, MlaIntRope::I8)),
+        }
+    }
+
+    /// The v1 integer record of a layer with `rope` RoPE dims (0: the NoPE record).
+    pub const fn int_for(self, rope: usize) -> Option<MlaIntKvLayout> {
+        match self.int() {
+            None => None,
+            Some(int) if rope == 0 => Some(MlaIntKvLayout::new(int.content, MlaIntRope::NoPe)),
+            Some(int) => {
+                assert!(rope == MLA_ROPE_DIMS, "integer MLA records carry 64 RoPE dims or none");
+                Some(int)
+            }
+        }
+    }
+
     /// Bytes of one token's record over `latent` content dims and `rope` RoPE dims
     /// (`rope` 0: a NoPE record).
     pub const fn record_bytes_for(self, latent: usize, rope: usize) -> usize {
         match self {
             Self::Bf16 => 2 * (latent + rope),
             Self::Fp8 => latent + 4 * (latent / MLA_FP8_SCALE_GROUP) + 2 * rope,
+            Self::I8 | Self::I8RopeI8 | Self::I4 | Self::I4RopeI8 => match self.int_for(rope) {
+                Some(int) => int.record_for(latent).record_bytes,
+                None => unreachable!(),
+            },
         }
     }
 
-    /// The 512 + 64 record: 1152 B BF16, 656 B FP8.
+    /// The 512 + 64 record: 1152 B BF16, 656 B FP8, 672/608/416/352 B `i8`/`i8:i8`/`i4`/`i4:i8`.
     pub const fn record_bytes(self) -> usize { self.record_bytes_for(MLA_LATENT_DIMS, MLA_ROPE_DIMS) }
 
-    /// The 512 NoPE record (GLM Flash, ML4 NoPE owners): 1024 B BF16, 528 B FP8.
+    /// The 512 NoPE record (GLM Flash, ML4 NoPE owners): 1024 B BF16, 528 B FP8, 544 B `i8`, 288 B `i4`.
     pub const fn nope_record_bytes(self) -> usize { self.record_bytes_for(MLA_LATENT_DIMS, 0) }
 
-    /// Suffix of the attention programs reading these records.
+    /// Suffix of the attention programs reading these records, BF16 the base (Kimi K3).
     pub const fn program_suffix(self) -> &'static str {
-        match self { Self::Bf16 => "", Self::Fp8 => "_fp8" }
+        match self.int() {
+            Some(int) => int.program_suffix(),
+            None => match self { Self::Fp8 => "_fp8", _ => "" },
+        }
     }
 
+    /// The symbol-safe record tag of sparkinfer `mla_kv_cache_tag` (`bf16`, `fp8`, `i8`,
+    /// `i8_i8`, `i4`, `i4_i8`): a NoPE layer's record has the same tag as its launch.
+    pub const fn program_tag(self) -> &'static str {
+        match self.int() {
+            Some(int) => int.program_tag(),
+            None => self.label(),
+        }
+    }
+
+    /// Program-name suffix of families whose base programs read FP8 records (GLM 5.3,
+    /// Mistral Large 4, GLM 5.3 Flash), for a layer `rope` or not: none for FP8, else `_kv` +
+    /// the record's [`Self::program_tag`] (`_kvbf16`, `_kvi8`, `_kvi8_i8`, `_kvi4`, `_kvi4_i8`;
+    /// `_kv` keeps BF16 records apart from the BF16-weight `_bf16` programs). A NoPE layer's
+    /// record has no RoPE storage, so `i8:i8` and `i8` NoPE programs are one (`_kvi8`). The
+    /// exporter inserts it before the `_m{rows}` capacity suffix (its `--mla-kv-caches`
+    /// wiring lands with the K2 kernels at Pin Bump #2).
+    pub const fn fp8_base_program_suffix(self, rope: bool) -> &'static str {
+        match (self, rope) {
+            (Self::Fp8, _) => "",
+            (Self::Bf16, _) => "_kvbf16",
+            (Self::I8, _) | (Self::I8RopeI8, false) => "_kvi8",
+            (Self::I8RopeI8, true) => "_kvi8_i8",
+            (Self::I4, _) | (Self::I4RopeI8, false) => "_kvi4",
+            (Self::I4RopeI8, true) => "_kvi4_i8",
+        }
+    }
+
+    /// The canonical `MLA_KV_CACHE` launch spelling (a bare content keeps the BF16 RoPE key).
     pub const fn label(self) -> &'static str {
-        match self { Self::Bf16 => "bf16", Self::Fp8 => "fp8" }
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+            Self::I8 => "i8",
+            Self::I8RopeI8 => "i8:i8",
+            Self::I4 => "i4",
+            Self::I4RopeI8 => "i4:i8",
+        }
+    }
+
+    /// The `kv_cache` string sparkinfer's K2 entry points take for this record
+    /// (`canonical_mla_kv_cache`: `i8` is `i8:bf16`; NoPE geometries take the bare content).
+    pub const fn kernel_kv_cache(self, rope: bool) -> &'static str {
+        match (self.int(), rope) {
+            (Some(int), false) => int.content.label(),
+            (Some(int), true) => int.label(),
+            (None, _) => self.label(),
+        }
+    }
+
+    /// This layout for a consumer that runs BF16 and FP8 records only: an integer record
+    /// fails closed with the pre-K2 refusal (no layout of that kind for it).
+    pub fn float(self) -> Result<Self, KvFormatError> {
+        match self.int() {
+            None => Ok(self),
+            Some(_) => Err(KvFormatError::Unsupported { cache: "MLA", choice: self.label().into(), supported: "bf16, fp8" }),
+        }
+    }
+
+    /// A `bf16`/`fp8` launch value of a float-only consumer (a clap `value_parser`).
+    pub fn parse_float(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.float() }
+
+    /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4, GLM 5.3 Flash) or the
+    /// ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record need the K2
+    /// kernels ([`K2_MLA_KV_KERNELS`]).
+    pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
+        self.glm_with(family, K2_MLA_KV_KERNELS)
+    }
+
+    /// [`Self::glm`] with the K2 switch given (tests cover both sides of the pin bump).
+    pub fn glm_with(self, family: &str, k2_kernels: bool) -> Result<Self, KvFormatError> {
+        match self {
+            Self::Fp8 => Ok(self),
+            _ if k2_kernels => Ok(self),
+            _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into() }),
+        }
     }
 }
 
 impl PhysicalKvLayout for MlaKvLayout {
     type Format = MlaKvFormat;
-    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8];
+    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8RopeI8, Self::I4, Self::I4RopeI8];
     const CACHE: &'static str = "MLA";
-    const SUPPORTED: &'static str = "bf16, fp8";
+    const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i8, i4, i4:i8";
     fn format(self) -> MlaKvFormat {
-        match self {
-            Self::Bf16 => MlaKvFormat::content(KvPrecision::Bf16),
-            Self::Fp8 => MlaKvFormat::content(KvPrecision::Fp8),
+        let rope = |rope| match rope { MlaIntRope::I8 => KvPrecision::I8, MlaIntRope::Bf16 | MlaIntRope::NoPe => KvPrecision::Bf16 };
+        match self.int() {
+            Some(int) => MlaKvFormat {
+                content: match int.content { KvIntCode::I8 => KvPrecision::I8, KvIntCode::I4 => KvPrecision::I4 },
+                rope: rope(int.rope),
+            },
+            None => MlaKvFormat::content(match self { Self::Bf16 => KvPrecision::Bf16, _ => KvPrecision::Fp8 }),
         }
     }
     fn label(self) -> &'static str { MlaKvLayout::label(self) }
-    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
+    fn version(self) -> u8 {
+        match self.int() {
+            Some(_) => super::int_format::KV_INT_LAYOUT_VERSION as u8,
+            None => 1,
+        }
+    }
+    /// BF16 and FP8 keep their launch names; an integer record is named by its K1 format
+    /// string (`i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`), the snapshot contract's own spelling,
+    /// so a later change of launch spelling never changes the identity of the same bytes.
+    fn identity_name(self) -> &'static str {
+        match self.int() {
+            Some(int) => int.label(),
+            None => self.label(),
+        }
+    }
 }
 parse_layout!(MlaKvLayout, MlaKvFormat);
 
@@ -627,6 +784,58 @@ mod tests {
     }
 
     #[test]
+    fn integer_mla_records_are_the_k1_records_per_layer() {
+        use MlaKvLayout::*;
+        // K1 / K4 ABI table (sparkinfer validation/kv_formats/k4-layout-abi.md): RoPE and NoPE layers.
+        for (layout, rope, nope, launch, identity, tag) in [(I8, 672, 544, "i8", "i8:bf16", "i8"),
+            (I8RopeI8, 608, 544, "i8:i8", "i8:i8", "i8_i8"), (I4, 416, 288, "i4", "i4:bf16", "i4"),
+            (I4RopeI8, 352, 288, "i4:i8", "i4:i8", "i4_i8")] {
+            assert_eq!((layout.record_bytes(), layout.nope_record_bytes()), (rope, nope), "{launch}");
+            assert_eq!(layout.int().unwrap().record_bytes(), rope);
+            assert_eq!(layout.int_for(0).unwrap().record_bytes(), nope);
+            // U0's launch spelling is bare for a BF16 RoPE key; the identity keeps K1's format string.
+            assert_eq!((PhysicalKvLayout::label(layout), layout.identity_name(), layout.version()), (launch, identity, 1));
+            assert_eq!(layout.to_string(), launch);
+            assert_eq!(layout.program_tag(), tag);
+            assert_eq!(layout.program_suffix(), format!("_{tag}"));
+            assert_eq!(layout.fp8_base_program_suffix(true), format!("_kv{tag}"));
+            assert_eq!(layout.fp8_base_program_suffix(false), format!("_kv{}", &tag[..2]));
+            assert_eq!(layout.kernel_kv_cache(true), identity);
+            assert_eq!(layout.kernel_kv_cache(false), &launch[..2]);
+            assert_eq!(launch.parse::<MlaKvLayout>(), Ok(layout));
+            assert_eq!(identity.parse::<MlaKvLayout>(), Ok(layout));
+        }
+        assert_eq!((Fp8.fp8_base_program_suffix(true), Bf16.fp8_base_program_suffix(false)), ("", "_kvbf16"));
+        assert_eq!((Fp8.kernel_kv_cache(true), Bf16.kernel_kv_cache(false)), ("fp8", "bf16"));
+        assert_eq!((Bf16.program_tag(), Fp8.program_tag()), ("bf16", "fp8"));
+        // No integer record exists for fp8/bf16 latents with an i8 RoPE key.
+        for value in ["fp8:i8", "bf16:i8", "i8:i4", "i4:i4", "i8:fp8"] {
+            assert!(matches!(value.parse::<MlaKvLayout>(), Err(KvFormatError::Unsupported { cache: "MLA", .. })), "{value}");
+        }
+    }
+
+    #[test]
+    fn k2_records_are_refused_until_the_kernels_land() {
+        for &layout in MlaKvLayout::ALL {
+            assert_eq!(layout.glm_with("glm5", true), Ok(layout));
+            let today = layout.glm_with("glm5", false);
+            if layout == MlaKvLayout::Fp8 { assert_eq!(today, Ok(layout)); continue; }
+            let error = today.unwrap_err();
+            assert!(matches!(&error, KvFormatError::NeedsK2Kernels { choice, .. } if choice == layout.label()), "{error}");
+            assert!(error.to_string().contains("needs the K2 kernels"), "{error}");
+            assert!(error.to_string().contains("glm5 stores fp8"), "{error}");
+        }
+        assert_eq!(MlaKvLayout::Fp8.glm("glm5"), Ok(MlaKvLayout::Fp8));
+        assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_KERNELS);
+        // Float-only consumers keep the pre-K2 refusal for integer records.
+        for value in ["bf16", "fp8"] { assert!(MlaKvLayout::parse_float(value).is_ok(), "{value}"); }
+        for value in ["i8", "i8:i8", "i4", "i4:i8"] {
+            assert!(matches!(MlaKvLayout::parse_float(value),
+                Err(KvFormatError::Unsupported { cache: "MLA", supported: "bf16, fp8", .. })), "{value}");
+        }
+    }
+
+    #[test]
     fn gqa_records_keep_their_family_contracts() {
         // Qwen4 (2 x 256) and dense Qwen (8 x 128) rows: sparkinfer `_qwen4_attention_kernels`
         // writes K at 0, V at heads x dim, K descales at 2 x heads x dim, V descales after them.
@@ -677,7 +886,7 @@ mod tests {
         json(MimoKvLayout::Bf16, "bf16");
         json(MimoKvLayout::I8, "i8");
         json(MimoKvLayout::Fp8, "fp8");
-        assert!(serde_json::from_str::<MlaKvLayout>("\"i8\"").is_err());
+        for &layout in MlaKvLayout::ALL { json(layout, layout.label()); }
         assert!(serde_json::from_str::<KvPrecision>("\"int8\"").is_err());
     }
 
@@ -751,8 +960,8 @@ mod tests {
 
     #[test]
     fn choices_without_a_layout_fail_closed() {
-        // i8 and i4 are launch spellings with no layout outside MiMo's i8 yet.
-        for value in ["i8", "i4", "fp8:i8", "i8:bf16"] {
+        // GQA i8 and i4 have no layout outside MiMo's i8 yet; MLA has its v1 integer records.
+        for value in ["fp8:i8", "bf16:i8"] {
             assert!(matches!(value.parse::<MlaKvLayout>(), Err(KvFormatError::Unsupported { cache: "MLA", .. })), "{value}");
         }
         for value in ["i8", "i4", "i8:i4", "fp8:bf16"] {
@@ -772,19 +981,23 @@ mod tests {
         assert!(MlaKvLayout::resolve(rope).is_err());
         let set = KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::I8)),
             gqa: Some(GqaKvFormat::uniform(KvPrecision::I8)), swa: Some(KvPrecision::Fp8), draft: Some(KvPrecision::I8) };
-        assert!(set.mla(MlaKvLayout::Fp8).is_err());
+        assert_eq!(set.mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::I8));
+        assert!(set.mla(MlaKvLayout::Fp8).unwrap().float().is_err());
         assert!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
         assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err());
         assert!(set.draft_gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
         assert!(set.draft_gqa_rows(GqaRowKvLayout::Fp8).is_err());
-        assert!(set.draft_mla(MlaKvLayout::Fp8).is_err());
+        assert_eq!(set.draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed), Ok(MlaKvLayout::I8));
+        let i4 = KvFormatSet { draft: Some(KvPrecision::I4), ..Default::default() };
+        assert!(i4.draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed).is_err());
+        assert_eq!(i4.draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::FullContext), Ok(MlaKvLayout::I4));
         assert_eq!(KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() }
-            .draft_mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::Bf16));
+            .draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed), Ok(MlaKvLayout::Bf16));
         assert_eq!(KvFormatSet { draft: Some(KvPrecision::Fp8), ..Default::default() }
             .draft_gqa_planes(GqaPlaneKvLayout::Bf16), Ok(GqaPlaneKvLayout::Fp8));
         assert_eq!(KvFormatSet { draft: Some(KvPrecision::Fp8), ..Default::default() }
             .draft_gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Fp8));
-        assert_eq!(KvFormatSet::default().draft_mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::Fp8));
+        assert_eq!(KvFormatSet::default().draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed), Ok(MlaKvLayout::Fp8));
         assert_eq!(set.mimo_full(MimoKvLayout::Bf16), Ok(MimoKvLayout::I8));
         assert_eq!(set.mimo_swa(MimoKvLayout::I8), Ok(MimoKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Bf16));

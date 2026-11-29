@@ -18,7 +18,7 @@ fn cfg() -> GlmDsaConfig {
 fn pool_facts(cfg: &GlmDsaConfig, cards: &[u64], context: impl Into<planner::Context>,
     requested: Option<u64>, unit_rows: u64) -> crate::placement::PoolFacts {
     let cache = match cfg.variant.ml4() {
-        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, cards.len()).unwrap(),
+        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, cards.len()).unwrap(),
         None => crate::serving_capacity::glm_cache_geometry(cfg, cfg.layers, cards.len()).unwrap(),
     };
     let units = cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
@@ -1437,7 +1437,7 @@ fn one_contract_activates_physical_owners_by_shape_home_and_unique_target_count(
                 );
                 assert_eq!(
                     owner("glm.target.gpu.0.kv.0").bytes,
-                    searched(33 * super::super::RECORD_PAGE_BYTES)
+                    searched(33 * super::super::record_page_bytes(&cfg))
                 );
                 assert_eq!(
                     owner("glm.target.gpu.0.prefill.rows.h").bytes,

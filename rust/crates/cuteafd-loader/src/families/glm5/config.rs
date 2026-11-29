@@ -67,6 +67,10 @@ pub struct GlmDsaConfig {
     pub mtp_layers: usize,
     pub eos_tokens: Vec<u32>,
     pub variant: GlmVariant,
+    /// The latent records this launch stores (`MLA_KV_CACHE`, [`cuteafd_core::MlaKvLayout::glm`]):
+    /// a launch choice, not checkpoint metadata. [`Self::from_hf`] reads FP8, the shipping
+    /// record; every record size derives from it.
+    pub kv_cache: cuteafd_core::MlaKvLayout,
 }
 
 impl GlmDsaConfig {
@@ -175,6 +179,7 @@ impl GlmDsaConfig {
             mtp_layers: v["num_nextn_predict_layers"].as_u64().unwrap_or(0) as usize,
             eos_tokens,
             variant: GlmVariant::Glm,
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8,
         })
     }
 
@@ -212,6 +217,7 @@ impl GlmDsaConfig {
             mtp_layers: 0,
             eos_tokens: cfg.eos_tokens.clone(),
             variant: GlmVariant::MistralLarge4(Box::new(cfg)),
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8,
         })
     }
 
@@ -233,10 +239,17 @@ impl GlmDsaConfig {
     /// Whether `layer` owns (computes and caches) its latent.
     pub fn owns_kv(&self, layer: usize) -> bool { self.kv_source(layer) == layer }
 
-    /// Latent record bytes of `layer` in [`super::KV_LAYOUT`]: 656 (512 E4M3 + 4 F32 scales + 64
-    /// BF16 RoPE) or 528 without RoPE.
+    /// This configuration storing `kv_cache` latent records (the launch's `MLA_KV_CACHE`).
+    pub fn with_kv_cache(mut self, kv_cache: cuteafd_core::MlaKvLayout) -> Self {
+        self.kv_cache = kv_cache;
+        self
+    }
+
+    /// Latent record bytes of `layer` in [`Self::kv_cache`]: FP8 656 (512 E4M3 + 4 F32 scales +
+    /// 64 BF16 RoPE) or 528 without RoPE; BF16 1152/1024; the K1 integer records `i8` 672,
+    /// `i8:i8` 608, `i4` 416, `i4:i8` 352, NoPE `i8` 544, `i4` 288.
     pub fn record_bytes(&self, layer: usize) -> usize {
-        super::KV_LAYOUT.record_bytes_for(self.kv_lora_rank, if self.rope(layer) { self.qk_rope_head_dim } else { 0 })
+        self.kv_cache.record_bytes_for(self.kv_lora_rank, if self.rope(layer) { self.qk_rope_head_dim } else { 0 })
     }
 
     /// The plan family descriptor this checkpoint is admitted under.

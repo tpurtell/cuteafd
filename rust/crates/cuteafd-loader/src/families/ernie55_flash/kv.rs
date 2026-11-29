@@ -58,7 +58,8 @@ impl KvFormats {
     /// and the dSpark rings from the drafter cache. A BF16 drafter ring has no
     /// layout (`v41_dspark_attention` reads FP8 only) and fails closed.
     pub fn resolve(set: &KvFormatSet) -> Result<Self, KvFormatError> {
-        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?, draft: set.dspark_ring(Self::DEFAULT.draft)? })
+        // ERNIE's MLA-DSA programs read BF16/FP8 records; the K1 integer records are not wired here.
+        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?.float()?, draft: set.dspark_ring(Self::DEFAULT.draft)? })
     }
 }
 

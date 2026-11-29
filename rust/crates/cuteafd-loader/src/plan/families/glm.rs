@@ -596,10 +596,18 @@ impl FamilyModel for GlmModel {
         if options.native_mtp_layers > 0 {
             return Err(CacheGeometryError::Unsupported { family: self.id, what: "native MTP is not executed; reserve DFlash separately" });
         }
+        // The launch's MLA records (`MLA_KV_CACHE`); the checkpoint config reads FP8.
         match &self.cache_cfg {
-            GlmCacheConfig::Dsa(cfg) => glm_cache_geometry(cfg, cfg.layers, options.coordinator_ranks).map(Some),
-            GlmCacheConfig::Flash(cfg) => glm_flash_rank_cache_geometry_rows(cfg, cfg.layers, options.coordinator_ranks,
-                options.glmf_index, options.kda_state_bytes, if options.decode_rows > 64 { 128 } else { 64 }).map(Some),
+            GlmCacheConfig::Dsa(cfg) => {
+                let cfg = cfg.clone().with_kv_cache(options.mla_kv);
+                glm_cache_geometry(&cfg, cfg.layers, options.coordinator_ranks).map(Some)
+            }
+            GlmCacheConfig::Flash(cfg) => {
+                let cfg = cfg.clone().with_kv_cache(options.mla_kv).map_err(|_| CacheGeometryError::Unsupported {
+                    family: self.id, what: "an MLA RoPE storage choice for NoPE records" })?;
+                glm_flash_rank_cache_geometry_rows(&cfg, cfg.layers, options.coordinator_ranks,
+                    options.glmf_index, options.kda_state_bytes, if options.decode_rows > 64 { 128 } else { 64 }).map(Some)
+            }
         }
     }
 

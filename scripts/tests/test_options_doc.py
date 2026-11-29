@@ -586,7 +586,8 @@ while read -r key value; do
   fi
 done
 """
-    spellings = ["bf16", "fp8", "i8", "i4", "int8", "bf16:bf16", "fp8:fp8", "i8:i8", "fp8:bf16", "i8:i4", "fp8:i8"]
+    spellings = ["bf16", "fp8", "i8", "i4", "int8", "bf16:bf16", "fp8:fp8", "i8:i8", "fp8:bf16", "i8:i4", "fp8:i8",
+                 "i8:bf16", "i4:bf16", "i4:i8"]
     cases = "".join(f"{key} {value}\n" for key in registry for value in spellings)
     result = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", family], cwd=ROOT,
                             input=cases, capture_output=True, text=True)
@@ -595,8 +596,9 @@ done
         verdict, key, value, *canonical = line.split()
         first, _, second = value.partition(":")
         if key == "MLA_KV_CACHE":
-            # A bare MLA value keeps the BF16 RoPE key; `content:bf16` is the same choice.
-            expected = first if second in ("", "bf16") else None
+            # A bare MLA value keeps the BF16 RoPE key; `content:bf16` is the same choice. Any
+            # other RoPE component is its own registry value (`i8:i8`), or refused.
+            expected = first if second in ("", "bf16") else value
         elif key == "GQA_KV_CACHE":
             # A bare GQA value names both halves; `x:x` is the same choice.
             expected = first if second in ("", first) else None

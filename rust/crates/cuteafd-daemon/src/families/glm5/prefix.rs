@@ -370,7 +370,7 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     fn identity(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let cfg = &self.engine.cfg;
-        let kv = KvRecords::Mla { layout: cuteafd_loader::families::glm5::KV_LAYOUT,
+        let kv = KvRecords::Mla { layout: cfg.kv_cache,
             latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim };
         let ranks = self.engine.ranks();
         let split = if self.parity() { KvSplit::Tokens { ranks } }

@@ -2274,10 +2274,17 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, fam
     assert "docker run -d" not in result.stderr
 
 
+# The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM-family
+# bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
+# kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_KERNELS; plan.rs kv_cache_keys tests): this
+# sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_not_serve checks they reach it.
 @pytest.mark.parametrize("family,extra,message", [
-    ("glm5", "MLA_KV_CACHE=bf16\n", "MLA_KV_CACHE=bf16 is not a glm5 KV cache format (supported: fp8)"),
     ("glm5_flash", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
-    ("glm5", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8 is not a glm5 KV cache format (supported: fp8)"),
+    ("glm5_flash", "MLA_KV_CACHE=i8:i8\n", "MLA_KV_CACHE=i8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
+    ("glm5", "MLA_KV_CACHE=fp8:i8\n",
+     "MLA_KV_CACHE=fp8:i8 is not a glm5 KV cache format (supported: fp8, bf16, i8, i8:i8, i4, i4:i8)"),
+    ("glm5", "MLA_KV_CACHE=i8:i4\n",
+     "MLA_KV_CACHE=i8:i4 is not a glm5 KV cache format (supported: fp8, bf16, i8, i8:i8, i4, i4:i8)"),
 ])
 def test_fixed_and_nope_mla_caches_refuse_other_values(tmp_path, family, extra, message):
     model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
@@ -2293,7 +2300,11 @@ def test_fixed_mla_cache_accepts_its_format_spelled_out(tmp_path, family, value)
     model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
     result = _family_launch_result(tmp_path, _kv_kind_config(family), model, f"SPECULATOR=off\nMLA_KV_CACHE={value}\n")
     assert result.returncode == 0, result.stderr
-    assert "--mla-kv-cache" not in result.stderr
+    # fp8 spelled out reaches the plan canonically; the fp8-only serve engine takes no MLA flag.
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan " in line and "--resolve-settings-only" not in line))
+    assert plan[plan.index("--mla-kv-cache") + 1] == "fp8"
+    assert "--mla-kv-cache" not in next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
 
 
 def test_kv_format_is_an_unknown_key(tmp_path):
@@ -3670,6 +3681,30 @@ def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
     assert f"DRAFT_KV_CACHE={value} is not a glm5_flash KV cache format (supported: fp8, bf16)" in result.stderr
     assert not any(line.startswith(("docker ", "ssh ", "nest ")) and "--resolve-settings-only" not in line
                    for line in result.stderr.splitlines())
+
+
+@pytest.mark.parametrize("family, value, canonical", [
+    ("glm5", None, "fp8"), ("glm5", "fp8:bf16", "fp8"), ("glm5", "i8:bf16", "i8"), ("glm5", "i8:i8", "i8:i8"),
+    ("glm5", "i4:i8", "i4:i8"), ("glm5", "bf16", "bf16"), ("glm5_flash", "i4", "i4"), ("glm5_flash", None, "fp8")])
+def test_glm_mla_kv_cache_reaches_the_plan_and_not_serve(tmp_path, family, value, canonical):
+    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan, which refuses every GLM-family
+    record but fp8 until the K2 kernels land; the fp8-only serve engine takes no MLA flag."""
+    config = ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
+              if family == "glm5" else SPLIT_CONFIGS["glm5_flash"])
+    result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "")
+    assert result.returncode == 0, result.stderr
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan " in line and "--resolve-settings-only" not in line))
+    assert plan[plan.index("--mla-kv-cache") + 1] == canonical
+    serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
+    assert "--mla-kv-cache" not in serve
+
+
+@pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])
+def test_glm_flash_mla_kv_cache_names_no_rope_storage(tmp_path, value):
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/model", f"MLA_KV_CACHE={value}\n")
+    assert result.returncode == 2, result.stderr
+    assert "NoPE" in result.stderr or "is not a glm5_flash KV cache format" in result.stderr
 
 
 @pytest.mark.parametrize("family", ["glm5", "glm5_flash"])

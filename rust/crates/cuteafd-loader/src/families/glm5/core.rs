@@ -1271,6 +1271,25 @@ mod tests {
     }
 
     #[test]
+    fn planner_cache_geometry_charges_the_launch_mla_records() -> Result<()> {
+        use crate::plan::{family::Family, FamilyModel};
+        use crate::serving_capacity::{glm_cache_geometry, CacheOptions};
+        let cfg = GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config())?;
+        let checkpoint = checkpoint(&cfg);
+        let model = crate::plan::families::glm::GLM5.open(&checkpoint)?;
+        let fp8 = model.cache_geometry(CacheOptions::default())?.unwrap().ranks[0].persistent_unit_bytes;
+        for &layout in <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+            let geometry = model.cache_geometry(CacheOptions { mla_kv: layout, ..Default::default() })?.unwrap();
+            let expected = glm_cache_geometry(&cfg.clone().with_kv_cache(layout), cfg.layers, 1)?;
+            assert_eq!(geometry.ranks[0].persistent_unit_bytes, expected.ranks[0].persistent_unit_bytes, "{layout}");
+            // Each 64-row page of every layer differs from FP8 by the record difference alone.
+            assert_eq!(geometry.ranks[0].persistent_unit_bytes as i64 - fp8 as i64,
+                64 * cfg.layers as i64 * (layout.record_bytes() as i64 - 656), "{layout}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_operand_admission_preserves_logical_crop_and_keep_list() -> Result<()> {
         use crate::plan::{family::Family, FamilyModel, format::{Encoding, QuantOperand}, spec::{Component, TensorRole}};
         let mut cfg = GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config())?;

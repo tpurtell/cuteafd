@@ -525,7 +525,8 @@ mod charge_tests {
             index_heads: 32, index_head_dim: 128, index_topk: 2048, indexers: vec![GlmIndexer::Full; 78],
             first_moe_layer: 3, dense_intermediate: 12288, experts: 256, topk: 8, moe_intermediate: 2048,
             shared_experts: 1, routed_scale: 2.5, rope_theta: 8000000.0, rms_norm_eps: 1e-5,
-            mtp_layers: 1, eos_tokens: vec![154820], variant: cuteafd_loader::families::glm5::GlmVariant::Glm };
+            mtp_layers: 1, eos_tokens: vec![154820], variant: cuteafd_loader::families::glm5::GlmVariant::Glm,
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         let root = tempfile::tempdir().unwrap();
         cuteafd_loader::plan::testing::exlr8::glm_snapshot(root.path());
         let records = cuteafd_loader::plan::exlr8::dense::DenseRecord::inventory(root.path()).unwrap();

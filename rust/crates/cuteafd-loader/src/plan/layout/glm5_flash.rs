@@ -57,7 +57,8 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
     let mut pool = 0;
     let mut waste = Vec::new();
     let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet)> {
-        let cfg = GlmNextConfig::from_hf(&checkpoint.config)?;
+        // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
+        let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
         anyhow::ensure!(!options.tp2_dflash || (ranks == 2 && !options.glmf_drafter_disabled
             && options.drafter_bytes == 0),
             "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");

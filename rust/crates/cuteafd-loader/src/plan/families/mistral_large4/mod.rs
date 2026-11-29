@@ -387,7 +387,7 @@ impl FamilyModel for Model {
 
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
-        crate::serving_capacity::mistral_large4_cache_geometry(&self.cfg, options.coordinator_ranks).map(Some)
+        crate::serving_capacity::mistral_large4_cache_geometry(&self.cfg, options.mla_kv, options.coordinator_ranks).map(Some)
     }
 
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {

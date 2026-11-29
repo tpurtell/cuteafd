@@ -1224,7 +1224,7 @@ impl Opened {
         let requested_pool = cuteafd_loader::placement::PoolPolicy::normalize_request(Some(args.pool_tokens as u64));
         let card_bytes = cards.iter().map(|&(_, logical)| logical).collect::<Vec<_>>();
         let cache = if let Some(ml4) = self.cfg.variant.ml4() {
-            cuteafd_loader::serving_capacity::mistral_large4_cache_geometry(ml4, 1)?
+            cuteafd_loader::serving_capacity::mistral_large4_cache_geometry(ml4, self.cfg.kv_cache, 1)?
         } else { cuteafd_loader::serving_capacity::glm_cache_geometry(&self.cfg, layers, 1)? };
         let unit = cache.ranks[0].persistent_unit_bytes;
         let mut pool_facts = cuteafd_loader::placement::PoolFacts::new(*serving_context,

@@ -1590,7 +1590,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
     // concatenates those owners, so its aggregate is the single-owner geometry.
     let cache = if id == "glm5_flash" {
         use crate::placement::AttentionPlacement;
-        let cfg = crate::families::glm5_flash::GlmNextConfig::from_hf(&checkpoint.config)?;
+        let cfg = crate::families::glm5_flash::GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
         let attention = report.attention_placement;
         let index = match attention {
             AttentionPlacement::Context => crate::serving_capacity::GlmfIndexCache::Compact,
