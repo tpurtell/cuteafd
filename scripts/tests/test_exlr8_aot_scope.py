@@ -241,6 +241,29 @@ def test_spark_and_coordinator_program_geometry_by_scope(tmp_path):
     assert fields['GEOMETRY'] == 'glm,glm2,kimik3,kimik31,dense_trellis_k6,kimi_split,glm_stage,glm2_stage,expert_reply'
 
 
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='needs cmake')
+def test_ernie55_target_geometry_is_explicit_coordinator_scope(tmp_path):
+    fields, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_ERNIE55F_AOT='ON')
+    assert fields == {'GEOMETRY': 'ernie55f,dense_trellis_k6,expert_reply',
+                      'DENSE': 'ernie55f', 'ROLE': 'coordinator'}
+    base, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON',
+                                CUTEAFD_ENABLE_GLM_AOT='ON')
+    off, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON',
+                               CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_ERNIE55F_AOT='OFF')
+    assert off == base
+    combined, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON',
+                                    CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_ERNIE55F_AOT='ON')
+    assert combined['DENSE'] == 'kimik3;glm;ernie55f'
+    assert combined['GEOMETRY'].replace(',ernie55f', '') == base['GEOMETRY']
+    assert combined['GEOMETRY'].split(',').count('dense_trellis_k6') == 1
+    fields, error = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121',
+                                     CUTEAFD_ENABLE_ERNIE55F_AOT='ON')
+    assert fields is None and 'coordinator programs require the SM120 build' in error
+    fields, error = _program_geometry(tmp_path, CUTEAFD_ENABLE_ERNIE55F_AOT='ON',
+                                     CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_CONTEXT_SPLIT_AOT='ONLY')
+    assert fields is None and 'ERNIE target programs cannot be exported with context-split ONLY' in error
+
+
 def test_exporter_forwards_role_to_the_fork_and_appends_last():
     text = (ROOT / 'python/tools/aot/export_b12x_dsv4_aot.py').read_text()
     assert '"--exlr8-role", choices=("all", "coordinator", "spark")' in text

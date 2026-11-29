@@ -303,6 +303,9 @@ def test_shared_scope_knob_keeps_k6_default_and_native_family_fallback():
     assert scope("ml4", "glm") == (("ml4",), ())
     assert scope("ml4,glmf,step5,glm", "glm") == (("glm", "glmf", "step5", "ml4"), ("glm", "glmf"))
     assert scope("step5,glmf,glm", "glm") == (("glm", "glmf", "step5"), ("glm", "glmf"))
+    assert scope("ernie55f", None) == (("ernie55f",), ())
+    assert scope("ernie55f,hy4,kimik3,glmf", "glm") == (
+        ("kimik3", "glmf", "hy4", "ernie55f"), ("glmf",))
     for families in ("", "glm,", "other"):
         with pytest.raises(ValueError, match="dense-trellis-families"):
             scope(families, "glm")

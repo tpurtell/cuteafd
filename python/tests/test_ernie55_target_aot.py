@@ -99,6 +99,16 @@ def test_target_manifest_matches_qualified_components():
     qualified = {p.stem for p in prior.glob("*.json")} - {"phase_draft"}
     assert set(programs) == qualified
     assert len(programs) == 21
+    assert manifest["families"]["ernie55f"] == {
+        "hidden": 4096, "local_heads": [64, 32], "hca_dim": 512,
+        "mla_value_dim": 256, "target_only": True,
+    }
+    # This receipt is for an explicitly isolated target scope, not a
+    # combined release or the bundled dSpark runtime.
+    coordinator = manifest["capability"] == [12, 0]
+    assert set(manifest["families"]) == ({"ernie55f", "dense_trellis_k6"} if coordinator else {"ernie55f"})
+    assert len(manifest["programs"]) == (89 if coordinator else 21)
+    assert len({p["name"] for p in manifest["programs"]}) == len(manifest["programs"])
     package = runpy.run_path(str(AOT / "package_exl3_aot.py"))
     for program in manifest["programs"]:
         assert len(program["name"].encode("ascii")) < 64

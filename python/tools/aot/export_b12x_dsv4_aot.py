@@ -2159,9 +2159,9 @@ def context_split_programs(g, decode_rows: int, max_context: int):
 
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
-    if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4"}:
-        raise ValueError("--dense-trellis-families takes kimik3, glm, glmf, step5, muse, ml4, inkling2, hy4f and/or hy4")
-    k6 = tuple(name for name in ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4") if name in requested)
+    if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f"}:
+        raise ValueError("--dense-trellis-families takes kimik3, glm, glmf, step5, muse, ml4, inkling2, hy4f, hy4 and/or ernie55f")
+    k6 = tuple(name for name in ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f") if name in requested)
     native = tuple(name for name in k6 if name in ("glm", "glmf")) \
         if families is not None else tuple(filter(None, (exlr8_family or "").split(",")))
     return k6, native
@@ -2173,7 +2173,7 @@ VALID_GEOMETRIES = frozenset((
     "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply",
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
-    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention",
+    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f",
 ))
 
 
@@ -2236,6 +2236,8 @@ def build_worklist(args, props):
     }
     work = []
     for name in geometries:
+        if name == "ernie55f":
+            continue  # append target standalone ops after existing families
         if name == "native_experts":
             from spark_packages import native_spark_artifacts
             from b12x.moe._shared.kernels.v4_stream_pipeline import compile_v4_stream_segments_aot
@@ -2675,6 +2677,19 @@ def build_worklist(args, props):
                 fp32_partials=flash and params["route"] == "decode",
                 plan_capacity_rows=params.get("plan_capacity_rows"), precision="bf16")
         work.append((family, f"{suffix}_bf16", op, {**params, "attention_precision": "bf16"}, compile_))
+    if "ernie55f" in geometries:
+        from export_b12x_ernie55_aot import programs as ernie55_programs
+        extent = min(int(args.max_context), 1048576)
+        rows = max(args.decode_rows, args.prefill_rows)
+        if not 0 < rows <= 4096 or not 0 < extent <= 1048576:
+            raise SystemExit("ERNIE target export requires rows <= 4096 and positive context")
+        manifest["families"]["ernie55f"] = {
+            "hidden": 4096, "local_heads": [64, 32], "hca_dim": 512,
+            "mla_value_dim": 256, "target_only": True,
+        }
+        manifest["family_capacities"]["ernie55f"] = {"max_context": extent}
+        work += [("ernie55f", *item) for item in ernie55_programs(
+            rows, extent)]
     return manifest, work
 
 
@@ -2824,9 +2839,10 @@ def parse_args(argv=None):
                              "glm_stage/glm2_stage (full/TP2 GLM primitive boundaries), "
                              "glmf_stage/glmf2_stage (full/TP2 GLM Flash primitive boundaries), "
                              "dense_trellis_k6 (native K6 core projections), "
-                             "native_attention (block-128 FP8 projection stages)")
+                             "native_attention (block-128 FP8 projection stages), "
+                             "ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2 "
+                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
@@ -2869,7 +2885,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31 and/or native_attention")
+                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention and/or ernie55f")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     from b12x._lib.aot_target import describe_target
@@ -2882,8 +2898,8 @@ def main() -> None:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts") for g in geometries)):
-        raise SystemExit("coordinator programs export on SM120 (K1 primitives also on SM121)")
+    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f") for g in geometries)):
+        raise SystemExit("coordinator programs export on SM120 (K1 and standalone ERNIE primitives also on SM121)")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     selected = set(args.only.split(",")) if args.only else None
