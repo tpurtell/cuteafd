@@ -899,7 +899,10 @@ mkdir -p "$root"
 # root that owns this host's validated WIP root (<cache root>/builds/...), at any depth.
 case "$root" in
   "$HOME/.cache/cuteafd/builds/"*) CUTEAFD_CACHE_ROOT="$HOME/.cache/cuteafd" ;;
-  *) CUTEAFD_CACHE_ROOT="${root%%/peerswarm.state/caches/builds/*}/peerswarm.state/caches" ;;
+  # Match only after $HOME/, so a HOME that itself sits under a peerswarm.state tree
+  # (script tests in the gate scratch) never resolves to the outer tree's caches.
+  *) rel="${root#"$HOME"/}"
+     CUTEAFD_CACHE_ROOT="$HOME/${rel%%/peerswarm.state/caches/builds/*}/peerswarm.state/caches" ;;
 esac
 export CUTEAFD_CACHE_ROOT
 cache_args=()
