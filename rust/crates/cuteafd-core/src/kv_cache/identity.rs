@@ -9,7 +9,8 @@
 //! the records ([`KvSplit`]). Two snapshots are compatible only when their identities are equal;
 //! the prefix cache compares them before it copies any host bytes.
 use super::format::{
-    GqaPlaneKvLayout, GqaRowKvLayout, MimoKvLayout, MlaKvLayout, PhysicalKvLayout, MLA_LATENT_DIMS, MLA_ROPE_DIMS,
+    GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, MimoKvLayout, MlaKvLayout, PhysicalKvLayout,
+    MLA_LATENT_DIMS, MLA_ROPE_DIMS,
 };
 
 /// One cache's records as a snapshot stores them.
@@ -17,8 +18,11 @@ use super::format::{
 pub enum KvRecords {
     /// MLA records of `latent` content dims and `rope` RoPE-key dims (0: NoPE records).
     Mla { layout: MlaKvLayout, latent: usize, rope: usize },
-    /// Separate K and V planes of `kv_heads` heads of `head_dim` dims.
+    /// Separate K and V planes of `kv_heads` heads of `head_dim` dims, one padded row per token.
     GqaPlanes { layout: GqaPlaneKvLayout, kv_heads: usize, head_dim: usize },
+    /// Separate K and V pages of `kv_heads` heads of `head_dim` dims: every row's codes, then
+    /// every row's descales.
+    GqaPagePlanes { layout: GqaPagePlaneKvLayout, kv_heads: usize, head_dim: usize },
     /// One K|V row of `kv_heads` heads of `head_dim` dims.
     GqaRows { layout: GqaRowKvLayout, kv_heads: usize, head_dim: usize },
     /// MiMo's records: `kv_heads` heads of `k_dim` key and `v_dim` value dims.
@@ -38,6 +42,10 @@ impl KvRecords {
         Self::GqaPlanes { layout, kv_heads, head_dim }
     }
 
+    pub const fn gqa_page_planes(layout: GqaPagePlaneKvLayout, kv_heads: usize, head_dim: usize) -> Self {
+        Self::GqaPagePlanes { layout, kv_heads, head_dim }
+    }
+
     pub const fn gqa_rows(layout: GqaRowKvLayout, kv_heads: usize, head_dim: usize) -> Self {
         Self::GqaRows { layout, kv_heads, head_dim }
     }
@@ -50,7 +58,8 @@ impl KvRecords {
     pub const fn record_bytes(self) -> Option<usize> {
         Some(match self {
             Self::Mla { layout, latent, rope } => layout.record_bytes_for(latent, rope),
-            Self::GqaPlanes { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim),
+            Self::GqaPlanes { layout, kv_heads, head_dim } => 2 * layout.plane_record_bytes(kv_heads, head_dim),
+            Self::GqaPagePlanes { layout, kv_heads, head_dim } => 2 * layout.row_bytes(kv_heads, head_dim),
             Self::GqaRows { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim),
             Self::Mimo { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
             Self::Native => return None,
@@ -67,6 +76,9 @@ impl std::fmt::Display for KvRecords {
             Self::Mla { layout: l, latent, rope } => { layout(f, "mla", l)?; write!(f, "[{latent}+{rope}]") }
             Self::GqaPlanes { layout: l, kv_heads, head_dim } => {
                 layout(f, "gqa_planes", l)?; write!(f, "[{kv_heads}x{head_dim}]")
+            }
+            Self::GqaPagePlanes { layout: l, kv_heads, head_dim } => {
+                layout(f, "gqa_page_planes", l)?; write!(f, "[{kv_heads}x{head_dim}]")
             }
             Self::GqaRows { layout: l, kv_heads, head_dim } => {
                 layout(f, "gqa_rows", l)?; write!(f, "[{kv_heads}x{head_dim}]")
@@ -180,6 +192,9 @@ mod tests {
             all.extend([KvRecords::gqa_planes(l, 8, 128), KvRecords::gqa_planes(l, 4, 128), KvRecords::gqa_planes(l, 8, 64)]);
         }
         for &l in GqaRowKvLayout::ALL { all.extend([KvRecords::gqa_rows(l, 8, 64), KvRecords::gqa_rows(l, 8, 128)]); }
+        for &l in GqaPagePlaneKvLayout::ALL {
+            all.extend([KvRecords::gqa_page_planes(l, 4, 128), KvRecords::gqa_page_planes(l, 2, 128)]);
+        }
         for &l in MimoKvLayout::ALL { all.extend([KvRecords::mimo(l, 8, 192, 128), KvRecords::mimo(l, 4, 192, 128)]); }
         all
     }
@@ -230,7 +245,11 @@ mod tests {
     fn records_derive_their_bytes_from_the_layout() {
         assert_eq!(KvRecords::mla(MlaKvLayout::Fp8).record_bytes(), Some(656));
         assert_eq!(KvRecords::Mla { layout: MlaKvLayout::Fp8, latent: 512, rope: 0 }.record_bytes(), Some(528));
-        assert_eq!(KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 2, 256).record_bytes(), Some(1040));
+        assert_eq!(KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 4, 192).record_bytes(), Some(2 * 784));
+        assert_eq!(KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 2, 256).record_bytes(), Some(1040));
+        // MiniMax: 64 rows of a two-head K or V page are the daemon's 17,408 B.
+        assert_eq!(KvRecords::gqa_page_planes(GqaPagePlaneKvLayout::Fp8, 2, 128).record_bytes(), Some(2 * 272));
+        assert_eq!(64 * GqaPagePlaneKvLayout::Fp8.row_bytes(2, 128), 17408);
         assert_eq!(KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 8, 64).record_bytes(), Some(1088));
         assert_eq!(KvRecords::mimo(MimoKvLayout::Int8, 8, 192, 128).record_bytes(), Some(2880));
         assert_eq!(KvRecords::Native.record_bytes(), None);
@@ -238,5 +257,6 @@ mod tests {
         for &l in GqaPlaneKvLayout::ALL { assert_eq!(l.version(), 1); }
         for &l in GqaRowKvLayout::ALL { assert_eq!(l.version(), 1); }
         for &l in MimoKvLayout::ALL { assert_eq!(l.version(), 1); }
+        for &l in GqaPagePlaneKvLayout::ALL { assert_eq!(l.version(), 1); }
     }
 }

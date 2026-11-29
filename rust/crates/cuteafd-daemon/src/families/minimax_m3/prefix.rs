@@ -122,7 +122,7 @@ impl<'a> MiniMaxPrefix<'a> {
         // of every layer on each rank (and both index planes), a layers split whole layers.
         let kv_heads = if heads { banks.iter().map(|bank| bank.layout.kv_heads() as usize).sum() }
             else { first.layout.kv_heads() as usize };
-        let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", cuteafd_core::KvRecords::gqa_planes(
+        let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", cuteafd_core::KvRecords::gqa_page_planes(
                 cuteafd_ffi::minimax_m3::KV_LAYOUT, kv_heads, cuteafd_ffi::minimax_m3::KV_HEAD_DIM))
             .with_draft(draft.as_ref().map(|draft| draft.drafter.kv_records()))
             .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
@@ -412,11 +412,11 @@ mod tests {
         let scratch = Rc::new(Allocation::new(banks[0].stream.device, 256, Tag::workspace("minimax/unit"))?);
         let family = MiniMaxPrefix::new(banks, scratch)?;
         assert_eq!(family.layout().page_bytes, cfg.layers * 2 * (17408 + 17408 + 8448));
-        use cuteafd_core::{GqaPlaneKvLayout, KvRecords, KvSplit};
+        use cuteafd_core::{GqaPagePlaneKvLayout, KvRecords, KvSplit};
         let heads = family.record_format();
-        assert_eq!((heads.kv, heads.split, heads.draft), (KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 4, 128),
+        assert_eq!((heads.kv, heads.split, heads.draft), (KvRecords::gqa_page_planes(GqaPagePlaneKvLayout::Fp8, 4, 128),
             KvSplit::Heads { ranks: 2 }, None));
-        assert_eq!(heads.to_string(), "minimax_msa_index_v1/kv=gqa_planes-fp8-v1[4x128]/draft=cold/tp=heads2");
+        assert_eq!(heads.to_string(), "minimax_msa_index_v1/kv=gqa_page_planes-fp8-v1[4x128]/draft=cold/tp=heads2");
         let layers = self::family(&library, 4)?;
         assert_eq!(layers.record_format().split, KvSplit::Layers { ranks: 2 });
         assert_eq!(layers.record_format().kv, heads.kv);

@@ -386,6 +386,7 @@ impl PhysicalKvLayout for GqaPagePlaneKvLayout {
         match self { Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8) }
     }
     fn label(self) -> &'static str { GqaPagePlaneKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Fp8 => 1 } }
 }
 parse_layout!(GqaPagePlaneKvLayout, GqaKvFormat::uniform);
 
