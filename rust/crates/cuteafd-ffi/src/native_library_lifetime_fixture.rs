@@ -69,6 +69,8 @@ impl Fixture {
             "fixture directory must be an absolute path without '..' under {}",
             allowed_list()
         );
+        cuteafd_core::paths::assert_safe_build_filesystem(&root)
+            .map_err(|reason| anyhow::anyhow!("unsafe fixture build filesystem: {reason}"))?;
         let existing = root
             .ancestors()
             .find(|path| path.exists())
@@ -456,6 +458,7 @@ mod device_free_tests {
     #[test]
     fn build_in_accepts_canonical_builds_root_and_rejects_outside_or_parent_escapes() -> Result<()> {
         let builds = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
+        cuteafd_core::paths::assert_safe_build_filesystem(&builds).map_err(anyhow::Error::msg)?;
         fs::create_dir_all(&builds)?;
         let temp = tempfile::Builder::new().prefix("fixture-root-check-").tempdir_in(&builds)?;
         let fixture = Fixture::build_in(temp.path())?;
@@ -482,11 +485,13 @@ mod device_free_tests {
         let error = Fixture::build_in(&escape).err().context("parent dir traversal must be refused")?;
         assert!(error.to_string().contains("without '..'"), "{error:#}");
 
+        // Prohibited /mnt/scratch must be refused by the filesystem guard specifically,
+        // before any containment check or directory creation.
         let scratch = std::path::Path::new("/mnt/scratch/fixture-must-fail");
         let error = Fixture::build_in(scratch).err().context("/mnt/scratch must be refused")?;
         assert!(
             error.to_string().contains("unsafe fixture build filesystem")
-                || error.to_string().contains("fixture directory must be under"),
+                && error.to_string().contains("/mnt/scratch"),
             "{error:#}"
         );
         Ok(())

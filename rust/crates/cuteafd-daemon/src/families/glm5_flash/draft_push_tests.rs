@@ -85,6 +85,7 @@ fn installed_flash_drafters_push_byte_identical_to_mount_within_admitted_staging
     let device = Device { library: &library, id: 0 };
     let socket_root = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?
         .join("glmf-draft-push-sockets");
+    cuteafd_core::paths::assert_safe_build_filesystem(&socket_root).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&socket_root)?;
     let (mut arms, mut skipped) = (0, 0);
     for repo in ["incoai/GLM-5.3-Flash-DFlash2", "RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"] {

@@ -679,3 +679,39 @@ fn small_graph_capture_is_typed_and_keeps_native_node_count() -> Result<()> {
     assert!(error.downcast_ref::<NativeStatusError>().is_none());
     Ok(())
 }
+
+#[test]
+fn explicit_unsafe_build_root_override_is_refused() -> Result<()> {
+    const CHILD: &str = "CUTEAFD_UNSAFE_BUILD_ROOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let empty_home = tempfile::tempdir_in("/tmp")?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_library_lifetime::explicit_unsafe_build_root_override_is_refused",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", empty_home.path())
+            .env("CUTEAFD_BUILD_ROOT", "/mnt/scratch")
+            .env_remove("CUTEAFD_CACHE_ROOT")
+            .env_remove("PEERSWARM_CACHES")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated unsafe-override check failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    assert!(
+        cuteafd_core::paths::allowed_build_roots().is_empty(),
+        "explicit CUTEAFD_BUILD_ROOT=/mnt/scratch must be excluded from allowed_build_roots"
+    );
+    let error = Fixture::build_in(std::path::Path::new("/mnt/scratch/fixture-override"))
+        .err()
+        .context("CUTEAFD_BUILD_ROOT=/mnt/scratch must fail closed")?;
+    assert!(error.to_string().contains("no existing safe CuteAFD builds root found"), "{error:#}");
+    Ok(())
+}
