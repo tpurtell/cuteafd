@@ -569,6 +569,15 @@ distribute_expert_slot() {{ echo distribute >> '{trace}'; }}
     assert ('docker start' in calls) == (running == 'false')
 
 
+def _peerswarm_bin():
+    """The binary scripts resolve (PEERSWARM_BIN, the checkout's build, then PATH):
+    a task worktree's peerswarm submodule is usually not built."""
+    spec = importlib.util.spec_from_file_location('peerswarm_resource', ROOT / 'scripts/hw/peerswarm_resource.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.peerswarm_bin()
+
+
 def _distribution_script(tmp_path, held, targets, *, bytes_='321798555', transfer=':'):
     """wip_distribute_sealed_expert with the real PeerSwarm resource scheduler and
     build-process.py on a private PEERSWARM_STATE_DIR."""
@@ -581,7 +590,7 @@ def _distribution_script(tmp_path, held, targets, *, bytes_='321798555', transfe
     locks.mkdir(parents=True)
     (tmp_path / 'scripts/build').mkdir(parents=True)
     shutil.copy(ROOT / 'scripts/build/build-process.py', tmp_path / 'scripts/build/build-process.py')
-    real_ps = str(ROOT / 'peerswarm/target/release/peerswarm')
+    real_ps = _peerswarm_bin()
     spy_ps = tmp_path / 'peerswarm-spy'
     spy_ps.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
@@ -662,7 +671,7 @@ def test_distribution_waits_out_a_busy_lock_and_names_the_timeout(tmp_path, monk
     monkeypatch.setenv('CUTEAFD_WIP_DISTRIBUTE_WAIT_S', '1')
     trace, locks, script = _distribution_script(tmp_path, '', ['ostrich'])
     ready = locks / 'blocker.json'
-    real_ps = str(ROOT / 'peerswarm/target/release/peerswarm')
+    real_ps = _peerswarm_bin()
     blocker = subprocess.Popen(
         [real_ps, '--root', str(ROOT), 'resource', 'hold', '--locks', 'sparks', '--wait', '10',
          '--owner', 'test-blocker', '--ready-file', str(ready)],
