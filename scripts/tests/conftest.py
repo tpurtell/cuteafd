@@ -28,6 +28,9 @@ SHELL_STARTUP_VARIABLES = ("BASH_ENV", "ENV")
 # sessions export) point at the shared peerswarm.state tree; tests derive theirs from HOME.
 CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWARM_CACHES", "PEERSWARM_ROOT")
 SCRIPTS = Path(__file__).resolve().parents[1]
+# What `peerswarm resource exec/hold` exports to the command it runs.
+LEASE_VARIABLES = ("CUTEAFD_HW_LOCKS_HELD", "PEERSWARM_LOCKS_HELD", "PEERSWARM_RESOURCE_TICKET",
+                   "PEERSWARM_GATE_TICKETS", "CUTEAFD_HW_GATE_TICKETS")
 
 
 def _bind_repo_scripts_package() -> None:
@@ -92,8 +95,9 @@ def isolated_lock_dir(tmp_path_factory):
     patch.setenv("CUTEAFD_LOCK_DIR", str(lock_dir))
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
-    # grant to the code under test: tests start holding nothing.
-    patch.delenv("CUTEAFD_HW_LOCKS_HELD", raising=False)
+    # grant, or tickets from the real scheduler, to the code under test.
+    for name in LEASE_VARIABLES:
+        patch.delenv(name, raising=False)
     for module in list(sys.modules.values()):
         source = getattr(module, "__file__", None)
         if not source or not any(hasattr(module, name) for name in LOCK_DIR_ATTRIBUTES):
