@@ -322,9 +322,11 @@ def test_build_runner_resolves_evidence_and_remote_dir_to_absolute_paths(tmp_pat
         assert result.returncode == 0, (result.stdout, result.stderr)
         log = (repo_runs / "abs-build.log").read_text(encoding="utf-8")
         assert f"--config {V10_CONFIG}" in log
+        # Unset, build.sh resolves the staging directory on the seed from that
+        # host's own home: this host's $HOME never names a remote path.
         remote_line = [l for l in log.splitlines()
                        if l.startswith("CUTEAFD_RELEASE_REMOTE_BUILD_DIR=")][0]
-        assert remote_line.split("=", 1)[1].startswith("/"), remote_line
+        assert remote_line.split("=", 1)[1].startswith("<unset: build.sh resolves builds/release-source-"), remote_line
         build_root_line = [l for l in log.splitlines()
                            if l.startswith("CUTEAFD_RELEASE_BUILD_ROOT=")][0]
         assert build_root_line.split("=", 1)[1].startswith("/"), build_root_line

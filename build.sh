@@ -58,9 +58,9 @@ roots of both roles instead of their default /tmp scratch. The same path is boun
 into each container, created and filesystem-guarded on the coordinator host and the
 seed Spark before any compile, and it is per-task: never share one between builds.
 CUTEAFD_RELEASE_REMOTE_BUILD_DIR selects where the Spark seed host stages the source
-tree and builds the expert images (default: a cuteafd-release-build directory in the
-seed host's own home). Use a fresh one per release so a previous staging tree cannot
-be reused.
+tree and builds the expert images (default: builds/release-source-<tag> under the
+seed host's own ~/Developer/cuteafd/peerswarm.state/caches, one per release tag, so
+a previous release's staging tree is never reused).
 CUTEAFD_RELEASE_SSH_CONFIG, CUTEAFD_RELEASE_BUILD_ROOT and
 CUTEAFD_RELEASE_REMOTE_BUILD_DIR must each be a canonical absolute path built from
 letters, digits, dot, underscore, plus and minus - no spaces, dot segments, trailing
@@ -554,10 +554,7 @@ release_sync() {
 }
 
 if [[ -z "$remote_dir" ]]; then
-  remote_dir="$(
-    release_ssh "$seed_host" \
-      'printf "%s/cuteafd-release-build" "$HOME"'
-  )"
+  remote_dir="$(release_remote_cache_path "$seed_host" "builds/release-source-$release_version")"
 fi
 
 # The Spark staging directory is embedded in remote shell command strings and in

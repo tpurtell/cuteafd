@@ -124,17 +124,18 @@ build_coordinator_dev() (
 )
 build_expert_dev() (
   [[ "$(ssh -o BatchMode=yes "$seed_host" uname -m)" == aarch64 ]] || release_die 'Spark build must be native arm64'
-  remote_dir="${CUTEAFD_DEV_IMAGE_REMOTE_DIR:-$(ssh -o BatchMode=yes "$seed_host" 'printf %s "$HOME"')/.cache/cuteafd/builds/devimg-$hash}"
+  remote_dir="${CUTEAFD_DEV_IMAGE_REMOTE_DIR:-$(release_remote_cache_path "$seed_host" "builds/devimg-$hash")}"
   release_validate_path_setting CUTEAFD_DEV_IMAGE_REMOTE_DIR "$remote_dir"
   ssh -o BatchMode=yes "$seed_host" python3 - "$remote_dir" <"$repo_root/scripts/build/assert-build-filesystem.py"
   ssh -o BatchMode=yes "$seed_host" "mkdir -p '$remote_dir'"
   (cd "$repo_root" && rsync -aR --delete --exclude .git .dockerignore docker/ \
     scripts/build/install-dev-cache-tools.sh scripts/build/install-nsys.sh "$seed_host:$remote_dir/")
   ssh -o BatchMode=yes "$seed_host" setsid --wait bash -s -- \
-    "$run_id" "$remote_dir" "$base_arm64" "$revision" "$hash" "$spark_tag" <<'REMOTE'
+    "$run_id" "$remote_dir" "$base_arm64" "$revision" "$hash" "$spark_tag" "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
-# Independent of the staging directory, so cancellation can arrive during rsync.
-process_dir="$HOME/.cache/cuteafd/builds/devimg-processes"
+# Independent of the staging directory, so cancellation can arrive during rsync:
+# the seed's own canonical cache root, expanded there by the ssh login shell.
+process_dir="${7:?missing remote cache root}/builds/devimg-processes"
 process_file="$process_dir/$1.pid"
 cancel_file="$process_dir/$1.cancel"
 mkdir -p "$process_dir"
@@ -160,9 +161,9 @@ REMOTE
 cancel_coordinator_dev() { :; } # The supervised group owns the local Docker client.
 cancel_expert_dev() {
   # Killing the SSH client alone does not reliably stop a remote Docker build.
-  timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$seed_host" bash -s -- "$run_id" <<'CANCEL'
+  timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$seed_host" bash -s -- "$run_id" "$(release_remote_cache_root)" <<'CANCEL'
 set -euo pipefail
-process_dir="$HOME/.cache/cuteafd/builds/devimg-processes"
+process_dir="${2:?missing remote cache root}/builds/devimg-processes"
 mkdir -p "$process_dir"
 : >"$process_dir/$1.cancel"
 pid=""

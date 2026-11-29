@@ -395,19 +395,30 @@ def promote(hosts, targets):
 
 
 def remote_builds_for(host, override=None):
-    """Resolve the builds store on a remote host (preferring peerswarm.state/caches/builds if present)."""
+    """The builds store on a remote host, resolved there from its own $HOME: its
+    canonical peerswarm.state/caches/builds once its checkout carries
+    peerswarm.toml, else its pre-PeerSwarm ~/.cache/cuteafd/builds. The checkout's
+    peerswarm.toml is the atomic cutover switch (Council #36 Phase E moves a host's
+    placement inputs before it appears); Phase F removes the legacy branch. A host
+    that cannot answer is refused, never guessed from this host's home."""
     if override:
         return Path(override)
-    probe = subprocess.run(
-        ['ssh', '-o', 'BatchMode=yes', host,
-         'if [ -f "$HOME/Developer/cuteafd/peerswarm.toml" ]; then '
-         'printf "%s/Developer/cuteafd/peerswarm.state/caches/builds" "$HOME"; '
-         'else printf "%s/.cache/cuteafd/builds" "$HOME"; fi'],
-        capture_output=True, text=True, timeout=30,
-    )
-    if probe.returncode == 0 and probe.stdout.strip():
-        return Path(probe.stdout.strip())
-    return Path.home() / '.cache/cuteafd/builds'
+    canonical = f'$HOME/{cuteafd_paths.REMOTE_CACHE_ROOT}'
+    legacy = f'$HOME/{cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT}'
+    try:
+        probe = subprocess.run(
+            ['ssh', '-o', 'BatchMode=yes', host,
+             f'if [ -f "$HOME/{cuteafd_paths.REMOTE_CHECKOUT}/peerswarm.toml" ]; then '
+             f'printf "%s\\n" "{canonical}/builds"; else printf "%s\\n" "{legacy}/builds"; fi'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refused(f'{host}: timed out resolving its builds store') from None
+    path = probe.stdout.strip()
+    if probe.returncode or not path.startswith('/'):
+        raise Refused(f'{host}: cannot resolve its builds store (ssh exit {probe.returncode}): '
+                      f'{probe.stderr.strip() or path or "no output"}')
+    return Path(path)
 
 
 def hosts_for(args):
@@ -479,7 +490,12 @@ def main(argv=None):
         except BlockingIOError:
             log('another land-pr is running')
             return 2
-        return run(args, hosts_for(args))
+        try:
+            hosts = hosts_for(args)
+        except Refused as error:
+            log(f'REFUSED before merging: {error}')
+            return 2
+        return run(args, hosts)
 
 
 if __name__ == '__main__':

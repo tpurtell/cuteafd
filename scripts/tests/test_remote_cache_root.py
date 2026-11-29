@@ -459,3 +459,77 @@ def test_golden_run_remote_programs_name_the_sparks_canonical_builds():
         assert ".cache/cuteafd" not in program and "REMOTE_BUILDS" not in program, name
         assert f"home/{REMOTE + '/builds'!r}" in program, name
         compile(program, name, "exec")
+
+
+# --------------------------------------------------------------------------- build.sh, build-dev-images.sh, land-pr
+
+def test_release_staging_default_is_the_seeds_canonical_root(remote):
+    text = (ROOT / "build.sh").read_text()
+    block = between(text, 'if [[ -z "$remote_dir" ]]; then', "\nfi\n") + "\nfi\n"
+    result = bash(f'set -euo pipefail\nsource "{COMMON}"\nseed_host=rhea release_version=v9.9.9 remote_dir=\n{block}'
+                  'printf "%s" "$remote_dir"', remote["env"])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{remote['canonical']}/builds/release-source-v9.9.9"
+    result = bash(f'set -euo pipefail\nsource "{COMMON}"\nseed_host=unreachable release_version=v9 remote_dir=\n{block}'
+                  'echo reached', remote["env"])
+    assert result.returncode == 2 and "reached" not in result.stdout
+
+
+def test_dev_image_seed_staging_default_is_the_seeds_canonical_root(remote):
+    text = (ROOT / "scripts/build/build-dev-images.sh").read_text()
+    line = next(l for l in text.splitlines() if l.lstrip().startswith('remote_dir="${CUTEAFD_DEV_IMAGE_REMOTE_DIR:-'))
+    result = bash(f'set -euo pipefail\nsource "{COMMON}"\nseed_host=rhea hash=abc\n{line}\nprintf "%s" "$remote_dir"', remote["env"])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{remote['canonical']}/builds/devimg-abc"
+    for heredoc in ("REMOTE", "CANCEL"):
+        call = text.split(f"<<'{heredoc}'\n", 1)[0].rsplit("\n", 1)[-1]
+        assert call.rstrip().endswith('"$(release_remote_cache_root)"'), call
+    assert text.count('/builds/devimg-processes"') == 2 and ".cache/cuteafd" not in text
+
+
+def land_pr(remote, monkeypatch):
+    from importlib.machinery import SourceFileLoader
+    spec = importlib.util.spec_from_loader("land_pr_paths", SourceFileLoader("land_pr_paths", str(ROOT / "scripts/dev/land-pr")))
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "land_pr_paths", module)  # dataclasses resolve their module
+    spec.loader.exec_module(module)
+    for key, value in remote["env"].items():
+        monkeypatch.setenv(key, value)
+    return module
+
+
+def test_land_pr_resolves_each_hosts_store_from_its_own_home_and_fails_closed(remote, monkeypatch):
+    module = land_pr(remote, monkeypatch)
+    # Before the Phase E cutover a host without peerswarm.toml keeps its legacy store.
+    assert module.remote_builds_for("maxq") == remote["legacy"] / "builds"
+    (remote["remote_home"] / cuteafd_paths.REMOTE_CHECKOUT).mkdir(parents=True)
+    (remote["remote_home"] / cuteafd_paths.REMOTE_CHECKOUT / "peerswarm.toml").write_text("")
+    assert module.remote_builds_for("maxq") == remote["canonical"] / "builds"
+    with pytest.raises(module.Refused, match="unreachable: cannot resolve its builds store"):
+        module.remote_builds_for("unreachable")
+    assert module.remote_builds_for("unreachable", "/explicit") == Path("/explicit")
+
+
+# --------------------------------------------------------------------------- no stray remote defaults
+
+REMOTE_PRODUCERS = ["wip.sh", "scripts/launch/run-family.sh", "scripts/build/build-dev-images.sh",
+                    "scripts/bench/golden-run.py", "scripts/bench/wip-cards.py", "build.sh"]
+
+
+@pytest.mark.parametrize("path", REMOTE_PRODUCERS)
+def test_no_remote_default_resolves_to_the_legacy_builds_tree(path):
+    """`.cache/cuteafd/builds` survives only in comments and the explicit
+    cleanup-only legacy reads (removed in Phase F)."""
+    allowed = {
+        "wip.sh": ['"$(realpath -m -- "$HOME/.cache/cuteafd/builds")"/?*)'],
+        # raptor-local reads, not remote defaults (Phase F).
+        "scripts/bench/golden-run.py": ["for base in (cuteafd_paths.builds_root(REPO), Path.home() / '.cache/cuteafd/builds'):"],
+        "scripts/bench/wip-cards.py": ["state = (args.state or Path.home() / '.cache/cuteafd/builds' / args.task)"],
+    }.get(path, [])
+    for number, line in enumerate((ROOT / path).read_text().splitlines(), 1):
+        code = line.split("#", 1)[0] if not path.endswith(".py") else line
+        if ".cache/cuteafd/builds" not in code or line.lstrip().startswith("#"):
+            continue
+        if path.endswith(".py") and re.match(r"\s*(\"\"\"|#|The second value)", line):
+            continue
+        assert any(a in line for a in allowed), f"{path}:{number}: {line.strip()}"

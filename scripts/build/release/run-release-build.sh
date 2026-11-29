@@ -39,8 +39,9 @@ Usage: scripts/build/release/run-release-build.sh --config FILE --source DIR --e
   --label NAME    evidence prefix (default: the release tag)
 
 Build root (root NVMe, never /mnt/scratch):
-  CUTEAFD_RELEASE_BUILD_ROOT         (default ~/.cache/cuteafd/builds/<tag>-build-root)
-  CUTEAFD_RELEASE_REMOTE_BUILD_DIR   (default ~/cuteafd-release-build-<tag>)
+  CUTEAFD_RELEASE_BUILD_ROOT         (default <cache root>/builds/<tag>-build-root)
+  CUTEAFD_RELEASE_REMOTE_BUILD_DIR   (default: build.sh resolves builds/release-source-<tag>
+                                      under the seed's own peerswarm.state/caches)
   CUTEAFD_RELEASE_SSH_CONFIG         unset by default so ~/.ssh/config aliases resolve
 EOF
 }
@@ -91,13 +92,10 @@ release_version="${COORDINATOR_DOCKER_INFERENCE##*:}"
 evidence="$(realpath -m "$evidence")" || die "cannot canonicalize evidence path: $evidence"
 mkdir -p "$evidence" || die "cannot create evidence directory: $evidence"
 
-# CUTEAFD_RELEASE_REMOTE_BUILD_DIR is validated by build.sh against
-# release_canonical_path: it must be an absolute path. Default it under $HOME on
-# the seed Spark rather than a bare name, or build.sh refuses to start.
+# An unset CUTEAFD_RELEASE_REMOTE_BUILD_DIR is resolved by build.sh on the seed
+# itself, from that host's own $HOME; this host's home never names a remote path.
 build_root="${CUTEAFD_RELEASE_BUILD_ROOT:-$(cuteafd_cache_root)/builds/${release_version}-build-root}"
-remote_dir="${CUTEAFD_RELEASE_REMOTE_BUILD_DIR:-$HOME/cuteafd-release-build-${release_version}}"
 export CUTEAFD_RELEASE_BUILD_ROOT="$build_root"
-export CUTEAFD_RELEASE_REMOTE_BUILD_DIR="$remote_dir"
 export CUTEAFD_RELEASE_SPARK_TP_ROLES="$roles"
 
 log="$evidence/${label}-build.log"
@@ -168,7 +166,7 @@ fi
   echo "release_version=$release_version"
   echo "CUTEAFD_RELEASE_SPARK_TP_ROLES=$CUTEAFD_RELEASE_SPARK_TP_ROLES"
   echo "CUTEAFD_RELEASE_BUILD_ROOT=$CUTEAFD_RELEASE_BUILD_ROOT"
-  echo "CUTEAFD_RELEASE_REMOTE_BUILD_DIR=$CUTEAFD_RELEASE_REMOTE_BUILD_DIR"
+  echo "CUTEAFD_RELEASE_REMOTE_BUILD_DIR=${CUTEAFD_RELEASE_REMOTE_BUILD_DIR:-<unset: build.sh resolves builds/release-source-$release_version on the seed>}"
   echo "CUTEAFD_RELEASE_SSH_CONFIG=${CUTEAFD_RELEASE_SSH_CONFIG-<unset: stock OpenSSH>}"
   echo "----- ./build.sh --config $config -----"
 } | tee -a "$log"
