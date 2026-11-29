@@ -218,3 +218,25 @@ def test_target_expert_bytes_follow_published_headers():
     policy = json.loads((ROOT / "scripts/build/spark-package-ranges.json").read_text())["entries"]["ernie55f:exl3"]
     assert markers == 42 * 512 * 3
     assert total == policy["checkpoints"][0]["routed_expert_bytes"]
+
+
+def test_ordinary_native_projection_export_requirements(monkeypatch):
+    dense = dense_inventory(monkeypatch)
+    exporter = runpy.run_path(str(AOT / "export_b12x_dsv4_aot.py"))
+    # Reuse an existing shared draft projection rather than emit a duplicate.
+    factory = exporter["compile_draft_bf16_projection"]
+    existing = ("draft_bf16", "k4096_n1024", "bf16_projection", {"max_rows": 2048}, factory)
+    work = [existing]
+    exporter["append_ernie55_native_projections"](work)
+    by_name = {(family, suffix): params for family, suffix, _, params, _ in work}
+    assert len(by_name) == len(work)
+    shapes = {item[1:4] for item in dense["ERNIE55F_SHAPES"]}
+    assert len(by_name) == 3 * len(shapes)
+    for k, n, side in shapes:
+        suffix = "_f32" if side == 2 else ""
+        assert by_name[("draft_bf16", f"k{k}_n{576 if n == 640 else n}{suffix}")]["max_rows"] == 4096
+        for capacity in (64, 4096):
+            assert by_name[("native_attention", f"n{n}_k{k}_m{capacity}{suffix}")]["max_rows"] == capacity
+    assert work[0][4] is factory  # capacity upgrade preserves its shared implementation
+    assert ("draft_bf16", "k4096_n640") not in by_name
+    assert ("native_attention", "n576_k4096_m64") not in by_name
