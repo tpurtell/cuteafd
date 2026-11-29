@@ -176,7 +176,10 @@ def test_reattest_copies_compiled_bytes_and_records_the_checkouts_selection_tier
     ours = publisher.source_hashes('all')
     source, output = tmp_path / 'store' / ('a' * 40), tmp_path / 'store' / ('b' * 40)
     _source_publication(publisher, source, {**ours, 'selection_sources_sha256': {'examples/configs/old.config': 'x'}})
+    (source / 'lib/fp8/fp8-pkg/tp1').mkdir(parents=True)
     publisher.reattest(output, source)
+    # Empty package directories are planner inputs too: the copy keeps them.
+    assert (output / 'lib/fp8/fp8-pkg/tp1').is_dir()
     metadata = json.loads((output / 'INPUTS.json').read_text())
     assert metadata['selection_sources_sha256'] == ours['selection_sources_sha256']
     assert metadata['engine_sources_sha256'] == ours['engine_sources_sha256']

@@ -643,6 +643,10 @@ def reattest(destination, source, kind="all"):
         if compare.sha((source / name).read_bytes()) != checksum:
             raise ValueError(f"{source}/{name} differs from its INPUTS.json")
     destination.mkdir(parents=True, exist_ok=True)
+    # The planner reads package directories (e.g. an empty lib/fp8/<package>/tp1)
+    # as "installed", so the copy keeps the source's whole directory tree.
+    for directory in sorted(path for path in source.rglob("*") if path.is_dir() and not path.is_symlink()):
+        (destination / directory.relative_to(source)).mkdir(parents=True, exist_ok=True)
     for name in metadata["files"]:
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
