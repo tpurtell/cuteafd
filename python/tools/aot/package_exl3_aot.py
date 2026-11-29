@@ -101,6 +101,10 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f"EXL3 geometry {manifest['geometry']} requires codebook 'mul1'")
         if meta.get('hidden') != GEOMETRIES[manifest['geometry']][0]:
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
+        if manifest['geometry'] == 'ernie55f' and (
+                meta.get('activation') != 'situ' or meta.get('experts') != 512
+                or meta.get('top_k') != 10 or 4 not in meta['bits']):
+            raise ValueError(f'ERNIE target EXL3 variant must preserve K4 SiTU and routing geometry: {directory}')
         for key in ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits'):
             if meta[key] != variant[key]:
                 raise ValueError(f'EXL3 variant metadata mismatch: {directory}/{key}')
@@ -317,17 +321,19 @@ GEOMETRIES = {
     'hy4f': (1536, 1536, 512, 16),
     # Hy4 direct MoE: 256 experts, top-8 on hidden 6144, I=2048, SwiGLU clamped at 10, K4 MUL1 only.
     'hy4': (6144, 2048, 256, 8),
+    # ERNIE target latent MoE, K4 MUL1 and SiTU(4,25).
+    'ernie55f': (2048, 2048, 512, 10),
 }
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
-MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4'})
+MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
 # SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10.
-SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None}
+SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None}
 # Activation per geometry, mirroring cuteafd_core::ExpertGeometry::activation.
-ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ'}
+ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ'}
 
 
 def activation(geometry: str) -> str:

@@ -218,7 +218,31 @@ HY4_SHAPES = (
     ("hy4_lm_head", 6144, 120832, 1),
     ("hy4_lm_head_tp2", 6144, 60416, 1),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES}
+# Published 09ff8d43b2f compact target projections (K,N,rotation side).
+# MLA attention is whole on its owning rank; HCA groups are independent
+# 4096x1024 projections. KV-A already stores 640 columns (logical 576).
+# Include exact H128 TP2 HCA, dense FFN and shared expert slices; no draft,
+# LM head, absorbed KV-B, native router or indexer.
+ERNIE55F_SHAPES = (
+    ("ernie55f_q_a_group", 4096, 1024, 1),
+    ("ernie55f_kv_comp", 4096, 512, 1),
+    ("ernie55f_kv_a_stored", 4096, 640, 1),
+    ("ernie55f_hca_q_up", 1024, 32768, 1),
+    ("ernie55f_q_b_hca_tp2", 1024, 16384, 1),
+    ("ernie55f_hca_gate", 1024, 8192, 1),
+    ("ernie55f_hca_gate_tp2", 1024, 4096, 1),
+    ("ernie55f_hca_o", 8192, 4096, 1),
+    ("ernie55f_hca_o_tp2", 4096, 4096, 2),
+    ("ernie55f_mla_o", 16384, 4096, 1),
+    ("ernie55f_latent_in", 4096, 2048, 1),
+    ("ernie55f_latent_out", 2048, 4096, 1),
+    ("ernie55f_shared_down_tp2", 1024, 4096, 2),
+    ("ernie55f_dense_up", 4096, 14336, 1),
+    ("ernie55f_dense_down", 14336, 4096, 1),
+    ("ernie55f_dense_up_tp2", 4096, 7168, 1),
+    ("ernie55f_dense_down_tp2", 7168, 4096, 2),
+)
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES}
 F32_OUTPUTS = (163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2)})
 
@@ -245,7 +269,7 @@ def shapes_for(families):
     result, seen = [], set()
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
-                                                if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4") else ())):
+                                                if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -269,7 +293,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 def _codebooks(name):
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith(("hy4f_", "hy4_")):
+    if name.startswith(("hy4f_", "hy4_", "ernie55f_")):
         return ("mul1",)
     return ("mcg", "mul1")
 

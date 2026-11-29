@@ -301,3 +301,24 @@ def test_computed_nvfp4_units_minimize_slowest_exact_rank():
     shards = [packages.native_shard(4, rank, layer) for layer in range(4) for rank in range(4)]
     assert [(first, artifact.logical, artifact.stored) for first, artifact in shards] == [
         (rank * 576, 576, 576) for layer in range(4) for rank in range(4)]
+
+
+def test_ernie55_target_exl3_native_range():
+    packages = module('ernie55_spark_package_coverage', ROOT / 'python/tools/lib/spark_packages.py')
+    assert pack.GEOMETRIES['ernie55f'] == (2048, 2048, 512, 10)
+    assert pack.activation('ernie55f') == 'situ'
+    assert pack.swiglu_limit('ernie55f') is None
+    assert 'ernie55f' in pack.MUL1_ONLY_GEOMETRIES
+    entry = packages.package_entry('ernie55f', 'exl3')
+    assert entry['checkpoints'][0]['routed_expert_bytes'] == 42 * 512 * 3 * (128 * 128 * 64 * 2 + 2048 * 2 * 2 + 4)
+    assert packages.package_worlds('ernie55f', 'exl3') == list(range(1, 9))
+    profiles = pack.build_profiles('spark', 'ernie55f')
+    for world in range(1, 9):
+        widths = {dest: width for _, width, _, _, _, destinations in profiles
+                  for dest in destinations if dest.startswith(f'tp{world}-rank')}
+        assert len(widths) == world and sum(widths.values()) == 2048
+        assert all(width % 128 == 0 and width > 0 for width in widths.values())
+    assert pack.build_profiles('coordinator', 'ernie55f') == [
+        ('rtx-tp1', 2048, 512, 10, 'fp32', ['rtx-tp1']),
+        ('rtx-tp2', 1024, 512, 10, 'fp32', ['rtx-tp2']),
+    ]

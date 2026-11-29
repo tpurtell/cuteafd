@@ -799,6 +799,28 @@
         "legacy_unit_columns": 128
       }
     },
+    "ernie55f:exl3": {
+      "intermediate": 2048,
+      "minimum": 1,
+      "maximum": 8,
+      "basis": "lower_bound",
+      "worlds": [1, 2, 3, 4, 5, 6, 7, 8],
+      "checkpoints": [
+        {
+          "model": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+          "revision": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
+          "routed_expert_bytes": 135820210176
+        }
+      ],
+      "provenance_note": "Target-only published index and headers: 42 layers (1..42) x 512 experts x three 2048x2048 K4 MUL1 projections; 64,512 MUL1 markers, no MCG. TP1 export coverage is not a Spark-only fit claim.",
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
+    },
     "hy4f:exl3": {
       "intermediate": 1536,
       "minimum": 1,

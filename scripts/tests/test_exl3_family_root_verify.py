@@ -64,7 +64,7 @@ def test_default_profiles_follow_checkpoint_package_ranges(geometry):
     assert tool.build_profiles("spark", geometry, all_spark_counts=True) == tool.profiles_for_role("spark", geometry)
 
 
-@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "kimik3"])
+@pytest.mark.parametrize("geometry", ["dsv4p", "glm", "glmf", "qwen4", "kimik3", "ernie55f"])
 def test_cmake_spark_profiles_exist_in_production_package(tmp_path, geometry):
     import subprocess
     tool = load_tool()
@@ -83,7 +83,7 @@ set(CMAKE_CURRENT_SOURCE_DIR "{REPO}/native")
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 121)
 set(CUDAToolkit_INCLUDE_DIRS unused)
-set(CUTEAFD_EXPERT_FAMILIES "{geometry}:exl3-k23")
+set(CUTEAFD_EXPERT_FAMILIES "{geometry}:exl3-{"k45-mul1" if geometry == "ernie55f" else "k23"}")
 include("{REPO}/native/cmake/shared/exl3.cmake")
 ''')
     subprocess.run(['cmake', '-P', str(script)], check=True, capture_output=True, text=True)
@@ -247,7 +247,7 @@ def test_sm121_object_requires_actual_cuda_target(tmp_path):
         tool.verify_object_target(path, (12, 1))
 
 
-@pytest.mark.parametrize('geometry', ['glm', 'glmf', 'kimik3', 'step5', 'ml4', 'muse', 'qwen4', 'dsv4p', 'inkling2', 'hy4f', 'hy4'])
+@pytest.mark.parametrize('geometry', ['glm', 'glmf', 'kimik3', 'step5', 'ml4', 'muse', 'qwen4', 'dsv4p', 'inkling2', 'hy4f', 'hy4', 'ernie55f'])
 def test_segments_follow_shipping_spark_layouts_and_native_ingress(geometry):
     tool = load_tool()
     codebook = 'mul1' if geometry in tool.MUL1_ONLY_GEOMETRIES else 'mcg'
