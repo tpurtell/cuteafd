@@ -115,6 +115,9 @@ struct Fake {
     fail_copy: Cell<bool>,
     fail_drain: Cell<bool>,
     record_format: Cell<cuteafd_core::PrefixIdentity>,
+    /// Mixed into every page row it writes and checks: equal tokens under another epoch are
+    /// other bytes of the same size, as another physical layout's records are.
+    epoch: Cell<u32>,
     drains: Cell<usize>,
     rule: ReuseRule,
     /// A pages-only family (GLM 5.3): no mark; restores resume at the snapshot's length and the
@@ -136,7 +139,7 @@ impl Fake {
     fn new(pages: usize, rings: usize, slots: usize) -> Self {
         let bytes = (pages * ROWS + rings * RING + slots * WINDOW) * ROW;
         let mem = Rc::new(RefCell::new(StubCopyEngine::new(CopyModel::default(), bytes, 1 << 26)));
-        Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), drains: Cell::new(0),
+        Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), epoch: Cell::new(0), drains: Cell::new(0),
             rule: ReuseRule::EXACT, markless: false, pooled: false, reserved: 0, draft: RefCell::new(None) }
     }
     /// Marks in pool pages: no arena slot exists (any use of one panics). `pages` pages hand
@@ -180,6 +183,13 @@ impl Fake {
         }
         Ok(len.saturating_sub(WINDOW)..len)
     }
+    /// Page row of `tokens`' last row under the current [`Fake::epoch`].
+    fn page_value(&self, tokens: &[u32]) -> [u8; ROW] {
+        match self.epoch.get() {
+            0 => value(1, tokens),
+            epoch => value(1, &[&[u32::MAX, epoch], tokens].concat()),
+        }
+    }
     fn page_row(&self, page: u32, row: usize) -> DeviceRange {
         DeviceRange { addr: ((page as usize * ROWS + row) * ROW) as u64, bytes: ROW }
     }
@@ -208,7 +218,7 @@ impl Fake {
         }
         for r in 0..p.len {
             let page = p.pages[r / ROWS];
-            if mem.read_device(self.page_row(page, r % ROWS)) != value(1, &tokens[..=r]) {
+            if mem.read_device(self.page_row(page, r % ROWS)) != self.page_value(&tokens[..=r]) {
                 return Err(format!("page row {r} differs"));
             }
         }
@@ -219,7 +229,7 @@ impl Fake {
         }
         for r in p.len..tokens.len() {
             let page = *p.pages.get(r / ROWS).ok_or("past the placement")?;
-            mem.write_device(self.page_row(page, r % ROWS), &value(1, &tokens[..=r]));
+            mem.write_device(self.page_row(page, r % ROWS), &self.page_value(&tokens[..=r]));
             mem.write_device(self.ring_row(p.ring, r), &value(2, &tokens[..=r]));
         }
         p.len = tokens.len();
@@ -1331,6 +1341,82 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
     }
 }
 
+/// A device entry whose pages stay resident and whose mark moved to the host is restored only
+/// under its capture identity: another identity is a cold admission that allocates no mark and
+/// copies nothing from the host; the original identity restores it again.
+#[test]
+fn spilled_host_mark_on_retained_device_pages_is_refused_under_another_identity() {
+    use cuteafd_core::{GqaRowKvLayout, KvRecords, KvSplit, PrefixIdentity};
+    let saved = PrefixIdentity::new("fake_v1", KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 2, 256));
+    for other in [saved.with_split(KvSplit::Heads { ranks: 2 }),
+        PrefixIdentity { kv: KvRecords::gqa_rows(GqaRowKvLayout::Bf16, 2, 256), ..saved }] {
+        let fake = Fake::new(24, 4, 8);
+        fake.record_format.set(saved);
+        let mut cache = cache(&fake, 8, 1 << 20);
+        let prompt = seq(100, 26);
+        let (_, _, p) = serve(&mut cache, &fake, 0, &prompt, &[], 32);
+        fake.mem.borrow_mut().advance(10_000_000);
+        cache.tick();
+        cache.release(&fake, &p.pages).unwrap();
+        let stats = cache.stats();
+        assert_eq!(stats.entries_prompt, 1, "the device entry and its pages stay retained");
+        assert_eq!(stats.marks_in_use, 0, "its only mark is the host copy");
+        let host = stats.host.unwrap();
+        fake.record_format.set(other);
+        let hit = cache.admit(&fake, &prompt, 32, false,
+            |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(hit.resume, 0);
+        let after = cache.stats();
+        assert_eq!((after.host_promotions, after.marks_in_use), (0, 0), "no mark allocated");
+        let after = after.host.unwrap();
+        assert_eq!((after.restores, after.restore_bytes, after.host_hits), (host.restores, host.restore_bytes, host.host_hits),
+            "refused before any host copy or hit");
+        cache.release(&fake, &hit.placement.pages).unwrap();
+        fake.record_format.set(saved);
+        let (resume, _, p) = serve(&mut cache, &fake, 2, &prompt, &[], 32);
+        assert_eq!(resume, prompt.len());
+        assert_eq!(cache.stats().host.unwrap().restores, host.restores + 1, "the host mark restores again");
+        cache.release(&fake, &p.pages).unwrap();
+    }
+}
+
+/// Host page sharing never crosses identities: a capture under B of the same tokens as a
+/// resident A snapshot copies its own bytes (other bytes, equal size), so B restores B's rows.
+/// The host tier keys snapshots by tokens, so B's replaces A's, and A then admits cold rather
+/// than reading B's bytes.
+#[test]
+fn host_page_sharing_is_partitioned_by_identity() {
+    use cuteafd_core::{GqaRowKvLayout, KvRecords, PrefixIdentity};
+    let a = PrefixIdentity::new("fake_v1", KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 2, 256));
+    let b = PrefixIdentity { kv: KvRecords::gqa_rows(GqaRowKvLayout::Bf16, 2, 128), ..a };
+    let fake = Fake::new(24, 4, 8);
+    let mut cache = cache(&fake, 8, 1 << 20);
+    let prompt = seq(100, 26);
+    let capture = |cache: &mut PrefixCache<Shared>, identity, epoch, ring, expect| {
+        fake.record_format.set(identity);
+        fake.epoch.set(epoch);
+        // A decoded token makes the fake read back (and check) every restored page row.
+        let (resume, _, p) = serve(cache, &fake, ring, &prompt, &[7], 32);
+        assert_eq!(resume, expect, "identity {identity}");
+        fake.mem.borrow_mut().advance(10_000_000);
+        cache.tick();
+        cache.release(&fake, &p.pages).unwrap();
+        cache.clear(&fake).unwrap();
+    };
+    capture(&mut cache, a, 0, 0, 0);
+    let shared = cache.stats().host.unwrap().pages_shared;
+    capture(&mut cache, b, 1, 1, 0);
+    assert_eq!(cache.stats().host.unwrap().pages_shared, shared, "B shares none of A's host pages");
+    // Each identity promotes its own snapshot; the fake checks every restored row's bytes.
+    capture(&mut cache, b, 1, 2, prompt.len());
+    assert_eq!(cache.stats().host_promotions, 1);
+    capture(&mut cache, a, 0, 3, 0);
+    assert_eq!(cache.stats().host_promotions, 1);
+    // A's own capture is back; B now admits cold, and A restores its rows.
+    capture(&mut cache, a, 0, 0, prompt.len());
+    assert_eq!(cache.stats().host_promotions, 2);
+}
+
 fn different_record_format_is_cold(saved: cuteafd_core::PrefixIdentity, other: cuteafd_core::PrefixIdentity) {
     let fake = Fake::new(24, 4, 8);
     fake.record_format.set(saved);
@@ -1342,12 +1428,14 @@ fn different_record_format_is_cold(saved: cuteafd_core::PrefixIdentity, other: c
     cache.release(&fake, &p.pages).unwrap();
     assert_eq!(cache.stats().host.unwrap().stores_completed, 1);
     cache.clear(&fake).unwrap();
+    let hits = cache.stats().host.unwrap().host_hits;
     fake.record_format.set(other);
     let hit = cache.admit(&fake, &prompt, 32, false,
         |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 }).unwrap();
     assert_eq!(hit.resume, 0);
     assert_eq!(cache.stats().host_promotions, 0);
     assert_eq!(cache.stats().host.unwrap().restores, 0);
+    assert_eq!(cache.stats().host.unwrap().host_hits, hits, "a rejected snapshot counts no host hit");
     cache.release(&fake, &hit.placement.pages).unwrap();
     fake.record_format.set(saved);
     let (resume, _, p) = serve(&mut cache, &fake, 2, &prompt, &[], 32);

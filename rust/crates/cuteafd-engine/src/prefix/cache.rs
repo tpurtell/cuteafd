@@ -38,7 +38,7 @@
 //! recently used across both banks, prompt before turn at equal use ([`victim`]); `make_room`
 //! runs before every admission and capture that needs pages. A restore that cannot complete is a
 //! cache miss, never a request error.
-use super::chain::{content_id, page_chain_media};
+use super::chain::{content_id, identity_partition, page_chain_media};
 use crate::media::{round_frontier, snapshot_media, verify_media, MediaError, MediaSpan};
 use super::entry::{victim, After, Entry, EntryId, Mark};
 use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, PageOwners, PrefixFamily, RestoreCandidate,
@@ -46,6 +46,7 @@ use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, 
 use super::marks::MarkArena;
 use super::pages::{Need, PoolExhausted, RefPagePool};
 use cuteafd_core::prefix::{Retention, SnapshotKind};
+use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::cache::{
     DevicePage, DeviceSnapshot, EvictDecision, HostCache, RestoreOutcome, RestoreTarget, SkipReason, StoreOutcome,
 };
@@ -460,6 +461,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.tick();
         self.reconcile_draft(family)?;
         let total = self.pool.pages_for(capacity.max(tokens.len()));
+        // Every tier restores only snapshots captured under the family's current identity.
+        let identity = family.record_format();
         let mut lookups = if self.enabled() && !tokens.is_empty() { 1 + self.entries.len() } else { 0 };
         if lookups > 0 { self.stats.lookups += 1; }
         // A dead mark evicts its entry and selects again (bounded by the retained entries).
@@ -467,8 +470,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             lookups -= 1;
             let mut promoted = false;
             let mut hit = if let Some(compatible) = compatible {
-                self.device_compatible_hit(tokens, media, sampled, compatible)
-            } else { self.lookup_media(tokens, media, sampled) };
+                self.device_compatible_hit(tokens, media, sampled, compatible, Some(&identity))
+            } else { self.lookup_media(tokens, media, sampled, &identity) };
             // A selected device entry without a mark restores by replay (or not at all).
             if let Some(h) = hit.as_ref() {
                 match self.check_mark(family, h.id) {
@@ -483,7 +486,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             // with the ancestor slack of an approximate partial rule) is promoted. Exact-only
             // families keep their device hit unless a compatibility check applies.
             let host_better = (compatible.is_some() || rule.approximate_partial()) && hit.is_some()
-                && self.host_verified_hit(tokens, media, sampled, compatible)
+                && self.host_verified_hit(tokens, media, sampled, compatible, Some(&identity))
                     .is_some_and(|(host, resume)| rule.rank(host.common, host.frontier, resume) > device_rank);
             if hit.is_none() || host_better {
                 let device = hit.take();
@@ -493,7 +496,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 // it only while it is still retained.
                 hit = if promoted { restored }
                 else if let Some(compatible) = compatible {
-                    self.device_compatible_hit(tokens, media, sampled, compatible)
+                    self.device_compatible_hit(tokens, media, sampled, compatible, Some(&identity))
                 } else { device.filter(|h| self.entries.contains_key(&h.id)) };
             }
             if let Some(hit) = hit {
@@ -571,12 +574,14 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Device lookup under the family's rule. An exact-length match whose snapshot cannot
     /// produce the first token gives way to the longest shorter one.
-    fn lookup(&mut self, tokens: &[u32], sampled: bool) -> Option<Hit> {
+    fn lookup(&mut self, tokens: &[u32], sampled: bool, identity: &PrefixIdentity) -> Option<Hit> {
         let mut query = tokens;
         loop {
             let (common, frontier, &id) = self.retained.lookup_reusable(query)?;
             let resume = self.layout.rule.skipped(common, frontier);
             let entry = self.entries.get_mut(&id)?;
+            // A snapshot of another identity is a miss, before any LRU touch.
+            if entry.identity != *identity { return None; }
             if resume == tokens.len() && !entry.after.serves(sampled) {
                 if query.len() < tokens.len() || tokens.len() < 2 {
                     return None;
@@ -615,9 +620,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 } else { break (rule.rank(common, frontier, resume), resume); }
             }
         } else {
-            self.device_media_hit(tokens, media, sampled).0.map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume))
+            self.device_media_hit(tokens, media, sampled, None).0.map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume))
         };
-        let host = self.host_verified_hit(tokens, media, sampled, None)
+        let host = self.host_verified_hit(tokens, media, sampled, None, None)
             .map_or(none, |(h, resume)| (rule.rank(h.common, h.frontier, resume), resume));
         device.max(host).1
     }
@@ -628,16 +633,16 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         if !self.enabled() { return 0; }
         let rule = self.layout.rule;
         let none = ((0, false), 0);
-        let device = self.device_compatible_hit(tokens, media, sampled, compatible)
+        let device = self.device_compatible_hit(tokens, media, sampled, compatible, None)
             .map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume));
-        let host = self.host_compatible_hit(tokens, media, sampled, compatible)
+        let host = self.host_compatible_hit(tokens, media, sampled, compatible, None)
             .map_or(none, |(h, resume)| (rule.rank(h.common, h.frontier, resume), resume));
         device.max(host).1
     }
 
     fn device_compatible_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
-        compatible: &dyn Fn(&M, usize) -> bool) -> Option<Hit> {
-        self.entries.iter().filter_map(|(&id, entry)| {
+        compatible: &dyn Fn(&M, usize) -> bool, identity: Option<&PrefixIdentity>) -> Option<Hit> {
+        self.entries.iter().filter(|(_, entry)| identity.is_none_or(|i| entry.identity == *i)).filter_map(|(&id, entry)| {
             let (resume, common, _) = media_resume(self.layout.rule, tokens, media, &entry.tokens,
                 &entry.media, &entry.after, sampled);
             (resume > 0 && compatible(&entry.meta, entry.len())).then_some((
@@ -647,8 +652,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     fn host_compatible_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
-        compatible: &dyn Fn(&M, usize) -> bool) -> Option<(cuteafd_hostcache::snapshot::Hit, usize)> {
-        self.host.as_ref()?.resident_payloads().filter_map(|(meta, key, payload)| {
+        compatible: &dyn Fn(&M, usize) -> bool, identity: Option<&PrefixIdentity>)
+        -> Option<(cuteafd_hostcache::snapshot::Hit, usize)> {
+        self.host.as_ref()?.resident_payloads()
+            .filter(|(_, _, payload)| identity.is_none_or(|i| payload.record_format == *i))
+            .filter_map(|(meta, key, payload)| {
             let (resume, common, _) = media_resume(self.layout.rule, tokens, media, &meta.tokens,
                 &payload.media, &payload.after, sampled);
             (resume > 0 && compatible(&payload.family, meta.tokens.len())).then_some((
@@ -658,11 +666,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }).max_by_key(|(rank, _)| *rank).map(|(_, hit)| hit)
     }
 
-    fn device_media_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool) -> (Option<Hit>, u64) {
+    fn device_media_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool, identity: Option<&PrefixIdentity>)
+        -> (Option<Hit>, u64) {
         let mut best = None;
         let mut rank = ((0, false), false, 0);
         let mut collisions = 0;
-        for (&id, entry) in &self.entries {
+        for (&id, entry) in self.entries.iter().filter(|(_, entry)| identity.is_none_or(|i| entry.identity == *i)) {
             let (resume, common, collision) = media_resume(self.layout.rule, tokens, media, &entry.tokens,
                 &entry.media, &entry.after, sampled);
             collisions += u64::from(collision);
@@ -675,9 +684,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         (best, collisions)
     }
 
-    fn lookup_media(&mut self, tokens: &[u32], media: &[MediaSpan], sampled: bool) -> Option<Hit> {
-        if media.is_empty() { return self.lookup(tokens, sampled); }
-        let (hit, collisions) = self.device_media_hit(tokens, media, sampled);
+    fn lookup_media(&mut self, tokens: &[u32], media: &[MediaSpan], sampled: bool, identity: &PrefixIdentity) -> Option<Hit> {
+        if media.is_empty() { return self.lookup(tokens, sampled, identity); }
+        let (hit, collisions) = self.device_media_hit(tokens, media, sampled, Some(identity));
         self.stats.media_key_collisions += collisions;
         if let Some(hit) = hit {
             self.clock += 1;
@@ -686,13 +695,14 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         hit
     }
 
-    fn host_media_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool)
+    fn host_media_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool, identity: Option<&PrefixIdentity>)
         -> (Option<(cuteafd_hostcache::snapshot::Hit, usize)>, u64) {
         let Some(host) = &self.host else { return (None, 0) };
         let mut best = None;
         let mut rank = ((0, false), false, 0);
         let mut collisions = 0;
-        for (meta, key, payload) in host.resident_payloads() {
+        for (meta, key, payload) in host.resident_payloads()
+            .filter(|(_, _, payload)| identity.is_none_or(|i| payload.record_format == *i)) {
             let (resume, common, collision) = media_resume(self.layout.rule, tokens, media, &meta.tokens,
                 &payload.media, &payload.after, sampled);
             collisions += u64::from(collision);
@@ -707,15 +717,19 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         (best, collisions)
     }
 
+    /// The best host candidate; with `identity`, only a snapshot captured under it (`None`:
+    /// an unfiltered hint for `peek`).
     fn host_verified_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
-        compatible: Option<&dyn Fn(&M, usize) -> bool>) -> Option<(cuteafd_hostcache::snapshot::Hit, usize)> {
+        compatible: Option<&dyn Fn(&M, usize) -> bool>, identity: Option<&PrefixIdentity>)
+        -> Option<(cuteafd_hostcache::snapshot::Hit, usize)> {
         if let Some(compatible) = compatible {
-            return self.host_compatible_hit(tokens, media, sampled, compatible);
+            return self.host_compatible_hit(tokens, media, sampled, compatible, identity);
         }
-        if !media.is_empty() { return self.host_media_hit(tokens, media, sampled).0; }
+        if !media.is_empty() { return self.host_media_hit(tokens, media, sampled, identity).0; }
         let host = self.host.as_ref()?;
         let hit = host.peek(tokens)?;
         let payload = host.payload(hit.key)?;
+        if identity.is_some_and(|i| payload.record_format != *i) { return None; }
         let resume = self.layout.rule.skipped(hit.common, hit.frontier);
         (resume > 0 && verify_media(resume, &payload.media, media)
             && (resume != tokens.len() || payload.after.serves(sampled))).then_some((hit, resume))
@@ -1084,7 +1098,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         };
         let entry = Entry { session: self.capture_session.clone(), tokens: tokens.to_vec(),
             media: snapshot_media(len, media), kind, pages: fork_pages, mark, after, meta, approximate_from, draft,
-            last_use: 0, ticket: None, host_mark: None };
+            last_use: 0, ticket: None, host_mark: None, identity: family.record_format() };
         Ok(Some(Prepared { entry, copies }))
     }
 
@@ -1419,6 +1433,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     fn restore_mark<F: PrefixFamily<M>>(&mut self, family: &F, key: cuteafd_hostcache::snapshot::Key, keep: EntryId)
         -> Result<Option<Mark>, PrefixError> {
         if !self.host.as_ref().is_some_and(|h| h.payload(key).is_some()) { return Ok(None); }
+        // Refused before a mark is allocated or copied (an equal-identity device hit selects it).
+        if self.host.as_ref().and_then(|h| h.payload(key)).is_some_and(|p| p.record_format != family.record_format()) {
+            return Ok(None);
+        }
         self.reap_marks(family)?;
         let mark = if self.arena_marks() {
             while self.arena.free() == 0 {
@@ -1684,17 +1702,20 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// so use allocation identities rather than deduplicating their canonical state. Pages at or
     /// past an approximate lineage's taint row hold rows an exact prefill may not reproduce:
     /// only the pages wholly before it are named by content.
-    pub(super) fn identities<F: PrefixFamily<M>>(&self, family: &F, tokens: &[u32], media: &[MediaSpan], pages: &[u32],
-        approximate_from: Option<usize>) -> Vec<DevicePageId> {
+    /// Content names are partitioned by the snapshot's identity: equal tokens under another
+    /// layout are other bytes, so a host page of one identity is never shared into another's.
+    pub(super) fn identities<F: PrefixFamily<M>>(&self, family: &F, identity: &PrefixIdentity, tokens: &[u32],
+        media: &[MediaSpan], pages: &[u32], approximate_from: Option<usize>) -> Vec<DevicePageId> {
         let chain = if family.write_frontier(tokens.len()) == tokens.len() {
             let exact = approximate_from.unwrap_or(tokens.len()).min(tokens.len());
             page_chain_media(&tokens[..exact], media, self.layout.page_rows)
         } else { Vec::new() };
+        let partition = identity_partition(identity);
         pages
             .iter()
             .enumerate()
             .map(|(i, &page)| match chain.get(i) {
-                Some(&id) => content_id(0, id),
+                Some(&id) => content_id(0, id ^ partition),
                 None => DevicePageId { compressor: 0, page, generation: self.pool.generation(page) },
             })
             .collect()
@@ -1708,7 +1729,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.drain(family)?;
         let entry = self.entries.get(&id).expect("stored entry is retained");
         self.check_owners(family, &entry.pages).map_err(|source| PrefixError::Family { what: "page owners", source })?;
-        let ids = self.identities(family, &entry.tokens, &entry.media, &entry.pages, entry.approximate_from);
+        let ids = self.identities(family, &entry.identity, &entry.tokens, &entry.media, &entry.pages, entry.approximate_from);
         let mut pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         pages[0] = entry.pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         if let Some(draft) = &entry.draft {
@@ -1725,7 +1746,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             draft: None,
             scores: Vec::new(),
         };
-        let payload = HostPayload { record_format: family.record_format(), session: entry.session.clone(), after: entry.after.clone(), media: entry.media.clone(),
+        let payload = HostPayload { record_format: entry.identity, session: entry.session.clone(), after: entry.after.clone(), media: entry.media.clone(),
             family: entry.meta.clone(), approximate_from: entry.approximate_from, draft: entry.draft.clone() };
         let ticket = loop {
             let host = self.host.as_mut().expect("checked");
@@ -1777,15 +1798,18 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// it. Anything short of a completed restore is a miss.
     fn promote<F: PrefixFamily<M>>(&mut self, family: &F, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: Option<&dyn Fn(&M, usize) -> bool>) -> Result<Option<Hit>, PrefixError> {
+        // Only snapshots of the family's identity are selected: a rejected one moves no host LRU
+        // or hit accounting, and nothing is allocated or copied for it.
+        let identity = family.record_format();
         let selected = if let Some(compatible) = compatible {
-            let selected = self.host_compatible_hit(tokens, media, sampled, compatible);
+            let selected = self.host_compatible_hit(tokens, media, sampled, compatible, Some(&identity));
             let key = selected.as_ref().map(|(hit, _)| hit.key);
             if !self.host.as_mut().is_some_and(|host| host.lookup_verified(key)) { return Ok(None); }
             selected.map(|(hit, _)| hit)
         } else if media.is_empty() {
-            self.host.as_mut().and_then(|host| host.lookup(tokens))
+            self.host.as_mut().and_then(|host| host.lookup_if(tokens, |payload| payload.record_format == identity))
         } else {
-            let (selected, collisions) = self.host_media_hit(tokens, media, sampled);
+            let (selected, collisions) = self.host_media_hit(tokens, media, sampled, Some(&identity));
             self.stats.media_key_collisions += collisions;
             let key = selected.as_ref().map(|(hit, _)| hit.key);
             if !self.host.as_mut().is_some_and(|host| host.lookup_verified(key)) {
@@ -1798,10 +1822,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let (Some(snapshot_tokens), Some(payload)) = (host.snapshot_tokens(hit.key), host.payload(hit.key)) else {
             return Ok(None);
         };
-        if payload.record_format != family.record_format() {
+        if payload.record_format != identity {
             return Ok(None);
         }
         let snapshot_tokens = snapshot_tokens.to_vec();
+        let identity = payload.record_format;
         let after = payload.after.clone();
         let saved_media = payload.media.clone();
         let session = payload.session.clone();
@@ -1855,7 +1880,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.give_back(family, mark)?;
             return Ok(None);
         }
-        let ids = self.identities(family, &snapshot_tokens, &saved_media, &pages, approximate_from);
+        let ids = self.identities(family, &identity, &snapshot_tokens, &saved_media, &pages, approximate_from);
         let mut target_pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         target_pages[0] = pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         let tail = match Self::mark_segments(family, mark.as_ref()) {
@@ -1945,7 +1970,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let id = self.next_id;
         self.next_id += 1;
         self.entries.insert(id, Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
-            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark: Some(hit.key) });
+            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark: Some(hit.key), identity });
         self.host.as_mut().expect("promoted from the host").pin(hit.key);
         if let Some(evicted) = self.retained.bank_mut(hit.kind).insert(&snapshot_tokens, id) {
             self.evict(family, evicted)?;

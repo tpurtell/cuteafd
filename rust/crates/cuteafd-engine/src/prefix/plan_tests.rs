@@ -665,16 +665,18 @@ fn approximate_lineage_is_scoped_to_its_taint_row_across_device_and_host() {
     assert_eq!((after.pages_shared - before.pages_shared, after.pages_copied - before.pages_copied), (25, 3));
     // Host identities: content for the 18 pages wholly before row 72, allocation after it.
     let pages: Vec<u32> = (0..28).collect();
-    let ids = cache.identities(&family, &third, &[], &pages, Some(72));
+    let identity = family.record_format();
+    let ids = cache.identities(&family, &identity, &third, &[], &pages, Some(72));
     let content = super::chain::page_chain(&third, ROWS);
+    let partition = super::chain::identity_partition(&identity);
     for (i, id) in ids.iter().enumerate() {
-        if i < 72 / ROWS { assert_eq!(*id, super::chain::content_id(0, content[i]), "page {i}"); }
+        if i < 72 / ROWS { assert_eq!(*id, super::chain::content_id(0, content[i] ^ partition), "page {i}"); }
         else { assert!(id.compressor & super::chain::CONTENT_CLASS == 0, "page {i} is tainted"); }
     }
     // The exact lineage names every full page by content; 73 rounds down to 18 clean pages.
-    assert!(cache.identities(&family, &third, &[], &pages, None).iter()
+    assert!(cache.identities(&family, &identity, &third, &[], &pages, None).iter()
         .all(|id| id.compressor & super::chain::CONTENT_CLASS != 0));
-    assert_eq!(cache.identities(&family, &third, &[], &pages, Some(73)).iter()
+    assert_eq!(cache.identities(&family, &identity, &third, &[], &pages, Some(73)).iter()
         .filter(|id| id.compressor & super::chain::CONTENT_CLASS != 0).count(), 18);
     // A request diverging inside the clean base shares only exact pages: no inherited lineage.
     let mut fourth = third[..60].to_vec();

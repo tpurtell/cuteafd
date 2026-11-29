@@ -1258,6 +1258,40 @@ mod tests {
         assert_eq!(store.bytes_used(), 0);
     }
 
+    /// Pressure headroom in the draft-page class evicts until that class alone has the extra
+    /// slabs free, beyond what the incoming snapshot needs.
+    #[test]
+    fn draft_page_headroom_frees_draft_page_slabs_beyond_the_incoming_snapshot() {
+        let layout = Layout { page: 64, tail: 64, draft: 0, scores: 0, draft_page: 64 };
+        let with_draft = |n: u32| {
+            let mut device = pages(&[id(n)]);
+            device[crate::DRAFT_PAGE_BANK] = vec![DevicePageId {
+                compressor: crate::DRAFT_PAGE_BANK as u8, page: n, generation: 0 }];
+            device
+        };
+        // Three chunks of four slabs: four snapshots fill the page, tail and draft-page classes.
+        let build = || {
+            let mut memory = crate::pool::testing::FakePinned::new(usize::MAX);
+            let mut store = Snapshots::new(SlabPool::new(768, 256, layout, &mut memory).unwrap());
+            for n in 0..4 {
+                let plan = store.plan_store(meta(SnapshotKind::Turn, &[n], false), &with_draft(n)).unwrap();
+                store.commit_store(plan, n as u64);
+            }
+            assert!(!store.pool.can_take([1, 1, 0, 0, 1]));
+            store
+        };
+        let incoming = with_draft(100);
+        let metadata = meta(SnapshotKind::Turn, &[100], false);
+        let mut minimal = build();
+        let (victims, _) = minimal.make_room(&metadata, &incoming, [0; 5]);
+        assert_eq!(victims.len(), 1);
+        assert!(minimal.pool.can_take([1, 1, 0, 0, 1]) && !minimal.pool.can_take([1, 1, 0, 0, 2]));
+        let mut headroom = build();
+        let (victims, _) = headroom.make_room(&metadata, &incoming, [0, 0, 0, 0, 3 * 64]);
+        assert_eq!(victims.len(), 4);
+        assert!(headroom.pool.can_take([1, 1, 0, 0, 4]));
+    }
+
     #[test]
     fn pressure_batches_headroom_but_does_not_evict_on_a_following_store_that_fits() {
         let layout = Layout { page: 64, tail: 64, draft: 0, scores: 0, draft_page: 0 };

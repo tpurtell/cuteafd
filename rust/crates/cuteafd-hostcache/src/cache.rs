@@ -654,6 +654,17 @@ impl<E: CopyEngine, P> HostCache<E, P> {
 
     /// Account for an engine-selected, fully verified media hit (or a miss) without rerunning
     /// radix selection. Refreshes the timestamp used by LeastRecent eviction, unlike peek.
+    /// [`Self::lookup`] of a snapshot whose payload `accept`s. A rejected selection is a miss
+    /// that touches no LRU order and counts no hit.
+    pub fn lookup_if(&mut self, tokens: &[u32], accept: impl FnOnce(&P) -> bool) -> Option<Hit> {
+        let key = self.peek(tokens)?.key;
+        if !self.payload(key).is_some_and(accept) {
+            if self.enabled() { self.metrics.get_mut().lookups += 1; }
+            return None;
+        }
+        self.lookup(tokens)
+    }
+
     pub fn lookup_verified(&mut self, key: Option<Key>) -> bool {
         if !self.enabled() { return false; }
         self.metrics.get_mut().lookups += 1;

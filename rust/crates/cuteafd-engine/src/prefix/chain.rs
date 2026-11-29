@@ -51,6 +51,13 @@ pub fn page_chain_media(tokens: &[u32], media: &[MediaSpan], page_rows: usize) -
 }
 
 /// The host tier's identity of a full page with content id `id` in page class `class`.
+/// Mixed into every content page name of a snapshot: one name space per [`cuteafd_core::PrefixIdentity`].
+pub fn identity_partition(identity: &cuteafd_core::PrefixIdentity) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    identity.hash(&mut h);
+    h.finish()
+}
+
 pub fn content_id(class: u8, id: u64) -> DevicePageId {
     DevicePageId { compressor: CONTENT_CLASS | class, page: (id >> 32) as u32, generation: id as u32 }
 }
