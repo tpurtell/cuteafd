@@ -187,6 +187,26 @@ fn host_copy_batch_preserves_order_at_stack_boundary() -> Result<()> {
 /// reservation it uploads into exactly the reserved staging, never a new one.
 #[test]
 fn reserved_upload_refuses_unreserved_destinations_without_allocating() -> Result<()> {
+    // AllocationAudit observes process-global ledger events; isolate from sibling
+    // tests under `cargo test` that allocate without holding memory_ledger::test_guard().
+    const CHILD: &str = "CUTEAFD_RESERVED_UPLOAD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_library_lifetime::reserved_upload_refuses_unreserved_destinations_without_allocating",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated reserved upload audit failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     let _ledger = memory_ledger::test_guard();
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;

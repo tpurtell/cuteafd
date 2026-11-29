@@ -369,10 +369,10 @@ mod tests {
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success(),
-                "isolated fd check failed: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated fd check failed: {stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             return;

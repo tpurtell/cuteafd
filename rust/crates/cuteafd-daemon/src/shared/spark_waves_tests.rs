@@ -1783,6 +1783,28 @@ fn a_slots_first_use_waits_for_nothing_beyond_the_initial_landing() {
 /// stream waits on a wave that will never land. A real failure still records.
 #[test]
 fn a_reset_with_waves_outstanding_cancels_without_poisoning_health() {
+    // Control block intentionally triggers a terminal close that poisons the
+    // process-global transport health latch; isolate in a child process so
+    // sibling tests running under `cargo test` keep a clean latch.
+    const CHILD: &str = "CUTEAFD_SPARK_WAVES_RESET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "shared::spark_waves::tests::a_reset_with_waves_outstanding_cancels_without_poisoning_health",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated reset/health test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let (ranks, rows, row_bytes) = (2usize, 4usize, 16usize);
     let mut ring = Ring::new(ranks, 2, rows, row_bytes);
     // Replies stay out long enough for the cancel to find both waves in flight.

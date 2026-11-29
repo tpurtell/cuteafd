@@ -2889,7 +2889,7 @@ mod tests {
             let mut invalid = spec.clone();
             match index { 0 => invalid.cold = false, 1 => invalid.no_speculation = false,
                 2 => invalid.score_from = None, _ => invalid.media[0].fixture = None }
-            let (id, _) = probe::registry().register(invalid);
+            let (id, _probe) = probe::registry().register(invalid);
             let response = app.clone().oneshot(axum::http::Request::post("/v1/chat/completions")
                 .header(probe::HEADER,id).header("content-type","application/json")
                 .body(Body::from(body.to_string())).unwrap()).await.unwrap();
@@ -2905,7 +2905,7 @@ mod tests {
                 prompt_usage: PromptUsage { prompt_tokens: 1, prompt_cache_hit_tokens: 0 } })).unwrap();
             job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })).unwrap();
         });
-        let (id, _) = probe::registry().register(spec.clone());
+        let (id, _probe) = probe::registry().register(spec.clone());
         let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
             .header(probe::HEADER,id).header("content-type","application/json")
             .body(Body::from(body.to_string())).unwrap()).await.unwrap();

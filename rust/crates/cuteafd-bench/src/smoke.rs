@@ -2517,7 +2517,8 @@ mod tests {
     #[test]
     fn slow_coordinator_removal_that_finishes_leaves_no_marker() {
         let root = tempfile::tempdir().unwrap();
-        let tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        let mut tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        tools.absence_window = Duration::from_secs(5);
         slow_docker(&tools, root.path(), 2);
         let config = HashMap::from([("INSTANCE".into(), "slow-rm".into())]);
         let mut log = File::create(root.path().join("entry.log")).unwrap();
@@ -2528,7 +2529,8 @@ mod tests {
     #[test]
     fn slow_worker_removal_that_finishes_leaves_no_marker() {
         let root = tempfile::tempdir().unwrap();
-        let tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        let mut tools = fake_tools(root.path(), &root.path().join("calls.log"));
+        tools.absence_window = Duration::from_secs(5);
         let counter = root.path().join("worker-ps-count");
         std::fs::write(&tools.ssh, format!(
             "#!/bin/sh\ncase \"$*\" in\n *'ids='*) exit 124;;\n *'docker ps -aq --filter'*) n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) >'{c}'; [ \"$n\" -lt 2 ] && echo abc123;;\nesac\nexit 0\n",

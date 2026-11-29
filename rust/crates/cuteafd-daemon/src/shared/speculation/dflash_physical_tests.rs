@@ -791,6 +791,26 @@ fn mla_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
 
 #[test]
 fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return() -> Result<()> {
+    // AllocationAudit observes process-global ledger events; isolate from sibling
+    // threads under `cargo test` so unrelated tests cannot inject staging events.
+    const CHILD: &str = "CUTEAFD_MLA_STAGING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "shared::speculation::dflash::physical_tests::mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated MLA staging audit failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     use cuteafd_core::memory_layout::MemoryKind;
     use cuteafd_ffi::memory_ledger::{AllocationAudit, AllocationEvent, Space};
     use cuteafd_loader::{formats::dflash::MlaDflashConfig, plan::testing::{t, write_safetensors},
