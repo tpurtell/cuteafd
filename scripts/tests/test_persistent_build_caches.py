@@ -164,7 +164,7 @@ def test_docker_mounts_reach_each_entrypoint(tmp_path, entry, enabled):
         elif entry == "remote-wip":
             body = text.split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
             # Execute the real remote heredoc with the staged helper and host-native identity.
-            args = ['container', 'image', '1', '__unset__', '__unset__', str(ROOT), '__none__', '__none__',
+            args = ['container', 'image', '1', '__unset__', '__unset__', str(ROOT), '__none__', '__default__',
                     __import__('base64').b64encode((ROOT/'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
                     '1', 'on' if enabled else 'off', 'abcd', str(Path(env["HOME"]) / REMOTE_CACHES)]
             result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
@@ -214,7 +214,7 @@ def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
         (helper / relative).parent.mkdir(parents=True, exist_ok=True)
         (helper / relative).write_bytes((ROOT / relative).read_bytes())
     body = text.split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
-    args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', '__none__',
+    args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', '__default__',
             __import__('base64').b64encode((ROOT / 'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
             '1', 'on' if enabled else 'off', 'abcd', str(caches)]
     result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)

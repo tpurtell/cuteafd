@@ -735,6 +735,10 @@ fi
 # (Council #36 Phase F removes the case). `check-recreate`/`check-refresh` print
 # the resolved root; `clear` takes it back explicitly, because the container that
 # named it is gone by then.
+# WIP_ROOT as the Spark legs resolve it: the same <rel> under each host's own
+# cache root (release_remote_wip_rel), unexpanded for that host's shell.
+wip_remote_wip_root=__default__
+((wip_spark_leg == 0)) || wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
 wip_remote_root_script="$(cat <<'ROOT'
 set -euo pipefail
 action="$1" root="$2" instance="$3" container="$4" cache_root="$5"
@@ -791,7 +795,7 @@ check_remote_wip_root_ownership() { # recreate|refresh
   # Refuse before removing any container or payload, including remote uid-1001
   # trees. Legacy root slots stay available until an operator chooses a new root.
   ((recreate_remote == 0)) || for host in "${wip_container_hosts[@]}"; do
-    root="$(wip_remote_root "check-$1" "$host" "${WIP_ROOT:-__default__}")" ||
+    root="$(wip_remote_root "check-$1" "$host" "$wip_remote_wip_root")" ||
       release_die "$host: refusing to touch its WIP containers or root (see above)"
     wip_remote_roots[$host]="$root"
   done
@@ -936,7 +940,7 @@ ensure_remote_container() {
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__unset__}")" \
     "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__unset__}")" \
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__unset__}")" \
-    "$(printf '%q' "${cache_staging:-__unset__}")" "${WIP_INSTANCE:-__none__}" "${WIP_ROOT:-__none__}" \
+    "$(printf '%q' "${cache_staging:-__unset__}")" "${WIP_INSTANCE:-__none__}" "$wip_remote_wip_root" \
     "$(base64 -w0 "$repo_root/scripts/build/assert-build-filesystem.py")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${CUTEAFD_BUILD_CACHES:-on}" "$wip_toolchain_hash" \
     "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
@@ -944,11 +948,11 @@ container="$1"
 image="$2"
 instance="${7:-__none__}"
 [[ "$instance" != __none__ ]] || instance=
-root="${8:-__none__}"
+root="${8:-__default__}"
 # This host's canonical cache root, expanded from its own $HOME by the ssh login shell.
 cache_root="${13:?missing remote cache root}"
 [[ "$cache_root" == /?* ]] || { echo "unresolved remote cache root: $cache_root" >&2; exit 2; }
-[[ "$root" != __none__ ]] || root="$cache_root/builds/wip${instance:+-$instance}"
+[[ "$root" != __default__ ]] || root="$cache_root/builds/wip${instance:+-$instance}"
 # The staged helpers have no checkout to resolve from, so they get the cache root
 # explicitly. A new or reused WIP root lives strictly under <cache root>/builds/
 # (nested custom roots such as builds/configured/wip included); a pre-PeerSwarm
@@ -1085,8 +1089,10 @@ fi
 
 # wip_reuse_role ROLE HOST ROOT: adopt a verified slot with this key on HOST.
 wip_reuse_role() {
-  local role="$1" host="$2" root="$3" key="$4" found builds
+  local role="$1" host="$2" root="$3" key="$4" found builds wip_root_record="${WIP_ROOT:-}"
   [[ -n "$key" ]] || return 1
+  # A Spark's slot records its own host's WIP root (its container mount), not raptor's.
+  [[ -z "$host" || -z "$wip_root_record" ]] || wip_root_record="$root"
   # Locally the shared builds root; on a Spark, the canonical builds directory
   # holding its WIP roots (ensure_remote_container admits no other root).
   if [[ -z "$host" ]]; then
@@ -1101,7 +1107,7 @@ wip_reuse_role() {
   fi
   local -a find_cmd=(python3 - find --key "$key" --role "$role" --slot "$slot" --builds "$builds" --exclude-root "$root")
   local -a adopt_cmd=(python3 - adopt --key "$key" --role "$role" --root "$root"
-    --slot "$slot" --generation "$wip_generation" --instance "${WIP_INSTANCE:-}" --wip-root "${WIP_ROOT:-}")
+    --slot "$slot" --generation "$wip_generation" --instance "${WIP_INSTANCE:-}" --wip-root "$wip_root_record")
   if [[ -z "$host" ]]; then
     found="$("${find_cmd[@]}" <"$repo_root/scripts/build/wip-slot-reuse.py")" || return 1
     "${adopt_cmd[@]}" --source "$found" <"$repo_root/scripts/build/wip-slot-reuse.py"
@@ -1207,13 +1213,9 @@ sync_local_source() {
 
 sync_seed_source() {
   local remote_staging
-  # Inside the seed's WIP root, as on raptor: the explicit WIP_ROOT, else the
-  # canonical default ensure_remote_container created on the seed.
-  if [[ -n "${WIP_ROOT:-}" ]]; then
-    remote_staging="$WIP_ROOT/source-staging"
-  else
-    remote_staging="$(release_remote_cache_path "$seed_host" "builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}/source-staging")"
-  fi
+  # Inside the seed's WIP root, as on raptor: the WIP_ROOT (or default) that
+  # ensure_remote_container created there, under the seed's own cache root.
+  remote_staging="$(release_remote_cache_path "$seed_host" "builds/$(release_remote_wip_rel)/source-staging")"
   local sync=rsync started=$SECONDS
   if [[ "$wip_seed_rdma" == 1 ]] && command -v rdmasync >/dev/null 2>&1 && ssh -o BatchMode=yes "$seed_host" 'command -v rdmasync >/dev/null'; then
     sync=rdmasync

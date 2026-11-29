@@ -2292,8 +2292,9 @@ def test_the_wip_slot_root_a_card_config_names_launches_every_family(tmp_path):
     # WIP root it staged, and the shared `--wip` staging hands that root to every
     # rank's staging script. A family whose allowed set omits it dies before any
     # container runs ("unused configuration key: WIP_ROOT"), so the key must be
-    # accepted here and must reach the ranks.
-    root = tmp_path / "home" / ".cache" / "cuteafd" / "builds" / "wip-test"
+    # accepted here and must reach the ranks, as each Spark names it: the same
+    # builds-relative root under that host's own cache root (expanded there).
+    root = tmp_path / "home" / ".cache" / "cuteafd" / "builds" / "configured" / "wip"
     result = _family_launch_result(
         tmp_path, SPLIT_CONFIGS["qwen4"], "test/model",
         f"SPECULATOR=off\nVISION=off\nAUDIO=off\nWIP_ROOT={root}\n",
@@ -2301,7 +2302,9 @@ def test_the_wip_slot_root_a_card_config_names_launches_every_family(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "unused configuration key" not in result.stderr
     stages = [line for line in result.stderr.splitlines() if line.startswith("ssh h0 bash -s -- slot-test")]
-    assert any(str(root) in line for line in stages), "\n".join(stages)
+    spark_root = "$HOME/Developer/cuteafd/peerswarm.state/caches/builds/configured/wip"
+    assert any(f" {spark_root} " in line for line in stages), "\n".join(stages)
+    assert not any(str(root) in line for line in stages), "\n".join(stages)
 
 
 def test_mimo_transport_timing_is_resolved_once_for_both_endpoints():

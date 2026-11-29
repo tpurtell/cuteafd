@@ -30,6 +30,8 @@ import cuteafd_paths  # noqa: E402
 
 REMOTE = cuteafd_paths.REMOTE_CACHE_ROOT
 LEGACY = cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT
+# The raptor cache root a WIP_ROOT is given under, deliberately not the Spark's home.
+RAPTOR_CACHES = "/raptor-home/Developer/cuteafd/peerswarm.state/caches"
 
 SSH = r'''#!/usr/bin/env bash
 # ssh [-o OPT]... [-T|-n] HOST COMMAND...: the remote login shell parses the joined
@@ -141,7 +143,17 @@ def test_remote_cache_path_fails_closed(remote, host, remote_home, message):
 
 # --------------------------------------------------------------------------- wip.sh: Spark containers
 
-def ensure_remote(remote, wip_root=None):
+def wip_remote_root_setup(wip_root):
+    """WIP_ROOT given on raptor, and wip.sh's translation of it for the Spark legs."""
+    text = wip_text()
+    line = text[text.index("((wip_spark_leg == 0)) || wip_remote_wip_root="):]
+    line = line[:line.index("\n")]
+    root = f"WIP_ROOT={shlex.quote(wip_root)}" if wip_root else "unset WIP_ROOT"
+    return f"export CUTEAFD_CACHE_ROOT={RAPTOR_CACHES}\n{root}\nwip_spark_leg=1\nwip_remote_wip_root=__default__\n{line}\n"
+
+
+def ensure_remote(remote, wip_root=None, remote_root=None):
+    """ensure_remote_container for rhea; REMOTE_ROOT overrides the translated root text."""
     fn = "ensure_remote_container() {" + wip_text().split("ensure_remote_container() {", 1)[1].split("\nREMOTE\n}\n", 1)[0] + "\nREMOTE\n}\n"
     setup = f'''set -euo pipefail
 repo_root="{ROOT}"
@@ -151,8 +163,9 @@ spark_container=cuteafd-spark-expert-wip-own
 declare -A wip_spark_image_ids=([rhea]=image)
 wip_toolchain_hash=abcd
 WIP_INSTANCE=own
-{"WIP_ROOT=" + shlex.quote(str(wip_root)) if wip_root else "unset WIP_ROOT"}
-'''
+''' + wip_remote_root_setup(wip_root)
+    if remote_root:
+        setup += f"wip_remote_wip_root={shlex.quote(remote_root)}\n"
     return bash(setup + fn + "ensure_remote_container rhea\n", remote["env"])
 
 
@@ -173,9 +186,27 @@ def test_spark_container_root_caches_and_helper_resolve_on_the_sparks_home(remot
     assert not any(remote["home"].iterdir())
 
 
+def test_spark_container_takes_a_raptor_wip_root_under_its_own_home(remote):
+    # wip-cards passes raptor's absolute WIP_ROOT; the Spark builds the same
+    # builds-relative root under its own cache root, whatever its HOME.
+    result = ensure_remote(remote, f"{RAPTOR_CACHES}/builds/configured/wip")
+    assert result.returncode == 0, result.stdout + result.stderr
+    run = next(argv for argv in docker_runs(remote) if argv[0] == "run")
+    root = remote["canonical"] / "builds/configured/wip"
+    assert f"{root}:/wip" in [run[i + 1] for i, a in enumerate(run) if a == "-v"]
+    assert f"WIP_ROOT={root}" in run and not any("/raptor-home/" in a for a in run)
+
+
+def test_wip_root_with_no_spark_counterpart_is_refused_before_any_host(remote):
+    result = bash(f'set -euo pipefail\nsource "{COMMON}"\n' + wip_remote_root_setup("/elsewhere/wip") + "echo reached\n",
+                  remote["env"])
+    assert result.returncode == 2 and "names no WIP root on a Spark or seed" in result.stderr
+    assert "reached" not in result.stdout and not Path(remote["env"]["SSH_LOG"]).exists()
+
+
 @pytest.mark.parametrize("rel", [f"{LEGACY}/builds/wip-own", "elsewhere/wip-own", f"{REMOTE}/builds"])
 def test_spark_container_refuses_a_new_root_outside_the_canonical_builds(remote, rel):
-    result = ensure_remote(remote, remote["remote_home"] / rel)
+    result = ensure_remote(remote, remote_root=f"$HOME/{rel}")
     assert result.returncode != 0
     assert "outside" in result.stderr and "/builds/" in result.stderr
     assert not any(argv[0] == "run" for argv in docker_runs(remote))
@@ -234,7 +265,7 @@ def recreate_section(remote, env, mode, wip_root=None):
     script = f'''set -euo pipefail
 source "{COMMON}"
 WIP_INSTANCE=own
-{"WIP_ROOT=" + shlex.quote(str(wip_root)) if wip_root else "unset WIP_ROOT"}
+{wip_remote_root_setup(wip_root)}
 role=expert recreate={int(mode == "recreate")} refresh_containers={int(mode == "refresh")}
 state_dir="{local_state}"
 coordinator_container="$(release_wip_container coordinator)"
@@ -260,18 +291,35 @@ def test_recreate_retires_a_container_that_still_mounts_the_legacy_root(remote):
     assert (local_state / "build").exists()  # role expert keeps raptor's state
 
 
-@pytest.mark.parametrize("mode,explicit", [("refresh", False), ("recreate", True), ("refresh", True)])
-def test_legacy_root_is_refused_before_any_container_is_removed(remote, mode, explicit):
-    # --refresh-containers preserves the payload, which a new canonical container would
-    # not mount; an explicit legacy WIP_ROOT would get no new container. Both refuse first.
+def test_refresh_of_a_legacy_mounted_container_is_refused_before_it_is_removed(remote):
+    # --refresh-containers preserves the payload, which a new canonical container
+    # would not mount: refuse before any container goes.
     legacy = remote["legacy"] / "builds/wip-own"
     populate(legacy)
-    env = dict(remote["env"], DOCKER_WIP_MOUNT="" if explicit else str(legacy), DOCKER_STATE=str(remote["tmp"] / "removed"))
-    result, _ = recreate_section(remote, env, mode, legacy if explicit else None)
+    env = dict(remote["env"], DOCKER_WIP_MOUNT=str(legacy), DOCKER_STATE=str(remote["tmp"] / "removed"))
+    result, _ = recreate_section(remote, env, "refresh")
     assert result.returncode == 2, result.stderr
     assert "only retired by --recreate of the container that mounts it" in result.stderr
     assert not (remote["tmp"] / "removed").exists()  # no container was removed
     assert all((legacy / part).exists() for part in ("build", "output", "slots", "incoming", "run", "cache"))
+
+
+@pytest.mark.parametrize("action", ["check-recreate", "check-refresh"])
+def test_an_explicit_legacy_root_is_refused(remote, action):
+    legacy = remote["legacy"] / "builds/wip-own"
+    populate(legacy)
+    result = remote_root(remote, action, str(legacy))
+    assert result.returncode == 2 and "only retired by --recreate of the container that mounts it" in result.stderr
+
+
+def test_recreate_with_a_raptor_wip_root_clears_the_sparks_own_root(remote):
+    rel = "configured/wip"
+    canonical = remote["canonical"] / "builds" / rel
+    populate(canonical)
+    env = dict(remote["env"], DOCKER_STATE=str(remote["tmp"] / "removed"))
+    result, _ = recreate_section(remote, env, "recreate", f"{RAPTOR_CACHES}/builds/{rel}")
+    assert result.returncode == 0, result.stderr
+    assert not (canonical / "build").exists() and (canonical / "source-staging").exists()
 
 
 @pytest.mark.parametrize("case", ["outside-mount", "outside-explicit", "symlink-escape", "builds-itself",
@@ -383,6 +431,19 @@ def family_text():
     return (ROOT / "scripts/launch/run-family.sh").read_text()
 
 
+# WIP_ROOT cases: unset, and one under raptor's builds tree (as wip-cards passes it).
+LAUNCH_ROOTS = [(None, "wip-own"), (f"{RAPTOR_CACHES}/builds/configured/wip", "configured/wip")]
+
+
+def launch_setup(wip_root):
+    """The launcher's WIP setup as run-family runs it before any Spark probe."""
+    text = family_text()
+    start = text.index('  wip_remote_wip_root="$(release_remote_wip_root)" || exit 2\n')
+    end = text.index("\n", text.index('  wip_remote_root_default=', start))
+    root = f"WIP_ROOT={shlex.quote(wip_root)}" if wip_root else "unset WIP_ROOT"
+    return f'set -euo pipefail\nsource "{COMMON}"\nexport CUTEAFD_CACHE_ROOT={RAPTOR_CACHES}\nWIP_INSTANCE=own\n{root}\n' + text[start:end] + "\n"
+
+
 def heredoc_head(text, call_start, marker, header_end):
     """The ssh call's argument words, and its heredoc up to the line holding header_end."""
     at = text.index(call_start)
@@ -392,6 +453,7 @@ def heredoc_head(text, call_start, marker, header_end):
     return args, text[line_end + 1:end]
 
 
+@pytest.mark.parametrize("wip_root,rel", LAUNCH_ROOTS)
 @pytest.mark.parametrize("call_start,marker,header_end,variables", [
     ('  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s --', "REMOTE",
      '[[ "$wip_root_arg" != __default__ ]] || wip_root_arg=', 'SPARK_EXPERT_DOCKER_INFERENCE=img engine_commit=e '
@@ -401,13 +463,20 @@ def heredoc_head(text, call_start, marker, header_end):
      '[[ "$wip_root_arg" != __default__ ]] || wip_root_arg=', 'wip_slot=gate spark_image=img pinned_sparkinfer=s '
      'wip_spark_container=c WIP_LAYOUT_SLOT=gate'),
 ])
-def test_launcher_wip_root_default_is_the_sparks_canonical_root(remote, call_start, marker, header_end, variables):
+def test_launcher_wip_root_is_the_sparks_own_root(remote, call_start, marker, header_end, variables, wip_root, rel):
+    # Unset, the Spark's canonical default; given under raptor's builds tree, the same
+    # relative root under the Spark's own cache root, never raptor's absolute path.
     args, head = heredoc_head(family_text(), call_start, marker, header_end)
-    script = (f'set -euo pipefail\nsource "{COMMON}"\n{variables}\nWIP_INSTANCE=own\nunset WIP_ROOT\n'
-              f'args=({args})\nssh rhea bash -s -- "${{args[@]}}" <<<"$1"\n')
+    script = launch_setup(wip_root) + f'{variables}\nargs=({args})\nssh rhea bash -s -- "${{args[@]}}" <<<"$1"\n'
     result = bash(script, remote["env"], head + "\nprintf 'ROOT=%s\\n' \"$wip_root_arg\"\n")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"ROOT={remote['canonical']}/builds/wip-own"
+    assert result.stdout.splitlines()[-1] == f"ROOT={remote['canonical']}/builds/{rel}"
+
+
+def test_launcher_refuses_a_wip_root_with_no_spark_counterpart(remote):
+    result = bash(launch_setup("/elsewhere/wip") + "echo reached\n", remote["env"])
+    assert result.returncode == 2 and "names no WIP root on a Spark or seed" in result.stderr
+    assert "reached" not in result.stdout
 
 
 def stub_python(remote, action):
@@ -417,35 +486,60 @@ def stub_python(remote, action):
     (remote["bin"] / "python3").chmod(0o755)
 
 
-def test_launcher_tp_role_probe_reads_the_sparks_canonical_slots(remote):
+def probe_env(remote, mount):
+    """A stopped Spark container whose /wip mount is MOUNT (None: no container)."""
+    return dict(remote["env"], DOCKER_WIP_MOUNT=str(mount) if mount else "")
+
+
+def probe_cases(remote):
+    legacy = remote["legacy"] / "builds/wip-own"
+    return [(None, None, remote["canonical"] / "builds/wip-own"),
+            (f"{RAPTOR_CACHES}/builds/configured/wip", None, remote["canonical"] / "builds/configured/wip"),
+            # A slot sealed before the move: its stopped container still names it.
+            (None, legacy, legacy)]
+
+
+@pytest.mark.parametrize("case", range(3))
+def test_launcher_tp_role_probe_reads_the_sparks_slots(remote, case):
+    wip_root, mount, root = probe_cases(remote)[case]
     text = family_text()
     command = text.split('advertised_roles="$(release_ssh -o ConnectTimeout=10 "$host" \\\n        "', 1)[1].split("\" <<'PY'", 1)[0]
     stub_python(remote, 'printf "WIP_SLOTS=%s\\n" "$WIP_SLOTS"')
-    script = (f'set -euo pipefail\nsource "{COMMON}"\nwip_spark_container=c wip_slot=gate spark_tp_roles_required=tp6\n'
-              f'WIP_INSTANCE=own\nunset WIP_ROOT\ncmd="{command}"\nssh rhea "$cmd" </dev/null\n')
-    result = bash(script, remote["env"])
+    script = launch_setup(wip_root) + ('wip_spark_container=c wip_slot=gate spark_tp_roles_required=tp6\n'
+                                       f'cmd="{command}"\nssh rhea "$cmd" </dev/null\n')
+    result = bash(script, probe_env(remote, mount))
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"WIP_SLOTS={remote['canonical']}/builds/wip-own/slots"
+    assert result.stdout.strip() == f"WIP_SLOTS={root}/slots"
 
 
-def test_launcher_media_probe_reads_the_sparks_canonical_slot(remote):
+@pytest.mark.parametrize("case", range(3))
+def test_launcher_package_probe_reads_the_sparks_slot(remote, case):
+    wip_root, mount, root = probe_cases(remote)[case]
+    text = family_text()
+    printf = text[text.index("      printf -v package_command 'root=$(docker"):]
+    printf = printf[:printf.index('"$wip_remote_root_default" "$wip_slot"') + len('"$wip_remote_root_default" "$wip_slot"')]
+    stub_python(remote, 'printf "%s\\n" "$4"')
+    script = launch_setup(wip_root) + ("wip_spark_container=c wip_slot=gate identity='kimi rhea image i'\n"
+                                       "package_requirements='{\"fp8/x\": [\"tp4\"]}'\n" + printf +
+                                       '\nssh rhea "$package_command" </dev/null\n')
+    result = bash(script, probe_env(remote, mount))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"{root}/slots/gate/spark-expert/workspace/.cuteafd-wip"
+
+
+@pytest.mark.parametrize("case", range(3))
+def test_launcher_media_probe_reads_the_sparks_slot(remote, case):
+    wip_root, mount, root = probe_cases(remote)[case]
     text = family_text()
     printf = text[text.index("    printf -v media_command 'root=$(docker"):]
     printf = printf[:printf.index('"$slot_path" "$media_args"') + len('"$slot_path" "$media_args"')]
     stub_python(remote, 'printf "%s\\n" "$2"')
-    script = (f'set -euo pipefail\nsource "{COMMON}"\nwip_spark_container=c wip_slot=gate\nWIP_INSTANCE=own\nunset WIP_ROOT\n'
-              'slot_path="slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"\n'
-              "printf -v media_args '%q ' WIP vision\n" + printf + '\nssh rhea "$media_command" </dev/null\n')
-    result = bash(script, remote["env"])
+    script = launch_setup(wip_root) + ('wip_spark_container=c wip_slot=gate\n'
+                                       'slot_path="slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"\n'
+                                       "printf -v media_args '%q ' WIP vision\n" + printf + '\nssh rhea "$media_command" </dev/null\n')
+    result = bash(script, probe_env(remote, mount))
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"{remote['canonical']}/builds/wip-own/slots/gate/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"
-
-
-def test_launcher_package_probe_names_a_home_relative_canonical_slot(remote):
-    line = next(l for l in family_text().splitlines() if l.lstrip().startswith('slot_root="${WIP_ROOT:-'))
-    result = bash(f'source "{COMMON}"\nwip_slot=gate WIP_INSTANCE=own\nunset WIP_ROOT\n{line}\nprintf "%s" "$slot_root"', remote["env"])
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == f"~/{REMOTE}/builds/wip-own/slots/gate/spark-expert/workspace/.cuteafd-wip"
+    assert result.stdout.strip() == f"{root}/slots/gate/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"
 
 
 # --------------------------------------------------------------------------- golden-run, wip-cards
@@ -530,6 +624,6 @@ def test_no_remote_default_resolves_to_the_legacy_builds_tree(path):
         code = line.split("#", 1)[0] if not path.endswith(".py") else line
         if ".cache/cuteafd/builds" not in code or line.lstrip().startswith("#"):
             continue
-        if path.endswith(".py") and re.match(r"\s*(\"\"\"|#|The second value)", line):
+        if path.endswith(".py") and re.match(r"\s*(\"\"\"|#|.*The third value)", line):
             continue
         assert any(a in line for a in allowed), f"{path}:{number}: {line.strip()}"

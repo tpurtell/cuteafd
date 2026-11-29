@@ -765,6 +765,11 @@ if [[ -n "$wip_slot" ]]; then
   release_wip_serving_layout "${INSTANCE:-}"
   wip_coordinator_container="$(release_wip_container coordinator)"
   wip_spark_container="$(release_wip_container spark-expert)"
+  # WIP_ROOT as each Spark resolves it: the same <rel> under that host's own cache
+  # root, unexpanded for its shell (__default__ when unset), and the root a Spark
+  # falls back to when no container (running or stopped) names its /wip mount.
+  wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
+  wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
   wip_layout="$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT"
   release_ensure_dev_image "$COORDINATOR_DOCKER_INFERENCE"
   release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
@@ -901,7 +906,7 @@ mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" <<'REMOTE'
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${wip_remote_wip_root:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -984,7 +989,7 @@ if [[ -n "$spark_tp_roles_required" ]]; then
     if [[ -n "${wip_slot:-}" ]]; then
       # Slots overlay a toolchain image: its label cannot describe their exports.
       advertised_roles="$(release_ssh -o ConnectTimeout=10 "$host" \
-        "if [ \"\$(docker container inspect -f '{{.State.Running}}' '$wip_spark_container' 2>/dev/null)\" = true ]; then docker exec -i '$wip_spark_container' python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; else WIP_SLOTS=\"\$(r=${WIP_ROOT:-}; i=${WIP_INSTANCE:-}; echo \"\${r:-$(release_remote_cache_root)/builds/wip\${i:+-\$i}}\")/slots\" python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; fi" <<'PY'
+        "if [ \"\$(docker container inspect -f '{{.State.Running}}' '$wip_spark_container' 2>/dev/null)\" = true ]; then docker exec -i '$wip_spark_container' python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; else WIP_SLOTS=\"\$(r=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$wip_spark_container' 2>/dev/null || true); echo \"\${r:-$wip_remote_root_default}\")/slots\" python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; fi" <<'PY'
 import hashlib
 import json
 import os
@@ -1539,6 +1544,11 @@ if [[ -n "$wip_slot" ]]; then
   release_wip_serving_layout "$instance"
   wip_coordinator_container="$(release_wip_container coordinator)"
   wip_spark_container="$(release_wip_container spark-expert)"
+  # WIP_ROOT as each Spark resolves it: the same <rel> under that host's own cache
+  # root, unexpanded for its shell (__default__ when unset), and the root a Spark
+  # falls back to when no container (running or stopped) names its /wip mount.
+  wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
+  wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
   coordinator_image="$(get COORDINATOR_DOCKER_DEV cuteafd-coordinator-dev)"
   release_ensure_dev_image "$coordinator_image"
   wip_layout="$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT"
@@ -2873,10 +2883,12 @@ if [[ "$package_requirements" != '{}' ]]; then
     host="$(get "SPARK_${rank}_HOST")"
     identity="$checkpoint_family $host image $spark_image"
     if [[ -n "$wip_slot" ]]; then
-      # Each Spark resolves its own home (~ expands there): the coordinator's HOME
-      # need not be the Spark's, as on hosts whose HOME is moved off a small root.
-      slot_root="${WIP_ROOT:-~/$(release_remote_cache_rel)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}/slots/$wip_slot/spark-expert/workspace/.cuteafd-wip"
-      printf -v package_command '%q ' python3 - "$package_requirements" "$identity slot $wip_slot ($slot_root)" "$slot_root"
+      # Each Spark resolves its own root: its container's /wip mount (running or
+      # stopped, so a slot sealed before the move still resolves), else WIP_ROOT or
+      # the default under its own cache root; the coordinator's HOME need not be the Spark's.
+      printf -v package_command 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - %q %q "${root:-%s}/slots/%s/spark-expert/workspace/.cuteafd-wip"' \
+        '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$wip_spark_container" \
+        "$package_requirements" "$identity slot $wip_slot" "$wip_remote_root_default" "$wip_slot"
     else
       printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$package_requirements" "$identity"
     fi
@@ -2923,7 +2935,7 @@ for rank in "${spark_worker_ranks[@]}"; do
     printf -v media_args '%q ' WIP "${media_caps[@]}"
     printf -v media_command 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - "${root:-%s}/%s" %s' \
       '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$wip_spark_container" \
-      "${WIP_ROOT:-$(release_remote_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" "$slot_path" "$media_args"
+      "$wip_remote_root_default" "$slot_path" "$media_args"
   else
     printf -v media_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" \
       - /opt/cuteafd/lib/libcuteafd_native.so RELEASE "${media_caps[@]}"
@@ -2992,7 +3004,7 @@ if [[ -n "$wip_slot" ]]; then
     --lock "$repo_root/third_party/sparkinfer.lock.json" --print-revision)"
   for rank in "${spark_worker_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
-    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<'STAGE' ||
+    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "$wip_remote_wip_root" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<'STAGE' ||
 set -euo pipefail
 slot="$1" image="$2" pinned="$3"
 container="$4" layout_slot="$5"

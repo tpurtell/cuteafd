@@ -83,3 +83,29 @@ def builds_root(start: Path | None = None, env: dict[str, str] | None = None) ->
     if val:
         return Path(val).expanduser()
     return cache_root(start=start, env=env) / 'builds'
+
+
+def builds_rel(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> str | None:
+    """ROOT relative to this host's builds tree, the part a WIP root shares with its
+    counterpart on every other host (release-common.sh release_remote_wip_rel). The
+    pre-PeerSwarm ~/.cache/cuteafd/builds counts as a builds tree until Phase F,
+    as release_validate_wip_root does. None when ROOT is in neither."""
+    path = Path(root)
+    for base in (builds_root(start=start, env=env), _home(env) / LEGACY_REMOTE_CACHE_ROOT / 'builds'):
+        try:
+            rel = path.relative_to(base)
+        except ValueError:
+            continue
+        if rel.parts and '..' not in rel.parts:
+            return rel.as_posix()
+    return None
+
+
+def remote_wip_root(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> str:
+    """ROOT as a Spark or seed names it, ``~/<REMOTE_CACHE_ROOT>/builds/<rel>`` for
+    that host to expand against its own home. ValueError when ROOT has no remote
+    counterpart."""
+    rel = builds_rel(root, start=start, env=env)
+    if rel is None:
+        raise ValueError(f'WIP root {root} is not under {builds_root(start=start, env=env)}, so it names no root on a Spark or seed')
+    return f'~/{REMOTE_CACHE_ROOT}/builds/{rel}'

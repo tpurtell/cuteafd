@@ -435,7 +435,7 @@ home=pathlib.Path.home()
 if root=='-':
     found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
     root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
-p=pathlib.Path(root)/'slots'/slot/'spark-expert'
+p=pathlib.Path(root).expanduser()/'slots'/slot/'spark-expert'
 try:
     m=json.loads((p/'META.json').read_text())
 except (OSError, ValueError):
@@ -463,7 +463,7 @@ home=pathlib.Path.home()
 if root=='-':
     found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
     root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
-p=pathlib.Path(root)/'slots'/slot/'spark-expert'
+p=pathlib.Path(root).expanduser()/'slots'/slot/'spark-expert'
 def fail(m):
     print(json.dumps({'error':m})); sys.exit(0)
 try:
@@ -557,7 +557,7 @@ def spark_seed_layers(state, coordinator):
     does not resolve on a Spark with another image store. '-' when the seed
     cannot resolve it either; the host check then refuses an old slot."""
     cache = state['sparks'].setdefault('seed_layers', {})
-    root = coordinator.get('wip_root') or '-'
+    root = spark_wip_root(coordinator)
     key = f"{coordinator['instance']}:{coordinator['slot']}:{root}"
     if key not in cache:
         seed = state['sparks']['seed']
@@ -570,11 +570,24 @@ def spark_seed_layers(state, coordinator):
     return cache[key]
 
 
+def spark_wip_root(coordinator):
+    """The coordinator slot's recorded WIP_ROOT as a Spark or seed names it: the same
+    builds-relative root under that host's own home ('~/...', expanded there), or
+    '-' for the default (the container's /wip mount, else the canonical root)."""
+    root = coordinator.get('wip_root') or '-'
+    if root == '-':
+        return root
+    try:
+        return cuteafd_paths.remote_wip_root(root)
+    except ValueError as error:
+        raise ValueError(f"{coordinator['instance']}:{coordinator['slot']}: {error}") from None
+
+
 def check_spark(host, arm, state, coordinator, at_grant=True, seed_layers='-'):
     """The arm's spark-expert slot on HOST (raises ValueError with the host named).
     The worker port is checked only at grant: before enqueue the run ahead of us
     in the fair queue may legitimately hold it."""
-    root = coordinator.get('wip_root') or '-'
+    root = spark_wip_root(coordinator)
     snap = state['snapshot_container']
     snap_rel = '-'
     names = json.dumps([worker_name(state['task'], arm, r) for r in range(len(state['sparks']['hosts']))])

@@ -31,6 +31,9 @@ class NativeReleaseLauncherTest(unittest.TestCase):
         script = r'''set -euo pipefail
 repo_root="$1"; checkpoint_family=mistral_large4; spark_image=image:fixture
 wip_slot=all; WIP_ROOT=/fixture/seal; WIP_INSTANCE=fixture
+# The launcher's WIP setup names the Spark container and its fallback root.
+wip_spark_container=cuteafd-spark-expert-wip-fixture
+wip_remote_root_default='$HOME/Developer/cuteafd/peerswarm.state/caches/builds/seal'
 spark_expert_ranks=(0 1 2 3 4)
 deployment_json='{"artifact_requirements":{"spark_packages":{"exl3/exl3-ml4-k45":["tp5-compact-rank4/m1"]}}}'
 get() { echo "worker-${1}"; }

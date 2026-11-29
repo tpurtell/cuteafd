@@ -425,6 +425,42 @@ release_remote_cache_path() {
   printf '%s\n' "$path"
 }
 
+# release_remote_wip_rel: this instance's WIP root relative to <cache root>/builds,
+# the part every host shares. WIP_ROOT names <this host's cache root>/builds/<rel>
+# (or, until Phase F, the pre-PeerSwarm ~/.cache/cuteafd/builds/<rel> that
+# release_validate_wip_root still admits); on a Spark or seed the same <rel> sits
+# under that host's own canonical root, whatever its HOME. Any other WIP_ROOT has
+# no remote counterpart and is refused. Unset, the default wip[-WIP_INSTANCE].
+# cuteafd_paths.py builds_rel is the Python twin.
+release_remote_wip_rel() {
+  if [[ -z "${WIP_ROOT:-}" ]]; then
+    printf '%s\n' "wip${WIP_INSTANCE:+-$WIP_INSTANCE}"
+    return 0
+  fi
+  local parent
+  for parent in "$(cuteafd_cache_root)/builds" "$HOME/.cache/cuteafd/builds"; do
+    if [[ "$WIP_ROOT" == "$parent"/?* ]]; then
+      printf '%s\n' "${WIP_ROOT#"$parent"/}"
+      return 0
+    fi
+  done
+  release_die "WIP_ROOT $WIP_ROOT is not under $(cuteafd_cache_root)/builds/, so it names no WIP root on a Spark or seed"
+}
+
+# release_remote_wip_root: WIP_ROOT as a Spark or seed resolves it, as unexpanded
+# shell text for that host's shell (see release_remote_cache_root); __default__
+# when no WIP_ROOT is set, so the host applies its own default (an existing
+# container's mount, else the canonical default).
+release_remote_wip_root() {
+  if [[ -z "${WIP_ROOT:-}" ]]; then
+    printf '%s\n' __default__
+    return 0
+  fi
+  local rel
+  rel="$(release_remote_wip_rel)" || exit 2
+  printf '%s\n' "$(release_remote_cache_root)/builds/$rel"
+}
+
 release_ssh() {
   release_configure_ssh_transport
   # The guarded expansion is deliberate: on bash 4.2 an empty "${array[@]}" aborts

@@ -249,6 +249,7 @@ state_dir="{state}"
 coordinator_container="$(release_wip_container coordinator)"
 spark_container="$(release_wip_container spark-expert)"
 wip_container_hosts=(rhea moa)
+wip_spark_leg=1
 {section}
 """
     result = subprocess.run(["bash", "-c", script], env=dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}", LOG=str(log),
@@ -319,6 +320,7 @@ CUTEAFD_BUILD_CACHES=on
 coordinator_container="$(release_wip_container coordinator)"
 spark_container="$(release_wip_container spark-expert)"
 wip_container_hosts=(rhea moa)
+wip_spark_leg=1
 {section}
 {ensure_local}
 ensure_local_container
@@ -371,7 +373,7 @@ def test_wip_root_config_env_and_legacy_default(tmp_path):
     assert 'python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$WIP_ROOT"' in text
     assert 'args+=(-v "$wip_mount_root:/wip")' in text
     assert 'args+=(-v "$root:/wip")' in text
-    assert 'remote_staging="$WIP_ROOT/source-staging"' in text
+    assert 'remote_staging="$(release_remote_cache_path "$seed_host" "builds/$(release_remote_wip_rel)/source-staging")"' in text
     assert 'WIP_ROOT (environment or config)' in text
 
 
