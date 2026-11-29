@@ -6,6 +6,11 @@ NVMe. Publication never switches current, and refuses an output or staging
 path that is or resolves through a store's current link: validate the candidate
 with CUTEAFD_DEPLOYMENT_TEST_PROGRAMS=<output>/share/PROGRAMS.json, and let the
 coordinator's scripts/dev/land-pr merge and promote it on every host.
+
+For ERNIE E2 target-only qualification, use --ernie55f-target --staging with
+separate, verified CUTEAFD_SPARKINFER_SOURCE_DIR and CUTEAFD_SPARKINFER_LOCK_FILE
+overrides in the CPU compiler container. This stages manifests and a candidate
+receipt only, never an installed planner publication.
 """
 from __future__ import annotations
 
@@ -109,10 +114,21 @@ def source_hashes(kind="all", root=ROOT):
 
 def derived_jobs():
     """The checked-in placement-jobs.json must equal this (scripts/tests)."""
-    return {"all": [list(job) for job in export_jobs()], "v4": [list(job) for job in compare.v4_export_jobs()]}
+    return {"all": [list(job) for job in export_jobs()], "v4": [list(job) for job in compare.v4_export_jobs()],
+            "ernie55f_target": [list(job) for job in export_jobs(ernie55f_target=True)]}
 
 
-def export_jobs():
+def export_jobs(ernie55f_target=False):
+    if ernie55f_target:
+        # E2 qualification only. Do not add these jobs to the installed
+        # inventory until master serializes the target fork pin/publication.
+        return [("programs", "export_b12x_dsv4_aot.py", [
+            "--geometry", "ernie55f,dense_trellis_k6", "--max-context", "1048576",
+            "--decode-rows", "64", "--prefill-rows", "4096",
+            "--dense-trellis-families", "ernie55f"]),
+            ("exl3/exl3-ernie55f-k45-mul1", "package_exl3_aot.py", [
+                "--geometry", "ernie55f", "--bits", "4,5", "--capacities", compare.EXL3_CAPACITIES,
+                "--role", "coordinator", "--codebook", "mul1"])]
     scope = load("placement_scope", ROOT / "scripts/build/release-scope.py")
     native_capacities = fp8_capacities(ROOT)
     experts = set()
@@ -597,6 +613,78 @@ def require_job_specs():
         raise ValueError(f"{JOBS} is stale: regenerate with scripts/build/export-placement-inputs.py --write-jobs")
 
 
+def target_candidate_source():
+    """Use the immutable archive and its explicit lock, not the published F4 pin."""
+    source = os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR")
+    lock_path = os.environ.get("CUTEAFD_SPARKINFER_LOCK_FILE")
+    if not source or not lock_path:
+        raise ValueError("--ernie55f-target requires both SparkInfer source and lock overrides")
+    source, lock_path = (Path(path).expanduser().resolve() for path in (source, lock_path))
+    pinned = ROOT / "third_party/sparkinfer.lock.json"
+    if source == (ROOT / "third_party/sparkinfer").resolve() or lock_path == pinned.resolve():
+        raise ValueError("--ernie55f-target requires a separately staged candidate source and lock")
+    verifier = compare.load_file("placement_target_verifier", ROOT / "scripts/build/verify-sparkinfer-source.py")
+    lock = verifier.verify(source, lock_path)
+    published = json.loads(pinned.read_text())
+    if lock["revision"] == published["revision"] or lock["source_tree_sha256"] == published["source_tree_sha256"]:
+        raise ValueError("--ernie55f-target cannot use the published fork revision or tree")
+    return source, lock_path, lock
+
+
+def stage_target_candidate(staging, timeout, workers):
+    """Stage only target manifests/scratch inputs; this is not an all-family publication.
+
+    The placement worker's per-object recorder expects the repository's pinned
+    third_party tree, so use its normal CPU export without publication records
+    here. Master must run the combined, recorded SM170/188 publication on the
+    serialized pin. No previous-publication replay or promotion of these files.
+    """
+    refuse_current(staging)
+    filesystem = compare.load_file("placement_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
+    filesystem.check_path(str(staging))
+    source, lock_path, lock = target_candidate_source()
+    jobs = export_jobs(ernie55f_target=True)
+    # No installed checkpoint resolution is needed for a target-only job.
+    if json.loads((ROOT / JOBS).read_text()).get("ernie55f_target") != [list(job) for job in jobs]:
+        raise ValueError(f"{JOBS} target recipe is stale: regenerate with --write-jobs")
+    sources = source_hashes("all")
+    if staging.exists() and any(staging.iterdir()):
+        raise ValueError(f"staging is not empty: {staging}")
+    staging.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
+               CUTEAFD_SPARKINFER_SOURCE_DIR=str(source), CUTEAFD_SPARKINFER_LOCK_FILE=str(lock_path))
+
+    def run_job(job):
+        name, exporter, extra = job
+        output = staging / name
+        output.mkdir(parents=True)
+        payload = dict(sms=188, exporter=exporter, args=extra, output=str(output))
+        with (output / "export.log").open("w") as log:
+            subprocess.run(worker_command(payload, staging), env=env, stdout=log,
+                           stderr=subprocess.STDOUT, check=True, timeout=timeout)
+        summary = json.loads((output / "comparison-context.json").read_text())
+        if (summary.get("sparkinfer_revision") != lock["revision"]
+                or summary.get("source_tree_sha256") != lock["source_tree_sha256"]
+                or summary.get("cuda_initialized") is not False
+                or summary.get("capability") != [12, 0]
+                or summary.get("exporter") != exporter or summary.get("args") != extra):
+            raise ValueError(f"target candidate worker provenance mismatch: {name}")
+        return summary
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        summaries = list(pool.map(run_job, jobs))
+    if target_candidate_source() != (source, lock_path, lock) or source_hashes("all") != sources:
+        raise ValueError("target candidate sources changed during compilation")
+    files = {str(path.relative_to(staging)): compare.sha(path.read_bytes())
+             for path in sorted(staging.rglob("*.json"))}
+    # Distinct metadata name: neither reattest nor land-pr can mistake this
+    # incomplete target inventory for a production planner publication.
+    (staging / "CANDIDATE_INPUTS.json").write_text(json.dumps(dict(
+        schema=1, scope="ernie55f-target", sparkinfer_revision=lock["revision"],
+        source_tree_sha256=lock["source_tree_sha256"], **sources, exports=summaries, files=files), indent=2) + "\n")
+    print(f"Staged ERNIE target-only placement exports (not a publication): {staging}", flush=True)
+
+
 def unhashed_reads(summaries, records, compiled):
     """Engine files a job actually read that the compiled tier does not hash (fork files are pinned by tree).
 
@@ -738,6 +826,9 @@ def main():
                         "copy its planner files and record this checkout's selection tier (no compile)")
     parser.add_argument("--v4", action="store_true", help="with --reattest-from: a V4 publication")
     parser.add_argument("--write-jobs", action="store_true", help=f"rewrite {JOBS} from the derived job specs")
+    parser.add_argument("--ernie55f-target", action="store_true",
+                        help="stage only ERNIE target placement jobs using separate source/lock overrides; "
+                             "requires --staging, never writes a publishable INPUTS.json")
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--workers", type=int, default=default_workers(),
                         help="CPU export workers (default: host-admitted export jobs)")
@@ -748,6 +839,18 @@ def main():
     args = parser.parse_args()
     if args.write_jobs:
         (ROOT / JOBS).write_text(json.dumps(derived_jobs(), indent=1) + "\n")
+        return
+    if args.ernie55f_target:
+        if (args.staging is None or args.output or args.reattest_from or args.v4 or args.previous
+                or args.expect or args.backend_cache or args.verify_skips):
+            parser.error("--ernie55f-target requires --staging only, not publication/replay options")
+        if args.workers < 1 or args.timeout < 1:
+            parser.error("--workers and --timeout must be positive")
+        try:
+            refuse_current(args.staging.expanduser().absolute())
+            stage_target_candidate(args.staging.expanduser().resolve(), args.timeout, args.workers)
+        except ValueError as error:
+            parser.error(str(error))
         return
     if args.output is None:
         parser.error("--output is required")

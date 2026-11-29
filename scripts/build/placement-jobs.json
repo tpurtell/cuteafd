@@ -419,5 +419,39 @@
     "coordinator"
    ]
   ]
+ ],
+ "ernie55f_target": [
+  [
+   "programs",
+   "export_b12x_dsv4_aot.py",
+   [
+    "--geometry",
+    "ernie55f,dense_trellis_k6",
+    "--max-context",
+    "1048576",
+    "--decode-rows",
+    "64",
+    "--prefill-rows",
+    "4096",
+    "--dense-trellis-families",
+    "ernie55f"
+   ]
+  ],
+  [
+   "exl3/exl3-ernie55f-k45-mul1",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "ernie55f",
+    "--bits",
+    "4,5",
+    "--capacities",
+    "1,16,80,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "mul1"
+   ]
+  ]
  ]
 }

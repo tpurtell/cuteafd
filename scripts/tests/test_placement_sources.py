@@ -69,8 +69,8 @@ def literal_paths(tree):
 def closure():
     """(modules, named paths) reachable from every placement exporter and the worker."""
     entries = {ROOT / path for path in ORCHESTRATION}
-    for kind in ('all', 'v4'):
-        for _, exporter, _ in JOBS[kind]:
+    for jobs in JOBS.values():
+        for _, exporter, _ in jobs:
             entries.add(ROOT / 'python/tools/aot' / exporter)
     pending, modules, named = list(entries), set(), set()
     while pending:
@@ -105,6 +105,99 @@ def test_placement_job_specs_match_what_the_exporters_derive():
     spec.loader.exec_module(publisher)
     assert JOBS == publisher.derived_jobs(), (
         'scripts/build/placement-jobs.json is stale: python3 scripts/build/export-placement-inputs.py --write-jobs')
+
+
+def test_ernie55f_target_placement_is_opt_in_and_exact():
+    publisher = _publisher()
+    for kind in ('all', 'v4'):
+        assert all('ernie55f' not in arg for _, _, extra in JOBS[kind] for arg in extra)
+    assert publisher.export_jobs(ernie55f_target=True) == [
+        ('programs', 'export_b12x_dsv4_aot.py', [
+            '--geometry', 'ernie55f,dense_trellis_k6', '--max-context', '1048576',
+            '--decode-rows', '64', '--prefill-rows', '4096', '--dense-trellis-families', 'ernie55f']),
+        ('exl3/exl3-ernie55f-k45-mul1', 'package_exl3_aot.py', [
+            '--geometry', 'ernie55f', '--bits', '4,5', '--capacities', publisher.compare.EXL3_CAPACITIES,
+            '--role', 'coordinator', '--codebook', 'mul1']),
+    ]
+
+
+def test_ernie55f_target_requires_separate_verified_source_and_lock(tmp_path, monkeypatch):
+    publisher = _publisher()
+    for key in ('CUTEAFD_SPARKINFER_SOURCE_DIR', 'CUTEAFD_SPARKINFER_LOCK_FILE'):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(ValueError, match='requires both'):
+        publisher.target_candidate_source()
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_SOURCE_DIR', str(ROOT / 'third_party/sparkinfer'))
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_LOCK_FILE', str(ROOT / 'third_party/sparkinfer.lock.json'))
+    with pytest.raises(ValueError, match='separately staged'):
+        publisher.target_candidate_source()
+    source, lock_path = tmp_path / 'source', tmp_path / 'candidate-lock.json'
+    source.mkdir()
+    lock = {'revision': 'a' * 40, 'source_tree_sha256': 'b' * 64}
+    published = json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_SOURCE_DIR', str(source))
+    monkeypatch.setenv('CUTEAFD_SPARKINFER_LOCK_FILE', str(lock_path))
+    def verify(s, p):
+        assert (s, p) == (source, lock_path)
+        return json.loads(p.read_text())
+    monkeypatch.setattr(publisher.compare, 'load_file', lambda *args: type('Verifier', (), {'verify': staticmethod(verify)}))
+    for invalid in ({**lock, 'revision': published['revision']}, {**lock, 'source_tree_sha256': published['source_tree_sha256']}):
+        lock_path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match='published fork'):
+            publisher.target_candidate_source()
+    lock_path.write_text(json.dumps(lock))
+    assert publisher.target_candidate_source() == (source, lock_path, lock)
+
+
+@pytest.mark.parametrize('wrong_provenance', [False, True])
+def test_ernie55f_target_staging_uses_candidate_provenance_not_publication(tmp_path, monkeypatch, wrong_provenance):
+    publisher = _publisher()
+    source, lock_path = tmp_path / 'source', tmp_path / 'candidate-lock.json'
+    lock = {'revision': 'a' * 40, 'source_tree_sha256': 'b' * 64}
+    monkeypatch.setattr(publisher, 'target_candidate_source', lambda: (source, lock_path, lock))
+    monkeypatch.setattr(publisher, 'source_hashes', lambda kind: {})
+    monkeypatch.setattr(publisher.compare, 'load_file', lambda *args: type('F', (), {'check_path': staticmethod(lambda p: None)}))
+    monkeypatch.setattr(publisher, 'worker_command', lambda payload, _: ['worker', json.dumps(payload)])
+    seen = []
+    def fake_worker(command, *, env, **kwargs):
+        payload = json.loads(command[-1])
+        assert env['CUTEAFD_SPARKINFER_SOURCE_DIR'] == str(source)
+        assert env['CUTEAFD_SPARKINFER_LOCK_FILE'] == str(lock_path)
+        assert env['CUDA_VISIBLE_DEVICES'] == ''
+        assert not payload.get('program_records')
+        seen.append(payload['exporter'])
+        (Path(payload['output']) / 'comparison-context.json').write_text(json.dumps({
+            'sparkinfer_revision': 'old-pin' if wrong_provenance else lock['revision'],
+            'source_tree_sha256': lock['source_tree_sha256'],
+            'cuda_initialized': False, 'capability': [12, 0],
+            'exporter': payload['exporter'], 'args': payload['args'],
+        }))
+    monkeypatch.setattr(publisher.subprocess, 'run', fake_worker)
+    staging = tmp_path / 'stage'
+    if wrong_provenance:
+        with pytest.raises(ValueError, match='worker provenance mismatch'):
+            publisher.stage_target_candidate(staging, 30, 1)
+        assert not (staging / 'INPUTS.json').exists()
+        assert not (staging / 'CANDIDATE_INPUTS.json').exists()
+        return
+    publisher.stage_target_candidate(staging, 30, 1)
+    assert seen == ['export_b12x_dsv4_aot.py', 'package_exl3_aot.py']
+    assert not (staging / 'INPUTS.json').exists()
+    data = json.loads((staging / 'CANDIDATE_INPUTS.json').read_text())
+    assert data['scope'] == 'ernie55f-target'
+    assert data['sparkinfer_revision'] == lock['revision']
+    assert data['source_tree_sha256'] == lock['source_tree_sha256']
+    assert len(data['exports']) == 2
+    assert len(data['files']) == 2
+
+
+def test_ernie55f_target_rejects_publication_options(tmp_path, monkeypatch):
+    publisher = _publisher()
+    monkeypatch.setattr(publisher.sys, 'argv', ['export-placement-inputs.py', '--ernie55f-target',
+                                               '--staging', str(tmp_path / 'stage'), '--output', str(tmp_path / 'pub')])
+    with pytest.raises(SystemExit) as error:
+        publisher.main()
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize('kind', ['all', 'v4'])
