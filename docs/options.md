@@ -507,7 +507,7 @@ GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;
 `heads` and `context` are refused.
 
-KV caches. `KV_CACHE` is not an ERNIE key (explicit `--kv-cache` is refused).
+KV caches. `KV_CACHE` is not an ERNIE key (an explicit `--kv-cache` must name the fixed `fp8`).
 MLA-DSA records use the shared MLA record (656 B FP8 default, 1152 B BF16) and its
 FP8 indexer keys (132 B); `MLA_KV_CACHE` selects them once that shared key lands.
 The HCA cache has no KV key: a fixed checkpoint-native 584 B record (576 payload +
@@ -515,7 +515,7 @@ The HCA cache has no KV key: a fixed checkpoint-native 584 B record (576 payload
 (37 x 128 x 584 B) and compressor pending planes (1 MiB per HCA layer). The
 bundled dSpark context rings (3 x 128 x 528 B per slot) are FP8 only:
 `DRAFT_KV_CACHE=bf16` is refused because `v41_dspark_attention` reads FP8 rings;
-until `DRAFT_KV_CACHE` reaches ERNIE an explicit `--draft-kv-cache` is refused.
+until `DRAFT_KV_CACHE` reaches ERNIE an explicit `--draft-kv-cache` must name `fp8`.
 Per-slot state is charged for all 64 decode slots, not the default concurrency.
 
 ### MiniMax Serving
