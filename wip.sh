@@ -892,11 +892,12 @@ instance="${7:-__none__}"
 [[ "$instance" != __none__ ]] || instance=
 root="${8:-__none__}"
 [[ "$root" != __none__ ]] || root="$HOME/Developer/cuteafd/peerswarm.state/caches/builds/wip${instance:+-$instance}"
-if [[ -n "$root" ]]; then
-  [[ "$root" == "$HOME/.cache/cuteafd/builds/"* || "$root" == "$HOME/Developer/"*"/peerswarm.state/caches/builds/"* ]] || { echo "WIP_ROOT outside host build root" >&2; exit 2; }
-  printf '%s' "$9" | base64 -d | python3 - "$root"
-  mkdir -p "$root"
-fi
+[[ "$root" == "$HOME/.cache/cuteafd/builds/"* || "$root" == "$HOME/Developer/"*"/peerswarm.state/caches/builds/"* ]] || { echo "WIP_ROOT outside host build root" >&2; exit 2; }
+printf '%s' "$9" | base64 -d | python3 - "$root"
+mkdir -p "$root"
+# The staged helpers have no checkout to resolve from: their caches live beside this
+# host's WIP root (<cache root>/builds/<wip root>).
+export CUTEAFD_CACHE_ROOT="$(dirname "$(dirname "$root")")"
 cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
 [[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
