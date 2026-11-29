@@ -94,9 +94,7 @@ mkdir -p "$evidence" || die "cannot create evidence directory: $evidence"
 # CUTEAFD_RELEASE_REMOTE_BUILD_DIR is validated by build.sh against
 # release_canonical_path: it must be an absolute path. Default it under $HOME on
 # the seed Spark rather than a bare name, or build.sh refuses to start.
-_rb_cache="$HOME/.cache/cuteafd"
-if [[ -f "$source/scripts/lib/peerswarm.sh" ]]; then source "$source/scripts/lib/peerswarm.sh"; _rb_cache="$(cuteafd_cache_root)"; fi
-build_root="${CUTEAFD_RELEASE_BUILD_ROOT:-$_rb_cache/builds/${release_version}-build-root}"
+build_root="${CUTEAFD_RELEASE_BUILD_ROOT:-$(cuteafd_cache_root)/builds/${release_version}-build-root}"
 remote_dir="${CUTEAFD_RELEASE_REMOTE_BUILD_DIR:-$HOME/cuteafd-release-build-${release_version}}"
 export CUTEAFD_RELEASE_BUILD_ROOT="$build_root"
 export CUTEAFD_RELEASE_REMOTE_BUILD_DIR="$remote_dir"
