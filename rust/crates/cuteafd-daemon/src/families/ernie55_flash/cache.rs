@@ -152,6 +152,77 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_prefix_restores_pending_planes_and_completed_hca_group() -> Result<()> {
+        use crate::shared::prefix::CudaCopyEngine;
+        use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats};
+        // CPU-only native fixture: test exact storage movement, not model
+        // arithmetic. A committed 129-token prefix has one complete HCA
+        // group and one new pending token.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
+        )))?)?;
+        let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, KvFormats::DEFAULT)?;
+        let rank = Rc::new(CacheRank::new(vec![stream], geometry, 256)?);
+        let family = TargetPrefix::new(vec![rank.clone()])?;
+        let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(family.layout(),
+            PrefixConfig { entries: 2, mark_slots: 2, keep_logits: true, min_tokens: 1 }, None)?;
+        let tokens: Vec<u32> = (1..=129).collect();
+        let mut source = cache.admit(&family, &tokens, 256, false, |units| Placement {
+            units, slot: 0, len: 0, state_len: 0,
+        })?.placement;
+        rank.copies.drain()?;
+        // Ordinary initialized F32 pending values for a single current token.
+        // The rest of the slot retains its normal initialized state.
+        let (kv, score) = rank.pending_planes(0)?;
+        let value = 0.25f32.to_le_bytes().repeat(512);
+        let gate = 0.125f32.to_le_bytes().repeat(512);
+        let row = 128 * 512 * 4;
+        library.copy_h2d(slice_buf(kv, row, value.len())?, &value)?;
+        library.copy_h2d(slice_buf(score, row, gate.len())?, &gate)?;
+        let page = rank.compressed_bank(0)?;
+        let source_page = source.units[0] as usize * hca_page_bytes(WINDOW);
+        let record = 0x3cu8; // ordinary finite E4M3 payload
+        let payload = vec![record; 448];
+        library.copy_h2d(slice_buf(page, source_page, payload.len())?, &payload)?;
+        let scales = vec![127u8; 7];
+        library.copy_h2d(slice_buf(page, source_page + 1152, 7)?, &scales)?;
+        source.len = tokens.len();
+        source.state_len = tokens.len();
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &source,
+            After::from_logits(&[1.0, 0.0], true))?);
+        let mut continuation = tokens.clone();
+        continuation.push(130);
+        let restored = cache.admit(&family, &continuation, 256, false, |units| Placement {
+            units, slot: 1, len: 0, state_len: 0,
+        })?;
+        assert_eq!(restored.resume, 129);
+        assert_eq!(restored.placement.state_len, 129);
+        rank.copies.drain()?;
+        let mut actual = vec![0u8; value.len()];
+        library.copy_d2h_quiescent(&mut actual, slice_buf(kv, STATE_PLANE_BYTES + row, value.len())?)?;
+        assert_eq!(actual, value);
+        library.copy_d2h_quiescent(&mut actual, slice_buf(score, STATE_PLANE_BYTES + row, gate.len())?)?;
+        assert_eq!(actual, gate);
+        let restored_page = restored.placement.units[0] as usize * hca_page_bytes(WINDOW);
+        let mut actual_payload = vec![0; payload.len()];
+        library.copy_d2h_quiescent(&mut actual_payload, slice_buf(page, restored_page, payload.len())?)?;
+        assert_eq!(actual_payload, payload);
+        let mut actual_scale = vec![0; scales.len()];
+        library.copy_d2h_quiescent(&mut actual_scale, slice_buf(page, restored_page + 1152, scales.len())?)?;
+        assert_eq!(actual_scale, scales);
+        cache.release(&family, &restored.placement.units)?;
+        cache.release(&family, &source.units)?;
+        Ok(())
+    }
+
+    #[test]
     fn packed_shared_prefill_uses_absolute_segment_positions() -> Result<()> {
         use crate::shared::prefill_pipeline::{Unit, UnitSegment};
         let placements = [
