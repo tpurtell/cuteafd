@@ -876,15 +876,17 @@ subprocess.run=run
 """
 
 
-def test_cleanup_runs_on_each_hosts_own_canonical_root(tmp_path):
+def test_cleanup_runs_on_each_hosts_own_canonical_root(tmp_path, monkeypatch):
     # A Spark resolves the root under its own home (uids and homes differ between
     # hosts); raptor's script names raptor's own builds root. Neither names the other.
     remote = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    monkeypatch.setenv('CUTEAFD_BUILD_ROOT', str(tmp_path / 'raptor-builds'))
     raptor_root = tmp_path / 'raptor-builds/wip-test'
     local = cards.cleanup_script(dict(instance='test', slot='s', root=str(raptor_root)), 'task', local=True)
     assert f"pathlib.Path('~/{REMOTE_BUILDS}/wip-test').expanduser()" in remote and str(raptor_root) not in remote
     assert str(cards.cuteafd_paths.builds_root(cards.REPO)) not in remote
     assert f"pathlib.Path({str(raptor_root)!r})" in local
+    assert f"root_base=pathlib.Path({str(tmp_path / 'raptor-builds')!r})" in local  # the configured anchor
     assert "'.cache/cuteafd/builds'" in remote  # the pre-move tree, read for cleanup only
     home = tmp_path / 'home'
     for script, root in ((remote, home / REMOTE_BUILDS / 'wip-test'), (local, raptor_root)):
@@ -1003,6 +1005,63 @@ def test_cleanup_refuses_a_symlinked_component_before_removing_anything(tmp_path
     assert link != 'overlay-parent' or (elsewhere / 'runs/test/s').exists()
 
 
+@pytest.mark.parametrize('script', ['cleanup', 'marker'])
+def test_raptor_root_outside_the_configured_builds_tree_is_refused(tmp_path, monkeypatch, script):
+    # The anchor comes from configuration, never from the root: a crafted root whose
+    # own parent would contain it is refused before any script runs.
+    monkeypatch.setenv('CUTEAFD_BUILD_ROOT', str(tmp_path / 'raptor-builds'))
+    crafted = tmp_path / 'attacker/wip-test'
+    with pytest.raises(ValueError, match='not under the configured builds tree'):
+        if script == 'cleanup':
+            cards.cleanup_script(dict(instance='test', slot='s', root=str(crafted)), 'task', local=True)
+        else:
+            cards.owner_marker_script(str(crafted), 'task', 'test', 's', 'a' * 40, local=True)
+
+
+@pytest.mark.parametrize('script', ['cleanup', 'marker'])
+def test_raptor_builds_anchor_reached_through_a_symlink_is_refused(tmp_path, monkeypatch, script):
+    # The configured anchor itself is validated: a symlinked component below the home
+    # would steer a removal (or a marker) into another tree.
+    home = tmp_path / 'home'
+    target = tmp_path / 'elsewhere/builds/wip-test'
+    _sealed_slot(target, instance='test')
+    (target / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    (home / 'Developer').mkdir(parents=True)
+    (home / 'Developer/link').symlink_to(tmp_path / 'elsewhere')
+    monkeypatch.setenv('CUTEAFD_BUILD_ROOT', str(home / 'Developer/link/builds'))
+    root = home / 'Developer/link/builds/wip-test'
+    if script == 'cleanup':
+        text = _docker_stub_prefix({}, tmp_path / 'removed') + cards.cleanup_script(
+            dict(instance='test', slot='s', root=str(root)), 'task', local=True)
+    else:
+        text = cards.owner_marker_script(str(root), 'task', 'test', 's', 'a' * 40, local=True)
+    result = subprocess.run([sys.executable, '-c', text], env={**os.environ, 'HOME': str(home)},
+                            text=True, capture_output=True)
+    assert result.returncode and 'refusing builds anchor' in result.stderr, result.stderr
+    assert (target / 'slots/s/coordinator/META.json').exists() and not (tmp_path / 'removed').exists()
+
+
+@pytest.mark.parametrize('proof_file', ['META.json', 'FINGERPRINT'])
+def test_pre_move_seal_proofs_must_be_regular_files(tmp_path, proof_file):
+    # A seal proof is the role directory's own regular file: a symlink to a valid
+    # proof elsewhere vouches for nothing.
+    def build(root):
+        role = _sealed_slot(root, instance='test', role='spark-expert')
+        real = _sealed_slot(tmp_path / 'proofs', instance='test', role='spark-expert')
+        (role / proof_file).unlink()
+        (role / proof_file).symlink_to(real / proof_file)
+    home, root, legacy = _pre_move_root(tmp_path, build)
+    name = 'cuteafd-spark-expert-wip-test'
+    result, removed = _clean(tmp_path, home, {name: (['WIP_INSTANCE=test'], [str(root)])})
+    assert result.returncode and 'vouches only for slots sealed for test' in result.stderr, result.stderr
+    assert removed == [] and root.exists()
+    # The claim refuses to adopt it the same way.
+    script = cards.owner_marker_script(str(cards.cuteafd_paths.builds_root(cards.REPO) / 'wip-test'), 'task', 'test', 's', 'a' * 40)
+    result = subprocess.run([sys.executable, '-c', script], env={**os.environ, 'HOME': str(home)}, text=True, capture_output=True)
+    assert result.returncode and 'vouches only for slots sealed for this instance' in result.stderr
+    assert not (root / '.wip-card-owner.json').exists()
+
+
 def test_cleanup_verifies_registrations_before_removing_a_container(tmp_path):
     home = tmp_path / 'home'
     root = home / REMOTE_BUILDS / 'wip-test'
@@ -1057,7 +1116,7 @@ def test_cleanup_refuses_a_container_mounting_another_root(tmp_path):
     assert root.exists() and removed == []
 
 
-def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_claim(tmp_path):
+def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_claim(tmp_path, monkeypatch):
     home = tmp_path / 'home'
     root = home / REMOTE_BUILDS / 'wip-test'
     legacy = home / LEGACY_BUILDS / 'wip-test'
@@ -1090,8 +1149,9 @@ def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_cl
     result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
     assert result.returncode and 'foreign WIP owner (pre-PeerSwarm marker)' in result.stderr
     assert not (root / '.wip-card-owner.json').exists()
-    # raptor writes into its own builds root.
+    # raptor writes into its own configured builds root.
     (legacy / '.wip-card-owner.json').unlink()
+    monkeypatch.setenv('CUTEAFD_BUILD_ROOT', str(tmp_path / 'raptor'))
     local_root = tmp_path / 'raptor/wip-test'
     script = cards.owner_marker_script(str(local_root), 'task', 'test', 's', 'a' * 40, local=True)
     result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
@@ -3186,7 +3246,8 @@ def test_every_required_smoke_field_is_advertised_by_the_dry_run():
     assert required <= advertised, sorted(required - advertised)
 
 
-@pytest.mark.parametrize('damage', ['', 'revision', 'seal', 'instance', 'unsealed-revision', 'extra-slot'])
+@pytest.mark.parametrize('damage', ['', 'revision', 'seal', 'instance', 'unsealed-revision', 'extra-slot',
+                                    'meta-symlink', 'sums-symlink', 'workspace-symlink'])
 def test_owner_marker_adopts_only_matching_sealed_retry_root(tmp_path, damage):
     import hashlib
     home = tmp_path / 'home'
@@ -3210,6 +3271,17 @@ def test_owner_marker_adopts_only_matching_sealed_retry_root(tmp_path, damage):
     (role / 'FINGERPRINT').write_text(hashlib.sha256(raw).hexdigest() if damage != 'seal' else 'bad')
     if damage == 'extra-slot':
         (root / 'slots/foreign').mkdir()
+    if damage in ('meta-symlink', 'sums-symlink'):
+        # Same bytes, but the proof is a symlink to a copy outside the role directory.
+        name = 'META.json' if damage == 'meta-symlink' else 'SOURCE_SHA256SUMS'
+        copy = tmp_path / ('copy-' + name)
+        copy.write_bytes((role / name).read_bytes())
+        (role / name).unlink()
+        (role / name).symlink_to(copy)
+    if damage == 'workspace-symlink':
+        moved = tmp_path / 'moved-workspace'
+        (role / 'workspace').rename(moved)
+        (role / 'workspace').symlink_to(moved)
     raptor_root = cards.cuteafd_paths.builds_root(cards.REPO) / 'wip-test'  # the same root under the Spark's home
     script = cards.owner_marker_script(str(raptor_root), 'task', 'test', 's', 'b' * 40 if damage == 'revision' else revision)
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,

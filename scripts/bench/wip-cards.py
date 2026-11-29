@@ -3254,15 +3254,20 @@ print(json.dumps(m))
 
 def host_root_sources(root, local):
     """Python source for a WIP root as the host running a cleanup or owner-marker
-    script sees it, plus the directory it must lie under with no symlinked
-    component: raptor's own root under its builds directory, or on a Spark or seed
-    the same builds-relative path under that host's canonical
+    script sees it, plus the anchor it must lie under with no symlinked component:
+    on raptor its configured builds tree (cuteafd_paths.builds_anchor: builds_root,
+    or the pre-PeerSwarm legacy builds tree until Phase F), never a directory derived
+    from ROOT itself, so a root outside it is refused here; on a Spark or seed the
+    same builds-relative path under that host's canonical
     <home>/REMOTE_CACHE_ROOT/builds (where wip.sh puts it, cuteafd_paths.remote_wip_root),
-    under its home. The third value is the pre-PeerSwarm ~/.cache/cuteafd/builds/<name>,
-    read only to recognise and retire roots and markers made before the move
-    (Council #36 Phase F removes it)."""
+    anchored at its home. The third value is the pre-PeerSwarm legacy root of the
+    same name (cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT), read only to recognise and
+    retire roots and markers made before the move (Council #36 Phase F removes it)."""
     if local:
-        here, base = f'pathlib.Path({str(root)!r})', f'pathlib.Path({str(Path(root).parent)!r})'
+        found = cuteafd_paths.builds_anchor(root)
+        if found is None:
+            raise ValueError(f'WIP root {root} is not under the configured builds tree {cuteafd_paths.builds_root()}')
+        here, base = f'pathlib.Path({str(root)!r})', f'pathlib.Path({str(found[0])!r})'
     else:
         here = f'pathlib.Path({cuteafd_paths.remote_wip_root(root)!r}).expanduser()'
         base = 'pathlib.Path.home()'
@@ -3271,6 +3276,7 @@ def host_root_sources(root, local):
 
 # Shared by the cleanup and owner-marker scripts (no uppercase template tokens).
 ROOT_GUARDS = """
+import os,stat
 def inside(path,base):
     # PATH lies lexically under BASE and no component below BASE is a symlink.
     try: rel=path.relative_to(base)
@@ -3283,6 +3289,17 @@ def inside(path,base):
     return True
 def require_inside(path,base):
     if not inside(path,base): raise RuntimeError('refusing a path outside '+str(base)+' or through a symlink: '+str(path))
+def require_anchor(anchor):
+    # A configured builds anchor itself: under the home with no symlinked component
+    # below it, else absolute and fully resolved (no symlink anywhere in it).
+    if inside(anchor,pathlib.Path.home()) or (anchor.is_absolute() and anchor.resolve()==anchor): return
+    raise RuntimeError('refusing builds anchor '+str(anchor)+': it is relative or reached through a symlink')
+def proof(path,base):
+    # A seal proof file: a regular file (lstat, never a symlink) under BASE, reached
+    # through no symlink.
+    require_inside(path,base)
+    if not stat.S_ISREG(os.lstat(path).st_mode): raise RuntimeError('refusing a seal proof that is not a regular file: '+str(path))
+    return path.read_bytes()
 def marker(path):
     path=path/'.wip-card-owner.json'
     if path.is_symlink(): raise RuntimeError('refusing marker symlink '+str(path))
@@ -3301,10 +3318,10 @@ def sealed_payload(root,instance):
             if not role_dir.is_dir(): continue  # per-slot records such as seed-host
             if role_dir.name not in ('coordinator','spark-expert'): return False
             try:
-                raw=(role_dir/'META.json').read_bytes()
-                if hashlib.sha256(raw).hexdigest()!=(role_dir/'FINGERPRINT').read_text().strip(): return False
+                raw=proof(role_dir/'META.json',role_dir)
+                if hashlib.sha256(raw).hexdigest()!=proof(role_dir/'FINGERPRINT',role_dir).decode().strip(): return False
                 meta=json.loads(raw)
-            except (OSError,ValueError): return False
+            except (OSError,ValueError,RuntimeError): return False
             if (meta.get('wip_instance'),meta.get('slot'),meta.get('role'))!=(instance,slot_dir.name,role_dir.name): return False
             found=True
     return found
@@ -3348,8 +3365,10 @@ def remaining_slots():
     if slots.is_dir(): remaining.update(p.stem for p in slots.glob('*.json'))
     remaining.discard(slot)
     return remaining
-# Paths first: each root under its base and every removable path under the home
-# it belongs to, with no symlinked component anywhere below those bases.
+# Paths first: raptor's configured builds anchor itself, each root under its base and
+# every removable path under the home it belongs to, with no symlinked component
+# anywhere below those bases.
+if root_base!=home: require_anchor(root_base)
 require_inside(root,root_base)
 require_inside(legacy_root,home)
 for path in (overlay,registration,legacy): require_inside(path,home)
@@ -3664,7 +3683,9 @@ def owner_marker_script(root, task, instance, slot, revision, local=False):
 """ + ROOT_GUARDS + """
 p=ROOT_HERE
 legacy=ROOT_LEGACY
-require_inside(p,ROOT_BASE)
+anchor=ROOT_BASE
+if anchor!=pathlib.Path.home(): require_anchor(anchor)
+require_inside(p,anchor)
 require_inside(legacy,pathlib.Path.home())
 p.mkdir(parents=True,exist_ok=True)
 m=p/'.wip-card-owner.json'
@@ -3681,17 +3702,16 @@ elif any(p.iterdir()):
     roles=list((slots/SLOT).iterdir())
     assert roles, 'no sealed roles'
     for d in roles:
-        assert d.name in ('coordinator','spark-expert') and not d.is_symlink(), 'invalid role'
-        raw=(d/'META.json').read_bytes()
-        assert hashlib.sha256(raw).hexdigest()==(d/'FINGERPRINT').read_text().strip(), 'META seal mismatch'
+        assert d.name in ('coordinator','spark-expert') and inside(d,p), 'invalid role'
+        raw=proof(d/'META.json',d)
+        assert hashlib.sha256(raw).hexdigest()==proof(d/'FINGERPRINT',d).decode().strip(), 'META seal mismatch'
         meta=json.loads(raw)
         assert (meta['slot'],meta['role'],meta['wip_instance'])==(SLOT,d.name,INSTANCE), 'slot identity mismatch'
         for relative,key in [('SOURCE_SHA256SUMS','source_manifest_sha256'),('workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS','artifact_manifest_sha256')]:
-            assert hashlib.sha256((d/relative).read_bytes()).hexdigest()==meta[key], 'manifest seal mismatch'
-        revision_path=d/'workspace/.cuteafd-source-revision'
-        revision_bytes=revision_path.read_bytes()
+            assert hashlib.sha256(proof(d/relative,d)).hexdigest()==meta[key], 'manifest seal mismatch'
+        revision_bytes=proof(d/'workspace/.cuteafd-source-revision',d)
         assert revision_bytes.decode().strip()==REVISION, 'source revision mismatch'
-        assert hashlib.sha256(revision_bytes).hexdigest()+'  ./.cuteafd-source-revision' in (d/'SOURCE_SHA256SUMS').read_text().splitlines(), 'unsealed source revision'
+        assert hashlib.sha256(revision_bytes).hexdigest()+'  ./.cuteafd-source-revision' in proof(d/'SOURCE_SHA256SUMS',d).decode().splitlines(), 'unsealed source revision'
 m.write_text(json.dumps(owner))
 """.replace('ROOT_HERE', here).replace('ROOT_BASE', base).replace('ROOT_LEGACY', legacy_root).replace('OWNER', repr(dict(task=task, instance=instance))).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
 

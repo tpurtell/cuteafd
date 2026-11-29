@@ -85,11 +85,11 @@ def builds_root(start: Path | None = None, env: dict[str, str] | None = None) ->
     return cache_root(start=start, env=env) / 'builds'
 
 
-def builds_rel(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> str | None:
-    """ROOT relative to this host's builds tree, the part a WIP root shares with its
-    counterpart on every other host (release-common.sh release_remote_wip_rel). The
-    pre-PeerSwarm ~/.cache/cuteafd/builds counts as a builds tree until Phase F,
-    as release_validate_wip_root does. None when ROOT is in neither."""
+def builds_anchor(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> tuple[Path, str] | None:
+    """The configured builds tree ROOT lies in, and ROOT relative to it: this host's
+    builds_root, or the pre-PeerSwarm ~/.cache/cuteafd/builds until Phase F (as
+    release_validate_wip_root admits). The anchor always comes from configuration,
+    never from ROOT itself. None when ROOT lies in neither."""
     path = Path(root)
     for base in (builds_root(start=start, env=env), _home(env) / LEGACY_REMOTE_CACHE_ROOT / 'builds'):
         try:
@@ -97,8 +97,16 @@ def builds_rel(root: Path | str, start: Path | None = None, env: dict[str, str] 
         except ValueError:
             continue
         if rel.parts and '..' not in rel.parts:
-            return rel.as_posix()
+            return base, rel.as_posix()
     return None
+
+
+def builds_rel(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> str | None:
+    """ROOT relative to this host's builds tree (builds_anchor), the part a WIP root
+    shares with its counterpart on every other host (release-common.sh
+    release_remote_wip_rel). None when ROOT is in no configured builds tree."""
+    found = builds_anchor(root, start=start, env=env)
+    return found[1] if found else None
 
 
 def remote_wip_root(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> str:
