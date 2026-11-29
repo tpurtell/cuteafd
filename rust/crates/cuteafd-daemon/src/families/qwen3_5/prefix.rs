@@ -389,8 +389,8 @@ impl PrefixFamily for DensePrefix<'_, '_> {
     /// layers across the ranks, and the native MTP's or dSpark drafter's pages.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let target = self.engine.borrow();
-        let draft = self.mtp.as_ref().map(|mtp| mtp.kv_records())
-            .or_else(|| self.drafter.as_ref().map(|draft| draft.kv_records()));
+        let draft = self.mtp.as_ref().map(|mtp| mtp.draft_records())
+            .or_else(|| self.drafter.as_ref().map(|draft| draft.draft_records()));
         cuteafd_core::PrefixIdentity::new("qwen_dense_gdn_f32_v1",
                 cuteafd_core::KvRecords::gqa_rows(target.kv_format, target.cfg.kv_heads, target.cfg.head_dim))
             .with_draft(draft)

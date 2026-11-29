@@ -240,7 +240,7 @@ impl CacheLayout {
     /// layers' K|V rows (head-split under two head parts, else whole layers per rank), the
     /// local rings and contiguous FP32 convolution lags in the marks (their native
     /// precision), and the drafter records a snapshot retains.
-    pub fn prefix_identity(&self, ranks: usize, draft: Option<cuteafd_core::KvRecords>) -> cuteafd_core::PrefixIdentity {
+    pub fn prefix_identity(&self, ranks: usize, draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::KvSplit;
         let split = if ranks <= 1 { KvSplit::Whole } else if self.head_parts > 1 { KvSplit::Heads { ranks } }
             else { KvSplit::Layers { ranks } };

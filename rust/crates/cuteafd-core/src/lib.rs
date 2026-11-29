@@ -117,7 +117,7 @@ pub use kv_cache::{
     KvCacheSnapshot, KvLayout, KvReservation, KvReservationState, KvWriteRecord, KvWriteState,
     MlaKvCacheRepresentation, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet,
     KvPrecision, MimoKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP,
-    MLA_LATENT_DIMS, MLA_ROPE_DIMS, KvRecords, KvSplit, PrefixIdentity,
+    MLA_LATENT_DIMS, MLA_ROPE_DIMS, geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity,
 };
 pub use layerwave::{
     admit_layerwaves_for_iteration, plan_prefill_chunks, plan_prefill_chunks_with_model,

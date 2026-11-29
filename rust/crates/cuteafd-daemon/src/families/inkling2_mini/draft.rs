@@ -338,9 +338,9 @@ impl<'a> Binding<'a> {
 
     /// The drafter records a prefix snapshot retains: the recurrent drafter's pages and window
     /// marks, or the DFlash ring's marks (none without a mark arena: it restores cold).
-    pub fn kv_records(&self) -> Option<cuteafd_core::KvRecords> {
-        self.drafter.as_ref().map(|drafter| drafter.kv_records())
-            .or_else(|| self.dflash.as_ref().filter(|g| g.marks.is_some()).map(|g| g.body.kv_records()))
+    pub fn draft_records(&self) -> Option<cuteafd_core::DraftRecords> {
+        self.drafter.as_ref().map(|drafter| drafter.draft_records())
+            .or_else(|| self.dflash.as_ref().filter(|g| g.marks.is_some()).map(|g| g.body.draft_records()))
     }
     pub fn mark_bytes(&self) -> usize { self.marks.iter().map(|m| m.bytes()).sum::<usize>() +
         self.dflash.as_ref().and_then(|g| g.marks.as_ref()).map_or(0, |m| m.mark_bytes()) }

@@ -393,8 +393,8 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
     type Placement = GlmfPlacement;
 
     /// The NoPE latent records, with the DSA index cache and KDA state storage the marks and
-    /// pages hold; heads split each mark's KDA state, context splits units by parity. The DFlash
-    /// drafter restarts cold.
+    /// pages hold; heads replicate units and split each mark's KDA state, layers own distinct
+    /// units, context splits units by parity. The DFlash drafter restarts cold.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let schema = match (self.engine.index_cache, self.engine.kda_state) {
@@ -406,8 +406,9 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
             (IndexCache::Compact, KdaState::Bf16Tile) => "glmf_index_compact_kda_bf16_tile_v1",
         };
         let ranks = self.engine.ranks();
+        // Heads: one replicated copy of each unit beside head-split KDA marks; layers: distinct owners.
         let split = if ranks == 1 { KvSplit::Whole } else if self.parity() { KvSplit::Tokens { ranks } }
-            else { KvSplit::Heads { ranks } };
+            else if self.engine.replicated_kv() { KvSplit::Heads { ranks } } else { KvSplit::Layers { ranks } };
         PrefixIdentity::new(schema, KvRecords::Mla { layout: cuteafd_loader::families::glm5_flash::KV_LAYOUT,
             latent: self.engine.cfg.kv_lora_rank, rope: 0 }).with_split(split)
     }

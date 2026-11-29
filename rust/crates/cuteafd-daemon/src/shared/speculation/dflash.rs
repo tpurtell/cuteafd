@@ -2286,13 +2286,14 @@ impl<'a> DflashDrafter<'a> {
         Ok(())
     }
 
-    /// The records a prefix snapshot retains for this drafter: MLA latents, or GQA K and V planes.
-    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
-        match &self.context {
+    /// The state a prefix snapshot retains for this drafter: MLA latents, or GQA K and V planes.
+    pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
+        let kv = match &self.context {
             DraftContext::Mla(context) => cuteafd_core::KvRecords::Mla { layout: context.layout.cache_format(),
                 latent: context.cfg.mla.kv_rank, rope: context.cfg.mla.rope },
             DraftContext::Gqa(_) => cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim),
-        }
+        };
+        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash, kv)
     }
 
     /// Whether this is an MLA drafter whose every layer is a window ring (its warm state is the

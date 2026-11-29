@@ -314,8 +314,9 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let draft = self.engine.drafter.as_ref().filter(|_| self.draft_metadata.is_some())
-            .map(|drafter| drafter.kv_records());
-        self.engine.kv_cache().prefix_identity(&self.engine.cfg, self.engine.ranks(), draft)
+            .map(|drafter| drafter.draft_records());
+        self.engine.kv_cache().prefix_identity(&self.engine.cfg, self.engine.ranks(),
+            self.engine.mtp.as_ref().map(|mtp| mtp.stages.len()), draft)
     }
 
 

@@ -837,22 +837,29 @@ mod tests {
         let weights = NativeWeights { layers: vec![256; 2], norm: 256, head: 256, embedding: 256 };
         let target_arena = cuteafd_loader::serving_capacity::WeightArenaLayout::new("qwen3_5/target/gpu0",
             [("target".into(), 5 * 256)])?;
-        let geometry = qwen3_5::host_prefix_geometry(&cfg, 4096, buffers.mark_bytes as u64);
-        let memory = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
-        for (value, context) in ["auto", "0", "1GiB"].into_iter()
-            .flat_map(|value| ["auto", "131072"].map(|context| (value, context))) {
+        // A fixed host inventory: the unit test never samples live memory. Full-context draft
+        // pages (a native MTP's records and hidden sidecar) take their own slab in both paths.
+        let memory = crate::shared::prefix::budget::HostMemory { total: 128 << 30, available: 120 << 30 };
+        let mtp = qwen3_5::DrafterBytes { pools: vec![64 * 4096, 4096 * 2], ..Default::default() };
+        for (value, context, drafter) in ["auto", "0", "1GiB"].into_iter()
+            .flat_map(|value| ["auto", "131072"].map(|context| (value, context)))
+            .flat_map(|(value, context)| [None, Some(&mtp)].map(|drafter| (value, context, drafter))) {
+            let geometry = qwen3_5::host_prefix_geometry(&cfg, 4096, buffers.mark_bytes as u64, drafter);
+            assert_eq!(geometry.draft_page_bytes, drafter.map_or(0, |_| 64 * 4096 + 8192));
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/model", "--host-cache-bytes", value])?;
             let crate::cli::Commands::Plan(plan) = cli.command else { unreachable!() };
             let serve = Cli::try_parse_from(["serve", "--snapshot", "/model", "--native-lib", "/lib.so",
                 "--host-cache-bytes", value, "--max-context-tokens", context])?.serve;
             assert_eq!(plan.host_cache_bytes, serve.prefix.host_cache_bytes);
-            let live = serve.prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout {
+            let live = serve.prefix.resolve_host_config_with(cuteafd_engine::prefix::FamilyLayout {
                 page_rows: 64, pages: 4096, page_bytes: geometry.page_bytes as usize,
                 mark_bytes: buffers.mark_bytes, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
-                mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 }, cfg.max_context, 4)?;
+                mark_store: Default::default(), page_owners: Default::default(),
+                draft_page_bytes: geometry.draft_page_bytes as usize }, cfg.max_context, 4, || Ok(memory))?;
             let quota = if value == "0" { 0 } else { geometry.resolve(
                 if value == "auto" { None } else { Some(plan.host_cache_bytes.explicit_bytes()) },
-                cfg.max_context as u64, 4, memory.0, geometry.chunk_bytes()).unwrap() };
+                cfg.max_context as u64, 4, memory.total, geometry.chunk_bytes()).unwrap() };
+            if value == "auto" { assert!(quota < 32 << 30, "below the cap the quota follows every slab"); }
             let owner = planner::serving::HostPrefixOwners { quota_bytes: quota,
                 chunk_bytes: geometry.chunk_bytes().min(quota) };
             assert_eq!(live.as_ref().map_or(0, |c| c.bytes), owner.quota_bytes);

@@ -573,7 +573,7 @@ fn host_prefix_recipe_uses_the_live_geometry_and_explicit_quota() {
     use crate::placement::{families::qwen3_5::host_prefix_geometry, planner::Phase};
     let (dir, mut options, buffers, _) = native_planner_fixture();
     let cfg = Qwen35Config::from_hf(&config(4096, 12288, 16, 32, 4)).unwrap();
-    let geometry = host_prefix_geometry(&cfg, 4096, buffers.mark_bytes as u64);
+    let geometry = host_prefix_geometry(&cfg, 4096, buffers.mark_bytes as u64, None);
     for quota in [Some(0), Some(1 << 30), None] {
         let layout = options.layout.as_mut().unwrap();
         layout.host_cache_bytes = quota;

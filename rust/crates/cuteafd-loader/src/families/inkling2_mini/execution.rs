@@ -328,7 +328,7 @@ impl MiniCacheLayout {
     /// Prefix-cache identity of a snapshot on its one RTX: the global slots' K|V rows, the
     /// local rings and contiguous FP32 convolution lags in the marks, and the drafter records
     /// a snapshot retains. Distinct from Inkling 2 Small's.
-    pub fn prefix_identity(&self, draft: Option<cuteafd_core::KvRecords>) -> cuteafd_core::PrefixIdentity {
+    pub fn prefix_identity(&self, draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
         cuteafd_core::PrefixIdentity::new("inkling2_mini_swa_rings_conv_f32_v1", self.records).with_draft(draft)
     }
 

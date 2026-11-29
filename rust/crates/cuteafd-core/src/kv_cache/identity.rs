@@ -125,6 +125,66 @@ impl std::fmt::Display for KvSplit {
     }
 }
 
+/// A drafter's retained snapshot state: its kind (which state rides the snapshot beside its
+/// records: rings, pooled pages, recurrent features, hidden history) and its KV records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DraftRecords {
+    pub species: DraftSpecies,
+    pub kv: KvRecords,
+}
+
+/// Which drafter's state a snapshot carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftSpecies {
+    /// DFlash / DFlash2 window rings (and MLA pooled pages).
+    Dflash,
+    /// Block dSpark window rings or pooled pages.
+    BlockDspark,
+    /// Recurrent-hidden block drafter: window marks, last features and pooled pages.
+    Recurrent,
+    /// A native MTP layer's pages (and hidden sidecars) beside the target's.
+    NativeMtp,
+}
+
+impl DraftSpecies {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dflash => "dflash",
+            Self::BlockDspark => "block_dspark",
+            Self::Recurrent => "recurrent",
+            Self::NativeMtp => "native_mtp",
+        }
+    }
+}
+
+impl DraftRecords {
+    pub const fn new(species: DraftSpecies, kv: KvRecords) -> Self { Self { species, kv } }
+}
+
+impl std::fmt::Display for DraftRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.species.label(), self.kv)
+    }
+}
+
+/// A stable fingerprint of family snapshot geometry no typed field names: which records each
+/// layer and rank owns (ML4's RoPE, NoPE and shared-latent layers), native MTP history extents.
+/// FNV-1a over the parts, so equal parts give equal fingerprints in every build.
+pub const fn geometry_fingerprint(parts: &[u64]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < parts.len() {
+        let mut byte = 0;
+        while byte < 8 {
+            hash ^= (parts[i] >> (8 * byte)) & 0xff;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            byte += 1;
+        }
+        i += 1;
+    }
+    hash
+}
+
 /// What a retained prefix snapshot's bytes are. Restores require equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PrefixIdentity {
@@ -135,9 +195,11 @@ pub struct PrefixIdentity {
     pub kv: KvRecords,
     /// A second target cache with its own layout (MiMo's sliding window).
     pub swa: Option<KvRecords>,
-    /// The drafter records a snapshot retains; `None` when drafters restore cold.
-    pub draft: Option<KvRecords>,
+    /// The drafter state a snapshot retains; `None` when drafters restore cold.
+    pub draft: Option<DraftRecords>,
     pub split: KvSplit,
+    /// [`geometry_fingerprint`] of family geometry beyond the typed fields; 0 when none.
+    pub geometry: u64,
 }
 
 impl PrefixIdentity {
@@ -146,7 +208,7 @@ impl PrefixIdentity {
 
     /// `kv` records on one rank, no second cache, drafters restoring cold.
     pub const fn new(schema: &'static str, kv: KvRecords) -> Self {
-        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole }
+        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole, geometry: 0 }
     }
 
     pub const fn with_swa(mut self, swa: KvRecords) -> Self {
@@ -154,7 +216,7 @@ impl PrefixIdentity {
         self
     }
 
-    pub const fn with_draft(mut self, draft: Option<KvRecords>) -> Self {
+    pub const fn with_draft(mut self, draft: Option<DraftRecords>) -> Self {
         self.draft = draft;
         self
     }
@@ -163,10 +225,16 @@ impl PrefixIdentity {
         self.split = split;
         self
     }
+
+    /// Name the family geometry `parts` ([`geometry_fingerprint`]).
+    pub const fn with_geometry(mut self, parts: &[u64]) -> Self {
+        self.geometry = geometry_fingerprint(parts);
+        self
+    }
 }
 
 impl std::fmt::Display for PrefixIdentity {
-    /// `schema/kv=…[/swa=…]/draft=…|cold/tp=…`, e.g.
+    /// `schema/kv=…[/swa=…]/draft=species:…|cold/tp=…[/geometry=…]`, e.g.
     /// `glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=layers2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/kv={}", self.schema, self.kv)?;
@@ -175,7 +243,9 @@ impl std::fmt::Display for PrefixIdentity {
             Some(draft) => write!(f, "/draft={draft}")?,
             None => f.write_str("/draft=cold")?,
         }
-        write!(f, "/tp={}", self.split)
+        write!(f, "/tp={}", self.split)?;
+        if self.geometry != 0 { write!(f, "/geometry={:016x}", self.geometry)?; }
+        Ok(())
     }
 }
 
@@ -202,20 +272,24 @@ mod tests {
     #[test]
     fn identities_are_deterministic_and_distinct_for_every_component() {
         let records = every_records();
-        let drafts = std::iter::once(None).chain(records.iter().copied().map(Some)).collect::<Vec<_>>();
+        let drafts = std::iter::once(None).chain(records.iter().copied().flat_map(|kv|
+            [DraftSpecies::Dflash, DraftSpecies::Recurrent].map(|species| Some(DraftRecords::new(species, kv)))))
+            .collect::<Vec<_>>();
         let splits = [KvSplit::Whole, KvSplit::Replicated { ranks: 2 }, KvSplit::Layers { ranks: 2 },
             KvSplit::Heads { ranks: 2 }, KvSplit::Tokens { ranks: 2 }, KvSplit::Layers { ranks: 3 }];
         let mut seen = std::collections::HashMap::new();
-        for schema in ["a_v1", "b_v1"] {
+        for (schema, geometry) in [("a_v1", &[][..]), ("b_v1", &[][..]), ("a_v1", &[528, 656][..])] {
             for &kv in &records {
                 for swa in [None, Some(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))] {
                     for &draft in &drafts {
                         for split in splits {
                             let mut identity = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
+                            if !geometry.is_empty() { identity = identity.with_geometry(geometry); }
                             if let Some(swa) = swa { identity = identity.with_swa(swa); }
                             let text = identity.to_string();
                             // Rebuilt from the same parts: the same identity and the same text.
                             let mut again = PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split);
+                            if !geometry.is_empty() { again = again.with_geometry(geometry); }
                             if let Some(swa) = swa { again = again.with_swa(swa); }
                             assert_eq!(identity, again);
                             assert_eq!(text, again.to_string());
@@ -234,9 +308,16 @@ mod tests {
         assert_eq!(glm.to_string(), "glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=layers2");
         let mimo = PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(MimoKvLayout::Int8, 4, 192, 128))
             .with_swa(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))
-            .with_draft(Some(KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 8, 128)));
+            .with_draft(Some(DraftRecords::new(DraftSpecies::Dflash, KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 8, 128))));
         assert_eq!(mimo.to_string(), "mimo_mtp_hidden_bf16_v1/kv=mimo-int8-v1[4x192+128]\
-            /swa=mimo-fp8-v1[8x192+128]/draft=gqa_planes-fp8-v1[8x128]/tp=whole");
+            /swa=mimo-fp8-v1[8x192+128]/draft=dflash:gqa_planes-fp8-v1[8x128]/tp=whole");
+        // FNV-1a: fixed values in every build; order and every part matter.
+        assert_eq!(geometry_fingerprint(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_ne!(geometry_fingerprint(&[656, 528]), geometry_fingerprint(&[528, 656]));
+        assert_ne!(geometry_fingerprint(&[656, 528]), geometry_fingerprint(&[656, 528, 0]));
+        let ml4 = PrefixIdentity::new("glm5_v1", KvRecords::mla(MlaKvLayout::Fp8)).with_geometry(&[656, 528]);
+        assert_eq!(ml4.to_string(), format!("glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=whole/geometry={:016x}",
+            geometry_fingerprint(&[656, 528])));
         assert_eq!(KvSplit::layers(1), KvSplit::Whole);
         assert_eq!(PrefixIdentity::NATIVE.to_string(), "native_v1/kv=native/draft=cold/tp=whole");
     }

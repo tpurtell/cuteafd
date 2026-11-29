@@ -216,7 +216,7 @@ impl<'a> InklingPrefix<'a> {
 impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
     type Placement = Placement;
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        self.bank.layout.prefix_identity(self.banks().count(), self.draft.as_ref().map(|draft| draft.drafter.kv_records()))
+        self.bank.layout.prefix_identity(self.banks().count(), self.draft.as_ref().map(|draft| draft.drafter.draft_records()))
     }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};

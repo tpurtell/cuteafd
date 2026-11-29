@@ -804,6 +804,18 @@ impl<'a> Admission<'a> {
     }
 }
 
+/// The serving family layout of the shared host geometry (`KimiPrefix::layout`): parity-owned
+/// units under Context attention.
+fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bool)
+    -> Result<cuteafd_engine::prefix::FamilyLayout> {
+    ensure!(host.unit_rows == MLA_PAGE_ROWS as u64, "Kimi host prefix unit rows");
+    Ok(cuteafd_engine::prefix::FamilyLayout { page_rows: MLA_PAGE_ROWS, pages: 0,
+        page_bytes: usize::try_from(host.page_bytes)?, mark_bytes: usize::try_from(host.mark_bytes)?,
+        draft_bytes: 0, rule: super::mla::PREFIX_REUSE, mark_store: cuteafd_engine::prefix::MarkStore::Arena,
+        page_owners: if context { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() },
+        draft_page_bytes: usize::try_from(host.draft_page_bytes)? })
+}
+
 pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi admission physical rank count");
     let cfg = inputs.cfg;
@@ -988,15 +1000,11 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
     let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, cache_format)?;
     let mut page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
     if placement_mode == AttentionPlacement::Context { page_bytes /= 2; }
-    let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>()
-        + draft.as_ref().map(|layout| layout.window_mark_bytes()).transpose()?.unwrap_or(0) as u64;
-    let host_prefix = prefix_args.map(|args| args.resolve_host_config(cuteafd_engine::prefix::FamilyLayout {
-        page_rows: MLA_PAGE_ROWS, pages: 0, page_bytes: usize::try_from(page_bytes)?,
-        mark_bytes: usize::try_from(mark_bytes)?, draft_bytes: 0, rule: super::mla::PREFIX_REUSE,
-        mark_store: cuteafd_engine::prefix::MarkStore::Arena,
-        page_owners: if placement_mode == AttentionPlacement::Context { cuteafd_engine::prefix::PageOwners::Parity }
-            else { Default::default() }, draft_page_bytes: 0,
-    }, usize::try_from(request.pool.compiled_context())?, graph_slots)).transpose()?.flatten();
+    let host = kimi::host_prefix_geometry(page_bytes,
+        geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft.as_ref())?;
+    let host_prefix = prefix_args.map(|args| args.resolve_host_config(host_prefix_layout(host,
+        placement_mode == AttentionPlacement::Context)?, usize::try_from(request.pool.compiled_context())?, graph_slots))
+        .transpose()?.flatten();
     recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
     let rows = lane_layouts[0][0].rows();
     let scoring_bytes = kimi::host_scoring_bytes(rows.min(decode_rows), rows, cfg.vocab_size)?;
@@ -1848,6 +1856,38 @@ pub(super) mod tests {
         assert!(admitted.check_draft(i32::from(1-home)).is_err());
         assert!(admitted.receipt.decisions.draft_traffic_bytes_per_cycle == 0 || home == 1);
         assert_eq!(admitted.receipt.facts.allocations.iter().filter(|owner|owner.id=="kimi/draft-head/0").count(), usize::from(home==0));
+        Ok(())
+    }
+
+    /// Offline admission and serving admission size the host tier from one geometry: the
+    /// target units, KDA plus drafter window marks and the drafter's full-context pages, which
+    /// below the cap grow the automatic quota by their own slab class.
+    #[test]
+    fn host_prefix_budget_charges_the_drafter_pages_kimi_prefix_reports() -> Result<()> {
+        use cuteafd_loader::placement::families::kimi;
+        let draft = draft_layout_with_cache(2, 2, 8192, cuteafd_core::MlaKvLayout::Fp8);
+        let DraftLayout::Mla(mla) = &draft else { unreachable!() };
+        let (page, marks) = (93 * 64 * 656, 1 << 20);
+        let target = kimi::host_prefix_geometry(page, marks, None)?;
+        let drafted = kimi::host_prefix_geometry(page, marks, Some(&draft))?;
+        assert_eq!(drafted.draft_page_bytes, mla.paged_cache().page_bytes() as u64);
+        assert!(drafted.draft_page_bytes > 0, "the fixture keeps a full-context layer");
+        assert_eq!(drafted.mark_bytes, marks + draft.window_mark_bytes()? as u64);
+        for context in [false, true] {
+            let layout = super::host_prefix_layout(drafted, context)?;
+            assert_eq!(layout.host_geometry(), drafted, "serving and offline admission share every class");
+            assert_eq!(layout.draft_page_bytes, mla.paged_cache().page_bytes());
+        }
+        let (context, concurrency, host_total) = (32768, 4, 512u64 << 30);
+        let quota = |g: cuteafd_core::prefix::HostCacheGeometry| g.resolve(None, context, concurrency, host_total, g.chunk_bytes()).unwrap();
+        assert!(quota(drafted) < 32 << 30, "below the cap");
+        // The draft-page class alone: (C + 4) conversations of context / 64 pages in whole chunks.
+        let without = cuteafd_core::prefix::HostCacheGeometry { draft_page_bytes: 0, ..drafted };
+        assert_eq!(without.chunk_bytes(), drafted.chunk_bytes());
+        let pages = (concurrency + 4) * context.div_ceil(64);
+        let chunks = pages.div_ceil(drafted.chunk_bytes() / drafted.draft_page_bytes);
+        assert_eq!(quota(drafted), quota(without) + chunks * drafted.chunk_bytes());
+        assert!(quota(without) >= quota(target));
         Ok(())
     }
 

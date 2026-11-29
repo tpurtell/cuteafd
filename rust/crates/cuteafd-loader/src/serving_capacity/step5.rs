@@ -315,7 +315,8 @@ impl Step5CacheLayout {
     pub fn prefix_identity(&self) -> cuteafd_core::PrefixIdentity {
         let records = cuteafd_core::KvRecords::gqa_planes(self.kv_format, self.kv_heads, self.head_dim);
         cuteafd_core::PrefixIdentity::new("step5_csa64_e4m3_marks_v1", records)
-            .with_draft(self.mtp_history.is_some().then_some(records))
+            .with_draft(self.mtp_history.is_some()
+                .then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, records)))
             .with_split(self.geometry.kv_split())
     }
 

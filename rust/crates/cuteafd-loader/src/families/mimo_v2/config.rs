@@ -30,15 +30,21 @@ impl MimoKvFormats {
         match attention { MimoAttention::Full => self.full, MimoAttention::Sliding => self.sliding }
     }
 
-    /// Prefix-cache identity of a snapshot: the full and sliding records (the MTP hidden
-    /// history stays BF16) head-split across `ranks`, and the drafter records it retains.
-    pub fn prefix_identity(self, cfg: &MimoV2Config, ranks: usize, draft: Option<cuteafd_core::KvRecords>)
-        -> cuteafd_core::PrefixIdentity {
+    /// Prefix-cache identity of a snapshot: the full and sliding records head-split across
+    /// `ranks`, the native MTP's BF16 hidden history in the marks (`mtp_stages`: its
+    /// `window + stages + 1` rows of `hidden`), and the drafter records it retains.
+    pub fn prefix_identity(self, cfg: &MimoV2Config, ranks: usize, mtp_stages: Option<usize>,
+        draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
-        PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(self.full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim))
+        let schema = if mtp_stages.is_some() { "mimo_swa_rings_mtp_hidden_bf16_v1" } else { "mimo_swa_rings_v1" };
+        let identity = PrefixIdentity::new(schema, KvRecords::mimo(self.full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim))
             .with_swa(KvRecords::mimo(self.sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim))
             .with_draft(draft)
-            .with_split(if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks } })
+            .with_split(if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks } });
+        match mtp_stages {
+            Some(stages) => identity.with_geometry(&[cfg.window as u64, stages as u64, cfg.hidden as u64]),
+            None => identity,
+        }
     }
 }
 
@@ -362,20 +368,21 @@ mod tests {
                 assert_eq!(kv.of(MimoAttention::Full), full);
                 assert_eq!(kv.of(MimoAttention::Sliding), sliding);
                 for draft in [None, Some(GqaPlaneKvLayout::Bf16), Some(GqaPlaneKvLayout::Fp8)] {
-                    for ranks in [1, 2] {
-                        let draft = draft.map(|layout| KvRecords::gqa_planes(layout, 4, 128));
-                        let identity = kv.prefix_identity(&cfg, ranks, draft);
-                        assert_eq!(identity, kv.prefix_identity(&cfg, ranks, draft));
+                    for (ranks, mtp) in [(1, None), (2, None), (1, Some(1)), (1, Some(3))] {
+                        let draft = draft.map(|layout| cuteafd_core::DraftRecords::new(
+                            cuteafd_core::DraftSpecies::Dflash, KvRecords::gqa_planes(layout, 4, 128)));
+                        let identity = kv.prefix_identity(&cfg, ranks, mtp, draft);
+                        assert_eq!(identity, kv.prefix_identity(&cfg, ranks, mtp, draft));
                         assert_eq!(identity.kv, KvRecords::mimo(full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim));
                         assert_eq!(identity.swa, Some(KvRecords::mimo(sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim)));
                         assert_eq!(identity.split, if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks: 2 } });
-                        assert!(identity.to_string().starts_with("mimo_mtp_hidden_bf16_v1/"));
+                        assert_eq!(identity.schema.contains("mtp_hidden"), mtp.is_some());
                         assert!(identities.insert(identity.to_string()));
                     }
                 }
             }
         }
-        assert_eq!(identities.len(), 54);
+        assert_eq!(identities.len(), 108);
     }
 
     #[test]

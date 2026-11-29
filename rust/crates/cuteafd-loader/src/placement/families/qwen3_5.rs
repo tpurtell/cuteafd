@@ -44,6 +44,11 @@ pub struct DrafterBytes {
 }
 
 impl DrafterBytes {
+    /// One 64-row full-context draft page: every shared-pool backing's bytes per target pool
+    /// page (native MTP's records and hidden sidecar, dSpark's two planes of every layer), the
+    /// host tier's draft-page slab.
+    pub fn page_bytes(&self) -> u64 { self.pools.iter().sum() }
+
     /// Native MTP owns one dense block, bounded hidden/logit planes and pooled KV sidecars.
     pub fn native_mtp(checkpoint: &crate::plan::checkpoint::Checkpoint, cfg: &Qwen35Config) -> anyhow::Result<Self> {
         use crate::families::qwen3_5::weight_layout::{mtp_arena, DenseFormat};
@@ -189,12 +194,14 @@ fn dspark_requests(model: &crate::formats::block_dspark::BlockDsparkConfig, slot
     Ok(requests)
 }
 
-/// Geometry shared by offline admission and the live exact-prefix adapter.
-pub fn host_prefix_geometry(cfg: &Qwen35Config, record_bytes: u64, mark_bytes: u64)
+/// Geometry shared by offline admission and the live exact-prefix adapter: target pages, GDN
+/// marks and the drafter's full-context pages.
+pub fn host_prefix_geometry(cfg: &Qwen35Config, record_bytes: u64, mark_bytes: u64, drafter: Option<&DrafterBytes>)
     -> cuteafd_core::prefix::HostCacheGeometry {
     let full = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Full).count() as u64;
     cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
-        page_bytes: PAGE_ROWS * full * record_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 }
+        page_bytes: PAGE_ROWS * full * record_bytes, mark_bytes, draft_bytes: 0,
+        draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
 pub const PREFILL_ROWS: usize = 4096;

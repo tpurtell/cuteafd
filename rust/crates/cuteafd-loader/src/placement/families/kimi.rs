@@ -1102,6 +1102,17 @@ pub fn host_scoring_owner(bytes: u64, maximum: u64) -> Component {
 /// shared scheduler builds the cache before readiness. `add_driver_page_tables`
 /// therefore charges one SM120 mapping per coordinator context at
 /// ceil(bytes / 512) from Ready, matching Step-5's portable host prefix.
+/// The retained-prefix size classes offline admission and the serving admission share: one
+/// unit of target MLA records, the KDA marks plus the drafter's window marks, and the drafter's
+/// full-context pages (`KimiPrefix::layout`).
+pub fn host_prefix_geometry(page_bytes: u64, mark_bytes: u64,
+    draft: Option<&crate::families::kimi_k3::draft::DraftLayout>) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
+    let window = draft.map(|layout| layout.window_mark_bytes()).transpose()?.unwrap_or(0) as u64;
+    let pages = draft.map(|layout| layout.draft_page_bytes()).transpose()?.unwrap_or(0) as u64;
+    Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows: 64, page_bytes, mark_bytes: mark_bytes + window,
+        draft_bytes: 0, draft_page_bytes: pages })
+}
+
 pub fn host_prefix_owner(bytes: u64, maximum: u64) -> Component {
     Component::allocation(Allocation::buffer("kimi.host.prefix", Location::PINNED, bytes,
         Lifetime { first: Phase::Ready, last: Phase::Growth }, Category::Prefix,

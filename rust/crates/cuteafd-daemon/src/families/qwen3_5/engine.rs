@@ -210,12 +210,13 @@ impl<'a> DenseEngine<'a> {
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
         };
         let geometry = qwen3_5::host_prefix_geometry(&cfg,
-            kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, mark_bytes as u64);
+            kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, mark_bytes as u64, drafter.as_ref());
         let host_config = serving.map(|(prefix, concurrency, _, _)| prefix.resolve_host_config(
             cuteafd_engine::prefix::FamilyLayout { page_rows: 64, pages: cfg.max_context.div_ceil(64),
                 page_bytes: geometry.page_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT,
-                mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 },
+                mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(),
+                draft_page_bytes: usize::try_from(geometry.draft_page_bytes)? },
             cfg.max_context, concurrency)).transpose()?.flatten();
         let solve_started = std::time::Instant::now();
         let graph_variant = cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);

@@ -293,6 +293,13 @@ impl BlockDsparkRuntimeLayout {
             manifest,k,n,rows)?)).collect()
     }
 
+    /// One 64-row full-context draft page of every layer's K and V planes, as the drafter's
+    /// page pool holds it; 0 for a windowed drafter, whose rings ride the prefix marks.
+    pub fn draft_page_bytes(&self) -> anyhow::Result<usize> {
+        Ok(self.config.paged_cache_layout(self.capacity.context_slots, self.context_capacity,
+            cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize, self.kv_cache)?.page_bytes())
+    }
+
     pub fn window_mark_bytes(&self) -> anyhow::Result<usize> {
         use anyhow::Context;
         let Some(window) = self.config.window else { return Ok(0); };

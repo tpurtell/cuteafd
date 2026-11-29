@@ -574,8 +574,9 @@ mod mask_tests {
 
 impl MimoDrafter<'_> {
     /// The K and V planes a prefix snapshot retains for this drafter.
-    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
-        cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim)
+    pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
+        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash,
+            cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim))
     }
 }
 

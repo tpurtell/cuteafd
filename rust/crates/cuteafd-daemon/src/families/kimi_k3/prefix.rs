@@ -346,7 +346,7 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
         let schema = if cfg.dsa.is_some() { "kimi_k31_kda_f32_index_e4m3_pow2_v1" } else { "kimi_k3_kda_f32_v1" };
         cuteafd_core::PrefixIdentity::new(schema, cuteafd_core::KvRecords::Mla { layout: self.0.mla[0].format(),
                 latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim })
-            .with_draft(self.0.draft.as_ref().map(|draft| draft.common().kv_records()))
+            .with_draft(self.0.draft.as_ref().map(|draft| draft.common().draft_records()))
             .with_split(self.0.split)
     }
     fn layout(&self) -> FamilyLayout {

@@ -491,14 +491,14 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     };
     let ceiling = pool.maximum_tokens();
     let maximum_pages = ceiling.div_ceil(page_rows);
-    let draft_window_bytes = match draft.as_ref().map(|layout| layout.window_mark_bytes()).transpose() {
-        Ok(bytes) => bytes.unwrap_or(0) as u64,
-        Err(error) => {
-            report.refuse_placement(format!("Kimi draft window inventory refused: {error:#}"),
-                "Supply a supported native drafter window layout.");
-            return memory;
-        }
-    };
+    // The drafter's window marks and full-context pages size the host tier below
+    // (`kimi::host_prefix_geometry`); an inventory it cannot state refuses here.
+    if let Some(Err(error)) = draft.as_ref().map(|layout| layout.window_mark_bytes()
+        .and_then(|_| layout.draft_page_bytes())) {
+        report.refuse_placement(format!("Kimi draft window inventory refused: {error:#}"),
+            "Supply a supported native drafter window layout.");
+        return memory;
+    }
     let draft_layout = draft.clone();
     let block_tp2 = matches!(draft,Some(crate::families::kimi_k3::draft::DraftLayout::BlockTp2 { .. }));
     let draft = match &draft {
@@ -582,10 +582,9 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             coordinator_ranks: gpus, attention_placement: Some(attention), mla_kv: opts.mla_kv, ..Default::default()
         })?.context("Kimi host cache geometry")?;
         let page_bytes = cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
-        let mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>()
-            + draft_window_bytes;
-        let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE,
-            page_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
+        let mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
+        let geometry = kimi::host_prefix_geometry(page_bytes, mark_bytes, draft_layout.as_ref())?;
+        anyhow::ensure!(geometry.unit_rows == PAGE as u64, "Kimi host prefix unit rows");
         geometry.resolve(opts.host_cache_bytes, context, opts.resolved_concurrency("kimi_k3"),
             host_total, geometry.chunk_bytes()).context("Kimi retained host prefix quota")
     })();

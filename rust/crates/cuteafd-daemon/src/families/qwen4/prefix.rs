@@ -199,13 +199,9 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if self.engine.weights.mtp.is_some() { len.saturating_sub(1) } else { len }
     }
 
-    /// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the
-    /// marks; with `--mtp` the MTP layer's pages ride in the same rows.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let cfg = &self.engine.cfg;
-        let records = cuteafd_core::KvRecords::gqa_rows(self.engine.kv_format, cfg.kv_heads, cfg.head_dim);
-        cuteafd_core::PrefixIdentity::new("qwen4_index_bf16_gdn_ple_v1", records)
-            .with_draft(self.engine.weights.mtp.is_some().then_some(records))
+        identity(self.engine.kv_format, cfg.kv_heads, cfg.head_dim, self.engine.weights.mtp.is_some(), self.owners.len())
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -694,6 +690,34 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
     println!("resume at {at} of {n} (chunks of {chunk}): {identical}/{repeat} attempts byte-identical, mark round trip \
         and state at {at} identical in {marks_identical}/{repeat}{}", if cold { " [cold floor: B prefilled, not restored]" } else { "" });
     Ok(marks_identical == repeat && identical == repeat)
+}
+
+/// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the marks,
+/// owned by whole layers across `owners` attention owners; with `--mtp` the MTP layer's pages
+/// ride in the same rows.
+fn identity(kv: cuteafd_core::GqaRowKvLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
+    -> cuteafd_core::PrefixIdentity {
+    let records = cuteafd_core::KvRecords::gqa_rows(kv, kv_heads, head_dim);
+    cuteafd_core::PrefixIdentity::new("qwen4_index_bf16_gdn_ple_v1", records)
+        .with_draft(mtp.then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, records)))
+        .with_split(cuteafd_core::KvSplit::layers(owners))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    #[test]
+    fn owner_split_mtp_and_layout_name_distinct_identities() {
+        use cuteafd_core::{GqaRowKvLayout::{Bf16, Fp8}, KvSplit};
+        let one = super::identity(Fp8, 2, 256, false, 1);
+        assert_eq!(one, super::identity(Fp8, 2, 256, false, 1));
+        assert_eq!(one.split, KvSplit::Whole);
+        let two = super::identity(Fp8, 2, 256, false, 2);
+        assert_eq!(two.split, KvSplit::Layers { ranks: 2 });
+        for other in [two, super::identity(Fp8, 2, 256, true, 1), super::identity(Bf16, 2, 256, false, 1)] {
+            assert_ne!(other, one);
+        }
+        assert_eq!(one.kv.record_bytes(), Some(1040));
+    }
 }
 
 #[cfg(test)]

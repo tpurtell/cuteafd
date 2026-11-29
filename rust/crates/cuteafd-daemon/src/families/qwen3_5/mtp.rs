@@ -525,9 +525,10 @@ impl MtpCache<'_> {
     }
     pub(crate) fn page_bytes(&self) -> usize { self.0.borrow().layout.bytes() }
     /// The BF16 K|V rows (beside each page's hidden sidecar) a prefix snapshot retains.
-    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
+    pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
         let mtp = self.0.borrow();
-        cuteafd_core::KvRecords::gqa_rows(GqaRowKvLayout::Bf16, mtp.cfg.kv_heads, mtp.cfg.head_dim)
+        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp,
+            cuteafd_core::KvRecords::gqa_rows(GqaRowKvLayout::Bf16, mtp.cfg.kv_heads, mtp.cfg.head_dim))
     }
     pub(crate) fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let mtp = self.0.borrow();

@@ -269,6 +269,13 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
 
 }
 
+/// Every paged layer's owner rank, latent record bytes (0: a shared-latent reader) and index
+/// presence, in snapshot order: the per-layer composition a prefix identity names.
+fn layer_geometry(paged: &[PagedBuffers]) -> Vec<u64> {
+    paged.iter().flat_map(|(rank, records, index)|
+        [*rank as u64, records.map_or(0, |(_, row_bytes)| row_bytes as u64), u64::from(index.is_some())]).collect()
+}
+
 /// Device-independent prefix state; the native backend retains the engine calls unchanged.
 pub(crate) struct Prefix<D> { device: D }
 pub(crate) type GlmPrefix<'e, 'a> = Prefix<NativePrefix<'e, 'a>>;
@@ -357,7 +364,9 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
 impl PrefixDevice for NativePrefix<'_, '_> {
     /// The GLM latent records (with each paged layer's DSA index keys), split as the engine
     /// places attention, plus the drafter records a snapshot carries: a window-ring drafter's
-    /// marks or pooled draft pages.
+    /// marks or pooled draft pages. The geometry names every paged layer's owner and record
+    /// bytes in order: ML4's 656 B RoPE and 528 B NoPE records and its shared-latent readers
+    /// (index pages, no latent of their own).
     fn identity(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let cfg = &self.engine.cfg;
@@ -370,8 +379,8 @@ impl PrefixDevice for NativePrefix<'_, '_> {
             else { KvSplit::Replicated { ranks } };
         let schema = if self.paged.iter().any(|(_, _, index)| index.is_some()) { "glm5_dsa_index_v1" } else { "glm5_v1" };
         let draft = self.engine.drafter.as_ref().filter(|_| self.draft_marks.is_some() || self.draft_page_bytes() > 0)
-            .map(|drafter| drafter.kv_records());
-        PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split)
+            .map(|drafter| drafter.draft_records());
+        PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split).with_geometry(&layer_geometry(&self.paged))
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -1069,6 +1078,18 @@ mod ownership_tests {
         assert_eq!(copies[0], (0x100000 + 3 * rope, 0x100000, 5 * 656));
         assert_eq!(copies[3], (0x300000 + 3 * nope, 0x300000, 5 * 528));
         assert_eq!(copies.len(), 1 + 2 + 1 + 2, "no record copy for the latent reader");
+        // The identity geometry names each layer's record pitch and latent ownership: the same
+        // layers as RoPE records everywhere, without the reader, or on another rank differ.
+        let identity = |paged: &[PagedBuffers]| cuteafd_core::PrefixIdentity::new("glm5_dsa_index_v1",
+            cuteafd_core::KvRecords::mla(cuteafd_core::MlaKvLayout::Fp8)).with_geometry(&layer_geometry(paged));
+        let ml4 = identity(&paged);
+        assert_eq!(ml4, identity(&paged.clone()));
+        let rope_only = paged.iter().map(|&(rank, records, index)|
+            (rank, records.map(|(buffer, _)| (buffer, 656)), index)).collect::<Vec<_>>();
+        let owned = paged.iter().map(|&(rank, records, index)|
+            (rank, records.or(Some((buffer(0x500000, 4 * rope, 0), 656))), index)).collect::<Vec<_>>();
+        let moved = paged.iter().map(|&(_, records, index)| (1, records, index)).collect::<Vec<_>>();
+        for other in [rope_only, owned, moved] { assert_ne!(identity(&other), ml4); }
     }
 
     /// GLM 5.3 DFlash2 (its GQA ring is not window-only MLA) keeps today's mark-free layout:

@@ -371,7 +371,7 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
     type Placement = Placement;
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        self.bank.layout.prefix_identity(self.draft.as_ref().and_then(|draft| draft.kv_records()))
+        self.bank.layout.prefix_identity(self.draft.as_ref().and_then(|draft| draft.draft_records()))
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {

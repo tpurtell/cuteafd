@@ -250,7 +250,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         spark_reply_formats: options.spark_reply_formats,
     };
     let record_bytes = options.dense_qwen_kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
-    let geometry = qwen3_5::host_prefix_geometry(cfg, record_bytes, mark as u64);
+    let geometry = qwen3_5::host_prefix_geometry(cfg, record_bytes, mark as u64, drafter.as_ref());
     let chunk = geometry.chunk_bytes();
     let quota = if options.prefix_entries("qwen3_5") == 0 || options.host_cache_bytes == Some(0) { 0 }
         else { geometry.resolve(options.host_cache_bytes, cfg.max_context as u64,

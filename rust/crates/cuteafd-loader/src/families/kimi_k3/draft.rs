@@ -72,6 +72,15 @@ impl DraftLayout {
             other @ Self::BlockTp2 { .. }=>{ ensure!(!enabled,"GQA head split is not MLA Context split"); Ok(other) }
         }
     }
+    /// One full-context draft page as the serving drafter reports it (the MLA pool's page, the
+    /// block drafter's lead-rank pool; 0 when the drafter keeps only window rings).
+    pub fn draft_page_bytes(&self) -> Result<usize> {
+        match self {
+            Self::Mla(l) => Ok(l.paged_cache().page_bytes()),
+            Self::Block(l) => l.draft_page_bytes(),
+            Self::BlockTp2 { ranks, lead } => ranks[*lead].draft_page_bytes(),
+        }
+    }
     pub fn window_mark_bytes(&self) -> Result<usize> {
         match self { Self::Mla(l) => Ok(l.window_mark_bytes()?), Self::Block(l) => l.window_mark_bytes(),Self::BlockTp2 { ranks,.. }=>ranks.iter().try_fold(0usize,|sum,r|sum.checked_add(r.window_mark_bytes()?).ok_or_else(||anyhow::anyhow!("TP2 window mark overflow"))) }
     }

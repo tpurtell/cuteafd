@@ -124,7 +124,7 @@ impl<'a> MiniMaxPrefix<'a> {
             else { first.layout.kv_heads() as usize };
         let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", cuteafd_core::KvRecords::gqa_page_planes(
                 cuteafd_ffi::minimax_m3::KV_LAYOUT, kv_heads, cuteafd_ffi::minimax_m3::KV_HEAD_DIM))
-            .with_draft(draft.as_ref().map(|draft| draft.drafter.kv_records()))
+            .with_draft(draft.as_ref().map(|draft| draft.drafter.draft_records()))
             .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
         Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft })))
     }

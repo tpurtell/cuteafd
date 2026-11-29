@@ -1320,7 +1320,8 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
     use cuteafd_core::{GqaPlaneKvLayout as Planes, GqaRowKvLayout as Rows, KvRecords, KvSplit, MimoKvLayout,
         PrefixIdentity};
     let saved = PrefixIdentity::new("fake_v1", KvRecords::gqa_planes(Planes::Fp8, 2, 256));
-    let drafted = saved.with_draft(Some(KvRecords::gqa_planes(Planes::Fp8, 8, 128)));
+    let dflash = |kv| Some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash, kv));
+    let drafted = saved.with_draft(dflash(KvRecords::gqa_planes(Planes::Fp8, 8, 128)));
     let swa = PrefixIdentity::new("fake_v1", KvRecords::mimo(MimoKvLayout::Int8, 4, 192, 128))
         .with_swa(KvRecords::mimo(MimoKvLayout::Int8, 8, 192, 128));
     for (a, b) in [
@@ -1329,7 +1330,11 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
         (saved, PrefixIdentity { kv: KvRecords::gqa_rows(Rows::Fp8, 2, 256), ..saved }),
         (saved, PrefixIdentity { schema: "fake_v2", ..saved }),
         (saved, drafted),
-        (drafted, saved.with_draft(Some(KvRecords::gqa_planes(Planes::Bf16, 8, 128)))),
+        (drafted, saved.with_draft(dflash(KvRecords::gqa_planes(Planes::Bf16, 8, 128)))),
+        // The same records retained by another drafter species are other snapshot state.
+        (drafted, saved.with_draft(Some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Recurrent,
+            KvRecords::gqa_planes(Planes::Fp8, 8, 128))))),
+        (saved, saved.with_geometry(&[656, 528])),
         (saved, saved.with_split(KvSplit::Heads { ranks: 2 })),
         (saved.with_split(KvSplit::Heads { ranks: 2 }), saved.with_split(KvSplit::Layers { ranks: 2 })),
         (saved.with_split(KvSplit::Layers { ranks: 2 }), saved.with_split(KvSplit::Tokens { ranks: 2 })),

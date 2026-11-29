@@ -1432,7 +1432,7 @@ mod tests {
             for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
                 (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
                 let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
-                assert!(identities.insert(kv.prefix_identity(&cfg, 1, None)));
+                assert!(identities.insert(kv.prefix_identity(&cfg, 1, None, None)));
                 for ranks in [1, 2] {
                     let target = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 0).unwrap();
                     let mtp = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 3).unwrap();

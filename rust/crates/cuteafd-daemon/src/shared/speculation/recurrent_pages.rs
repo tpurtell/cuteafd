@@ -6,10 +6,11 @@ use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
 
 impl Drafter<'_>{
-    /// The K and V planes a prefix snapshot retains (pages and window marks).
-    pub fn kv_records(&self)->cuteafd_core::KvRecords {
-        cuteafd_core::KvRecords::gqa_planes(self.lead.layout.kv_cache,self.lead.config.transformer.kv_heads,
-            self.lead.config.transformer.head_dim)
+    /// The K and V planes (pages and window marks) and last features a prefix snapshot retains.
+    pub fn draft_records(&self)->cuteafd_core::DraftRecords {
+        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Recurrent,
+            cuteafd_core::KvRecords::gqa_planes(self.lead.layout.kv_cache,self.lead.config.transformer.kv_heads,
+                self.lead.config.transformer.head_dim))
     }
     pub fn page_bytes(&self)->usize {
         self.lead.layout.cache.page_bytes()+self.split.as_ref().map_or(0,|split|split.peer.layout.cache.page_bytes())

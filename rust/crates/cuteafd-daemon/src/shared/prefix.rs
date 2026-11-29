@@ -153,6 +153,13 @@ impl PrefixArgs {
     /// `memory::budget::admit_host_memory` call, then retain this exact config.
     pub fn resolve_host_config(&self, layout: FamilyLayout, max_context: usize, concurrency: usize)
         -> Result<Option<cuteafd_hostcache::config::Config>> {
+        self.resolve_host_config_with(layout, max_context, concurrency, budget::host_memory)
+    }
+
+    /// [`Self::resolve_host_config`] over the host inventory `memory` reports (sampled only
+    /// for an automatic quota); tests pass a fixed one.
+    pub(crate) fn resolve_host_config_with(&self, layout: FamilyLayout, max_context: usize, concurrency: usize,
+        memory: impl FnOnce() -> Result<budget::HostMemory>) -> Result<Option<cuteafd_hostcache::config::Config>> {
         if self.prefix_cache_entries == 0 || !self.host_cache_bytes.enabled() {
             return Ok(None);
         }
@@ -160,7 +167,7 @@ impl PrefixArgs {
         let bytes = match self.host_cache_bytes {
             HostBudget::Bytes(bytes) => bytes,
             HostBudget::Auto => {
-                let memory = budget::host_memory()?;
+                let memory = memory()?;
                 let required = budget::retained_bytes(layout, concurrency, max_context, chunk)?;
                 let bytes = budget::resolve_bytes(layout, None, concurrency, max_context, chunk, memory)?;
                 tracing::info!(required_bytes = required, resolved_bytes = bytes, available_bytes = memory.available,

@@ -289,7 +289,7 @@ fn padded_weight_backings_replace_payload_and_activate_with_their_single_tails()
 fn exact_pools_report_typed_refusals_instead_of_shrinking_the_context() {
     let (cfg, weights, buffers, arena) = fixture();
     let input = facts(&cfg, &weights, &buffers, &arena);
-    let page_bytes = super::super::host_prefix_geometry(&cfg, input.record_bytes, 0).page_bytes;
+    let page_bytes = super::super::host_prefix_geometry(&cfg, input.record_bytes, 0, None).page_bytes;
     let bound = ((96u64 << 30) / page_bytes * PAGE_ROWS).min(u32::MAX as u64) / PAGE_ROWS * PAGE_ROWS;
     for (pool, expected) in [
         (Pin::Exact(PAGE_ROWS), "below context"),
