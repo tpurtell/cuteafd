@@ -1,7 +1,7 @@
 //! Initialize only installed code; keep owners alive through execution teardown.
 use super::*;
 use crate::shared::experts::{
-    exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
+    exl3::{execution::{Exl3Epilogue, Exl3Modules}, worker::Exl3Worker},
     fp8::{self, Fp8Modules},
 };
 
@@ -140,7 +140,7 @@ impl<'a> WarmModules<'a> {
                 .into_iter().map(|capacity| {
                     // SAFETY: exports were validated above; no arenas or weights are allocated.
                     unsafe { Exl3Modules::load(library,
-                        &config.exl3_schedule.directory(&directory, capacity), Exl3InputFormat::Fp8K32) }
+                        &config.exl3_schedule.directory(&directory, capacity), Exl3Worker::input_format(config.model_admission.as_ref())?) }
                 }).collect::<Result<Vec<_>>>()?;
             return Ok(Self::Exl3(Some(modules)));
         }

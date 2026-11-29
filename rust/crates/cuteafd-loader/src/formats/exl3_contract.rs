@@ -62,7 +62,13 @@ pub(crate) fn check_header_widths(
         let Some(value) = quant.get(key) else { continue };
         let width = bits(key, value, if key == "head_bits" { 16 } else { 8 })?;
         let mut modules = derived.iter().filter(|(name, _)| match key {
-            "mtp_bits" | "drafter_bits" => mtp(name, backbone_layers),
+            // ERNIE's model.mtp stages have native routed EXL3 K4 experts
+            // alongside separately compacted (K6/K8) dense draft projections.
+            // drafter_bits describes only that dense core; routed modules retain
+            // their own derived per-module storage metadata.
+            "drafter_bits" => mtp(name, backbone_layers)
+                && !(name.starts_with("model.mtp.") && routed(name)),
+            "mtp_bits" => mtp(name, backbone_layers),
             "head_bits" => head(name),
             _ => !routed(name) && !mtp(name, backbone_layers)
                 && !(head(name) && quant.get("head_bits").is_some()),

@@ -359,3 +359,17 @@ fn installed_ernie55_refuses_unplanned_layouts() {
     let report = input.plan(&options).unwrap();
     assert!(report.hints.iter().any(|h| h.what.contains("attention placement heads")), "{:?}", report.hints);
 }
+
+#[test]
+#[ignore = "requires the installed ERNIE MC snapshot (headers only)"]
+fn installed_target_catalog_selects_native_exl3_owners() -> Result<()> {
+    for core in VIEWS {
+        let view = CheckpointView::select(&snapshot(), core)?;
+        let catalog = crate::read_expert_catalog_view(&view)?;
+        assert_eq!(catalog.routed_experts().geometry()?, cuteafd_core::ExpertGeometry::ERNIE55_FLASH, "{core:?}");
+        let manifest = catalog.exl3().expect("native EXL3 catalog");
+        assert_eq!(manifest.package_name("ernie55f"), "exl3-ernie55f-k45-mul1");
+        assert_eq!(catalog.routed_experts().draft_stages, 0);
+    }
+    Ok(())
+}

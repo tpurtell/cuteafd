@@ -116,6 +116,7 @@ pub(crate) struct Exl3Worker<'a> {
     worker_timing: Option<super::super::execution::timing::WorkerTiming<'a>>,
     executions: Vec<Exl3Execution<'a>>,
     row_policy: Exl3RowPolicy,
+    input_format: Exl3InputFormat,
     reduction_plan: Exl3ReductionPlan,
     capacity: usize,
     inputs: [DeviceAllocation<'a>; 3],
@@ -241,10 +242,28 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
-    /// FP8 E4M3 wire row: hidden values then hidden/32 UE8M0 K32 scales.
-    fn wire_row_bytes() -> usize {
+    /// All endpoints of an EXL3 owner use one input representation. A
+    /// BF16 endpoint loads BF16-input exports directly, not FP8 wire decoders.
+    pub(crate) fn input_format(model: Option<&cuteafd_transport::worker_selection::ModelAdmission>)
+        -> Result<Exl3InputFormat> {
+        use cuteafd_core::SparkIngress;
+        let Some(model) = model else { return Ok(Exl3InputFormat::Fp8K32); };
+        ensure!(!model.endpoints.is_empty(), "EXL3 needs a sealed input endpoint");
+        if model.endpoints.iter().all(|e| e.ingress == SparkIngress::Bf16) {
+            Ok(Exl3InputFormat::Bf16)
+        } else {
+            ensure!(model.endpoints.iter().all(|e| e.ingress == SparkIngress::Fp8K32),
+                "EXL3 endpoints must agree on BF16 or FP8 K32 ingress");
+            Ok(Exl3InputFormat::Fp8K32)
+        }
+    }
+
+    fn wire_row_bytes(format: Exl3InputFormat) -> usize {
         let hidden = cuteafd_core::expert_geometry().hidden as usize;
-        hidden + hidden / 32
+        match format {
+            Exl3InputFormat::Bf16 => hidden * 2,
+            Exl3InputFormat::Fp8K32 => hidden + hidden / 32,
+        }
     }
 
     fn topk() -> usize {
@@ -253,11 +272,16 @@ impl<'a> Exl3Worker<'a> {
 
     pub(crate) fn plan(directory: &Path, capacity: u32, schedule: Exl3Schedule,
         epilogue: Exl3Epilogue) -> Result<usize> {
+        Self::plan_for_input(directory, capacity, schedule, epilogue, Exl3InputFormat::Fp8K32)
+    }
+
+    pub(crate) fn plan_for_input(directory: &Path, capacity: u32, schedule: Exl3Schedule,
+        epilogue: Exl3Epilogue, format: Exl3InputFormat) -> Result<usize> {
         let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
             .map(|c| schedule.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
-        Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, epilogue)?
-            .checked_add(capacity as usize * (Self::wire_row_bytes() + Self::topk() * 8))
+        Exl3Workspace::plan(&directories, format, epilogue)?
+            .checked_add(capacity as usize * (Self::wire_row_bytes(format) + Self::topk() * 8))
             .context("EXL3 worker workspace budget overflow")
     }
 
@@ -304,18 +328,19 @@ impl<'a> Exl3Worker<'a> {
         schedule: Exl3Schedule,
         epilogue: Exl3Epilogue,
     ) -> Result<Self> {
-        Self::with_modules(library, weights, directory, capacity, available_bytes, schedule, epilogue, None)
+        Self::with_modules(library, weights, directory, capacity, available_bytes, schedule, epilogue, None, Exl3InputFormat::Fp8K32)
     }
 
     pub(crate) fn with_modules(
         library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, directory: &Path,
         capacity: u32, available_bytes: usize, schedule: Exl3Schedule, epilogue: Exl3Epilogue,
         modules: Option<Vec<Exl3Modules<'a>>>,
+        input_format: Exl3InputFormat,
     ) -> Result<Self> {
         let first = weights.first().context("EXL3 worker has no layers")?;
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
         let rank = first.layout.rank;
-        let budget = Self::plan(directory, capacity, schedule, epilogue)?;
+        let budget = Self::plan_for_input(directory, capacity, schedule, epilogue, input_format)?;
         ensure!(
             budget <= available_bytes,
             "EXL3 worker workspace exceeds device budget"
@@ -334,7 +359,7 @@ impl<'a> Exl3Worker<'a> {
             let module = match modules.as_mut() {
                 Some(modules) => modules.next().context("missing warmed EXL3 capacity")?,
                 // SAFETY: validated trusted packages on the current owner device.
-                None => unsafe { Exl3Modules::load(library, &schedule.directory(directory, c), Exl3InputFormat::Fp8K32)? },
+                None => unsafe { Exl3Modules::load(library, &schedule.directory(directory, c), input_format)? },
             };
             // SAFETY: this worker serializes all executions sharing the arena.
             let execution = unsafe {
@@ -355,7 +380,7 @@ impl<'a> Exl3Worker<'a> {
         let executor_id = cuteafd_transport::expert::SparkWorld::canonical(first.layout.world)?.topology().executor_id(rank)?;
         let route_dump = RouteDump::from_env(executor_id)?;
         let inputs = [
-            DeviceAllocation::new(library, capacity as usize * Self::wire_row_bytes(), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
+            DeviceAllocation::new(library, capacity as usize * Self::wire_row_bytes(input_format), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
         ];
@@ -387,6 +412,7 @@ impl<'a> Exl3Worker<'a> {
         };
         Ok(Self {
             row_policy,
+            input_format,
             reduction_plan,
             stream,
             timing,
@@ -406,7 +432,7 @@ impl<'a> Exl3Worker<'a> {
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
             partial: None,
             reply_fused: (epilogue == Exl3Epilogue::Sum).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
-            segments_directory: Self::segments_directory(directory, epilogue),
+            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format),
             weights,
             waves: None,
             segments: None,
@@ -462,6 +488,13 @@ impl<'a> Exl3Worker<'a> {
             .filter(|path| path.join("v41_exl3.json").is_file())
     }
 
+    pub(crate) fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
+        format: Exl3InputFormat) -> Option<std::path::PathBuf> {
+        // Current row-addressed segment exports consume FP8 K32 wire rows.
+        // BF16 units use their own ordinary scalar-row package, never requantize.
+        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue) }
+    }
+
     /// Device bytes a prefill owner's merged waves add (planner and worker
     /// share it): the row-addressed program's arena at the widest merged
     /// wave, the staged wire slices of every buffered unit, and the address
@@ -473,7 +506,7 @@ impl<'a> Exl3Worker<'a> {
         let arena = geometry.layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
-        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes() + tables)
+        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
@@ -487,7 +520,7 @@ impl<'a> Exl3Worker<'a> {
         // SAFETY: this worker serializes the segments program on its own stream.
         self.segments = Some(unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
             modules, rows as usize)? });
-        let row = Self::wire_row_bytes();
+        let row = Self::wire_row_bytes(Exl3InputFormat::Fp8K32);
         let plane = DeviceAllocation::new(self.library, staged as usize * row,
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
         // EXL3 has no recipe floor: any prefill unit may join a wave.
@@ -631,7 +664,10 @@ impl<'a> Exl3Worker<'a> {
             request.rows() > 0 && request.rows() as usize <= self.capacity,
             "EXL3 request exceeds capacity"
         );
-        request.require_input_dtype(ExpertV2Dtype::Fp8E4m3Ue8m0K32 as u32)?;
+        request.require_input_dtype(match self.input_format {
+            Exl3InputFormat::Bf16 => ExpertV2Dtype::Bf16,
+            Exl3InputFormat::Fp8K32 => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        } as u32)?;
         if self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
                 if self.stage(request, input, output, executor_id)? { return Ok(()) }

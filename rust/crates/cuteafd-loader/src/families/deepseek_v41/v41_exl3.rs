@@ -442,7 +442,7 @@ fn build_deepseek_v4_manifest(
     // Header derivation and optional side-map equality validate every module.
     // Dense core and plain-HF appended MTP belong to coordinator loaders,
     // just as native FP8 MTP tensors do in the original GLM publication.
-    let coordinator_mtp = |name: &str| name.strip_prefix("model.layers.")
+    let coordinator_mtp = |name: &str| name.starts_with("model.mtp.") || name.strip_prefix("model.layers.")
         .and_then(|tail| tail.split('.').next()?.parse::<usize>().ok())
         .is_some_and(|layer| layer >= backbone.layers);
     let routed: BTreeMap<&str, &Exl3Module> = derived

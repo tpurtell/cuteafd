@@ -159,6 +159,9 @@ impl Family for Ernie55Flash {
         crate::plan::decode_rows::DecodeRowSupport::fixed(DECODE_ROWS, 7,
             "ERNIE 5.5 Flash decode programs are planned for 64 verify rows (E2)")
     }
+    fn spark_decode(&self) -> Option<crate::plan::spark_executions::SparkDecode> {
+        Some(crate::plan::spark_executions::SparkDecode { rows: DECODE_ROWS })
+    }
     fn eager_native_core_headers(&self) -> bool { true }
     /// The bundled dSpark drafter's dense core (every `model.mtp.*` core tensor,
     /// `feature_projection` included) stays at checkpoint precision in

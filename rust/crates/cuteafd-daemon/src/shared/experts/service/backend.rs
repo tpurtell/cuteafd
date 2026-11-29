@@ -161,7 +161,10 @@ impl<'a> Weights<'a> {
                 (input == cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32 as u32,
                     input == cuteafd_transport::ExpertV2Dtype::Bf16 as u32)
             }
-            Self::Exl3(_) => (true, false),
+            Self::Exl3(_) => match Exl3Worker::input_format(Some(model))? {
+                super::super::exl3::execution::Exl3InputFormat::Bf16 => (false, true),
+                super::super::exl3::execution::Exl3InputFormat::Fp8K32 => (true, false),
+            },
             Self::Exlr8(_) => unreachable!("validated above"),
             Self::Fp8(experts) => (
                 experts.iter().all(|group| group.wire_input()),
@@ -266,6 +269,7 @@ impl<'a> Weights<'a> {
                     config.exl3_schedule,
                     epilogue,
                     modules.take_exl3()?,
+                    Exl3Worker::input_format(config.model_admission.as_ref())?,
                 )?;
                 Execution::Exl3(execution)
             }
@@ -799,9 +803,10 @@ pub(super) fn load_exl3<'a>(
     config.validate_exl3_residency(catalog, &exl3_directory)?;
 
     let epilogue = Exl3Epilogue::for_catalog(catalog);
-    let segments = Exl3Worker::segments_directory(&exl3_directory, epilogue);
+    let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+    let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
     let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let device = Exl3Worker::plan(&exl3_directory, capacity, config.exl3_schedule, epilogue)
+        let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, config.exl3_schedule, epilogue, input_format)
             .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
         let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
             .context("EXL3 route staging overflow")?;

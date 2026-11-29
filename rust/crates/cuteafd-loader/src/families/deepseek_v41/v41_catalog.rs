@@ -923,6 +923,19 @@ pub(crate) fn expert_catalog_from_checkpoint(checkpoint: &crate::plan::Checkpoin
 
 fn read_expert_catalog_with_checkpoint(snapshot: &Path, config: &serde_json::Value,
     checkpoint: Option<&crate::plan::Checkpoint>) -> Result<OfficialV41Catalog> {
+    if crate::families::ernie55_flash::Ernie55FlashConfig::detect(config) {
+        let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
+        ensure!(config["quantization_config"]["quant_method"] == "exl3",
+            "ERNIE target experts require native EXL3 MUL1");
+        let shape = RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
+            experts: cfg.experts, topk: cfg.topk, hidden: cfg.latent,
+            intermediate: cfg.moe_intermediate, draft_stages: 0, draft_experts: 0,
+            activation: cuteafd_core::ExpertActivation::Situ4_25 };
+        let catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint)?;
+        ensure!(catalog.exl3().is_some_and(|m| m.codebook() == crate::formats::exl3_storage::Exl3Codebook::Mul1),
+            "ERNIE target experts require the MUL1 codebook");
+        return Ok(catalog);
+    }
     if config["model_type"] == "inkling2" {
         let cfg = crate::families::inkling2::Inkling2Config::from_hf(config)?;
         let shape = RoutedExpertShape { layers: cfg.layers, first_layer: 0,
@@ -1545,7 +1558,7 @@ fn deepseek_v4_exl3_catalog_input(snapshot: &Path, weight_map: &BTreeMap<String,
                 let numbered = tensor.name.split_once(".experts.").is_some_and(|(_, tail)|
                     tail.split('.').next().is_some_and(|id| id.parse::<usize>().is_ok()));
                 ensure!(
-                    past_backbone || !numbered,
+                    past_backbone || tensor.name.starts_with("model.mtp.") || !numbered,
                     "routed expert tensor {} is not in the EXL3 storage map",
                     tensor.name
                 );
