@@ -30,6 +30,23 @@ CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWA
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 
+def _bind_repo_scripts_package() -> None:
+    """Bind the top-level name `scripts` to this checkout's scripts/ namespace package.
+
+    Quantization modules imported at collection (kimi_k31.k2_core_k6.pilot via
+    test_kimi_k31_corpus_pilot) put third_party/gptqmodel first on sys.path, and its
+    regular `scripts` package then shadows this namespace package, so
+    `scripts.corpus` stops resolving for every module collected after it."""
+    import importlib.machinery
+    import importlib.util
+    spec = importlib.machinery.ModuleSpec("scripts", None, is_package=True)
+    spec.submodule_search_locations = [str(SCRIPTS)]
+    sys.modules["scripts"] = importlib.util.module_from_spec(spec)
+
+
+_bind_repo_scripts_package()
+
+
 def _is_real_lock_path(path) -> bool:
     """Whether `path` is a real hardware lock file or fair-queue entry."""
     try:
