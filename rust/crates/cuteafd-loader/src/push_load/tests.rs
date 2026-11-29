@@ -12,7 +12,8 @@ struct Server {
 
 impl Server {
     fn new(script: impl FnOnce(Conn) + Send + 'static) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        // /tmp, not temp_dir(): Unix socket paths cap at 107 bytes (SUN_LEN) and a deep TMPDIR exceeds it.
+        let directory = tempfile::Builder::new().prefix("pl-").tempdir_in("/tmp").unwrap();
         let path = directory.path().join("push.sock");
         let socket = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
         socket.bind(&SockAddr::unix(&path).unwrap()).unwrap();
@@ -552,7 +553,7 @@ fn hub_progress_resets_receive_idle_timeout_instead_of_total_load_deadline() {
 
 #[test]
 fn full_socket_backlog_cannot_hang_model_loading() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::Builder::new().prefix("pl-").tempdir_in("/tmp").unwrap();
     let path = directory.path().join("full.sock");
     let listener = Socket::new(Domain::UNIX, Type::SEQPACKET, None).unwrap();
     listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();

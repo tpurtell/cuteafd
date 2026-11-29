@@ -58,7 +58,8 @@ fn fallback_records_every_failing_rank_and_its_own_cause() -> Result<()> {
 #[test]
 fn commit_waits_for_every_initialized_rank_and_retry_waits_for_owner_drops() -> Result<()> {
     for failure in 0..4 {
-        let directory = tempfile::tempdir()?;
+        // /tmp, not temp_dir(): Unix socket paths cap at 107 bytes (SUN_LEN) and a deep TMPDIR exceeds it.
+        let directory = tempfile::Builder::new().prefix("ws-").tempdir_in("/tmp")?;
         let socket = directory.path().join("push.sock").to_string_lossy().into_owned();
         let listener = Listener::bind(&socket)?;
         let hub = thread::spawn(move || -> Result<()> {
@@ -109,7 +110,7 @@ fn commit_waits_for_every_initialized_rank_and_retry_waits_for_owner_drops() -> 
 
 // The default fixture follows ADR-063: rank Join succeeds before hub Start.
 fn socket_join_transaction(reject_before_start: bool) -> Result<()> {
-    let directory = tempfile::tempdir()?;
+    let directory = tempfile::Builder::new().prefix("ws-").tempdir_in("/tmp")?;
     let socket = directory.path().join("join.sock").to_string_lossy().into_owned();
     let listener = Listener::bind(&socket)?;
     let hub = thread::spawn(move || -> Result<()> {

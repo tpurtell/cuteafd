@@ -30,7 +30,8 @@ fn join_stage_errors_name_rank_device_stage_and_requested_bytes() {
 #[test]
 fn stalled_sparknest_join_times_out_with_rank_and_ring_bytes() -> Result<()> {
     use std::os::fd::AsRawFd;
-    let root = tempfile::tempdir()?;
+    // /tmp, not temp_dir(): Unix socket paths cap at 107 bytes (SUN_LEN) and a deep TMPDIR exceeds it.
+    let root = tempfile::Builder::new().prefix("rp-").tempdir_in("/tmp")?;
     let socket = root.path().join("join.sock").to_string_lossy().into_owned();
     let listener = crate::shared::memory::push_testing::bind(&socket)?;
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -988,7 +989,7 @@ fn independent_expert_sets_share_one_ring_and_retire_separately() -> Result<()> 
 /// A fake source no rank connects to fails within its bound, not forever.
 #[test]
 fn fake_source_accept_is_bounded() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::Builder::new().prefix("rp-").tempdir_in("/tmp")?;
     let socket = root.path().join("idle.sock").to_string_lossy().into_owned();
     let listener = crate::shared::memory::push_testing::bind(&socket)?;
     let started = std::time::Instant::now();
@@ -1188,7 +1189,7 @@ fn coordinator_ranks_alone_push_dense_records_exactly() -> Result<()> {
     let dense = (plans, destinations.into_iter().map(|inner| Observed { inner, done: rank_done.clone() }).collect());
     drop(rank_done);
     let (allow_commit, commit_allowed) = std::sync::mpsc::channel();
-    let sockets = tempfile::tempdir_in(fixture.directory())?;
+    let sockets = tempfile::Builder::new().prefix("rp-").tempdir_in("/tmp")?;
     let socket = sockets.path().join("hub.sock").to_string_lossy().into_owned();
     let listener = crate::shared::memory::push_testing::bind(&socket)?;
     let push = CoordinatorPush::prepare_alone_at(root.path(), None, 2, None, Some(socket.clone()))?;

@@ -45,9 +45,13 @@ pub fn swarm_root_from(start: &Path, peerswarm_root: Option<&OsStr>, home: Optio
         }
     }
     let current = resolve_existing(start);
+    let home_resolved = home.map(resolve_existing);
     let candidates: Vec<PathBuf> = current
         .ancestors()
-        .filter(|probe| probe.join("peerswarm.toml").is_file())
+        .filter(|probe| {
+            home_resolved.as_ref().map_or(true, |h| probe.starts_with(h))
+                && probe.join("peerswarm.toml").is_file()
+        })
         .map(Path::to_path_buf)
         .collect();
     if candidates.is_empty() {
