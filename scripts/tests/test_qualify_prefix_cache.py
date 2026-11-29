@@ -161,13 +161,15 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
     root = Path(__file__).resolve().parents[2]
     families = root / "rust/crates/cuteafd-daemon/src/families"
     pooled = set()
+    # A pooled drafter's family layout names nonzero full-context draft pages.
+    pooled_layout = re.compile(r"draft_page_bytes:(?!\s*0\s*[,}])")
     for source in families.rglob("*.rs"):
         text = source.read_text()
-        if "fn draft_page_bytes(&self)" not in text or "PrefixFamily" not in text:
+        if "PrefixFamily" not in text:
             continue
         # Ignore test-only fixtures: inspect the production adapter before its first test module.
         text = re.split(r"(?m)^#\[cfg\(test\)\]\nmod ", text, maxsplit=1)[0]
-        if "fn draft_page_bytes(&self)" not in text:
+        if not pooled_layout.search(text):
             continue
         pooled.add(source.relative_to(families).as_posix())
         assert "fn quarantine_draft_pages(&self" in text, source
@@ -183,4 +185,4 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
                       "shared/speculation/recurrent_cache.rs", "families/qwen3_5/mtp.rs"}
     trait = (root / "rust/crates/cuteafd-engine/src/prefix/family.rs").read_text()
     default = trait.split("fn quarantine_draft_pages", 1)[1].split("\n    }", 1)[0]
-    assert "debug_assert_eq!(self.draft_page_bytes(), 0" in default
+    assert "debug_assert_eq!(self.layout().draft_page_bytes, 0" in default
