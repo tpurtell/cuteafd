@@ -191,8 +191,9 @@ def test_docker_mounts_reach_each_entrypoint(tmp_path, entry, enabled):
         assert any(value.endswith(':/wip') for value in pairs(argv, '-v'))
 
 
+@pytest.mark.parametrize("wip_root", [None, "builds/configured/wip"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
+def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled, wip_root):
     """The Spark leg runs the remote heredoc against only the helpers wip.sh stages
     (no checkout, no peerswarm.toml): every cache must follow the host's WIP root
     under peerswarm.state/caches, and nothing may resolve to ~/.cache/cuteafd."""
@@ -209,19 +210,25 @@ def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
         (helper / relative).parent.mkdir(parents=True, exist_ok=True)
         (helper / relative).write_bytes((ROOT / relative).read_bytes())
     body = text.split('"$wip_toolchain_hash" <<\'REMOTE\'\n', 1)[1].split('\nREMOTE', 1)[0]
-    args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', '__none__',
+    caches = home / "Developer/cuteafd/peerswarm.state/caches"
+    root_arg = str(caches / wip_root) if wip_root else '__none__'
+    args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', root_arg,
             __import__('base64').b64encode((ROOT / 'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
             '1', 'on' if enabled else 'off', 'abcd']
     result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
     argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())
                 if tokens[0] == 'run')
-    caches = home / "Developer/cuteafd/peerswarm.state/caches"
     sources = [dict(part.split("=", 1) for part in value.split(",") if "=" in part)["src"]
                for value in pairs(argv, '--mount')]
     sources += [value.split(":", 1)[0] for value in pairs(argv, '-v') if value.endswith(":/wip")]
     assert sources and all(Path(source).is_relative_to(caches) for source in sources), sources
-    assert bool([source for source in sources if "/cargo-home/" in source]) == enabled
+    cargo = [source for source in sources if "/cargo-home/" in source]
+    assert bool(cargo) == enabled
+    # Shared caches sit at the cache root itself, never under builds/ beside a nested WIP root.
+    assert all(Path(source).is_relative_to(caches / "cargo-home") for source in cargo), cargo
+    assert not [source for source in sources if Path(source).is_relative_to(caches / "builds")
+                and not Path(source).is_relative_to(caches / (wip_root or "builds/wip"))], sources
     assert sorted(path.name for path in (home / ".cache/cuteafd").iterdir()) == ["kache-helper"]
 
 

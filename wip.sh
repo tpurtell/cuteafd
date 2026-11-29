@@ -895,9 +895,13 @@ root="${8:-__none__}"
 [[ "$root" == "$HOME/.cache/cuteafd/builds/"* || "$root" == "$HOME/Developer/"*"/peerswarm.state/caches/builds/"* ]] || { echo "WIP_ROOT outside host build root" >&2; exit 2; }
 printf '%s' "$9" | base64 -d | python3 - "$root"
 mkdir -p "$root"
-# The staged helpers have no checkout to resolve from: their caches live beside this
-# host's WIP root (<cache root>/builds/<wip root>).
-export CUTEAFD_CACHE_ROOT="$(dirname "$(dirname "$root")")"
+# The staged helpers have no checkout to resolve from: their caches live in the cache
+# root that owns this host's validated WIP root (<cache root>/builds/...), at any depth.
+case "$root" in
+  "$HOME/.cache/cuteafd/builds/"*) CUTEAFD_CACHE_ROOT="$HOME/.cache/cuteafd" ;;
+  *) CUTEAFD_CACHE_ROOT="${root%%/peerswarm.state/caches/builds/*}/peerswarm.state/caches" ;;
+esac
+export CUTEAFD_CACHE_ROOT
 cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
 [[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
