@@ -901,7 +901,7 @@ mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" <<'REMOTE'
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -910,8 +910,10 @@ wip_layout_slot="${8:-$wip_slot}"
 wip_root_arg="${9:-__default__}"; wip_instance_arg="${10:-__none__}"
 namespace_root="${11:-/mnt/sparknest}"
 hf_home="${12:?missing HF_HOME}"
+# This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
+cache_root="${13:?missing remote cache root}"
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
-[[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$HOME/.cache/cuteafd/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
+[[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$cache_root/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
   if docker container inspect "$wip_spark_container" >/dev/null 2>&1; then docker cp "$wip_spark_container:/wip/$1" "$2"
   else [[ -e "$wip_root_arg/${1%/.}" ]] && cp -a "$wip_root_arg/$1" "$2"; fi
@@ -982,7 +984,7 @@ if [[ -n "$spark_tp_roles_required" ]]; then
     if [[ -n "${wip_slot:-}" ]]; then
       # Slots overlay a toolchain image: its label cannot describe their exports.
       advertised_roles="$(release_ssh -o ConnectTimeout=10 "$host" \
-        "if [ \"\$(docker container inspect -f '{{.State.Running}}' '$wip_spark_container' 2>/dev/null)\" = true ]; then docker exec -i '$wip_spark_container' python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; else WIP_SLOTS=\"\$(r=${WIP_ROOT:-}; i=${WIP_INSTANCE:-}; echo \"\${r:-\$HOME/.cache/cuteafd/builds/wip\${i:+-\$i}}\")/slots\" python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; fi" <<'PY'
+        "if [ \"\$(docker container inspect -f '{{.State.Running}}' '$wip_spark_container' 2>/dev/null)\" = true ]; then docker exec -i '$wip_spark_container' python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; else WIP_SLOTS=\"\$(r=${WIP_ROOT:-}; i=${WIP_INSTANCE:-}; echo \"\${r:-$(release_remote_cache_root)/builds/wip\${i:+-\$i}}\")/slots\" python3 - '$wip_slot' '${expert_format:-native}' '$spark_tp_roles_required'; fi" <<'PY'
 import hashlib
 import json
 import os
@@ -2873,7 +2875,7 @@ if [[ "$package_requirements" != '{}' ]]; then
     if [[ -n "$wip_slot" ]]; then
       # Each Spark resolves its own home (~ expands there): the coordinator's HOME
       # need not be the Spark's, as on hosts whose HOME is moved off a small root.
-      slot_root="${WIP_ROOT:-~/.cache/cuteafd/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}/slots/$wip_slot/spark-expert/workspace/.cuteafd-wip"
+      slot_root="${WIP_ROOT:-~/$(release_remote_cache_rel)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}/slots/$wip_slot/spark-expert/workspace/.cuteafd-wip"
       printf -v package_command '%q ' python3 - "$package_requirements" "$identity slot $wip_slot ($slot_root)" "$slot_root"
     else
       printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$package_requirements" "$identity"
@@ -2921,7 +2923,7 @@ for rank in "${spark_worker_ranks[@]}"; do
     printf -v media_args '%q ' WIP "${media_caps[@]}"
     printf -v media_command 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - "${root:-%s}/%s" %s' \
       '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$wip_spark_container" \
-      "${WIP_ROOT:-\$HOME/.cache/cuteafd/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" "$slot_path" "$media_args"
+      "${WIP_ROOT:-$(release_remote_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" "$slot_path" "$media_args"
   else
     printf -v media_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" \
       - /opt/cuteafd/lib/libcuteafd_native.so RELEASE "${media_caps[@]}"
@@ -2990,13 +2992,15 @@ if [[ -n "$wip_slot" ]]; then
     --lock "$repo_root/third_party/sparkinfer.lock.json" --print-revision)"
   for rank in "${spark_worker_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
-    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" <<'STAGE' ||
+    ssh "$host" bash -s -- "$wip_slot" "$spark_image" "$pinned_sparkinfer" "$wip_spark_container" "$WIP_LAYOUT_SLOT" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$(release_remote_cache_root)" <<'STAGE' ||
 set -euo pipefail
 slot="$1" image="$2" pinned="$3"
 container="$4" layout_slot="$5"
 wip_root_arg="${6:-__default__}"; wip_instance_arg="${7:-__none__}"
+# This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
+cache_root="${8:?missing remote cache root}"
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
-[[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$HOME/.cache/cuteafd/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
+[[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$cache_root/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
   if docker container inspect "$container" >/dev/null 2>&1; then docker cp "$container:/wip/$1" "$2"
   else [[ -e "$wip_root_arg/${1%/.}" ]] && cp -a "$wip_root_arg/$1" "$2"; fi

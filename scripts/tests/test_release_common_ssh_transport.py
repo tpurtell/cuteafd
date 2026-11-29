@@ -417,6 +417,8 @@ class TestRunShLifecycle:
             "__none__",
             "/mnt/sparknest",
             "/custom/hf",
+            # The Spark's own cache root, sent unexpanded for its login shell to expand.
+            "$HOME/Developer/cuteafd/peerswarm.state/caches",
         ], call
 
     def test_launch_passes_its_contract_positionally(self, tmp_path):

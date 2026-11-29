@@ -3894,7 +3894,7 @@ def test_spark_package_preflight_resolves_the_slot_on_the_sparks_own_home(tmp_pa
     verifier = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verifier)
     package, layout = 'exl3/exl3-glmf-k34', 'tp4-rank0/m1'
-    rel = '.cache/cuteafd/builds/wip-inst/slots/s/spark-expert/workspace/.cuteafd-wip'
+    rel = f'{cards.cuteafd_paths.REMOTE_CACHE_ROOT}/builds/wip-inst/slots/s/spark-expert/workspace/.cuteafd-wip'
     directory = tmp_path / rel / package / layout
     directory.mkdir(parents=True)
     (directory / 'libcuteafd_exl3.so').touch()
@@ -3906,7 +3906,8 @@ def test_spark_package_preflight_resolves_the_slot_on_the_sparks_own_home(tmp_pa
     assert verifier.main() == 2
     assert 'missing Spark package exl3/exl3-glmf-k34/tp4-rank0/m1' in capsys.readouterr().err
     launcher = (ROOT / 'scripts/launch/run-family.sh').read_text()
-    assert 'slot_root="${WIP_ROOT:-~/.cache/cuteafd/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}/slots/' in launcher
+    assert 'slot_root="${WIP_ROOT:-~/$(release_remote_cache_rel)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}/slots/' in launcher
+    assert '.cache/cuteafd/builds' not in launcher
 
 
 def test_seal_inventory_reads_libraries_not_registered_directories(tmp_path):

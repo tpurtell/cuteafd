@@ -45,7 +45,7 @@ Set CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=mimo to add BF16-input Spark siblings
 for selected FAMILY:fp8 packages. This does not change serving defaults.
 Set CUTEAFD_WIP_AUDIO_AOT=ON to build the optional audio tower on both SM120
 and SM121. Audio serving remains separately opt-in.
-AOT exports come from the host's export cache (~/.cache/cuteafd/export-cache,
+AOT exports come from each host's export cache (<cache root>/export-cache,
 keyed by what each export read); CUTEAFD_WIP_EXPORT_CACHE=off exports everything.
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
@@ -60,7 +60,10 @@ For a coordinator-only clone, wip.sh stops only the coordinator process and
 keeps resident Spark experts available for fingerprint-checked reuse.
 WIP_INSTANCE (environment or config key) isolates containers and caches; unset
 keeps the legacy names. WIP_ROOT (environment or config) optionally puts /wip
-and source-staging under ~/.cache/cuteafd/builds/ on each host.
+and source-staging under <cache root>/builds/ on each host; the default is
+<cache root>/builds/wip[-WIP_INSTANCE]. Locally the cache root is the PeerSwarm
+repository's peerswarm.state/caches; on every Spark and build seed it is that
+host's own ~/Developer/cuteafd/peerswarm.state/caches.
 --recreate discards only this instance before
 creating them again from the configured development images.
 --refresh-containers recreates this instance's containers from the configured
@@ -495,7 +498,7 @@ ensure_seed_image() (
   else
     # Only these immutable toolchain inputs are needed for a fallback dev build.
     local remote_source
-    remote_source="$(release_ssh "$seed_host" 'mkdir -p "$HOME/.cache/cuteafd/builds/wip-dev-image"; mktemp -d "$HOME/.cache/cuteafd/builds/wip-dev-image/source.XXXXXXXX"')"
+    remote_source="$(release_ssh "$seed_host" "mkdir -p \"$(release_remote_cache_root)/builds/wip-dev-image\" && mktemp -d \"$(release_remote_cache_root)/builds/wip-dev-image/source.XXXXXXXX\"")"
     release_validate_path_setting remote_source "$remote_source"
     trap 'release_ssh "$seed_host" "rm -rf $remote_source" >/dev/null 2>&1 || true' EXIT
     tar -C "$staging_dir" -cf - docker/Dockerfile.dev docker/entrypoint.sh \
@@ -506,7 +509,8 @@ ensure_seed_image() (
       "$(printf '%q' "$source_revision")" "${CUTEAFD_RELEASE_DEV_IMAGE_SOURCE:-registry}" "$dev_image_run_id" <<'REMOTE'
 set -euo pipefail
 source_dir="$1"
-process_dir="$HOME/.cache/cuteafd/builds/wip-dev-image/processes"
+# Beside the staged source: <cache root>/builds/wip-dev-image/processes.
+process_dir="$(dirname "$source_dir")/processes"
 mkdir -p "$process_dir"
 process_file="$process_dir/$5.pid"
 cancel_file="$process_dir/$5.cancel"
@@ -541,9 +545,9 @@ dev_image_logs="$(mktemp -d "$dev_image_log_root/legs.XXXXXXXX")"
 dev_image_run_id="wip-dev-$(basename "$dev_image_logs")"
 cancel_local_dev_image() { :; }
 cancel_seed_dev_image() {
-  timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- "$dev_image_run_id" <<'CANCEL'
+  timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- "$dev_image_run_id" "$(release_remote_cache_root)" <<'CANCEL'
 set -euo pipefail
-process_dir="$HOME/.cache/cuteafd/builds/wip-dev-image/processes"
+process_dir="${2:?cache root}/builds/wip-dev-image/processes"
 mkdir -p "$process_dir"
 : >"$process_dir/$1.cancel"
 pid=""
@@ -718,48 +722,97 @@ bad_owner="$(find "$state_dir" -maxdepth 2 ! -user "$(id -u)" -print -quit)"
 if [[ ! -w "$state_dir" || -n "$bad_owner" ]]; then
   release_die "WIP path ${bad_owner:-$state_dir} is not owned/writable by host uid $(id -u); choose a fresh WIP instance with --recreate, or have the user run agent-sudo chown -R $(id -u):$(id -g) -- '${bad_owner:-$state_dir}' (no automatic chown or deletion)"
 fi
-check_remote_wip_root_ownership() {
-  local host
+# The remote half of --recreate and --refresh-containers runs on each Spark from
+# that host's own $HOME (uids differ between hosts). The root is WIP_ROOT when
+# given, else the source of the existing container's /wip mount, else the
+# canonical default <cache root>/builds/wip[-WIP_INSTANCE], the same default
+# ensure_remote_container creates. Only a root strictly under <cache root>/builds/
+# is checked or cleared; anything else is refused before a container or file is
+# touched. A container created before the PeerSwarm move may still mount
+# ~/.cache/cuteafd/builds/<root>. --recreate accepts that mounted root for cleanup
+# only (the new container then takes the canonical default); --refresh-containers
+# refuses it, because the payload it preserves would not be mounted again
+# (Council #36 Phase F removes the case). `check-recreate`/`check-refresh` print
+# the resolved root; `clear` takes it back explicitly, because the container that
+# named it is gone by then.
+wip_remote_root_script="$(cat <<'ROOT'
+set -euo pipefail
+action="$1" root="$2" instance="$3" container="$4" cache_root="$5"
+shift 5
+[[ "$instance" != __none__ ]] || instance=
+[[ "$cache_root" == /?* ]] || { echo "$(hostname): unresolved cache root '$cache_root'" >&2; exit 2; }
+source=explicit
+if [[ "$root" == __default__ ]]; then
+  source=mount
+  root="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
+  [[ -n "$root" ]] || { source=default; root="$cache_root/builds/wip${instance:+-$instance}"; }
+fi
+resolved="$(realpath -m -- "$root")"
+case "$resolved" in
+  "$(realpath -m -- "$cache_root/builds")"/?*) ;;
+  "$(realpath -m -- "$HOME/.cache/cuteafd/builds")"/?*)
+    if [[ "$action" == clear || ( "$action" == check-recreate && "$source" == mount ) ]]; then
+      echo "$(hostname): $root is a pre-PeerSwarm WIP root, accepted for cleanup only" >&2
+    else
+      echo "$(hostname): refusing WIP root $root: a pre-PeerSwarm root under ~/.cache/cuteafd is only retired by --recreate of the container that mounts it; new roots go under $cache_root/builds/" >&2
+      exit 2
+    fi ;;
+  *) echo "$(hostname): refusing WIP root $root: not under $cache_root/builds/" >&2; exit 2 ;;
+esac
+case "$action" in
+  check-recreate|check-refresh)
+    bad_owner=
+    [[ ! -e "$resolved" ]] || bad_owner="$(find "$resolved" -maxdepth 2 ! -user "$(id -u)" -print -quit)"
+    if [[ -e "$resolved" && ( ! -w "$resolved" || -n "$bad_owner" ) ]]; then
+      echo "WIP path ${bad_owner:-$resolved} is not owned/writable by host uid $(id -u); choose a fresh WIP instance with --recreate, or have the user run agent-sudo chown -R $(id -u):$(id -g) -- '${bad_owner:-$resolved}' (no automatic chown or deletion)" >&2
+      exit 2
+    fi
+    printf '%s\n' "$resolved" ;;
+  clear)
+    for part in "$@"; do
+      case "$part" in
+        build|output|slots|incoming|run|cache) rm -rf -- "${resolved:?}/$part" ;;
+        *) echo "$(hostname): refusing to clear WIP part $part" >&2; exit 2 ;;
+      esac
+    done ;;
+  *) echo "$(hostname): unknown WIP root action $action" >&2; exit 2 ;;
+esac
+ROOT
+)"
+declare -A wip_remote_roots=()
+wip_remote_root() { # ACTION HOST ROOT [PART...]
+  local action="$1" host="$2" root="$3"
+  shift 3
+  ssh -o BatchMode=yes "$host" bash -s -- "$action" "$root" "${WIP_INSTANCE:-__none__}" "$spark_container" \
+    "$(release_remote_cache_root)" "$@" <<<"$wip_remote_root_script"
+}
+check_remote_wip_root_ownership() { # recreate|refresh
+  local host root
   # Refuse before removing any container or payload, including remote uid-1001
   # trees. Legacy root slots stay available until an operator chooses a new root.
   ((recreate_remote == 0)) || for host in "${wip_container_hosts[@]}"; do
-    ssh -o BatchMode=yes "$host" bash -s -- "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" <<'CHECK_ROOT'
-set -euo pipefail
-root="$1"
-instance="$2"
-[[ "$instance" != __none__ ]] || instance=
-[[ "$root" != __default__ ]] || root="$HOME/.cache/cuteafd/builds/wip${instance:+-$instance}"
-bad_owner=
-[[ ! -e "$root" ]] || bad_owner="$(find "$root" -maxdepth 2 ! -user "$(id -u)" -print -quit)"
-if [[ -e "$root" && ( ! -w "$root" || -n "$bad_owner" ) ]]; then
-  echo "WIP path ${bad_owner:-$root} is not owned/writable by host uid $(id -u); choose a fresh WIP instance with --recreate, or have the user run agent-sudo chown -R $(id -u):$(id -g) -- '${bad_owner:-$root}' (no automatic chown or deletion)" >&2
-  exit 2
-fi
-CHECK_ROOT
+    root="$(wip_remote_root "check-$1" "$host" "${WIP_ROOT:-__default__}")" ||
+      release_die "$host: refusing to touch its WIP containers or root (see above)"
+    wip_remote_roots[$host]="$root"
   done
 }
 if ((recreate)); then
-  check_remote_wip_root_ownership
+  check_remote_wip_root_ownership recreate
   echo "== discarding persistent WIP containers and build caches =="
   remove_wip_containers
   # The frozen source and global stores survive. --recreate clears this
   # instance's build payloads even when its host-backed root was implicit.
-  for part in build output slots incoming run cache; do
+  wip_recreate_parts=(build output slots incoming run cache)
+  for part in "${wip_recreate_parts[@]}"; do
     ((recreate_local == 0)) || rm -rf "$state_dir/$part"
-    ((recreate_remote == 0)) || for host in "${wip_container_hosts[@]}"; do
-      ssh -o BatchMode=yes "$host" bash -s -- "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$part" <<'CLEAR_ROOT'
-set -euo pipefail
-root="$1"
-instance="$2"
-[[ "$instance" != __none__ ]] || instance=
-[[ "$root" != __default__ ]] || root="$HOME/.cache/cuteafd/builds/wip${instance:+-$instance}"
-rm -rf "$root/$3"
-CLEAR_ROOT
-    done
+  done
+  ((recreate_remote == 0)) || for host in "${wip_container_hosts[@]}"; do
+    wip_remote_root clear "$host" "${wip_remote_roots[$host]:?unchecked WIP root on $host}" "${wip_recreate_parts[@]}" ||
+      release_die "$host: clearing its WIP root failed"
   done
 fi
 if ((refresh_containers)); then
-  check_remote_wip_root_ownership
+  check_remote_wip_root_ownership refresh
   echo "== refreshing persistent WIP containers (preserving slots and build caches) =="
   remove_wip_containers
 fi
@@ -864,7 +917,7 @@ ensure_local_container() {
 ensure_remote_container() {
   local host="$1" cache_staging= cache_helper_dir
   {
-    if cache_staging="$(ssh -o BatchMode=yes "$host" 'printf "%s/.cache/cuteafd/kache-helper" "$HOME"')${WIP_INSTANCE:+-$WIP_INSTANCE}"; then
+    if cache_staging="$(release_remote_cache_path "$host" "kache-helper${WIP_INSTANCE:+-$WIP_INSTANCE}")"; then
       printf -v cache_helper_dir '%q' "$cache_staging/scripts/build"
       if ! ssh -o BatchMode=yes "$host" "mkdir -p $cache_helper_dir" ||
          ! scp -q "$repo_root/scripts/build/compiler-cache.sh" "$repo_root/scripts/build/assert-build-filesystem.py" "$repo_root/scripts/build/build-caches.sh" "$repo_root/scripts/build/build-cache-plan.py" "$host:$cache_staging/scripts/build/" ||
@@ -884,24 +937,25 @@ ensure_remote_container() {
     "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__unset__}")" \
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__unset__}")" \
     "$(printf '%q' "${cache_staging:-__unset__}")" "${WIP_INSTANCE:-__none__}" "${WIP_ROOT:-__none__}" \
-    "$(base64 -w0 "$repo_root/scripts/build/assert-build-filesystem.py")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${CUTEAFD_BUILD_CACHES:-on}" "$wip_toolchain_hash" <<'REMOTE'
+    "$(base64 -w0 "$repo_root/scripts/build/assert-build-filesystem.py")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${CUTEAFD_BUILD_CACHES:-on}" "$wip_toolchain_hash" \
+    "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
 container="$1"
 image="$2"
 instance="${7:-__none__}"
 [[ "$instance" != __none__ ]] || instance=
 root="${8:-__none__}"
-[[ "$root" != __none__ ]] || root="$HOME/Developer/cuteafd/peerswarm.state/caches/builds/wip${instance:+-$instance}"
-# The staged helpers have no checkout to resolve from: derive their canonical
-# cache root from the validated <cache root>/builds/<...> prefix so nested
-# custom WIP_ROOT paths (e.g. builds/configured/wip) never fragment caches.
-case "$root" in
-  "$HOME/.cache/cuteafd/builds/"*)
-    export CUTEAFD_CACHE_ROOT="$HOME/.cache/cuteafd" ;;
-  "$HOME/Developer/"*"/peerswarm.state/caches/builds/"*)
-    rel="${root#"$HOME/Developer/"}"
-    export CUTEAFD_CACHE_ROOT="$HOME/Developer/${rel%%/peerswarm.state/caches/builds/*}/peerswarm.state/caches" ;;
-  *) echo "WIP_ROOT outside host build root" >&2; exit 2 ;;
+# This host's canonical cache root, expanded from its own $HOME by the ssh login shell.
+cache_root="${13:?missing remote cache root}"
+[[ "$cache_root" == /?* ]] || { echo "unresolved remote cache root: $cache_root" >&2; exit 2; }
+[[ "$root" != __none__ ]] || root="$cache_root/builds/wip${instance:+-$instance}"
+# The staged helpers have no checkout to resolve from, so they get the cache root
+# explicitly. A new or reused WIP root lives strictly under <cache root>/builds/
+# (nested custom roots such as builds/configured/wip included); a pre-PeerSwarm
+# ~/.cache/cuteafd root is retired with --recreate or --refresh-containers.
+case "$(realpath -m -- "$root")" in
+  "$(realpath -m -- "$cache_root/builds")"/?*) export CUTEAFD_CACHE_ROOT="$cache_root" ;;
+  *) echo "WIP_ROOT $root is outside $cache_root/builds/ on $(hostname); new WIP roots go under the host's peerswarm.state/caches" >&2; exit 2 ;;
 esac
 printf '%s' "$9" | base64 -d | python3 - "$root"
 mkdir -p "$root"
@@ -1033,14 +1087,16 @@ fi
 wip_reuse_role() {
   local role="$1" host="$2" root="$3" key="$4" found builds
   [[ -n "$key" ]] || return 1
-  # Locally the shared builds root; on a Spark, the canonical builds directory holding its WIP roots.
+  # Locally the shared builds root; on a Spark, the canonical builds directory
+  # holding its WIP roots (ensure_remote_container admits no other root).
   if [[ -z "$host" ]]; then
     builds="$(cuteafd_cache_root)/builds"
   else
+    local rel
+    rel="$(release_remote_cache_rel)"
     case "$root" in
-      */peerswarm.state/caches/builds/*) builds="${root%/peerswarm.state/caches/builds/*}/peerswarm.state/caches/builds" ;;
-      */.cache/cuteafd/builds/*) builds="${root%/.cache/cuteafd/builds/*}/.cache/cuteafd/builds" ;;
-      *) builds="$(dirname "$root")" ;;
+      */"$rel"/builds/?*) builds="${root%/"$rel"/builds/*}/$rel/builds" ;;
+      *) return 1 ;;
     esac
   fi
   local -a find_cmd=(python3 - find --key "$key" --role "$role" --slot "$slot" --builds "$builds" --exclude-root "$root")
@@ -1151,10 +1207,12 @@ sync_local_source() {
 
 sync_seed_source() {
   local remote_staging
+  # Inside the seed's WIP root, as on raptor: the explicit WIP_ROOT, else the
+  # canonical default ensure_remote_container created on the seed.
   if [[ -n "${WIP_ROOT:-}" ]]; then
     remote_staging="$WIP_ROOT/source-staging"
   else
-    remote_staging="$(ssh -o BatchMode=yes "$seed_host" 'printf "%s/.cuteafd-wip-source-staging" "$HOME"')${WIP_INSTANCE:+-$WIP_INSTANCE}"
+    remote_staging="$(release_remote_cache_path "$seed_host" "builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}/source-staging")"
   fi
   local sync=rsync started=$SECONDS
   if [[ "$wip_seed_rdma" == 1 ]] && command -v rdmasync >/dev/null 2>&1 && ssh -o BatchMode=yes "$seed_host" 'command -v rdmasync >/dev/null'; then
@@ -1177,7 +1235,8 @@ sync_seed_source() {
 
 # Native/AOT outputs are cached by input key (build-wip-artifacts.sh). The
 # per-instance store is <root>/cache/native-store; the host-wide store is
-# ~/.cache/cuteafd/native-store/<arch>. Entries move between them as hardlinks
+# <cache root>/native-store/<arch> (on a Spark or seed, that host's canonical
+# root from release_remote_cache_root). Entries move between them as hardlinks
 # (same NVMe filesystem; immutable once published) and are verified against
 # their NATIVE_SHA256SUMS by the build before reuse.
 # native_store_sync HOST ROOT ARCH KEYFILE import|publish (HOST "" = local)
@@ -1185,7 +1244,8 @@ native_store_sync() {
   local host="$1" root="$2" arch="$3" output="$4" direction="$5"
   local script='
 set -euo pipefail
-root="$1"; arch="$2"; output="$3"; direction="$4"; cache_root="${5:-$HOME/.cache/cuteafd}"
+root="$1"; arch="$2"; output="$3"; direction="$4"; cache_root="${5:?missing cache root}"
+[[ "$cache_root" == /?* ]] || { echo "native cache: unresolved cache root $cache_root" >&2; exit 2; }
 [[ -s "$root/output/$output/.native-cache-key" ]] || exit 0
 read -r scope key <"$root/output/$output/.native-cache-key"
 [[ "$scope" =~ ^[a-z-]+-[0-9]+$ && "$key" =~ ^[0-9a-f]{64}$ ]] || exit 0
@@ -1215,7 +1275,7 @@ fi
   if [[ -z "$host" ]]; then
     bash -c "$script" native-store "$root" "$arch" "$output" "$direction" "$(cuteafd_cache_root)" || true
   else
-    ssh -o BatchMode=yes "$host" bash -s -- "$root" "$arch" "$output" "$direction" <<<"$script" || true
+    ssh -o BatchMode=yes "$host" bash -s -- "$root" "$arch" "$output" "$direction" "$(release_remote_cache_root)" <<<"$script" || true
   fi
 }
 
@@ -1245,14 +1305,15 @@ native_store_nest() {
   [[ "${CUTEAFD_WIP_NEST_NATIVE:-on}" == on ]] || return 0
   local script="$wip_nest_settle_script"'
 set -euo pipefail
-arch="$1"; root="$2"; output="$3"; direction="$4"; keep="$5"
+arch="$1"; root="$2"; output="$3"; direction="$4"; keep="$5"; cache_root="${6:?missing cache root}"
+[[ "$cache_root" == /?* ]] || { echo "native cache: unresolved cache root $cache_root" >&2; exit 2; }
 mountpoint -q /mnt/sparknest && command -v nest >/dev/null || exit 0
 [[ -s "$root/output/$output/.native-cache-key" ]] || exit 0
 read -r scope key <"$root/output/$output/.native-cache-key"
 [[ "$scope" =~ ^[a-z-]+-[0-9]+$ && "$key" =~ ^[0-9a-f]{64}$ ]] || exit 0
 nest_root="/mnt/sparknest/build-cache/wip-native/$arch/$scope"
 archive="$nest_root/$key.tar.zst"
-global_root="$HOME/.cache/cuteafd/native-store/$arch/$scope"
+global_root="$cache_root/native-store/$arch/$scope"
 global_entry="$global_root/$key"
 if [[ "$direction" == import ]]; then
   [[ -f "$archive" && ! -f "$global_entry/COMPLETE" && ! -f "$root/cache/native-store/$scope/$key/COMPLETE" ]] || exit 0
@@ -1282,7 +1343,7 @@ else
 fi
 '
   timeout --kill-after=10 900 ssh -o BatchMode=yes "$host" bash -s -- "$arch" "$root" "$output" "$direction" \
-    "${CUTEAFD_WIP_NEST_NATIVE_KEEP:-8}" <<<"$script" || true
+    "${CUTEAFD_WIP_NEST_NATIVE_KEEP:-8}" "$(release_remote_cache_root)" <<<"$script" || true
 }
 
 # native_store_has HOST ROOT OUTPUT: the per-instance store holds a complete entry

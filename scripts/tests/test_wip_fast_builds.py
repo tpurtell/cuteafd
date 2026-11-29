@@ -218,7 +218,8 @@ def test_native_store_moves_entries_between_instance_and_host_store(tmp_path):
     (entry / 'output').mkdir(parents=True)
     (entry / 'output/libcuteafd_native.so').write_bytes(b'native')
     (entry / 'COMPLETE').write_text(KEY)
-    command = helpers + f'''
+    # The local host store is this checkout's cache root (HOME is relocated, so ~/.cache/cuteafd).
+    command = f'source {str(ROOT / "scripts/lib/release-common.sh")!r}\n' + helpers + f'''
 native_store_sync "" {str(first)!r} x86_64 coordinator publish
 native_store_sync "" {str(second)!r} x86_64 coordinator import
 '''

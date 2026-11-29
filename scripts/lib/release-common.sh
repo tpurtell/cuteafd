@@ -399,10 +399,30 @@ release_configure_ssh_transport() {
   _release_ssh_transport_configured=1
 }
 
-# The canonical cache root on a Spark or build seed, single-quoted so that host's
-# shell expands it: the same <checkout>/peerswarm.state/caches layout as raptor's.
+# The canonical cache root on a Spark, build seed or maxq, relative to that host's
+# own $HOME: the same <checkout>/peerswarm.state/caches layout as raptor's
+# (scripts/lib/cuteafd_paths.py REMOTE_CACHE_ROOT is the Python twin). Every
+# remote default path derives from it; nothing new goes to ~/.cache/cuteafd.
+release_remote_cache_rel() {
+  printf '%s\n' 'Developer/cuteafd/peerswarm.state/caches'
+}
+
+# The same root as unexpanded shell text, so the remote shell expands $HOME: pass
+# it as an ssh argument or embed it in a remote command string, never expand it here.
 release_remote_cache_root() {
-  printf '%s\n' '$HOME/Developer/cuteafd/peerswarm.state/caches'
+  printf '%s\n' "\$HOME/$(release_remote_cache_rel)"
+}
+
+# release_remote_cache_path HOST [RELATIVE]: the canonical cache root, or a path
+# under it, as an absolute path resolved on HOST from HOST's own $HOME (uids and
+# homes differ between hosts). Fails closed when HOST cannot answer.
+release_remote_cache_path() {
+  local host="$1" relative="${2:-}" path
+  path="$(release_ssh "$host" "printf '%s\\n' \"$(release_remote_cache_root)${relative:+/$relative}\"")" ||
+    release_die "$host: cannot resolve the remote cache root"
+  [[ "$path" == /*"/$(release_remote_cache_rel)${relative:+/$relative}" ]] ||
+    release_die "$host: unexpected remote cache path: ${path:-<empty>}"
+  printf '%s\n' "$path"
 }
 
 release_ssh() {

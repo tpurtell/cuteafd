@@ -219,44 +219,50 @@ def test_wip_launchers_use_recorded_container_and_layout():
 @pytest.mark.parametrize("role,local,remote", [("coordinator", True, False), ("expert", False, True), ("both", True, True)])
 def test_wip_recreate_targets_only_resolved_instance_and_role(tmp_path, role, local, remote):
     text = (ROOT / "wip.sh").read_text()
-    gate = "recreate_local=1 recreate_remote=1" + text.split("recreate_local=1 recreate_remote=1", 1)[1].split("remove_wip_containers() {", 1)[0]
-    body = text.split("remove_wip_containers() {", 1)[1].split("\n}", 1)[0]
-    # The clearing loop: state on raptor and on every Spark, one part at a time.
-    clear = "for part in build output" + text.split("for part in build output", 1)[1].split("\n  done\nfi\n", 1)[0] + "\n  done\n"
+    section = "recreate_local=1 recreate_remote=1" + text.split("recreate_local=1 recreate_remote=1", 1)[1].split("preflight_existing_container_images() {", 1)[0]
     binary = tmp_path / "bin"
     binary.mkdir()
     log = tmp_path / "calls"
     state = tmp_path / "state"
-    for part in ["build", "output", "slots", "incoming", "run", "cache"]:
-        (state / part).mkdir(parents=True)
-    for name in ["docker", "ssh"]:
-        stub = binary / name
-        stub.write_text('#!/usr/bin/env bash\nprintf "%s %s\\n" "$(basename "$0")" "$*" >> "$LOG"\ncat >/dev/null 2>&1 || true\n')
-        stub.chmod(0o755)
-    script = f'''set -euo pipefail
+    # Each Spark runs the remote half from its own home: the canonical root is the
+    # implicit default; the pre-PeerSwarm tree beside it is never touched.
+    spark_home = tmp_path / "spark-home"
+    canonical = spark_home / "Developer/cuteafd/peerswarm.state/caches/builds/wip-own"
+    legacy = spark_home / ".cache/cuteafd/builds/wip-own"
+    for root in (state, canonical, legacy):
+        for part in ["build", "output", "slots", "incoming", "run", "cache"]:
+            (root / part).mkdir(parents=True)
+    (binary / "docker").write_text('#!/usr/bin/env bash\nprintf "docker %s\\n" "$*" >> "$LOG"\n[[ "$1" != inspect ]]\n')
+    (binary / "ssh").write_text('#!/usr/bin/env bash\nprintf "ssh %s\\n" "$*" >> "$LOG"\n'
+                                'while [[ "$1" == -o ]]; do shift 2; done\nshift\n'
+                                'export HOME="$SPARK_HOME"\nexec bash -c "$*"\n')
+    for name in ("docker", "ssh"):
+        (binary / name).chmod(0o755)
+    script = f"""set -euo pipefail
 source "{COMMON}"
 WIP_INSTANCE=own
+unset WIP_ROOT
 role={role}
+recreate=1
+refresh_containers=0
 state_dir="{state}"
 coordinator_container="$(release_wip_container coordinator)"
 spark_container="$(release_wip_container spark-expert)"
 wip_container_hosts=(rhea moa)
-{gate}
-remove_wip_containers() {{{body}
-}}
-remove_wip_containers
-{clear}
-'''
-    result = subprocess.run(["bash", "-c", script], env=dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}", LOG=str(log)),
+{section}
+"""
+    result = subprocess.run(["bash", "-c", script], env=dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}", LOG=str(log),
+                                                         SPARK_HOME=str(spark_home)),
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     calls = log.read_text().splitlines() if log.exists() else []
     assert ("docker rm -f cuteafd-coordinator-wip-own" in calls) == local
     assert "docker rm -f cuteafd-coordinator-wip" not in calls
     spark_calls = [c for c in calls if c.startswith("ssh ")]
-    assert any("cuteafd-spark-expert-wip-own" in c for c in spark_calls) == remote
-    assert any("CLEAR_ROOT" in c or " build" in c or "slots" in c for c in spark_calls) == remote
+    assert any("docker rm -f 'cuteafd-spark-expert-wip-own'" in c for c in spark_calls) == remote
     assert [(state / part).exists() for part in ["build", "output", "slots"]] == [not local] * 3
+    assert [(canonical / part).exists() for part in ["build", "output", "slots", "incoming", "run", "cache"]] == [not remote] * 6
+    assert all((legacy / part).exists() for part in ["build", "output", "slots", "incoming", "run", "cache"])
 
 
 @pytest.mark.parametrize("role,local,remote", [("coordinator", True, False), ("expert", False, True), ("both", True, True)])

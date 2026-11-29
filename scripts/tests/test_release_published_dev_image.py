@@ -221,7 +221,10 @@ def test_wip_missing_default_images_select_on_both_hosts(tmp_path, mode):
         assert any(call[0] == 'tag' and call[1] == IMAGE for call in host_calls)
         assert any(call[0] == 'build' for call in host_calls) == (mode == 'build')
         assert any(call[0] == 'pull' for call in host_calls) == (mode == 'registry')
-    assert not list((home/'.cache/cuteafd/builds/wip-dev-image').glob('source.*'))
+    # The fallback source staging lived in the seed's own canonical cache root and is gone.
+    staging_parent = home/'Developer/cuteafd/peerswarm.state/caches/builds/wip-dev-image'
+    assert staging_parent.is_dir() and not list(staging_parent.glob('source.*'))
+    assert not (home/'.cache').exists()
 
 
 @pytest.mark.parametrize('arch', ['amd64', 'arm64'])
@@ -245,7 +248,7 @@ def test_wip_cancel_stops_remote_session_that_survives_ssh_client(tmp_path):
     callback = 'cancel_seed_dev_image() {' + text.split('cancel_seed_dev_image() {', 1)[1].split('\nrelease_configure_ssh_transport', 1)[0]
     # A remote session is independent of the client's process group, as SSH is.
     # Ignore TERM so the callback must use its bounded process-group KILL path.
-    root = tmp_path/'home/.cache/cuteafd/builds/wip-dev-image/processes'
+    root = tmp_path/'home/Developer/cuteafd/peerswarm.state/caches/builds/wip-dev-image/processes'
     root.mkdir(parents=True)
     run_id = 'fixture-cancel'
     process = subprocess.Popen(['bash', '-c', 'trap "" TERM; sleep 60 & wait', run_id], start_new_session=True)
@@ -253,9 +256,11 @@ def test_wip_cancel_stops_remote_session_that_survives_ssh_client(tmp_path):
     bin_dir = tmp_path/'bin'
     bin_dir.mkdir()
     ssh = bin_dir/'ssh'
-    ssh.write_text('#!/bin/bash\nshift 3\nexec "$@"\n')
+    # As ssh does: the remote login shell parses the joined command (and expands $HOME).
+    ssh.write_text('#!/bin/bash\nshift 3\nexec bash -c "$*"\n')
     ssh.chmod(0o755)
-    script = 'set -euo pipefail\nrelease_ssh_opts=()\nseed_host=seed\ndev_image_run_id=' + run_id + '\n' + callback + '\ncancel_seed_dev_image\n'
+    script = ('set -euo pipefail\nsource ' + str(ROOT/'scripts/lib/release-common.sh') + '\nrelease_ssh_opts=()\nseed_host=seed\n'
+              'dev_image_run_id=' + run_id + '\n' + callback + '\ncancel_seed_dev_image\n')
     try:
         result = subprocess.run(['bash', '-c', script], env=dict(os.environ, HOME=str(tmp_path/'home'), PATH=str(bin_dir)+':'+os.environ['PATH']), capture_output=True, text=True, timeout=12)
         assert result.returncode == 0, result.stderr

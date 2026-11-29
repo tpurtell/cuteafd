@@ -9,6 +9,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "scripts/build/build-cache-plan.py"
+# A Spark's canonical cache root under its own home (release_remote_cache_rel).
+REMOTE_CACHES = "Developer/cuteafd/peerswarm.state/caches"
+# wip.sh's ensure_remote_container heredoc, run on the Spark.
+REMOTE_WIP_START = '"$(release_remote_cache_root)" <<\'REMOTE\'\n'
 
 
 def fixture(tmp_path, kind="ext4", device="nvme0n1p2"):
@@ -158,11 +162,11 @@ def test_docker_mounts_reach_each_entrypoint(tmp_path, entry, enabled):
             body = text[text.index('ensure_local_container() {'):text.index('\nensure_remote_container()')]
             prefix += body + '\nensure_local_container\n'
         elif entry == "remote-wip":
-            body = text.split('"$wip_toolchain_hash" <<\'REMOTE\'\n', 1)[1].split('\nREMOTE', 1)[0]
+            body = text.split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
             # Execute the real remote heredoc with the staged helper and host-native identity.
             args = ['container', 'image', '1', '__unset__', '__unset__', str(ROOT), '__none__', '__none__',
                     __import__('base64').b64encode((ROOT/'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
-                    '1', 'on' if enabled else 'off', 'abcd']
+                    '1', 'on' if enabled else 'off', 'abcd', str(Path(env["HOME"]) / REMOTE_CACHES)]
             result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
         else:
             body = text.split('build_spark_release_leg() {', 1)[1].split("<<'REMOTE'\n", 1)[1].split('\nREMOTE', 1)[0]
@@ -204,37 +208,31 @@ def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
     staged = re.findall(r'"\$repo_root/(scripts/[^"]+)"', staging_code)
     assert "scripts/build/build-cache-plan.py" in staged and "scripts/lib/cuteafd_paths.py" in staged
     home = Path(env["HOME"])
-    helper = home / ".cache/cuteafd/kache-helper"
+    caches = home / REMOTE_CACHES
+    helper = caches / "kache-helper"
     for relative in staged:
         (helper / relative).parent.mkdir(parents=True, exist_ok=True)
         (helper / relative).write_bytes((ROOT / relative).read_bytes())
-    body = text.split('"$wip_toolchain_hash" <<\'REMOTE\'\n', 1)[1].split('\nREMOTE', 1)[0]
+    body = text.split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
     args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', '__none__',
             __import__('base64').b64encode((ROOT / 'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
-            '1', 'on' if enabled else 'off', 'abcd']
+            '1', 'on' if enabled else 'off', 'abcd', str(caches)]
     result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
     argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())
                 if tokens[0] == 'run')
-    caches = home / "Developer/cuteafd/peerswarm.state/caches"
     sources = [dict(part.split("=", 1) for part in value.split(",") if "=" in part)["src"]
                for value in pairs(argv, '--mount')]
     sources += [value.split(":", 1)[0] for value in pairs(argv, '-v') if value.endswith(":/wip")]
     assert sources and all(Path(source).is_relative_to(caches) for source in sources), sources
     assert bool([source for source in sources if "/cargo-home/" in source]) == enabled
-    assert sorted(path.name for path in (home / ".cache/cuteafd").iterdir()) == ["kache-helper"]
+    assert not (home / ".cache/cuteafd").exists()
 
 
-@pytest.mark.parametrize(
-    ("rel_root", "rel_caches"),
-    [
-        ("Developer/cuteafd/peerswarm.state/caches/builds/configured/wip", "Developer/cuteafd/peerswarm.state/caches"),
-        (".cache/cuteafd/builds/configured/wip", ".cache/cuteafd"),
-    ],
-)
-def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_path, rel_root, rel_caches):
+def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_path):
     """Nested custom WIP_ROOT paths (e.g. builds/configured/wip) must resolve
     CUTEAFD_CACHE_ROOT to the canonical cache root, never .../builds."""
+    rel_root, rel_caches = f"{REMOTE_CACHES}/builds/configured/wip", REMOTE_CACHES
     env = fixture(tmp_path)
     env["CUTEAFD_BUILD_CACHES"] = "on"
     env["HF_HOME"] = str(tmp_path / "hf")
@@ -242,16 +240,16 @@ def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_pat
     staging_code = text.split('ensure_remote_container() {', 1)[1].split('\n  ssh -o BatchMode=yes "$host" bash -s', 1)[0]
     staged = re.findall(r'"\$repo_root/(scripts/[^"]+)"', staging_code)
     home = Path(env["HOME"])
-    helper = home / ".cache/cuteafd/kache-helper"
+    helper = home / REMOTE_CACHES / "kache-helper"
     for relative in staged:
         (helper / relative).parent.mkdir(parents=True, exist_ok=True)
         (helper / relative).write_bytes((ROOT / relative).read_bytes())
     wip_root = home / rel_root
     caches = home / rel_caches
-    body = text.split('"$wip_toolchain_hash" <<\'REMOTE\'\n', 1)[1].split('\nREMOTE', 1)[0]
+    body = text.split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
     args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', str(wip_root),
             __import__('base64').b64encode((ROOT / 'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
-            '1', 'on', 'abcd']
+            '1', 'on', 'abcd', str(caches)]
     result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
     argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())
@@ -273,8 +271,9 @@ def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_pat
     [
         ("/home/agent/Developer/cuteafd/peerswarm.state/caches/builds/configured/wip",
          "/home/agent/Developer/cuteafd/peerswarm.state/caches/builds"),
-        ("/home/agent/.cache/cuteafd/builds/configured/wip",
-         "/home/agent/.cache/cuteafd/builds"),
+        # wip.sh admits no other remote root, so nothing else is searched for reuse.
+        ("/home/agent/.cache/cuteafd/builds/configured/wip", None),
+        ("/home/agent/elsewhere/wip", None),
     ],
 )
 def test_wip_reuse_role_remote_nested_wip_root_uses_canonical_builds_root(tmp_path, remote_root, expected_builds):
@@ -288,12 +287,15 @@ def test_wip_reuse_role_remote_nested_wip_root_uses_canonical_builds_root(tmp_pa
     text = (ROOT / "wip.sh").read_text()
     fn = text[text.index('wip_reuse_role() {'):text.index('\necho "== ensuring persistent WIP development containers =="')]
     script = (
-        f"set -u\nrepo_root={ROOT}\nslot=test-slot\nwip_generation=1\n"
+        f"set -u\nsource {ROOT}/scripts/lib/release-common.sh\nrepo_root={ROOT}\nslot=test-slot\nwip_generation=1\n"
         f"{fn}\n"
         f"wip_reuse_role spark-expert ostrich {remote_root} deadbeef || true\n"
     )
     result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
+    if expected_builds is None:
+        assert not ssh_log.exists()
+        return
     logged = ssh_log.read_text()
     assert f"--builds {expected_builds}" in logged, logged
 
