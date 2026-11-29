@@ -49,10 +49,19 @@ fn tensor_roles_follow_the_reference_contract() {
         assert!(weights::core_contract(crate::plan::format::split_stem(name).0).is_none(), "{name}");
     }
     for name in ["model.layers.1.self_attn.linear_q_up_proj.weight", "model.layers.1.self_attn.linear_o_group_proj",
-        "model.layers.7.self_attn.kv_a_proj_with_mqa.weight", "model.mtp.feature_projection.weight",
-        "model.mtp.2.block_sparse_moe.shared_experts.w2.weight"] {
+        "model.layers.7.self_attn.kv_a_proj_with_mqa.weight", "model.layers.1.block_sparse_moe.shared_experts.w2.weight"] {
         assert!(weights::fp8_role(name).supported, "{name}");
     }
+    // The dSpark drafter core stays native in fp8-compact: never derived, refused if named.
+    for name in ["model.mtp.feature_projection.weight", "model.mtp.2.block_sparse_moe.shared_experts.w2.weight",
+        "model.mtp.0.self_attn.linear_o_group_proj"] {
+        assert!(ERNIE55_FLASH.fp8_native_tensor(&serde_json::Value::Null, name), "{name}");
+        assert!(!weights::fp8_role(name).supported, "{name}");
+    }
+    for stem in ["model.mtp.feature_projection", "model.mtp.0.self_attn.linear_o_group_proj.groups.7"] {
+        assert!(weights::core_contract(stem).is_some(), "{stem} is compact-view core");
+    }
+    assert!(!ERNIE55_FLASH.fp8_native_tensor(&serde_json::Value::Null, "model.layers.1.self_attn.linear_q_up_proj.weight"));
     assert_eq!(weights::fp8_role("model.layers.7.self_attn.kv_a_proj_with_mqa.weight").stored_shape([576, 4096]).unwrap(), [640, 4096]);
     use weights::Share;
     assert_eq!(weights::share(&cfg, "model.layers.14.self_attn.kv_b_proj.weight", 2), Share::Owner(1));
@@ -114,9 +123,32 @@ fn installed_ernie55_views_classify_every_tensor() {
         // The MC manifest's 3,412 compact core members are 853 EXL3 projections
         // (o-groups split 8 ways); the original lists 573 native matrices.
         if view.compact() { assert_eq!(model.core.len(), 853, "{view}"); }
+        // fp8-compact converts the target's 539 original core matrices; the 34
+        // dSpark drafter core matrices stay at checkpoint precision.
         let converted = checkpoint.view.as_ref().unwrap().fp8_tensors().iter()
             .filter(|name| checkpoint.converts_to_fp8(name)).count();
-        assert_eq!(converted, if view == CoreView::Fp8Compact { 573 } else { 0 }, "{view}");
+        assert_eq!(converted, if view == CoreView::Fp8Compact { 539 } else { 0 }, "{view}");
+        let drafter = ["model.mtp.feature_projection.weight", "model.mtp.0.self_attn.linear_q_up_proj.weight",
+            "model.mtp.1.self_attn.linear_o_group_proj", "model.mtp.2.block_sparse_moe.shared_experts.w2.weight"];
+        for name in drafter {
+            assert!(!checkpoint.converts_to_fp8(name), "{view} {name}");
+            let stem = crate::plan::format::split_stem(name).0;
+            if view.compact() {
+                // The stored compact views keep their own drafter trellis core.
+                let bits = if view == CoreView::K8Compact { 8 } else { 6 };
+                let exl3 = stem.strip_suffix(".linear_o_group_proj")
+                    .map_or_else(|| stem.to_owned(), |a| format!("{a}.linear_o_group_proj.groups.0"));
+                assert_eq!(model.core.get(&exl3).map(|p| p.bits), Some(bits), "{view} {name}");
+            } else {
+                // original and fp8-compact read the same native BF16 drafter tensor.
+                assert_eq!(checkpoint.header(name).unwrap().dtype, cuteafd_core::DType::Bf16, "{view} {name}");
+            }
+        }
+        if view.compact() {
+            assert_eq!(model.core.keys().filter(|stem| stem.starts_with("model.mtp.")).count(), 55, "{view}");
+        }
+        let target = "model.layers.1.self_attn.linear_q_up_proj.weight";
+        assert_eq!(checkpoint.converts_to_fp8(target), view == CoreView::Fp8Compact, "{view}");
         assert_eq!(model.expert_bits, 4);
         assert_eq!(model.experts.target.len(), 42);
         assert_eq!(model.experts.draft.len(), 3);

@@ -491,10 +491,11 @@ describes `wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC` and lays out its
 memory, but no serve command or launcher path exists yet, so `./run.sh` refuses it.
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense core:
 the stored BF16, K8 and K6 trellis cores, or `fp8-compact` converted at load from
-exactly the original `core_tensors` (block-128 E4M3, `kv_a_proj_with_mqa` padded
-576 to 640; the bundled dSpark drafter's dense core follows the view like the
-target's). `kv_b_proj`, embeddings, `lm_head`, routers, indexers, mHC, VHA U/V and
-every vector stay native BF16/F32 in all four views. Routed experts are EXL3 K4
+the target's original `core_tensors` (block-128 E4M3, `kv_a_proj_with_mqa` padded
+576 to 640). The bundled dSpark drafter's dense core keeps checkpoint precision in
+`fp8-compact` (BF16, as Hy4-flash keeps DFly2) and its stored K8/K6 trellis in the
+compact views. `kv_b_proj`, embeddings, `lm_head`, routers, indexers, mHC, VHA U/V
+and every vector stay native BF16/F32 in all four views. Routed experts are EXL3 K4
 MUL1 (`ernie55f`, 2048 latent x 2048 intermediate, top-10 of 512, SiTU 4/25).
 
 Layouts: 2 RTX with every routed layer TP2-split on the pair (0 Sparks), or 1 RTX

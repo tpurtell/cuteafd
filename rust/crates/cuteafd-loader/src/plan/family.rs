@@ -170,6 +170,13 @@ pub trait Family: Sync {
     /// The native MTP non-routed core has a qualified FP8 executor under MC
     /// selection. Experts never enter core_tensors; this is not a global mode.
     fn fp8_mtp_core_qualified(&self) -> bool { false }
+    /// Whether a derived FP8 view keeps the original core tensor `name` at source
+    /// precision: an unqualified native MTP stage (`fp8_native_mtp_layers`), or a
+    /// family's own bundled drafter core.
+    fn fp8_native_tensor(&self, config: &serde_json::Value, name: &str) -> bool {
+        !self.fp8_mtp_core_qualified() && self.fp8_native_mtp_layers(config).is_some_and(|(prefix, layers)|
+            super::names::indexed(name, prefix).is_some_and(|(layer, _)| layers.contains(&layer)))
+    }
     /// Header-only routed storage evidence needed before opening a role. Names
     /// and formats remain family facts; the shared view owns the header pass.
     fn eager_expert_header(&self, _name: &str) -> bool { false }

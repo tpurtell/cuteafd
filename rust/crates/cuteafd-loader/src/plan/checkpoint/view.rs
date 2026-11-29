@@ -83,12 +83,9 @@ impl CheckpointView {
             let metadata = super::Checkpoint { view: None, snapshot: snapshot.into(),
                 config: config.clone(), quantize_config: None, weight_map: BTreeMap::new(),
                 tensors: Vec::new(), missing_shards: Vec::new(), shard_bytes: 0 };
-            let native_mtp = crate::plan::family::detect(&metadata)
-                .filter(|family| !family.fp8_mtp_core_qualified())
-                .and_then(|family| family.fp8_native_mtp_layers(&config));
+            let family = crate::plan::family::detect(&metadata);
             variant.context("fp8-compact requires MC original core_tensors")?.core_tensors.iter()
-                .filter(|name| !native_mtp.as_ref().is_some_and(|(prefix, layers)|
-                    crate::plan::names::indexed(name, prefix).is_some_and(|(layer, _)| layers.contains(&layer))))
+                .filter(|name| !family.is_some_and(|family| family.fp8_native_tensor(&config, name)))
                 .cloned().collect()
         } else { Vec::new() };
         let mut hash = Sha256::new();

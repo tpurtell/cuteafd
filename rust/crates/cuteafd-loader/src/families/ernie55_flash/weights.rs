@@ -214,11 +214,12 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
     })
 }
 
-/// Block-FP8 roles of runtime-derived `fp8-compact`: exactly the MC original
-/// `core_tensors` (the compact views' EXL3 set, drafter included) convert;
-/// every other tensor is refused so a manifest naming one fails closed.
+/// Block-FP8 roles of runtime-derived `fp8-compact`: the target's MC original
+/// `core_tensors` convert; the dSpark drafter and every other tensor are
+/// refused so a view naming one fails closed.
 pub fn fp8_role(name: &str) -> Fp8Role {
     let stem = name.strip_suffix(".weight").unwrap_or(name);
+    if stem.starts_with(MTP_PREFIX) { return Fp8Role::exact("ERNIE dSpark drafter (native in fp8-compact)", false); }
     let (_, tail) = block_tail(stem);
     if tail == "self_attn.linear_o_group_proj" { return Fp8Role::exact("ERNIE o-group projection", true); }
     if tail == "self_attn.kv_a_proj_with_mqa" { return Fp8Role::padded("ERNIE kv_a_proj_with_mqa", true, 128); }

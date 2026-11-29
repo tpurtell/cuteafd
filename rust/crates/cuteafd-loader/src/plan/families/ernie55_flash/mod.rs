@@ -160,6 +160,12 @@ impl Family for Ernie55Flash {
             "ERNIE 5.5 Flash decode programs are planned for 64 verify rows (E2)")
     }
     fn eager_native_core_headers(&self) -> bool { true }
+    /// The bundled dSpark drafter's dense core (every `model.mtp.*` core tensor,
+    /// `feature_projection` included) stays at checkpoint precision in
+    /// fp8-compact, as Hy4-flash keeps DFly2: no FP8 drafter executor is qualified.
+    fn fp8_native_tensor(&self, _config: &serde_json::Value, name: &str) -> bool {
+        name.starts_with(weights::MTP_PREFIX)
+    }
     fn eager_expert_header(&self, name: &str) -> bool {
         let Some((_, tail)) = indexed(name, "model.layers.") else { return false };
         matches!(tail.strip_prefix("block_sparse_moe.experts.0."), Some("w1.trellis" | "w1.mul1"))
