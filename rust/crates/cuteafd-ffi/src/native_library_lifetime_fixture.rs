@@ -46,7 +46,7 @@ impl Fixture {
         let allowed_roots = cuteafd_core::paths::allowed_build_roots();
         anyhow::ensure!(
             !allowed_roots.is_empty(),
-            "no existing CuteAFD builds root found (expected {} or ~/.cache/cuteafd/builds)",
+            "no existing safe CuteAFD builds root found (expected {} or ~/.cache/cuteafd/builds)",
             cuteafd_core::paths::builds_root()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unset>".to_string())
@@ -63,23 +63,28 @@ impl Fixture {
         };
         anyhow::ensure!(
             root.is_absolute()
-                && under_allowed(&root)
                 && !root
                     .components()
                     .any(|part| part == std::path::Component::ParentDir),
-            "fixture directory must be under {}",
+            "fixture directory must be an absolute path without '..' under {}",
             allowed_list()
         );
         let existing = root
             .ancestors()
             .find(|path| path.exists())
             .context("fixture directory has no existing parent")?;
+        let existing_canonical = existing.canonicalize()?;
+        cuteafd_core::paths::assert_safe_build_filesystem(&existing_canonical)
+            .map_err(|reason| anyhow::anyhow!("unsafe fixture build filesystem: {reason}"))?;
         anyhow::ensure!(
-            under_allowed(&existing.canonicalize()?),
-            "fixture directory's existing parent escapes NVMe build root"
+            under_allowed(&existing_canonical),
+            "fixture directory must be under {}",
+            allowed_list()
         );
         fs::create_dir_all(&root)?;
         let root = root.canonicalize()?;
+        cuteafd_core::paths::assert_safe_build_filesystem(&root)
+            .map_err(|reason| anyhow::anyhow!("unsafe fixture build filesystem: {reason}"))?;
         anyhow::ensure!(
             under_allowed(&root),
             "fixture directory escapes NVMe build root"
@@ -456,13 +461,34 @@ mod device_free_tests {
         let fixture = Fixture::build_in(temp.path())?;
         assert!(fixture.module_path().is_file());
 
+        // Symlinked build-root aliases whose canonical ancestor is inside the approved root pass.
+        let alias_holder = tempfile::tempdir_in("/tmp")?;
+        let symlink = alias_holder.path().join("builds-alias");
+        std::os::unix::fs::symlink(temp.path(), &symlink)?;
+        let aliased = Fixture::build_in(&symlink.join("nested-via-symlink"))?;
+        assert!(aliased.module_path().is_file());
+
         let outside = tempfile::tempdir_in("/tmp")?;
         let error = Fixture::build_in(outside.path()).err().context("outside /tmp must be refused")?;
         assert!(error.to_string().contains("fixture directory must be under"), "{error:#}");
 
+        // A symlink inside the approved root that escapes outside must still be refused.
+        let escape_link = temp.path().join("escape-link");
+        std::os::unix::fs::symlink(outside.path(), &escape_link)?;
+        let error = Fixture::build_in(&escape_link.join("nested")).err().context("escaping symlink must be refused")?;
+        assert!(error.to_string().contains("fixture directory must be under"), "{error:#}");
+
         let escape = builds.join("../escape-fixture");
         let error = Fixture::build_in(&escape).err().context("parent dir traversal must be refused")?;
-        assert!(error.to_string().contains("fixture directory must be under"), "{error:#}");
+        assert!(error.to_string().contains("without '..'"), "{error:#}");
+
+        let scratch = std::path::Path::new("/mnt/scratch/fixture-must-fail");
+        let error = Fixture::build_in(scratch).err().context("/mnt/scratch must be refused")?;
+        assert!(
+            error.to_string().contains("unsafe fixture build filesystem")
+                || error.to_string().contains("fixture directory must be under"),
+            "{error:#}"
+        );
         Ok(())
     }
 

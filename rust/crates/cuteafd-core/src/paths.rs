@@ -45,13 +45,9 @@ pub fn swarm_root_from(start: &Path, peerswarm_root: Option<&OsStr>, home: Optio
         }
     }
     let current = resolve_existing(start);
-    let home_resolved = home.map(resolve_existing);
     let candidates: Vec<PathBuf> = current
         .ancestors()
-        .filter(|probe| {
-            home_resolved.as_ref().map_or(true, |h| probe.starts_with(h))
-                && probe.join("peerswarm.toml").is_file()
-        })
+        .filter(|probe| probe.join("peerswarm.toml").is_file())
         .map(Path::to_path_buf)
         .collect();
     if candidates.is_empty() {
@@ -103,24 +99,109 @@ pub fn builds_root() -> Option<PathBuf> {
     builds_root_with(Path::new(env!("CARGO_MANIFEST_DIR")), |key| std::env::var_os(key))
 }
 
+const UNSAFE_BUILD_FSTYPES: &[&str] = &["ntfs", "ntfs3", "fuseblk", "fuse.ntfs", "fuse.ntfs-3g"];
+
+fn unescape_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let octal = &raw[i + 1..i + 4];
+            if octal.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                if let Ok(value) = u8::from_str_radix(octal, 8) {
+                    out.push(value as char);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Pure-Rust mountinfo validator matching `scripts/build/assert-build-filesystem.py`:
+/// rejects `/mnt/scratch`, NTFS/fuseblk mounts (including bind mounts), read-only
+/// mounts, and fails closed if no mount entry covers `canonical`.
+pub fn assert_safe_build_filesystem_with(canonical: &Path, mountinfo: &str) -> Result<(), String> {
+    if canonical == Path::new("/mnt/scratch") || canonical.starts_with("/mnt/scratch") {
+        return Err(format!("build path is on prohibited /mnt/scratch: {}", canonical.display()));
+    }
+    let mut best: Option<(usize, String, bool)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue; };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 6 || right_fields.is_empty() {
+            continue;
+        }
+        let mount_point = PathBuf::from(unescape_mount_path(left_fields[4]));
+        if !canonical.starts_with(&mount_point) {
+            continue;
+        }
+        let depth = mount_point.components().count();
+        let fstype = right_fields[0].to_ascii_lowercase();
+        let mount_ro = left_fields[5].split(',').any(|opt| opt == "ro");
+        let super_ro = right_fields
+            .get(2)
+            .is_some_and(|opts| opts.split(',').any(|opt| opt == "ro"));
+        if best.as_ref().map_or(true, |(best_depth, _, _)| depth >= *best_depth) {
+            best = Some((depth, fstype, mount_ro || super_ro));
+        }
+    }
+    let Some((_, fstype, readonly)) = best else {
+        return Err(format!("cannot determine filesystem for {}", canonical.display()));
+    };
+    if UNSAFE_BUILD_FSTYPES.contains(&fstype.as_str()) || fstype.contains("ntfs") {
+        return Err(format!(
+            "build path {} uses prohibited filesystem {fstype} (possibly a bind mount)",
+            canonical.display()
+        ));
+    }
+    if readonly {
+        return Err(format!("build path {} is on a read-only filesystem", canonical.display()));
+    }
+    Ok(())
+}
+
+/// Verify `path` (or its nearest existing canonical ancestor) lies on an approved
+/// writable non-NTFS build filesystem, never `/mnt/scratch`.
+pub fn assert_safe_build_filesystem(path: &Path) -> Result<(), String> {
+    if path == Path::new("/mnt/scratch") || path.starts_with("/mnt/scratch") {
+        return Err(format!("build path is on prohibited /mnt/scratch: {}", path.display()));
+    }
+    let existing = path
+        .ancestors()
+        .find(|probe| probe.exists())
+        .ok_or_else(|| format!("cannot locate filesystem for {}", path.display()))?;
+    let canonical = std::fs::canonicalize(existing)
+        .map_err(|error| format!("cannot resolve {}: {error}", existing.display()))?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|error| format!("cannot read /proc/self/mountinfo: {error}"))?;
+    assert_safe_build_filesystem_with(&canonical, &mountinfo)
+}
+
 /// Existing canonicalized build roots allowed to hold NVMe test fixtures:
 /// the resolved canonical `builds_root()` (e.g. `peerswarm.state/caches/builds`
 /// or explicit `CUTEAFD_BUILD_ROOT` / `CUTEAFD_CACHE_ROOT/builds`), plus the
-/// legacy `$HOME/.cache/cuteafd/builds` root when present.
+/// legacy `$HOME/.cache/cuteafd/builds` root when present. Any root failing
+/// `assert_safe_build_filesystem` (e.g. `/mnt/scratch`, NTFS, read-only) is excluded.
 pub fn allowed_build_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let mut push_if_exists = |candidate: PathBuf| {
+    let mut push_if_safe = |candidate: PathBuf| {
         if let Ok(canonical) = std::fs::canonicalize(&candidate) {
-            if !roots.contains(&canonical) {
+            if assert_safe_build_filesystem(&canonical).is_ok() && !roots.contains(&canonical) {
                 roots.push(canonical);
             }
         }
     };
     if let Some(canonical_builds) = builds_root() {
-        push_if_exists(canonical_builds);
+        push_if_safe(canonical_builds);
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        push_if_exists(PathBuf::from(home).join(".cache/cuteafd/builds"));
+        push_if_safe(PathBuf::from(home).join(".cache/cuteafd/builds"));
     }
     roots
 }
@@ -153,7 +234,8 @@ mod tests {
     impl TestDir {
         fn new(label: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
+            // Use /tmp (never $TMPDIR, which under cpu-gate sits inside the checkout's peerswarm.state).
+            let dir = Path::new("/tmp").join(format!(
                 "cuteafd-paths-{label}-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -238,5 +320,48 @@ mod tests {
             builds_root_with(&repo, env_from(&[("HOME", other_str)])).unwrap(),
             other_home.canonicalize().unwrap().join(".cache/cuteafd/builds")
         );
+    }
+
+    #[test]
+    fn inner_worktree_under_relocated_home_does_not_override_outer_swarm_owner() {
+        // Matches scripts/lib/cuteafd_paths.py: resolve outer swarm owner BEFORE checking HOME.
+        // When HOME contains the inner task worktree but excludes its outer repo, the outer
+        // owner is outside HOME, so cache_root must fall back to $HOME/.cache/cuteafd.
+        let tmp = TestDir::new("outer-owner");
+        let outer = tmp.path().join("outer");
+        let relocated_home = outer.join("peerswarm.state/peers/agy");
+        let nested = relocated_home.join("tasks/demo");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(outer.join("peerswarm.toml"), "[swarm]\n").unwrap();
+        std::fs::write(nested.join("peerswarm.toml"), "[swarm]\n").unwrap();
+
+        let home_str = relocated_home.to_str().unwrap();
+        assert_eq!(
+            swarm_root_from(&nested, None, Some(&relocated_home)).unwrap(),
+            outer.canonicalize().unwrap()
+        );
+        assert_eq!(
+            cache_root_with(&nested, env_from(&[("HOME", home_str)])).unwrap(),
+            relocated_home.canonicalize().unwrap().join(".cache/cuteafd")
+        );
+    }
+
+    #[test]
+    fn build_filesystem_guard_rejects_scratch_ntfs_readonly_and_unknown_mounts() {
+        let mountinfo = "\
+45 1 0:35 / / rw,noatime shared:1 - btrfs /dev/nvme1n1p2 rw,ssd
+221 45 0:48 /developer /home/tj/Developer rw,noatime shared:185 - btrfs /dev/nvme0n1p1 rw,ssd
+276 45 8:2 / /mnt/scratch rw,relatime shared:241 - ext4 /dev/sda2 rw
+277 45 8:3 / /mnt/win rw,relatime shared:242 - fuseblk /dev/sdb1 rw
+278 45 8:4 / /mnt/win3 rw,relatime shared:243 - ntfs3 /dev/sdb2 rw
+279 45 8:5 / /mnt/ro rw,relatime shared:244 - ext4 /dev/sdc1 ro
+";
+        assert!(assert_safe_build_filesystem_with(Path::new("/home/tj/Developer/cuteafd/peerswarm.state/caches/builds"), mountinfo).is_ok());
+        assert!(assert_safe_build_filesystem_with(Path::new("/mnt/scratch"), mountinfo).unwrap_err().contains("/mnt/scratch"));
+        assert!(assert_safe_build_filesystem_with(Path::new("/mnt/scratch/sub/builds"), mountinfo).unwrap_err().contains("/mnt/scratch"));
+        assert!(assert_safe_build_filesystem_with(Path::new("/mnt/win/builds"), mountinfo).unwrap_err().contains("fuseblk"));
+        assert!(assert_safe_build_filesystem_with(Path::new("/mnt/win3/builds"), mountinfo).unwrap_err().contains("ntfs3"));
+        assert!(assert_safe_build_filesystem_with(Path::new("/mnt/ro/builds"), mountinfo).unwrap_err().contains("read-only"));
+        assert!(assert_safe_build_filesystem_with(Path::new("/unmatched/path"), "").unwrap_err().contains("cannot determine filesystem"));
     }
 }

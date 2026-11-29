@@ -717,6 +717,7 @@ def test_v4_live_planners_are_explicit_full_tier_requirements():
 def test_full_exclusions_require_exact_compiled_test_ids(tmp_path, monkeypatch, code, text, error):
     (tmp_path / 'logs').mkdir()
     monkeypatch.setattr(gate, 'FULL_TESTS', ('kept::test',))
+    monkeypatch.setattr(gate, 'MERGE_INSTALLED_PLANNERS', ('kept::test',))
     def run_logged(cmd, path, env, cwd, timeout):
         assert '--list' in cmd and '--format' in cmd
         assert 'build-slot.sh' not in ' '.join(cmd)
@@ -729,6 +730,12 @@ def test_full_exclusions_require_exact_compiled_test_ids(tmp_path, monkeypatch, 
     else:
         assert 'error' not in result
     assert result['missing_full_tests'] == ([] if 'kept::test: test' in text else ['kept::test'])
+    # Dead MERGE_INSTALLED_PLANNERS ids are rejected too.
+    if not error:
+        monkeypatch.setattr(gate, 'MERGE_INSTALLED_PLANNERS', ('removed::installed',))
+        dead = gate.validate_full_test_ids(ROOT, tmp_path, ARGS, {})
+        assert 'MERGE_INSTALLED_PLANNERS ids match zero tests: removed::installed' in dead['error']
+        assert dead['missing_merge_installed_planners'] == ['removed::installed']
 
 
 @pytest.mark.parametrize('full', [False, True])

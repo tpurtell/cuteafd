@@ -764,15 +764,21 @@ def validate_full_test_ids(source, root, args, env):
                                 '--lib', '--bins', '--tests', '--', '--list', '--format', 'terse'], path, env, source / 'rust', args.cargo_timeout)
     names = {line.removesuffix(': test') for line in path.read_text(errors='replace').splitlines()
              if line.endswith(': test')}
-    missing = sorted(set(FULL_TESTS) - names)
+    missing_full = sorted(set(FULL_TESTS) - names)
+    missing_merge = sorted(set(MERGE_INSTALLED_PLANNERS) - names)
     result = dict(inventory_exit=code, inventory_s=round(seconds), inventory_log=str(path),
-                  missing_full_tests=missing)
+                  missing_full_tests=missing_full, missing_merge_installed_planners=missing_merge)
     if code:
         result['error'] = f'test inventory failed (exit {code})'
     elif not names:
         result['error'] = 'test inventory is empty'
-    elif missing:
-        result['error'] = 'FULL_TESTS ids match zero tests: ' + ', '.join(missing)
+    elif missing_full or missing_merge:
+        parts = []
+        if missing_full:
+            parts.append('FULL_TESTS ids match zero tests: ' + ', '.join(missing_full))
+        if missing_merge:
+            parts.append('MERGE_INSTALLED_PLANNERS ids match zero tests: ' + ', '.join(missing_merge))
+        result['error'] = '; '.join(parts)
     return result
 
 
