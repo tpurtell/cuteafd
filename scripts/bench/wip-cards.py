@@ -3172,10 +3172,12 @@ def slot_check(arm, host):
     # Reads the sealed slot from the host side of the /wip bind mount: builds stop
     # their WIP containers, and a check must never start one. The root is the
     # task's own build root, else the (possibly stopped) container's /wip mount
-    # source, else the default WIP_ROOT layout. Only a legacy root slot the host
-    # user cannot read falls back to exec in an already running container.
+    # source, else the default WIP_ROOT layout: raptor's own builds root, or on a
+    # Spark the canonical one under that host's home. Only a legacy root slot the
+    # host user cannot read falls back to exec in an already running container.
     root = arm.get('root') or '-'
-    cmd = ['python3', '-c', SLOT_SEAL_CHECK, arm['slot'], role, instance, container, root]
+    default = str(cuteafd_paths.builds_root(REPO) / ('wip-' + instance)) if host == 'raptor' else '-'
+    cmd = ['python3', '-c', SLOT_SEAL_CHECK, arm['slot'], role, instance, container, root, default]
     try:
         return run(cmd if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(cmd)]).stdout
     except subprocess.SubprocessError as error:
@@ -3184,7 +3186,7 @@ def slot_check(arm, host):
 
 
 SLOT_SEAL_CHECK = '''import hashlib,json,pathlib,subprocess,sys
-slot,role,instance,container,root=sys.argv[1:6]
+slot,role,instance,container,root,default=sys.argv[1:7]
 def check(p,read):
     meta=read(p/'META.json')
     assert hashlib.sha256(meta).hexdigest()==read(p/'FINGERPRINT').decode().strip(), 'META seal mismatch'
@@ -3196,7 +3198,8 @@ def check(p,read):
     return m
 if root=='-':
     found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}',container],capture_output=True,text=True)
-    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(pathlib.Path.home()/'.cache/cuteafd/builds'/('wip-'+instance))
+    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else \
+        default if default!='-' else str(pathlib.Path.home()/CANONICAL_BUILDS/('wip-'+instance))
 host=pathlib.Path(root)/'slots'/slot/role
 def contents(p):
     art=p/'workspace/.cuteafd-wip'
@@ -3244,10 +3247,23 @@ except PermissionError:
     m=check(pathlib.Path('/wip/slots')/slot/role,lambda path: subprocess.run(['docker','exec',container,'cat',str(path)],check=True,capture_output=True).stdout)
     m['seal_source']='exec:'+container
 print(json.dumps(m))
-'''
+'''.replace('CANONICAL_BUILDS', repr(f'{cuteafd_paths.REMOTE_CACHE_ROOT}/builds'))
 
 
-def cleanup_script(arm, task):
+def host_root_sources(root, local):
+    """Python source for a WIP root as the host running a cleanup or owner-marker
+    script sees it: raptor's own root, or on a Spark or seed the same name under
+    that host's canonical <home>/REMOTE_CACHE_ROOT/builds (where wip.sh admits it).
+    The second value is the pre-PeerSwarm ~/.cache/cuteafd/builds/<name>, read only
+    to recognise and retire roots and markers made before the move (Council #36
+    Phase F removes it)."""
+    name = Path(root).name
+    here = f'pathlib.Path({str(root)!r})' if local else \
+        f'pathlib.Path.home()/{cuteafd_paths.REMOTE_CACHE_ROOT + "/builds"!r}/{name!r}'
+    return here, f'pathlib.Path.home()/{cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT + "/builds"!r}/{name!r}'
+
+
+def cleanup_script(arm, task, local=False):
     # Ownership is durable and explicit. Existing WIP arms are never adopted by
     # running cards; only roots created by this task's build helper can be erased.
     # An instance may hold several slots (e.g. gate/pre891/at891/devclone), so a
@@ -3258,7 +3274,10 @@ def cleanup_script(arm, task):
     owner = json.dumps({'task': task, 'instance': instance}, sort_keys=True)
     script = '''import json, pathlib, shutil, subprocess, sys
 home=pathlib.Path.home()
-root=home/'.cache/cuteafd/builds'/ROOT_NAME
+root=ROOT_HERE
+# Cleanup only: a root or owner marker made before the PeerSwarm move.
+legacy_root=ROOT_LEGACY
+roots=list(dict.fromkeys([root,legacy_root]))
 owner=OWNER
 instance=INSTANCE
 slot=SLOT
@@ -3268,12 +3287,15 @@ slots=home/'.cache/cuteafd/wip-slots'/instance
 overlay=runs/slot
 registration=slots/(slot+'.json')
 legacy=home/'.cache/cuteafd/wip-slots'/(slot+'.json')
+def marker(path):
+    path=path/'.wip-card-owner.json'
+    return json.loads(path.read_text()) if path.is_file() else None
 def remaining_slots():
     # Any build slot, runtime overlay or per-instance registration still on
     # this host means the instance root must survive.
     remaining=set()
-    build_slots=root/'slots'
-    if build_slots.is_dir(): remaining.update(p.name for p in build_slots.iterdir())
+    for r in existing:
+        if (r/'slots').is_dir(): remaining.update(p.name for p in (r/'slots').iterdir())
     if runs.is_dir(): remaining.update(p.name for p in runs.iterdir())
     if slots.is_dir(): remaining.update(p.stem for p in slots.glob('*.json'))
     remaining.discard(slot)
@@ -3281,21 +3303,25 @@ def remaining_slots():
 present=subprocess.check_output(['docker','ps','-a','--format','{{.Names}}'],text=True).splitlines()
 residual=[overlay,registration]
 if legacy.is_file() and json.loads(legacy.read_text()).get('wip_instance')==instance: residual.append(legacy)
-if not root.exists():
+existing=[r for r in roots if r.exists() or r.is_symlink()]
+if not existing:
     if any(name in present for name in names) or any(p.exists() or p.is_symlink() for p in residual):
         raise RuntimeError('unowned cleanup residue without WIP root '+str(root))
     print('verified absent', root); sys.exit(0)
-if root.is_symlink(): raise RuntimeError('refusing root symlink')
-marker=root/'.wip-card-owner.json'
-if not marker.is_file() or json.loads(marker.read_text())!=owner:
-    raise RuntimeError('refusing unowned WIP root '+str(root))
+for r in existing:
+    if r.is_symlink(): raise RuntimeError('refusing root symlink '+str(r))
+    got=marker(r)
+    if got is not None and got!=owner: raise RuntimeError('refusing foreign WIP root '+str(r))
+    # A root claimed before the move carries its marker only in the legacy tree.
+    if got is None and not (r==root and r!=legacy_root and marker(legacy_root)==owner):
+        raise RuntimeError('refusing unowned WIP root '+str(r))
 for name in names:
     ids=subprocess.check_output(['docker','ps','-aq','--filter','name=^'+name+'$'],text=True).split()
     for ident in ids:
         info=json.loads(subprocess.check_output(['docker','inspect',ident],text=True))[0]
         env=info['Config'].get('Env',[])
         mounts=info.get('Mounts',[])
-        if 'WIP_INSTANCE='+instance not in env or not any(m['Source']==str(root) for m in mounts):
+        if 'WIP_INSTANCE='+instance not in env or not any(m['Source'] in {str(r) for r in roots} for m in mounts):
             raise RuntimeError('refusing foreign container '+name)
         subprocess.run(['docker','rm','-f',ident],check=True)
     remaining=subprocess.check_output(['docker','ps','-a','--format','{{.Names}}'],text=True).splitlines()
@@ -3309,30 +3335,34 @@ for registration, shared in [(slots/(slot+'.json'), False),(legacy, True)]:
         # The legacy slot-name file is shared by every instance using that slot
         # name; another instance's entry there is not ours to remove or refuse.
         elif not shared: raise RuntimeError('refusing foreign registration '+str(registration))
-build_slot=root/'slots'/slot
-if build_slot.is_symlink(): raise RuntimeError('refusing slot root symlink')
-removed=[overlay,slots/(slot+'.json'),build_slot]
+build_slots=[r/'slots'/slot for r in existing]
+for build_slot in build_slots:
+    if build_slot.is_symlink(): raise RuntimeError('refusing slot root symlink')
+removed=[overlay,slots/(slot+'.json'),*build_slots]
 if legacy.is_file() and json.loads(legacy.read_text()).get('wip_instance')==instance: removed.append(legacy)
-if build_slot.exists(): shutil.rmtree(build_slot)
+for build_slot in build_slots:
+    if build_slot.exists(): shutil.rmtree(build_slot)
 if not remaining_slots():
     # The last slot on this host also releases the instance root.
-    if root.is_symlink(): raise RuntimeError('refusing root symlink')
-    shutil.rmtree(root)
+    for r in existing:
+        if r.is_symlink(): raise RuntimeError('refusing root symlink '+str(r))
+        shutil.rmtree(r)
 for path in removed:
     if path.exists() or path.is_symlink(): raise RuntimeError('cleanup failed '+str(path))
-print('verified absent', root, overlay)
+print('verified absent', *existing, overlay)
 '''
-    replacements = {'ROOT_NAME': repr(Path(root).name), 'OWNER': repr(json.loads(owner)), 'NAMES': repr(['cuteafd-coordinator-wip-' + instance, 'cuteafd-spark-expert-wip-' + instance]), 'INSTANCE': repr(instance), 'SLOT': repr(slot)}
-    return re.sub(r'\b(ROOT_NAME|OWNER|NAMES|INSTANCE|SLOT)\b', lambda m: replacements[m[0]], script)
+    here, legacy_root = host_root_sources(root, local)
+    replacements = {'ROOT_HERE': here, 'ROOT_LEGACY': legacy_root, 'OWNER': repr(json.loads(owner)), 'NAMES': repr(['cuteafd-coordinator-wip-' + instance, 'cuteafd-spark-expert-wip-' + instance]), 'INSTANCE': repr(instance), 'SLOT': repr(slot)}
+    return re.sub(r'\b(ROOT_HERE|ROOT_LEGACY|OWNER|NAMES|INSTANCE|SLOT)\b', lambda m: replacements[m[0]], script)
 
 
 def cleanup(arms, task, dry, seed=None):
     for arm in arms.values():
         if 'wip_instance' in arm or 'release' in arm:
             continue  # External sealed builds and release images are never owned by this task.
-        script = cleanup_script(arm, task)
         hosts = dict.fromkeys(('raptor', *HOSTS, *SEED_HOSTS, *arm.get('seed_candidates', []), *arm.get('cleanup_hosts', []), *([seed] if seed and seed != 'auto' else [])))
         for host in hosts:
+            script = cleanup_script(arm, task, local=host == 'raptor')
             cmd = ['python3', '-c', script] if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(['python3', '-c', script])]
             print(shlex.join(cmd))
             if not dry:
@@ -3565,17 +3595,25 @@ def resolve_builds(items):
     return builds
 
 
-def owner_marker_script(root, task, instance, slot, revision):
+def owner_marker_script(root, task, instance, slot, revision, local=False):
     # A direct WIP retry may predate the cards owner marker. Adopt only a single
     # slot whose seals, identity and frozen source all match this build task.
+    # The marker goes in the root wip.sh builds on this host (host_root_sources);
+    # a claim made before the PeerSwarm move, whose marker went to the legacy
+    # tree, still proves this task's ownership and is never written again.
+    here, legacy_root = host_root_sources(root, local)
     return """import hashlib,json,pathlib
-p=pathlib.Path.home()/'.cache/cuteafd/builds'/ROOT_NAME
+p=ROOT_HERE
+legacy=ROOT_LEGACY
 assert not p.is_symlink(), 'refusing root symlink'
 p.mkdir(parents=True,exist_ok=True)
 m=p/'.wip-card-owner.json'
+lm=legacy/'.wip-card-owner.json'
 owner=OWNER
 if m.exists():
     assert json.loads(m.read_text())==owner, 'foreign WIP owner'
+elif legacy!=p and lm.is_file() and not legacy.is_symlink():
+    assert json.loads(lm.read_text())==owner, 'foreign WIP owner (pre-PeerSwarm marker)'
 elif any(p.iterdir()):
     slots=p/'slots'
     assert slots.is_dir() and {d.name for d in slots.iterdir()}=={SLOT}, 'unowned slot set'
@@ -3594,7 +3632,7 @@ elif any(p.iterdir()):
         assert revision_bytes.decode().strip()==REVISION, 'source revision mismatch'
         assert hashlib.sha256(revision_bytes).hexdigest()+'  ./.cuteafd-source-revision' in (d/'SOURCE_SHA256SUMS').read_text().splitlines(), 'unsealed source revision'
 m.write_text(json.dumps(owner))
-""".replace('ROOT_NAME', repr(Path(root).name)).replace('OWNER', repr(dict(task=task, instance=instance))).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
+""".replace('ROOT_HERE', here).replace('ROOT_LEGACY', legacy_root).replace('OWNER', repr(dict(task=task, instance=instance))).replace('SLOT', repr(slot)).replace('INSTANCE', repr(instance)).replace('REVISION', repr(revision))
 
 
 def claim_root(root, task, arm, revision, seed_candidates, dry=False):
@@ -3610,7 +3648,7 @@ def claim_root(root, task, arm, revision, seed_candidates, dry=False):
     for host in hosts:
         if dry:
             continue
-        marker = owner_marker_script(root, task, arm['instance'], arm['slot'], revision)
+        marker = owner_marker_script(root, task, arm['instance'], arm['slot'], revision, local=host == 'raptor')
         command = ['python3', '-c', marker]
         try:
             run(command if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(command)])

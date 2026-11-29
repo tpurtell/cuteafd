@@ -446,3 +446,16 @@ def test_launcher_package_probe_names_a_home_relative_canonical_slot(remote):
     result = bash(f'source "{COMMON}"\nwip_slot=gate WIP_INSTANCE=own\nunset WIP_ROOT\n{line}\nprintf "%s" "$slot_root"', remote["env"])
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"~/{REMOTE}/builds/wip-own/slots/gate/spark-expert/workspace/.cuteafd-wip"
+
+
+# --------------------------------------------------------------------------- golden-run, wip-cards
+
+def test_golden_run_remote_programs_name_the_sparks_canonical_builds():
+    spec = importlib.util.spec_from_file_location("golden_run_paths", ROOT / "scripts/bench/golden-run.py")
+    golden = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(golden)
+    for name in ("SEED_LAYERS", "REMOTE_CHECK", "SM121_CHECK"):
+        program = getattr(golden, name)
+        assert ".cache/cuteafd" not in program and "REMOTE_BUILDS" not in program, name
+        assert f"home/{REMOTE + '/builds'!r}" in program, name
+        compile(program, name, "exec")

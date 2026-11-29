@@ -764,9 +764,13 @@ def test_matched_pair_ignores_extra_arm_local_prompts_and_still_gates_shared_pro
     assert all((Path(row['state']) / 'exit').read_text() == '81\n' for row in rows)
 
 
+REMOTE_BUILDS = f'{cards.cuteafd_paths.REMOTE_CACHE_ROOT}/builds'
+LEGACY_BUILDS = f'{cards.cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT}/builds'
+
+
 def test_cleanup_foreign_root_refused(tmp_path, monkeypatch):
     home = tmp_path / 'home'
-    root = home / '.cache/cuteafd/builds/wip-test'
+    root = home / REMOTE_BUILDS / 'wip-test'
     root.mkdir(parents=True)
     (root / 'foreign').write_text('keep')
     script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
@@ -778,7 +782,7 @@ def test_cleanup_foreign_root_refused(tmp_path, monkeypatch):
 
 def test_cleanup_foreign_container_refused(tmp_path):
     home = tmp_path / 'home'
-    root = home / '.cache/cuteafd/builds/wip-test'
+    root = home / REMOTE_BUILDS / 'wip-test'
     root.mkdir(parents=True)
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
     script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
@@ -795,7 +799,7 @@ def test_cleanup_leaves_another_instances_legacy_slot_registration(tmp_path):
     # The legacy wip-slots/<slot>.json is shared by every instance using that
     # slot name; cleaning one instance must neither remove nor refuse on it.
     home = tmp_path / 'home'
-    root = home / '.cache/cuteafd/builds/wip-test'
+    root = home / REMOTE_BUILDS / 'wip-test'
     root.mkdir(parents=True)
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
     slots = home / '.cache/cuteafd/wip-slots'
@@ -820,7 +824,7 @@ def test_cleanup_multi_slot_instance_slot_by_slot(tmp_path):
     # An instance can hold several slots; each cleanup removes only its own
     # build root, overlay and registrations, and the last one takes the root.
     home = tmp_path / 'home'
-    root = home / '.cache/cuteafd/builds/wip-test'
+    root = home / REMOTE_BUILDS / 'wip-test'
     for slot in ('a', 'b'):
         (root / 'slots' / slot / 'coordinator').mkdir(parents=True)
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
@@ -846,6 +850,161 @@ def test_cleanup_multi_slot_instance_slot_by_slot(tmp_path):
     assert second.returncode == 0, second.stderr
     assert not root.exists()
     assert not (runs / 'b').exists() and not (slots / 'b.json').exists()
+
+
+def _docker_stub_prefix(containers, removed):
+    """Stub docker inside a cleanup script: CONTAINERS maps name -> (env, mount sources);
+    `docker rm -f` appends the id to REMOVED (a file)."""
+    return f"""import json, subprocess
+containers={containers!r}
+def check_output(cmd, **kw):
+    if cmd[:2]==['docker','ps'] and '--filter' in cmd:
+        name=cmd[cmd.index('--filter')+1][len('name=^'):-1]
+        return name+'\\n' if name in containers else ''
+    if cmd[:2]==['docker','ps']:
+        gone=open({str(removed)!r}).read().split() if __import__('os').path.exists({str(removed)!r}) else []
+        return ''.join(n+'\\n' for n in containers if n not in gone)
+    if cmd[:2]==['docker','inspect']:
+        env,sources=containers[cmd[2]]
+        return json.dumps([dict(Config=dict(Env=env),Mounts=[dict(Source=s) for s in sources])])
+    raise AssertionError(cmd)
+def run(cmd, **kw):
+    assert cmd[:3]==['docker','rm','-f'], cmd
+    open({str(removed)!r},'a').write(cmd[3]+'\\n')
+subprocess.check_output=check_output
+subprocess.run=run
+"""
+
+
+def test_cleanup_runs_on_each_hosts_own_canonical_root(tmp_path):
+    # A Spark resolves the root under its own home (uids and homes differ between
+    # hosts); raptor's script names raptor's own builds root. Neither names the other.
+    remote = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    raptor_root = tmp_path / 'raptor-builds/wip-test'
+    local = cards.cleanup_script(dict(instance='test', slot='s', root=str(raptor_root)), 'task', local=True)
+    assert f"pathlib.Path.home()/{REMOTE_BUILDS!r}/'wip-test'" in remote and str(raptor_root) not in remote
+    assert f"pathlib.Path({str(raptor_root)!r})" in local
+    assert "'.cache/cuteafd/builds'" in remote  # the pre-move tree, read for cleanup only
+    home = tmp_path / 'home'
+    for script, root in ((remote, home / REMOTE_BUILDS / 'wip-test'), (local, raptor_root)):
+        (root / 'slots/s/coordinator').mkdir(parents=True)
+        (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+        removed = tmp_path / 'removed'
+        name = 'cuteafd-spark-expert-wip-test'
+        prefix = _docker_stub_prefix({name: (['WIP_INSTANCE=test'], [str(root)])}, removed)
+        result = subprocess.run([sys.executable, '-c', prefix + script], env={**os.environ, 'HOME': str(home)},
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        assert not root.exists() and removed.read_text().split() == [name]
+        removed.unlink()
+    assert not (home / LEGACY_BUILDS).exists()
+
+
+def test_cleanup_retires_a_root_whose_marker_predates_the_move(tmp_path):
+    # Before Council #36 the owner marker went to ~/.cache/cuteafd/builds/<root> while
+    # wip.sh built (and the container mounted) the canonical root: the legacy marker
+    # vouches for the canonical root, and both go.
+    home = tmp_path / 'home'
+    root = home / REMOTE_BUILDS / 'wip-test'
+    legacy = home / LEGACY_BUILDS / 'wip-test'
+    (root / 'slots/s/spark-expert').mkdir(parents=True)
+    legacy.mkdir(parents=True)
+    (legacy / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    removed = tmp_path / 'removed'
+    name = 'cuteafd-spark-expert-wip-test'
+    prefix = _docker_stub_prefix({name: (['WIP_INSTANCE=test'], [str(root)])}, removed)
+    script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    result = subprocess.run([sys.executable, '-c', prefix + script], env={**os.environ, 'HOME': str(home)},
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert not root.exists() and not legacy.exists()
+    assert removed.read_text().split() == [name]
+
+
+def test_cleanup_finds_a_container_that_still_mounts_the_legacy_root(tmp_path):
+    home = tmp_path / 'home'
+    legacy = home / LEGACY_BUILDS / 'wip-test'
+    (legacy / 'slots/s/spark-expert').mkdir(parents=True)
+    (legacy / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    removed = tmp_path / 'removed'
+    name = 'cuteafd-spark-expert-wip-test'
+    prefix = _docker_stub_prefix({name: (['WIP_INSTANCE=test'], [str(legacy)])}, removed)
+    script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    result = subprocess.run([sys.executable, '-c', prefix + script], env={**os.environ, 'HOME': str(home)},
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert not legacy.exists() and removed.read_text().split() == [name]
+
+
+@pytest.mark.parametrize('legacy_marker', [None, 'foreign'])
+def test_cleanup_refuses_an_unowned_or_foreign_legacy_root(tmp_path, legacy_marker):
+    # The legacy tree is read for cleanup only: without this task's marker it is
+    # never removed, even when the canonical root is ours.
+    home = tmp_path / 'home'
+    root = home / REMOTE_BUILDS / 'wip-test'
+    legacy = home / LEGACY_BUILDS / 'wip-test'
+    root.mkdir(parents=True)
+    (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    legacy.mkdir(parents=True)
+    (legacy / 'keep').write_text('keep')
+    if legacy_marker:
+        (legacy / '.wip-card-owner.json').write_text(json.dumps(dict(task=legacy_marker, instance='test')))
+    prefix = _docker_stub_prefix({}, tmp_path / 'removed')
+    script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    result = subprocess.run([sys.executable, '-c', prefix + script], env={**os.environ, 'HOME': str(home)},
+                            text=True, capture_output=True)
+    assert result.returncode
+    assert ('refusing foreign WIP root ' if legacy_marker else 'refusing unowned WIP root ') + str(legacy) in result.stderr
+    assert (legacy / 'keep').exists() and root.exists()
+
+
+def test_cleanup_refuses_a_container_mounting_another_root(tmp_path):
+    home = tmp_path / 'home'
+    root = home / REMOTE_BUILDS / 'wip-test'
+    root.mkdir(parents=True)
+    (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    name = 'cuteafd-spark-expert-wip-test'
+    prefix = _docker_stub_prefix({name: (['WIP_INSTANCE=test'], [str(tmp_path / 'elsewhere')])}, tmp_path / 'removed')
+    result = subprocess.run([sys.executable, '-c', prefix + cards.cleanup_script(dict(instance='test', slot='s'), 'task')],
+                            env={**os.environ, 'HOME': str(home)}, text=True, capture_output=True)
+    assert result.returncode and 'refusing foreign container' in result.stderr
+    assert root.exists() and not (tmp_path / 'removed').exists()
+
+
+def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_claim(tmp_path):
+    home = tmp_path / 'home'
+    root = home / REMOTE_BUILDS / 'wip-test'
+    legacy = home / LEGACY_BUILDS / 'wip-test'
+    env = {**os.environ, 'HOME': str(home)}
+    owner = dict(task='task', instance='test')
+    script = cards.owner_marker_script(str(tmp_path / 'raptor/wip-test'), 'task', 'test', 's', 'a' * 40)
+    assert str(tmp_path / 'raptor') not in script  # a Spark never sees raptor's path
+    result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((root / '.wip-card-owner.json').read_text()) == owner
+    assert not (home / '.cache').exists()  # nothing new under ~/.cache/cuteafd
+    # A root built before the move holds several slots and no marker of its own; the
+    # claim that went to the legacy tree still proves it is ours.
+    (root / '.wip-card-owner.json').unlink()
+    for slot in ('s', 'other'):
+        (root / 'slots' / slot).mkdir(parents=True)
+    legacy.mkdir(parents=True)
+    (legacy / '.wip-card-owner.json').write_text(json.dumps(owner))
+    result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((root / '.wip-card-owner.json').read_text()) == owner
+    (root / '.wip-card-owner.json').unlink()
+    (legacy / '.wip-card-owner.json').write_text(json.dumps(dict(owner, task='foreign')))
+    result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
+    assert result.returncode and 'foreign WIP owner (pre-PeerSwarm marker)' in result.stderr
+    assert not (root / '.wip-card-owner.json').exists()
+    # raptor writes into its own builds root.
+    (legacy / '.wip-card-owner.json').unlink()
+    local_root = tmp_path / 'raptor/wip-test'
+    script = cards.owner_marker_script(str(local_root), 'task', 'test', 's', 'a' * 40, local=True)
+    result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((local_root / '.wip-card-owner.json').read_text()) == owner
 
 
 def test_summary_medians_paired_not_ratio_of_medians():
@@ -2158,20 +2317,20 @@ def test_seal_check_reports_attested_roles_from_the_slot(tmp_path, monkeypatch):
     (slot / 'FINGERPRINT').write_text(hashlib.sha256(data).hexdigest() + '\n')
     # Spark hosts read the spark-expert role; run the seal script as each host does.
     script = cards.SLOT_SEAL_CHECK
-    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root)],
+    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root), '-'],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     roles = json.loads(result.stdout)['contents']['tp_roles']
     assert roles == dict(roles=['tp3'], verified=True, nvfp4=[], error=None)
     # Every seal check reports the field, so preflight can never skip it.
     (art / 'V41_EXPERT_TP_AOT.json').unlink()
-    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root)],
+    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root), '-'],
                             capture_output=True, text=True)
     assert json.loads(result.stdout)['contents']['tp_roles'] is None
     (art / 'V41_EXPERT_TP_AOT.json').write_bytes(manifest)
     # A library that no longer matches its manifest cannot attest a role.
     (art / 'libcuteafd_native.so').write_bytes(b'other')
-    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root)],
+    result = subprocess.run(['python3', '-c', script, 's', 'spark-expert', 'inst', 'none', str(root), '-'],
                             capture_output=True, text=True)
     assert json.loads(result.stdout)['contents']['tp_roles']['error'] == 'native library hash mismatch'
 
@@ -2939,7 +3098,7 @@ def test_every_required_smoke_field_is_advertised_by_the_dry_run():
 def test_owner_marker_adopts_only_matching_sealed_retry_root(tmp_path, damage):
     import hashlib
     home = tmp_path / 'home'
-    root = home / '.cache/cuteafd/builds/wip-test'
+    root = home / REMOTE_BUILDS / 'wip-test'
     role = root / 'slots/s/coordinator'
     art = role / 'workspace/.cuteafd-wip'
     art.mkdir(parents=True)

@@ -42,15 +42,16 @@ a pool Spark's serving lock (sparks for ostrich/dodo/emu/kiwi, rhea, moa). The c
 aarch64 artifacts with the same source tree, mounts, environment and working directory
 as raptor, plus `--device nvidia.com/gpu=all`, the serving identity and a memory cap
 (--memory-bytes, else CUTEAFD_DEV_MEMORY, else 16g, swap equally), bounded by an
-in-container timeout. --native-test names an aarch64 test executable on HOST under
-~/.cache/cuteafd/builds; a relative path resolves in the instance's Spark build tree
-(WIP_ROOT/build/expert/, e.g. native/cuteafd_native_selftest from the native CMake tree).
+in-container timeout. --native-test names an aarch64 test executable on HOST under its
+~/Developer/cuteafd/peerswarm.state/caches/builds; a relative path resolves in the
+instance's Spark build tree (WIP_ROOT/build/expert/, e.g. native/cuteafd_native_selftest
+from the native CMake tree).
 --mount and argument paths are HOST paths. Before enqueue and at grant, HOST must be a
 single GB10 (compute 12.1), the slot sealed and unchanged (REMOTE_CHECK, as for real
 experts), its dev image's toolchain label equal to the slot's dev-toolchain.py (a stale
 image is refused) and the executable an aarch64 ELF; a slot sealed on another host is
-refused with the host named. {out} is a fresh scratch under ~/.cache/cuteafd/builds/TASK/
-golden-sm121 on HOST, copied back into ARM/rN/ and removed with the container (ours only,
+refused with the host named. {out} is a fresh scratch under HOST's own
+~/Developer/cuteafd/peerswarm.state/caches/builds/TASK/golden-sm121, copied back into ARM/rN/ and removed with the container (ours only,
 by label) on every exit, timeouts and signals included, before the locks go. Receipts and
 summary.md take the raptor layout; argv.json adds host, host_gpu, compute_cap, memory and
 toolchain. Not with --gpus, --spark-hosts, --rdma, --fixtures or family goldens.
@@ -61,7 +62,7 @@ container path), {hub} (the resolved host hub path), {out} (the run's writable o
 non-executable host data paths in ARGS (outside image directories) are mounted read-only
 at the same path; pass --mount PATH to mount a host file or binary explicitly. --fixtures DIR is
 mounted at its own path (read-only; --fixtures-writable for a fixture-generation run,
-which must write under ~/.cache/cuteafd/builds/TASK/ outside golden/ and never holds
+which must write under <cache root>/builds/TASK/ outside golden/ and never holds
 Sparks) and exported as CUTEAFD_GOLDEN_FIXTURES.
 
 Real experts (--spark-hosts, ranks in the given order): before every run the arm's
@@ -92,7 +93,7 @@ not), is removed on any exit before the locks are released, and runs under a per
 timeout. --dry-run runs the checks and reports the lock set and workers' core-view
 arguments (if any), without taking locks or printing the full argv.
 
-Output, under ~/.cache/cuteafd/builds/TASK/golden/: ARM/rN/{log,exit,argv.json,
+Output, under <cache root>/builds/TASK/golden/: ARM/rN/{log,exit,argv.json,
 workers/HOST.log} and whatever the run wrote to {out}; argv.json holds the exact docker
 and worker commands, image IDs, seal SHAs, env and the GPUs' power context (gpu-powerd
 state, sampled power limit and draw). summary.md lists exit codes and the key log lines
@@ -124,6 +125,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
+
+
+def remote_script(script):
+    """A program run on a Spark or seed: REMOTE_BUILDS names that host's own
+    <home>/<canonical cache root>/builds, never this host's."""
+    return script.replace('REMOTE_BUILDS', repr(f'{cuteafd_paths.REMOTE_CACHE_ROOT}/builds'))
+
+
 SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 'glmf': 'glmf-golden',
                'mimo': 'mimo-golden', 'qwen4': 'qwen4-golden', 'qwen35': 'qwen35-golden',
                'step5': 'step5-golden', 'muse': 'muse-golden', 'kimi': 'kimi-golden',
@@ -420,12 +429,12 @@ def ssh(host, command, timeout=120, check=True):
 # spark-expert slot's store-independent image layer list, from its META or, for
 # an older slot, from the sealed ID's layers on the seed itself (the seed's
 # store-local ID does not resolve on a Spark with another image store).
-SEED_LAYERS = r'''import json,pathlib,subprocess,sys
+SEED_LAYERS = remote_script(r'''import json,pathlib,subprocess,sys
 root,slot,instance=sys.argv[1:4]
 home=pathlib.Path.home()
 if root=='-':
     found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
-    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/'.cache/cuteafd/builds'/('wip-'+instance))
+    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
 p=pathlib.Path(root)/'slots'/slot/'spark-expert'
 try:
     m=json.loads((p/'META.json').read_text())
@@ -439,7 +448,7 @@ if not layers:
     except ValueError:
         layers=None
 if isinstance(layers,list) and layers: print(json.dumps(layers))
-'''
+''')
 
 
 # Runs on each Spark (python3 -c, argv: root slot role instance image port worker_names_json
@@ -448,12 +457,12 @@ if isinstance(layers,list) and layers: print(json.dumps(layers))
 # workers' serving identity and package manifests, as JSON. SEED_LAYERS is the sealed
 # image's layer list looked up on the build seed, used when the slot predates
 # base_image_layers.
-REMOTE_CHECK = r'''import hashlib,json,os,pathlib,re,subprocess,sys
+REMOTE_CHECK = remote_script(r'''import hashlib,json,os,pathlib,re,subprocess,sys
 root,slot,instance,image,port,names,snap_rel,snap_abs,seed_layers=sys.argv[1:10]
 home=pathlib.Path.home()
 if root=='-':
     found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
-    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/'.cache/cuteafd/builds'/('wip-'+instance))
+    root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
 p=pathlib.Path(root)/'slots'/slot/'spark-expert'
 def fail(m):
     print(json.dumps({'error':m})); sys.exit(0)
@@ -539,7 +548,7 @@ print(json.dumps({'root':str(p),'seal_sha256':hashlib.sha256(meta).hexdigest(),'
   'artifact_manifest_sha256':m['artifact_manifest_sha256'],'artifacts':listed,'image_id':image_id,'sealed_image_id':m['base_image_id'],
   'image':m.get('base_image'),
   'hub':hub,'snapshot':snapshot,'serving_args':sv.stdout.decode().rstrip('\0').split('\0'),'packages':packages,'variants':variants}))
-'''
+''')
 
 
 def spark_seed_layers(state, coordinator):
@@ -651,7 +660,7 @@ def worker_command(state, arm, rank, record):
 # runs). A pool Spark takes its serving lock, so no card runs beside it.
 SM121_HOSTS = ('kakapo', 'cassowary', *HOST_LOCKS)
 DEFAULT_SM121_MEMORY = '16g'
-SM121_SCRATCH = 'golden-sm121'  # under ~/.cache/cuteafd/builds/TASK/ on the Spark; removed after the turn
+SM121_SCRATCH = 'golden-sm121'  # under the Spark's REMOTE_BUILDS/TASK/; removed after the turn
 
 
 def sm121_locks(host):
@@ -672,10 +681,10 @@ def sm121_memory(memory_bytes):
 # REMOTE_CHECK_ARGS_JSON): a single GB10 (SM121) GPU, then REMOTE_CHECK on the slot in this
 # host's own WIP root (where wip.sh seals a seed's Spark leg and copies it to the serving
 # Sparks), then the dev image's toolchain against the slot's, the --native-test executable
-# (an aarch64 ELF under ~/.cache/cuteafd/builds there; a relative path resolves in the
+# (an aarch64 ELF under REMOTE_BUILDS there; a relative path resolves in the
 # instance's Spark build tree, WIP_ROOT/build/expert/, e.g. native/cuteafd_native_selftest),
 # host paths for --mount and argument mounts, and the run scratch. One JSON line.
-SM121_CHECK = r'''import hashlib,json,os,pathlib,subprocess,sys
+SM121_CHECK = remote_script(r'''import hashlib,json,os,pathlib,subprocess,sys
 slot,instance,task,test,cands,check_args=sys.argv[1:7]
 home=pathlib.Path.home()
 def fail(m):
@@ -698,7 +707,7 @@ label=subprocess.run(['docker','image','inspect','-f','{{index .Config.Labels "i
 if label!=want: fail(f'dev image {rec["image_id"]} is stale: toolchain {label or "<unlabelled>"}, slot sources tc-{want} (scripts/build/build-dev-images.sh, then rebuild the slot)')
 native=None
 if test!='-':
-    tree=(wiproot/'build/expert').resolve() if not test.startswith('/') else (home/'.cache/cuteafd/builds').resolve()
+    tree=(wiproot/'build/expert').resolve() if not test.startswith('/') else (home/REMOTE_BUILDS).resolve()
     exe=(pathlib.Path(test) if test.startswith('/') else tree/test).resolve()
     if not exe.is_relative_to(tree): fail('--native-test '+test+' is outside '+str(tree)+' (a Spark build tree)')
     if not exe.is_file() or not os.access(exe,os.X_OK): fail('--native-test '+str(exe)+' is not an executable file on this host')
@@ -712,7 +721,7 @@ stats={}
 for c in json.loads(cands):
     q=pathlib.Path(c)
     stats[c]={'exists':q.exists(),'file':q.is_file(),'exec':q.is_file() and os.access(q,os.X_OK),'resolved':str(q.resolve())}
-builds=home/'.cache/cuteafd/builds'
+builds=home/REMOTE_BUILDS
 a=subprocess.run([sys.executable,str(ws/'scripts/build/assert-build-filesystem.py'),str(builds)],capture_output=True,text=True)
 if a.returncode: fail((a.stderr.strip().splitlines() or ['unsafe build filesystem'])[0])
 try: ident=json.loads((ws/'BUILD_IDENTITY.json').read_text())
@@ -720,7 +729,7 @@ except (OSError,ValueError): ident={}
 rec.update(gpu=gpus[0][0],compute_cap=gpus[0][1],toolchain=want,source_commit=ident.get('commit'),source_dirty=ident.get('dirty'),seccomp=str(seccomp),native_test=native,stats=stats,
            scratch=str(builds/task/'golden-sm121'),wip_root=str(wiproot))
 print(json.dumps(rec))
-'''
+''')
 
 
 def sm121_candidates(state):
@@ -2012,7 +2021,7 @@ def parse_pairs(values, arms):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--task', required=True, help='output under ~/.cache/cuteafd/builds/TASK/golden')
+    parser.add_argument('--task', required=True, help="output under <cache root>/builds/TASK/golden")
     parser.add_argument('--family', required=True, choices=sorted(SUBCOMMANDS),
                         help='family (its golden subcommand; raw-only families need --native-test/--command)')
     parser.add_argument('--model', required=True, help='HF id (ORG/NAME[@REV]) or snapshot directory; {snapshot} in ARGS')

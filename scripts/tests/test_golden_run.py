@@ -615,12 +615,14 @@ exec bash -c "$*"
 '''
 
 SPARKS = ['dodo', 'emu', 'rhea', 'moa']
+# A Spark's builds tree, under its own home (the stub runs every host locally).
+SPARK_BUILDS = f'{golden.cuteafd_paths.REMOTE_CACHE_ROOT}/builds'
 SPARK_BASE = ['--task', 'gr', '--family', 'step5']
 CONFIG = ''.join(f'SPARK_{i}_HOST={h}\nSPARK_{i}_LANE_A=10.9.0.{i + 1}\n' for i, h in enumerate(SPARKS + ['ostrich']))
 
 
 def write_spark_slot(home, instance, slot='s1', source=b'abc  ./x\n', packages=None):
-    root = home / '.cache/cuteafd/builds' / f'wip-{instance}' / 'slots' / slot / 'spark-expert'
+    root = home / SPARK_BUILDS / f'wip-{instance}' / 'slots' / slot / 'spark-expert'
     art = root / 'workspace/.cuteafd-wip'
     art.mkdir(parents=True)
     files = {'cuteafd': b'arm-bin', 'libcuteafd_native.so': b'arm-lib'}
@@ -680,7 +682,7 @@ def local_id(host):
 
 def seal_spark_layers(home, layers, instance='i1', slot='s1'):
     """Reseal the spark-expert slot's META with its store-independent layer list."""
-    root = home / '.cache/cuteafd/builds' / f'wip-{instance}' / 'slots' / slot / 'spark-expert'
+    root = home / SPARK_BUILDS / f'wip-{instance}' / 'slots' / slot / 'spark-expert'
     meta = json.loads((root / 'META.json').read_text())
     meta['base_image_layers'] = layers
     data = json.dumps(meta).encode()
@@ -962,7 +964,7 @@ def test_sigterm_tears_down_workers_and_releases_locks(spark_env, monkeypatch):
 
 def test_spark_slot_from_other_sources_is_refused_before_locks(spark_env, monkeypatch, capsys):
     import shutil
-    root = spark_env['home'] / '.cache/cuteafd/builds/wip-i1/slots/s1/spark-expert'
+    root = spark_env['home'] / SPARK_BUILDS / 'wip-i1/slots/s1/spark-expert'
     shutil.rmtree(root)
     write_spark_slot(spark_env['home'], 'i1', source=b'other  ./y\n')
     taken = []
@@ -1575,7 +1577,7 @@ def test_sm121_command_runs_the_spark_leg_under_the_seed_locks(sm121_env, monkey
             return self.inner.__enter__()
 
         def __exit__(self, *exc):
-            scratch = env['home'] / '.cache/cuteafd/builds/gr/golden-sm121'
+            scratch = env['home'] / SPARK_BUILDS / 'gr/golden-sm121'
             at_release.append((json.loads(env['state'].read_text()), scratch.exists()))
             return self.inner.__exit__(*exc)
     monkeypatch.setattr(golden.hwlock, 'hold', Hold)
@@ -1594,6 +1596,10 @@ def test_sm121_command_runs_the_spark_leg_under_the_seed_locks(sm121_env, monkey
     assert f'{leg}/workspace/.cuteafd-wip/libcuteafd_native.so:/opt/cuteafd/lib/libcuteafd_native.so:ro' in mounts
     assert not any('/coordinator/' in m for m in mounts)
     assert all(m.endswith(':ro') for m in mounts if not m.endswith(':/out'))
+    # {out} is scratch under the Spark's own canonical builds tree, never ~/.cache/cuteafd.
+    (scratch,) = [m.rsplit(':', 1)[0] for m in mounts if m.endswith(':/out')]
+    assert Path(scratch).is_relative_to(env['home'] / SPARK_BUILDS / 'gr/golden-sm121'), scratch
+    assert not any('/.cache/cuteafd/' in m for m in mounts), mounts
     assert f"seccomp={leg}/workspace/docker/seccomp-code-bench.json" in argv
     image = argv.index('spark:tc')
     assert argv[argv.index('--entrypoint') + 1] == 'timeout' and argv[image + 1:image + 3] == ['--kill-after=30', '3660']
@@ -1665,8 +1671,10 @@ def test_sm121_refusals_precede_any_lock(sm121_env, monkeypatch, capsys, setup, 
     host, mode = 'kakapo', ['--command']
     if setup in ('noslot', 'elsewhere'):
         shutil.rmtree(env['root'])
-    if setup == 'elsewhere':
-        (env['root'].parent / 'seed-host').write_text('cassowary\n')
+    if setup == 'elsewhere':  # raptor's record of the seed wip.sh sealed the Spark leg on
+        record = golden.cuteafd_paths.builds_root(golden.REPO) / 'wip-i1/slots/s1/seed-host'
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text('cassowary\n')
     if setup == 'rtx':
         monkeypatch.setenv('STUB_SMI', 'NVIDIA RTX PRO 6000, 12.0')
     if setup == 'stale':
@@ -1727,7 +1735,7 @@ def test_sm121_timeout_removes_container_and_scratch(sm121_env, monkeypatch):
     record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['exit'] == 124 and 'timed out' in record['problem']
     assert json.loads(env['state'].read_text()) == {}
-    assert not (env['home'] / '.cache/cuteafd/builds/gr/golden-sm121').exists()
+    assert not (env['home'] / SPARK_BUILDS / 'gr/golden-sm121').exists()
 
 
 def test_sm121_sigterm_removes_container_and_releases_locks(sm121_env, monkeypatch):
@@ -1747,7 +1755,7 @@ def test_sm121_sigterm_removes_container_and_releases_locks(sm121_env, monkeypat
     threading.Thread(target=signal_when_running, daemon=True).start()
     assert golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--', 'true']) == 130
     assert json.loads(env['state'].read_text()) == {}
-    assert not (env['home'] / '.cache/cuteafd/builds/gr/golden-sm121').exists()
+    assert not (env['home'] / SPARK_BUILDS / 'gr/golden-sm121').exists()
     for name in ('kakapo',):
         with open(env['locks'] / f'{name}.lock', 'a') as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
