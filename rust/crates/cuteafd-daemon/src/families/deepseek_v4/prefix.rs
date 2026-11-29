@@ -285,7 +285,7 @@ fn snapshot_layout(pages: usize, page_bytes: usize, rank_mark_bytes: &[usize], p
         draft_bytes: 0,
         rule: ReuseRule::EXACT,
         mark_store: MarkStore::Arena,
-        page_owners: if parity { PageOwners::Parity } else { PageOwners::Uniform },
+        page_owners: if parity { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0,
     }
 }
 
@@ -826,7 +826,7 @@ mod tests {
             assert_eq!(runtime.host_layout().tail, marks[0]);
             assert_eq!(marks[0] - marks[1], stages * WINDOW_MARK_BYTES);
             let host = HostCacheGeometry { unit_rows: runtime.page_rows as u64,
-                page_bytes: runtime.page_bytes as u64, mark_bytes: runtime.mark_bytes as u64, draft_bytes: 0 };
+                page_bytes: runtime.page_bytes as u64, mark_bytes: runtime.mark_bytes as u64, draft_bytes: 0, draft_page_bytes: 0 };
             for concurrency in [16, 64] {
                 // A context launch carries the build's C4 token-split programs.
                 let programs = dir.path().join("PROGRAMS.json");

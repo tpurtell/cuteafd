@@ -302,7 +302,7 @@ fn preflight_shape(
                 draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT,
                 mark_store: cuteafd_engine::prefix::MarkStore::Arena,
-                page_owners: Default::default(),
+                page_owners: Default::default(), draft_page_bytes: 0,
             };
             let scoring_rows = 64;
             prefix.with_scoring(scoring_rows, scoring_rows.max(64), cfg.vocab_size)?

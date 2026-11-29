@@ -605,11 +605,13 @@ impl<'a> Hy4Prefix<'a> {
 impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     type Placement = Hy4Placement;
 
-    fn record_format(&self) -> &'static str {
-        match self.ranks[0].kv_format {
-            MlaKvLayout::Fp8 => "mla_fp8_ds_v1",
-            MlaKvLayout::Bf16 => "mla_bf16_v1",
-        }
+    /// Hy4-flash's 512 + 64 MLA records, its SWA-512 rings in the marks, layer-split or
+    /// parity-split.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+        let ranks = self.ranks.len();
+        PrefixIdentity::new("hy4_flash_swa_rings_v1", KvRecords::mla(self.ranks[0].kv_format))
+            .with_split(if self.parity { KvSplit::Tokens { ranks } } else { KvSplit::layers(ranks) })
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -626,7 +628,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
             draft_bytes: 0,
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
-            page_owners: if self.parity { PageOwners::Parity } else { PageOwners::Uniform },
+            page_owners: if self.parity { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0,
         }
     }
 

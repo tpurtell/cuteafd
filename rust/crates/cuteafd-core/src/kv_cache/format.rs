@@ -154,6 +154,9 @@ pub trait PhysicalKvLayout: Copy + Sized + 'static {
     fn format(self) -> Self::Format;
     /// The launch value of [`Self::format`].
     fn label(self) -> &'static str;
+    /// Version of this layout's byte contract; a change to the bytes a record stores is a new
+    /// version, so a retained snapshot of the old bytes is never restored ([`super::KvRecords`]).
+    fn version(self) -> u8;
 
     /// The existing layout storing `format`; a choice no layout stores fails closed.
     fn resolve(format: Self::Format) -> Result<Self, KvFormatError> {
@@ -241,6 +244,7 @@ impl PhysicalKvLayout for MlaKvLayout {
         }
     }
     fn label(self) -> &'static str { MlaKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
 parse_layout!(MlaKvLayout, MlaKvFormat::content);
 
@@ -280,6 +284,7 @@ impl PhysicalKvLayout for GqaPlaneKvLayout {
         }
     }
     fn label(self) -> &'static str { GqaPlaneKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
 parse_layout!(GqaPlaneKvLayout, GqaKvFormat::uniform);
 
@@ -337,6 +342,7 @@ impl PhysicalKvLayout for GqaRowKvLayout {
         }
     }
     fn label(self) -> &'static str { GqaRowKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
 parse_layout!(GqaRowKvLayout, GqaKvFormat::uniform);
 
@@ -435,6 +441,7 @@ impl PhysicalKvLayout for MimoKvLayout {
         }
     }
     fn label(self) -> &'static str { MimoKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::Int8 | Self::Fp8 => 1 } }
 }
 parse_layout!(MimoKvLayout, GqaKvFormat::uniform);
 

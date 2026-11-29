@@ -66,9 +66,9 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
-        let cache = PrefixCache::new_with_draft_pages(layout, config, host, family.draft_page_bytes())?;
+        let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, self.engine.max_pool_tokens_no_onboard, layout.pages as u64,
-            family.record_format(), host_bytes);
+            &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
@@ -392,10 +392,10 @@ mod tests {
         let build = |slot| move |units| Placement { media_spans: Vec::new(), units, slot, len: 0, state_len: 0 };
         let chunk = layout.mark_bytes.max(layout.page_bytes) as u64;
         let copy = CudaCopyEngine::registered_retained(backend.library(), family.snapshot_owners(), family.snapshot_retained())?;
-        let mut cache = PrefixCache::new_with_draft_pages(layout, PrefixConfig {
+        let mut cache = PrefixCache::new(layout, PrefixConfig {
             entries: 4, mark_slots: family.slots(), keep_logits: true, min_tokens: 1,
         }, Some((Config { bytes: chunk * 12, chunk_bytes: chunk, min_tokens: 1,
-            ..Default::default() }, copy)), family.draft_page_bytes())?;
+            ..Default::default() }, copy)))?;
         let cold = cache.admit(&family, &tokens[..130], tokens.len(), false, build(0))?;
         ensure!(cold.resume == 0 && cold.source.is_none(), "Kimi prefix gate did not start cold");
         let mut original = cold.placement;

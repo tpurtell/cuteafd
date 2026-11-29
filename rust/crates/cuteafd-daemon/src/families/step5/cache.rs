@@ -652,7 +652,7 @@ pub(super) mod tests {
         assert_eq!(long.geometry.ranks[0].persistent_unit_bytes, 2_355_200);
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
             page_bytes: long.geometry.ranks[0].persistent_unit_bytes,
-            mark_bytes: long.ranks[0].mark_bytes, draft_bytes: 0 };
+            mark_bytes: long.ranks[0].mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
         assert_eq!(geometry.conversations(32 << 30, 50_000, geometry.chunk_bytes()), 16);
     }
 

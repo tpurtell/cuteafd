@@ -70,6 +70,7 @@ pub(crate) struct MusePrefix<'r, 'a> {
     slots: usize,
     pages: usize,
     copies: crate::shared::prefix::PrefixCopies<'a>,
+    identity: cuteafd_core::PrefixIdentity,
 }
 
 fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
@@ -105,7 +106,8 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         } else { Vec::new() };
         let copies = crate::shared::prefix::PrefixCopies::new(library, ranks.iter().zip(streams).map(|(r, &stream)|
             Ok(vec![crate::shared::prefix::Reader { device: r.device.id, stream }])).collect::<Result<_>>()?)?;
-        Ok(Self { library, ranks, states: vec![state; ranks.len()], full, arenas, slots, pages, copies })
+        Ok(Self { library, ranks, states: vec![state; ranks.len()], full, arenas, slots, pages, copies,
+            identity: cache.prefix_identity(cfg) })
     }
 
     /// Mark copies of `placement` at `len` into or out of `slot`, on every rank.
@@ -143,12 +145,12 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
 impl PrefixFamily for MusePrefix<'_, '_> {
     type Placement = Placement;
 
-    fn record_format(&self) -> &'static str { cuteafd_loader::families::muse_spark::cache::record_format(self.ranks[0].kv.format) }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
 
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { page_rows: PAGE_ROWS as usize, pages: self.pages, page_bytes: self.page_bytes(),
             mark_bytes: self.states.iter().map(|s| s.mark_bytes() as usize).sum(), draft_bytes: 0,
-            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default() }
+            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 }
     }
 
     fn capture_reach(&self) -> usize { 0 }
@@ -224,7 +226,7 @@ mod tests {
         type Placement = Placement;
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { page_rows: PAGE_ROWS as usize, pages: 84, page_bytes: 64, mark_bytes: 0,
-                draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default() }
+                draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] { &p.pages }
         fn extend_pages(&self, p: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {

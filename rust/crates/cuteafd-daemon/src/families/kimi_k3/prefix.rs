@@ -47,6 +47,9 @@ struct Inner<'a> {
     cfg: KimiK3Config,
     context: usize,
     layout: FamilyLayout,
+    /// How ranks split the snapshot: KDA state is always head-split; MLA pages are parity-split,
+    /// replicated beside head-split KDA, or owned by whole layers.
+    split: cuteafd_core::KvSplit,
     /// Per rank: the prefix copy stream, fenced against that rank's lane streams.
     copies: PrefixCopies<'a>,
     live: RefCell<Vec<Option<Frontier>>>,
@@ -95,6 +98,10 @@ impl<'a> KimiPrefix<'a> {
             }
         }
         let parity = mla[0].parity();
+        let ranks = kda.len();
+        let split = if ranks == 1 { cuteafd_core::KvSplit::Whole } else if parity { cuteafd_core::KvSplit::Tokens { ranks } }
+            else if resident.iter().all(|&layers| layers == cfg.mla_layers()) { cuteafd_core::KvSplit::Heads { ranks } }
+            else { cuteafd_core::KvSplit::Layers { ranks } };
         ensure!(mla.iter().all(|bank| bank.parity() == parity), "Kimi prefix page ownership differs between ranks");
         let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, mla[0].format())?;
         let resident_page_bytes: usize = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes as usize).sum();
@@ -107,9 +114,9 @@ impl<'a> KimiPrefix<'a> {
         let layout = FamilyLayout { page_rows: MLA_PAGE_ROWS, pages: mla[0].pages(), page_bytes,
             mark_bytes, draft_bytes: 0,
             rule: PREFIX_REUSE, mark_store: MarkStore::Arena,
-            page_owners: if parity { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() } };
+            page_owners: if parity { cuteafd_engine::prefix::PageOwners::Parity } else { Default::default() }, draft_page_bytes: 0 };
         let live = RefCell::new(vec![None; kda[0].slots()]);
-        Ok(Self(Rc::new(Inner { kda, mla, cfg: cfg.clone(), context, layout, copies, live, draft: None })))
+        Ok(Self(Rc::new(Inner { kda, mla, cfg: cfg.clone(), context, layout, split, copies, live, draft: None })))
     }
 
     pub(crate) fn with_draft(mut self, draft: Option<Rc<super::draft::NativeDraft<'a>>>) -> Result<Self> {
@@ -254,7 +261,6 @@ impl<'a> KimiPrefix<'a> {
 
 impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
     type Placement = Placement;
-    fn draft_page_bytes(&self) -> usize { self.0.draft.as_ref().map_or(0, |draft| draft.common().mla_draft_page_bytes()) }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         self.0.draft.as_ref()?.common().mla_reservation(placement.slot)
     }
@@ -333,19 +339,20 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
         Ok(SnapshotMeta { draft: draft.filter(|frontier| *frontier == (0, len)) })
     }
 
-    fn record_format(&self) -> &'static str {
-        if self.0.cfg.dsa.is_some() {
-            return match self.0.mla[0].format() {
-                cuteafd_core::MlaKvLayout::Bf16 => "kimi_k31_bf16_mla_e4m3_pow2_index_v1",
-                cuteafd_core::MlaKvLayout::Fp8 => "kimi_k31_fp8_mla_e4m3_pow2_index_v1",
-            };
-        }
-        match self.0.mla[0].format() {
-            cuteafd_core::MlaKvLayout::Bf16 => "kimi_k3_bf16_mla_tp2_kda_f32_v1",
-            cuteafd_core::MlaKvLayout::Fp8 => "kimi_k3_ds_fp8_mla_tp2_kda_f32_v1",
-        }
+    /// The MLA records (K3.1: with its E4M3 pow2 DSA index keys) beside FP32 KDA state, and the
+    /// drafter records its marks and pooled pages retain.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        let cfg = &self.0.cfg;
+        let schema = if cfg.dsa.is_some() { "kimi_k31_kda_f32_index_e4m3_pow2_v1" } else { "kimi_k3_kda_f32_v1" };
+        cuteafd_core::PrefixIdentity::new(schema, cuteafd_core::KvRecords::Mla { layout: self.0.mla[0].format(),
+                latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim })
+            .with_draft(self.0.draft.as_ref().map(|draft| draft.common().kv_records()))
+            .with_split(self.0.split)
     }
-    fn layout(&self) -> FamilyLayout { self.0.layout }
+    fn layout(&self) -> FamilyLayout {
+        FamilyLayout { draft_page_bytes: self.0.draft.as_ref().map_or(0, |draft| draft.common().mla_draft_page_bytes()),
+            ..self.0.layout }
+    }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.units }
     /// The bound frontier carries the unit list every submission and commit compares.
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
@@ -459,7 +466,7 @@ mod tests {
             (PageOwners::Uniform, MarkStore::Pool { pages: 2, reserved: 2 }),
             (PageOwners::Parity, MarkStore::Arena)] {
             let layout = FamilyLayout { pages: 16, page_rows: MLA_PAGE_ROWS, page_bytes: 128,
-                mark_bytes: 64, draft_bytes: 0, rule: PREFIX_REUSE, mark_store, page_owners };
+                mark_bytes: 64, draft_bytes: 0, rule: PREFIX_REUSE, mark_store, page_owners, draft_page_bytes: 0 };
             let mut pool = diagnostic_pool(layout);
             assert_eq!(pool.is_parity(), page_owners == PageOwners::Parity);
             assert_eq!(pool.page_rows(), layout.page_rows);
@@ -891,8 +898,15 @@ mod tests {
             let index_copies = copies;
             assert_eq!(family.layout().page_bytes, copies * 64 * cache_format.record_bytes()
                 + if indexer { index_copies * 8448 } else { 0 });
+            let identity = family.record_format();
+            assert_eq!(identity.split, match attention {
+                AttentionPlacement::Heads => cuteafd_core::KvSplit::Heads { ranks: 2 },
+                AttentionPlacement::Context => cuteafd_core::KvSplit::Tokens { ranks: 2 },
+                _ => cuteafd_core::KvSplit::Layers { ranks: 2 },
+            });
+            assert_eq!(identity.kv.record_bytes(), Some(cache_format.record_bytes()));
             if indexer {
-                assert!(family.record_format().starts_with("kimi_k31_"));
+                assert!(identity.schema.starts_with("kimi_k31_"));
                 for rank in 0..2 {
                     let segments = family.page_buffers(rank, 0, 1)?;
                     let index_layers = match attention {

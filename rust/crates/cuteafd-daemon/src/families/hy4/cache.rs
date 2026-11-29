@@ -474,11 +474,12 @@ impl<'a> Hy4Prefix<'a> {
 impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     type Placement = Hy4Placement;
 
-    fn record_format(&self) -> &'static str {
-        match self.ranks[0].kv_format {
-            MlaKvLayout::Fp8 => "mla_fp8_ds_v1",
-            MlaKvLayout::Bf16 => "mla_bf16_v1",
-        }
+    /// Hy4's 512 + 64 MLA records with its DSA index keys, layer-split or parity-split.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+        let ranks = self.ranks.len();
+        PrefixIdentity::new("hy4_dsa_index_v1", KvRecords::mla(self.ranks[0].kv_format))
+            .with_split(if self.parity { KvSplit::Tokens { ranks } } else { KvSplit::layers(ranks) })
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -503,7 +504,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
                 PageOwners::Parity
             } else {
                 PageOwners::Uniform
-            },
+            }, draft_page_bytes: 0,
         }
     }
 

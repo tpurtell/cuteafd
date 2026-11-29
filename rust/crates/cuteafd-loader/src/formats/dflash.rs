@@ -558,6 +558,10 @@ pub struct DraftCacheLayout {
 }
 
 impl DraftCacheLayout {
+    /// One full-context draft page: `page_rows` rows of every full layer's records, the host
+    /// tier's draft-page slab ([`cuteafd_core::prefix::HostCacheGeometry::draft_page_bytes`]).
+    pub fn page_bytes(&self) -> usize { self.page_rows * self.record_bytes * self.full_layers }
+
     pub fn cache_bytes(&self) -> Result<u64> {
         self.full_bytes.checked_add(self.window_bytes)
             .ok_or_else(|| unsupported("draft pool total overflow"))

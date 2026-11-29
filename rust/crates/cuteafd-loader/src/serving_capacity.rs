@@ -264,6 +264,22 @@ pub struct FamilyCacheGeometry {
     pub ranks: Vec<RankCacheGeometry>,
 }
 
+impl FamilyCacheGeometry {
+    /// How the ranks split the records a prefix snapshot copies ([`cuteafd_core::PrefixIdentity`]).
+    pub fn kv_split(&self) -> cuteafd_core::KvSplit {
+        use cuteafd_core::KvSplit;
+        let ranks = self.ranks.len();
+        match self.placement {
+            _ if ranks <= 1 => KvSplit::Whole,
+            KvPlacement::SingleDevice => KvSplit::Whole,
+            KvPlacement::Replicated => KvSplit::Replicated { ranks },
+            KvPlacement::PartitionedHeads => KvSplit::Heads { ranks },
+            KvPlacement::PartitionedLayers => KvSplit::Layers { ranks },
+            KvPlacement::PartitionedContext => KvSplit::Tokens { ranks },
+        }
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CacheGeometryError {
     #[error("checkpoint max_position_embeddings must be a positive integer")]
@@ -1412,11 +1428,11 @@ mod tests {
     fn mimo_compact_swa_and_mtp_keep_hidden_history_bf16() {
         for config in [mimo_flash_config(), mimo_pro_config()] {
             let cfg = full_mimo(config, 2, 3);
-            let mut identities = std::collections::BTreeSet::new();
+            let mut identities = std::collections::HashSet::new();
             for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
                 (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
                 let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
-                assert!(identities.insert(kv.record_format()));
+                assert!(identities.insert(kv.prefix_identity(&cfg, 1, None)));
                 for ranks in [1, 2] {
                     let target = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 0).unwrap();
                     let mtp = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 3).unwrap();

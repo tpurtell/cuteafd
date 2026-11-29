@@ -419,7 +419,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             unit_rows: page_rows,
             page_bytes: bytes_per_dsa_page_total,
             mark_bytes: cache0.mark_bytes_per_slot as u64,
-            draft_bytes: 0,
+            draft_bytes: 0, draft_page_bytes: 0,
         };
         geom.chunk_bytes()
     };
@@ -430,7 +430,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             unit_rows: page_rows,
             page_bytes: bytes_per_dsa_page_total,
             mark_bytes: cache0.mark_bytes_per_slot as u64,
-            draft_bytes: 0,
+            draft_bytes: 0, draft_page_bytes: 0,
         };
         geom.resolve(
             request.host_cache_bytes,

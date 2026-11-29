@@ -195,6 +195,8 @@ pub struct CacheLayout {
     pub page_bytes: usize,
     pub head_parts: usize,
     pub kv_format: GqaRowKvLayout,
+    /// The global layers' K|V rows over every KV head of the model.
+    pub records: cuteafd_core::KvRecords,
     pub global_layers: Vec<usize>,
     /// One local-ring row on this rank: [`RING_LAYOUT`] K and V of its heads.
     pub ring_record_bytes: usize,
@@ -231,7 +233,18 @@ impl CacheLayout {
         ensure!(sequence_bytes == ring_sequence_bytes + conv.slot_stride*4, "Inkling serialized state inventory differs");
         let ring_record_bytes = RING_LAYOUT.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim);
         Ok(Self { layers, sequence_bytes, ring_sequence_bytes, ring_offsets, conv,
-            sequences, pool_pages, page_bytes, head_parts, kv_format, global_layers, ring_record_bytes })
+            sequences, pool_pages, page_bytes, head_parts, kv_format,
+            records: cuteafd_core::KvRecords::gqa_rows(kv_format, cfg.kv_heads, cfg.head_dim), global_layers, ring_record_bytes })
+    }
+    /// Prefix-cache identity of a snapshot over `ranks` banks of this layout: the global
+    /// layers' K|V rows (head-split under two head parts, else whole layers per rank), the
+    /// local rings and contiguous FP32 convolution lags in the marks (their native
+    /// precision), and the drafter records a snapshot retains.
+    pub fn prefix_identity(&self, ranks: usize, draft: Option<cuteafd_core::KvRecords>) -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::KvSplit;
+        let split = if ranks <= 1 { KvSplit::Whole } else if self.head_parts > 1 { KvSplit::Heads { ranks } }
+            else { KvSplit::Layers { ranks } };
+        cuteafd_core::PrefixIdentity::new("inkling2_swa_rings_conv_f32_v1", self.records).with_draft(draft).with_split(split)
     }
     pub fn ring_record_bytes(&self) -> usize { self.ring_record_bytes }
     pub fn ring_stride_records(&self) -> usize { self.ring_sequence_bytes / self.ring_record_bytes() }
@@ -325,7 +338,12 @@ mod tests {
         assert_eq!(fp8.page_bytes, 64*2112);
         assert_eq!(bf16.sequence_bytes, fp8.sequence_bytes);
         assert_eq!(bf16.layer_page_bytes()? - fp8.layer_page_bytes()?, 32768*64*(4096-2112));
-        assert_ne!(crate::families::inkling2::record_format(fp8.kv_format), crate::families::inkling2::record_format(bf16.kv_format));
+        assert_ne!(fp8.prefix_identity(1, None), bf16.prefix_identity(1, None));
+        assert_eq!(fp8.prefix_identity(1, None).kv.record_bytes(), Some(2112));
+        let heads = CacheLayout::with_head_parts(&cfg, 16, 32768, GqaRowKvLayout::Fp8, 2)?;
+        assert_eq!(heads.prefix_identity(2, None).split, cuteafd_core::KvSplit::Heads { ranks: 2 });
+        assert_eq!(heads.prefix_identity(2, None).kv, fp8.prefix_identity(1, None).kv, "model geometry, not one part's");
+        assert_ne!(heads.prefix_identity(2, None), fp8.prefix_identity(1, None));
         Ok(())
     }
     #[test]

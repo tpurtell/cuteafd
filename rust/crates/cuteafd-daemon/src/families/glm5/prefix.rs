@@ -284,6 +284,7 @@ impl<'e, 'a> Prefix<NativePrefix<'e, 'a>> {
 
 pub(crate) trait PrefixDevice {
     fn layout(&self) -> FamilyLayout;
+    fn identity(&self) -> cuteafd_core::PrefixIdentity;
     fn capture(&self, slot: MarkSlot, placement: &GlmPlacement, len: usize) -> Result<(), BoxError>;
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError>;
     fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>;
@@ -316,6 +317,7 @@ pub(crate) trait PrefixDevice {
 impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     type Placement = GlmPlacement;
     fn layout(&self) -> FamilyLayout{ self.device.layout() }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.device.identity() }
     fn pages<'p>(&self, placement: &'p GlmPlacement) -> &'p [u32] {
         &placement.pages
     }
@@ -332,7 +334,6 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.bind(placement) }
     fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.discard(placement) }
     fn quarantine_draft_pages(&self, placement: &GlmPlacement) { self.device.quarantine_draft_pages(placement) }
-    fn draft_page_bytes(&self) -> usize{ self.device.draft_page_bytes() }
     fn admit_draft_pages(&self, placement: &mut GlmPlacement, capacity: usize) -> Result<(), BoxError>{ self.device.admit_draft_pages(placement, capacity) }
     fn draft_pages_valid(&self, attachment: &cuteafd_engine::prefix::DraftPageAttachment) -> bool{ self.device.draft_pages_valid(attachment) }
     fn draft_pages_revocable(&self, attachment: &cuteafd_engine::prefix::DraftPageAttachment) -> bool{ self.device.draft_pages_revocable(attachment) }
@@ -354,6 +355,24 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
 }
 
 impl PrefixDevice for NativePrefix<'_, '_> {
+    /// The GLM latent records (with each paged layer's DSA index keys), split as the engine
+    /// places attention, plus the drafter records a snapshot carries: a window-ring drafter's
+    /// marks or pooled draft pages.
+    fn identity(&self) -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+        let cfg = &self.engine.cfg;
+        let kv = KvRecords::Mla { layout: cuteafd_loader::families::glm5::KV_LAYOUT,
+            latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim };
+        let ranks = self.engine.ranks();
+        let split = if self.parity() { KvSplit::Tokens { ranks } }
+            else if ranks == 1 { KvSplit::Whole }
+            else if self.engine.layers_kv() { KvSplit::Layers { ranks } }
+            else { KvSplit::Replicated { ranks } };
+        let schema = if self.paged.iter().any(|(_, _, index)| index.is_some()) { "glm5_dsa_index_v1" } else { "glm5_v1" };
+        let draft = self.engine.drafter.as_ref().filter(|_| self.draft_marks.is_some() || self.draft_page_bytes() > 0)
+            .map(|drafter| drafter.kv_records());
+        PrefixIdentity::new(schema, kv).with_draft(draft).with_split(split)
+    }
 
     fn layout(&self) -> FamilyLayout {
         FamilyLayout {
@@ -361,7 +380,8 @@ impl PrefixDevice for NativePrefix<'_, '_> {
             pages: self.engine.pages,
             page_bytes: self.page_bytes(),
             mark_bytes: self.mark_bytes(),
-            draft_bytes: self.draft_page_bytes(),
+            draft_bytes: 0,
+            draft_page_bytes: self.draft_page_bytes(),
             rule: if self.partial { ReuseRule::paged(PAGE_ROWS) } else { ReuseRule::EXACT },
             mark_store: MarkStore::Arena,
             page_owners: if self.parity() { PageOwners::Parity } else { PageOwners::Uniform },
@@ -873,6 +893,9 @@ mod ownership_tests {
     }
     impl PrefixDevice for MockDevice {
         fn layout(&self) -> FamilyLayout { self.layout }
+        fn identity(&self) -> cuteafd_core::PrefixIdentity {
+            cuteafd_core::PrefixIdentity::new("glm5_mock_v1", cuteafd_core::KvRecords::mla(cuteafd_core::MlaKvLayout::Fp8))
+        }
         fn capture(&self, _slot: MarkSlot, _placement: &GlmPlacement, _len: usize) -> Result<(), BoxError> { Ok(()) }
         fn restore(&self, _mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError> { placement.len = len; if let Some(slot) = placement.draft_slot { self.frontiers.borrow_mut()[slot] = len; } Ok(()) }
         fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> { if let Some(slot) = placement.draft_slot { self.frontiers.borrow_mut()[slot] = 0; } Ok(()) }
@@ -920,7 +943,7 @@ mod ownership_tests {
             let family = Prefix { device: MockDevice {
                 layout: FamilyLayout { page_rows: PAGE_ROWS, pages, page_bytes: 64,
                     mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
-                    page_owners: if parity { PageOwners::Parity } else { PageOwners::Uniform } },
+                    page_owners: if parity { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0 },
                 frontiers: std::cell::RefCell::new([0; 3]) } };
             let mut cache = PrefixCache::<StubCopyEngine>::new(family.layout(), PrefixConfig {
                 entries: 0, mark_slots: 0, keep_logits: false, min_tokens: PAGE_ROWS }, None)?;

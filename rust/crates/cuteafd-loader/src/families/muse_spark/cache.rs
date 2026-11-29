@@ -33,14 +33,6 @@ fn invalid(what: &'static str) -> CacheGeometryError {
 /// Target KV records when a launch names none: BF16 until paired quality qualifies FP8.
 pub const DEFAULT_KV: GqaRowKvLayout = GqaRowKvLayout::Bf16;
 
-/// Prefix-cache identity of the target KV records ([`cuteafd_core::GqaRowKvLayout`];
-/// the DFlash ring chooses its format independently).
-pub const fn record_format(kv: cuteafd_core::GqaRowKvLayout) -> &'static str {
-    match kv {
-        cuteafd_core::GqaRowKvLayout::Bf16 => "muse_bf16_kv_v1",
-        cuteafd_core::GqaRowKvLayout::Fp8 => "muse_fp8_head_scales_kv_v1",
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuseCacheLayout {
@@ -79,6 +71,13 @@ impl MuseCacheLayout {
             placement: if ranks == 1 { KvPlacement::SingleDevice } else { KvPlacement::PartitionedHeads },
             ranks: vec![rank; ranks],
         } })
+    }
+
+    /// Prefix-cache identity of a snapshot: the full layers' K|V rows, the sliding layers'
+    /// windows in the marks, head-split across the ranks. The DFlash ring restores cold.
+    pub fn prefix_identity(&self, cfg: &MuseSparkConfig) -> cuteafd_core::PrefixIdentity {
+        cuteafd_core::PrefixIdentity::new("muse_swa_windows_v1",
+            cuteafd_core::KvRecords::gqa_rows(self.format, cfg.kv_heads, cfg.head_dim)).with_split(self.geometry.kv_split())
     }
 }
 
@@ -170,7 +169,11 @@ mod tests {
     fn scaled_records_charge_payload_and_scale_alias_once() {
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
         assert_eq!(DEFAULT_KV, GqaRowKvLayout::Bf16, "quality gates precede default changes");
-        assert_ne!(record_format(GqaRowKvLayout::Bf16), record_format(GqaRowKvLayout::Fp8));
+        let identity = |ranks, format| MuseCacheLayout::with_format(&cfg, ranks, format).unwrap().prefix_identity(&cfg);
+        assert_ne!(identity(1, GqaRowKvLayout::Bf16), identity(1, GqaRowKvLayout::Fp8));
+        assert_ne!(identity(1, GqaRowKvLayout::Fp8), identity(2, GqaRowKvLayout::Fp8));
+        assert_eq!(identity(2, GqaRowKvLayout::Fp8).split, cuteafd_core::KvSplit::Heads { ranks: 2 });
+        assert_eq!(identity(1, GqaRowKvLayout::Bf16).kv.record_bytes(), Some(cfg.kv_heads * cfg.head_dim * 4));
         for (ranks, bytes) in [(1, 2176), (2, 1088)] {
             let format = GqaRowKvLayout::Fp8;
             let cache = MuseCacheLayout::with_format(&cfg, ranks, format).unwrap();

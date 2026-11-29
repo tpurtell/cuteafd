@@ -147,7 +147,7 @@ pub struct Admitted<P> {
 /// handles), so an entry is self-describing given the family's layout.
 #[derive(Clone)]
 pub struct HostPayload<M = ()> {
-    pub record_format: &'static str,
+    pub record_format: cuteafd_core::PrefixIdentity,
     pub session: Option<String>,
     pub after: After,
     pub media: Vec<MediaSpan>,
@@ -301,12 +301,6 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// `host`: the pinned host tier's knobs and copy engine (`None`, or a zero `bytes`, keeps it off).
     pub fn new(layout: FamilyLayout, config: PrefixConfig, host: Option<(cuteafd_hostcache::config::Config, E)>)
         -> Result<Self, PrefixError> {
-        Self::new_with_draft_pages(layout, config, host, 0)
-    }
-
-    pub fn new_with_draft_pages(layout: FamilyLayout, config: PrefixConfig,
-        host: Option<(cuteafd_hostcache::config::Config, E)>, draft_page_bytes: usize)
-        -> Result<Self, PrefixError> {
         // Before the host tier pins its memory.
         if layout.page_owners == PageOwners::Parity && (layout.pages % 2 != 0 || layout.mark_store != MarkStore::Arena) {
             return Err(PrefixError::Layout("parity half pools need an even page count and arena marks"));
@@ -327,7 +321,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 if layout.mark_bytes > 0 {
                     host_config.min_tokens = host_config.min_tokens.min(u32::try_from(config.min_tokens.max(1)).unwrap_or(u32::MAX));
                 }
-                HostCache::with_rule(host_config, layout.host_layout().with_draft_pages(draft_page_bytes), engine, layout.rule, EvictionOrder::LeastRecent)
+                HostCache::with_rule(host_config, layout.host_layout(), engine, layout.rule, EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?
             }),
             _ => None,

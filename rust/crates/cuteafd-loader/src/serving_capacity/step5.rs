@@ -89,6 +89,9 @@ pub struct Step5CacheLayout {
     pub geometry: FamilyCacheGeometry,
     pub context: u64,
     pub kv_format: GqaPlaneKvLayout,
+    /// KV heads and head dims of every attention layer's K and V planes.
+    pub kv_heads: usize,
+    pub head_dim: usize,
     pub mtp_hidden_rows: u64,
     /// Target SWA rings: [`swa_ring`] of one prefill unit.
     pub ring: cuteafd_core::prefix::AppendRing,
@@ -301,8 +304,19 @@ impl Step5CacheLayout {
                     else { KvPlacement::PartitionedHeads },
                 ranks: costs,
             },
-            context, kv_format, mtp_hidden_rows, ring, mtp_ring, mtp_history, step_rows, window,
+            context, kv_format, kv_heads: cfg.groups, head_dim: cfg.dim, mtp_hidden_rows, ring, mtp_ring, mtp_history,
+            step_rows, window,
         })
+    }
+
+    /// Prefix-cache identity of a snapshot: the K and V planes of the paged CSA-64 layers,
+    /// the SWA rings and E4M3 marks, split as the ranks own them; MTP predictors' rings and
+    /// hidden history ride the marks in the same planes.
+    pub fn prefix_identity(&self) -> cuteafd_core::PrefixIdentity {
+        let records = cuteafd_core::KvRecords::gqa_planes(self.kv_format, self.kv_heads, self.head_dim);
+        cuteafd_core::PrefixIdentity::new("step5_csa64_e4m3_marks_v1", records)
+            .with_draft(self.mtp_history.is_some().then_some(records))
+            .with_split(self.geometry.kv_split())
     }
 
     pub fn query_heads(&self, rank: usize, layer: usize) -> Result<usize, CacheGeometryError> {

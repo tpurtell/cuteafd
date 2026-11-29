@@ -215,16 +215,18 @@ impl<'a> InklingPrefix<'a> {
 }
 impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
     type Placement = Placement;
-    fn record_format(&self) -> &'static str { cuteafd_loader::families::inkling2::record_format(self.bank.layout.kv_format) }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        self.bank.layout.prefix_identity(self.banks().count(), self.draft.as_ref().map(|draft| draft.drafter.kv_records()))
+    }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
         FamilyLayout { page_rows: 64, pages: self.bank.layout.pool_pages,
             page_bytes: self.banks().map(|bank| bank.layout.page_bytes * bank.layout.global_layers.len()).sum(),
             mark_bytes: self.banks().map(|bank| bank.layout.sequence_bytes).sum::<usize>()+self.draft.as_ref().map_or(0,|draft|draft.marks.iter().map(|marks|marks.bytes()).sum()), draft_bytes: 0,
-            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default() }
+            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default(),
+            draft_page_bytes: self.draft.as_ref().map_or(0, |draft| draft.drafter.page_bytes()) }
     }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.units }
-    fn draft_page_bytes(&self)->usize {self.draft.as_ref().map_or(0,|draft|draft.drafter.page_bytes())}
     fn quarantine_draft_pages(&self,placement:&Placement) {
         if let Some(draft)=&self.draft {draft.drafter.quarantine_pages(placement.slot);}
     }

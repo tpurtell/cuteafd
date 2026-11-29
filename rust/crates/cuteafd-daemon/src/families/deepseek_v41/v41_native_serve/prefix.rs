@@ -169,7 +169,7 @@ pub(crate) fn layout(units: usize, draft: bool) -> FamilyLayout {
         draft_bytes: 0,
         rule: ReuseRule::V41,
         mark_store: MarkStore::Arena,
-        page_owners: cuteafd_engine::prefix::PageOwners::Uniform,
+        page_owners: cuteafd_engine::prefix::PageOwners::Uniform, draft_page_bytes: 0,
     }
 }
 

@@ -3,6 +3,7 @@ use super::entry::Mark;
 use super::marks::MarkSlot;
 use super::pages::TailCopy;
 use cuteafd_core::prefix::ReuseRule;
+use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_hostcache::pool::Layout;
 use serde::Serialize;
@@ -220,6 +221,9 @@ pub struct FamilyLayout {
     /// Bytes of drafter state kept with a snapshot (0: drafters restore cold, masked by
     /// `context_valid_from`).
     pub draft_bytes: usize,
+    /// Bytes of one full-context drafter page of [`super::DRAFT_PAGE_ROWS`] rows (0: no pooled
+    /// draft pages). Draft pages take their own host slab class under the same quota.
+    pub draft_page_bytes: usize,
     /// How partial matches are reused. Exact frontiers restore the mark byte-exactly; a partial
     /// rule (`align > 0`) resumes at `common` rounded down to `align` minus `replay` rows, with
     /// no mark: the family starts its positional state empty there and the prefill of the
@@ -234,7 +238,14 @@ pub struct FamilyLayout {
 impl FamilyLayout {
     /// The host tier's slab sizes for this family.
     pub fn host_layout(&self) -> Layout {
-        Layout::family(self.page_bytes, self.mark_bytes.max(1), self.draft_bytes)
+        Layout::family(self.page_bytes, self.mark_bytes.max(1), self.draft_bytes).with_draft_pages(self.draft_page_bytes)
+    }
+
+    /// The host tier's four size classes, as offline admission sizes them.
+    pub fn host_geometry(&self) -> cuteafd_core::prefix::HostCacheGeometry {
+        cuteafd_core::prefix::HostCacheGeometry { unit_rows: self.page_rows as u64, page_bytes: self.page_bytes as u64,
+            mark_bytes: self.mark_bytes as u64, draft_bytes: self.draft_bytes as u64,
+            draft_page_bytes: self.draft_page_bytes as u64 }
     }
 }
 
@@ -251,8 +262,6 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     type Placement;
 
     fn layout(&self) -> FamilyLayout;
-    /// Full-context draft pages use their own host slab class, under the same quota.
-    fn draft_page_bytes(&self) -> usize { 0 }
     /// Reserve live growth and private proposal/tail credit before request publication.
     fn admit_draft_pages(&self, placement: &mut Self::Placement, capacity: usize) -> Result<(), BoxError> {
         let _ = (placement, capacity);
@@ -317,9 +326,12 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
         let _ = page;
         Vec::new()
     }
-    /// Record schema carried by host snapshots; formats cannot share restored bytes.
-    fn record_format(&self) -> &'static str {
-        "opaque_v1"
+    /// What a host snapshot's bytes are ([`PrefixIdentity`]): a snapshot restores only into a
+    /// family whose identity is equal, checked before any copy. The default is for
+    /// checkpoint-native caches outside the shared KV layouts (DeepSeek V4/V4.1); every family
+    /// on [`cuteafd_core::KvRecords`] layouts derives its own.
+    fn record_format(&self) -> PrefixIdentity {
+        PrefixIdentity::NATIVE
     }
     /// Earliest retained row a continuing writer may change. Lagging predictors can write
     /// before the target frontier; capture and restore must privately copy those pages.
@@ -364,7 +376,7 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     /// must not release those references after an unproved drain.
     fn quarantine_draft_pages(&self, placement: &Self::Placement) {
         let _ = placement;
-        debug_assert_eq!(self.draft_page_bytes(), 0,
+        debug_assert_eq!(self.layout().draft_page_bytes, 0,
             "a pooled drafter must implement irreversible live-binding quarantine");
     }
     /// Failure cleanup may need more streams than ordinary snapshot maintenance.

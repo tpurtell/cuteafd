@@ -335,7 +335,7 @@ impl<'a> Step5Recipe<'a> {
             unit_rows: PAGE_ROWS,
             page_bytes: checked_sum(figures.cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes))?,
             mark_bytes: checked_sum(figures.cache.ranks.iter().map(|rank| rank.mark_bytes))?,
-            draft_bytes: 0,
+            draft_bytes: 0, draft_page_bytes: 0,
         };
         let host_cache_bytes = if !inputs.marks.host || inputs.marks.entries == 0 { 0 } else {
             host_geometry.resolve(inputs.host.cache_bytes, inputs.context, inputs.sequences as u64,

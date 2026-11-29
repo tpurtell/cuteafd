@@ -258,7 +258,7 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
         pages = layout.pages, page_rows = layout.page_rows, kv_format = %engine.kv_format, host_bytes, points = ?args.points(),
         "Qwen 3.8 Flash Next prefix cache");
     cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,
-        &format!("{} full-attention + BF16 index + GDN/PLE state", engine.kv_format), host_bytes);
+        &cuteafd_engine::prefix::PrefixFamily::record_format(&family).to_string(), host_bytes);
     Ok((family, cache))
 }
 

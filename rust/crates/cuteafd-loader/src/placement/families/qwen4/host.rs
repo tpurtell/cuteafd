@@ -331,7 +331,7 @@ pub fn prefix_geometry(cfg: &Qwen4Config, layers: usize, mtp: bool,
         .map_err(|error| Refusal::InvalidFact(format!("Qwen host prefix geometry: {error:#}")))?;
     let rank = cache.ranks.first().ok_or_else(|| Refusal::InvalidFact("Qwen host cache has no owner".into()))?;
     Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
-        page_bytes: rank.persistent_unit_bytes, mark_bytes: rank.retained_mark_bytes, draft_bytes: 0 })
+        page_bytes: rank.persistent_unit_bytes, mark_bytes: rank.retained_mark_bytes, draft_bytes: 0, draft_page_bytes: 0 })
 }
 
 /// The automatic or explicit host prefix quota and its chunk.

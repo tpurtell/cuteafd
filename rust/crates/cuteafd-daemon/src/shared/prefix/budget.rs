@@ -3,6 +3,7 @@
 use super::parse_bytes;
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::FamilyLayout;
+use cuteafd_hostcache::pool::Class;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,27 +49,28 @@ pub(crate) fn host_total() -> Result<u64> { Ok(host_memory()?.total) }
 
 /// Full-context KV for max concurrency plus four; independent of device retention counts.
 pub(crate) fn retained_bytes(layout: FamilyLayout, concurrency: usize, max_context: usize, chunk: u64) -> Result<u64> {
-    cuteafd_core::prefix::host_cache_required_bytes(max_context as u64, concurrency as u64,
-        layout.page_rows as u64, layout.page_bytes as u64,
-        layout.mark_bytes.max(1) as u64, layout.draft_bytes as u64, chunk)
+    layout.host_geometry().required_bytes(max_context as u64, concurrency as u64, chunk)
         .context("invalid geometry or overflow for automatic host prefix budget")
 }
 
 pub(crate) fn resolve_bytes(layout: FamilyLayout, explicit: Option<u64>, concurrency: usize,
     max_context: usize, chunk: u64, memory: HostMemory) -> Result<u64> {
-    cuteafd_core::prefix::HostCacheGeometry { unit_rows: layout.page_rows as u64,
-        page_bytes: layout.page_bytes as u64, mark_bytes: layout.mark_bytes as u64,
-        draft_bytes: layout.draft_bytes as u64 }
-        .resolve(explicit, max_context as u64, concurrency as u64, memory.total, chunk)
+    layout.host_geometry().resolve(explicit, max_context as u64, concurrency as u64, memory.total, chunk)
         .context("invalid geometry or overflow for automatic host prefix budget")
 }
 
-pub(crate) fn eviction_headroom(layout: FamilyLayout, tokens: u64) -> Result<[u64; 4]> {
-    let [pages, marks, draft] = cuteafd_core::prefix::HostCacheGeometry {
-        unit_rows: layout.page_rows as u64, page_bytes: layout.page_bytes as u64,
-        mark_bytes: layout.mark_bytes as u64, draft_bytes: layout.draft_bytes as u64,
-    }.eviction_headroom_bytes(tokens).context("host eviction headroom overflow")?;
-    Ok([pages, marks, draft, 0])
+/// Pressure headroom of each host slab class: the four generic classes, and no scores row
+/// (V4.1 sizes its own).
+pub(crate) fn eviction_headroom(layout: FamilyLayout, tokens: u64) -> Result<[u64; Class::ALL.len()]> {
+    let [pages, marks, draft, draft_pages] = layout.host_geometry().eviction_headroom_bytes(tokens)
+        .context("host eviction headroom overflow")?;
+    Ok(Class::ALL.map(|class| match class {
+        Class::Page => pages,
+        Class::Tail => marks,
+        Class::Draft => draft,
+        Class::DraftPage => draft_pages,
+        Class::Scores => 0,
+    }))
 }
 
 /// Resident pinned bytes are attribution only; the host cache, deferred scoring
@@ -101,7 +103,7 @@ mod tests {
         for (family, page_rows, page_bytes, mark_bytes, context) in fixtures {
             let layout = FamilyLayout { page_rows, pages: 8192, page_bytes, mark_bytes,
                 draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
-                mark_store: Default::default(), page_owners: Default::default() };
+                mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
             for context in [context, 4096] {
                 let class = |count: u64, bytes: u64| {
                     count.div_ceil(chunk / bytes) * chunk
@@ -144,7 +146,7 @@ mod tests {
             let layout = FamilyLayout { page_rows: 256, pages: 4096,
                 page_bytes: (full + usize::from(mtp)) * (256 * (kv.record_bytes(cfg.kv_heads, cfg.head_dim) + 256) + 64 * 256),
                 mark_bytes: marks, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
-                mark_store: Default::default(), page_owners: Default::default() };
+                mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
             let runtime = resolve_bytes(layout, None, concurrency as usize, context as usize, 256 << 20, memory)?;
             assert_eq!(report.host_budget_bytes, runtime, "MTP={mtp}, KV={kv:?}, report={report:?}");
             quotas.push(runtime);
@@ -158,7 +160,7 @@ mod tests {
         assert_eq!(cuteafd_core::prefix::default_host_cache_bytes(183 * GIB), 32 * GIB);
         assert_eq!(cuteafd_core::prefix::default_host_cache_bytes(64 * GIB), 16 * GIB);
         let layout = FamilyLayout { page_rows: 1, pages: 1, page_bytes: GIB as usize, mark_bytes: 0,
-            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default() };
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let resolve = |memory| resolve_bytes(layout, None, 16, 200, GIB, memory).unwrap();
         assert_eq!(resolve(HostMemory { total: 128 * GIB, available: 96 * GIB }), 32 * GIB);
         assert_eq!(resolve(HostMemory { total: 64 * GIB, available: 24 * GIB }), 16 * GIB);
@@ -166,10 +168,39 @@ mod tests {
         Ok(())
     }
 
+    /// Full-context draft pages are the fourth slab: the automatic quota charges `context / 64`
+    /// of them per conversation in their own chunks, and pressure headroom lands in the
+    /// draft-page class, never in the scores row V4.1 alone sizes.
+    #[test]
+    fn draft_pages_take_their_own_quota_and_headroom_class() -> Result<()> {
+        let target = FamilyLayout { page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(),
+            page_owners: Default::default(), draft_page_bytes: 0 };
+        let drafted = FamilyLayout { draft_page_bytes: 256, ..target };
+        assert_eq!(drafted.host_layout().draft_page, 256);
+        // Six conversations of 65 rows: twelve pages (six chunks), twelve marks (two chunks)
+        // and twelve 256 B draft pages (three chunks of four).
+        assert_eq!(retained_bytes(target, 2, 65, 1024)?, 8 * 1024);
+        assert_eq!(retained_bytes(drafted, 2, 65, 1024)?, 11 * 1024);
+        let memory = HostMemory { total: 1 << 20, available: 1 << 20 };
+        assert_eq!(resolve_bytes(drafted, None, 2, 65, 1024, memory)?, 11 * 1024);
+        assert_eq!(resolve_bytes(drafted, Some(4096), 2, 65, 1024, memory)?, 4096);
+        let index = |class: Class| Class::ALL.iter().position(|&c| c == class).unwrap();
+        let headroom = eviction_headroom(drafted, 129)?;
+        assert_eq!(headroom[index(Class::Page)], 3 * 512);
+        assert_eq!(headroom[index(Class::Tail)], 140);
+        assert_eq!(headroom[index(Class::DraftPage)], 3 * 256);
+        assert_eq!(headroom[index(Class::Draft)], 0);
+        assert_eq!(headroom[index(Class::Scores)], 0);
+        assert_eq!(eviction_headroom(target, 129)?[index(Class::DraftPage)], 0);
+        assert_eq!(eviction_headroom(drafted, 0)?, [0; Class::ALL.len()]);
+        Ok(())
+    }
+
     #[test]
     fn auto_never_allocates_more_than_full_retention_or_a_fractional_chunk() -> Result<()> {
         let layout = FamilyLayout { page_rows: 64, pages: 100, page_bytes: 512, mark_bytes: 140,
-            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default() };
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         // Six conversations: twelve pages in six chunks and twelve marks in two.
         assert_eq!(retained_bytes(layout, 2, 65, 1024)?, 8 * 1024);
         let memory = HostMemory { total: 32768, available: 32000 };

@@ -749,7 +749,7 @@ impl HostFacts {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
             page_bytes: cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
             mark_bytes: cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
-                + if draft { 3 * 128 * 528 } else { 0 }, draft_bytes: 0 };
+                + if draft { 3 * 128 * 528 } else { 0 }, draft_bytes: 0, draft_page_bytes: 0 };
         ensure!(chunk > 0, "V4.1 host cache chunk must be positive");
         let prefix_bytes = if prefix_enabled { geometry.resolve(prefix, context, concurrency, host.0, chunk)
             .context("invalid V4.1 host prefix quota")? } else { 0 };

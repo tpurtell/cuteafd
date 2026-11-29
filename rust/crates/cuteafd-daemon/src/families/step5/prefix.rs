@@ -56,7 +56,7 @@ impl Frontier {
 pub(super) struct Step5Prefix<'e, 'a, T = ()> {
     ranks: Vec<&'e RefCell<CacheRank<'a>>>,
     layout: FamilyLayout,
-    kv_format: cuteafd_core::GqaPlaneKvLayout,
+    identity: cuteafd_core::PrefixIdentity,
     sequences: u64,
     context: u64,
     pending: Pending<T>,
@@ -101,8 +101,8 @@ impl<'e, 'a, T> Step5Prefix<'e, 'a, T> {
             "Step-5 shared pool index overflow");
         let layout = FamilyLayout { page_rows: 64, pages: usize::try_from(pages)?, page_bytes,
             mark_bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
-            mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform };
-        Ok(Self { ranks, layout, kv_format: shape.kv_format, sequences, context, pending })
+            mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 };
+        Ok(Self { ranks, layout, identity: shape.prefix_identity(), sequences, context, pending })
     }
 
     pub(super) fn slots(&self) -> usize { self.ranks[0].borrow().slots() as usize }
@@ -140,12 +140,7 @@ impl<T> PrefixFamily<Frontier> for Step5Prefix<'_, '_, T> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.layout }
-    fn record_format(&self) -> &'static str {
-        match self.kv_format {
-            cuteafd_core::GqaPlaneKvLayout::Bf16 => "step5_bf16_csa64_paged_e4m3_marks_v2",
-            cuteafd_core::GqaPlaneKvLayout::Fp8 => "step5_fp8_head_scales_csa64_paged_e4m3_marks_v2",
-        }
-    }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
     /// Each wave uploads the placement's pages; growth happens between rounds only.
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
@@ -275,10 +270,10 @@ mod tests {
         // No CUDA owners are needed to exercise the production placement hook.
         // A nonzero committed prompt avoids resetting a device sequence at bind.
         let family = Step5Prefix { ranks: Vec::new(), sequences: 3, context: 1 << 20,
-            kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
+            identity: super::super::cache::tests::layout_with_format(65, 1, 3, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).prefix_identity(),
             layout: FamilyLayout { page_rows: 64, pages: 849, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
-                mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform },
+                mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 },
             pending: Pending::<()>::default() };
         let mut cache = PrefixCache::<StubCopyEngine, Frontier>::new(family.layout(), PrefixConfig {
             entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 64 }, None)?;
@@ -354,17 +349,24 @@ mod tests {
         }
         let retired = Rc::new(Cell::new(0));
         let pending = Pending::default();
+        use super::super::cache::tests::layout_with_format;
+        let identity = |ranks, mtp, kv| layout_with_format(65, ranks, mtp, 64, kv).prefix_identity();
+        let bf16 = identity(1, 3, cuteafd_core::GqaPlaneKvLayout::Bf16);
+        assert_eq!(bf16, identity(1, 3, cuteafd_core::GqaPlaneKvLayout::Bf16));
+        assert_eq!(bf16.kv, cuteafd_core::KvRecords::gqa_planes(cuteafd_core::GqaPlaneKvLayout::Bf16, 4, 192));
+        for other in [identity(1, 3, cuteafd_core::GqaPlaneKvLayout::Fp8), identity(2, 3, cuteafd_core::GqaPlaneKvLayout::Bf16),
+            identity(1, 0, cuteafd_core::GqaPlaneKvLayout::Bf16)] {
+            assert_ne!(other, bf16);
+        }
         let mut family = Step5Prefix { ranks: Vec::new(), sequences: 0, context: 0,
-            kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
+            identity: bf16,
             layout: FamilyLayout { page_rows: 64, pages: 1, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
-                mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform },
+                mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 },
             pending: pending.clone() };
-        let bf16_identity = family.record_format();
-        family.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
-        assert_ne!(family.record_format(), bf16_identity);
-        family.kv_format = cuteafd_core::GqaPlaneKvLayout::Bf16;
-        assert_eq!(family.record_format(), bf16_identity);
+        assert_eq!(family.record_format(), bf16);
+        family.identity = identity(1, 3, cuteafd_core::GqaPlaneKvLayout::Fp8);
+        assert_ne!(family.record_format(), bf16);
         let mut placement = Placement { media: None, pages: vec![0], sequence: 0, committed: 1 };
         pending.verify(|| Ok((Evidence(retired.clone()), ())))?;
         assert!(family.bind(&mut placement).is_err());

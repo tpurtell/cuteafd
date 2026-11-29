@@ -383,7 +383,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
             min_tokens: args.prefix_cache_min_tokens };
         let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64),
-            layout.pages as u64, family.record_format(), host_bytes);
+            layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {

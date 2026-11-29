@@ -148,7 +148,7 @@ pub fn prefix_owners(inputs: &V4Inputs, host: &V4Host, partitioned: bool)
     // to the peer; every rank holds every page.
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks[0].persistent_unit_bytes, mark_bytes: cache.ranks[0].retained_mark_bytes,
-        draft_bytes: 0 };
+        draft_bytes: 0, draft_page_bytes: 0 };
     let chunk = geometry.chunk_bytes();
     let quota = geometry.resolve(host.cache_bytes, inputs.max_context, inputs.sequences, host.total, chunk)
         .ok_or(Refusal::Overflow("V4 host prefix quota"))?;

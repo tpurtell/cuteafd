@@ -585,7 +585,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         let mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>()
             + draft_window_bytes;
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE,
-            page_bytes, mark_bytes, draft_bytes: 0 };
+            page_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
         geometry.resolve(opts.host_cache_bytes, context, opts.resolved_concurrency("kimi_k3"),
             host_total, geometry.chunk_bytes()).context("Kimi retained host prefix quota")
     })();

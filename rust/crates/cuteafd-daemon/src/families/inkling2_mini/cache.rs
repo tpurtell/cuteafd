@@ -370,8 +370,8 @@ impl<'a> MiniPrefix<'a> {
 impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
     type Placement = Placement;
 
-    fn record_format(&self) -> &'static str {
-        cuteafd_loader::families::inkling2::record_format(self.bank.layout.kv_format)
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        self.bank.layout.prefix_identity(self.draft.as_ref().and_then(|draft| draft.kv_records()))
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -389,14 +389,12 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
             page_owners: Default::default(),
+            draft_page_bytes: self.draft.as_ref().and_then(|d| d.drafter.as_ref()).map_or(0, |d| d.page_bytes()),
         }
     }
 
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] {
         &placement.units
-    }
-    fn draft_page_bytes(&self) -> usize {
-        self.draft.as_ref().and_then(|d| d.drafter.as_ref()).map_or(0, |d| d.page_bytes())
     }
     fn quarantine_draft_pages(&self, placement: &Placement) {
         if let Some(draft) = self.draft.as_ref().and_then(|d| d.drafter.as_ref()) {

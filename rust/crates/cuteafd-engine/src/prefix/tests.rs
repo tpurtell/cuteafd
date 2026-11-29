@@ -114,7 +114,7 @@ struct Fake {
     fail_draft_admission: Cell<bool>,
     fail_copy: Cell<bool>,
     fail_drain: Cell<bool>,
-    record_format: Cell<&'static str>,
+    record_format: Cell<cuteafd_core::PrefixIdentity>,
     drains: Cell<usize>,
     rule: ReuseRule,
     /// A pages-only family (GLM 5.3): no mark; restores resume at the snapshot's length and the
@@ -136,7 +136,7 @@ impl Fake {
     fn new(pages: usize, rings: usize, slots: usize) -> Self {
         let bytes = (pages * ROWS + rings * RING + slots * WINDOW) * ROW;
         let mem = Rc::new(RefCell::new(StubCopyEngine::new(CopyModel::default(), bytes, 1 << 26)));
-        Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new("opaque_v1"), drains: Cell::new(0),
+        Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), drains: Cell::new(0),
             rule: ReuseRule::EXACT, markless: false, pooled: false, reserved: 0, draft: RefCell::new(None) }
     }
     /// Marks in pool pages: no arena slot exists (any use of one panics). `pages` pages hand
@@ -152,7 +152,8 @@ impl Fake {
         FamilyLayout { page_rows: ROWS, pages: self.pages, page_bytes: ROWS * ROW,
             mark_bytes: if self.markless { 0 } else { WINDOW * ROW }, draft_bytes: 0, rule: self.rule,
             mark_store: if self.pooled { MarkStore::Pool { pages: MARK_PAGES, reserved: self.reserved } }
-                else { MarkStore::Arena }, page_owners: Default::default() }
+                else { MarkStore::Arena }, page_owners: Default::default(),
+            draft_page_bytes: if self.draft.borrow().is_some() { DRAFT_PAGE_ROWS * ROW } else { 0 } }
     }
     fn draft_range(&self, page: u32) -> DeviceRange {
         DeviceRange { addr: ((self.pages * ROWS + self.rings * RING + self.slots * WINDOW) * ROW
@@ -232,7 +233,7 @@ impl PrefixFamily for Fake {
     fn write_frontier(&self, len: usize) -> usize {
         len.saturating_sub(self.writable_lag)
     }
-    fn record_format(&self) -> &'static str {
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         self.record_format.get()
     }
     fn layout(&self) -> FamilyLayout {
@@ -249,9 +250,6 @@ impl PrefixFamily for Fake {
         if let Some(draft) = self.draft.borrow_mut().as_mut() {
             if let Some(binding) = draft.bindings[placement.ring] { draft.pool.quarantine(binding).unwrap(); }
         }
-    }
-    fn draft_page_bytes(&self) -> usize {
-        if self.draft.borrow().is_some() { DRAFT_PAGE_ROWS * ROW } else { 0 }
     }
     fn admit_draft_pages(&self, placement: &mut Placement, capacity: usize) -> Result<(), BoxError> {
         let mut draft = self.draft.borrow_mut();
@@ -912,8 +910,8 @@ fn fatal_rollback_holds_provisional_draft_pages_after_normal_cleanup() {
     *fake.draft.borrow_mut() = Some(DraftFixture {
         pool: DraftPagePool::new(8 * 64, 3, 4096, 23).unwrap(), bindings: vec![None; 3],
     });
-    let mut cache: PrefixCache<Shared> = PrefixCache::new_with_draft_pages(fake.layout(),
-        config(8, 8), None, fake.draft_page_bytes()).unwrap();
+    let mut cache: PrefixCache<Shared> = PrefixCache::new(fake.layout(),
+        config(8, 8), None).unwrap();
     fake.fail_draft_admission.set(true);
     fake.fail_drain.set(true);
     assert!(matches!(cache.admit_cold(&fake, 64, 64, |pages| Placement {
@@ -995,8 +993,8 @@ fn draft_pressure_evicts_only_retention_and_guarantees_live_proposal_credit() {
     *fake.draft.borrow_mut() = Some(DraftFixture {
         pool: DraftPagePool::new(draft_tokens, 3, 4096, 23).unwrap(), bindings: vec![None; 3],
     });
-    let mut cache: PrefixCache<Shared> = PrefixCache::new_with_draft_pages(fake.layout(),
-        config(16, 16), None, fake.draft_page_bytes()).unwrap();
+    let mut cache: PrefixCache<Shared> = PrefixCache::new(fake.layout(),
+        config(16, 16), None).unwrap();
     for n in 0..10 {
         let tokens = seq(100 + n, 64);
         let mut p = cache.admit_cold(&fake, 64, 64,
@@ -1061,8 +1059,8 @@ fn typed_draft_pages_follow_target_device_and_host_restores_exactly() {
             pool: DraftPagePool::new(draft_tokens, 4, 4096, 23).unwrap(), bindings: vec![None; 4],
         });
         let host = HostConfig { bytes: 1 << 20, chunk_bytes: 1 << 16, min_tokens: 1, ..HostConfig::default() };
-        let mut cache = PrefixCache::new_with_draft_pages(fake.layout(), config(8, 8),
-            Some((host, Shared(fake.mem.clone()))), fake.draft_page_bytes()).unwrap();
+        let mut cache = PrefixCache::new(fake.layout(), config(8, 8),
+            Some((host, Shared(fake.mem.clone())))).unwrap();
         let tokens = seq(100, frontier);
         let mut p = cache.admit_cold(&fake, frontier, 0,
             |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 }).unwrap().placement;
@@ -1131,7 +1129,9 @@ fn family_metadata_survives_host_promotion_and_tail_cow() {
     impl PrefixFamily<Metadata> for Family {
         type Placement = Placement;
         fn layout(&self) -> FamilyLayout { self.fake.layout() }
-        fn record_format(&self) -> &'static str { "fake_frontier_metadata_v1" }
+        fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+            cuteafd_core::PrefixIdentity::new("fake_frontier_metadata_v1", cuteafd_core::KvRecords::Native)
+        }
         fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
         fn commit_point(&self, placement: &Placement) -> usize { placement.len }
         fn capture_meta(&self, placement: &Placement, len: usize) -> Result<Metadata, BoxError> {
@@ -1302,14 +1302,36 @@ fn host_retention_exceeds_device_banks_and_counts_shared_pages_once() {
     assert_eq!(host.bytes_used, (4 + 12 * 3) * (ROWS * ROW) as u64 + 12 * (WINDOW * ROW) as u64);
 }
 
+/// A host snapshot restores only into an equal identity: another versioned layout, record
+/// geometry, schema, drafter layout or tensor-parallel split is a cold miss, refused before any
+/// host copy, and the snapshot still restores once the identity matches again.
 #[test]
-fn host_snapshot_rejects_a_different_record_format_before_copying() {
-    different_record_format_is_cold("qwen4_e4m3_token_head_f32_v1", "qwen4_bf16_v1");
-    different_record_format_is_cold("muse_fp8_head_scales_kv_v1", "muse_bf16_kv_v1");
-    different_record_format_is_cold("muse_bf16_kv_v1", "muse_fp8_head_scales_kv_v1");
+fn host_snapshot_rejects_a_different_identity_before_copying() {
+    use cuteafd_core::{GqaPlaneKvLayout as Planes, GqaRowKvLayout as Rows, KvRecords, KvSplit, MimoKvLayout,
+        PrefixIdentity};
+    let saved = PrefixIdentity::new("fake_v1", KvRecords::gqa_planes(Planes::Fp8, 2, 256));
+    let drafted = saved.with_draft(Some(KvRecords::gqa_planes(Planes::Fp8, 8, 128)));
+    let swa = PrefixIdentity::new("fake_v1", KvRecords::mimo(MimoKvLayout::Int8, 4, 192, 128))
+        .with_swa(KvRecords::mimo(MimoKvLayout::Int8, 8, 192, 128));
+    for (a, b) in [
+        (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Bf16, 2, 256), ..saved }),
+        (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Fp8, 4, 256), ..saved }),
+        (saved, PrefixIdentity { kv: KvRecords::gqa_rows(Rows::Fp8, 2, 256), ..saved }),
+        (saved, PrefixIdentity { schema: "fake_v2", ..saved }),
+        (saved, drafted),
+        (drafted, saved.with_draft(Some(KvRecords::gqa_planes(Planes::Bf16, 8, 128)))),
+        (saved, saved.with_split(KvSplit::Heads { ranks: 2 })),
+        (saved.with_split(KvSplit::Heads { ranks: 2 }), saved.with_split(KvSplit::Layers { ranks: 2 })),
+        (saved.with_split(KvSplit::Layers { ranks: 2 }), saved.with_split(KvSplit::Tokens { ranks: 2 })),
+        (swa, swa.with_swa(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))),
+    ] {
+        assert_ne!(a, b);
+        different_record_format_is_cold(a, b);
+        different_record_format_is_cold(b, a);
+    }
 }
 
-fn different_record_format_is_cold(saved: &'static str, other: &'static str) {
+fn different_record_format_is_cold(saved: cuteafd_core::PrefixIdentity, other: cuteafd_core::PrefixIdentity) {
     let fake = Fake::new(24, 4, 8);
     fake.record_format.set(saved);
     let mut cache = cache(&fake, 8, 1 << 20);

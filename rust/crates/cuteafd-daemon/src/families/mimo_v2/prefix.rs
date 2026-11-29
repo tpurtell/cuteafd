@@ -312,10 +312,10 @@ fn runs(ring: usize, ring_rows: usize, rows: usize, len: usize) -> Vec<(usize, u
 impl PrefixFamily for MimoPrefix<'_, '_> {
     type Placement = MimoPlacement;
 
-    fn record_format(&self) -> &'static str {
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let draft = self.engine.drafter.as_ref().filter(|_| self.draft_metadata.is_some())
-            .map(|drafter| drafter.kv_cache);
-        self.engine.kv_cache().snapshot_record_format(draft)
+            .map(|drafter| drafter.kv_records());
+        self.engine.kv_cache().prefix_identity(&self.engine.cfg, self.engine.ranks(), draft)
     }
 
 
@@ -332,7 +332,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
                 ReuseRule::EXACT
             },
             mark_store: MarkStore::Arena,
-            page_owners: Default::default(),
+            page_owners: Default::default(), draft_page_bytes: 0,
         }
     }
 

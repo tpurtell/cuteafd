@@ -1758,7 +1758,7 @@ mod failed_release_tests {
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { page_rows: 64, pages: 2, page_bytes: 64, mark_bytes: self.mark_bytes.get(),
                 draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
-                page_owners: PageOwners::Uniform }
+                page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
         fn commit_point(&self, _: &Placed) -> usize { 64 }
@@ -2188,7 +2188,7 @@ mod probed_decode_tests {
         type Placement = Placed;
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { page_rows: 64, pages: 4, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
-                rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform }
+                rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
         fn pages<'p>(&self, _: &'p Placed) -> &'p [u32] { &[] }
         fn commit_point(&self, placement: &Placed) -> usize { placement.len }

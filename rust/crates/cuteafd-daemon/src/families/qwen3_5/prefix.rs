@@ -50,7 +50,7 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
         let layout = FamilyLayout { page_rows: 64, pages: target.pool_tokens / 64,
             page_bytes: 64 * target.cfg.full_kv_bytes_per_token(target.kv_format),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
-            mark_store: MarkStore::Arena, page_owners: Default::default() };
+            mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
         let readers = (0..target.homes.gdn_layers.len()).map(|rank| {
             let stream = target.owner_stream(rank);
             vec![crate::shared::prefix::Reader { device: stream.device.id, stream: stream.raw }]
@@ -300,9 +300,6 @@ pub(crate) fn check_backend_frontiers(engine: &RefCell<DenseEngine<'_>>, tokens:
 impl PrefixFamily for DensePrefix<'_, '_> {
     type Placement = Placement;
 
-    fn draft_page_bytes(&self) -> usize {
-        self.mtp.as_ref().map_or_else(|| self.drafter.as_ref().map_or(0, |draft| draft.page_bytes()), |mtp| mtp.page_bytes())
-    }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         match (&self.mtp, &self.drafter) {
             (Some(mtp), _) => mtp.reservation(placement.slot),
@@ -388,13 +385,22 @@ impl PrefixFamily for DensePrefix<'_, '_> {
         self.drafter.as_ref().map_or_else(Vec::new, |draft| draft.page_segments(page).expect("admitted dense draft page"))
     }
 
-    fn record_format(&self) -> &'static str {
-        match self.engine.borrow().kv_format {
-            cuteafd_core::GqaRowKvLayout::Bf16 => "qwen_dense_bf16_gqa_gdn_f32_v1",
-            cuteafd_core::GqaRowKvLayout::Fp8 => "qwen_dense_e4m3_head_f32_gqa_gdn_f32_v1",
-        }
+    /// The full-attention K|V rows beside FP32 GDN state in the marks, owned by whole
+    /// layers across the ranks, and the native MTP's or dSpark drafter's pages.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        let target = self.engine.borrow();
+        let draft = self.mtp.as_ref().map(|mtp| mtp.kv_records())
+            .or_else(|| self.drafter.as_ref().map(|draft| draft.kv_records()));
+        cuteafd_core::PrefixIdentity::new("qwen_dense_gdn_f32_v1",
+                cuteafd_core::KvRecords::gqa_rows(target.kv_format, target.cfg.kv_heads, target.cfg.head_dim))
+            .with_draft(draft)
+            .with_split(cuteafd_core::KvSplit::layers(target.homes.gdn_layers.len()))
     }
-    fn layout(&self) -> FamilyLayout { self.layout }
+    fn layout(&self) -> FamilyLayout {
+        FamilyLayout { draft_page_bytes: self.mtp.as_ref()
+            .map_or_else(|| self.drafter.as_ref().map_or(0, |draft| draft.page_bytes()), |mtp| mtp.page_bytes()),
+            ..self.layout }
+    }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.units }
     /// Each pass rebinds the slot's page list; rebind now so captures see the same list.
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {

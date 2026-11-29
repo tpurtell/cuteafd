@@ -22,65 +22,78 @@ pub const fn default_host_cache_bytes(total: u64) -> u64 {
     if quarter < 32 << 30 { quarter } else { 32 << 30 }
 }
 
-/// Full-context inactive KV quota, with four sequences of overage. Explicit quotas bypass it.
-pub fn host_cache_required_bytes(context: u64, concurrency: u64,
-    unit_rows: u64, page_bytes: u64, mark_bytes: u64, draft_bytes: u64, chunk: u64) -> Option<u64> {
-    if context == 0 || unit_rows == 0 || page_bytes == 0 || chunk == 0 { return None; }
-    let snapshots = concurrency.checked_add(4)?;
-    let pages = context.div_ceil(unit_rows).checked_mul(snapshots)?;
-    let mut chunks = 0u64;
-    for (count, bytes) in [(pages, page_bytes), (snapshots.checked_mul(2)?, mark_bytes), (snapshots, draft_bytes)] {
-        if bytes == 0 { continue; }
-        let per = chunk / bytes;
-        if per == 0 { return None; }
-        chunks = chunks.checked_add(count.div_ceil(per))?;
-    }
-    chunks.checked_mul(chunk)
-}
+/// Rows of one full-context drafter page: the host tier's draft-page slab, independent of the
+/// target's page geometry.
+pub const DRAFT_PAGE_ROWS: u64 = 64;
 
-/// Snapshot size classes shared by offline admission and the live host tier.
+/// Snapshot size classes shared by offline admission and the live host tier: the four slab
+/// classes of a generic family's host snapshots. A zero size disables its class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostCacheGeometry {
+    /// Target rows per page.
     pub unit_rows: u64,
+    /// One target page.
     pub page_bytes: u64,
+    /// One positional mark (two per conversation; charged at least one byte).
     pub mark_bytes: u64,
+    /// Drafter rings kept once per snapshot.
     pub draft_bytes: u64,
+    /// One full-context drafter page of [`DRAFT_PAGE_ROWS`] rows.
+    pub draft_page_bytes: u64,
 }
 
 /// Extra KV kept free after a pressure eviction, independently of the quota.
 pub const DEFAULT_HOST_CACHE_EVICT_TOKENS: u64 = 16 * 1024;
 
 impl HostCacheGeometry {
-    /// Page, positional-mark and draft size-class bytes for one headroom extent.
-    pub fn eviction_headroom_bytes(self, tokens: u64) -> Option<[u64; 3]> {
-        if tokens == 0 { return Some([0; 3]); }
+    /// `(slabs, bytes)` of each class one conversation of `context` rows holds: pages, its two
+    /// positional marks, drafter rings and draft pages.
+    fn conversation_slabs(self, context: u64) -> Option<[(u64, u64); 4]> {
+        if self.unit_rows == 0 { return None; }
+        let pages = context.div_ceil(self.unit_rows);
+        let draft_pages = if self.draft_page_bytes == 0 { 0 } else { context.div_ceil(DRAFT_PAGE_ROWS) };
+        Some([(pages, self.page_bytes), (2, self.mark_bytes.max(1)), (1, self.draft_bytes),
+            (draft_pages, self.draft_page_bytes)])
+    }
+
+    /// Whole chunks holding `conversations` conversations of `context` rows; every class
+    /// carves its own chunks, as the host pool does.
+    fn chunks_for(self, conversations: u64, context: u64, chunk: u64) -> Option<u64> {
+        let mut chunks = 0u64;
+        for (count, bytes) in self.conversation_slabs(context)? {
+            if bytes == 0 { continue; }
+            let per = chunk / bytes;
+            if per == 0 { return None; }
+            chunks = chunks.checked_add(count.checked_mul(conversations)?.div_ceil(per))?;
+        }
+        Some(chunks)
+    }
+
+    /// Full-context inactive KV for `concurrency` plus four sequences of overage, in whole chunks.
+    pub fn required_bytes(self, context: u64, concurrency: u64, chunk: u64) -> Option<u64> {
+        if context == 0 || self.page_bytes == 0 || chunk == 0 { return None; }
+        self.chunks_for(concurrency.checked_add(4)?, context, chunk)?.checked_mul(chunk)
+    }
+
+    /// Page, positional-mark, drafter-ring and draft-page class bytes for one headroom extent.
+    pub fn eviction_headroom_bytes(self, tokens: u64) -> Option<[u64; 4]> {
+        if tokens == 0 { return Some([0; 4]); }
         if self.unit_rows == 0 { return None; }
         Some([tokens.div_ceil(self.unit_rows).checked_mul(self.page_bytes)?,
-            self.mark_bytes.max(1), self.draft_bytes])
+            self.mark_bytes.max(1), self.draft_bytes,
+            tokens.div_ceil(DRAFT_PAGE_ROWS).checked_mul(self.draft_page_bytes)?])
     }
 
     pub fn chunk_bytes(self) -> u64 {
-        (256u64 << 20).max(self.page_bytes).max(self.mark_bytes).max(self.draft_bytes)
+        (256u64 << 20).max(self.page_bytes).max(self.mark_bytes).max(self.draft_bytes).max(self.draft_page_bytes)
     }
 
     /// Whole conversations (shared prompt/turn KV extent, two independent positional marks).
     pub fn conversations(self, bytes: u64, context: u64, chunk: u64) -> u64 {
         if context == 0 || chunk == 0 { return 0; }
         // The same allocator size classes/rounding as admission; binary search avoids overflow.
-        let fits = |n: u64| {
-            let Some(pages) = context.checked_add(self.unit_rows.saturating_sub(1))
-                .and_then(|rows| rows.checked_div(self.unit_rows)).and_then(|pages| pages.checked_mul(n)) else { return false };
-            let Some(marks) = n.checked_mul(2) else { return false };
-            let mut chunks = 0u64;
-            for (count, size) in [(pages, self.page_bytes), (marks, self.mark_bytes.max(1)), (n, self.draft_bytes)] {
-                if size == 0 { continue; }
-                let per = chunk / size;
-                if per == 0 { return false; }
-                let Some(total) = chunks.checked_add(count.div_ceil(per)) else { return false };
-                chunks = total;
-            }
-            chunks.checked_mul(chunk).is_some_and(|needed| needed <= bytes)
-        };
+        let fits = |n: u64| self.chunks_for(n, context, chunk)
+            .and_then(|chunks| chunks.checked_mul(chunk)).is_some_and(|needed| needed <= bytes);
         let (mut low, mut high) = (0u64, bytes);
         while low < high {
             let mid = low + (high - low) / 2 + 1;
@@ -93,8 +106,7 @@ impl HostCacheGeometry {
     pub fn resolve(self, explicit: Option<u64>, context: u64, concurrency: u64,
         host_total: u64, chunk: u64) -> Option<u64> {
         if let Some(bytes) = explicit { return Some(bytes); }
-        let required = host_cache_required_bytes(context, concurrency, self.unit_rows,
-            self.page_bytes, self.mark_bytes.max(1), self.draft_bytes, chunk)?;
+        let required = self.required_bytes(context, concurrency, chunk)?;
         Some(required.min(default_host_cache_bytes(host_total)) / chunk * chunk)
     }
 }
@@ -102,38 +114,73 @@ impl HostCacheGeometry {
 #[cfg(test)]
 mod host_budget_tests {
     use super::*;
+
+    fn geometry(unit_rows: u64, page_bytes: u64, mark_bytes: u64, draft_bytes: u64, draft_page_bytes: u64) -> HostCacheGeometry {
+        HostCacheGeometry { unit_rows, page_bytes, mark_bytes, draft_bytes, draft_page_bytes }
+    }
+
     #[test]
     fn eviction_headroom_uses_the_resolved_family_classes() {
-        let geometry = HostCacheGeometry { unit_rows: 512, page_bytes: 455_680,
-            mark_bytes: 2_922_816, draft_bytes: 12_288 };
-        assert_eq!(geometry.eviction_headroom_bytes(DEFAULT_HOST_CACHE_EVICT_TOKENS),
-            Some([32 * 455_680, 2_922_816, 12_288]));
-        assert_eq!(geometry.eviction_headroom_bytes(0), Some([0; 3]));
-        assert_eq!(geometry.eviction_headroom_bytes(513), Some([2 * 455_680, 2_922_816, 12_288]));
+        let g = geometry(512, 455_680, 2_922_816, 12_288, 0);
+        assert_eq!(g.eviction_headroom_bytes(DEFAULT_HOST_CACHE_EVICT_TOKENS),
+            Some([32 * 455_680, 2_922_816, 12_288, 0]));
+        assert_eq!(g.eviction_headroom_bytes(0), Some([0; 4]));
+        assert_eq!(g.eviction_headroom_bytes(513), Some([2 * 455_680, 2_922_816, 12_288, 0]));
+        // Draft pages follow their own 64-row geometry, not the target's 512-row pages.
+        let paged = geometry(512, 455_680, 2_922_816, 0, 135_168);
+        assert_eq!(paged.eviction_headroom_bytes(DEFAULT_HOST_CACHE_EVICT_TOKENS),
+            Some([32 * 455_680, 2_922_816, 0, 256 * 135_168]));
+        assert_eq!(paged.eviction_headroom_bytes(513), Some([2 * 455_680, 2_922_816, 0, 9 * 135_168]));
     }
 
     #[test]
     fn shared_resolver_preserves_explicit_overrides_and_whole_chunk_caps() {
-        let geometry = HostCacheGeometry { unit_rows: 64, page_bytes: 512,
-            mark_bytes: 140, draft_bytes: 0 };
-        assert_eq!(geometry.resolve(None, 65, 2, 32768, 1024), Some(8 * 1024));
-        assert_eq!(geometry.resolve(None, 4096, 16, 32768, 1024), Some(8 * 1024));
-        assert_eq!(geometry.resolve(Some(40001), 0, u64::MAX, 1, 0), Some(40001));
-        assert_eq!(geometry.resolve(Some(0), 0, 0, 0, 0), Some(0));
-        assert_eq!(geometry.resolve(None, 0, 1, 32768, 1024), None);
+        let g = geometry(64, 512, 140, 0, 0);
+        assert_eq!(g.resolve(None, 65, 2, 32768, 1024), Some(8 * 1024));
+        assert_eq!(g.resolve(None, 4096, 16, 32768, 1024), Some(8 * 1024));
+        assert_eq!(g.resolve(Some(40001), 0, u64::MAX, 1, 0), Some(40001));
+        assert_eq!(g.resolve(Some(0), 0, 0, 0, 0), Some(0));
+        assert_eq!(g.resolve(None, 0, 1, 32768, 1024), None);
     }
 
     #[test]
     fn concurrency_default_and_small_host_cap() {
-        let required = |concurrency| host_cache_required_bytes(1 << 20, concurrency, 512, 4096, 1024, 0, 1 << 20).unwrap();
+        let required = |concurrency| geometry(512, 4096, 1024, 0, 0).required_bytes(1 << 20, concurrency, 1 << 20).unwrap();
         assert_eq!(required(1), 41 << 20);
         assert_eq!(required(16), 161 << 20);
         // Tail and draft are distinct size classes, each requiring its own chunk.
-        assert_eq!(host_cache_required_bytes(1, 1, 1, 1, 1, 1, 1024), Some(3072));
+        assert_eq!(geometry(1, 1, 1, 1, 0).required_bytes(1, 1, 1024), Some(3072));
         let small_host = 128 << 20;
         assert_eq!(required(16).min(default_host_cache_bytes(small_host)), 32 << 20);
         assert_eq!(default_host_cache_bytes(256 << 30), 32 << 30);
-        assert!(host_cache_required_bytes(u64::MAX, u64::MAX, 1, 4096, 1024, 0, 1 << 20).is_none());
+        assert!(geometry(1, 4096, 1024, 0, 0).required_bytes(u64::MAX, u64::MAX, 1 << 20).is_none());
+        assert!(geometry(0, 4096, 1024, 0, 0).required_bytes(1, 1, 1 << 20).is_none());
+    }
+
+    /// Every conversation holds `context / 64` draft pages in their own class: four slabs, four
+    /// sets of chunks, and the capacity search agrees with the quota.
+    #[test]
+    fn four_slab_budget_charges_full_context_draft_pages_per_conversation() {
+        let chunk = 1 << 20;
+        let target = geometry(256, 64 << 10, 4096, 8192, 0);
+        let drafted = HostCacheGeometry { draft_page_bytes: 16 << 10, ..target };
+        let context = 1 << 16;
+        // C4 plus four: 8 conversations of 256 pages (64 KiB: 16 per chunk), 16 marks, 8 rings
+        // and 1024 draft pages each (16 KiB: 64 per chunk).
+        let base = 8 * 256 / 16 + 1 + 1;
+        assert_eq!(target.required_bytes(context, 4, chunk), Some(base * chunk));
+        assert_eq!(drafted.required_bytes(context, 4, chunk), Some((base + 8 * 1024 / 64) * chunk));
+        // One draft page is a slab of its own even under the smallest extent.
+        assert_eq!(drafted.required_bytes(1, 0, chunk), Some(4 * chunk));
+        for g in [target, drafted] {
+            let quota = g.required_bytes(context, 4, chunk).unwrap();
+            assert_eq!(g.conversations(quota, context, chunk), 8);
+            assert_eq!(g.conversations(quota - chunk, context, chunk), 7);
+        }
+        assert_eq!(drafted.chunk_bytes(), 256 << 20);
+        assert_eq!(geometry(64, 1, 1, 1, 512 << 20).chunk_bytes(), 512 << 20);
+        // A draft page larger than a chunk cannot be carved.
+        assert_eq!(geometry(64, 512, 140, 0, 2048).required_bytes(65, 2, 1024), None);
     }
 }
 
@@ -987,8 +1034,8 @@ mod staging_tests {
     }
     #[test]
     fn host_budget_charges_two_marks_per_conversation_and_capacity_uses_size_classes() {
-        let g = HostCacheGeometry { unit_rows: 64, page_bytes: 512, mark_bytes: 140, draft_bytes: 0 };
-        assert_eq!(host_cache_required_bytes(65, 2, 64, 512, 140, 0, 1024), Some(8 * 1024));
+        let g = HostCacheGeometry { unit_rows: 64, page_bytes: 512, mark_bytes: 140, draft_bytes: 0, draft_page_bytes: 0 };
+        assert_eq!(g.required_bytes(65, 2, 1024), Some(8 * 1024));
         assert_eq!(g.conversations(8 * 1024, 65, 1024), 6);
         assert_eq!(g.conversations(7 * 1024, 65, 1024), 5);
         assert_eq!(g.conversations(0, 65, 1024), 0);

@@ -72,7 +72,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         Ok(FamilyLayout { page_rows: UNIT_ROWS, pages: engine.pool_pages,
             page_bytes: paged.len() * (UNIT_ROWS * (engine.kv_record_bytes + KEY_BYTES) + POOL_PAGE_BYTES),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
-            mark_store: MarkStore::Arena, page_owners: Default::default() })
+            mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 })
     }
 
     /// The family over `engine`'s buffers with a device arena of `slots(mark_bytes)` marks.
@@ -199,11 +199,13 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         if self.engine.weights.mtp.is_some() { len.saturating_sub(1) } else { len }
     }
 
-    fn record_format(&self) -> &'static str {
-        match self.engine.kv_format {
-            cuteafd_core::GqaRowKvLayout::Bf16 => "qwen4_bf16_v1",
-            cuteafd_core::GqaRowKvLayout::Fp8 => "qwen4_e4m3_token_head_f32_v1",
-        }
+    /// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the
+    /// marks; with `--mtp` the MTP layer's pages ride in the same rows.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        let cfg = &self.engine.cfg;
+        let records = cuteafd_core::KvRecords::gqa_rows(self.engine.kv_format, cfg.kv_heads, cfg.head_dim);
+        cuteafd_core::PrefixIdentity::new("qwen4_index_bf16_gdn_ple_v1", records)
+            .with_draft(self.engine.weights.mtp.is_some().then_some(records))
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -215,7 +217,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             draft_bytes: 0,
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
-            page_owners: Default::default(),
+            page_owners: Default::default(), draft_page_bytes: 0,
         }
     }
 

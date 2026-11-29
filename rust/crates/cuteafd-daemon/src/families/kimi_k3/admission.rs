@@ -995,7 +995,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
         mark_bytes: usize::try_from(mark_bytes)?, draft_bytes: 0, rule: super::mla::PREFIX_REUSE,
         mark_store: cuteafd_engine::prefix::MarkStore::Arena,
         page_owners: if placement_mode == AttentionPlacement::Context { cuteafd_engine::prefix::PageOwners::Parity }
-            else { Default::default() },
+            else { Default::default() }, draft_page_bytes: 0,
     }, usize::try_from(request.pool.compiled_context())?, graph_slots)).transpose()?.flatten();
     recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
     let rows = lane_layouts[0][0].rows();

@@ -2144,7 +2144,7 @@ impl Opened {
             prefix.resolve_host_config(FamilyLayout { page_rows: 256, pages: 0,
                 page_bytes: usize::try_from(geometry.page_bytes)?, mark_bytes: usize::try_from(geometry.mark_bytes)?,
                 draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: MarkStore::Arena,
-                page_owners: if attention.mode == placement::AttentionPlacement::Context { PageOwners::Parity } else { PageOwners::Uniform } },
+                page_owners: if attention.mode == placement::AttentionPlacement::Context { PageOwners::Parity } else { PageOwners::Uniform }, draft_page_bytes: 0 },
                 args.max_context, sequences)
         }).transpose()?.flatten();
         let host_embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host {

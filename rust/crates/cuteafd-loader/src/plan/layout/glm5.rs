@@ -487,7 +487,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         crate::serving_capacity::mistral_large4_cache_geometry(ml4, 1)?
     } else { crate::serving_capacity::glm_cache_geometry(cfg, cfg.layers, 1)? };
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
-        page_bytes: cache.ranks[0].persistent_unit_bytes, mark_bytes, draft_bytes: 0 };
+        page_bytes: cache.ranks[0].persistent_unit_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
     let quota = if !host_enabled { 0 }
         else { geometry.resolve(options.host_cache_bytes, context, concurrency as u64, host.0, geometry.chunk_bytes())
             .context("invalid GLM host prefix geometry or quota")? };

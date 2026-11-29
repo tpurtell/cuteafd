@@ -216,9 +216,9 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: family.slots(),
             keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
-        let cache = PrefixCache::new_with_draft_pages(layout, config, host, family.draft_page_bytes())?;
+        let cache = PrefixCache::new(layout, config, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,
-            family.record_format(), host_bytes);
+            &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
@@ -849,7 +849,7 @@ mod tests {
             let live = serve.prefix.resolve_host_config(cuteafd_engine::prefix::FamilyLayout {
                 page_rows: 64, pages: 4096, page_bytes: geometry.page_bytes as usize,
                 mark_bytes: buffers.mark_bytes, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
-                mark_store: Default::default(), page_owners: Default::default() }, cfg.max_context, 4)?;
+                mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 }, cfg.max_context, 4)?;
             let quota = if value == "0" { 0 } else { geometry.resolve(
                 if value == "auto" { None } else { Some(plan.host_cache_bytes.explicit_bytes()) },
                 cfg.max_context as u64, 4, memory.0, geometry.chunk_bytes()).unwrap() };

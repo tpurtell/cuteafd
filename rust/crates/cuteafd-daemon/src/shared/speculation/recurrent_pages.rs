@@ -6,12 +6,13 @@ use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
 
 impl Drafter<'_>{
+    /// The K and V planes a prefix snapshot retains (pages and window marks).
+    pub fn kv_records(&self)->cuteafd_core::KvRecords {
+        cuteafd_core::KvRecords::gqa_planes(self.lead.layout.kv_cache,self.lead.config.transformer.kv_heads,
+            self.lead.config.transformer.head_dim)
+    }
     pub fn page_bytes(&self)->usize {
-        let rank_bytes=|rank:&super::recurrent_forward::Rank<'_>| {
-            let cache=&rank.layout.cache;
-            cache.page_rows*cache.record_bytes*cache.full_layers
-        };
-        rank_bytes(&self.lead)+self.split.as_ref().map_or(0,|split|rank_bytes(&split.peer))
+        self.lead.layout.cache.page_bytes()+self.split.as_ref().map_or(0,|split|split.peer.layout.cache.page_bytes())
     }
     pub fn quarantine_pages(&self,slot:usize) {self.context.state.borrow_mut().quarantine(slot);}
     pub fn reservation(&self,slot:usize)->Option<cuteafd_engine::reserve::DraftDemand> {

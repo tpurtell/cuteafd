@@ -136,7 +136,7 @@ impl HostInput {
         format: cuteafd_core::GqaRowKvLayout) -> Result<HostAdmission, Refusal> {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
             page_bytes: cfg.full_layers() as u64 * format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64 * PAGE_ROWS,
-            mark_bytes: super::mark_bytes_with_format(cfg, 1, format), draft_bytes: 0 };
+            mark_bytes: super::mark_bytes_with_format(cfg, 1, format), draft_bytes: 0, draft_page_bytes: 0 };
         let prefix_bytes = if self.prefix_entries == 0 { 0 } else {
             geometry.resolve(self.prefix_bytes, context, slots, self.total, geometry.chunk_bytes())
                 .ok_or_else(|| invalid("host prefix quota geometry overflow"))? };

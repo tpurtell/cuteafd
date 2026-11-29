@@ -277,6 +277,14 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         .map_err(|error| refused(format!("Mini drafter mark inventory refused: {error:#}"), "Check bundled MTP config."))?
         .unwrap_or(0) as u64 + dflash.as_ref().map_or(0, |d| d.mark_bytes as u64);
 
+    // Full-context draft pages ride the host tier's own slab class.
+    let draft_page_bytes = request
+        .drafter
+        .zip(drafter.as_ref())
+        .map(|(selection, (config, _, _))| config.draft_page_bytes(selection.kv_cache, 0, 1, 0))
+        .transpose()
+        .map_err(|error| refused(format!("Mini drafter page inventory refused: {error:#}"), "Check bundled MTP config."))?
+        .unwrap_or(0) as u64;
     let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         serving::HostPrefixOwners {
             quota_bytes: 0,
@@ -287,9 +295,8 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             unit_rows: shared::PAGE_ROWS,
             page_bytes,
             mark_bytes: mark_bytes + draft_mark,
-            draft_bytes: request.drafter.map_or(0, |selection| {
-                64 * 2 * selection.kv_cache.plane_record_bytes(t.kv_heads, t.head_dim) as u64
-            }),
+            draft_bytes: 0,
+            draft_page_bytes,
         };
         let quota = geometry
             .resolve(

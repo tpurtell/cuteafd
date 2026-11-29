@@ -1789,8 +1789,9 @@ fn host_automatic_quota_depends_on_concurrency_not_device_entries() {
     let (rows, page, mark) = (geometry.logical_unit_rows, rank.persistent_unit_bytes, rank.retained_mark_bytes);
     let chunk = (256u64 << 20).max(page).max(mark);
     for concurrency in [1, 16] {
-        let expected = cuteafd_core::prefix::host_cache_required_bytes(1 << 20, concurrency,
-            rows, page, mark.max(1), 0, chunk).unwrap().min(32 << 30);
+        let expected = cuteafd_core::prefix::HostCacheGeometry { unit_rows: rows, page_bytes: page,
+            mark_bytes: mark, draft_bytes: 0, draft_page_bytes: 0 }
+            .required_bytes(1 << 20, concurrency, chunk).unwrap().min(32 << 30);
         for entries in [1, 2000] {
             let options = layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
                 context_tokens: 1 << 20, concurrency, mimo_prefix_entries: entries,
@@ -6757,7 +6758,7 @@ fn release_smoke_prefix_working_set_geometry_ceilings() -> anyhow::Result<()> {
             .min().unwrap_or(0) * geometry.logical_unit_rows;
         let host_mark = if id == "deepseek_v4" { geometry.ranks[0].retained_mark_bytes } else { mark };
         let host = HostCacheGeometry { unit_rows: geometry.logical_unit_rows,
-            page_bytes: host_page_bytes, mark_bytes: host_mark, draft_bytes: 0 };
+            page_bytes: host_page_bytes, mark_bytes: host_mark, draft_bytes: 0, draft_page_bytes: 0 };
         let chunk = host.chunk_bytes();
         let packed = |n: u64, context: u64, marks: u64| -> u64 {
             let pages = context.div_ceil(host.unit_rows) * n;

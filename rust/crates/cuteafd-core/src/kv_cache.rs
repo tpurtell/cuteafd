@@ -2,6 +2,7 @@ mod allocator;
 mod backing_store;
 mod config;
 mod format;
+mod identity;
 
 pub use allocator::{
     KvCacheAllocator, KvCacheSnapshot, KvReservation, KvReservationState, KvWriteRecord,
@@ -13,3 +14,4 @@ pub use format::{
     GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet, KvPrecision, MimoKvLayout,
     MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP, MLA_LATENT_DIMS, MLA_ROPE_DIMS,
 };
+pub use identity::{KvRecords, KvSplit, PrefixIdentity};

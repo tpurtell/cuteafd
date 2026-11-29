@@ -13,8 +13,9 @@ impl RecurrentBlockConfig {
         ensure!(slots > 0 && super::super::supports_sequences(slots) && context > 0
             && context <= self.transformer.max_position && target_tokens > 0,
             "recurrent draft cache capacity exceeds checkpoint");
-        let pages = target_tokens.div_ceil(64);
-        let full_rows = pages.checked_mul(64).context("recurrent draft page rows overflow")?;
+        let page_rows = cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize;
+        let pages = target_tokens.div_ceil(page_rows);
+        let full_rows = pages.checked_mul(page_rows).context("recurrent draft page rows overflow")?;
         ensure!(full_rows <= i32::MAX as usize, "recurrent draft page indices exceed native extent");
         let plane = format.plane_record_bytes(local.kv_heads, self.transformer.head_dim);
         let record_bytes = plane.checked_mul(2).context("recurrent draft record bytes overflow")?;
@@ -40,9 +41,20 @@ impl RecurrentBlockConfig {
             slots.checked_mul(context.div_ceil(64)).and_then(|n| n.checked_mul(4))
                 .context("recurrent page table bytes overflow")?
         } else { 0 };
-        Ok(DraftCacheLayout { target_tokens, page_rows: 64, pages, record_bytes, full_layers,
+        Ok(DraftCacheLayout { target_tokens, page_rows, pages, record_bytes, full_layers,
             window_bytes: window_bytes as u64, full_bytes: full_bytes as u64,
             page_table_bytes: page_table_bytes as u64, layer_bytes })
+    }
+
+    /// One full-context draft page on `rank`: [`cuteafd_core::prefix::DRAFT_PAGE_ROWS`] rows of
+    /// every full layer's K|V, as [`DraftCacheLayout::page_bytes`] of [`Self::cache_layout`].
+    pub fn draft_page_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
+        let local = self.rank(rank, ranks, lead)?;
+        let full = self.context.iter().filter(|policy| matches!(policy, ContextPolicy::Full)).count();
+        format.plane_record_bytes(local.kv_heads, self.transformer.head_dim).checked_mul(2)
+            .and_then(|record| record.checked_mul(full))
+            .and_then(|bytes| bytes.checked_mul(cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize))
+            .context("recurrent draft page bytes overflow")
     }
 
     /// Only bounded local planes are snapshotted; full-context pages are retained
@@ -97,6 +109,8 @@ mod tests {
                     let record = 2*format.plane_record_bytes(8/ranks, 128);
                     assert_eq!(cache.record_bytes, record);
                     assert_eq!(cache.full_layers, 1);
+                    assert_eq!(c.draft_page_bytes(format, rank, ranks, 0)?, cache.page_bytes());
+                    assert_eq!(cache.page_bytes(), 64 * record);
                     assert_eq!(cache.layer_bytes[2], 131072*record);
                     assert_eq!(cache.full_bytes, (131072*record) as u64);
                     assert_eq!(cache.window_bytes, (4*16*1024*record) as u64);

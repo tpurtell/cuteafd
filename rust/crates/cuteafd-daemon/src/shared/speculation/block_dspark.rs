@@ -1407,9 +1407,13 @@ impl<'a> DsparkDrafter<'a> {
         copied
     }
 
+    /// The K and V planes a prefix snapshot retains for this drafter.
+    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
+        cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim)
+    }
+
     pub(crate) fn page_bytes(&self) -> usize {
-        self.paged.as_ref().map_or(0, |context|
-            context.layout.page_rows * context.layout.record_bytes * context.layout.full_layers)
+        self.paged.as_ref().map_or(0, |context| context.layout.page_bytes())
     }
 
     pub(crate) fn page_segments(&self, page: cuteafd_engine::prefix::DraftPageId)

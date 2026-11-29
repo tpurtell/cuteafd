@@ -363,7 +363,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             (layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64),
             layout.pages as u64,
-            self.family.record_format(),
+            &self.family.record_format().to_string(),
             host_bytes,
         );
         Ok((self.family.clone(), cache))

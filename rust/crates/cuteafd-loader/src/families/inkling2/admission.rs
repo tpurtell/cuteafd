@@ -384,12 +384,16 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     let draft_mark = request.drafter.zip(drafter.as_ref()).map(|(selection, (config, _, _))|
         (0..gpus).map(|rank| config.window_mark_bytes(selection.kv_cache, rank, gpus, head))
             .sum::<anyhow::Result<usize>>()).transpose().map_err(|error|refused(format!("drafter mark inventory refused: {error:#}"),"Check bundled MTP config."))?.unwrap_or(0) as u64;
+    // Full-context draft pages ride the host tier's own slab class, every rank's segment of a page.
+    let draft_page = request.drafter.zip(drafter.as_ref()).map(|(selection, (config, _, _))|
+        (0..gpus).map(|rank| config.draft_page_bytes(selection.kv_cache, rank, gpus, head))
+            .sum::<anyhow::Result<usize>>()).transpose().map_err(|error|refused(format!("drafter page inventory refused: {error:#}"),"Check bundled MTP config."))?.unwrap_or(0) as u64;
     let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
     } else {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows,
             page_bytes: page_bytes * page_rows / shared::PAGE_ROWS, mark_bytes:mark_bytes+draft_mark,
-                draft_bytes:request.drafter.map_or(0,|selection|64*2*selection.kv_cache.plane_record_bytes(cfg.kv_heads,cfg.head_dim) as u64) };
+            draft_bytes: 0, draft_page_bytes: draft_page };
         let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
             geometry.chunk_bytes()).unwrap_or(0);
         serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) }

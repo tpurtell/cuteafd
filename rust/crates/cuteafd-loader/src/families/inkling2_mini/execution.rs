@@ -317,12 +317,21 @@ pub struct MiniCacheLayout {
     pub pool_pages: usize,
     pub page_bytes: usize,
     pub kv_format: GqaRowKvLayout,
+    /// The global slots' K|V rows.
+    pub records: cuteafd_core::KvRecords,
     pub global_slots: Vec<usize>,
     /// One local-ring row: [`RING_LAYOUT`] K and V of every head.
     pub ring_record_bytes: usize,
 }
 
 impl MiniCacheLayout {
+    /// Prefix-cache identity of a snapshot on its one RTX: the global slots' K|V rows, the
+    /// local rings and contiguous FP32 convolution lags in the marks, and the drafter records
+    /// a snapshot retains. Distinct from Inkling 2 Small's.
+    pub fn prefix_identity(&self, draft: Option<cuteafd_core::KvRecords>) -> cuteafd_core::PrefixIdentity {
+        cuteafd_core::PrefixIdentity::new("inkling2_mini_swa_rings_conv_f32_v1", self.records).with_draft(draft)
+    }
+
     pub fn with_format(
         cfg: &Inkling2MiniConfig,
         sequences: usize,
@@ -376,6 +385,7 @@ impl MiniCacheLayout {
             pool_pages,
             page_bytes,
             kv_format,
+            records: cuteafd_core::KvRecords::gqa_rows(kv_format, t.kv_heads, t.head_dim),
             global_slots,
             ring_record_bytes: RING_LAYOUT.record_bytes(t.kv_heads, t.head_dim),
         })

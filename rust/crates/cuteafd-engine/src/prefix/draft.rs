@@ -12,7 +12,8 @@ fn pool_id() -> Result<u64> {
         .map_err(|_| DraftPageError::Geometry)
 }
 
-pub const DRAFT_PAGE_ROWS: usize = 64;
+/// Rows of one draft page ([`cuteafd_core::prefix::DRAFT_PAGE_ROWS`], the host tier's draft-page slab).
+pub const DRAFT_PAGE_ROWS: usize = cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize;
 
 #[derive(Debug, Error)]
 pub enum DraftPageError {

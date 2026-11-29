@@ -524,6 +524,11 @@ impl MtpCache<'_> {
         queued
     }
     pub(crate) fn page_bytes(&self) -> usize { self.0.borrow().layout.bytes() }
+    /// The K and V planes (BF16, beside each page's hidden sidecar) a prefix snapshot retains.
+    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
+        let mtp = self.0.borrow();
+        cuteafd_core::KvRecords::gqa_planes(GqaPlaneKvLayout::Bf16, mtp.cfg.kv_heads, mtp.cfg.head_dim)
+    }
     pub(crate) fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let mtp = self.0.borrow();
         ensure!((page.index as usize) < mtp.pool.capacity(), "dense MTP page outside admitted pool");

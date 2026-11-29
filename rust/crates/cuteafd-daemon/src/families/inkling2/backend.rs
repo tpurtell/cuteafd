@@ -257,12 +257,11 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
         }).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let layout = self.family.layout();
-        let cache = PrefixCache::new_with_draft_pages(layout, PrefixConfig { entries: args.prefix_cache_entries,
-            mark_slots: bank.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host,
-            self.family.draft_page_bytes())?;
+        let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
+            mark_slots: bank.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,
-            self.family.record_format(), host_bytes);
+            &self.family.record_format().to_string(), host_bytes);
         Ok((self.family.clone(), cache))
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {

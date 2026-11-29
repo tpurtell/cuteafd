@@ -572,6 +572,13 @@ mod mask_tests {
     }
 }
 
+impl MimoDrafter<'_> {
+    /// The K and V planes a prefix snapshot retains for this drafter.
+    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
+        cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim)
+    }
+}
+
 impl<'a> MimoDrafter<'a> {
 
     /// Loads the drafter's weights from `file` (its safetensors bytes, see

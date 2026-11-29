@@ -215,7 +215,7 @@ impl<'a> DenseEngine<'a> {
             cuteafd_engine::prefix::FamilyLayout { page_rows: 64, pages: cfg.max_context.div_ceil(64),
                 page_bytes: geometry.page_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT,
-                mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default() },
+                mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 },
             cfg.max_context, concurrency)).transpose()?.flatten();
         let solve_started = std::time::Instant::now();
         let graph_variant = cuteafd_loader::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);

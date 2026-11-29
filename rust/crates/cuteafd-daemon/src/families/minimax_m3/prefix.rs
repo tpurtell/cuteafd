@@ -15,7 +15,7 @@ struct Inner<'a> {
     /// at begin_unit before arithmetic reads it. Not a table, length or KV byte.
     scratch: Rc<Allocation<'a>>,
     layout: FamilyLayout,
-    record_format: &'static str,
+    identity: cuteafd_core::PrefixIdentity,
     draft: Option<Rc<DraftPrefix<'a>>>,
 }
 
@@ -112,15 +112,21 @@ impl<'a> MiniMaxPrefix<'a> {
         let layout = FamilyLayout { page_rows: PAGE_ROWS, pages: first.layout.pool_pages as usize,
             page_bytes, mark_bytes: draft.as_ref().map_or(0,|draft| draft.marks.mark_bytes()),
             draft_bytes: 0, rule: if draft.is_some() { ReuseRule::EXACT } else { ReuseRule::paged(PAGE_ROWS) },
-            mark_store: MarkStore::Arena, page_owners: Default::default() };
+            mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
         let copies = PrefixCopies::new(library, banks.iter().map(|bank| bank.readers().iter()
             .map(|reader| Reader { device: reader.device.id, stream: reader.raw }).collect()).collect())?;
         for (rank, bank) in banks.iter().enumerate() {
             copies.ordered(rank, |stream| bank.reserve_tables(stream))?;
         }
-        let record_format = if heads { "minimax_msa_paged_scaled_fp8_kv_index_heads_tp2_v3" }
-            else { "minimax_msa_paged_scaled_fp8_kv_index_v3" };
-        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, record_format, draft })))
+        // MSA K and V planes plus each page's index keys; a heads split keeps half the KV heads
+        // of every layer on each rank (and both index planes), a layers split whole layers.
+        let kv_heads = if heads { banks.iter().map(|bank| bank.layout.kv_heads() as usize).sum() }
+            else { first.layout.kv_heads() as usize };
+        let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", cuteafd_core::KvRecords::gqa_planes(
+                cuteafd_ffi::minimax_m3::KV_LAYOUT, kv_heads, cuteafd_ffi::minimax_m3::KV_HEAD_DIM))
+            .with_draft(draft.as_ref().map(|draft| draft.drafter.kv_records()))
+            .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
+        Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft })))
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
@@ -160,7 +166,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.0.layout }
-    fn record_format(&self) -> &'static str { self.0.record_format }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.0.identity }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.units }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
     fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
@@ -406,10 +412,15 @@ mod tests {
         let scratch = Rc::new(Allocation::new(banks[0].stream.device, 256, Tag::workspace("minimax/unit"))?);
         let family = MiniMaxPrefix::new(banks, scratch)?;
         assert_eq!(family.layout().page_bytes, cfg.layers * 2 * (17408 + 17408 + 8448));
-        assert_eq!(family.record_format(), "minimax_msa_paged_scaled_fp8_kv_index_heads_tp2_v3");
+        use cuteafd_core::{GqaPlaneKvLayout, KvRecords, KvSplit};
+        let heads = family.record_format();
+        assert_eq!((heads.kv, heads.split, heads.draft), (KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 4, 128),
+            KvSplit::Heads { ranks: 2 }, None));
+        assert_eq!(heads.to_string(), "minimax_msa_index_v1/kv=gqa_planes-fp8-v1[4x128]/draft=cold/tp=heads2");
         let layers = self::family(&library, 4)?;
-        assert_eq!(layers.record_format(), "minimax_msa_paged_scaled_fp8_kv_index_v3");
-        assert_ne!(family.record_format(), layers.record_format(), "host snapshots cannot cross layout namespaces");
+        assert_eq!(layers.record_format().split, KvSplit::Layers { ranks: 2 });
+        assert_eq!(layers.record_format().kv, heads.kv);
+        assert_ne!(heads, layers.record_format(), "host snapshots cannot cross layout namespaces");
         for (rank, bank) in family.0.banks.iter().enumerate() {
             for (plane, bytes) in bank.layout.page_planes() {
                 assert_eq!(bank.page(0, plane, 0)?.bytes, bytes as usize);
@@ -549,7 +560,7 @@ mod tests {
         // SAFETY: all CUDA banks, streams and snapshots retire before the library.
         let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let family = heads_family(&library, 20)?;
-        assert_eq!(family.record_format(), "minimax_msa_paged_scaled_fp8_kv_index_heads_tp2_v3");
+        assert_eq!(family.record_format().split, cuteafd_core::KvSplit::Heads { ranks: 2 });
         assert!(family.0.banks.iter().all(|bank| bank.model_layers == 60 && bank.layers == (0..60)
             && bank.layout.kv_heads() == 2));
         prompt_and_turn_restore(&family)?;

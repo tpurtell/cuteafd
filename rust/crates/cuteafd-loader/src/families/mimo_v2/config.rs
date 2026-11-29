@@ -30,29 +30,15 @@ impl MimoKvFormats {
         match attention { MimoAttention::Full => self.full, MimoAttention::Sliding => self.sliding }
     }
 
-    pub fn record_format(self) -> &'static str { self.snapshot_record_format(None) }
-
-    /// Retained draft records are part of the snapshot identity, not target KV.
-    pub fn snapshot_record_format(self, draft: Option<cuteafd_core::GqaPlaneKvLayout>) -> &'static str {
-        use cuteafd_core::GqaPlaneKvLayout;
-        macro_rules! format {
-            ($base:literal) => { match draft {
-                None => concat!($base, "_mtp_hidden_bf16_draft_cold_v1"),
-                Some(GqaPlaneKvLayout::Bf16) => concat!($base, "_mtp_hidden_bf16_draft_bf16_v1"),
-                Some(GqaPlaneKvLayout::Fp8) => concat!($base, "_mtp_hidden_bf16_draft_e4m3_head_f32_planar_v1"),
-            } };
-        }
-        match (self.full, self.sliding) {
-            (MimoKvLayout::Bf16, MimoKvLayout::Bf16) => format!("mimo_full_bf16_swa_bf16"),
-            (MimoKvLayout::Bf16, MimoKvLayout::Int8) => format!("mimo_full_bf16_swa_s8g32"),
-            (MimoKvLayout::Bf16, MimoKvLayout::Fp8) => format!("mimo_full_bf16_swa_e4m3g64"),
-            (MimoKvLayout::Int8, MimoKvLayout::Bf16) => format!("mimo_full_s8g32_swa_bf16"),
-            (MimoKvLayout::Int8, MimoKvLayout::Int8) => format!("mimo_full_s8g32_swa_s8g32"),
-            (MimoKvLayout::Int8, MimoKvLayout::Fp8) => format!("mimo_full_s8g32_swa_e4m3g64"),
-            (MimoKvLayout::Fp8, MimoKvLayout::Bf16) => format!("mimo_full_e4m3g64_swa_bf16"),
-            (MimoKvLayout::Fp8, MimoKvLayout::Int8) => format!("mimo_full_e4m3g64_swa_s8g32"),
-            (MimoKvLayout::Fp8, MimoKvLayout::Fp8) => format!("mimo_full_e4m3g64_swa_e4m3g64"),
-        }
+    /// Prefix-cache identity of a snapshot: the full and sliding records (the MTP hidden
+    /// history stays BF16) head-split across `ranks`, and the drafter records it retains.
+    pub fn prefix_identity(self, cfg: &MimoV2Config, ranks: usize, draft: Option<cuteafd_core::KvRecords>)
+        -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+        PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(self.full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim))
+            .with_swa(KvRecords::mimo(self.sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim))
+            .with_draft(draft)
+            .with_split(if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks } })
     }
 }
 
@@ -363,23 +349,33 @@ impl MimoV2Config {
 mod tests {
     use super::*;
 
+    /// Full and sliding layouts, the retained drafter's layout and the head split each name a
+    /// distinct snapshot identity, rebuilt identically from the same parts.
     #[test]
-    fn record_identities_distinguish_full_and_sliding_formats() {
-        let mut formats = std::collections::BTreeSet::new();
+    fn record_identities_distinguish_full_sliding_draft_and_split() {
+        use cuteafd_core::{GqaPlaneKvLayout, KvRecords, KvSplit};
+        let cfg = flash_mopd();
+        let mut identities = std::collections::BTreeSet::new();
         for full in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
             for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
                 let kv = MimoKvFormats { full, sliding };
                 assert_eq!(kv.of(MimoAttention::Full), full);
                 assert_eq!(kv.of(MimoAttention::Sliding), sliding);
-                assert!(kv.record_format().contains("mtp_hidden_bf16"));
-                assert_eq!(kv.record_format(), kv.snapshot_record_format(None));
-                for draft in [None, Some(cuteafd_core::GqaPlaneKvLayout::Bf16),
-                    Some(cuteafd_core::GqaPlaneKvLayout::Fp8)] {
-                    assert!(formats.insert(kv.snapshot_record_format(draft)));
+                for draft in [None, Some(GqaPlaneKvLayout::Bf16), Some(GqaPlaneKvLayout::Fp8)] {
+                    for ranks in [1, 2] {
+                        let draft = draft.map(|layout| KvRecords::gqa_planes(layout, 4, 128));
+                        let identity = kv.prefix_identity(&cfg, ranks, draft);
+                        assert_eq!(identity, kv.prefix_identity(&cfg, ranks, draft));
+                        assert_eq!(identity.kv, KvRecords::mimo(full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim));
+                        assert_eq!(identity.swa, Some(KvRecords::mimo(sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim)));
+                        assert_eq!(identity.split, if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks: 2 } });
+                        assert!(identity.to_string().starts_with("mimo_mtp_hidden_bf16_v1/"));
+                        assert!(identities.insert(identity.to_string()));
+                    }
                 }
             }
         }
-        assert_eq!(formats.len(), 27);
+        assert_eq!(identities.len(), 54);
     }
 
     #[test]

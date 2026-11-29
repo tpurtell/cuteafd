@@ -2120,8 +2120,7 @@ impl<'a> DflashDrafter<'a> {
 
     pub(crate) fn mla_draft_page_bytes(&self) -> usize {
         let DraftContext::Mla(context) = &self.context else { return 0 };
-        let layout = context.layout.paged_cache();
-        layout.page_rows * layout.record_bytes * layout.full_layers
+        context.layout.paged_cache().page_bytes()
     }
 
     pub(crate) fn copy_mla_windows(&self, slot: usize, marks: &[CuteafdDeviceBuffer], capture: bool) -> Result<()> {
@@ -2285,6 +2284,15 @@ impl<'a> DflashDrafter<'a> {
             split.peer.device.run(|| split.peer.restore_mla_windows(slot, frontier))?;
         }
         Ok(())
+    }
+
+    /// The records a prefix snapshot retains for this drafter: MLA latents, or GQA K and V planes.
+    pub(crate) fn kv_records(&self) -> cuteafd_core::KvRecords {
+        match &self.context {
+            DraftContext::Mla(context) => cuteafd_core::KvRecords::Mla { layout: context.layout.cache_format(),
+                latent: context.cfg.mla.kv_rank, rope: context.cfg.mla.rope },
+            DraftContext::Gqa(_) => cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim),
+        }
     }
 
     /// Whether this is an MLA drafter whose every layer is a window ring (its warm state is the

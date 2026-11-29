@@ -2033,7 +2033,7 @@ fn heads_gather_uses_sliced_targets_mount_sources_and_replicated_host_prefix_pag
     assert_eq!(layers.attention, AttentionPlacement::Layers);
     assert_eq!(layers.owners, crate::placement::families::minimax_m3::layer_owners(60, 2));
     let geometry = |bytes: u64| cuteafd_core::prefix::HostCacheGeometry {
-        unit_rows: 64, page_bytes: bytes * 60, mark_bytes: 0, draft_bytes: 0 };
+        unit_rows: 64, page_bytes: bytes * 60, mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0 };
     assert_eq!(heads.host_prefix.chunk_bytes, geometry(2 * (17408 + 17408 + 8448)).chunk_bytes().min(1 << 30));
     assert_eq!(layers.host_prefix.chunk_bytes, geometry(33792 + 33792 + 8448).chunk_bytes().min(1 << 30));
     assert!(!layers.push_required);

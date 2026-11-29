@@ -147,6 +147,10 @@ impl<'a> CommonDraft<'a> {
     pub fn last_logits(&self,seqs:usize)->Result<Vec<f32>> {
         match self { Self::Mla(d)=>d.last_logits(seqs),Self::Block { draft:d,.. }=>d.last_logits(seqs) }
     }
+    /// The drafter records a prefix snapshot retains.
+    pub fn kv_records(&self) -> cuteafd_core::KvRecords {
+        match self { Self::Mla(d) => d.kv_records(), Self::Block { draft, .. } => draft.kv_records() }
+    }
     pub fn mla_windows_only(&self) -> bool { matches!(self, Self::Mla(d) if d.mla_windows_only()) }
     pub fn restore_mla_windows(&self, slot: usize, frontier: usize) -> Result<()> {
         match self { Self::Mla(d) => d.restore_mla_windows(slot, frontier),

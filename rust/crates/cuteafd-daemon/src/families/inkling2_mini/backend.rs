@@ -416,7 +416,7 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
         let layout = self.family.layout();
-        let cache = PrefixCache::new_with_draft_pages(
+        let cache = PrefixCache::new(
             layout,
             PrefixConfig {
                 entries: args.prefix_cache_entries,
@@ -425,13 +425,12 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
                 min_tokens: args.prefix_cache_min_tokens,
             },
             host,
-            self.family.draft_page_bytes(),
         )?;
         cuteafd_bench::context::set_kv(
             (layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64),
             layout.pages as u64,
-            self.family.record_format(),
+            &self.family.record_format().to_string(),
             host_bytes,
         );
         Ok((self.family.clone(), cache))

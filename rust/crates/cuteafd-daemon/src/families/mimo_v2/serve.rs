@@ -487,7 +487,7 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
         pages = layout.pages, host_bytes, rule = ?layout.rule, points = ?args.points(),
         reach = family.capture_reach(), "MiMo prefix cache");
     cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, engine.max_pool_tokens_no_onboard, layout.pages as u64,
-        &format!("{:?} full + {:?} SWA rings", engine.kv_cache().full, engine.kv_cache().sliding), host_bytes);
+        &cuteafd_engine::prefix::PrefixFamily::record_format(&family).to_string(), host_bytes);
     Ok((family, cache))
 }
 

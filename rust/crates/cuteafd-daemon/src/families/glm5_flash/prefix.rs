@@ -392,6 +392,26 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
 impl PrefixFamily for GlmfPrefix<'_, '_> {
     type Placement = GlmfPlacement;
 
+    /// The NoPE latent records, with the DSA index cache and KDA state storage the marks and
+    /// pages hold; heads split each mark's KDA state, context splits units by parity. The DFlash
+    /// drafter restarts cold.
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+        let schema = match (self.engine.index_cache, self.engine.kda_state) {
+            (IndexCache::Keys, KdaState::F32) => "glmf_index_keys_kda_f32_v1",
+            (IndexCache::Keys, KdaState::Bf16) => "glmf_index_keys_kda_bf16_v1",
+            (IndexCache::Keys, KdaState::Bf16Tile) => "glmf_index_keys_kda_bf16_tile_v1",
+            (IndexCache::Compact, KdaState::F32) => "glmf_index_compact_kda_f32_v1",
+            (IndexCache::Compact, KdaState::Bf16) => "glmf_index_compact_kda_bf16_v1",
+            (IndexCache::Compact, KdaState::Bf16Tile) => "glmf_index_compact_kda_bf16_tile_v1",
+        };
+        let ranks = self.engine.ranks();
+        let split = if ranks == 1 { KvSplit::Whole } else if self.parity() { KvSplit::Tokens { ranks } }
+            else { KvSplit::Heads { ranks } };
+        PrefixIdentity::new(schema, KvRecords::Mla { layout: cuteafd_loader::families::glm5_flash::KV_LAYOUT,
+            latent: self.engine.cfg.kv_lora_rank, rope: 0 }).with_split(split)
+    }
+
     fn layout(&self) -> FamilyLayout {
         FamilyLayout {
             page_rows: UNIT_ROWS,
@@ -403,7 +423,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
             mark_store: if self.mark_units > 0 { MarkStore::Pool { pages: self.mark_units, reserved: RESERVED_UNITS } }
                 else { MarkStore::Arena },
             page_owners: if self.parity() { cuteafd_engine::prefix::PageOwners::Parity }
-                else { cuteafd_engine::prefix::PageOwners::Uniform },
+                else { cuteafd_engine::prefix::PageOwners::Uniform }, draft_page_bytes: 0,
         }
     }
 

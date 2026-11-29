@@ -170,9 +170,7 @@ impl PrefixArgs {
             }
         };
         let config = self.host_config_for(layout, max_context, bytes)?;
-        let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: layout.page_rows as u64,
-            page_bytes: layout.page_bytes as u64, mark_bytes: layout.mark_bytes as u64,
-            draft_bytes: layout.draft_bytes as u64 };
+        let geometry = layout.host_geometry();
         let conversations_max_context = geometry.conversations(bytes, max_context as u64, config.chunk_bytes);
         let conversations_50k = geometry.conversations(bytes, 50_000, config.chunk_bytes);
         tracing::info!(mark_bytes = layout.mark_bytes, host_bytes = bytes, conversations_max_context,
@@ -205,7 +203,7 @@ impl PrefixArgs {
 
     /// The host tier's pinned allocation granularity for `layout`.
     pub fn host_chunk_bytes(layout: FamilyLayout) -> u64 {
-        (256u64 << 20).max(layout.page_bytes as u64).max(layout.mark_bytes as u64).max(layout.draft_bytes as u64)
+        layout.host_geometry().chunk_bytes()
     }
 
     /// Single-device copy engine for the resolved retained-prefix budget.
@@ -457,7 +455,7 @@ mod tests {
         let prefix = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB"]).prefix;
         let layout = FamilyLayout { page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
             draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
-            mark_store: Default::default(), page_owners: Default::default() };
+            mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let mut impossible = prefix.clone();
         impossible.scoring_host_bytes = u64::MAX;
         let config = impossible.resolve_host_config(layout, 32768, 1).unwrap().unwrap();
@@ -476,11 +474,11 @@ mod tests {
             .unwrap();
         assert_eq!(cli.prefix.host_cache_bytes, HostBudget::Auto);
         let invalid = FamilyLayout { page_rows: 0, pages: 0, page_bytes: 0, mark_bytes: 0,
-            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default() };
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         assert!(cli.prefix.host_config(invalid, 0, 1).unwrap().is_none());
         let cli = Cli::parse_from(["serve", "--host-cache-bytes", "1MiB", "--host-cache-headroom-bytes", "0"]);
         let layout = FamilyLayout { page_rows: 64, pages: 1024, page_bytes: 65536, mark_bytes: 4096,
-            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default() };
+            draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
         let config = cli.prefix.host_config(layout, 32768, 1).unwrap().unwrap();
         assert_eq!((config.bytes, config.max_tokens), (1 << 20, 32768));
     }

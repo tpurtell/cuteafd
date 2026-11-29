@@ -1276,7 +1276,7 @@ impl Opened {
                 page_bytes: cache.ranks[0].persistent_unit_bytes as usize, mark_bytes, draft_bytes: 0,
                 rule: cuteafd_engine::prefix::ReuseRule::EXACT, mark_store: cuteafd_engine::prefix::MarkStore::Arena,
                 page_owners: if attention == cuteafd_loader::placement::AttentionPlacement::Context {
-                    cuteafd_engine::prefix::PageOwners::Parity } else { cuteafd_engine::prefix::PageOwners::Uniform },
+                    cuteafd_engine::prefix::PageOwners::Parity } else { cuteafd_engine::prefix::PageOwners::Uniform }, draft_page_bytes: 0,
             }, args.max_context, concurrency)).transpose()?.flatten() };
         let mut additional = match metadata.as_ref() {
             Some(metadata) => retained_expert_metadata(&args.snapshot, &self.cfg, layers, devices.len(), metadata, maximum_pages)?,

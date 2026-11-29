@@ -194,7 +194,7 @@ pub fn host_prefix_geometry(cfg: &Qwen35Config, record_bytes: u64, mark_bytes: u
     -> cuteafd_core::prefix::HostCacheGeometry {
     let full = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Full).count() as u64;
     cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
-        page_bytes: PAGE_ROWS * full * record_bytes, mark_bytes, draft_bytes: 0 }
+        page_bytes: PAGE_ROWS * full * record_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 }
 }
 
 pub const PREFILL_ROWS: usize = 4096;

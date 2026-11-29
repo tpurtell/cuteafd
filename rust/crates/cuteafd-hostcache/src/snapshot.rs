@@ -392,11 +392,10 @@ impl Snapshots {
     /// Make room in one eviction-order pass, then let the caller plan exactly once.
     /// Slab occupancy, not snapshot footprints, accounts for shared pages and class fragmentation.
     pub(crate) fn make_room(&mut self, meta: &SnapshotMeta,
-        device_pages: &[Vec<DevicePageId>; PAGE_BANKS], headroom: [u64; 4]) -> (Vec<Key>, u64) {
+        device_pages: &[Vec<DevicePageId>; PAGE_BANKS], headroom: [u64; Class::ALL.len()]) -> (Vec<Key>, u64) {
         let layout = self.pool.layout();
         let mut demand = [0, 1, u64::from(meta.has_draft && layout.draft > 0),
             u64::from(layout.scores > 0), 0];
-        let headroom = [headroom[0], headroom[1], headroom[2], headroom[3], 0];
         let mut shared = HashMap::<PageRef, (usize, u64)>::new();
         for (bank, ids) in device_pages.iter().enumerate() {
             let class = crate::pool::Layout::page_class(bank).index();
@@ -842,7 +841,7 @@ mod tests {
             next[crate::DRAFT_PAGE_BANK] = vec![DevicePageId {
                 compressor: crate::DRAFT_PAGE_BANK as u8, page: n, generation: 0 }];
             let metadata = meta(SnapshotKind::Turn, &[n], false);
-            store.make_room(&metadata, &next, [0; 4]);
+            store.make_room(&metadata, &next, [0; 5]);
             if let Ok(plan) = store.plan_store(metadata, &next) { store.commit_store(plan, n as u64); }
             assert!(store.bytes_used() <= 1024);
             assert!(store.get(second).is_some());
@@ -914,7 +913,7 @@ mod tests {
                 if kind == SnapshotKind::Turn { tokens.push(200); }
                 let metadata = meta(kind, &tokens, false);
                 let device = pages(&[id(0), id(1 + branch)]);
-                evicted.extend(store.make_room(&metadata, &device, [0; 4]).0);
+                evicted.extend(store.make_room(&metadata, &device, [0; 5]).0);
                 let plan = store.plan_store(metadata, &device).expect("leaf store fits after eviction");
                 store.commit_store(plan, branch as u64);
                 assert!(store.get(base).is_some(), "fanout branch {branch} lost common base");
@@ -953,7 +952,7 @@ mod tests {
             keys.push(store.commit_store(plan, 0));
         }
         let incoming = meta(SnapshotKind::Turn, &[1, 2, 3], false);
-        let (evicted, _) = store.make_room(&incoming, &pages(&[]), [0; 4]);
+        let (evicted, _) = store.make_room(&incoming, &pages(&[]), [0; 5]);
         assert_eq!(evicted, vec![keys[1]]);
         assert!(store.get(keys[0]).is_some());
         assert!(store.plan_store(incoming, &pages(&[])).is_ok());
@@ -1269,13 +1268,13 @@ mod tests {
             store.commit_store(plan, n as u64);
         }
         let incoming = pages(&[id(100)]);
-        let (victims, _) = store.make_room(&meta(SnapshotKind::Turn, &[100], false), &incoming, [128, 128, 0, 0]);
+        let (victims, _) = store.make_room(&meta(SnapshotKind::Turn, &[100], false), &incoming, [128, 128, 0, 0, 0]);
         assert_eq!(victims.len(), 3);
         assert!(store.pool.can_take([3, 3, 0, 0, 0]));
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[100], false), &incoming).unwrap();
         store.commit_store(plan, 100);
         let next = pages(&[id(101)]);
-        assert!(store.make_room(&meta(SnapshotKind::Turn, &[101], false), &next, [128, 128, 0, 0]).0.is_empty());
+        assert!(store.make_room(&meta(SnapshotKind::Turn, &[101], false), &next, [128, 128, 0, 0, 0]).0.is_empty());
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[101], false), &next).unwrap();
         store.commit_store(plan, 101);
         assert!(store.bytes_used() <= 1024);
@@ -1306,7 +1305,7 @@ mod tests {
                         old.lookup(&tokens, step as u64); new.lookup(&tokens, step as u64);
                     }
                 }
-                let headroom = if step % 3 == 0 { [512, 128, 64, 32] } else { [0; 4] };
+                let headroom = if step % 3 == 0 { [512, 128, 64, 32, 0] } else { [0; 5] };
                 let (old_plan, expected) = retry_pressure(&mut old, &meta, &pages, headroom);
                 let (actual, _) = new.make_room(&meta, &pages, headroom);
                 let new_plan = new.plan_store(meta, &pages).ok();
@@ -1330,14 +1329,13 @@ mod tests {
     // Reference: the former allocate/fail/evict-one loop, extended to the same
     // free-class target. Trial plans are rolled back without consuming a key.
     fn retry_pressure(store: &mut Snapshots, meta: &SnapshotMeta,
-        pages: &[Vec<DevicePageId>; PAGE_BANKS], headroom: [u64; 4]) -> (Option<StorePlan>, Vec<Key>) {
+        pages: &[Vec<DevicePageId>; PAGE_BANKS], headroom: [u64; Class::ALL.len()]) -> (Option<StorePlan>, Vec<Key>) {
         let demand = |store: &Snapshots| {
             let layout = store.pool.layout();
             [pages[..crate::COMPRESSORS].iter().flatten().filter(|id| !store.device_map.contains_key(id)).count() as u64,
                 1, u64::from(meta.has_draft && layout.draft > 0), u64::from(layout.scores > 0),
                 pages[crate::DRAFT_PAGE_BANK].iter().filter(|id| !store.device_map.contains_key(id)).count() as u64]
         };
-        let headroom = [headroom[0], headroom[1], headroom[2], headroom[3], 0];
         let pressure = !store.pool.can_take(demand(store));
         let mut victims = Vec::new();
         loop {
@@ -1361,10 +1359,10 @@ mod tests {
         let chunk = 256u64 << 20;
         let layout = Layout::family(455680, 2720064, 0);
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: 512,
-            page_bytes: layout.page as u64, mark_bytes: layout.tail as u64, draft_bytes: 0 };
-        let [page, tail, draft] = geometry.eviction_headroom_bytes(
+            page_bytes: layout.page as u64, mark_bytes: layout.tail as u64, draft_bytes: 0, draft_page_bytes: 0 };
+        let [page, tail, draft, draft_page] = geometry.eviction_headroom_bytes(
             cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS).unwrap();
-        let headroom = [page, tail, draft, 0];
+        let headroom = [page, tail, draft, 0, draft_page];
         let budget = 32 << 30;
         let build = || {
             let mut memory = crate::pool::testing::FakePinned::new(usize::MAX);
@@ -1381,7 +1379,7 @@ mod tests {
             }
             store
         };
-        for (name, bulk, overage) in [("retry-minimum", false, [0; 4]),
+        for (name, bulk, overage) in [("retry-minimum", false, [0; 5]),
             ("retry-headroom", false, headroom), ("bulk-headroom", true, headroom)] {
             let (mut elapsed, mut victims, mut evicting) = (0u128, 0, 0);
             let stores = 64u32;

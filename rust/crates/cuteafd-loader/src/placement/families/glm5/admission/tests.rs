@@ -1894,7 +1894,7 @@ fn fixed_prefix_quota_uses_joint_host_ram_after_steady_and_pinned_owners() {
 
     // Use the existing resolver, not a new cutover default or free-RAM clamp.
     let geometry = HostCacheGeometry { unit_rows: 64, page_bytes: 1 << 20,
-        mark_bytes: 0, draft_bytes: 0 };
+        mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0 };
     let chunk = geometry.chunk_bytes();
     let host_total = 128 << 30;
     for explicit in [None, Some(40 << 30)] {
@@ -1970,7 +1970,7 @@ fn auto_embedding_can_move_without_shrinking_fixed_prefix_quota_or_pool() {
         .map(|owner| owner.bytes).sum();
     assert!(deferred > 0);
     let geometry = HostCacheGeometry { unit_rows: 64, page_bytes: 1 << 20,
-        mark_bytes: 0, draft_bytes: 0 };
+        mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0 };
     let chunk = geometry.chunk_bytes();
     for explicit in [None, Some(40 << 30)] {
         let quota = geometry.resolve(explicit, 1 << 20, 16, 128 << 30, chunk).unwrap();
