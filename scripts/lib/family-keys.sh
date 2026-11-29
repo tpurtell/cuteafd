@@ -27,16 +27,20 @@ release_reject_unused_keys() {
 # line with only its default is a format the family's kernels fix: the key may spell
 # it out, never change it. A key for a kind the family does not store is refused by
 # name (release_reject_kv_kinds). The planner reads the same keys and values
-# (rust/crates/cuteafd-daemon/src/commands/plan.rs `kv_cache_keys`).
+# (rust/crates/cuteafd-daemon/src/commands/plan.rs `kv_cache_keys`). The GLM
+# families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring) are
+# accepted here and refused by the launch's plan until the K2 kernels land
+# (cuteafd_core::K2_MLA_KV_KERNELS, one switch).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in
     glm5)
-      echo 'MLA_KV_CACHE fp8'
-      # Mistral Large 4's bundled mtp_dspark ring is fixed FP8.
-      if [[ "$checkpoint_family" == mistral_large4 ]]; then echo 'DRAFT_KV_CACHE fp8'; else echo 'DRAFT_KV_CACHE fp8 bf16'; fi
+      echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8'
+      # Mistral Large 4's bundled mtp_dspark is an MLA drafter with windowed rings (no i4).
+      if [[ "$checkpoint_family" == mistral_large4 ]]; then echo 'DRAFT_KV_CACHE fp8 bf16 i8'; else echo 'DRAFT_KV_CACHE fp8 bf16'; fi
       ;;
-    glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    # NoPE records: no RoPE storage to name.
+    glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4' 'DRAFT_KV_CACHE fp8 bf16' ;;
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
     hy4) echo 'MLA_KV_CACHE fp8 bf16' ;;
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;

@@ -1,8 +1,5 @@
 //! GLM 5.x (glm_moe_dsa) family: configuration for the generic engine.
 
-/// Latent records of GLM 5.x and Mistral Large 4: FP8 only until the BF16 MLA programs exist
-/// (#2942 K2); every record size derives from it.
-pub const KV_LAYOUT: cuteafd_core::MlaKvLayout = cuteafd_core::MlaKvLayout::Fp8;
 pub mod config;
 pub mod core;
 pub mod names;

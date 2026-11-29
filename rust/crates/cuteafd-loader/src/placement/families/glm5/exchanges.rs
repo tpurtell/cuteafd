@@ -1,6 +1,6 @@
 //! Retained peer/context owners, composed separately from target rows and hooks.
 //! These fixed facts do not establish startup history or authorize Ready.
-use super::{GlmContext, INDEX_PAGE_BYTES, PAGE_ROWS, RECORD_PAGE_BYTES};
+use super::{record_page_bytes, GlmContext, INDEX_PAGE_BYTES, PAGE_ROWS};
 use crate::families::glm5::GlmDsaConfig;
 use crate::placement::planner::{
     Allocation, ByteCurve, Component, CoordinatorDevices, Lifetime, Location, PrefillShape, Refusal,
@@ -114,7 +114,7 @@ impl ExchangeBuffers {
                 let pages = context.extent.div_ceil(PAGE_ROWS);
                 let half = pages.div_ceil(2);
                 mul(half, 8)?;
-                let staging = mul(pages, RECORD_PAGE_BYTES + INDEX_PAGE_BYTES)?;
+                let staging = mul(pages, record_page_bytes(cfg) + INDEX_PAGE_BYTES)?;
                 let workspace = super::context_workspace(
                     cfg,
                     context.extent,

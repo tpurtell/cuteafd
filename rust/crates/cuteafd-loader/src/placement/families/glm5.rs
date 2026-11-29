@@ -107,10 +107,8 @@ pub fn context_programs<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = 
 
 /// Index records per page (64 keys) and their bytes (64 x 128 E4M3, 64 FP32 scales).
 pub const INDEX_PAGE_BYTES: u64 = PAGE_ROWS * 132;
-/// Latent record pages of GLM 5.x (64 x 656 B); [`record_page_bytes`] per variant.
-pub const RECORD_PAGE_BYTES: u64 = PAGE_ROWS * crate::families::glm5::KV_LAYOUT.record_bytes() as u64;
-
-/// The widest latent record page over `cfg`'s layers (staging reused across layers).
+/// The widest latent record page over `cfg`'s layers in its `kv_cache` records (staging
+/// reused across layers): GLM 5.x FP8 64 x 656 B.
 pub fn record_page_bytes(cfg: &GlmDsaConfig) -> u64 { PAGE_ROWS * cfg.max_record_bytes() as u64 }
 
 /// Most pages one GPU commits per prefill lane of `rows` rows (a range of
@@ -863,7 +861,8 @@ mod tests {
             index_heads: 32, index_head_dim: 128, index_topk: 2048, indexers, first_moe_layer: 3,
             dense_intermediate: 12288, experts: 256, topk: 8, moe_intermediate: 2048,
             shared_experts: 1, routed_scale: 2.5, rope_theta: 8000000.0, rms_norm_eps: 1e-5,
-            mtp_layers: 1, eos_tokens: vec![154820], variant: crate::families::glm5::GlmVariant::Glm }
+            mtp_layers: 1, eos_tokens: vec![154820], variant: crate::families::glm5::GlmVariant::Glm,
+            kv_cache: cuteafd_core::MlaKvLayout::Fp8 }
     }
 
 

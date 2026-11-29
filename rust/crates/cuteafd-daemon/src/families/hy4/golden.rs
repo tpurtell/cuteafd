@@ -26,7 +26,7 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// `MLA_KV_CACHE`: KV cache storage format (matches serving default `fp8`).
-    #[arg(long = "mla-kv-cache", default_value = "fp8")]
+    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)]
     pub(crate) kv_cache: MlaKvLayout,
     /// Checkpoint snapshot directory (e.g. Hy4-EXL3-K4-MC).
     #[arg(long)]

@@ -2168,7 +2168,11 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-# GLM 5.3 / ML4 and GLM Flash MLA records are fixed FP8: MLA_KV_CACHE may only spell that out.
+# GLM 5.3 / ML4 and GLM Flash MLA records: the launch's plan resolves MLA_KV_CACHE (fp8
+# serves; BF16 and the K1 integer records are refused until the K2 kernels land), so the
+# serve engine stores fp8 and takes no MLA flag yet. ML4's mtp_dspark ring (an MLA
+# drafter, DRAFT_KV_CACHE) reaches the plan through its config channel (below); serve
+# reads only the fp8/bf16 values the plan admits.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
   release_kv_cache glm_mla_kv MLA_KV_CACHE
 fi
@@ -2582,8 +2586,9 @@ audio_encoder_hash=""
     [[ "$speculator" != dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
   fi
   if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
-    plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")
+    [[ "$checkpoint_family" == mistral_large4 ]] || plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")
   fi
+  [[ "$family" != glm5 && "$family" != glm5_flash ]] || plan_draft_args+=(--mla-kv-cache "$glm_mla_kv")
   if [[ "$family" == glm5 ]]; then
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -2677,6 +2682,8 @@ audio_encoder_hash=""
     for ((rank = 0; rank < available_sparks; rank++)); do
       printf '%s=%s\n' "SPARK_${rank}_HOST" "$(get "SPARK_${rank}_HOST")"
     done
+    # ML4's mtp_dspark ring is an MLA drafter: the plan resolves its DRAFT_KV_CACHE here.
+    [[ "$checkpoint_family" != mistral_large4 ]] || printf 'DRAFT_KV_CACHE=%s\n' "$draft_kv_cache"
     [[ "$family" != deepseek_v4 ]] || printf 'TP2_DSPARK_EXPERTS=%s\n' "$TP2_DSPARK_EXPERTS")"
   plan_config="$plan_config_dir/plan-$(printf '%s\n' "$plan_config_text" | sha256sum | cut -c1-16).config"
   printf '%s\n' "$plan_config_text" >"$plan_config.tmp.$$" && mv "$plan_config.tmp.$$" "$plan_config"

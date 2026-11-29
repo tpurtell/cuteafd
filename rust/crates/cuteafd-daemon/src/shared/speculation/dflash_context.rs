@@ -398,7 +398,7 @@ mod tests {
             let draft = devices[1].own(|| super::super::DflashDrafter::load_mla(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native,
                 "kimik3", &snapshot, lead.raw,
                 layout, GlmDraftRepresentation::Fp8Only, Fp8Scales::Amax, Fp8Rows::W8a16, Some(split)))?;
-            let iterations = if (match cache_format { cuteafd_core::MlaKvLayout::Fp8 => true, cuteafd_core::MlaKvLayout::Bf16 => false }) {
+            let iterations = if cache_format == cuteafd_core::MlaKvLayout::Fp8 {
                 std::env::var("CUTEAFD_KIMI_DRAFT_COW_ITERATIONS").ok()
                     .map(|value| value.parse::<usize>()).transpose()?.unwrap_or(1)
             } else { 1 };

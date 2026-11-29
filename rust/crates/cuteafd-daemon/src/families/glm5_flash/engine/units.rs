@@ -501,7 +501,7 @@ mod tests {
             dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048,
             routed_scale: 2.5, swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4,
             kda_heads: 64, kda_head_dim: 128, heads: 64, q_lora_rank: 1536, kv_lora_rank: 512,
-            qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048, index_kpool: 4, eos: vec![] };
+            qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048, index_kpool: 4, eos: vec![], kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         for rows in [1, 63, 64, 65, 129, 4096] {
             {
                 let shape = GlmfStepShape { lead: true, split: false, tp2_experts: false,

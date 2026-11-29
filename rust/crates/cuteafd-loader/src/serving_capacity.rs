@@ -342,19 +342,77 @@ pub fn draft_attention_workspace_bytes(sequences: u64, kv_heads: u64, slices: u6
 
 #[cfg(test)]
 mod fixed_record_tests {
-    /// Every fixed-format family's record sizes derive from its layout and keep today's bytes.
+    /// Every fixed-format family's record sizes derive from its layout and keep today's bytes;
+    /// the GLM families' FP8 default keeps its records.
     #[test]
     fn fixed_family_records_keep_their_bytes() {
-        use crate::families::{glm5, glm5_flash, inkling2::execution::RING_LAYOUT};
-        assert_eq!(glm5::KV_LAYOUT.record_bytes(), 656);
-        assert_eq!(glm5::KV_LAYOUT.nope_record_bytes(), 528);
-        assert_eq!(crate::placement::families::glm5::RECORD_PAGE_BYTES, 64 * 656);
-        assert_eq!(glm5_flash::KV_LAYOUT.nope_record_bytes(), 528);
-        assert_eq!(super::glm_flash_mla_unit_pieces(super::GlmfIndexCache::Keys,
+        use crate::families::inkling2::execution::RING_LAYOUT;
+        let glm = crate::families::glm5::GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config()).unwrap();
+        assert_eq!((glm.kv_cache, glm.record_bytes(0)), (cuteafd_core::MlaKvLayout::Fp8, 656));
+        assert_eq!(crate::placement::families::glm5::record_page_bytes(&glm), 64 * 656);
+        let glmf = crate::families::glm5_flash::GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
+        assert_eq!((glmf.kv_cache, glmf.record_bytes()), (cuteafd_core::MlaKvLayout::Fp8, 528));
+        assert_eq!(super::glm_flash_mla_unit_pieces(&glmf, super::GlmfIndexCache::Keys,
             crate::placement::AttentionPlacement::Heads)[0], ("records", 256 * 528));
         // Inkling 2 Small/Mini local rings: BF16 K and V of 8 heads x 128 dims.
         assert_eq!(RING_LAYOUT.record_bytes(8, 128), 4096);
         assert_eq!(RING_LAYOUT.record_bytes(4, 128), 2048);
+    }
+
+    /// GLM 5.3, Mistral Large 4 and GLM 5.3 Flash pools charge the launch's latent records
+    /// (`MLA_KV_CACHE`): the K1 integer records at their frozen sizes on RoPE and NoPE layers,
+    /// the DSA index records unchanged.
+    #[test]
+    fn glm_family_pools_charge_the_launch_records() {
+        use cuteafd_core::MlaKvLayout::{self, *};
+        use crate::placement::AttentionPlacement;
+        let layouts: [(MlaKvLayout, u64, u64); 6] = [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544),
+            (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)];
+        // GLM 5.3: every layer RoPE, 21 full indexers (132-byte keys).
+        let glm = crate::families::glm5::GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config()).unwrap();
+        let indexers = glm.indexers.iter().filter(|&&kind| kind == crate::families::glm5::GlmIndexer::Full).count() as u64;
+        for (layout, rope, _) in layouts {
+            let cfg = glm.clone().with_kv_cache(layout);
+            assert_eq!(cfg.record_bytes(0) as u64, rope, "{layout}");
+            let geometry = super::glm_cache_geometry(&cfg, cfg.layers, 1).unwrap();
+            assert_eq!(geometry.ranks[0].persistent_unit_bytes, 64 * (cfg.layers as u64 * rope + indexers * 132), "{layout}");
+            assert_eq!(crate::placement::families::glm5::record_page_bytes(&cfg), 64 * rope, "{layout}");
+        }
+        // Mistral Large 4: RoPE and NoPE latent owners each store their own record; shared readers none.
+        let ml4 = crate::families::glm5::GlmDsaConfig::from_hf(&crate::plan::testing::mistral_large4_config()).unwrap();
+        let ml4_cfg = ml4.variant.ml4().unwrap().clone();
+        let owners = |rope: bool| ml4_cfg.kv_owners().filter(|&layer| ml4_cfg.rope[layer] == rope).count() as u64;
+        let (rope_owners, nope_owners) = (owners(true), owners(false));
+        assert!(rope_owners > 0 && nope_owners > 0);
+        let ml4_indexers = ml4_cfg.indexers.iter().filter(|&&kind| kind == crate::families::mistral_large4::Ml4Indexer::Full).count() as u64;
+        for (layout, rope, nope) in layouts {
+            let cfg = ml4.clone().with_kv_cache(layout);
+            let geometry = super::mistral_large4_cache_geometry(&ml4_cfg, cfg.kv_cache, 2).unwrap();
+            assert_eq!(geometry.ranks.len(), 2);
+            assert_eq!(geometry.ranks[1].persistent_unit_bytes,
+                64 * (rope_owners * rope + nope_owners * nope + ml4_indexers * 132), "{layout}");
+            let first_rope = (0..cfg.layers).find(|&l| cfg.rope(l)).unwrap();
+            let first_nope = (0..cfg.layers).find(|&l| !cfg.rope(l)).unwrap();
+            assert_eq!((cfg.record_bytes(first_rope) as u64, cfg.record_bytes(first_nope) as u64), (rope, nope), "{layout}");
+        }
+        // GLM 5.3 Flash: NoPE records only; a RoPE storage choice names a key the records lack.
+        let glmf = crate::families::glm5_flash::GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
+        for (layout, _, nope) in layouts {
+            let Ok(cfg) = glmf.clone().with_kv_cache(layout) else {
+                assert!(matches!(layout, I8RopeI8 | I4RopeI8), "{layout}");
+                continue;
+            };
+            assert_eq!(cfg.record_bytes() as u64, nope, "{layout}");
+            for (attention, half) in [(AttentionPlacement::Heads, 1), (AttentionPlacement::Context, 2)] {
+                assert_eq!(super::glm_flash_mla_unit_pieces(&cfg, super::GlmfIndexCache::Compact, attention)[0],
+                    ("records", 256 * nope / half), "{layout}");
+            }
+            let base = super::glm_flash_rank_cache_geometry(&glmf, glmf.layers, 1, super::GlmfIndexCache::Keys, 4).unwrap();
+            let geometry = super::glm_flash_rank_cache_geometry(&cfg, cfg.layers, 1, super::GlmfIndexCache::Keys, 4).unwrap();
+            let mla = cfg.attention.iter().filter(|&&a| a == crate::families::glm5_flash::GlmNextAttention::Mla).count() as u64;
+            assert_eq!(geometry.ranks[0].persistent_unit_bytes + 256 * 528 * mla,
+                base.ranks[0].persistent_unit_bytes + 256 * nope * mla, "{layout}");
+        }
     }
 }
 
@@ -484,7 +542,7 @@ pub fn glm_cache_geometry(
     let record_bytes = sum(
         "GLM records",
         &[
-            product("GLM latent records", &[layers as u64, crate::families::glm5::KV_LAYOUT.record_bytes() as u64])?,
+            product("GLM latent records", &[layers as u64, cfg.record_bytes(0) as u64])?,
             product("GLM index records", &[indexers, 132])?,
         ],
     )?;
@@ -507,12 +565,14 @@ pub fn glm_cache_geometry(
     })
 }
 
-/// Mistral Large 4: the GLM record layout per latent-cache owner. RoPE owners
-/// hold E4M3 latent + 4 FP32 group scales + BF16 RoPE key (656 B), NoPE owners
-/// the latent part only (528 B); shared-KV readers (39..71 <- 35) hold none.
-/// Every full indexer layer keeps its own 132-byte FP8 index key record.
+/// Mistral Large 4: the GLM record layout per latent-cache owner in `kv` (`MLA_KV_CACHE`).
+/// FP8 RoPE owners hold E4M3 latent + 4 FP32 group scales + BF16 RoPE key (656 B), NoPE
+/// owners the latent part only (528 B); the K1 integer records are RoPE `i8` 672 / `i8:i8`
+/// 608 / `i4` 416 / `i4:i8` 352 and NoPE `i8` 544 / `i4` 288. Shared-KV readers
+/// (39..71 <- 35) hold none. Every full indexer layer keeps its own 132-byte FP8 index key record.
 pub fn mistral_large4_cache_geometry(
     cfg: &crate::families::mistral_large4::Ml4Config,
+    kv: cuteafd_core::MlaKvLayout,
     ranks: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     use crate::families::mistral_large4::Ml4Indexer;
@@ -525,8 +585,8 @@ pub fn mistral_large4_cache_geometry(
     let owners = |rope: bool| cfg.kv_owners().filter(|&layer| cfg.rope[layer] == rope).count() as u64;
     let indexers = cfg.indexers.iter().filter(|&&kind| kind == Ml4Indexer::Full).count() as u64;
     let record_bytes = sum("Mistral Large 4 records", &[
-        product("Mistral Large 4 RoPE latent records", &[owners(true), crate::families::glm5::KV_LAYOUT.record_bytes() as u64])?,
-        product("Mistral Large 4 NoPE latent records", &[owners(false), crate::families::glm5::KV_LAYOUT.nope_record_bytes() as u64])?,
+        product("Mistral Large 4 RoPE latent records", &[owners(true), kv.record_bytes() as u64])?,
+        product("Mistral Large 4 NoPE latent records", &[owners(false), kv.nope_record_bytes() as u64])?,
         product("Mistral Large 4 index records", &[indexers, 132])?,
     ])?;
     let cost = RankCacheGeometry {
@@ -604,14 +664,14 @@ pub fn glm_flash_kda_state_pieces(cfg: &GlmNextConfig, ranks: usize, state_bytes
 }
 
 /// One unit's pool storage in one resident MLA layer, split by the physical
-/// allocation that owns it: the 256 latent records ([`crate::families::glm5_flash::KV_LAYOUT`], 528 B each), the full index
+/// allocation that owns it: the 256 latent records ([`GlmNextConfig::record_bytes`], FP8 528 B each), the full index
 /// cache's 256 key | gate rows (512 B each, absent when the cache is compact) and
 /// the 64-entry pool-key page (132 B each). The engine allocates one request per
 /// piece and MLA layer, so each piece carries its own driver granularity.
-pub fn glm_flash_mla_unit_pieces(index: GlmfIndexCache,
+pub fn glm_flash_mla_unit_pieces(cfg: &GlmNextConfig, index: GlmfIndexCache,
     attention: crate::placement::AttentionPlacement) -> [(&'static str, u64); 3] {
     let half = if attention == crate::placement::AttentionPlacement::Context { 2 } else { 1 };
-    [("records", 256 * crate::families::glm5_flash::KV_LAYOUT.nope_record_bytes() as u64 / half),
+    [("records", 256 * cfg.record_bytes() as u64 / half),
         ("pool-keys", 64 * 132 / half),
         ("index-keys", if index == GlmfIndexCache::Keys { 256 * 512 / half } else { 0 })]
 }
@@ -689,7 +749,7 @@ pub fn glm_flash_placed_cache_geometry_rows(
     }
     // Per unit and MLA layer: the latent records, the pool-key page and, unless compact,
     // the per-token index keys; see [`glm_flash_mla_unit_pieces`].
-    let per_layer_unit: u64 = glm_flash_mla_unit_pieces(index, attention).iter()
+    let per_layer_unit: u64 = glm_flash_mla_unit_pieces(cfg, index, attention).iter()
         .map(|&(_, bytes)| bytes).sum();
     let kda_state = product("GLM Flash active KDA", &[kda, state])?;
     let ranks = (0..ranks).map(|rank| {

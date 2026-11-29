@@ -4595,7 +4595,7 @@ fn glm5_flash_index_layout_pool_matches_runtime_geometry() {
                         // memory extent and shrink it to what each device affords.
                         let mut served_pool = crate::placement::prepare_pool(crate::plan::testing::pool_facts(
                             &vec![24 << 30; gpus], 131_072, None, 256, &slopes)).unwrap().maximum_tokens();
-                        let pieces = crate::serving_capacity::glm_flash_mla_unit_pieces(served_index,
+                        let pieces = crate::serving_capacity::glm_flash_mla_unit_pieces(&cfg, served_index,
                             AttentionPlacement::Heads);
                         for (device, rank) in memory.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
                             .zip(&geometry.ranks) {

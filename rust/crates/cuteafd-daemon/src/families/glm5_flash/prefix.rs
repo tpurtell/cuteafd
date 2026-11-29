@@ -409,7 +409,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         // Heads: one replicated copy of each unit beside head-split KDA marks; layers: distinct owners.
         let split = if ranks == 1 { KvSplit::Whole } else if self.parity() { KvSplit::Tokens { ranks } }
             else if self.engine.replicated_kv() { KvSplit::Heads { ranks } } else { KvSplit::Layers { ranks } };
-        PrefixIdentity::new(schema, KvRecords::Mla { layout: cuteafd_loader::families::glm5_flash::KV_LAYOUT,
+        PrefixIdentity::new(schema, KvRecords::Mla { layout: self.engine.cfg.kv_cache,
             latent: self.engine.cfg.kv_lora_rank, rope: 0 }).with_split(split)
     }
 

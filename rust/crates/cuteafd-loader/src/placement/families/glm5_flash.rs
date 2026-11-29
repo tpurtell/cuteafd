@@ -4,8 +4,6 @@ use crate::serving_capacity::{self as cache, glmf_graphs};
 use crate::placement::*;
 use cuteafd_core::memory_layout::{Basis, Category};
 
-/// One MLA layer's latent record ([`crate::families::glm5_flash::KV_LAYOUT`], 528 B).
-const RECORD_BYTES: u64 = crate::families::glm5_flash::KV_LAYOUT.nope_record_bytes() as u64;
 
 pub mod admission;
 
@@ -163,7 +161,7 @@ pub fn context_workspace(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64
 
 pub fn context_buffers(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64,
     context: GlmfAttention) -> ContextBuffers {
-    ContextBuffers { staging_unit_bytes: 256 * RECORD_BYTES + 64 * 132, staging_unit_rows: 256,
+    ContextBuffers { staging_unit_bytes: 256 * cfg.record_bytes() as u64 + 64 * 132, staging_unit_rows: 256,
         query_row_bytes: cfg.heads as u64 / 2 * 512 * 2,
         partial_row_bytes: cfg.heads as u64 / 2 * (512 * 2 + 4),
         candidate_row_bytes: (cfg.index_topk / cfg.index_kpool) as u64 * 8,
@@ -264,7 +262,7 @@ pub fn replicated_mla_bytes(cfg: &GlmNextConfig, index: cache::GlmfIndexCache,
     }
     let replicas = placed.layers.iter().zip(&cfg.attention).filter(|(layer, kind)|
         **kind == GlmNextAttention::Mla && layer.mode == LayerMode::HeadSplit).count() as u64;
-    let unit = 256 * (RECORD_BYTES + if index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132;
+    let unit = 256 * (cfg.record_bytes() as u64 + if index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132;
     replicas.checked_mul(unit).and_then(|bytes| bytes.checked_mul(placed.pool_tokens.div_ceil(256)))
         .ok_or(PlacementError::Overflow("GLM Flash replicated MLA records"))
 }
@@ -404,7 +402,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     let mut layers = Vec::new();
     for layer in 0..i.layers {
         let mla = i.cfg.attention[layer] == GlmNextAttention::Mla;
-        let unit = if mla { 256 * (RECORD_BYTES + if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132 } else { 0 };
+        let unit = if mla { 256 * (i.cfg.record_bytes() as u64 + if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132 } else { 0 };
         layers.push(LayerDemand { kind: if mla { AttentionClass::Dsa } else { AttentionClass::Kda },
             weights: ModeBytes::default(), kv_unit: KvDemand { unit_bytes_whole: unit, unit_bytes_split: [unit; 2],
                 unit_bytes_context: mla.then_some([unit / 2; 2]) },
@@ -1019,7 +1017,7 @@ pub(crate) mod tests {
             // Every pool piece is its own request list rounded per resident MLA layer;
             // the shared unit-index map is one linear allocation.
             let pool_cost = |units: u64| {
-                let pieces = cache::glm_flash_mla_unit_pieces(input.index, input.attention.mode).iter()
+                let pieces = cache::glm_flash_mla_unit_pieces(input.cfg, input.index, input.attention.mode).iter()
                     .map(|&(_, per_layer)| per_layer * layers).filter(|&piece| piece > 0)
                     .map(|piece| crate::placement::planner::ByteCurve::paged(piece, piece,
                         crate::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES, layers, u64::MAX)
@@ -1835,7 +1833,7 @@ pub(crate) mod tests {
                 let units = (2 << 20) / 256;
                 let cost = |units: u64| facts.mla_layers.iter().enumerate().map(|(gpu, &layers)| {
                     let rank = &geometry.ranks[gpu];
-                    let pieces = cache::glm_flash_mla_unit_pieces(input.index, input.attention.mode).iter()
+                    let pieces = cache::glm_flash_mla_unit_pieces(input.cfg, input.index, input.attention.mode).iter()
                         .map(|&(_, per_layer)| per_layer * layers).filter(|&piece| piece > 0)
                         .map(|piece| crate::placement::planner::ByteCurve::paged(piece, piece,
                             crate::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES, layers, u64::MAX)

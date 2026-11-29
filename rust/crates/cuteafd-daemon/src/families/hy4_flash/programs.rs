@@ -156,10 +156,8 @@ impl<'a> Hy4Programs<'a> {
         ensure!(matches!(tp, 1 | 2), "Hy4-flash programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4-flash ContextSplit programs require TP2");
         let prefix = if tp == 1 { "hy4f" } else { "hy4f2" };
-        let kv = match kv_format {
-            MlaKvLayout::Bf16 => "bf16",
-            MlaKvLayout::Fp8 => "fp8",
-        };
+        // Hy4's exports read BF16 and FP8 records; its K1 integer programs are P3-B's to wire.
+        let kv = kv_format.float()?.program_tag();
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");
             programs.program(&name, ptrs)

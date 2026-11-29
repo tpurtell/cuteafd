@@ -242,7 +242,7 @@ fn validate_partial_manifest(spec: &ProgramSpec, window: MlaDraftWindow,
         || spec.capacity_rows as usize != ROWS || spec.scalar_kinds != b"ilif"
         || !spec.pointers.iter().map(String::as_str).eq(PARTIAL.iter().copied())
         || g["name"].as_str() != Some("mla_block_draft")
-        || g["kv_cache"].as_str() != Some(cache_format.label())
+        || g["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true))
         || g["norm_eps"].as_f64() != Some(1e-5)
         || g["explicit_intervals"].as_bool() != Some(true)
         || g["runtime_attention_scale"].as_bool() != Some(true)
@@ -331,9 +331,10 @@ impl<'a> MlaDraft<'a> {
 
     fn load_ml4_kind(programs: &'a Programs<'a>, kind: MlaDraftKind, cache_format: MlaKvLayout) -> Result<Self> {
         let prefix = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
-        // Shipped FP8 exports use the unsuffixed names; BF16 requires its own compiled exports
-        // (and fails closed until those programs exist in the manifest).
-        let suffix = match cache_format { MlaKvLayout::Fp8 => "", MlaKvLayout::Bf16 => "_bf16" };
+        // Shipped FP8 exports use the unsuffixed names; BF16 and the K1 integer records need
+        // their own K2 exports (`_kvbf16`, `_kvi8`, ...) and fail closed until those programs
+        // exist in the manifest.
+        let suffix = cache_format.fp8_base_program_suffix(true);
         let producer = programs.program(&format!("{prefix}_producer{suffix}_m64"), ML4_PRODUCER)?;
         let attention = programs.program(&format!("{prefix}_attention{suffix}_m64"), ATTENTION)?;
         let output = programs.program(&format!("{prefix}_output_m64"), OUTPUT)?;
@@ -463,7 +464,7 @@ fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_for
         let g = &spec.geometry;
         let pointers = [PRODUCER, ATTENTION, OUTPUT][i];
         let scalars: &[u8] = [b"fi".as_slice(), b"iilif".as_slice(), b"i".as_slice()][i];
-        if (i != 2 && g["kv_cache"].as_str() != Some(cache_format.label()))
+        if (i != 2 && g["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true)))
             || spec.capacity_rows as usize != ROWS || spec.scalar_kinds != scalars
             || !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
             || [("heads", kind.heads() as u64), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
@@ -532,10 +533,12 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cach
         let pointers = [ML4_PRODUCER, ATTENTION, OUTPUT][i];
         // The output stage does not touch KV records, so it may carry the default manifest label
         // while producer and attention must match the requested `cache_format` strictly.
+        // The manifest records sparkinfer's canonical spelling (`i8:bf16` for a launch's `i8`).
+        let kernel = cache_format.kernel_kv_cache(true);
         let kv_ok = if i == 2 {
-            g["kv_cache"].as_str().is_some_and(|label| label == cache_format.label() || label == "fp8")
+            g["kv_cache"].as_str().is_some_and(|label| label == kernel || label == "fp8")
         } else {
-            g["kv_cache"].as_str() == Some(cache_format.label())
+            g["kv_cache"].as_str() == Some(kernel)
         };
         if spec.capacity_rows as usize != ROWS || spec.scalar_kinds != scalars[i]
             || !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())

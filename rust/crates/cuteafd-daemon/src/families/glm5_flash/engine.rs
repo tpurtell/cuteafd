@@ -121,9 +121,11 @@ pub(crate) const SPARSE_TOPK: usize = 2112;
 /// width. Rows past it take the TMA GEMM, whose K order differs -- for the `_m64`
 /// programs that is the prefill route, for the `_m128` programs rows 65 to 128.
 const FP8_DECODE_ROWS: i32 = 64;
-/// Latent record bytes ([`cuteafd_loader::families::glm5_flash::KV_LAYOUT`] NoPE: 512 E4M3 + 4
-/// FP32 group scales, 528 B).
-pub(crate) const RECORD_BYTES: usize = cuteafd_loader::families::glm5_flash::KV_LAYOUT.nope_record_bytes();
+/// FP8 NoPE latent record bytes (512 E4M3 + 4 FP32 group scales, 528 B): the only records this
+/// engine stores. A launch naming any other `MLA_KV_CACHE` is refused before serving
+/// ([`cuteafd_core::MlaKvLayout::glm`] until the K2 kernels land) and [`GlmfEngine::new`]
+/// refuses a configuration that names one.
+pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.nope_record_bytes();
 
 /// The decode program capacity a step of `rows` rows runs: `m64`, or the wide `m128` past
 /// [`DECODE_ROWS`] rows.
@@ -1652,6 +1654,9 @@ impl<'a> GlmfEngine<'a> {
         records: Option<PrefillScratch<'a>>, context_mode: Option<GlmfAttention>, pool_marks: bool,
         execution: &cuteafd_loader::placement::LayerExecutionPlan, step_experts: StepExperts) -> Result<Self> {
         let stream = stream_owner.raw;
+        // The engine's units, staging and programs are the FP8 record's ([`RECORD_BYTES`]).
+        ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
+            "the GLM Flash engine stores fp8 latent records, not {} (#2942 K2 wiring)", cfg.kv_cache);
         let sms = library.sm_count()?;
         let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
         ensure!((1..=WIDE_DECODE_ROWS).contains(&decode_rows),
@@ -5277,7 +5282,7 @@ mod prefill_lane_tests {
             dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048,
             routed_scale: 2.5, swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4,
             kda_heads: 64, kda_head_dim: 128, heads: 64, q_lora_rank: 1536, kv_lora_rank: 512,
-            qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048, index_kpool: 4, eos: vec![] };
+            qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048, index_kpool: 4, eos: vec![], kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         // Frozen99c PROGRAMS.json capacities; actual ledger counts, not scaled guesses.
         let decode = GlmfScratch { programs: 26_214_400, topk: 8_653_824 };
         let prefill = GlmfScratch { programs: 782_236_672, topk: 558_007_296 };
@@ -5434,7 +5439,7 @@ mod wide_decode_tests {
             dense: vec![false; 45], dense_intermediate: 12288, experts: 288, topk: 8, moe_intermediate: 2048,
             routed_scale: 2.5, swiglu_limit: 10.0, rms_norm_eps: 1e-5, hc_mult: 4, kda_heads: 64, kda_head_dim: 128,
             heads: 64, q_lora_rank: 1536, kv_lora_rank: 512, qk_nope_dim: 256, v_head_dim: 256, index_topk: 2048,
-            index_kpool: 4, eos: vec![] };
+            index_kpool: 4, eos: vec![], kv_cache: cuteafd_core::MlaKvLayout::Fp8 };
         let (kda, mla) = (34, 11);
         for rows in [DECODE_ROWS, WIDE_DECODE_ROWS] {
             // Shared records: `StepPlan::new`'s and `Caches::new`'s region, what the measured admission and
