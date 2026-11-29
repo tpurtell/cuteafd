@@ -1013,7 +1013,11 @@ def gate(source, root, args, owned=False):
     head = checked(['git', '-C', str(source), 'rev-parse', 'HEAD']).strip()
     # Never bypass Cargo caches unless TJ asks, release requires it, or disk is short.
     # Only script fixtures scrub ambient launchers; BUILD_CACHES=off is global.
-    env = {**os.environ, 'TMPDIR': str(root / 'tmp'), 'PYTHONDONTWRITEBYTECODE': '1'}
+    # The scratch root lives in peerswarm.state/caches, inside the main checkout's work
+    # tree: stop Git discovery at TMPDIR so a test's non-repository temp directory never
+    # resolves to that checkout (its HEAD, status or config).
+    env = {**os.environ, 'TMPDIR': str(root / 'tmp'), 'PYTHONDONTWRITEBYTECODE': '1',
+           'GIT_CEILING_DIRECTORIES': str(root / 'tmp')}
     placement, error = placement_inputs(source, env, args)
     args.placement_inputs = placement
     if error:
