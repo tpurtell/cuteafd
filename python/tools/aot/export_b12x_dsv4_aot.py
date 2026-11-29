@@ -392,6 +392,69 @@ def geometry_context(name: str, requested: int) -> int:
     return min(requested, checkpoint[1]) if checkpoint else requested
 
 
+# K2 MLA records beyond the shipped FP8 one (``--mla-kv-caches``, the U0 launch spellings):
+# ((RoPE stem tag, kv_cache), (NoPE stem tag, kv_cache)), matching Rust MlaKvLayout's
+# fp8_base_program_suffix and kernel_kv_cache. A NoPE record has no RoPE to quantize: its
+# ``i8:i8`` record is the ``i8`` one (and ``i4:i8`` the ``i4`` one).
+MLA_KV_FORMATS = {
+    "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
+    "i8": (("i8", "i8:bf16"), ("i8", "i8")),
+    "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
+    "i4": (("i4", "i4:bf16"), ("i4", "i4")),
+    "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
+}
+MLA_KV_ALIASES = {"i8:bf16": "i8", "i4:bf16": "i4"}
+# Windowed drafter rings (ML4 mtp_dspark) take only these (Rust DraftIntKvLayout: no windowed i4).
+WINDOWED_DRAFT_KV_CACHES = ("bf16", "i8")
+
+
+def mla_kv_kernels(context_split: bool) -> bool:
+    """Whether the importable SparkInfer has the K2 record entry points (and, for the
+    token-split programs, K4's MLA record staging gather)."""
+    from inspect import signature
+    from b12x.integration.cuteafd import context_split as split, glm_sparse_mla
+    return "kv_cache" in signature(glm_sparse_mla.compile_glm_sparse_mla_aot).parameters and (
+        not context_split or hasattr(split, "compile_mla_paged_staging_gather_aot"))
+
+
+def mla_kv_caches(spelling: str, geometries, context_split: bool) -> tuple[str, ...]:
+    """``--mla-kv-caches``: ``fp8`` first (the existing programs), then each other record once."""
+    requested = [MLA_KV_ALIASES.get(v, v) for v in map(str.strip, spelling.split(",")) if v]
+    unknown = sorted(set(requested) - {"fp8", *MLA_KV_FORMATS})
+    if unknown:
+        raise SystemExit(f"--mla-kv-caches takes fp8, bf16, i8, i8:i8, i4 and/or i4:i8 "
+                         f"(i8:bf16 / i4:bf16 alias i8 / i4), not {', '.join(unknown)}")
+    kv_caches = tuple(dict.fromkeys(("fp8", *requested)))
+    rope_codes = [kv for kv in kv_caches if kv.endswith(":i8")]
+    if rope_codes and any(name.startswith("glmf") for name in geometries):
+        raise SystemExit(f"--mla-kv-caches {','.join(rope_codes)}: GLM 5.3 Flash records are NoPE "
+                         "(no RoPE to quantize); use i8 / i4")
+    if len(kv_caches) > 1 and not mla_kv_kernels(context_split):
+        raise SystemExit(f"--mla-kv-caches {','.join(kv_caches[1:])} needs the K2 kernels (#2942 Pin Bump #2): "
+                         "the importable SparkInfer's MLA entry points take no kv_cache"
+                         + (" or lack K4's MLA staging gather" if context_split else ""))
+    return kv_caches
+
+
+def mla_kv_variants(entries, kv_caches, rope: bool):
+    """A copy of each KV-dependent entry (stem, op, params, compile) per non-FP8 record of
+    ``kv_caches``: ``_kv{tag}`` before the stem's ``_m{rows}`` capacity (else at its end), the
+    canonical K2 ``kv_cache`` in params, and ``compile`` bound to it (``compile`` takes the
+    K2 ``kv_cache=`` keyword). NoPE records sharing a program (``i8`` / ``i8:i8``) export once."""
+    out, seen = [], set()
+    for kv in kv_caches:
+        if kv == "fp8":
+            continue
+        tag, kernel = MLA_KV_FORMATS[kv][0 if rope else 1]
+        for stem, op, params, compile_ in entries:
+            base, capacity = re.fullmatch(r"(.*?)(_m\d+)?", stem).groups()
+            name = f"{base}_kv{tag}{capacity or ''}"
+            if name not in seen:
+                seen.add(name)
+                out.append((name, op, {**params, "kv_cache": kernel}, functools.partial(compile_, kv_cache=kernel)))
+    return out
+
+
 def minimax_sparse_programs(decode_rows: int, prefill_rows: int, max_context: int, *, wide_decode_rows: int = 128):
     from functools import partial
     from b12x.integration.cuteafd.minimax_indexer import compile_minimax_index_aot
@@ -949,8 +1012,9 @@ def glm_stage_geometry(g, split: bool):
                                dense_inter=g.dense_inter // 2, moe_inter=g.moe_inter // 2) if split else g
 
 
-def glm_stage_programs(g, decode_rows: int, prefill_rows: int):
-    """Dormant primitive boundaries; the official fused GLM table stays unchanged."""
+def glm_stage_programs(g, decode_rows: int, prefill_rows: int, kv_caches=("fp8",)):
+    """Dormant primitive boundaries; the official fused GLM table stays unchanged.
+    ``kv_caches``: the record writer (``rank_pack``) again per K2 record, last."""
     from functools import partial
     from b12x.integration.cuteafd.glm_attention import compile_glm_attention_stage_aot
 
@@ -981,11 +1045,12 @@ def glm_stage_programs(g, decode_rows: int, prefill_rows: int):
         params = dict(inter=inter)
         out.append((f"swiglu_i{inter}", "swiglu_split", params,
                     partial(compile_swiglu_split_aot, **params)))
-    return out
+    return out + mla_kv_variants([item for item in out if item[2].get("stage") == "rank_pack"], kv_caches, rope=True)
 
 
-def glmf_stage_programs(g, decode_rows: int, prefill_rows: int):
-    """Native trellis projection boundaries using the original Flash primitives."""
+def glmf_stage_programs(g, decode_rows: int, prefill_rows: int, kv_caches=("fp8",)):
+    """Native trellis projection boundaries using the original Flash primitives.
+    ``kv_caches``: the NoPE record writer (``rank_norm``) again per K2 record, last."""
     from functools import partial
     from b12x.integration.cuteafd.glmf_split import (
         compile_glmf_kda_core_aot, compile_glmf_stage_aot,
@@ -1036,26 +1101,28 @@ def glmf_stage_programs(g, decode_rows: int, prefill_rows: int):
             params = dict(input_features=k, output_features=n, max_rows=rows, decode=rows in decode_caps)
             out.append((f"fp8_linear_k{k}_n{n}_m{rows}", "attention_projection", params,
                         partial(compile_glmf_fp8_linear_aot, **params)))
-    return out
+    return out + mla_kv_variants([item for item in out if item[2].get("stage") == "rank_norm"], kv_caches, rope=False)
 
 
-def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_rows, whole_requested):
+def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_rows, whole_requested,
+                        kv_caches=("fp8",)):
     """The rank-normalization writer has no head-dependent operands.
 
-    Retain one capacity-specific writer under the whole geometry's name, even
-    for a TP2-only export; the other stages still have rank-local geometry.
+    Retain one capacity-specific writer (and its K2 record copies) under the whole
+    geometry's name, even for a TP2-only export; the other stages still have
+    rank-local geometry.
     """
-    entries = glmf_stage_programs(geometry, decode_rows, prefill_rows)
+    entries = glmf_stage_programs(geometry, decode_rows, prefill_rows, kv_caches)
     if name == "glmf_stage":
         return [(name, *item) for item in entries]
     work = [(name, *item) for item in entries if not item[0].startswith("rank_norm_")]
     if not whole_requested:
         work += [("glmf_stage", *item) for item in glmf_stage_programs(
-            whole_geometry, decode_rows, prefill_rows) if item[0].startswith("rank_norm_")]
+            whole_geometry, decode_rows, prefill_rows, kv_caches) if item[0].startswith("rank_norm_")]
     return work
 
 
-def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """GLM 5.x programs, same (stem suffix, op, params, thunk) shape as ``programs``."""
     from b12x.integration.cuteafd import glm_attention as attn
     from b12x.integration.cuteafd import glm_ffn as ffn
@@ -1115,17 +1182,22 @@ def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
         out.append((f"sparse_mla_{mode}_m{rows}", "sparse_mla", {"route": mode, "max_rows": rows},
                     lambda mode=mode, rows=rows, sm_count=None: mla.compile_glm_sparse_mla_aot(
                         g, route=mode, max_rows=rows, sm_count=sm_count)))
-    return out
+    # Per K2 record (``kv_caches``), last: both producers write the record, sparse MLA reads it.
+    compilers = {"producer": attn.compile_glm_producer_aot, "sparse_mla": mla.compile_glm_sparse_mla_aot}
+    return out + mla_kv_variants([
+        (stem, op, params, functools.partial(compilers[op], g, **{k: v for k, v in params.items() if k != "weights"}))
+        for stem, op, params, _ in out if op in compilers], kv_caches, rope=True)
 
 
-def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """One GPU's share of a two-GPU GLM 5.x head split (``g`` the half geometry: half the
     heads, half the dense and shared-expert intermediates): the MLA producer (the replicated
     latent record, its heads' queries), sparse MLA, W_UV + o_proj (a partial over its heads)
     and the dense / shared-expert MLPs (partials over their intermediate slices); the indexer,
     norms, router and expert input stay the whole model's programs."""
-    keep = ("producer_m", "producer_bf16_m", "o_m", "o_bf16_m", "ffn_i", "sparse_mla_")
-    return [item for item in glm_programs(g, decode_rows, prefill_rows, max_context) if item[0].startswith(keep)]
+    keep = ("producer_m", "producer_bf16_m", "producer_kv", "producer_bf16_kv", "o_m", "o_bf16_m", "ffn_i", "sparse_mla_")
+    return [item for item in glm_programs(g, decode_rows, prefill_rows, max_context, kv_caches)
+            if item[0].startswith(keep)]
 
 
 def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
@@ -1232,9 +1304,10 @@ def compile_glmf_head_block_fp8(g, vocab=154880):
         geometry=dict(hidden=g.hidden, vocab=vocab, max_rows=4096, scale_block=128, gemv_rows=16))
 
 
-def glmf_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def glmf_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """GLM 5.3 Flash programs, same (stem suffix, op, params, thunk) shape as ``programs``.
-    mHC is the DeepSeek V4 program set at this model's width and epsilons."""
+    mHC is the DeepSeek V4 program set at this model's width and epsilons. ``kv_caches``:
+    the MLA record writers and readers again per K2 record, last."""
     from b12x.integration.cuteafd import dsv4_mhc as mhc
     from b12x.integration.cuteafd import glm_sparse_mla as mla
     from b12x.integration.cuteafd import glmf
@@ -1321,10 +1394,28 @@ def glmf_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     # Both: the compact index cache's commit (state and index tails in one launch) over a BF16 state.
     out.append(("kda_commit_c_s16", "kda_commit", {"index_cache": "compact", "state_dtype": "bfloat16"},
                 lambda: glmf.compile_glmf_kda_commit_c_aot(g, state_dtype="bfloat16")))
-    return out
+    return out + glmf_kv_variants(g, out, kv_caches)
 
 
-def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int):
+def glmf_kv_variants(g, entries, kv_caches):
+    """GLM 5.3 Flash's MLA producers (record writers) and sparse MLA (readers) of ``entries``
+    per K2 NoPE record of ``kv_caches``."""
+    from b12x.integration.cuteafd import glm_sparse_mla as mla
+    from b12x.integration.cuteafd import glmf
+
+    def compiler(op, params):
+        if op == "mla_producer":
+            return functools.partial(glmf.compile_glmf_mla_producer_aot, g, **params)
+        route = params["route"]
+        return functools.partial(mla.compile_glm_sparse_mla_aot, g, route=route, max_rows=params["max_rows"],
+                                 name="glmf_sparse_mla", fp32_partials=route == "decode",
+                                 **({"plan_capacity_rows": params["plan_capacity_rows"]}
+                                    if "plan_capacity_rows" in params else {}))
+    return mla_kv_variants([(stem, op, params, compiler(op, params)) for stem, op, params, _ in entries
+                            if op in ("mla_producer", "sparse_mla")], kv_caches, rope=False)
+
+
+def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: int, kv_caches=("fp8",)):
     """GLM 5.3 Flash decode and verify steps of ``decode_rows`` < rows <= ``wide_rows`` (serve
     ``--decode-rows``): every decode program a step launches again at ``wide_rows`` rows, as new
     stems ``*_m{wide_rows}``, and the replay commits over records of that many rows
@@ -1332,7 +1423,7 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
     (the token-sequential recurrence, which records every verify row) and the mHC mix its decode
     route. None when ``wide_rows`` does not exceed ``decode_rows``. Steps of up to ``decode_rows``
     rows keep the ``glmf_programs`` above, whose stems and objects this list leaves alone (the
-    exporter compiles it after every other program)."""
+    exporter compiles it after every other program). ``kv_caches`` as ``glmf_programs``."""
     if wide_rows <= decode_rows:
         return []
     from b12x.integration.cuteafd import dsv4_mhc as mhc
@@ -1385,10 +1476,10 @@ def glmf_wide_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
                                 ("kda_commit_c_s16", {"state_dtype": "bfloat16"}, "bfloat16")):
         out.append((f"{stem}_m{r}", "kda_commit", {"index_cache": "compact", **params, "replay_rows": r},
                     lambda s=state: glmf.compile_glmf_kda_commit_c_aot(g, state_dtype=s, replay_rows=r)))
-    return out
+    return out + glmf_kv_variants(g, out, kv_caches)
 
 
-def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """One GPU's share of a two-GPU GLM 5.3 Flash head split (``g`` the half geometry: half the
     MLA and KDA heads, half the dense and shared-expert intermediates): KDA (its heads'
     in-projection rows, conv, recurrence and state, a partial o_proj) and its verify-by-replay
@@ -1396,12 +1487,12 @@ def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context
     W_UV + o_proj (a partial over its heads) and the dense / shared-expert MLPs (partials over
     their intermediate slices); mHC, the DSA indexer, router, expert input and head stay the
     whole model's programs."""
-    keep = ("kda_m", "kda_w8_m", "kda_commit", "mla_producer_m", "o_m", "sparse_mla_", "ffn_i")
+    keep = ("kda_m", "kda_w8_m", "kda_commit", "mla_producer_m", "mla_producer_kv", "o_m", "sparse_mla_", "ffn_i")
     from b12x.integration.cuteafd import glmf
 
     # The head split keeps the per-token index keys and an FP32 KDA state (no compact index cache
     # or BF16-state ``_s16`` programs on two GPUs yet).
-    programs = [item for item in glmf_programs(g, decode_rows, prefill_rows, max_context)
+    programs = [item for item in glmf_programs(g, decode_rows, prefill_rows, max_context, kv_caches)
                 if item[0].startswith(keep) and not item[0].startswith("kda_commit_c") and "_s16" not in item[0]]
     programs.append(("add_fp32", "add_fp32", {}, lambda: glmf.compile_glmf_add_fp32_aot(g)))
     programs.append(("join_heads", "join", {"half_width": g.kda_width},
@@ -1442,7 +1533,7 @@ def glmf_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context
     return programs
 
 
-def ml4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def ml4_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """Mistral Large 4: the shared GLM primitives at its geometry (RoPE layers on
     the 656-byte GLM 5.3 contract, NoPE layers on the 528-byte GLM 5.3 Flash
     one) plus the per-head query scale, the indexer's LayerNorm and the NoPE
@@ -1517,10 +1608,33 @@ def ml4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
             (f"{prefix}_output_m64", "mla_draft_output", {"max_rows": 64},
              lambda d=draft: ml4.compile_draft_output_aot(d, max_rows=64)),
         ]
-    return out
+    # Per K2 record (``kv_caches``), last: the rank pack writes each record contract and
+    # sparse MLA reads it; the drafter's windowed rings take only bf16 / i8 (their geometry
+    # carries the record, so it is built at compile time).
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_variants([
+            (stem, op, params, thunk if op == "sparse_mla" else functools.partial(ml4.compile_rank_pack_aot, g, **params))
+            for stem, op, params, thunk in out if op in ("rank_pack", "sparse_mla") and params["rope"] == rope],
+            kv_caches, rope)
+    listed = {stem: (op, params) for stem, op, params, _ in out}
+    windowed = [kv for kv in kv_caches if kv in WINDOWED_DRAFT_KV_CACHES]
+    for prefix, draft in (("draft", ml4.ML4_DRAFT), ("draft2", ml4.ML4_DRAFT_TP2)):
+        variants += mla_kv_variants([
+            (stem, *listed[stem], functools.partial(compile_ml4_draft, compile_, draft, max_rows=64, **kw))
+            for stem, compile_, kw in ((f"{prefix}_producer_m64", ml4.compile_draft_producer_aot, {}),
+                                       (f"{prefix}_attention_m64", ml4.compile_draft_attention_aot,
+                                        {"max_context": max_context}))], windowed, rope=True)
+    return out + variants
 
 
-def ml4_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def compile_ml4_draft(compile_, draft, *, kv_cache: str, **kwargs):
+    """An ML4 drafter program (``draft``'s heads) over a K2 record: its geometry carries the record."""
+    from b12x.integration.cuteafd.mistral_large4 import Ml4DraftGeometry
+    return compile_(Ml4DraftGeometry(heads=draft.heads, kv_cache=kv_cache), **kwargs)
+
+
+def ml4_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
     """One GPU's share of Mistral Large 4's two-GPU head split (``ml42``, ``g`` = ML4_TP2: 32
     heads): its heads' query scale, absorb and W_UV, and sparse MLA over a whole history
     (context prefill's staging), on RoPE (656-byte) and NoPE (528-byte) layers. The
@@ -1553,14 +1667,20 @@ def ml4_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context:
                                                                                     query_row=c)))
         out.append((f"values_m{rows}", "values", {"max_rows": rows},
                     lambda r=rows: ml4.compile_kv_b_aot(g, stage="values", rope=True, max_rows=r)))
-    return out
+    # Per K2 record (``kv_caches``), last: sparse MLA reads each record contract.
+    variants = []
+    for rope in (True, False):
+        variants += mla_kv_variants([item for item in out if item[1] == "sparse_mla" and item[2]["rope"] == rope],
+                                    kv_caches, rope)
+    return out + variants
 
 
-def ml4_context_split_programs(g, decode_rows: int, max_context: int):
+def ml4_context_split_programs(g, decode_rows: int, max_context: int, kv_caches=("fp8",)):
     """Mistral Large 4's token-split extras (``ml4_*``, the 64-head model): GLM's scored
     top-k, candidate merge and 32-head LSE combine at its index geometry, and per record
     contract the 64-head-query partials at 128^-0.5 and the staging gathers (656-byte RoPE
-    ``sparse_mla_partial``/``kv``, 528-byte NoPE ``sparse_mla_nope_partial``/``kv_nope``)."""
+    ``sparse_mla_partial``/``kv``, 528-byte NoPE ``sparse_mla_nope_partial``/``kv_nope``);
+    the partials and record gathers again per K2 record of ``kv_caches``, last."""
     from b12x.integration.cuteafd import context_split as split
     from b12x.integration.cuteafd import mistral_large4 as ml4
 
@@ -1596,7 +1716,21 @@ def ml4_context_split_programs(g, decode_rows: int, max_context: int):
                     {"row_bytes": row_bytes, "page_rows": PAGE_ROWS, "page_bytes": page_bytes},
                     lambda rb=row_bytes, pb=page_bytes: split.compile_paged_staging_gather_aot(
                         row_bytes=rb, page_rows=PAGE_ROWS, page_bytes=pb)))
-    return out
+    variants = []
+    for tag, rope in (("", True), ("_nope", False)):
+        variants += mla_kv_variants([item for item in out if item[1] == "sparse_mla_partial" and item[2]["rope"] == rope],
+                                    kv_caches, rope)
+        variants += mla_gather_kv_variants(f"paged_staging_gather_kv{tag}", kv_caches, rope)
+    return out + variants
+
+
+def mla_gather_kv_variants(stem: str, kv_caches, rope: bool):
+    """The MLA record staging gather ``stem`` per K2 record of ``kv_caches``: K4's
+    whole-page byte copy at that record's width (the index gather is format-independent)."""
+    from b12x.integration.cuteafd import context_split as split
+    return mla_kv_variants([(stem, "paged_staging_gather", {"page_rows": PAGE_ROWS},
+                             lambda kv_cache, rope_dim=64 if rope else 0: split.compile_mla_paged_staging_gather_aot(
+                                 kv_cache=kv_cache, rope_dim=rope_dim, page_rows=PAGE_ROWS))], kv_caches, rope)
 
 
 def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
@@ -2157,6 +2291,15 @@ def context_split_programs(g, decode_rows: int, max_context: int):
     return out
 
 
+def context_split_kv_variants(g, decode_rows: int, max_context: int, kv_caches):
+    """GLM 5.x / GLM 5.3 Flash (NoPE) ``context_split_programs``' partials and record gather
+    per K2 record of ``kv_caches`` (the index gather and merges are format-independent)."""
+    rope = not hasattr(g, "index_kpool")
+    return (mla_kv_variants([item for item in context_split_programs(g, decode_rows, max_context)
+                             if item[1] == "sparse_mla_partial"], kv_caches, rope)
+            + mla_gather_kv_variants("paged_staging_gather_kv", kv_caches, rope))
+
+
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
     if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4"}:
@@ -2224,6 +2367,7 @@ def build_worklist(args, props):
         from b12x.integration.cuteafd import KDAGeometry
         kimi_kda = KDAGeometry(hidden=7168, kda_heads=96).head_split(2)
     selected = set(args.only.split(",")) if args.only else None
+    kv_caches = mla_kv_caches(args.mla_kv_caches, geometries, args.context_split != "off")
     manifest = {
         "schema": 1,
         "families": {},
@@ -2268,12 +2412,12 @@ def build_worklist(args, props):
                 manifest["families"]["glmf_stage"] = dataclasses.asdict(GLM53_FLASH)
             work += glmf_stage_worklist(name, g, GLM53_FLASH,
                 max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows,
-                "glmf_stage" in geometries)
+                "glmf_stage" in geometries, kv_caches)
             continue
         if name in ("glm_stage", "glm2_stage"):
             g = glm_stage_geometry(GLM53, name == "glm2_stage")
             manifest["families"][name] = dataclasses.asdict(g)
-            work += [(name, *item) for item in glm_stage_programs(g, args.decode_rows, args.prefill_rows)]
+            work += [(name, *item) for item in glm_stage_programs(g, args.decode_rows, args.prefill_rows, kv_caches)]
             continue
         if name == "kimi_split":
             from export_b12x_kimi_split_aot import programs as kimi_split_programs
@@ -2327,13 +2471,13 @@ def build_worklist(args, props):
             extent = geometry_context(name, args.max_context)
             manifest["families"][name] = dataclasses.asdict(ML4)
             manifest["family_capacities"][name] = {"max_context": extent}
-            work += [(name, *item) for item in ml4_programs(ML4, args.decode_rows, args.prefill_rows, extent)]
+            work += [(name, *item) for item in ml4_programs(ML4, args.decode_rows, args.prefill_rows, extent, kv_caches)]
             # One GPU of the two-GPU head split (heads and context placement), after the
             # whole model's programs.
             manifest["families"]["ml42"] = dataclasses.asdict(ML4_TP2)
             manifest["family_capacities"]["ml42"] = {"max_context": geometry_context("ml42", args.max_context)}
             work += [("ml42", *item) for item in ml4_head_split_programs(ML4_TP2, args.decode_rows,
-                                                                         args.prefill_rows, extent)]
+                                                                         args.prefill_rows, extent, kv_caches)]
             continue
         if name == "dense_trellis_k6":
             from export_b12x_dense_trellis_k6_aot import programs as dense_programs, row_policies
@@ -2411,6 +2555,8 @@ def build_worklist(args, props):
                 "mimof": mimo_programs, "mimof2": mimo_head_split_programs,
                 "glmf": glmf_programs, "glmf2": glmf_head_split_programs,
                 "qwen4": qwen4_programs, "kimik3": kimi_kda_programs, "kimik31": kimi_k31_programs}.get(name, programs)
+        if name in ("glm", "glm2", "glmf", "glmf2"):
+            make = functools.partial(make, kv_caches=kv_caches)  # the GLM-family lists take the K2 records
         if name in ("qwen35", "qwen38"):
             # These exports target the named official checkpoints' native norm storage.
             norm_dtype = torch.float32 if name == "qwen35" else torch.bfloat16
@@ -2421,6 +2567,8 @@ def build_worklist(args, props):
                            context_split_programs(g, args.decode_rows, extent))
         else:
             family_work = make(g, args.decode_rows, args.prefill_rows, extent)
+        if args.context_split_only and name in ("glm", "glmf"):
+            family_work += context_split_kv_variants(g, args.decode_rows, extent, kv_caches)
         work += [(family, *item) for item in family_work]
     if "kimik31" in geometries and not args.context_split_only and "kimik3" not in geometries:
         # Runtime intentionally shares these unchanged K3 kernels. A K3.1-only
@@ -2432,7 +2580,8 @@ def build_worklist(args, props):
     if "glmf" in geometries and not args.context_split_only:
         # Last, so every program above compiles exactly as before.
         work += [("glmf", *item) for item in glmf_wide_decode_programs(GLM53_FLASH, args.decode_rows,
-                                                                       args.glmf_wide_decode_rows, geometry_context("glmf", args.max_context))]
+                                                                       args.glmf_wide_decode_rows, geometry_context("glmf", args.max_context),
+                                                                       kv_caches)]
     if args.context_split == "on":
         # After every other program, so each existing object and table index is unchanged.
         bases = {"flash": FLASH, "pro": PRO, "glm": GLM53, "glmf": GLM53_FLASH}
@@ -2440,11 +2589,14 @@ def build_worklist(args, props):
         for name in (n for n in geometries if n in bases):
             work += [(families[name], *item) for item in context_split_programs(
                 bases[name], args.decode_rows, geometry_context(name, args.max_context))]
+            if name in ("glm", "glmf"):
+                work += [(families[name], *item) for item in context_split_kv_variants(
+                    bases[name], args.decode_rows, geometry_context(name, args.max_context), kv_caches)]
         if "ml4" in geometries:
             # Mistral Large 4's token-split extras: both record contracts' partials and gathers.
             from b12x.integration.cuteafd.mistral_large4 import ML4
             work += [("ml4", *item) for item in ml4_context_split_programs(
-                ML4, args.decode_rows, geometry_context("ml4", args.max_context))]
+                ML4, args.decode_rows, geometry_context("ml4", args.max_context), kv_caches)]
         if "glmf2" in geometries:
             # GLM Flash context keeps the compact index cache on two GPUs: each GPU's share commits
             # its KDA heads and rebuilds the (replicated) index tails in one launch.
@@ -2652,6 +2804,8 @@ def build_worklist(args, props):
     for family, suffix, op, params, original in tuple(work):
         if selected is not None and f"{suffix}_bf16" not in selected:
             continue
+        if params.get("kv_cache", "fp8") != "fp8":
+            continue  # K2 BF16 / integer records have one (BF16) reader
         if (op == "sparse_mla_partial" and family in ("glm", "glmf", "dsv4f", "dsv4p", "ml4")) or (
                 op == "sparse_mla" and family in ("ml4", "ml42")):
             compile_ = functools.partial(original, precision="bf16")
@@ -2849,6 +3003,12 @@ def parse_args(argv=None):
     parser.add_argument("--context-split", choices=("off", "on", "only"), default="off",
                         help="token-split attention primitives for flash/pro/glm/glmf/kimik3: on appends them after "
                              "every other program (existing stems unchanged); only exports nothing else")
+    parser.add_argument("--mla-kv-caches", default="fp8",
+                        help="comma-separated MLA records for glm/glm2/glmf/glmf2/ml4 and the glm/glmf stages and "
+                             "token-split programs: fp8 (the existing programs, always), bf16, i8, i8:i8, i4, i4:i8 "
+                             "(i8:bf16 / i4:bf16 alias i8 / i4; GLM 5.3 Flash records are NoPE: no :i8). Each other "
+                             "record adds its writers, readers and record gathers as *_kv{tag}[_m{rows}] stems "
+                             "after the FP8 ones (needs the K2 kernels)")
     parser.add_argument("--capability", type=int, choices=(120, 121),
                         help="target CUDA compute capability (default: 121 for --exlr8-role spark, else 120)")
     args = parser.parse_args(argv)
