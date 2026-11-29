@@ -753,7 +753,7 @@ def ernie55_target_manifest_ok(manifest):
     shared dense geometry). Do not import CUDA or candidate fork code here.
     """
     target = [p for p in manifest.get('programs', []) if p.get('family') == 'ernie55f']
-    expected = {'mhc_pre', 'mhc_head', 'swa', 'pool', 'commit', 'phase_target', 'router', 'multimax'}
+    expected = {'mhc_pre', 'mhc_post', 'mhc_head', 'swa', 'pool', 'commit', 'phase_target', 'router', 'multimax'}
     expected.update(f'hca{heads}' for heads in (64, 32))
     expected.update(f'vha_{op}_{heads}_{dim}' for op in ('partial', 'apply')
                     for heads in (64, 32) for dim in (512, 256))
@@ -770,7 +770,7 @@ def ernie55_target_manifest_ok(manifest):
                for p in dense.get('row_policies', []) if p.get('codebook') == 'mul1'
                and all(f'dense_trellis_k6_{p.get(member)}' in dense_programs
                        for member in ('native_program', 'native_input', 'output_program'))}
-    return (len(target) == len(expected) == 21
+    return (len(target) == len(expected) == 22
             and {p.get('name') for p in target} == {f'ernie55f_{name}' for name in expected}
             and families.get('ernie55f', {}).get('target_only') is True
             and 'ernie55f' in dense.get('architectures', [])

@@ -8,6 +8,7 @@ from functools import partial
 
 def programs(max_rows, max_context):
     from b12x.integration.cuteafd import (
+        dsv4_mhc,
         ernie55_compressor as compressor,
         ernie55_hca as hca,
         ernie55_mhc as mhc,
@@ -20,6 +21,7 @@ def programs(max_rows, max_context):
 
     out = [
         entry("mhc_pre", "mhc_pre", mhc.compile_ernie55_mhc_pre_aot),
+        entry("mhc_post", "mhc_post", dsv4_mhc.compile_dsv4_mhc_post_aot),
         entry("mhc_head", "mhc_head", mhc.compile_ernie55_mhc_head_aot),
         entry("swa", "swa_write", compressor.compile_ernie55_swa_write_aot),
         entry("pool", "compressor_pool", compressor.compile_ernie55_compressor_pool_aot),

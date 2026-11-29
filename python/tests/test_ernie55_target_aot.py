@@ -97,8 +97,8 @@ def test_target_manifest_matches_qualified_components():
     programs = {p["name"].removeprefix("ernie55f_"): p for p in manifest["programs"]
                 if p["family"] == "ernie55f"}
     qualified = {p.stem for p in prior.glob("*.json")} - {"phase_draft"}
-    assert set(programs) == qualified
-    assert len(programs) == 21
+    assert set(programs) == qualified | {"mhc_post"}
+    assert len(programs) == 22
     assert manifest["families"]["ernie55f"] == {
         "hidden": 4096, "local_heads": [64, 32], "hca_dim": 512,
         "mla_value_dim": 256, "target_only": True,
@@ -107,7 +107,7 @@ def test_target_manifest_matches_qualified_components():
     # combined release or the bundled dSpark runtime.
     coordinator = manifest["capability"] == [12, 0]
     assert set(manifest["families"]) == ({"ernie55f", "dense_trellis_k6"} if coordinator else {"ernie55f"})
-    assert len(manifest["programs"]) == (89 if coordinator else 21)
+    assert len(manifest["programs"]) == (90 if coordinator else 22)
     assert len({p["name"] for p in manifest["programs"]}) == len(manifest["programs"])
     package = runpy.run_path(str(AOT / "package_exl3_aot.py"))
     for program in manifest["programs"]:
@@ -130,7 +130,22 @@ def test_target_manifest_matches_qualified_components():
             for key in ("input_features", "output_features", "sharded_side", "codebook"):
                 assert geometry[key] == row[key]
             assert geometry["bits"] == row.get("bits", 6)
+    # Post uses the existing shared Flash mHC mix-back ABI at H=4096.
+    # It is an additional object; the original target receipt did not export it.
+    post = programs["mhc_post"]
+    assert post["geometry"]["hidden"] == 4096
+    assert [(p["name"], p["dtype"], p["role"], p["shape"]) for p in post["pointers"]] == [
+        ("x", "bfloat16", "in", "[rows,4096]"),
+        ("residual", "bfloat16", "in", "[rows,4,4096]"),
+        ("prev_post", "float32", "in", "[rows,4]"),
+        ("prev_comb", "float32", "in", "[rows,4,4]"),
+        ("out", "bfloat16", "out", "[rows,4,4096]"),
+    ]
+    assert [s["name"] for s in post["scalars"]] == ["rows"]
+    assert not any(post["scratch_bytes_at_capacity"].values())
     for name, program in programs.items():
+        if name == "mhc_post":
+            continue
         receipt = json.loads((prior / f"{name}.json").read_text())
         assert program["geometry"] == receipt["geometry"]
         assert [(p["name"], p["dtype"].removeprefix("torch."), p["role"]) for p in program["pointers"]] == [
