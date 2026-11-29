@@ -26,14 +26,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             format!("ERNIE 5.5 Flash attention placement {other} is not planned: MLA-DSA layers are owned per layer \
                 and HCA pages stay replicated"), "Use ATTENTION_PLACEMENT=auto or layers."),
     }
-    // The launch's logical KV choices. This build has no ERNIE KV launch key, so
-    // the set is empty and each cache takes its family default (MLA fp8, dSpark
-    // rings fp8); the shared MLA_KV_CACHE / DRAFT_KV_CACHE keys fill this set.
-    let formats = match KvFormats::resolve(&cuteafd_core::KvFormatSet::default()) {
-        Ok(formats) => formats,
-        Err(error) => return refused(report, format!("ERNIE 5.5 Flash KV cache refused: {error}"),
-            "MLA records are bf16 or fp8; dSpark rings are fp8 only."),
-    };
+    // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
+    let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
     let limits = crate::plan::Family::prefill_limits(&super::ERNIE55_FLASH);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
@@ -45,6 +39,11 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let mut pool = crate::placement::PoolFacts::new(context, opts.pool_tokens, crate::families::ernie55_flash::kv::UNIT_TOKENS);
     pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
     let routed = model.cfg.routed_layers().len();
+    let state = crate::families::ernie55_flash::KvAdmission::new(&model.cfg, 0, opts.rtx_bytes.len(), false, formats);
+    let mark_bytes = state.swa_ring_bytes() + state.pending_bytes();
+    let prefix_mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+        opts.resolved_concurrency("ernie55_flash"), opts.prefix_entries("ernie55_flash"),
+        mark_bytes, opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));
     let request = fit::FitRequest {
         gpu_bytes: opts.rtx_bytes.clone(),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
@@ -54,6 +53,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
         decode_rows: report.decode_rows,
         prefill_rows: prefill.unit_rows * prefill.waves,
+        stage_rows: prefill.unit_rows.max(u64::from(report.decode_rows)) as usize,
+        prefix_mark_slots: prefix_mark_slots as usize,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
     };
     let solved = match fit::solve(&model.cfg, input.checkpoint(), &model.experts, &request) {

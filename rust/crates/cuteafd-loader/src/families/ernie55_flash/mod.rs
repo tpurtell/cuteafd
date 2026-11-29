@@ -4,8 +4,10 @@
 //! 3-stage dSpark drafter. Planned in this build: configuration, tensor
 //! contract, KV admission and CPU placement; no serving runtime yet.
 pub mod config;
+pub mod execution;
 pub mod fit;
 pub mod kv;
+pub mod spark;
 pub mod weights;
 
 pub use config::{Ernie55FlashConfig, LayerAttention};

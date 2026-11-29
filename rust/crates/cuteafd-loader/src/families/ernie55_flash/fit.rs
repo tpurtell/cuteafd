@@ -176,6 +176,11 @@ pub struct FitRequest {
     pub decode_rows: u32,
     /// Prefill rows live at once (unit rows x waves).
     pub prefill_rows: u64,
+    /// Maximum rows in one ordinary unit or decode batch; HCA writes the
+    /// new SWA rows to disjoint staging records before committing its ring.
+    pub stage_rows: usize,
+    /// Device mark slots (the shared prefix cache controls retention).
+    pub prefix_mark_slots: usize,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
 }
@@ -228,6 +233,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             experts.draft.values().map(|l| l.rank_bytes(intermediate / 2, intermediate)).sum::<Result<u64>>()?
         };
         let vocab_share = cfg.vocab.div_ceil(gpus) as u64;
+        let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
+            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, request.formats)?;
         let mut items = vec![
             Item::new(Category::Embedding, "embedding", "bf16", w.embedding, Basis::Exact),
             Item::new(Category::Weights, "target core", checkpoint.core_view().name(), w.target, Basis::Exact),
@@ -235,6 +242,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             Item::new(Category::Drafter, "dSpark drafter experts", "exl3-k4-mul1", draft_experts, Basis::Exact),
             Item::new(Category::Kv, "HCA SWA-128 rings", "584 B records", SLOT_CAPACITY * kv[gpu].swa_ring_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA compressor pending planes", "f32", SLOT_CAPACITY * kv[gpu].pending_bytes(), Basis::Formula),
+            Item::new(Category::Kv, "HCA SWA unit staging", "584 B records", target_cache.swa_stage_bytes(request.stage_rows), Basis::Formula),
+            Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
             Item::new(Category::Kv, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
             Item::new(Category::Runtime, "CUDA context + cuBLAS", "", arch.context_bytes + arch.cublas_bytes, Basis::Calibrated),
             Item::new(Category::Workspace, "F32 head logits", "f32", u64::from(request.decode_rows) * vocab_share * 4, Basis::Formula),
