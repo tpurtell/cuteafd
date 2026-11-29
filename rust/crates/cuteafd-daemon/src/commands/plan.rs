@@ -2100,6 +2100,45 @@ mod tests {
     }
 
     #[test]
+    fn integer_kv_layouts_are_selectable_by_no_family_yet() {
+        // The v1 i8/i4 records are defined in cuteafd-core but no family maps a launch value to
+        // them until its kernels are wired: every spelling fails closed on every KV key a family
+        // serves (MiMo's legacy int8 resolves only if a spelling is that value), and keys a
+        // family does not serve leave its caches as they were.
+        let model = std::path::Path::new("/model");
+        let spellings = cuteafd_core::MlaIntKvLayout::ALL.map(cuteafd_core::MlaIntKvLayout::label).into_iter()
+            .chain(cuteafd_core::GqaRowIntKvLayout::ALL.map(cuteafd_core::GqaRowIntKvLayout::label));
+        let families = KV_CACHE_FAMILIES.into_iter().chain(DRAFT_KV_CACHE_FAMILIES)
+            .chain(FIXED_KV_FAMILIES.map(|(name, _)| name)).chain(FIXED_DRAFT_KV_FAMILIES.map(|(name, _)| name))
+            .chain(["mimo_v2"]);
+        let untouched = args(model, 6, false);
+        for label in spellings {
+            let mimo_legacy = label == cuteafd_core::MimoKvLayout::Int8.label();
+            for family in families.clone() {
+                for key in ["KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+                    let serves = match key {
+                        "KV_CACHE" => KV_CACHE_FAMILIES.contains(&family) || family == "mimo_v2",
+                        "SWA_KV_CACHE" => family == "mimo_v2",
+                        _ => DRAFT_KV_CACHE_FAMILIES.contains(&family),
+                    };
+                    let cfg = [(key.into(), label.into())].into_iter().collect();
+                    let mut request = args(model, 6, false);
+                    let result = resolve_family_config(&mut request, family, &cfg);
+                    let what = format!("{family} {key}={label}");
+                    if serves && !(mimo_legacy && family == "mimo_v2" && key != "DRAFT_KV_CACHE") {
+                        assert!(result.is_err(), "{what} must fail closed");
+                    } else if !serves {
+                        result.unwrap();
+                        assert_eq!((request.kv_format, request.draft_kv_cache, request.mimo_kv_cache, request.mimo_swa_kv_cache),
+                            (untouched.kv_format, untouched.draft_kv_cache, untouched.mimo_kv_cache, untouched.mimo_swa_kv_cache),
+                            "{what} is not a key this family serves");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn draft_kv_cache_config_reaches_every_selectable_drafter() {
         use cuteafd_core::GqaPlaneKvLayout;
         let model = std::path::Path::new("/model");
