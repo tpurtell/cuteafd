@@ -2037,6 +2037,29 @@ fn heads_gather_uses_sliced_targets_mount_sources_and_replicated_host_prefix_pag
     assert_eq!(heads.host_prefix.chunk_bytes, geometry(2 * (17408 + 17408 + 8448)).chunk_bytes().min(1 << 30));
     assert_eq!(layers.host_prefix.chunk_bytes, geometry(33792 + 33792 + 8448).chunk_bytes().min(1 << 30));
     assert!(!layers.push_required);
+    // The automatic quota sizes the daemon's `MiniMaxPrefix` page extent: FP8 K and V planes
+    // with their per-head scales (64 x 272 B per plane of two heads, 64 x 528 B of four), and
+    // the index plane; under heads both ranks' halves and their replicated index planes.
+    // An 8K context keeps the quota below the 32 GiB cap, so it follows the page bytes.
+    request.host_cache_bytes = None;
+    (request.context_tokens, request.pool_tokens) = (8192, Some(8192));
+    for (attention, split_wire, page) in [
+        (AttentionPlacement::Heads, None, 2 * (17408 + 17408 + 8448)),
+        (AttentionPlacement::Layers, Some(crate::families::minimax_m3::execution::WirePrecision::Bf16), 33792 + 33792 + 8448),
+    ] {
+        assert_eq!(page, (if attention == AttentionPlacement::Heads { 2 } else { 1 })
+            * (2 * 64 * cuteafd_ffi::minimax_m3::kv_plane_record_bytes(if attention == AttentionPlacement::Heads { 2 } else { 4 }) as u64
+                + 8448));
+        request.attention = Some(attention);
+        request.split_wire = split_wire;
+        let automatic = gather(&request).unwrap();
+        let g = geometry(page);
+        let quota = g.resolve(None, 8192, 16, 512 << 30, g.chunk_bytes()).unwrap();
+        assert!(quota < 32 << 30);
+        assert_eq!(automatic.host_prefix.quota_bytes, quota, "{attention:?}");
+    }
+    request.host_cache_bytes = Some(1 << 30);
+    (request.context_tokens, request.pool_tokens) = (1 << 20, Some(1 << 20));
     // A namespace requires push even when expert candidates are mount-only.
     // Count zero can still push dense weights without local experts.
     rustix::fs::setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"fixture"}"#,
