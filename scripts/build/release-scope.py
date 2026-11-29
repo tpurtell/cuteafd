@@ -483,11 +483,9 @@ def check_inventory(root, role, wanted, symbols=None):
             raise ValueError(f'entry {entry["name"]} ({role}): {error}') from error
 
 
-def check_image(image, role, wanted):
-    _repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(_repo / 'scripts/lib'))
-    import cuteafd_paths
-    parent = cuteafd_paths.builds_root(_repo) / 'release-inventory'
+def check_image(image, role, wanted, parent):
+    """Copy the image's inventory under `parent` and check it. Runs standalone
+    (sent over stdin to a Spark), so the caller names the scratch parent."""
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory)
@@ -533,6 +531,8 @@ def main():
     parser.add_argument('--image')
     parser.add_argument('--root', type=Path)
     parser.add_argument('--requirements')
+    parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/cuteafd/builds/release-inventory',
+                        help='check-image: parent of the copied image inventory')
     args = parser.parse_args()
     if args.action == 'default-matrix':
         print(DEFAULT_MATRIX)
@@ -560,7 +560,7 @@ def main():
             wanted = json.loads(args.requirements) if args.requirements else requirements(args.repo, matrix, args.scope)
             require(args.role is not None, '--role is required')
             if args.action == 'check-image':
-                check_image(args.image, args.role, wanted)
+                check_image(args.image, args.role, wanted, args.scratch)
             else:
                 check_inventory(args.root, args.role, wanted)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:

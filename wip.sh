@@ -869,7 +869,7 @@ ensure_remote_container() {
       if ! ssh -o BatchMode=yes "$host" "mkdir -p $cache_helper_dir" ||
          ! scp -q "$repo_root/scripts/build/compiler-cache.sh" "$repo_root/scripts/build/assert-build-filesystem.py" "$repo_root/scripts/build/build-caches.sh" "$repo_root/scripts/build/build-cache-plan.py" "$host:$cache_staging/scripts/build/" ||
          ! ssh -o BatchMode=yes "$host" "mkdir -p ${cache_helper_dir%/build}/lib" ||
-         ! scp -q "$repo_root/scripts/lib/cdi-gpus.sh" "$host:$cache_staging/scripts/lib/"; then
+         ! scp -q "$repo_root/scripts/lib/cdi-gpus.sh" "$repo_root/scripts/lib/cuteafd_paths.py" "$host:$cache_staging/scripts/lib/"; then
         cuteafd_compiler_cache_warn 'cannot stage Spark cache helper'
         cache_staging=
       fi
@@ -1023,9 +1023,11 @@ fi
 
 # wip_reuse_role ROLE HOST ROOT: adopt a verified slot with this key on HOST.
 wip_reuse_role() {
-  local role="$1" host="$2" root="$3" key="$4" found
+  local role="$1" host="$2" root="$3" key="$4" found builds
   [[ -n "$key" ]] || return 1
-  local -a find_cmd=(python3 - find --key "$key" --role "$role" --slot "$slot" --exclude-root "$root")
+  # Locally the shared builds root; on a Spark, the directory holding its WIP roots.
+  if [[ -z "$host" ]]; then builds="$(cuteafd_cache_root)/builds"; else builds="$(dirname "$root")"; fi
+  local -a find_cmd=(python3 - find --key "$key" --role "$role" --slot "$slot" --builds "$builds" --exclude-root "$root")
   local -a adopt_cmd=(python3 - adopt --key "$key" --role "$role" --root "$root"
     --slot "$slot" --generation "$wip_generation" --instance "${WIP_INSTANCE:-}" --wip-root "${WIP_ROOT:-}")
   if [[ -z "$host" ]]; then

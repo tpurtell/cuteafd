@@ -215,7 +215,8 @@ else
     --matrix "$release_matrix" --scope "$coordinator_scope")"
 fi
 python3 "$repo_root/scripts/build/release-scope.py" check-image --role coordinator \
-  --image "$COORDINATOR_DOCKER_INFERENCE" --requirements "$release_scope_requirements"
+  --image "$COORDINATOR_DOCKER_INFERENCE" --requirements "$release_scope_requirements" \
+  --scratch "$(cuteafd_cache_root)/builds/release-inventory"
 release_ssh "$spark_host" python3 - check-image --role expert \
   --image "$SPARK_EXPERT_DOCKER_INFERENCE" --requirements "$(printf '%q' "$release_scope_requirements")" \
   <"$repo_root/scripts/build/release-scope.py"

@@ -1010,7 +1010,8 @@ find "$repo_root/dist/coordinator" "$repo_root/dist/spark-expert" \
   -mindepth 1 -delete
 echo "== checking selected release matrix against built image inventories =="
 python3 "$repo_root/scripts/build/release-scope.py" check-image --role coordinator \
-  --image "$COORDINATOR_DOCKER_INFERENCE" --requirements "$release_scope_requirements"
+  --image "$COORDINATOR_DOCKER_INFERENCE" --requirements "$release_scope_requirements" \
+  --scratch "$(cuteafd_cache_root)/builds/release-inventory"
 release_ssh "$seed_host" python3 "$remote_dir/scripts/build/release-scope.py" check-image \
   --role expert --image "$SPARK_EXPERT_DOCKER_INFERENCE" --requirements "$(printf '%q' "$release_scope_requirements")"
 

@@ -65,10 +65,7 @@ def verify(slot: Path, key: str) -> dict:
 
 
 def find(args) -> int:
-    _repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(_repo / 'scripts/lib'))
-    import cuteafd_paths
-    builds = cuteafd_paths.builds_root(_repo)
+    builds = Path(args.builds)
     candidates = []
     # This instance's own slot first: a repeat build of the same key is a no-op.
     own = Path(args.exclude_root) / 'slots' / args.slot / args.role if args.exclude_root else None
@@ -176,6 +173,8 @@ def main() -> int:
     finder.add_argument('--key', required=True)
     finder.add_argument('--role', required=True, choices=ROLES)
     finder.add_argument('--slot', required=True)
+    # This script runs from stdin on the slot's host, so the caller names that host's builds root.
+    finder.add_argument('--builds', required=True, help='builds root holding wip-*/slots')
     finder.add_argument('--exclude-root', default='')
     for operation in ('adopt', 'clone', 'claim', 'publish'):
         writer = sub.add_parser(operation)
