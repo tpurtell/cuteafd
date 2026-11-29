@@ -264,8 +264,9 @@ mod push_tests {
         fixture.immediate_copies(&library)?;
         let device = Device { library: &library, id: 0 };
         // Deep Cargo target paths exceed sockaddr_un's 107-byte path limit.
-        let sockets = tempfile::tempdir_in(std::path::PathBuf::from(
-            std::env::var_os("HOME").context("HOME is unset")?).join(".cache/cuteafd/builds"))?;
+        let builds = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
+        std::fs::create_dir_all(&builds)?;
+        let sockets = tempfile::tempdir_in(builds)?;
         for bits in [6, 8] {
             let root = tempfile::tempdir_in(fixture.directory())?;
             let stem = "model.layers.0.self_attn.q_proj";

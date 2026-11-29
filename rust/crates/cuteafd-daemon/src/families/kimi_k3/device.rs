@@ -2839,10 +2839,8 @@ mod packing_inventory_tests {
 
     #[test]
     fn installed_kimi_programs_equal_runtime_required_packing_inventory() -> Result<()> {
-        let path = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
         let programs = manifest["programs"].as_array().context("installed program inventory")?;

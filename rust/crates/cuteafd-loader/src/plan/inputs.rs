@@ -5,9 +5,7 @@ use std::fs;
 /// Live V4 planner inputs are compiled by compare-sm-exports.py, not fixtures.
 /// A missing inventory or a changed fork pin must fail the requested live gate.
 pub fn v4_placement_inputs() -> anyhow::Result<std::path::PathBuf> {
-    let root = std::env::var_os("CUTEAFD_V4_PLACEMENT_INPUTS").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home)
-            .join(".cache/cuteafd/builds/v4-placement-inputs/current")))
+    let root = cuteafd_core::paths::v4_placement_inputs_root()
         .ok_or_else(|| anyhow::anyhow!("set HOME or CUTEAFD_V4_PLACEMENT_INPUTS"))?;
     validate_v4_placement_inputs(&root)?;
     Ok(root)

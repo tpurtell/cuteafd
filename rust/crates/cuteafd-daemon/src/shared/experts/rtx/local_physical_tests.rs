@@ -362,9 +362,8 @@ struct MissingGlmExl3Input;
 
 #[test]
 fn installed_glm_local_physical_equals_serving() -> Result<()> {
-    let manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+    let manifest = cuteafd_core::paths::placement_inputs_manifest()
+        .context("CuteAFD builds root unavailable")?;
     installed_local_physical_equals_serving(true, manifest,
         "shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving", false)
 }
@@ -398,7 +397,6 @@ fn installed_local_physical_equals_serving(native: bool, manifest: PathBuf,
         return Ok(());
     }
     cuteafd_core::set_expert_geometry(ExpertGeometry::GLM5).map_err(|g| anyhow::anyhow!("unexpected geometry {g:?}"))?;
-    let root = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cache/cuteafd/builds/glm-local-expert-physical");
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.extent_only(&library)?;

@@ -1504,9 +1504,8 @@ mod tests {
         let snapshot = cuteafd_loader::model_cache_dir(&hf_home, &cfg["MODEL_ID"])
             .join("snapshots").join(&cfg["MODEL_REVISION"]);
         anyhow::ensure!(snapshot.is_dir(), "required installed Kimi checkpoint missing: {}", snapshot.display());
-        let manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+        let manifest = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
         anyhow::ensure!(manifest.is_file(), "installed Kimi context check requires {}", manifest.display());
         let cli = crate::cli::Cli::try_parse_from([
             "cuteafd", "plan", snapshot.to_str().unwrap(), "--layout", "--config", config.to_str().unwrap(),

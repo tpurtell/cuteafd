@@ -260,8 +260,6 @@ pub(crate) mod tests {
         prepare: impl FnOnce(usize) -> Result<Records>) -> Result<()> {
         use crate::shared::{experts::rtx::dense, memory::{device::Device, DeviceAllocation}};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        let root = std::path::PathBuf::from(std::env::var_os("HOME").context("HOME")?)
-            .join(".cache/cuteafd/builds/media-tower-arena-replay-fixture");
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 16usize << 30)?;

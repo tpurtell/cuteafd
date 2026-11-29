@@ -874,12 +874,8 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
     use crate::placement::Onboard;
 
     let snap = hy4_snapshot().expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME missing Hy4-flash snapshot");
-    let manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json")
-        });
+    let manifest = cuteafd_core::paths::placement_inputs_manifest()
+        .expect("CuteAFD builds root unavailable");
     assert!(manifest.is_file(), "missing PROGRAMS.json at {}", manifest.display());
 
     let rtx_bytes = vec![96u64 << 30, 96u64 << 30];

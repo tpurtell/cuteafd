@@ -32,7 +32,7 @@ impl Fixture {
     pub fn build() -> Result<Self> {
         let root = PathBuf::from(
             std::env::var_os("CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR")
-                .context("set CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR under ~/.cache/cuteafd/builds")?,
+                .context("set CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR under the CuteAFD builds root")?,
         );
         Self::build_at(root)
     }
@@ -43,30 +43,45 @@ impl Fixture {
     }
 
     fn build_at(root: PathBuf) -> Result<Self> {
-        let allowed = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?)
-            .join(".cache/cuteafd/builds")
-            .canonicalize()?;
+        let allowed_roots = cuteafd_core::paths::allowed_build_roots();
+        anyhow::ensure!(
+            !allowed_roots.is_empty(),
+            "no existing CuteAFD builds root found (expected {} or ~/.cache/cuteafd/builds)",
+            cuteafd_core::paths::builds_root()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unset>".to_string())
+        );
+        let under_allowed = |path: &std::path::Path| {
+            allowed_roots.iter().any(|allowed| path.starts_with(allowed))
+        };
+        let allowed_list = || {
+            allowed_roots
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
         anyhow::ensure!(
             root.is_absolute()
-                && root.starts_with(&allowed)
+                && under_allowed(&root)
                 && !root
                     .components()
                     .any(|part| part == std::path::Component::ParentDir),
             "fixture directory must be under {}",
-            allowed.display()
+            allowed_list()
         );
         let existing = root
             .ancestors()
             .find(|path| path.exists())
             .context("fixture directory has no existing parent")?;
         anyhow::ensure!(
-            existing.canonicalize()?.starts_with(&allowed),
+            under_allowed(&existing.canonicalize()?),
             "fixture directory's existing parent escapes NVMe build root"
         );
         fs::create_dir_all(&root)?;
         let root = root.canonicalize()?;
         anyhow::ensure!(
-            root.starts_with(&allowed),
+            under_allowed(&root),
             "fixture directory escapes NVMe build root"
         );
         // Container PID namespaces can reuse the same PID on the next run.
@@ -432,6 +447,24 @@ impl Fixture {
 #[cfg(test)]
 mod device_free_tests {
     use super::*;
+
+    #[test]
+    fn build_in_accepts_canonical_builds_root_and_rejects_outside_or_parent_escapes() -> Result<()> {
+        let builds = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
+        fs::create_dir_all(&builds)?;
+        let temp = tempfile::Builder::new().prefix("fixture-root-check-").tempdir_in(&builds)?;
+        let fixture = Fixture::build_in(temp.path())?;
+        assert!(fixture.module_path().is_file());
+
+        let outside = tempfile::tempdir_in("/tmp")?;
+        let error = Fixture::build_in(outside.path()).err().context("outside /tmp must be refused")?;
+        assert!(error.to_string().contains("fixture directory must be under"), "{error:#}");
+
+        let escape = builds.join("../escape-fixture");
+        let error = Fixture::build_in(&escape).err().context("parent dir traversal must be refused")?;
+        assert!(error.to_string().contains("fixture directory must be under"), "{error:#}");
+        Ok(())
+    }
 
     #[test]
     fn concurrent_fixtures_copy_one_built_module_with_private_state() -> Result<()> {

@@ -1265,8 +1265,6 @@ mod dual_push_tests {
     fn installed_dual_staging_charge_equals_recorded_ranks() -> anyhow::Result<()> {
         use crate::shared::{experts::rtx::dense::{DenseLoad, RankLayout}, memory::device::Device};
         let Some(snapshot) = std::env::var_os("CUTEAFD_PUSH_QWEN4").map(std::path::PathBuf::from) else { return Ok(()) };
-        let root = std::path::PathBuf::from(std::env::var_os("HOME").context("HOME")?)
-            .join(".cache/cuteafd/builds/qwen-dual-push-fixture");
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.extent_only(&library)?;

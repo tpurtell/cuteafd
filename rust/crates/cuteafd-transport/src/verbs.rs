@@ -1166,7 +1166,8 @@ impl Drop for VerbsHostProtocolV2ResponsePayload {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn transport_census_observes_native_pinned_recycle_queue_without_consuming_it() -> Result<()> {
-    let root = PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join(".cache/cuteafd/builds");
+    let root = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
+    std::fs::create_dir_all(&root)?;
     let directory = tempfile::Builder::new().prefix("transport-census-").tempdir_in(root)?;
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_in(directory.path())?;
     let library = Arc::new(fixture.load()?);

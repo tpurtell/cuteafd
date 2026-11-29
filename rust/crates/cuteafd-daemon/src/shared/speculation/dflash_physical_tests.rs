@@ -132,9 +132,6 @@ fn installed_standard_dflash_physical_layout_equals_serving_receipts() -> Result
         return Ok(());
     }
     let mut arms = 0;
-    let root = std::env::var_os("CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(".cache/cuteafd/builds/glm-dflash-physical-components/fixtures"));
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.extent_only(&library)?;
@@ -432,9 +429,8 @@ fn assert_arena_bindings(layout: &cuteafd_loader::serving_capacity::WeightArenaL
 fn installed_kimi_mla_projection_recipe_matches_native_manifest() -> Result<()> {
     let cfg = cuteafd_loader::formats::dflash::MlaDflashConfig::read(
         &installed_snapshot("lightseekorg/kimi-k3-dflash2")?)?;
-    let path = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-            .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+    let path = cuteafd_core::paths::placement_inputs_manifest()
+        .context("CuteAFD builds root unavailable")?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let shapes = std::cell::RefCell::new(std::collections::BTreeSet::new());
     super::super::weights::mla_weight_recipe(&cfg, |_| Ok(()), |parts, k| {

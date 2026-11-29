@@ -638,10 +638,8 @@ mod tests {
     #[test]
     #[ignore = "requires installed placement PROGRAMS.json; run explicitly by name"]
     fn installed_manifest_validates_every_stem_and_minimax_dispatch_partition() -> anyhow::Result<()> {
-        let path = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
-                .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .ok_or_else(|| anyhow::anyhow!("CuteAFD builds root unavailable"))?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let entries = manifest["programs"].as_array().expect("installed programs array");
         let total = entries.len();

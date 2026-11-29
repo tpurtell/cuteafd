@@ -889,8 +889,6 @@ mod tests {
     fn context_native_allocations_equal_planner_charges_on_each_rank() -> Result<()> {
         use cuteafd_core::MlaCacheFormat;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        let root = std::path::PathBuf::from(std::env::var_os("HOME").context("HOME")?)
-            .join(".cache/cuteafd/builds/kimi-context-owner-fixtures");
         let fixture = Fixture::build_for_tests()?;
         for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
             let tag = format.program_suffix();

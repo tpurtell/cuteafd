@@ -72,10 +72,7 @@ fn library(fixture: &Option<cuteafd_ffi::native_library_lifetime_fixture::Fixtur
 #[ignore = "requires installed GLM Flash drafters in SparkNest and an NVMe fixture directory (or CUTEAFD_NATIVE_LIB)"]
 fn installed_flash_drafters_push_byte_identical_to_mount_within_admitted_staging() -> Result<()> {
     let real = std::env::var_os("CUTEAFD_NATIVE_LIB").is_some();
-    let fixture = (!real).then(|| {
-        let root = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cache/cuteafd/builds/glmf-draft-push-fixture");
-        cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()
-    }).transpose()?;
+    let fixture = (!real).then(cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests).transpose()?;
     let library = library(&fixture)?;
     // The byte-copying CPU fixture has no BF16 projection programs (those need its
     // extent-only mode): it runs the FP8 (serving default) arms, real GPUs both.
@@ -86,7 +83,8 @@ fn installed_flash_drafters_push_byte_identical_to_mount_within_admitted_staging
     let representations: &[GlmDraftRepresentation] = if real { &[GlmDraftRepresentation::Bf16Only,
         GlmDraftRepresentation::Fp8Only] } else { &[GlmDraftRepresentation::Fp8Only] };
     let device = Device { library: &library, id: 0 };
-    let socket_root = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cache/cuteafd/builds/glmf-draft-push-sockets");
+    let socket_root = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?
+        .join("glmf-draft-push-sockets");
     std::fs::create_dir_all(&socket_root)?;
     let (mut arms, mut skipped) = (0, 0);
     for repo in ["incoai/GLM-5.3-Flash-DFlash2", "RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"] {

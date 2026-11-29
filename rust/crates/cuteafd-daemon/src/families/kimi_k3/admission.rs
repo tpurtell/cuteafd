@@ -3238,10 +3238,8 @@ pub(super) mod tests {
 
         // No literal scratch fallback: missing installed PROGRAMS.json fails the test,
         // matching scripts/dev/cpu-gate's live-planner rule.
-        let manifest_path = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json"));
+        let manifest_path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
         ensure!(manifest_path.is_file(), "required installed PROGRAMS.json missing: {}", manifest_path.display());
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
         let scratch = NativeScratch::from_manifest_for_config(&manifest, &full, 1)?;

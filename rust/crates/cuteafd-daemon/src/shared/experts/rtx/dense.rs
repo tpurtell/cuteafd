@@ -517,11 +517,7 @@ pub(crate) mod testing {
 
     #[test]
     fn streamed_overlap_reverse_and_random_slots_keep_real_arena_within_charge() -> Result<()> {
-        use anyhow::Context;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use std::path::PathBuf;
-        let root = PathBuf::from(std::env::var_os("HOME").context("HOME")?)
-            .join(".cache/cuteafd/builds/dense-staging-order-fixture");
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
