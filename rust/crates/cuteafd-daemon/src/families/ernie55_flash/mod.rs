@@ -7,6 +7,10 @@ pub(crate) mod experts;
 #[allow(dead_code)]
 pub(crate) mod programs;
 #[allow(dead_code)]
+pub(crate) mod projections;
+#[allow(dead_code)]
+pub(crate) mod forward;
+#[allow(dead_code)]
 pub(crate) mod native;
 #[allow(dead_code)]
 pub(crate) mod graphs;

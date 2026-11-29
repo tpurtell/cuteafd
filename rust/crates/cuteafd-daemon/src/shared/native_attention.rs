@@ -24,6 +24,19 @@ pub(crate) fn attention_records(snapshot: &std::path::Path,
     role: cuteafd_loader::formats::native_attention::Fp8Role,
     rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
     scales: Option<CuteafdDeviceBuffer>) -> Result<Vec<AttentionRecord>> {
+    attention_records_named(snapshot, selected, mode, layout, role, rule, values, scales,
+        &format!("{}.weight", layout.stem))
+}
+
+/// Some checkpoints store a bare matrix rather than a `.weight` member.
+/// The explicit name preserves the published source identity in load receipts.
+pub(crate) fn attention_records_named(snapshot: &std::path::Path,
+    selected: &cuteafd_loader::plan::checkpoint::SelectedProjection,
+    mode: cuteafd_loader::plan::checkpoint::CoreView,
+    layout: &cuteafd_loader::formats::native_attention::NativeLayout,
+    role: cuteafd_loader::formats::native_attention::Fp8Role,
+    rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
+    scales: Option<CuteafdDeviceBuffer>, weight: &str) -> Result<Vec<AttentionRecord>> {
     use cuteafd_loader::{formats::trellis_core::CoreSplit,
         plan::checkpoint::{CoreView, ProjectionStorage}};
     use crate::shared::experts::rtx::dense::{Operand, Step, windows, windows_with_tail};
@@ -71,12 +84,11 @@ pub(crate) fn attention_records(snapshot: &std::path::Path,
             row_bytes: t.meta.shape[1]*width, rows, cols: cols.start*width..cols.end*width })
     };
     ensure!(values.bytes >= n*k*if fp8 { 1 } else { 2 }, "native attention values extent");
-    let weight = format!("{}.weight", layout.stem);
     let device = values.device_id;
     if !fp8 {
         ensure!(scales.is_none(), "BF16 attention has scale allocation");
         return Ok(vec![AttentionRecord::Operand(Operand { device, buffer: values,
-            lands: vec![(source(&weight, rows, cols, 2)?, 0)], bytes: n*k*2 })]);
+            lands: vec![(source(weight, rows, cols, 2)?, 0)], bytes: n*k*2 })]);
     }
     ensure!(n%128 == 0 && k%128 == 0, "native attention whole FP8 blocks");
     let grid = scales.context("native attention FP8 scale allocation missing")?;
@@ -84,12 +96,12 @@ pub(crate) fn attention_records(snapshot: &std::path::Path,
     if *dtype == DType::F8E4M3 {
         let scale = cuteafd_loader::formats::native_attention::fp8_scale(selected, &layout.stem)?;
         return Ok(vec![AttentionRecord::Operand(Operand { device, buffer: values,
-            lands: vec![(source(&weight, rows.clone(), cols.clone(), 1)?, 0)], bytes: n*k }),
+            lands: vec![(source(weight, rows.clone(), cols.clone(), 1)?, 0)], bytes: n*k }),
             AttentionRecord::Operand(Operand { device, buffer: grid, lands: vec![(source(&scale.meta.name,
                 rows.start/128..rows.end/128, cols.start/128..cols.end/128, 4)?, 0)], bytes: n/128*(k/128)*4 })]);
     }
     let rule = if mode == CoreView::Fp8Compact { crate::shared::fp8_linear::Fp8Scales::Amax } else { rule };
-    let whole = source(&weight, rows, cols, 2)?;
+    let whole = source(weight, rows, cols, 2)?;
     let windows = if padded { windows_with_tail(&[whole], 128)? } else { windows(&[whole], 128)? };
     windows.into_iter().map(|(rects, rows)| {
         let target = Target {

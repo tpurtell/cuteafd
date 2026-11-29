@@ -460,6 +460,7 @@ if(CUTEAFD_ENABLE_CUDA)
     families/deepseek_v41/cuda/v41_index_topk.cu
     families/deepseek_v41/cuda/v41_candidate_blocks.cu
     families/deepseek_v41/cuda/v41_attention_ops.cu
+    families/ernie55_flash/cuda/target_ops.cu
     shared/cuda/norm.cu
     shared/cuda/mlp.cu
     shared/cuda/residual.cu

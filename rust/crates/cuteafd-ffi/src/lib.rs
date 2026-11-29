@@ -1,5 +1,5 @@
 mod families;
-pub use families::{inkling2, inkling2_mini, minimax_m3};
+pub use families::{ernie55_flash, inkling2, inkling2_mini, minimax_m3};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
 pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, vision};
