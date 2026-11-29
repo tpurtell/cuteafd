@@ -547,8 +547,8 @@ pub(crate) struct ServeArgs {
     /// Served context: auto fits the admitted pool; a positive count pins it.
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<u64>)]
     pub max_context: Option<u64>,
-    /// Full-attention KV storage only; GDN recurrence remains FP32.
-    #[arg(long, default_value = "fp8")]
+    /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]

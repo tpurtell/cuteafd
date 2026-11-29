@@ -22,7 +22,7 @@ pub struct MimoKvFormats {
 }
 
 impl Default for MimoKvFormats {
-    fn default() -> Self { Self { full: MimoKvLayout::Int8, sliding: MimoKvLayout::Int8 } }
+    fn default() -> Self { Self { full: MimoKvLayout::I8, sliding: MimoKvLayout::I8 } }
 }
 
 impl MimoKvFormats {
@@ -331,7 +331,7 @@ impl MimoV2Config {
         self.kv_heads(attention) * (self.head_dim + self.v_head_dim)
     }
 
-    /// Bytes of one token's KV record in `kv`: BF16 (`record_elems * 2`), or int8 (sparkinfer
+    /// Bytes of one token's KV record in `kv`: BF16 (`record_elems * 2`), or i8 / fp8 (sparkinfer
     /// `_mimo_kernels`): signed bytes for keys and values, then one FP32 scale per
     /// `kv.scale_group()` dims of each KV head's key and value, padded to 16 bytes.
     pub fn record_bytes(&self, attention: MimoAttention, kv: MimoKvFormats) -> usize {
@@ -362,8 +362,8 @@ mod tests {
         use cuteafd_core::{GqaPlaneKvLayout, KvRecords, KvSplit};
         let cfg = flash_mopd();
         let mut identities = std::collections::BTreeSet::new();
-        for full in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
-            for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
+        for full in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
+            for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
                 let kv = MimoKvFormats { full, sliding };
                 assert_eq!(kv.of(MimoAttention::Full), full);
                 assert_eq!(kv.of(MimoAttention::Sliding), sliding);
@@ -409,9 +409,9 @@ mod tests {
         assert_eq!((cfg.record_elems(MimoAttention::Full), cfg.record_elems(MimoAttention::Sliding)), (1280, 2560));
         assert_eq!((cfg.record_bytes(MimoAttention::Full, MimoKvFormats::default()),
             cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default())), (1440, 2880));
-        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
+        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding,
-                MimoKvFormats { full: MimoKvLayout::Int8, sliding }), bytes);
+                MimoKvFormats { full: MimoKvLayout::I8, sliding }), bytes);
         }
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 720);
         assert!((cfg.routed_scale - 1.0).abs() < 1e-12 && !cfg.full_sinks && cfg.swa_sinks);
@@ -441,8 +441,8 @@ mod tests {
         assert_eq!(cfg.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 2560 + 320);
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 1280 + 160);
         assert_eq!(cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default()), 2880);
-        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let formats = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
+        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let formats = MimoKvFormats { full: MimoKvLayout::I8, sliding };
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding, formats), bytes);
             assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Sliding, formats), bytes / 2);
         }

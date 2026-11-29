@@ -50,7 +50,7 @@ def release_entry(entry: dict) -> dict:
                  id=entry["name"] + (f"-{swa_kv}" if swa_kv else "")
                  + ("-graphs-off" if decode_graphs == "off" else ""))
     for entry in ENTRIES
-    for swa_kv in ([None, "bf16", "int8", "fp8"] if entry["family"] == "mimo_v2" else [None])
+    for swa_kv in ([None, "bf16", "i8", "fp8"] if entry["family"] == "mimo_v2" else [None])
     for decode_graphs in ([None, "off"] if entry["family"] == "mimo_v2" else [None])
 ])
 @pytest.mark.parametrize("draft_kv", ["bf16", "fp8"])
@@ -136,9 +136,9 @@ def test_deployment_preserves_release_container_commands(
                 # The launcher emits it after the telemetry switch.
                 position = before["command"].index("--embedding-placement") + 3
                 before["command"][position:position] = ["--tp2-dflash", tp2_dflash]
-                anchor = "--kv-cache" if "--kv-cache" in before["command"] else "--prefix-partial"
+                anchor = "--gqa-kv-cache" if "--gqa-kv-cache" in before["command"] else "--prefix-partial"
                 position = before["command"].index(anchor) + 2
-                before["command"][position:position] = ["--swa-kv-cache", swa_kv or "int8"]
+                before["command"][position:position] = ["--swa-kv-cache", swa_kv or "i8"]
                 for flag, value in [("--prefill-rows", "2752"), ("--prefill-waves", "3")]:
                     before["command"][before["command"].index(flag) + 1] = value
                 position = before["command"].index("--prefill-waves") + 2

@@ -442,6 +442,10 @@ pub(crate) struct PlanArgs {
     pub(crate) kimi_content_qualified: bool,
     #[arg(skip)]
     pub(crate) explicit_settings: std::collections::BTreeSet<String>,
+    /// The family's physical KV layouts, resolved from the four KV cache keys once the
+    /// checkpoint names the family (`commands::plan::resolve_kv_config`).
+    #[arg(skip)]
+    pub(crate) kv: crate::commands::plan::PlanKv,
     #[cfg(test)]
     #[arg(skip)]
     pub(crate) test_host_memory: Option<(u64, u64)>,
@@ -595,12 +599,15 @@ pub(crate) struct PlanArgs {
     /// Explicit KV pool tokens for --layout (0 or omitted: automatic).
     #[arg(long)]
     pub(crate) pool_tokens: Option<u64>,
-    /// Full-attention KV format for --layout (family default when omitted).
-    /// Every family's main-cache layouts store exactly bf16 and fp8 (MiMo: --mimo-kv-cache).
-    #[arg(long = "kv-cache", value_parser = clap::builder::TypedValueParser::map(
-        clap::builder::PossibleValuesParser::new(["bf16", "fp8"]),
-        |value: String| value.parse::<cuteafd_core::KvPrecision>().expect("listed KV values parse")))]
-    pub(crate) kv_format: Option<cuteafd_core::KvPrecision>,
+    /// `MLA_KV_CACHE` for --layout: MLA layers' `content[:rope]` (family default when omitted).
+    #[arg(long)]
+    pub(crate) mla_kv_cache: Option<cuteafd_core::MlaKvFormat>,
+    /// `GQA_KV_CACHE` for --layout: full-attention GQA layers' `k[:v]` (family default when omitted).
+    #[arg(long)]
+    pub(crate) gqa_kv_cache: Option<cuteafd_core::GqaKvFormat>,
+    /// `SWA_KV_CACHE` for --layout: main-model sliding-window layers (family default when omitted).
+    #[arg(long)]
+    pub(crate) swa_kv_cache: Option<cuteafd_core::KvPrecision>,
     /// Qwen projection residency for --layout.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub(crate) fp8_decode: bool,
@@ -712,20 +719,14 @@ pub(crate) struct PlanArgs {
     /// MiMo target ring count for --layout (at least concurrency).
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,
-    /// MiMo sliding and native-MTP ring format for --layout (matches serving).
-    #[arg(long, default_value = "int8", value_parser = crate::families::mimo_v2::swa_kv_parser())]
-    pub(crate) mimo_swa_kv_cache: cuteafd_core::MimoKvLayout,
-    /// MiMo full-attention KV format; separate from MLA cache formats.
-    #[arg(long, default_value = "int8", value_parser = crate::families::mimo_v2::full_kv_parser())]
-    pub(crate) mimo_kv_cache: cuteafd_core::MimoKvLayout,
     /// MiMo Spark activation format for --layout (matches serve-mimo).
     #[arg(long, value_enum, default_value = "fp8")]
     pub(crate) expert_input: crate::families::mimo_v2::engine::ExpertInput,
     /// Drafter batch sequences for --layout (defaults to the family serving value).
     #[arg(long)]
     pub(crate) draft_sequences: Option<u64>,
-    /// Shared GQA drafter-ring format for layout admission.
-    #[arg(long, default_value = "fp8")]
+    /// `DRAFT_KV_CACHE`: shared GQA drafter-ring format for layout admission.
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub(crate) draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Zero preserves the native drafter context; positive values bound it.
     #[arg(long, default_value_t = 0)]
@@ -1241,22 +1242,24 @@ mod tests {
     }
 
     #[test]
-    fn plan_qwen_kv_defaults_to_fp8_and_keeps_explicit_bf16() {
+    fn plan_kv_cache_flags_parse_each_kind_and_refuse_the_removed_flags() {
         use clap::Parser;
-        use cuteafd_core::GqaRowKvLayout;
+        use cuteafd_core::{GqaKvFormat, KvPrecision, MlaKvFormat};
         let base = ["cuteafd", "plan", "/model"];
-        for (flags, expected) in [
-            (vec![], None),
-            (vec!["--kv-cache", "bf16"], Some(GqaRowKvLayout::Bf16)),
-            (vec!["--kv-cache", "fp8"], Some(GqaRowKvLayout::Fp8)),
-        ] {
-            let super::Commands::Plan(args) = super::Cli::try_parse_from(
-                base.into_iter().chain(flags)).unwrap().command else { panic!("expected plan"); };
-            let set = cuteafd_core::KvFormatSet { main: args.kv_format, ..Default::default() };
-            assert_eq!(args.kv_format.map(|_| set.gqa_rows(GqaRowKvLayout::Fp8).unwrap()), expected);
+        let parse = |flags: &[&str]| super::Cli::try_parse_from(base.iter().chain(flags).copied()).map(|cli| {
+            let super::Commands::Plan(args) = cli.command else { panic!("expected plan") };
+            (args.mla_kv_cache, args.gqa_kv_cache, args.swa_kv_cache)
+        });
+        assert_eq!(parse(&[]).unwrap(), (None, None, None));
+        // Composite values are logical choices; families resolve and refuse them.
+        assert_eq!(parse(&["--mla-kv-cache", "fp8:bf16", "--gqa-kv-cache", "i8:i8", "--swa-kv-cache", "bf16"]).unwrap(),
+            (Some(MlaKvFormat::content(KvPrecision::Fp8)), Some(GqaKvFormat::uniform(KvPrecision::I8)), Some(KvPrecision::Bf16)));
+        assert_eq!(parse(&["--mla-kv-cache", "fp8:i8"]).unwrap().0, Some(MlaKvFormat { content: KvPrecision::Fp8, rope: KvPrecision::I8 }));
+        for flags in [&["--swa-kv-cache", "i8:i8"][..], &["--draft-kv-cache", "fp8:fp8"], &["--draft-kv-cache", "i8"],
+            &["--gqa-kv-cache", "int8"], &["--kv-cache", "bf16"], &["--kv-format", "bf16"],
+            &["--mimo-kv-cache", "i8"], &["--mimo-swa-kv-cache", "i8"]] {
+            assert!(parse(flags).is_err(), "{flags:?}");
         }
-        assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-cache", "int8"])).is_err());
-        assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-format", "bf16"])).is_err());
     }
 
     #[test]
@@ -1505,21 +1508,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mimo_layout_swa_default_and_explicit_formats_match_serving() {
-        use cuteafd_core::MimoKvLayout;
-        let parse = |extra: &[&str]| {
-            let Commands::Plan(args) = Cli::try_parse_from(
-                ["cuteafd", "plan", "model"].into_iter().chain(extra.iter().copied())).unwrap().command else {
-                panic!("expected plan command");
-            };
-            args.mimo_swa_kv_cache
-        };
-        assert_eq!(parse(&[]), MimoKvLayout::Int8);
-        for (flag, expected) in [("bf16", MimoKvLayout::Bf16), ("int8", MimoKvLayout::Int8), ("fp8", MimoKvLayout::Fp8)] {
-            assert_eq!(parse(&["--mimo-swa-kv-cache", flag]), expected);
-        }
-    }
 
     #[test]
     fn mimo_graph_defaults_and_explicit_overrides_match_plan_and_serving() {

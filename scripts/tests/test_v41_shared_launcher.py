@@ -572,17 +572,18 @@ def test_v41_refuses_enabled_audio_by_name(tmp_root, monkeypatch, audio, dry_run
         capture(ROOT, "deepseek-v41-mxfp4-max", dry_run=dry_run)
 
 
-def test_v41_rejects_kv_cache_as_an_unused_key(tmp_root, monkeypatch) -> None:
-    """V4.1 has no KV-precision flag. KV_CACHE is a hard error before any container."""
+@pytest.mark.parametrize("key", ["MLA_KV_CACHE", "DRAFT_KV_CACHE"])
+def test_v41_rejects_kv_cache_keys_as_unused(tmp_root, monkeypatch, key) -> None:
+    """V4.1 has no KV-precision choice. Every KV cache key is a hard error before any container."""
     import v41_launch_capture as capture_module
 
     original = capture_module.example_config
 
     def with_key(name, directory):
-        return capture_module.append_config(original(name, directory), "KV_CACHE=fp8\n")
+        return capture_module.append_config(original(name, directory), f"{key}=fp8\n")
 
     monkeypatch.setattr(capture_module, "example_config", with_key)
-    with pytest.raises(RuntimeError, match=r"unused configuration key: KV_CACHE"):
+    with pytest.raises(RuntimeError, match=rf"unused configuration key: {key}"):
         capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
 
 

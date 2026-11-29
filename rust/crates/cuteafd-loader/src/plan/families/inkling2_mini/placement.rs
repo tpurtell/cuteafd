@@ -170,7 +170,7 @@ pub(super) fn layout(
         Err(error) => {
             report.refuse_placement(
                 format!("Inkling 2 Mini TP1 admission refused: {error}"),
-                "Check --gpu-memory-cap, --kv-min-tokens, --kv-cache fp8, or installed fp8-inkling2_mini-* packages.",
+                "Check --gpu-memory-cap, --kv-min-tokens, --gqa-kv-cache fp8, or installed fp8-inkling2_mini-* packages.",
             );
             return empty(notes);
         }

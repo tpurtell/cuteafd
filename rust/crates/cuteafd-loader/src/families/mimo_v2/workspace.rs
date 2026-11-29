@@ -72,7 +72,7 @@ impl MimoWorkspaceOptions {
     /// All slots borrow the same arena: the next widen follows every
     /// earlier attention read on that stream. Decode/BF16 keep private dummies.
     pub fn shares_prefill_kv_wide(self) -> bool {
-        !self.decode && (match self.kv_cache.full { MimoKvLayout::Int8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false })
+        !self.decode && (match self.kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false })
     }
 }
 
@@ -220,7 +220,7 @@ impl MimoWorkspaceLayout {
             )?,
             delta: bytes("MiMo layer delta", &[live, h, 2])?,
             kv_step: bytes("MiMo KV step", &[t, record])?,
-            kv_wide: if options.decode || (match options.kv_cache.full { MimoKvLayout::Bf16 => true, MimoKvLayout::Int8 | MimoKvLayout::Fp8 => false }) {
+            kv_wide: if options.decode || (match options.kv_cache.full { MimoKvLayout::Bf16 => true, MimoKvLayout::I8 | MimoKvLayout::Fp8 => false }) {
                 256
             } else {
                 bytes(
@@ -473,7 +473,7 @@ mod tests {
                     let mut costs = shared.workspace_reservations("first", &after, after_options).unwrap();
                     costs.extend(shared.workspace_reservations("second", &after, after_options).unwrap());
                     costs.extend(shared.reservation());
-                    if (match kv_cache.full { MimoKvLayout::Int8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
+                    if (match kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
                         assert_eq!(costs.iter().filter(|r| r.name == "state.prefill_kv_wide").count(), 1);
                         assert!(!costs.iter().any(|r| r.name == "first.kv_wide" || r.name == "second.kv_wide"));
                     }

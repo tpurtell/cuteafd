@@ -115,7 +115,8 @@ pub use ids::{LayerId, PlacementVersion, PositionId, Priority, RequestId};
 pub use kv_cache::{
     KvBackedBlock, KvCacheAllocator, KvCacheBackingStore, KvCacheConfig, KvCacheDType,
     KvCacheSnapshot, KvLayout, KvReservation, KvReservationState, KvWriteRecord, KvWriteState,
-    MlaKvCacheRepresentation, DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet,
+    MlaKvCacheRepresentation, canonical_kv_value, parse_single_kv, DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout,
+    GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet,
     KvPrecision, MimoKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP,
     MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP,
     geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity,

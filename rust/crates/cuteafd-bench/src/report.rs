@@ -771,7 +771,7 @@ impl Capacity {
         }
     }
 
-    /// `KV 412K tok · int8 full · 16 req max · 128K ctx · host cache 64 GiB`.
+    /// `KV 412K tok · i8 full · 16 req max · 128K ctx · host cache 64 GiB`.
     pub fn line(&self) -> String {
         let mut parts = Vec::new();
         if let Some(tokens) = self.kv_tokens.filter(|&tokens| tokens > 0) {

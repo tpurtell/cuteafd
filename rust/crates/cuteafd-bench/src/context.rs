@@ -87,7 +87,7 @@ pub struct KvCapacity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
     pub pages: Option<u64>,
-    /// KV record format, e.g. `FP8 latent + index` or `int8 full + BF16 SWA`.
+    /// KV record format, e.g. `FP8 latent + index` or `i8 full + bf16 SWA rings`.
     pub format: Option<String>,
     /// Pinned host prefix-cache bytes (0: off).
     pub host_bytes: Option<u64>,

@@ -692,8 +692,8 @@ mod tests {
             let input = PlanInput::from_checkpoint(checkpoint);
             let checkpoint = input.checkpoint();
             let cfg = MimoV2Config::from_hf(&config).unwrap();
-            for swa in [cuteafd_core::MimoKvLayout::Bf16, cuteafd_core::MimoKvLayout::Int8, cuteafd_core::MimoKvLayout::Fp8] {
-                let kv = MimoKvFormats { full: cuteafd_core::MimoKvLayout::Int8, sliding: swa };
+            for swa in [cuteafd_core::MimoKvLayout::Bf16, cuteafd_core::MimoKvLayout::I8, cuteafd_core::MimoKvLayout::Fp8] {
+                let kv = MimoKvFormats { full: cuteafd_core::MimoKvLayout::I8, sliding: swa };
                 for ranks in [1, 2] {
                     for (graphs, expert_input) in [false, true].into_iter().flat_map(|graphs|
                         [MimoExpertInput::Fp8, MimoExpertInput::Bf16, MimoExpertInput::Bf16Decode]

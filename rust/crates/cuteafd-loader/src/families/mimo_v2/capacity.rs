@@ -460,7 +460,7 @@ mod tests {
         let checkpoint = Checkpoint::open(dir.path()).unwrap();
         let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
         for (sliding, record) in [(cuteafd_core::MimoKvLayout::Bf16, 5120),
-            (cuteafd_core::MimoKvLayout::Int8, 2880), (cuteafd_core::MimoKvLayout::Fp8, 2720)] {
+            (cuteafd_core::MimoKvLayout::I8, 2880), (cuteafd_core::MimoKvLayout::Fp8, 2720)] {
             let options = options_with_swa(2, sliding);
             let phases = mimo_capacity_profiles(&checkpoint, &cfg, weights(2), &options).unwrap();
             let profile = &phases.steady;
@@ -748,7 +748,7 @@ mod tests {
         let checkpoint = Checkpoint::open(dir.path()).unwrap();
         let cfg = MimoV2Config::from_hf(&checkpoint.config).unwrap();
         for (sliding, record) in [(cuteafd_core::MimoKvLayout::Bf16, 5120),
-            (cuteafd_core::MimoKvLayout::Int8, 2880), (cuteafd_core::MimoKvLayout::Fp8, 2720)] {
+            (cuteafd_core::MimoKvLayout::I8, 2880), (cuteafd_core::MimoKvLayout::Fp8, 2720)] {
             let profiles = mimo_capacity_profiles(
                 &checkpoint,
                 &cfg,

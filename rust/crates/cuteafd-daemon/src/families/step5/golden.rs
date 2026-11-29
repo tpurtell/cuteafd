@@ -42,8 +42,8 @@ const BF16_REVISION: &str = "7734b7ffac118d70d8398bfa3eb0fab007eb45b1";
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    /// Same immutable target KV storage as serving.
-    #[arg(long, default_value = "fp8")]
+    /// `GQA_KV_CACHE`: same immutable target KV storage as serving.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long)]
     pub(crate) snapshot: PathBuf,

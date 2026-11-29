@@ -22,6 +22,95 @@ release_reject_unused_keys() {
   done
   ((${#unused[@]} == 0)) || release_die "unused configuration key: $(printf '%s\n' "${unused[@]}" | sort | paste -sd' ' -)"
 }
+# KV cache launch keys (docs/options.md "KV cache keys"), one line per kind of cache
+# the family stores: `KEY DEFAULT [VALUE...]` in canonical spelling, default first. A
+# line with only its default is a format the family's kernels fix: the key may spell
+# it out, never change it. A key for a kind the family does not store is refused by
+# name (release_reject_kv_kinds). The planner reads the same keys and values
+# (rust/crates/cuteafd-daemon/src/commands/plan.rs `kv_cache_keys`).
+family_kv_caches() {
+  local family="$1" checkpoint_family="${2:-$1}"
+  case "$family" in
+    glm5)
+      echo 'MLA_KV_CACHE fp8'
+      # Mistral Large 4's bundled mtp_dspark ring is fixed FP8.
+      if [[ "$checkpoint_family" == mistral_large4 ]]; then echo 'DRAFT_KV_CACHE fp8'; else echo 'DRAFT_KV_CACHE fp8 bf16'; fi
+      ;;
+    glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    hy4) echo 'MLA_KV_CACHE fp8 bf16' ;;
+    hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
+    qwen4|qwen3_5) echo 'GQA_KV_CACHE fp8 bf16' ;;
+    minimax_m3) echo 'GQA_KV_CACHE fp8' ;;
+    step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
+    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8' 'SWA_KV_CACHE bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+  esac
+}
+# Sliding-window layers that store the full-attention cache's format today: SWA_KV_CACHE
+# must name the same value as this key (hy4_flash: the MLA latent; its RoPE key follows
+# MLA_KV_CACHE's RoPE component).
+family_kv_swa_follows() {
+  case "$1" in
+    hy4_flash) echo MLA_KV_CACHE ;;
+    step5|muse_spark) echo GQA_KV_CACHE ;;
+  esac
+}
+# MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.
+family_kv_mla_nope() { [[ "$1" == glm5_flash ]]; }
+_kv_cache_kind() {
+  case "$1" in
+    MLA_KV_CACHE) echo MLA ;;
+    GQA_KV_CACHE) echo full-attention GQA ;;
+    SWA_KV_CACHE) echo sliding-window ;;
+    DRAFT_KV_CACHE) echo selectable drafter ;;
+  esac
+}
+# A KV cache key for a kind of cache the family does not store dies naming the family
+# and the keys it has.
+release_reject_kv_kinds() {
+  local family="$1" checkpoint_family="${2:-$1}" key keys
+  keys="$(family_kv_caches "$family" "$checkpoint_family" | cut -d' ' -f1 | paste -sd' ' -)"
+  for key in MLA_KV_CACHE GQA_KV_CACHE SWA_KV_CACHE DRAFT_KV_CACHE; do
+    [[ -n "${cfg_file[$key]:-}" && " $keys " != *" $key "* ]] || continue
+    release_die "$key does not apply to $family: it has no $(_kv_cache_kind "$key") cache this key selects (its KV cache keys: $(sed 's/ /, /g' <<<"${keys:-none}"))"
+  done
+}
+# Set VAR to this launch's canonical value of the family's KV cache KEY (`fp8:bf16` is
+# `fp8`, `i8:i8` is `i8`): its default when unset; a value the family does not store
+# today dies. Reads `family`, `checkpoint_family` and the launch config (`get`).
+release_kv_cache() {
+  local -n _release_kv_value="$1"
+  local key="$2" line default values value
+  line="$(family_kv_caches "$family" "${checkpoint_family:-$family}" | grep -m1 "^$key ")" ||
+    release_die "$key does not apply to $family: it has no $(_kv_cache_kind "$key") cache this key selects"
+  read -r _ default values <<<"$line"
+  value="$(get "$key" "$default")"
+  case "$key" in
+    MLA_KV_CACHE)
+      if [[ "$value" == *:* && "${value#*:}" != bf16 ]] && family_kv_mla_nope "$family"; then
+        release_die "$key=$value: $family MLA records have no RoPE key (NoPE); name the latent alone"
+      fi
+      [[ "$value" != *:bf16 ]] || value="${value%:bf16}"
+      ;;
+    GQA_KV_CACHE) [[ "$value" != *:* || "${value%%:*}" != "${value#*:}" ]] || value="${value%%:*}" ;;
+  esac
+  [[ " $default $values " == *" $value "* ]] ||
+    release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
+  _release_kv_value="$value"
+}
+# Set VAR to SWA_KV_CACHE for a family whose sliding-window layers store its
+# full-attention format today: it must equal MAIN (that key's canonical value).
+release_kv_swa_follows() {
+  local -n _release_swa_value="$1"
+  local main="$2" main_key
+  release_kv_cache "$1" SWA_KV_CACHE
+  main_key="$(family_kv_swa_follows "$family")"
+  [[ -n "$main_key" ]] || release_die "$family sliding-window layers have their own KV cache format"
+  [[ "$_release_swa_value" == "${main%%:*}" ]] ||
+    release_die "$family sliding-window layers store the $main_key format today: SWA_KV_CACHE=$_release_swa_value and $main_key=$main must match"
+}
 _spark_slot_keys() {
   local rank suffix
   for rank in 0 1 2 3 4 5 6 7; do
@@ -35,6 +124,7 @@ _family_allowed_keys() {
   local checkpoint_family="${2:-$1}" registry_dir
   registry_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   printf '%s\n' CORE_VIEW FP8_PREFILL ATTENTION_PRECISION GRAPH_PREWARM GRAPH_DONOR_ALWAYS GRAPH_DONOR_COLD_LAG
+  family_kv_caches "$1" "$checkpoint_family" | cut -d' ' -f1
   cat <<'EOF'
 VISION
 AUDIO
@@ -107,7 +197,6 @@ PREFILL_PACKING
 SPECULATOR_DEPTH
 SPECULATOR_MODEL_ID
 SPECULATOR_MODEL_REVISION
-KV_CACHE
 PROBE_DUMP_ROOT
 PREFIX_CACHE_MARK_MIB
 PREFIX_POINT_BOUNDARIES
@@ -175,17 +264,17 @@ PROFILE_SPARK_NCU_SET
 PROFILE_SPARK_NCU_SKIP
 PROFILE_SPARK_NSYS_GPU_METRICS
 EOF
-    [[ "$1" != kimi_k3 ]] || printf '%s\n' DRAFT_CONTEXT_WINDOW SPECULATION_TRACE SPECULATOR_FP8 DRAFT_KV_CACHE TP2_DFLASH KV_CACHE RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
-    [[ "$1" != step5 ]] || printf '%s\n' SPECULATION_TRACE GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATOR_DEPTH KV_CACHE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING
-    [[ "$1" != muse_spark ]] || printf '%s\n' TP2_DFLASH KV_CACHE RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_KV_CACHE PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING EXPERT_PARTIAL_BF16_MAX_ROWS
+    [[ "$1" != kimi_k3 ]] || printf '%s\n' DRAFT_CONTEXT_WINDOW SPECULATION_TRACE SPECULATOR_FP8 TP2_DFLASH RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
+    [[ "$1" != step5 ]] || printf '%s\n' SPECULATION_TRACE GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING
+    [[ "$1" != muse_spark ]] || printf '%s\n' TP2_DFLASH RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING EXPERT_PARTIAL_BF16_MAX_ROWS
     [[ "$1" != muse_spark ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != minimax_m3 && "$1" != inkling2 && "$1" != inkling2_mini && "$1" != hy4_flash ]] || printf '%s\n' PREFIX_CACHE_MARK_MIB
     [[ "$1" != minimax_m3 ]] || printf '%s\n' RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != inkling2 && "$1" != inkling2_mini && "$1" != step5 && "$1" != kimi_k3 && "$1" != minimax_m3 && "$1" != hy4_flash && "$1" != hy4 ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES
-    [[ "$1" != inkling2 ]] || printf '%s\n' SPECULATION_TRACE DRAFT_POLICY DRAFT_KV_CACHE SPECULATOR_FP8 KV_CACHE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
-    [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY DRAFT_KV_CACHE KV_CACHE PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
-    [[ "$1" != hy4_flash ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE KV_CACHE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
-    [[ "$1" != hy4 ]] || printf '%s\n' SPECULATION_TRACE KV_CACHE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
+    [[ "$1" != inkling2 ]] || printf '%s\n' SPECULATION_TRACE DRAFT_POLICY SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
+    [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
+    [[ "$1" != hy4_flash ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
+    [[ "$1" != hy4 ]] || printf '%s\n' SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -270,7 +359,6 @@ FP8_SCALES
 SPECULATOR_FP8
 DRAFT_CONTEXT_SLOTS
 DRAFT_SEQUENCES
-DRAFT_KV_CACHE
 SPECULATOR_MODEL_ID
 SPECULATOR_MODEL_REVISION
 EOF
@@ -288,7 +376,6 @@ FP8_SCALES
 SPECULATOR_FP8
 DRAFT_CONTEXT_SLOTS
 DRAFT_SEQUENCES
-DRAFT_KV_CACHE
 SPECULATOR_MODEL_ID
 SPECULATOR_MODEL_REVISION
 MEDIA_CACHE_BYTES
@@ -336,14 +423,11 @@ PREFILL_ROWS
 PREFILL_WAVES
 PREFIX_CACHE_MARK_MIB
 PREFIX_PARTIAL
-KV_CACHE
-SWA_KV_CACHE
 RTX_EXPERT_PEER
 L2_PREFETCH
 FP8_SCALES
 DRAFT_CONTEXT_SLOTS
 DRAFT_SEQUENCES
-DRAFT_KV_CACHE
 SPECULATOR_FP8
 EOF
       ;;
@@ -355,7 +439,6 @@ GPU_GRAPH_RESERVE_EXTRA_CAP
 SPARK_GRAPH_RESERVE
 GRAPH_TRACE
 PREFILL_PACKING
-KV_CACHE
 QWEN_FP8_DECODE
 QWEN_FP8_HEAD
 PREFILL_ROWS

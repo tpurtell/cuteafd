@@ -90,8 +90,9 @@ pub(crate) struct ServeArgs {
     peers: Vec<SocketAddr>,
     #[arg(long)]
     pool_tokens: Option<u64>,
-    /// Immutable target and native predictor KV storage.
-    #[arg(long, default_value_t = cuteafd_loader::plan::families::step5::DEFAULT_KV)]
+    /// `GQA_KV_CACHE`: immutable target and native predictor KV storage. The
+    /// sliding-window layers store the same format today (`SWA_KV_CACHE` must match).
+    #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_loader::plan::families::step5::DEFAULT_KV)]
     kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long = "max-context-tokens", default_value = "auto", value_parser = crate::shared::context::parse_tokens::<u64>)]
     max_context: u64,
@@ -1436,7 +1437,7 @@ mod tests {
         for format in ["bf16", "fp8"] {
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-step5", "--snapshot", "/m",
                 "--native-lib", "/lib.so", "--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4",
-                "--kv-cache", format])?;
+                "--gqa-kv-cache", format])?;
             let crate::cli::Commands::ServeStep5(explicit) = cli.command else { panic!("Step-5 dispatch") };
             explicit.validate()?;
             assert_eq!(explicit.kv_cache.to_string(), format);

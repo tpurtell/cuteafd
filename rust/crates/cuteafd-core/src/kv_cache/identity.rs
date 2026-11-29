@@ -70,7 +70,7 @@ impl KvRecords {
 impl std::fmt::Display for KvRecords {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn layout<L: PhysicalKvLayout>(f: &mut std::fmt::Formatter<'_>, kind: &str, l: L) -> std::fmt::Result {
-            write!(f, "{kind}-{}-v{}", l.label(), l.version())
+            write!(f, "{kind}-{}-v{}", l.identity_name(), l.version())
         }
         match *self {
             Self::Mla { layout: l, latent, rope } => { layout(f, "mla", l)?; write!(f, "[{latent}+{rope}]") }
@@ -306,7 +306,7 @@ mod tests {
     fn identity_text_names_layout_version_geometry_draft_and_split() {
         let glm = PrefixIdentity::new("glm5_v1", KvRecords::mla(MlaKvLayout::Fp8)).with_split(KvSplit::layers(2));
         assert_eq!(glm.to_string(), "glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=layers2");
-        let mimo = PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(MimoKvLayout::Int8, 4, 192, 128))
+        let mimo = PrefixIdentity::new("mimo_mtp_hidden_bf16_v1", KvRecords::mimo(MimoKvLayout::I8, 4, 192, 128))
             .with_swa(KvRecords::mimo(MimoKvLayout::Fp8, 8, 192, 128))
             .with_draft(Some(DraftRecords::new(DraftSpecies::Dflash, KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 8, 128))));
         assert_eq!(mimo.to_string(), "mimo_mtp_hidden_bf16_v1/kv=mimo-int8-v1[4x192+128]\
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(KvRecords::gqa_page_planes(GqaPagePlaneKvLayout::Fp8, 2, 128).record_bytes(), Some(2 * 272));
         assert_eq!(64 * GqaPagePlaneKvLayout::Fp8.row_bytes(2, 128), 17408);
         assert_eq!(KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 8, 64).record_bytes(), Some(1088));
-        assert_eq!(KvRecords::mimo(MimoKvLayout::Int8, 8, 192, 128).record_bytes(), Some(2880));
+        assert_eq!(KvRecords::mimo(MimoKvLayout::I8, 8, 192, 128).record_bytes(), Some(2880));
         assert_eq!(KvRecords::Native.record_bytes(), None);
         for &l in MlaKvLayout::ALL { assert_eq!(l.version(), 1); }
         for &l in GqaPlaneKvLayout::ALL { assert_eq!(l.version(), 1); }

@@ -47,8 +47,8 @@ pub(crate) struct GoldenArgs {
     /// Strict explicit KV pool, otherwise the shared pool-first policy applies.
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// Full-attention KV storage only; GDN recurrence remains FP32.
-    #[arg(long, default_value = "fp8")]
+    /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
     /// Input chunk size, including serial decode-shaped qualification.
     #[arg(long, default_value_t = 4096)]

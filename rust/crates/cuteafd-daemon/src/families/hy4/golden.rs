@@ -25,8 +25,8 @@ use std::sync::Arc;
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    /// KV cache storage format (matches serving default `fp8`).
-    #[arg(long, default_value = "fp8")]
+    /// `MLA_KV_CACHE`: KV cache storage format (matches serving default `fp8`).
+    #[arg(long = "mla-kv-cache", default_value = "fp8")]
     pub(crate) kv_cache: MlaKvLayout,
     /// Checkpoint snapshot directory (e.g. Hy4-EXL3-K4-MC).
     #[arg(long)]
@@ -1045,7 +1045,7 @@ mod tests {
             "10.55.0.1:19441,10.55.0.2:19441,10.55.0.3:19441,10.55.0.4:19441",
             "--core-view",
             "k8-compact",
-            "--kv-cache",
+            "--mla-kv-cache",
             "fp8",
             "--decode",
             "--decode-graphs",

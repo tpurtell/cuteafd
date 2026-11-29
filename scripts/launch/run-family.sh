@@ -1418,6 +1418,9 @@ if [[ "$family" == mistral_large4 ]]; then
     *) release_die "Mistral Large 4 attention placement is auto, layers, heads or context" ;;
   esac
 fi
+# A KV cache key for a kind of cache this family does not store is refused by name
+# before any value is read; each family below reads its own keys' values.
+release_reject_kv_kinds "$family" "$checkpoint_family"
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -1519,8 +1522,8 @@ if [[ "$family" == qwen3_5 ]]; then
   backend=local
 fi
 if [[ "$family" == step5 ]]; then
-  step5_kv_cache="$(get KV_CACHE fp8)"
-  case "$step5_kv_cache" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
+  release_kv_cache step5_kv_cache GQA_KV_CACHE
+  release_kv_swa_follows step5_swa_kv "$step5_kv_cache"
 fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
 # --wip SLOT serves a ./wip.sh slot: the development images run its artifacts, staged from
@@ -1563,8 +1566,7 @@ if ((standalone_family)) && [[ -n "$wip_slot" ]]; then
 fi
 
 if [[ "$family" == qwen4 ]]; then
-  kv_cache="$(get KV_CACHE fp8)"
-  case "$kv_cache" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
+  release_kv_cache kv_cache GQA_KV_CACHE
 fi
 # Docker options only the Spark expert workers take (their environment and mounts).
 spark_worker_env=""
@@ -1734,11 +1736,11 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 if [[ "$family" == kimi_k3 ]]; then
   kimi_rtx="${#RELEASE_COORDINATOR_GPU_INDICES[@]}"
   [[ "$split" != off ]] || kimi_rtx=1
-  kimi_draft_kv_default=fp8
-  kimi_draft_kv="$(get DRAFT_KV_CACHE "$kimi_draft_kv_default")"
+  release_kv_cache kv_cache MLA_KV_CACHE
+  release_kv_cache kimi_draft_kv DRAFT_KV_CACHE
   kimi_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
     "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --kv-cache "$(get KV_CACHE fp8)" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" || exit 2
+    --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" || exit 2
   speculator="$(jq -er '.speculator' <<<"$kimi_defaults")"
   if [[ "$speculator" == dspark ]]; then default_drafter="$(jq -er '.default_drafter' <<<"$kimi_defaults")"; fi
 fi
@@ -1753,7 +1755,7 @@ effective_prefix_entries="$(get PREFIX_CACHE_ENTRIES auto)"
 if [[ "$family" == mimo_v2 ]]; then
   if ((profile_cap <= 32 << 30)); then
     [[ -n "${cfg[EMBEDDING]:-}" ]] || embedding=host
-    echo "MiMo 32 GB profile: logical GPU $(release_gib "$profile_cap") GiB, embedding=$embedding (EMBEDDING overrides), int8 KV, checkpoint-full context unless MAX_CONTEXT_TOKENS overrides" >&2
+    echo "MiMo 32 GB profile: logical GPU $(release_gib "$profile_cap") GiB, embedding=$embedding (EMBEDDING overrides), i8 KV, checkpoint-full context unless MAX_CONTEXT_TOKENS overrides" >&2
   fi
 fi
 case "$embedding" in host|gpu) ;; *) echo "EMBEDDING must be host or gpu" >&2; exit 2 ;; esac
@@ -1890,9 +1892,7 @@ case "$speculator" in
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
       if [[ "$family" == muse_spark || "$family" == kimi_k3 ]]; then
-        muse_draft_kv="$(get DRAFT_KV_CACHE fp8)"
-        [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
-        case "$muse_draft_kv" in bf16|fp8) ;; *) release_die "DRAFT_KV_CACHE must be bf16 or fp8" ;; esac
+        if [[ "$family" == kimi_k3 ]]; then muse_draft_kv="$kimi_draft_kv"; else release_kv_cache muse_draft_kv DRAFT_KV_CACHE; fi
         draft_args+=(--draft-kv-cache "$muse_draft_kv")
       fi
     elif [[ $family == mimo_v2 ]]; then
@@ -1970,29 +1970,22 @@ if [[ $family == mimo_v2 ]]; then
   [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # PREFIX_PARTIAL=on: V4.1-style partial reuse (approximate; off = exact restores only).
   family_args+=(--prefix-partial "$(get PREFIX_PARTIAL off)")
-  # KV_CACHE: int8 (the engine default: 8-bit full-attention records with FP32 scales per 32
-  # dims) or bf16. SWA_KV_CACHE selects the sliding and native-MTP rings separately. Unset omits --kv-cache so the daemon default (int8) applies.
-  mimo_kv="$(get KV_CACHE)"
-  case "$mimo_kv" in
-    "") ;;
-    int8|bf16) family_args+=(--kv-cache "$mimo_kv") ;;
-    *) release_die "KV_CACHE must be int8 or bf16" ;;
-  esac
-  mimo_swa_kv="$(get SWA_KV_CACHE int8)"
-  case "$mimo_swa_kv" in
-    bf16|int8|fp8) family_args+=(--swa-kv-cache "$mimo_swa_kv") ;;
-    *) release_die "SWA_KV_CACHE must be bf16, int8 or fp8" ;;
-  esac
+  # GQA_KV_CACHE: i8 (the engine default: 8-bit full-attention records with FP32 scales per 32
+  # dims) or bf16. SWA_KV_CACHE selects the sliding and native-MTP rings separately. Unset omits
+  # --gqa-kv-cache so the daemon default (i8) applies.
+  release_kv_cache mimo_kv GQA_KV_CACHE
+  [[ -z "$(get GQA_KV_CACHE)" ]] || family_args+=(--gqa-kv-cache "$mimo_kv")
+  release_kv_cache mimo_swa_kv SWA_KV_CACHE
+  family_args+=(--swa-kv-cache "$mimo_swa_kv")
 fi
 if [[ "$family" == muse_spark ]]; then
-  muse_kv_cache="$(get KV_CACHE bf16)"
-  case "$muse_kv_cache" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$muse_kv_cache")
+  release_kv_cache muse_kv_cache GQA_KV_CACHE
+  release_kv_swa_follows muse_swa_kv "$muse_kv_cache"
+  family_args+=(--gqa-kv-cache "$muse_kv_cache")
 fi
 if [[ "$family" == qwen3_5 ]]; then
-  dense_qwen_kv_cache="$(get KV_CACHE fp8)"
-  case "$dense_qwen_kv_cache" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$dense_qwen_kv_cache")
+  release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
+  family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache")
   [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # Qwen templates can remove old thinking; retain the exact frontier before
   # the generation message, not an approximate reconstruction of that state.
@@ -2019,7 +2012,7 @@ fi
 # resident E4M3 copy; QWEN_FP8_HEAD=on|off does the same for the head target and
 # MTP share. Unset keeps the engine defaults.
 if [[ $family == qwen4 ]]; then
-  family_args+=(--kv-cache "$kv_cache")
+  family_args+=(--gqa-kv-cache "$kv_cache")
   for key in FP8_DECODE:--fp8-decode FP8_HEAD:--mtp-fp8-head; do
     mode="$(get "QWEN_${key%%:*}")"
     case "$mode" in
@@ -2048,7 +2041,7 @@ fi
 # is auto (default: the planner picks the RTX-onboarded routed layers and marks)
 # or a fixed count, which admission must then fit.
 if [[ "$family" == step5 ]]; then
-  family_args+=(--kv-cache "$step5_kv_cache")
+  family_args+=(--gqa-kv-cache "$step5_kv_cache")
   # Pool-first EXL3 onboarding uses whole layers on one RTX or TP2 halves on
   # two. FP8 supports TP2 onboarding; NVFP4 is deprecated. Select auto, all or N.
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
@@ -2074,12 +2067,12 @@ if [[ $family == muse_spark ]]; then
   [[ -z "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)" ]] || family_args+=(--expert-partial-bf16-max-rows "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)")
 fi
 if [[ $family == inkling2 ]]; then
-  inkling_kv="$(get KV_CACHE fp8)"
-  case "$inkling_kv" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$inkling_kv")
+  # Global layers take GQA_KV_CACHE; local (sliding-window) rings are fixed BF16.
+  release_kv_cache inkling_kv GQA_KV_CACHE
+  release_kv_cache inkling_swa_kv SWA_KV_CACHE
+  family_args+=(--gqa-kv-cache "$inkling_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
-  inkling_draft_kv="$(get DRAFT_KV_CACHE fp8)"
-  case "$inkling_draft_kv" in bf16|fp8) ;; *) release_die "DRAFT_KV_CACHE must be bf16 or fp8" ;; esac
+  release_kv_cache inkling_draft_kv DRAFT_KV_CACHE
   case "$(get SPECULATOR_FP8 auto)" in
     auto|off) ;;
     *) release_die "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)" ;;
@@ -2091,11 +2084,10 @@ if [[ $family == inkling2 ]]; then
   fi
 fi
 if [[ $family == inkling2_mini ]]; then
-  inkling_kv="$(get KV_CACHE fp8)"
-  case "$inkling_kv" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$inkling_kv")
-  inkling_draft_kv="$(get DRAFT_KV_CACHE fp8)"
-  case "$inkling_draft_kv" in bf16|fp8) ;; *) release_die "DRAFT_KV_CACHE must be bf16 or fp8" ;; esac
+  release_kv_cache inkling_kv GQA_KV_CACHE
+  release_kv_cache inkling_swa_kv SWA_KV_CACHE
+  family_args+=(--gqa-kv-cache "$inkling_kv")
+  release_kv_cache inkling_draft_kv DRAFT_KV_CACHE
   if [[ "$speculator" == dspark ]]; then
     family_args+=(--dspark --draft-kv-cache "$inkling_draft_kv")
   elif [[ "$speculator" == dflash2 ]]; then
@@ -2105,28 +2097,27 @@ if [[ $family == inkling2_mini ]]; then
   fi
 fi
 if [[ $family == hy4_flash ]]; then
-  hy4_kv="$(get KV_CACHE fp8)"
-  case "$hy4_kv" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$hy4_kv")
+  release_kv_cache hy4_kv MLA_KV_CACHE
+  release_kv_swa_follows hy4_swa_kv "$hy4_kv"
+  family_args+=(--mla-kv-cache "$hy4_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
 fi
 if [[ $family == hy4 ]]; then
-  hy4_kv="$(get KV_CACHE fp8)"
-  case "$hy4_kv" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$hy4_kv")
+  release_kv_cache hy4_kv MLA_KV_CACHE
+  family_args+=(--mla-kv-cache "$hy4_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
 fi
 if [[ $family == minimax_m3 ]]; then
+  # MiniMax KV records are fixed FP8: GQA_KV_CACHE may only spell that out.
+  release_kv_cache minimax_kv GQA_KV_CACHE
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
   family_args+=(--rtx-expert-layers "$local_layers" --split-wire fp32)
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == kimi_k3 ]]; then
-  kv_cache="$(get KV_CACHE fp8)"
-  case "$kv_cache" in bf16|fp8) ;; *) release_die "KV_CACHE must be bf16 or fp8" ;; esac
-  family_args+=(--kv-cache "$kv_cache")
+  family_args+=(--mla-kv-cache "$kv_cache")
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
   [[ "$local_layers" == auto || "$local_layers" == all || "$local_layers" =~ ^[0-9]+$ ]] ||
     release_die "Kimi K3 RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $local_layers"
@@ -2160,9 +2151,12 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == deepseek_v41 || "$family" == mimo_v2 ]]; then
-  draft_kv_cache="$(get DRAFT_KV_CACHE fp8)"
-  case "$draft_kv_cache" in bf16|fp8) ;; *) release_die "DRAFT_KV_CACHE must be bf16 or fp8" ;; esac
+# GLM 5.3 / ML4 and GLM Flash MLA records are fixed FP8: MLA_KV_CACHE may only spell that out.
+if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
+  release_kv_cache glm_mla_kv MLA_KV_CACHE
+fi
+if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
+  release_kv_cache draft_kv_cache DRAFT_KV_CACHE
   family_args+=(--draft-kv-cache "$draft_kv_cache")
 fi
 # GLM, GLM Flash, Hy4, Hy4-flash, MiMo, Qwen: L2_PREFETCH (off, auto = 3/4 of
@@ -2480,7 +2474,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
-    plan_draft_args+=(--draft-kv-cache "$(get DRAFT_KV_CACHE "${kimi_draft_kv_default:-fp8}")")
+    plan_draft_args+=(--draft-kv-cache "$kimi_draft_kv")
   fi
   if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
@@ -2504,12 +2498,12 @@ audio_encoder_hash=""
     plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
   fi
   if [[ "$family" == qwen3_5 ]]; then
-    plan_draft_args+=(--kv-cache "$dense_qwen_kv_cache" --prefill-rows 4096
+    plan_draft_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --prefill-rows 4096
       --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   fi
   if [[ "$family" == mimo_v2 ]]; then
-    plan_draft_args+=(--mimo-kv-cache "${mimo_kv:-int8}" --mimo-swa-kv-cache "$mimo_swa_kv")
+    plan_draft_args+=(--gqa-kv-cache "$mimo_kv" --swa-kv-cache "$mimo_swa_kv")
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
     plan_draft_args+=(--expert-input "${expert_input:-fp8}")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
@@ -2539,18 +2533,20 @@ audio_encoder_hash=""
   # GLM 5.3 Flash: the server's prefix-mark store, so the plan reserves an arena only when serve-glmf allocates one.
   [[ "$family" != glm5_flash || -z "${prefix_marks:-}" ]] || plan_draft_args+=(--prefix-marks "$prefix_marks")
   if [[ "$family" == kimi_k3 ]]; then
-    plan_draft_args+=(--kv-cache "$kv_cache")
+    plan_draft_args+=(--mla-kv-cache "$kv_cache")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-prefill-reply-format "$(get SPARK_PREFILL_REPLY_FORMAT)")
   [[ -z "$(get SPARK_DECODE_REPLY_FORMAT)" ]] || plan_draft_args+=(--spark-decode-reply-format "$(get SPARK_DECODE_REPLY_FORMAT)")
   if [[ "$family" == inkling2 || "$family" == inkling2_mini ]]; then
-    plan_draft_args+=(--kv-cache "$inkling_kv")
+    plan_draft_args+=(--gqa-kv-cache "$inkling_kv")
+    [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$inkling_swa_kv")
     if [[ "$speculator" == dspark || "$speculator" == dflash2 ]]; then plan_draft_args+=(--draft-kv-cache "$inkling_draft_kv"); fi
   fi
   if [[ "$family" == hy4_flash || "$family" == hy4 ]]; then
-    plan_draft_args+=(--kv-cache "$hy4_kv")
+    plan_draft_args+=(--mla-kv-cache "$hy4_kv")
+    [[ "$family" != hy4_flash || -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$hy4_swa_kv")
   fi
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
@@ -2559,14 +2555,15 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   if [[ "$family" == muse_spark ]]; then
-    plan_draft_args+=(--kv-cache "$muse_kv_cache")
+    plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")
+    [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     # The serve command's partial-reply overrides and drafter rings, so plan == serve admission.
     [[ -z "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)" ]] || plan_draft_args+=(--expert-partial-bf16-max-rows "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)")
     [[ "$speculator" != dflash2 ]] || plan_draft_args+=(--draft-kv-cache "${muse_draft_kv:-fp8}")
   fi
-  if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == deepseek_v41 || "$family" == mimo_v2 ]]; then
+  if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
     plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")
   fi
   if [[ "$family" == glm5 ]]; then
@@ -2575,7 +2572,7 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
   fi
   if [[ "$family" == qwen4 ]]; then
-    plan_draft_args+=(--kv-cache "$kv_cache")
+    plan_draft_args+=(--gqa-kv-cache "$kv_cache")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     for key in FP8_DECODE:--fp8-decode FP8_HEAD:--mtp-fp8-head; do
@@ -2608,7 +2605,9 @@ audio_encoder_hash=""
   if [[ "$family" == step5 ]]; then
     plan_mtp_depth=0
     [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
-    plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth" --kv-cache "$step5_kv_cache")
+    plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth" --gqa-kv-cache "$step5_kv_cache")
+    # Sliding-window layers store the GQA format today; the plan checks the same pair.
+    [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$step5_swa_kv")
   fi
   plan_draft_args+=(--decode-graphs "$decode_graphs" --max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
   for pair in 'CONCURRENCY:--concurrency' 'PREFIX_CACHE_ENTRIES:--prefix-cache-entries' \

@@ -1322,8 +1322,8 @@ fn host_snapshot_rejects_a_different_identity_before_copying() {
     let saved = PrefixIdentity::new("fake_v1", KvRecords::gqa_planes(Planes::Fp8, 2, 256));
     let dflash = |kv| Some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash, kv));
     let drafted = saved.with_draft(dflash(KvRecords::gqa_planes(Planes::Fp8, 8, 128)));
-    let swa = PrefixIdentity::new("fake_v1", KvRecords::mimo(MimoKvLayout::Int8, 4, 192, 128))
-        .with_swa(KvRecords::mimo(MimoKvLayout::Int8, 8, 192, 128));
+    let swa = PrefixIdentity::new("fake_v1", KvRecords::mimo(MimoKvLayout::I8, 4, 192, 128))
+        .with_swa(KvRecords::mimo(MimoKvLayout::I8, 8, 192, 128));
     for (a, b) in [
         (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Bf16, 2, 256), ..saved }),
         (saved, PrefixIdentity { kv: KvRecords::gqa_planes(Planes::Fp8, 4, 256), ..saved }),

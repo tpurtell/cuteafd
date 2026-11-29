@@ -4,7 +4,7 @@ use super::Inkling2Config;
 use cuteafd_core::GqaRowKvLayout;
 use anyhow::{ensure, Context, Result};
 
-/// Local SWA rings keep BF16 K and V of every head per row; `KV_CACHE` selects global KV only.
+/// Local SWA rings keep BF16 K and V of every head per row; `GQA_KV_CACHE` selects global KV only.
 pub const RING_LAYOUT: GqaRowKvLayout = GqaRowKvLayout::Bf16;
 use std::collections::BTreeMap;
 

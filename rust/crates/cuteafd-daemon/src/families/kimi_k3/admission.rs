@@ -2334,7 +2334,7 @@ pub(super) mod tests {
                 "--max-context-tokens".into(), "262144".into(), "--pool-tokens".into(), "262144".into(),
                 "--concurrency".into(), "2".into(), "--prefix-slots".into(), "0".into(),
                 "--host-cache-bytes".into(), "0".into(), "--prefill-rows".into(), "2048".into(),
-                "--prefill-waves".into(), "2".into(), "--kv-cache".into(), "bf16".into(),
+                "--prefill-waves".into(), "2".into(), "--mla-kv-cache".into(), "bf16".into(),
                 "--speculator".into(), "off".into(), "--vision".into(), "off".into(),
                 "--audio".into(), "off".into(), "--require-ready".into(),
             ])?;
@@ -2630,7 +2630,7 @@ pub(super) mod tests {
                 let text = context.to_string();
                 let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-kimi", "--snapshot", "/fixture",
                     "--native-lib", "/fixture.so", "--max-context-tokens", &text, "--pool-tokens", &text,
-                    "--kv-cache", format.label()])?;
+                    "--mla-kv-cache", format.label()])?;
                 let crate::cli::Commands::ServeKimi(args) = cli.command else { panic!("Kimi command") };
                 let mut i = inputs(&cfg);
                 i.cache_format = args.kv_cache;

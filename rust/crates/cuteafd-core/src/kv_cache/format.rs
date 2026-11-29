@@ -1,11 +1,13 @@
 //! Attention KV-cache formats: the logical choice a launch makes, and the
 //! versioned physical layouts that store it.
 //!
-//! A launch names *logical* precisions (`KV_CACHE=fp8`, `DRAFT_KV_CACHE=bf16`,
-//! MiMo's `SWA_KV_CACHE=int8`): [`KvPrecision`] per stored component, grouped
-//! as [`MlaKvFormat`] (latent content and RoPE key) or [`GqaKvFormat`] (K and
-//! V), and per launch as a [`KvFormatSet`]. Engines, admission and planners
-//! carry only *physical* layouts, which own the exact bytes of a record:
+//! A launch names *logical* precisions per attention kind with four keys:
+//! `MLA_KV_CACHE=content[:rope]` ([`MlaKvFormat`]), `GQA_KV_CACHE=k[:v]`
+//! ([`GqaKvFormat`]), and the single-valued `SWA_KV_CACHE` (main-model
+//! sliding-window layers) and `DRAFT_KV_CACHE` (the drafter's ring). Each
+//! component is a [`KvPrecision`]; [`KvFormatSet`] holds one launch's main-model
+//! choices. Engines, admission and planners carry only *physical* layouts, which
+//! own the exact bytes of a record:
 //!
 //! | Layout | Records | Families |
 //! |---|---|---|
@@ -16,10 +18,15 @@
 //! | [`MimoKvLayout`] | K (192) and V (128) with grouped FP32 scales | MiMo V2 / V2.6 |
 //! | [`DsparkRingKvLayout`] | one 512-dim KV head, E4M3 with E8M0 K32 scales | ERNIE 5.5 Flash dSpark rings |
 //!
+//! Equivalent spellings are one choice: a bare MLA value keeps the BF16 RoPE key
+//! (`fp8` is `fp8:bf16`) and a bare GQA value names both halves (`i8` is
+//! `i8:i8`). [`std::fmt::Display`] prints the canonical (shortest) spelling that
+//! logs, reports and cards record.
+//!
 //! [`PhysicalKvLayout::resolve`] maps a logical choice to the one existing
 //! layout that stores it and fails closed otherwise: a choice no layout stores
-//! (MLA `int8`, a split `fp8:bf16` K:V, Qwen `int8`) is an error at parse, plan
-//! and admission, never a fallback to another layout. Record bytes, program
+//! (MLA `i8`, a split `fp8:bf16` K:V, Qwen `i8`, any `i4`) is an error at parse,
+//! plan and admission, never a fallback to another layout. Record bytes, program
 //! suffixes and prefix identities derive from the physical layout only.
 //! Defaults are per family; no format here has a default.
 use serde::{Deserialize, Serialize};
@@ -30,25 +37,32 @@ use serde::{Deserialize, Serialize};
 pub enum KvPrecision {
     Bf16,
     Fp8,
-    /// MiMo's legacy symmetric s8 (FP32 scale per 32 dims); no other cache stores it.
-    Int8,
+    /// 8-bit integer. Today only MiMo stores it ([`MimoKvLayout::I8`]: symmetric s8, FP32
+    /// scale per 32 dims); every other cache refuses it until its layout lands.
+    I8,
+    /// 4-bit integer. No cache stores it yet.
+    I4,
 }
 
 impl KvPrecision {
-    pub const ALL: [Self; 3] = [Self::Bf16, Self::Fp8, Self::Int8];
+    pub const ALL: [Self; 4] = [Self::Bf16, Self::Fp8, Self::I8, Self::I4];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
-            Self::Int8 => "int8",
+            Self::I8 => "i8",
+            Self::I4 => "i4",
         }
     }
 }
 
+/// One component's precision. A colon names two components, which only the
+/// composite MLA and GQA values take.
 impl std::str::FromStr for KvPrecision {
     type Err = KvFormatError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.contains(':') { return Err(KvFormatError::Single(value.into())); }
         Self::ALL.into_iter().find(|precision| precision.label() == value)
             .ok_or_else(|| KvFormatError::Unknown(value.into()))
     }
@@ -60,11 +74,26 @@ impl std::fmt::Display for KvPrecision {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KvFormatError {
-    #[error("unknown KV cache format {0:?}: expected bf16, fp8 or int8")]
+    #[error("unknown KV cache precision {0:?}: expected bf16, fp8, i8 or i4")]
     Unknown(String),
+    /// A colon form for a key that names one precision (`SWA_KV_CACHE`, `DRAFT_KV_CACHE`).
+    #[error("{0:?} names two components; this KV cache takes one precision")]
+    Single(String),
     /// A logical choice no existing physical layout stores.
     #[error("{cache} KV cache has no {choice} layout (supported: {supported})")]
     Unsupported { cache: &'static str, choice: String, supported: &'static str },
+    /// A RoPE precision for MLA records that store no RoPE key.
+    #[error("MLA records here have no RoPE key (NoPE): {0} names a {1} RoPE component; only bf16 (or a bare value) is accepted")]
+    NoRope(String, KvPrecision),
+}
+
+/// Split `first[:second]`; a bare value is `None` for the second component.
+fn components(value: &str) -> Result<(KvPrecision, Option<KvPrecision>), KvFormatError> {
+    match value.split_once(':') {
+        None => Ok((value.parse()?, None)),
+        Some((first, second)) if !second.contains(':') => Ok((first.parse()?, Some(second.parse()?))),
+        Some(_) => Err(KvFormatError::Unknown(value.into())),
+    }
 }
 
 /// Logical MLA choice: latent content and RoPE key precisions.
@@ -75,10 +104,29 @@ pub struct MlaKvFormat {
 }
 
 impl MlaKvFormat {
-    /// A launch value names the latent; every existing record keeps a BF16 RoPE key.
+    /// A bare launch value names the latent; the RoPE key stays BF16.
     pub const fn content(content: KvPrecision) -> Self { Self { content, rope: KvPrecision::Bf16 } }
+
+    /// This choice for NoPE records (GLM Flash): a non-BF16 RoPE component names a part
+    /// the record does not have and is refused.
+    pub fn nope(self) -> Result<Self, KvFormatError> {
+        match self.rope {
+            KvPrecision::Bf16 => Ok(self),
+            rope => Err(KvFormatError::NoRope(self.to_string(), rope)),
+        }
+    }
 }
 
+/// `MLA_KV_CACHE=content[:rope]`; a bare value keeps the BF16 RoPE key.
+impl std::str::FromStr for MlaKvFormat {
+    type Err = KvFormatError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (content, rope) = components(value)?;
+        Ok(Self { content, rope: rope.unwrap_or(KvPrecision::Bf16) })
+    }
+}
+
+/// The canonical spelling: bare when the RoPE key is BF16.
 impl std::fmt::Display for MlaKvFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.rope {
@@ -96,47 +144,57 @@ pub struct GqaKvFormat {
 }
 
 impl GqaKvFormat {
-    /// A launch value names both K and V.
+    /// A bare launch value names both K and V.
     pub const fn uniform(precision: KvPrecision) -> Self { Self { k: precision, v: precision } }
 }
 
+/// `GQA_KV_CACHE=k[:v]`; a bare value names both halves.
+impl std::str::FromStr for GqaKvFormat {
+    type Err = KvFormatError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (k, v) = components(value)?;
+        Ok(Self { k, v: v.unwrap_or(k) })
+    }
+}
+
+/// The canonical spelling: bare when K and V match.
 impl std::fmt::Display for GqaKvFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.k == self.v { f.write_str(self.k.label()) } else { write!(f, "{}:{}", self.k, self.v) }
     }
 }
 
-/// The KV choices one launch names. `None` selects the family default; each
-/// family resolves its caches to physical layouts with [`PhysicalKvLayout::resolve`].
+/// The main-model KV choices one launch names (`None`: the family default). Each
+/// family resolves its caches to physical layouts with [`PhysicalKvLayout::resolve`];
+/// which keys a family takes, and which values, is the family's own (planner and
+/// launcher registries, docs/options.md).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KvFormatSet {
-    /// `KV_CACHE`: the target's main attention cache (MLA latent, or GQA K and V).
-    pub main: Option<KvPrecision>,
-    /// MiMo's `SWA_KV_CACHE`: its sliding-window and native-MTP rings. No other
-    /// family selects SWA rings separately: Step-5, Muse and Hy4-flash rings
-    /// follow `main`, Inkling's local rings are fixed BF16.
+    /// `MLA_KV_CACHE`: full-history MLA layers.
+    pub mla: Option<MlaKvFormat>,
+    /// `GQA_KV_CACHE`: full-attention GQA layers.
+    pub gqa: Option<GqaKvFormat>,
+    /// `SWA_KV_CACHE`: main-model sliding-window layers (the latent on MLA SWA layers).
     pub swa: Option<KvPrecision>,
-    /// `DRAFT_KV_CACHE`: the drafter's own GQA ring.
+    /// `DRAFT_KV_CACHE`: the drafter's own ring, for families that resolve it here.
     pub draft: Option<KvPrecision>,
 }
 
 impl KvFormatSet {
-    /// The main cache of an MLA family, or `default` when the launch names none.
     pub fn mla(&self, default: MlaKvLayout) -> Result<MlaKvLayout, KvFormatError> {
-        self.main.map_or(Ok(default), |p| MlaKvLayout::resolve(MlaKvFormat::content(p)))
+        self.mla.map_or(Ok(default), MlaKvLayout::resolve)
     }
 
     pub fn gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
-        self.main.map_or(Ok(default), |p| GqaPlaneKvLayout::resolve(GqaKvFormat::uniform(p)))
+        self.gqa.map_or(Ok(default), GqaPlaneKvLayout::resolve)
     }
 
     pub fn gqa_rows(&self, default: GqaRowKvLayout) -> Result<GqaRowKvLayout, KvFormatError> {
-        self.main.map_or(Ok(default), |p| GqaRowKvLayout::resolve(GqaKvFormat::uniform(p)))
+        self.gqa.map_or(Ok(default), GqaRowKvLayout::resolve)
     }
 
-    /// The drafter's GQA ring (every drafter ring with a selectable format is plane-laid).
-    pub fn draft(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
-        self.draft.map_or(Ok(default), |p| GqaPlaneKvLayout::resolve(GqaKvFormat::uniform(p)))
+    pub fn mimo_full(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
+        self.gqa.map_or(Ok(default), MimoKvLayout::resolve)
     }
 
     pub fn mimo_swa(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
@@ -146,6 +204,24 @@ impl KvFormatSet {
     /// The drafter's single-head dSpark context ring (`v41_dspark_attention` records).
     pub fn dspark_ring(&self, default: DsparkRingKvLayout) -> Result<DsparkRingKvLayout, KvFormatError> {
         self.draft.map_or(Ok(default), DsparkRingKvLayout::resolve)
+    }
+}
+
+/// A single-valued GQA key (`SWA_KV_CACHE`, `DRAFT_KV_CACHE`): one precision for
+/// both halves, resolved to its layout. A clap `value_parser`.
+pub fn parse_single_kv<L: PhysicalKvLayout<Format = GqaKvFormat>>(value: &str) -> Result<L, KvFormatError> {
+    L::resolve(GqaKvFormat::uniform(value.parse()?))
+}
+
+/// The canonical spelling of a KV cache option value a report records, keyed by its
+/// flag (`mla-kv-cache`, `gqa-kv-cache`, ...); `None` for other flags and for values
+/// that do not parse (the server refused those already).
+pub fn canonical_kv_value(flag: &str, value: &str) -> Option<String> {
+    match flag {
+        "mla-kv-cache" => value.parse::<MlaKvFormat>().ok().map(|format| format.to_string()),
+        "gqa-kv-cache" => value.parse::<GqaKvFormat>().ok().map(|format| format.to_string()),
+        "swa-kv-cache" | "draft-kv-cache" => value.parse::<KvPrecision>().ok().map(|precision| precision.to_string()),
+        _ => None,
     }
 }
 
@@ -163,6 +239,9 @@ pub trait PhysicalKvLayout: Copy + Sized + 'static {
     /// Version of this layout's byte contract; a change to the bytes a record stores is a new
     /// version, so a retained snapshot of the old bytes is never restored ([`super::KvRecords`]).
     fn version(self) -> u8;
+    /// This layout's name in prefix identities ([`super::KvRecords`]): the snapshot contract's
+    /// own spelling, independent of later launch spellings, so identities only change with bytes.
+    fn identity_name(self) -> &'static str { self.label() }
 
     /// The existing layout storing `format`; a choice no layout stores fails closed.
     fn resolve(format: Self::Format) -> Result<Self, KvFormatError> {
@@ -175,14 +254,13 @@ pub trait PhysicalKvLayout: Copy + Sized + 'static {
     const SUPPORTED: &'static str;
 }
 
-/// Parse a launch value naming both components of a cache and resolve it.
+/// Parse a launch value (`MLA_KV_CACHE` or `GQA_KV_CACHE` syntax) and resolve it.
 macro_rules! parse_layout {
-    ($layout:ty, $format:expr) => {
+    ($layout:ty, $format:ty) => {
         impl std::str::FromStr for $layout {
             type Err = KvFormatError;
             fn from_str(value: &str) -> Result<Self, Self::Err> {
-                let precision: KvPrecision = value.parse()?;
-                <$layout as PhysicalKvLayout>::resolve($format(precision))
+                <$layout as PhysicalKvLayout>::resolve(value.parse::<$format>()?)
             }
         }
 
@@ -252,7 +330,7 @@ impl PhysicalKvLayout for MlaKvLayout {
     fn label(self) -> &'static str { MlaKvLayout::label(self) }
     fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
-parse_layout!(MlaKvLayout, MlaKvFormat::content);
+parse_layout!(MlaKvLayout, MlaKvFormat);
 
 /// GQA records as separate K and V planes, one row per token. FP8 stores each
 /// row as the E4M3 codes of every KV head, then one FP32 descale per head, then
@@ -292,7 +370,7 @@ impl PhysicalKvLayout for GqaPlaneKvLayout {
     fn label(self) -> &'static str { GqaPlaneKvLayout::label(self) }
     fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
-parse_layout!(GqaPlaneKvLayout, GqaKvFormat::uniform);
+parse_layout!(GqaPlaneKvLayout, GqaKvFormat);
 
 /// GQA records as one row per token: K of every KV head, V of every KV head,
 /// then (FP8) one FP32 K descale per head and one FP32 V descale per head,
@@ -350,7 +428,7 @@ impl PhysicalKvLayout for GqaRowKvLayout {
     fn label(self) -> &'static str { GqaRowKvLayout::label(self) }
     fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
-parse_layout!(GqaRowKvLayout, GqaKvFormat::uniform);
+parse_layout!(GqaRowKvLayout, GqaKvFormat);
 
 /// GQA records as separate K and V buffers of fixed-height pages. Each page
 /// holds every row's E4M3 codes of every KV head, then every row's FP32 head
@@ -394,7 +472,7 @@ impl PhysicalKvLayout for GqaPagePlaneKvLayout {
     fn label(self) -> &'static str { GqaPagePlaneKvLayout::label(self) }
     fn version(self) -> u8 { match self { Self::Fp8 => 1 } }
 }
-parse_layout!(GqaPagePlaneKvLayout, GqaKvFormat::uniform);
+parse_layout!(GqaPagePlaneKvLayout, GqaKvFormat);
 
 /// MiMo's GQA records (sparkinfer `_mimo_kernels`): keys then values of every
 /// KV head (unequal key and value dims), then for the quantized layouts one
@@ -404,8 +482,8 @@ parse_layout!(GqaPagePlaneKvLayout, GqaKvFormat::uniform);
 #[serde(rename_all = "lowercase")]
 pub enum MimoKvLayout {
     Bf16,
-    /// Signed s8 with scales `amax / 127` per 32 dims (`kv8="s8"`).
-    Int8,
+    /// Signed s8 with scales `amax / 127` per 32 dims (`kv8="s8"`); launch value `i8`.
+    I8,
     /// E4M3 with FP32 scales per 64 dims.
     Fp8,
 }
@@ -413,7 +491,7 @@ pub enum MimoKvLayout {
 impl MimoKvLayout {
     /// Dims of a key or value sharing one FP32 scale (0 for BF16).
     pub const fn scale_group(self) -> usize {
-        match self { Self::Bf16 => 0, Self::Int8 => 32, Self::Fp8 => 64 }
+        match self { Self::Bf16 => 0, Self::I8 => 32, Self::Fp8 => 64 }
     }
 
     /// One token's record of `kv_heads` heads with `k_dim` key and `v_dim` value dims.
@@ -421,36 +499,40 @@ impl MimoKvLayout {
         let elems = kv_heads * (k_dim + v_dim);
         match self {
             Self::Bf16 => elems * 2,
-            Self::Int8 | Self::Fp8 => (elems + 4 * elems / self.scale_group()).div_ceil(16) * 16,
+            Self::I8 | Self::Fp8 => (elems + 4 * elems / self.scale_group()).div_ceil(16) * 16,
         }
     }
 
     /// Program-name tag of the attention programs over these records (`full_producer{tag}_m64`).
     pub const fn program_tag(self) -> &'static str {
-        match self { Self::Bf16 => "", Self::Int8 => "_kvint8", Self::Fp8 => "_kvfp8" }
+        match self { Self::Bf16 => "", Self::I8 => "_kvint8", Self::Fp8 => "_kvfp8" }
     }
 
     pub const fn label(self) -> &'static str {
-        match self { Self::Bf16 => "bf16", Self::Int8 => "int8", Self::Fp8 => "fp8" }
+        match self { Self::Bf16 => "bf16", Self::I8 => "i8", Self::Fp8 => "fp8" }
     }
 }
 
 impl PhysicalKvLayout for MimoKvLayout {
     type Format = GqaKvFormat;
-    const ALL: &'static [Self] = &[Self::Bf16, Self::Int8, Self::Fp8];
+    const ALL: &'static [Self] = &[Self::Bf16, Self::I8, Self::Fp8];
     const CACHE: &'static str = "MiMo GQA";
-    const SUPPORTED: &'static str = "bf16, int8, fp8";
+    const SUPPORTED: &'static str = "bf16, i8, fp8";
     fn format(self) -> GqaKvFormat {
         match self {
             Self::Bf16 => GqaKvFormat::uniform(KvPrecision::Bf16),
-            Self::Int8 => GqaKvFormat::uniform(KvPrecision::Int8),
+            Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
             Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8),
         }
     }
     fn label(self) -> &'static str { MimoKvLayout::label(self) }
-    fn version(self) -> u8 { match self { Self::Bf16 | Self::Int8 | Self::Fp8 => 1 } }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::I8 | Self::Fp8 => 1 } }
+    /// `i8` was launched as `int8` when this layout's identity was fixed; its bytes are unchanged.
+    fn identity_name(self) -> &'static str {
+        match self { Self::Bf16 => "bf16", Self::I8 => "int8", Self::Fp8 => "fp8" }
+    }
 }
-parse_layout!(MimoKvLayout, GqaKvFormat::uniform);
+parse_layout!(MimoKvLayout, GqaKvFormat);
 
 /// One 512-dim KV head per row as `v41_dspark_attention` reads its committed
 /// rings (`cuteafd_v41_dspark_attention.h`): 512 E4M3 bytes then 16 E8M0
@@ -489,7 +571,7 @@ impl PhysicalKvLayout for DsparkRingKvLayout {
     fn label(self) -> &'static str { DsparkRingKvLayout::label(self) }
     fn version(self) -> u8 { match self { Self::Fp8 => 1 } }
 }
-parse_layout!(DsparkRingKvLayout, std::convert::identity);
+parse_layout!(DsparkRingKvLayout, KvPrecision);
 
 #[cfg(test)]
 mod tests {
@@ -564,7 +646,8 @@ mod tests {
             assert_eq!(serde_json::to_string(&value).unwrap(), format!("\"{label}\""));
             assert_eq!(serde_json::from_str::<T>(&format!("\"{label}\"")).unwrap(), value);
         }
-        for (precision, label) in [(KvPrecision::Bf16, "bf16"), (KvPrecision::Fp8, "fp8"), (KvPrecision::Int8, "int8")] {
+        for (precision, label) in [(KvPrecision::Bf16, "bf16"), (KvPrecision::Fp8, "fp8"), (KvPrecision::I8, "i8"),
+            (KvPrecision::I4, "i4")] {
             json(precision, label);
         }
         json(MlaKvLayout::Bf16, "bf16");
@@ -575,18 +658,67 @@ mod tests {
         json(GqaRowKvLayout::Fp8, "fp8");
         json(GqaPagePlaneKvLayout::Fp8, "fp8");
         json(MimoKvLayout::Bf16, "bf16");
-        json(MimoKvLayout::Int8, "int8");
+        json(MimoKvLayout::I8, "i8");
         json(MimoKvLayout::Fp8, "fp8");
-        assert!(serde_json::from_str::<MlaKvLayout>("\"int8\"").is_err());
+        assert!(serde_json::from_str::<MlaKvLayout>("\"i8\"").is_err());
+        assert!(serde_json::from_str::<KvPrecision>("\"int8\"").is_err());
     }
 
     #[test]
     fn mimo_records_keep_grouped_scales() {
         // MiMo V2.6 Pro sliding attention: 8 KV heads, 192 key + 128 value dims.
         assert_eq!(MimoKvLayout::Bf16.record_bytes(8, 192, 128), 5120);
-        assert_eq!(MimoKvLayout::Int8.record_bytes(8, 192, 128), 2880);
+        assert_eq!(MimoKvLayout::I8.record_bytes(8, 192, 128), 2880);
         assert_eq!(MimoKvLayout::Fp8.record_bytes(8, 192, 128), 2720);
+        // Program names are export identities, not launch spellings: `i8` keeps `_kvint8`.
         assert_eq!(MimoKvLayout::ALL.iter().map(|l| l.program_tag()).collect::<Vec<_>>(), ["", "_kvint8", "_kvfp8"]);
+        assert_eq!("i8".parse::<MimoKvLayout>(), Ok(MimoKvLayout::I8));
+        assert_eq!("i8:i8".parse::<MimoKvLayout>(), Ok(MimoKvLayout::I8));
+        assert!(matches!("int8".parse::<MimoKvLayout>(), Err(KvFormatError::Unknown(_))));
+        // The launch spelling changed; the prefix identity of the same bytes did not.
+        assert_eq!((PhysicalKvLayout::label(MimoKvLayout::I8), MimoKvLayout::I8.identity_name()), ("i8", "int8"));
+    }
+
+    #[test]
+    fn equivalent_spellings_parse_to_one_canonical_choice() {
+        for (value, canonical) in [("fp8", "fp8"), ("fp8:bf16", "fp8"), ("bf16:bf16", "bf16"), ("fp8:i8", "fp8:i8")] {
+            assert_eq!(value.parse::<MlaKvFormat>().unwrap().to_string(), canonical, "{value}");
+        }
+        assert_eq!("fp8:bf16".parse::<MlaKvFormat>(), Ok(MlaKvFormat::content(KvPrecision::Fp8)));
+        assert_eq!("fp8:bf16".parse::<MlaKvLayout>(), Ok(MlaKvLayout::Fp8));
+        for (value, canonical) in [("i8", "i8"), ("i8:i8", "i8"), ("fp8:fp8", "fp8"), ("i8:i4", "i8:i4")] {
+            assert_eq!(value.parse::<GqaKvFormat>().unwrap().to_string(), canonical, "{value}");
+        }
+        assert_eq!("bf16:bf16".parse::<GqaRowKvLayout>(), Ok(GqaRowKvLayout::Bf16));
+        assert_eq!("fp8:fp8".parse::<GqaPlaneKvLayout>(), Ok(GqaPlaneKvLayout::Fp8));
+        for (flag, value, canonical) in [("mla-kv-cache", "fp8:bf16", "fp8"), ("gqa-kv-cache", "bf16:bf16", "bf16"),
+            ("swa-kv-cache", "i8", "i8"), ("draft-kv-cache", "fp8", "fp8")] {
+            assert_eq!(canonical_kv_value(flag, value).as_deref(), Some(canonical), "{flag}={value}");
+        }
+        assert_eq!(canonical_kv_value("pool-tokens", "0"), None);
+        assert_eq!(canonical_kv_value("swa-kv-cache", "fp8:fp8"), None);
+    }
+
+    #[test]
+    fn malformed_values_and_single_keys_refuse_composites() {
+        for value in ["int8", "fp16", "", "fp8:", ":fp8", "fp8:bf16:bf16"] {
+            assert!(value.parse::<MlaKvFormat>().is_err(), "{value}");
+            assert!(value.parse::<GqaKvFormat>().is_err(), "{value}");
+        }
+        assert!(matches!("fp8:fp8".parse::<KvPrecision>(), Err(KvFormatError::Single(_))));
+        assert!(matches!(parse_single_kv::<GqaPlaneKvLayout>("bf16:bf16"), Err(KvFormatError::Single(_))));
+        assert_eq!(parse_single_kv::<GqaPlaneKvLayout>("bf16"), Ok(GqaPlaneKvLayout::Bf16));
+        assert_eq!(parse_single_kv::<MimoKvLayout>("i8"), Ok(MimoKvLayout::I8));
+    }
+
+    #[test]
+    fn nope_records_refuse_a_rope_component() {
+        assert_eq!("fp8:bf16".parse::<MlaKvFormat>().unwrap().nope(), Ok(MlaKvFormat::content(KvPrecision::Fp8)));
+        for value in ["fp8:i8", "bf16:fp8", "fp8:i4"] {
+            let error = value.parse::<MlaKvFormat>().unwrap().nope().unwrap_err();
+            assert!(matches!(error, KvFormatError::NoRope(..)), "{value}");
+            assert!(error.to_string().contains("NoPE"), "{error}");
+        }
     }
 
     #[test]
@@ -602,10 +734,17 @@ mod tests {
 
     #[test]
     fn choices_without_a_layout_fail_closed() {
-        assert!(matches!("int8".parse::<MlaKvLayout>(), Err(KvFormatError::Unsupported { cache: "MLA", .. })));
-        assert!(matches!("int8".parse::<GqaPlaneKvLayout>(), Err(KvFormatError::Unsupported { .. })));
-        assert!(matches!("int8".parse::<GqaRowKvLayout>(), Err(KvFormatError::Unsupported { .. })));
-        assert!(matches!("i8".parse::<MimoKvLayout>(), Err(KvFormatError::Unknown(_))));
+        // i8 and i4 are launch spellings with no layout outside MiMo's i8 yet.
+        for value in ["i8", "i4", "fp8:i8", "i8:bf16"] {
+            assert!(matches!(value.parse::<MlaKvLayout>(), Err(KvFormatError::Unsupported { cache: "MLA", .. })), "{value}");
+        }
+        for value in ["i8", "i4", "i8:i4", "fp8:bf16"] {
+            assert!(matches!(value.parse::<GqaPlaneKvLayout>(), Err(KvFormatError::Unsupported { .. })), "{value}");
+            assert!(matches!(value.parse::<GqaRowKvLayout>(), Err(KvFormatError::Unsupported { .. })), "{value}");
+        }
+        for value in ["i4", "i8:i4", "i8:bf16"] {
+            assert!(matches!(value.parse::<MimoKvLayout>(), Err(KvFormatError::Unsupported { .. })), "{value}");
+        }
         let split = GqaKvFormat { k: KvPrecision::Fp8, v: KvPrecision::Bf16 };
         assert_eq!(split.to_string(), "fp8:bf16");
         for result in [GqaPlaneKvLayout::resolve(split).map(|_| ()), GqaRowKvLayout::resolve(split).map(|_| ()),
@@ -614,11 +753,13 @@ mod tests {
         }
         let rope = MlaKvFormat { content: KvPrecision::Fp8, rope: KvPrecision::Fp8 };
         assert!(MlaKvLayout::resolve(rope).is_err());
-        let set = KvFormatSet { main: Some(KvPrecision::Int8), swa: Some(KvPrecision::Fp8), draft: Some(KvPrecision::Int8) };
+        let set = KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::I8)),
+            gqa: Some(GqaKvFormat::uniform(KvPrecision::I8)), swa: Some(KvPrecision::Fp8), draft: None };
         assert!(set.mla(MlaKvLayout::Fp8).is_err());
         assert!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
-        assert!(set.draft(GqaPlaneKvLayout::Fp8).is_err());
-        assert_eq!(set.mimo_swa(MimoKvLayout::Int8), Ok(MimoKvLayout::Fp8));
+        assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err());
+        assert_eq!(set.mimo_full(MimoKvLayout::Bf16), Ok(MimoKvLayout::I8));
+        assert_eq!(set.mimo_swa(MimoKvLayout::I8), Ok(MimoKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Bf16));
     }
 }

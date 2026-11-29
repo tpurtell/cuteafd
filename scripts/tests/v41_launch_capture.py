@@ -304,7 +304,7 @@ def append_config(config: Path, lines: str) -> Path:
 
     The launcher exits 2 when a line names a key that family never reads
     (`unused configuration key`). `capture` raises RuntimeError with that stderr.
-    V4.1 has no KV-precision choice, so `KV_CACHE` is one of those keys.
+    V4.1 has no KV-precision choice, so every KV cache key (`MLA_KV_CACHE`, ...) is one.
     """
     text = config.read_text()
     if text and not text.endswith("\n"):

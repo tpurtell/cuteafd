@@ -27,13 +27,14 @@ pub(crate) struct ServeArgs {
     pub device: i32,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    #[arg(long = "kv-cache", default_value = "fp8")]
+    /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_format: GqaRowKvLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,
     #[arg(long)]
     pub draft: Option<PathBuf>,
-    #[arg(long, default_value = "fp8")]
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
@@ -302,7 +303,7 @@ mod tests {
             "gpu",
             "--token-select",
             "device",
-            "--kv-cache",
+            "--gqa-kv-cache",
             "fp8",
             "--dspark",
             "true",

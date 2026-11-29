@@ -23,8 +23,8 @@ use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    /// KV cache storage format (matches serving default `fp8`).
-    #[arg(long, default_value = "fp8")]
+    /// `MLA_KV_CACHE`: KV cache storage format (matches serving default `fp8`).
+    #[arg(long = "mla-kv-cache", default_value = "fp8")]
     pub(crate) kv_cache: MlaKvLayout,
     /// Checkpoint snapshot directory (e.g. Hy4-flash-EXL3-K4-MC).
     #[arg(long)]

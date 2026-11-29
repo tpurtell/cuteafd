@@ -439,10 +439,12 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default == "0"
                 assert lever["families"] == ["Kimi K3"]
                 assert 'draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"' in (ROOT / "scripts/launch/run-family.sh").read_text()
-            elif key == "KV_CACHE":
+            elif key in ("GQA_KV_CACHE", "SWA_KV_CACHE"):
+                # Muse FP8 stores full and sliding layers alike: both keys name it.
                 assert lever["families"] == ["Muse"]
                 assert default == "family default"
-                assert 'muse_kv_cache="$(get KV_CACHE bf16)"' in (ROOT / "scripts/launch/run-family.sh").read_text()
+                assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
+                assert kv_caches("muse_spark")[key] == ["bf16", "fp8"]
             elif key == "ATTENTION_PRECISION":
                 assert default == "bf16"
                 assert "`ATTENTION_PRECISION=fp8`" in lever["enable"]
@@ -514,32 +516,132 @@ def test_qwen_pool_first_onboarding_documents_whole_and_hybrid_tp2():
     assert "`--rtx-expert-layers` does not require `--split-device`" in text
 
 
-def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
-    for _, header, rows in tables(DOC.read_text().splitlines()):
-        if header == ["Value", *COLUMNS] and any(label(row[0]) == "bf16" for row in rows):
-            precision = {label(row[0]): dict(zip(COLUMNS, row[1:])) for row in rows}
-            assert precision["bf16"]["Muse"] == "✓ (default)"
-            assert precision["fp8"]["Muse"] == "✓ (opt-in)"
-            break
-    else:
-        raise AssertionError("missing KV precision table")
-    assert "KV_CACHE" in family_keys("muse_spark")
-    assert "DRAFT_KV_CACHE" in family_keys("muse_spark")
-    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert 'family_args+=(--kv-cache "$muse_kv_cache")' in launcher
-    assert 'plan_draft_args+=(--kv-cache "$muse_kv_cache")' in launcher
-    assert 'muse_draft_kv="$(get DRAFT_KV_CACHE fp8)"' in launcher
+KV_KEYS = ("MLA_KV_CACHE", "GQA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE")
 
+
+def parse_kv_caches() -> dict[str, dict[str, str]]:
+    """The KV cache keys table: key -> family column -> cell."""
+    for section, header, rows in tables(DOC.read_text().splitlines()):
+        if section == "Family support: option values" and header == ["Key", *COLUMNS] \
+                and {label(row[0]) for row in rows} == set(KV_KEYS):
+            return {label(row[0]): dict(zip(COLUMNS, row[1:])) for row in rows}
+    raise AssertionError("docs/options.md has no KV cache keys table")
+
+
+KV_CACHES = parse_kv_caches()
+
+
+def kv_caches(family: str, checkpoint_family: str = "") -> dict[str, list[str]]:
+    """The launcher's registry: key -> [default, *other values]."""
+    result = subprocess.run(
+        ["bash", "-c", BASH_PRELUDE + 'family_kv_caches "$1" "${2:-$1}"', "_", family, checkpoint_family],
+        cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return {line.split()[0]: line.split()[1:] for line in result.stdout.splitlines()}
+
+
+def swa_follows(family: str) -> str:
+    result = subprocess.run(["bash", "-c", BASH_PRELUDE + 'family_kv_swa_follows "$1"', "_", family],
+                            cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+@pytest.mark.parametrize("column", COLUMNS)
+def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
+    family = FAMILIES[column]
+    registry = kv_caches(family)
+    for key in KV_KEYS:
+        cell = KV_CACHES[key][column]
+        # GLM 5.3 / ML4 share a column; the ML4 note follows the GLM 5.3 values.
+        main, _, note = cell.partition("; ML4: ")
+        assert (main == "✗") == (key not in registry), (column, key, cell)
+        assert MATRIX[key][column] == (key in registry), (column, key)
+        if key not in registry:
+            continue
+        follows = re.match(r"= `([A-Z_]+)`: ", main)
+        assert (follows.group(1) if follows else "") == (swa_follows(family) if key == "SWA_KV_CACHE" else ""), cell
+        values = [value for value in re.findall(r"`([^`]+)`", main) if not value.isupper()]
+        assert values == registry[key], (column, key, values, registry[key])
+        assert ("(fixed" in main) == (len(values) == 1), cell
+        if note:
+            assert [value for value in re.findall(r"`([^`]+)`", note)] == kv_caches(family, "mistral_large4")[key]
+
+
+@pytest.mark.parametrize("column", [column for column in COLUMNS if FAMILIES[column] != "deepseek_v41"])
+def test_kv_cache_values_match_launcher_acceptance(column: str):
+    """Drive the launcher's value check with every precision spelling for every key."""
+    family = FAMILIES[column]
+    registry = kv_caches(family)
+    script = r"""
+family="$1"; checkpoint_family="$1"
+declare -A cfg=()
+get() { printf '%s' "${cfg[$1]:-${2:-}}"; }
+while read -r key value; do
+  cfg=([$key]="$value")
+  if output=$( ( release_kv_cache selected "$key"; printf '%s' "$selected" ) 2>&1 ); then
+    printf 'accept %s %s %s\n' "$key" "$value" "$output"
+  else
+    printf 'refuse %s %s\n' "$key" "$value"
+  fi
+done
+"""
+    spellings = ["bf16", "fp8", "i8", "i4", "int8", "bf16:bf16", "fp8:fp8", "i8:i8", "fp8:bf16", "i8:i4", "fp8:i8"]
+    cases = "".join(f"{key} {value}\n" for key in registry for value in spellings)
+    result = subprocess.run(["bash", "-c", BASH_PRELUDE + script, "_", family], cwd=ROOT,
+                            input=cases, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    for line in result.stdout.splitlines():
+        verdict, key, value, *canonical = line.split()
+        first, _, second = value.partition(":")
+        if key == "MLA_KV_CACHE":
+            # A bare MLA value keeps the BF16 RoPE key; `content:bf16` is the same choice.
+            expected = first if second in ("", "bf16") else None
+        elif key == "GQA_KV_CACHE":
+            # A bare GQA value names both halves; `x:x` is the same choice.
+            expected = first if second in ("", first) else None
+        else:
+            expected = None if second else first
+        accepted = expected in registry[key]
+        assert verdict == ("accept" if accepted else "refuse"), (family, line)
+        if accepted:
+            assert canonical == [expected], (family, line)
+
+
+@pytest.mark.parametrize("family,key", [("glm5", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"),
+    ("hy4", "SWA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE")])
+def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(family: str, key: str):
+    keys = ", ".join(kv_caches(family)) or "none"
+    result = run_bash(f"declare -A cfg_file=([{key}]=1); release_reject_kv_kinds {family}")
+    assert result.returncode == 2
+    assert f"{key} does not apply to {family}" in result.stderr
+    assert f"(its KV cache keys: {keys})" in result.stderr
+
+
+def test_removed_kv_cache_spellings_are_unknown():
+    for key in ("KV_CACHE", "MIMO_KV_CACHE"):
+        assert run_bash(f"release_known_key {key}").returncode != 0, key
+    assert "KV_CACHE" not in UNION and "int8" not in (ROOT / "scripts/lib/family-keys.sh").read_text()
+
+
+def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
+    assert KV_CACHES["GQA_KV_CACHE"]["Muse"] == "`bf16` (default), `fp8` (opt-in)"
+    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8"], "SWA_KV_CACHE": ["bf16", "fp8"],
+                                       "DRAFT_KV_CACHE": ["fp8", "bf16"]}
+    assert swa_follows("muse_spark") == "GQA_KV_CACHE"
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
+    assert 'plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
 
 
 def test_inkling_global_kv_precision_defaults_fp8_and_accepts_bf16():
+    for family in ("inkling2", "inkling2_mini"):
+        assert kv_caches(family) == {"GQA_KV_CACHE": ["fp8", "bf16"], "SWA_KV_CACHE": ["bf16"],
+                                     "DRAFT_KV_CACHE": ["fp8", "bf16"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert "KV_CACHE" in family_keys("inkling2")
-    assert "KV_CACHE" in family_keys("inkling2_mini")
-    assert 'inkling_kv="$(get KV_CACHE fp8)"' in launcher
-    assert 'family_args+=(--kv-cache "$inkling_kv")' in launcher
-    assert 'plan_draft_args+=(--kv-cache "$inkling_kv")' in launcher
-    assert "2,112 bytes per global layer" in DOC.read_text()
+    assert 'family_args+=(--gqa-kv-cache "$inkling_kv")' in launcher
+    assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher
+
 
 def test_mc_mtp_docs_distinguish_original_core_from_unchanged_experts():
     text = DOC.read_text()

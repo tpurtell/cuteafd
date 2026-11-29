@@ -484,7 +484,7 @@
         "CORE_VIEW": "original",
         "SPECULATOR": "off",
         "POOL_TOKENS": "auto",
-        "KV_CACHE": "fp8",
+        "MLA_KV_CACHE": "fp8",
         "CONCURRENCY": "16",
         "RTX_GPUS": "2",
         "COORDINATOR_GPUS": "0,1",

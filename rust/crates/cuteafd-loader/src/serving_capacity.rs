@@ -1362,8 +1362,8 @@ mod tests {
     fn mimo_pro_records_partition_heads_while_rings_and_marks_keep_the_exact_window() {
         let cfg = full_mimo(mimo_pro_config(), 10, 60);
         for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
-            (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
+            (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
             let one = mimo_cache_geometry(&cfg, 70, 1, kv, 0).unwrap();
             let split = mimo_cache_geometry(&cfg, 70, 2, kv, 0).unwrap();
             assert_eq!(one.ranks[0].persistent_unit_bytes / 64, 28800);
@@ -1393,8 +1393,8 @@ mod tests {
     fn mimo_flash_and_native_mtp_keep_lead_rank_only_history_costs() {
         let cfg = full_mimo(mimo_flash_config(), 9, 39);
         for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
-            (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
+            (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
             let plain = mimo_cache_geometry(&cfg, 48, 2, kv, 0).unwrap();
             let mtp = mimo_cache_geometry(&cfg, 48, 2, kv, 3).unwrap();
             assert_eq!(
@@ -1430,8 +1430,8 @@ mod tests {
             let cfg = full_mimo(config, 2, 3);
             let mut identities = std::collections::HashSet::new();
             for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
-                (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
-                let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
+                (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
+                let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
                 assert!(identities.insert(kv.prefix_identity(&cfg, 1, None, None)));
                 for ranks in [1, 2] {
                     let target = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 0).unwrap();

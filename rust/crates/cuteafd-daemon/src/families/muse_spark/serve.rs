@@ -60,11 +60,12 @@ pub(crate) struct ServeArgs {
     /// Fixed draft depth; absent lets the shared policy choose up to the drafter's block.
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
-    /// Target KV storage. FP8 remains opt-in until quality qualification.
-    #[arg(long, default_value = "bf16")]
+    /// `GQA_KV_CACHE`: target KV storage, full and sliding-window layers alike today
+    /// (`SWA_KV_CACHE` must match). FP8 remains opt-in until quality qualification.
+    #[arg(long = "gqa-kv-cache", default_value = "bf16")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
-    /// The drafter's ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8")]
+    /// `DRAFT_KV_CACHE`: the drafter's ring storage (independent of weight precision).
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Prefill unit rows, at most 4096; unset follows the shared wave policy.
     #[arg(long)] pub prefill_rows: Option<usize>,
@@ -177,10 +178,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     let decode_rows = args.resolved_decode_rows()?;
     cuteafd_bench::context::set_family(cfg.family_id());
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
-    cuteafd_bench::context::set_resolved("kv-cache", match args.kv_cache {
-        cuteafd_core::GqaRowKvLayout::Bf16 => "bf16",
-        cuteafd_core::GqaRowKvLayout::Fp8 => "fp8",
-    });
+    cuteafd_bench::context::set_resolved("gqa-kv-cache", args.kv_cache.label());
     crate::cli::publish_core_view(&view);
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     let device_ids = args.devices();
@@ -662,13 +660,15 @@ mod tests {
         use cuteafd_core::GqaRowKvLayout;
         use cuteafd_core::GqaPlaneKvLayout;
         assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16);
-        let selected = args(&["--kv-cache", "fp8"])?;
+        let selected = args(&["--gqa-kv-cache", "fp8"])?;
         assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
         assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Fp8);
-        let selected = args(&["--kv-cache", "fp8", "--draft-kv-cache", "bf16"])?;
+        let selected = args(&["--gqa-kv-cache", "fp8:fp8", "--draft-kv-cache", "bf16"])?;
         assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
         assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Bf16);
-        assert!(args(&["--kv-cache", "int8"]).is_err());
+        for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
+        for value in ["i8", "i4", "bf16:bf16"] { assert!(args(&["--draft-kv-cache", value]).is_err(), "{value}"); }
+        assert!(args(&["--kv-cache", "fp8"]).is_err());
         Ok(())
     }
 

@@ -302,6 +302,8 @@ fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
             }
         }
         let name = arg.get_long().map(str::to_string).unwrap_or_else(|| id.replace('_', "-"));
+        // KV cache options record their canonical spelling (`fp8:bf16` is `fp8`, `i8:i8` is `i8`).
+        let value = value.map(|value| cuteafd_core::canonical_kv_value(&name, &value).unwrap_or(value));
         if name == "snapshot" {
             snapshot = value.as_ref().map(PathBuf::from);
         }
@@ -429,6 +431,23 @@ mod tests {
         let bench = BenchArgs::from_arg_matches(parsed.subcommand().unwrap().1).unwrap();
         assert_eq!(bench.run.panel_config[0].0, "decode_content");
         assert_eq!(bench.run.panel_config[0].1["seed"], 42);
+    }
+
+    #[test]
+    fn kv_cache_settings_record_the_canonical_spelling() {
+        let value = |argv: &[&str], name: &str| {
+            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+            let context = serve_context(&matches, None).unwrap().unwrap();
+            context.settings.iter().find(|s| s.name == name).and_then(|s| s.value.clone())
+        };
+        let kimi = ["cuteafd", "serve-kimi", "--snapshot", "/s", "--native-lib", "/l", "--mla-kv-cache", "fp8:bf16",
+            "--draft-kv-cache", "bf16"];
+        assert_eq!(value(&kimi, "mla-kv-cache").as_deref(), Some("fp8"));
+        assert_eq!(value(&kimi, "draft-kv-cache").as_deref(), Some("bf16"));
+        let mimo = ["cuteafd", "serve-mimo", "--snapshot", "/s", "--native-lib", "/l", "--gqa-kv-cache", "i8:i8",
+            "--swa-kv-cache", "fp8"];
+        assert_eq!(value(&mimo, "gqa-kv-cache").as_deref(), Some("i8"));
+        assert_eq!(value(&mimo, "swa-kv-cache").as_deref(), Some("fp8"));
     }
 
     #[test]

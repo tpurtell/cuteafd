@@ -24,7 +24,7 @@ const SOURCE: [(&str, &str); 3] = [
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    #[arg(long, default_value = "fp8")] kv_cache: cuteafd_core::MlaKvLayout,
+    #[arg(long = "mla-kv-cache", default_value = "fp8")] kv_cache: cuteafd_core::MlaKvLayout,
     /// Prefill unit rows for scoring chunks; unset uses the shared serving policy.
     #[arg(long)] prefill_rows: Option<usize>,
     /// Prefill units in flight while scoring; unset uses the shared serving policy.
@@ -1330,7 +1330,7 @@ mod tests {
             args.into_iter().chain(["--device", "0", "--split-device", "1"]))?.command else { panic!("Kimi command"); };
         assert_eq!((pair.device, pair.split_device), (0, Some(1)));
         let crate::cli::Commands::KimiGolden(bf16) = crate::cli::Cli::try_parse_from(
-            args.into_iter().chain(["--kv-cache", "bf16"]))?.command else { panic!("Kimi command"); };
+            args.into_iter().chain(["--mla-kv-cache", "bf16"]))?.command else { panic!("Kimi command"); };
         assert_eq!(bf16.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
         assert_eq!(parsed.reference_state.as_deref(), Some(Path::new("/state")));
         for flag in ["--last-layer", "--reference-state"] {

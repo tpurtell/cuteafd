@@ -1124,7 +1124,7 @@ mod tests {
                     "--native-lib", "/nonexistent/lib.so", "--max-context-tokens", &context.to_string(),
                     "--slots", &concurrency.to_string(), "--prefill-rows", &prefill_rows,
                     "--prefill-waves", "1",
-                    "--pool-tokens", &pool.unwrap_or(0).to_string(), "--kv-cache", &kv_format.to_string()])?.engine;
+                    "--pool-tokens", &pool.unwrap_or(0).to_string(), "--gqa-kv-cache", &kv_format.to_string()])?.engine;
                 args.planner_prefix_bytes = Some(0);
                 let inputs = super::inputs(&args, &cfg, cfg.layers, false, None, None, 0)?;
                 let arenas = cuteafd_loader::families::qwen4::weight_layout::coordinator_arenas(&checkpoint,

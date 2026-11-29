@@ -48,7 +48,9 @@ pub(crate) struct ServeArgs {
     pub peers: Vec<SocketAddr>,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    #[arg(long = "kv-cache", default_value = "fp8")]
+    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16). Sliding-window (SWA)
+    /// layers store the same latent today (`SWA_KV_CACHE` must match).
+    #[arg(long = "mla-kv-cache", default_value = "fp8")]
     pub kv_format: MlaKvLayout,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,

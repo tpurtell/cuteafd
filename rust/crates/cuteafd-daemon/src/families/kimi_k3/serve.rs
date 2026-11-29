@@ -15,7 +15,8 @@ pub(crate) struct ServeArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// Target and drafter share the exact selected MLA record.
-    #[arg(long, default_value = "fp8")] pub kv_cache: cuteafd_core::MlaKvLayout,
+    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16).
+    #[arg(long = "mla-kv-cache", default_value = "fp8")] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
@@ -47,7 +48,7 @@ pub(crate) struct ServeArgs {
     /// Opt in to a checkpoint-native MLA DFlash2 or GQA block dSpark drafter.
     #[arg(long)] pub draft: Option<PathBuf>,
     /// Independent windowed block-drafter KV record format.
-    #[arg(long,default_value="fp8")] pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    #[arg(long,default_value="fp8",value_parser=cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)] pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub draft_fp8: bool,
     /// Split the native draft cache and attention over both physical GPUs.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub tp2_dflash: bool,
@@ -409,7 +410,7 @@ mod tests {
             assert!(args(&argv)?.validate().is_err());
         }
         assert!(args(&["--prefill-lanes", "3"]).is_err(), "removed alias stays removed");
-        assert!(args(&["--kv-cache", "int4"]).is_err(), "Kimi MLA supports only BF16/FP8 records");
+        assert!(args(&["--mla-kv-cache", "i4"]).is_err(), "Kimi MLA supports only BF16/FP8 records");
         Ok(())
     }
 
@@ -424,9 +425,14 @@ mod tests {
         assert_eq!(args(&["--peers", peers, "--max-context-tokens", "524288"])?.max_context, Some(524_288));
         assert_eq!(defaults.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().mla_kv, defaults.kv_cache);
-        assert_eq!(args(&["--peers", peers, "--kv-cache", "bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
-        assert_eq!(args(&["--peers", peers, "--kv-cache", "fp8"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
-        assert!(args(&["--peers", peers, "--kv-cache", "int8"]).is_err());
+        assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
+        assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "fp8"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
+        assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "fp8:bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
+        for value in ["int8", "i8", "i4", "fp8:i8", "fp8:fp8"] {
+            assert!(args(&["--peers", peers, "--mla-kv-cache", value]).is_err(), "{value}");
+        }
+        assert!(args(&["--peers", peers, "--draft-kv-cache", "fp8:fp8"]).is_err());
+        assert!(args(&["--peers", peers, "--kv-cache", "fp8"]).is_err());
         assert_eq!(defaults.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto);
         assert_eq!(defaults.max_sequences, 16);
         assert!(args(&["--peers", peers, "--native-k6"]).is_err());

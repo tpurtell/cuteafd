@@ -28,10 +28,12 @@ placeholder Spark hosts and addresses): V2.6 Flash MOPD [min](../../examples/con
 
 - Attention: GQA full attention on some layers, 128-token sliding-window
   GQA with a learned per-layer sink bias on the rest; sinks are taken on SWA
-  layers only. NeoX RoPE on a partial head width; int8 full-attention KV
-  (FP32 scale per 32 dims) in paged pools, BF16 SWA rings. The launcher key
-  is `KV_CACHE=int8|bf16`. Unset omits `--kv-cache`, so the daemon default
-  (int8) applies. `cuteafd plan` does not take this flag.
+  layers only. NeoX RoPE on a partial head width; i8 full-attention KV
+  (FP32 scale per 32 dims) in paged pools and i8 SWA rings by default. The
+  launcher keys are `GQA_KV_CACHE=i8|bf16` (full attention; unset omits
+  `--gqa-kv-cache`, so the daemon default i8 applies) and
+  `SWA_KV_CACHE=i8|bf16|fp8` (sliding and native-MTP rings). `cuteafd plan`
+  takes the same `--gqa-kv-cache` and `--swa-kv-cache` flags.
 - No shared expert; sigmoid noaux_tc router. Flash MOPD uses BF16 router
   weights and an FP32 `e_score_correction_bias` (legacy Flash's router
   program uses FP32 hi/lo operands).
@@ -71,7 +73,7 @@ combined target head/O conversion. Explicit `MIMO_FP8_HEAD`/`MIMO_FP8_O_PROJ`
 remain overrides, not newly qualified target defaults.
 
 Conditions: 325 W RTX PRO 6000, rail A (live raptor 400 Gb/s and Spark ports
-200 Gb/s), expert FP8 input, int8 full KV/BF16 SWA, graphs off, 16K context,
+200 Gb/s), expert FP8 input, i8 full KV/BF16 SWA, graphs off, 16K context,
 32K-token pool, prefill rows4096, four concurrent sequences. One warm launch
 per arm, three interleaved C1/C4 all-code SSE waves (512-output limit), median
 emitted tok/s; content, reasoning and tool deltas establish timing, not usage

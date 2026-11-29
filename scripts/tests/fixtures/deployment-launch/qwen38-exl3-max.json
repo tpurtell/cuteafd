@@ -104,7 +104,7 @@
       "20",
       "--host-cache-bytes",
       "auto",
-      "--kv-cache",
+      "--gqa-kv-cache",
       "fp8",
       "--pool-tokens",
       "0",

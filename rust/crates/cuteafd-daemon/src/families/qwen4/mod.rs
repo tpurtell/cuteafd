@@ -60,8 +60,8 @@ pub(crate) struct EngineArgs {
     /// Tokens the K/V record pools hold across sequences (0: planner admission).
     #[arg(long, default_value_t = 32_768)]
     pub pool_tokens: usize,
-    /// Full-attention KV records (BF16 index keys in either format).
-    #[arg(long = "kv-cache", default_value_t = cuteafd_core::GqaRowKvLayout::Fp8)]
+    /// `GQA_KV_CACHE`: full-attention KV records (BF16 index keys in either format).
+    #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_core::GqaRowKvLayout::Fp8)]
     pub kv_format: cuteafd_core::GqaRowKvLayout,
     /// Concrete serving prefix arena reservation; filled before engine loading.
     #[arg(skip)]
@@ -525,16 +525,18 @@ mod weight_representation_tests {
     fn kv_cache_defaults_to_fp8_and_keeps_explicit_bf16() {
         use cuteafd_core::GqaRowKvLayout;
         assert_eq!(args(&[]).unwrap().kv_format, GqaRowKvLayout::Fp8);
-        assert_eq!(args(&["--kv-cache", "bf16"]).unwrap().kv_format, GqaRowKvLayout::Bf16);
-        assert_eq!(args(&["--kv-cache", "fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
-        assert!(args(&["--kv-cache", "int8"]).is_err());
+        assert_eq!(args(&["--gqa-kv-cache", "bf16"]).unwrap().kv_format, GqaRowKvLayout::Bf16);
+        assert_eq!(args(&["--gqa-kv-cache", "fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
+        assert_eq!(args(&["--gqa-kv-cache", "fp8:fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
+        for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
+        assert!(args(&["--kv-cache", "bf16"]).is_err());
         assert!(args(&["--kv-format", "bf16"]).is_err());
     }
 
     #[test]
     fn required_fp8_producer_uses_selected_kv_format() {
         for format in ["bf16", "fp8"] {
-            let parsed = args(&["--fp8-decode", "true", "--kv-cache", format]).unwrap();
+            let parsed = args(&["--fp8-decode", "true", "--gqa-kv-cache", format]).unwrap();
             let suffix = if format == "fp8" { "_kv_fp8" } else { "" };
             for (decode_rows, decode_cap) in [(64usize, "m64"), (128, "m128")] {
                 let required = required_fp8_programs(&parsed, decode_rows);

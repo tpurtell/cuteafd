@@ -350,7 +350,7 @@ impl Default for LayoutOptions {
             mimo_prefix_draft: false,
             mimo_rings: 0,
             mimo_swa_kv: crate::families::mimo_v2::MimoKvFormats::default().sliding,
-            mimo_full_kv: cuteafd_core::MimoKvLayout::Int8,
+            mimo_full_kv: cuteafd_core::MimoKvLayout::I8,
             mimo_expert_input: Default::default(),
             draft_sequences: None,
             tp2_dspark_experts: false,

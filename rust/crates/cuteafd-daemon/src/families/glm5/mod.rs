@@ -45,8 +45,8 @@ pub(crate) struct EngineArgs {
     pub expert_usage: bool,
     #[arg(skip)]
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
-    /// Shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8")]
+    /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]

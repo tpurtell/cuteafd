@@ -299,7 +299,7 @@
         "MODEL_REVISION": "1455b31b0acc53f36df916864fb541d9f536b3f8",
         "CORE_VIEW": "original",
         "POOL_TOKENS": "auto",
-        "KV_CACHE": "fp8",
+        "MLA_KV_CACHE": "fp8",
         "CONCURRENCY": "16",
         "RTX_GPUS": "2",
         "COORDINATOR_GPUS": "0,1",
@@ -361,7 +361,7 @@
         "SPARK_5_HOST": "REPLACE-ME-spark-5",
         "SPARK_5_LANE_A": "192.0.2.6",
         "EXPERT_BACKEND": "spark",
-        "KV_CACHE": "fp8",
+        "MLA_KV_CACHE": "fp8",
         "CORE_VIEW": "k6-compact"
       }
     },

@@ -1,7 +1,7 @@
 //! Configuration, KV admission byte math and Spark rank-sum gates, from the
 //! published `config.json` (`fixtures/config.json`, sha256 890f1f22..., the
 //! digest `cuteafd-mc.json` pins for the original view at 09ff8d43).
-use cuteafd_core::{DsparkRingKvLayout, KvFormatSet, KvPrecision, MlaKvLayout};
+use cuteafd_core::{DsparkRingKvLayout, KvFormatSet, KvPrecision, MlaKvFormat, MlaKvLayout};
 
 use super::config::{Ernie55FlashConfig, LayerAttention};
 use super::fit::{spark_shard, LayerExperts, EXPERT_BLOCK, MAX_SPARKS};
@@ -51,14 +51,14 @@ fn config_refuses_what_the_runtime_cannot_run() {
 fn kv_formats_resolve_mla_and_refuse_a_bf16_drafter_ring() {
     assert_eq!(KvFormats::resolve(&KvFormatSet::default()), Ok(KvFormats::DEFAULT));
     assert_eq!(KvFormats::DEFAULT, KvFormats { mla: MlaKvLayout::Fp8, draft: DsparkRingKvLayout::Fp8 });
-    let bf16_mla = KvFormatSet { main: Some(KvPrecision::Bf16), ..Default::default() };
+    let bf16_mla = KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::Bf16)), ..Default::default() };
     assert_eq!(KvFormats::resolve(&bf16_mla).unwrap().mla, MlaKvLayout::Bf16);
     // v41_dspark_attention reads FP8 rings only.
     let bf16_draft = KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() };
     let error = KvFormats::resolve(&bf16_draft).unwrap_err().to_string();
     assert!(error.contains("dSpark ring") && error.contains("supported: fp8"), "{error}");
-    for set in [KvFormatSet { main: Some(KvPrecision::Int8), ..Default::default() },
-        KvFormatSet { draft: Some(KvPrecision::Int8), ..Default::default() }] {
+    for set in [KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::I8)), ..Default::default() },
+        KvFormatSet { draft: Some(KvPrecision::I8), ..Default::default() }] {
         assert!(KvFormats::resolve(&set).is_err());
     }
 }

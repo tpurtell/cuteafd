@@ -12,11 +12,11 @@
 //! KV state: full layers keep one record per token (keys then values of the 4
 //! KV heads) in a paged pool shared by sequences (64 rows per page); SWA layers
 //! keep a 256-slot ring per sequence (8 KV heads). Full-attention records are
-//! int8 by default (an FP32 scale `amax / 127` per 32 dims of each head's key and
-//! value: 1440 bytes on V2 Flash) or BF16 (`--kv-cache bf16`: 2560 bytes); the
-//! `full_*_kvint8` programs read and write the int8 layout, and int8 prefill widens
+//! i8 by default (an FP32 scale `amax / 127` per 32 dims of each head's key and
+//! value: 1440 bytes on V2 Flash) or BF16 (`GQA_KV_CACHE=bf16`: 2560 bytes); the
+//! `full_*_kvint8` programs read and write the i8 layout, and i8 prefill widens
 //! the sequence's records once into `kv_wide` (interim full-prefill route). SWA
-//! independently selects BF16, int8/group-32 or E4M3/group-64 records and reads
+//! (`SWA_KV_CACHE`) independently selects BF16, i8/group-32 or E4M3/group-64 records and reads
 //! compact bytes directly without a global BF16 shadow. An SWA
 //! step's records go to a step buffer first; the attention program reads
 //! in-step keys from it, older keys from the ring, and commits the step to the
@@ -3070,7 +3070,7 @@ impl<'a> MimoEngine<'a> {
                     ("positions", bindings.attention_positions), ("page_table", w.page_table.buffer.ptr)];
                 if tables.decode {
                     scalars.push(Scalar::I32(DECODE_SPLITS));
-                } else if (match self.kv_cache.full { MimoKvLayout::Int8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
+                } else if (match self.kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
                     // 8-bit prefill: the sequence's keys are widened once into `kv_wide`.
                     let keys = tables.positions.last().map_or(0, |&p| p + 1);
                     ensure!(keys as usize <= self.max_context, "prefill past max_context ({keys} keys)");

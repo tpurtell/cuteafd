@@ -79,7 +79,7 @@ def test_hy4_flash_launcher_composes_0spark_and_spark_argv(tmp_path: Path) -> No
     assert _flag(marked_serve, "--decode-rows") == _flag(marked_plan, "--decode-rows") == "32"
     assert (_flag(serve_max, "--device"), _flag(serve_max, "--split-device")) == ("0", "1")
     assert _flag(serve_max, "--core-view") == "original"
-    assert _flag(serve_max, "--kv-cache") == "fp8"
+    assert _flag(serve_max, "--mla-kv-cache") == "fp8"
     assert _flag(serve_max, "--rtx-expert-layers") == "auto"
     assert "--peers" not in shlex.split(serve_max)
     # 1x RTX + 4 Sparks k6-compact
@@ -123,7 +123,7 @@ def test_hy4_launcher_composes_1rtx_4spark_and_2rtx_6spark_argv(tmp_path: Path) 
     )
     serve_min = _line(res_min, "serve-hy4 --snapshot")
     assert _flag(serve_min, "--core-view") == "k8-compact"
-    assert _flag(serve_min, "--kv-cache") == "fp8"
+    assert _flag(serve_min, "--mla-kv-cache") == "fp8"
     assert _flag(serve_min, "--peers") == ",".join(f"10.0.0.{i + 1}:19441" for i in range(4))
     assert "--split-device" not in shlex.split(serve_min)
 
@@ -168,7 +168,7 @@ def test_hy4_standard_options_wire_through_launcher(tmp_path: Path, core_view: s
     four = "".join(f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=192.0.2.{i + 1}\n" for i in range(4))
     keys = (
         f"SPARK_COUNT=4\nRTX_GPUS=1\nEXPERT_BACKEND=spark\nCORE_VIEW={core_view}\n"
-        "POOL_TOKENS=auto\nHOST_CACHE_BYTES=auto\nKV_CACHE=fp8\n"
+        "POOL_TOKENS=auto\nHOST_CACHE_BYTES=auto\nMLA_KV_CACHE=fp8\n"
         "VISION=auto\nAUDIO=off\nVISION_REPLICAS=1\nMEDIA_CACHE_BYTES=256MiB\n"
         "DECODE_ROWS=64\nRTX_EXPERT_LAYERS=auto\nEXPERT_USAGE=on\n"
         f"PREFILL_PACKING=unrestricted\nGRAPH_PREWARM=on\nSPECULATION_TRACE={trace_path}\nL2_PREFETCH=auto\n"
@@ -183,7 +183,7 @@ def test_hy4_standard_options_wire_through_launcher(tmp_path: Path, core_view: s
     serve = _line(res, "serve-hy4 --snapshot")
     plan = _line(res, "cuteafd plan")
     assert _flag(serve, "--core-view") == core_view
-    assert _flag(serve, "--kv-cache") == "fp8"
+    assert _flag(serve, "--mla-kv-cache") == "fp8"
     assert _flag(serve, "--vision") == "rtx:0"
     assert _flag(serve, "--audio") == "off"
     assert _flag(serve, "--vision-replicas") == "1"
@@ -398,7 +398,10 @@ def test_inkling_bundled_drafter_matches_plan_and_serve(tmp_path: Path, cache: s
 
 
 @pytest.mark.parametrize("setting, message", [
-    ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE must be bf16 or fp8"),
+    ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE=fp16 is not a inkling2 KV cache format (supported: fp8, bf16)"),
+    ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: bf16)"),
+    ("GQA_KV_CACHE=i8", "GQA_KV_CACHE=i8 is not a inkling2 KV cache format (supported: fp8, bf16)"),
+    ("MLA_KV_CACHE=fp8", "MLA_KV_CACHE does not apply to inkling2"),
     ("SPECULATOR_FP8=on", "Inkling SPECULATOR_FP8 must be auto or off"),
     ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to inkling2"),
 ])
@@ -641,12 +644,13 @@ def test_kimi_tp2_dflash_refuses_invalid_selection(tmp_path: Path) -> None:
     assert "TP2_DFLASH must be on or off" in result.stderr
 
 
-@pytest.mark.parametrize("cache", [None, "bf16", "fp8"])
-def test_kimi_kv_format_reaches_both_plan_and_target_drafter(tmp_path: Path, cache) -> None:
-    result = _kimi(tmp_path, "" if cache is None else f"KV_CACHE={cache}\n")
-    expected = cache or "fp8"
-    assert _flag(_line(result, "serve-kimi --snapshot"), "--kv-cache") == expected
-    assert _flag(_line(result, "cuteafd plan"), "--kv-cache") == expected
+@pytest.mark.parametrize("cache,expected", [(None, "fp8"), ("bf16", "bf16"), ("fp8", "fp8"), ("fp8:bf16", "fp8")])
+def test_kimi_kv_format_reaches_both_plan_and_target_drafter(tmp_path: Path, cache, expected) -> None:
+    result = _kimi(tmp_path, "" if cache is None else f"MLA_KV_CACHE={cache}\n")
+    assert _flag(_line(result, "serve-kimi --snapshot"), "--mla-kv-cache") == expected
+    assert _flag(_line(result, "cuteafd plan"), "--mla-kv-cache") == expected
+    query = next(line for line in result.stderr.splitlines() if "--resolve-settings-only" in line)
+    assert _flag(query, "--mla-kv-cache") == expected
 
 
 def test_kimi_explicit_spark_budget_reaches_plan_and_workers(tmp_path: Path) -> None:
@@ -692,7 +696,11 @@ def test_kimi_forwards_admitted_vision_replicas_and_media_cache(tmp_path):
     ("RTX_EXPERT_LAYERS=max\n", "RTX_EXPERT_LAYERS must be auto, all or N"),
     ("RTX_EXPERT_LAYERS=50%\n", "RTX_EXPERT_LAYERS must be auto, all or N"),
     ("RTX_EXPERT_LAYERS=94\n", "RTX_EXPERT_LAYERS must be"),
-    ("KV_CACHE=int8\n", "KV_CACHE must be bf16 or fp8"),
+    ("MLA_KV_CACHE=i8\n", "MLA_KV_CACHE=i8 is not a kimi_k3 KV cache format (supported: fp8, bf16)"),
+    ("MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8 is not a kimi_k3 KV cache format"),
+    ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to kimi_k3"),
+    ("SWA_KV_CACHE=fp8\n", "SWA_KV_CACHE does not apply to kimi_k3"),
+    ("KV_CACHE=fp8\n", "unknown configuration key: KV_CACHE"),
     ("L2_PREFETCH=auto\n", "unused configuration key: L2_PREFETCH"),
 ])
 def test_kimi_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:
@@ -758,7 +766,7 @@ def test_kimi_example_config_is_the_max_card() -> None:
     assert "RTX_EXPERT_LAYERS" not in values
     assert (values["SPECULATOR"], values["AUDIO"], values["POOL_TOKENS"]) == ("off", "off", "auto")
     assert "VISION" not in values  # Inherits the shared Auto policy.
-    for absent in ("MAX_CONTEXT_TOKENS", "SPARK_MEMORY_CAP", "KV_CACHE", "CONCURRENCY"):
+    for absent in ("MAX_CONTEXT_TOKENS", "SPARK_MEMORY_CAP", "MLA_KV_CACHE", "CONCURRENCY"):
         assert absent not in values
     for rank in range(6):
         assert values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
@@ -774,7 +782,7 @@ def test_kimi_k6_example_config_serves_the_k6_core_with_its_own_1m_default() -> 
     assert (values["SPECULATOR"], values["SPECULATOR_MODEL_ID"]) == ("dflash2", "lightseekorg/kimi-k3-dflash2")
     assert (values["RTX_GPUS"], values["SPARK_COUNT"], values["POOL_TOKENS"]) == ("2", "6", "auto")
     # Unset: serve-kimi takes the full compiled 1M from the checkpoint's K6 core.
-    for absent in ("MAX_CONTEXT_TOKENS", "SPARK_MEMORY_CAP", "KV_CACHE", "CONCURRENCY", "RTX_EXPERT_LAYERS"):
+    for absent in ("MAX_CONTEXT_TOKENS", "SPARK_MEMORY_CAP", "MLA_KV_CACHE", "CONCURRENCY", "RTX_EXPERT_LAYERS"):
         assert absent not in values
     text = K6_EXAMPLE.read_text()
     assert not any(needle in text.lower() for needle in PRIVATE)
@@ -954,10 +962,13 @@ def test_step5_fixed_rtx_expert_layers_reach_serve(tmp_path: Path, value: str) -
 def test_step5_cache_format_matches_plan_and_serve(tmp_path: Path, model, gpus, sparks, value, expected) -> None:
     keys = f"SPARK_COUNT={sparks}\nRTX_GPUS={gpus}\n" + _hosts(sparks)
     if value is not None:
-        keys += f"KV_CACHE={value}\n"
+        # Sliding-window layers store the GQA format today: both keys name it.
+        keys += f"GQA_KV_CACHE={value}\nSWA_KV_CACHE={value}\n"
     result = _step5(tmp_path, keys, model=model)
-    assert _flag(_line(result, "cuteafd serve-step5 --snapshot"), "--kv-cache") == expected
-    assert _flag(_line(result, "cuteafd plan"), "--kv-cache") == expected
+    assert _flag(_line(result, "cuteafd serve-step5 --snapshot"), "--gqa-kv-cache") == expected
+    assert _flag(_line(result, "cuteafd plan"), "--gqa-kv-cache") == expected
+    # The plan checks the same pair; unset keeps the documented default and no flag.
+    assert _flag(_line(result, "cuteafd plan"), "--swa-kv-cache") == value
 
 
 @pytest.mark.parametrize("keys,diagnostic", [
@@ -967,7 +978,11 @@ def test_step5_cache_format_matches_plan_and_serve(tmp_path: Path, model, gpus, 
     ("SPECULATOR_MODEL_ID=x/y\n", "unused configuration key: SPECULATOR_MODEL_ID"),
     ("SPECULATOR_MODEL_REVISION=abc\n", "unused configuration key: SPECULATOR_MODEL_REVISION"),
     ("DRAFT_LENGTH=adaptive\n", "DRAFT_LENGTH must be a positive integer"),
-    ("KV_CACHE=int8\n", "KV_CACHE must be bf16 or fp8"),
+    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "GQA_KV_CACHE=i8 is not a step5 KV cache format (supported: fp8, bf16)"),
+    ("GQA_KV_CACHE=bf16\n", "step5 sliding-window layers store the GQA_KV_CACHE format today: "
+     "SWA_KV_CACHE=fp8 and GQA_KV_CACHE=bf16 must match"),
+    ("SWA_KV_CACHE=bf16\n", "SWA_KV_CACHE=bf16 and GQA_KV_CACHE=fp8 must match"),
+    ("DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to step5"),
 ])
 def test_step5_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:
     result = _step5(tmp_path, "SPARK_COUNT=6\nRTX_GPUS=2\n" + _hosts(6) + keys)
@@ -1124,7 +1139,7 @@ def test_muse_dispatches_to_serve_muse_with_its_own_defaults(tmp_path: Path) -> 
     assert _flag(serve, "--prefix-cache-entries") == "20"
     assert _flag(serve, "--vision") == _flag(serve, "--audio") == "off"
     assert _flag(serve, "--max-context-tokens") == "auto"
-    assert _flag(serve, "--kv-cache") == "bf16"
+    assert _flag(serve, "--gqa-kv-cache") == "bf16"
     for absent in ("--pool-tokens", "--draft", "--mtp",
                    "--prefill-packing", "--expert-partial-bf16-max-rows", "--spark-prefill-reply-format", "--spark-decode-reply-format"):
         assert absent not in serve.split(), absent
@@ -1139,12 +1154,15 @@ def test_muse_dispatches_to_serve_muse_with_its_own_defaults(tmp_path: Path) -> 
     assert lines[probe].endswith("serve-muse --help ")
 
 
-@pytest.mark.parametrize("selection,expected", [("", "bf16"), ("bf16", "bf16"), ("fp8", "fp8")])
+@pytest.mark.parametrize("selection,expected", [("", "bf16"), ("bf16", "bf16"), ("fp8", "fp8"), ("fp8:fp8", "fp8")])
 def test_muse_target_kv_reaches_plan_and_serve(tmp_path: Path, selection: str, expected: str) -> None:
-    keys = f"KV_CACHE={selection}\n" if selection else ""
+    # Full and sliding-window layers store one format today: both keys name it.
+    keys = f"GQA_KV_CACHE={selection}\nSWA_KV_CACHE={expected}\n" if selection else ""
     result = _muse(tmp_path, keys)
     serve, plan = _line(result, "serve-muse --snapshot"), _line(result, "cuteafd plan")
-    assert _flag(serve, "--kv-cache") == _flag(plan, "--kv-cache") == expected
+    assert _flag(serve, "--gqa-kv-cache") == _flag(plan, "--gqa-kv-cache") == expected
+    assert _flag(plan, "--swa-kv-cache") == (expected if selection else None)
+    assert "--swa-kv-cache" not in serve.split()
 
 
 def test_muse_plan_and_serve_share_graph_reserve_and_media_cache(tmp_path: Path) -> None:
@@ -1155,10 +1173,17 @@ def test_muse_plan_and_serve_share_graph_reserve_and_media_cache(tmp_path: Path)
     assert _flag(serve, "--media-cache-bytes") == _flag(plan, "--media-cache-bytes") == "2GiB"
 
 
-def test_muse_invalid_target_kv_is_refused_before_launch(tmp_path: Path) -> None:
-    result = _muse(tmp_path, "KV_CACHE=int8\n")
+@pytest.mark.parametrize("keys,diagnostic", [
+    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "GQA_KV_CACHE=i8 is not a muse_spark KV cache format (supported: bf16, fp8)"),
+    ("GQA_KV_CACHE=fp8:bf16\n", "GQA_KV_CACHE=fp8:bf16 is not a muse_spark KV cache format"),
+    ("GQA_KV_CACHE=fp8\n", "muse_spark sliding-window layers store the GQA_KV_CACHE format today: "
+     "SWA_KV_CACHE=bf16 and GQA_KV_CACHE=fp8 must match"),
+    ("KV_CACHE=fp8\n", "unknown configuration key: KV_CACHE"),
+])
+def test_muse_invalid_target_kv_is_refused_before_launch(tmp_path: Path, keys: str, diagnostic: str) -> None:
+    result = _muse(tmp_path, keys)
     assert result.returncode == 2
-    assert "KV_CACHE must be bf16 or fp8" in result.stderr
+    assert diagnostic in result.stderr
     assert "serve-muse --snapshot" not in result.stderr
 
 
@@ -1303,7 +1328,7 @@ def test_muse_forwards_supported_packing_modes(tmp_path: Path, mode: str) -> Non
     ("ATTENTION_PLACEMENT=layers\n", "Muse has no context/layers attention executor"),
     ("SPECULATOR=mtp\n", "SPECULATOR=mtp does not apply to muse_spark"),
     ("SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=RadixArk/Muse-Spark-Open-DFlash2\nDRAFT_KV_CACHE=fp16\n",
-     "DRAFT_KV_CACHE must be bf16 or fp8"),
+     "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16)"),
 ])
 def test_muse_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:
     if "SPECULATOR_MODEL_ID=" in keys:

@@ -395,7 +395,7 @@ fn absolute(run: &Run) -> bool {
 /// CUTEAFD_SPARK_PREFILL_REPLY_FORMAT selects the Spark expert reply's wire encoding.
 /// `fp8-prefill` changes activation precision over already-resident FP8 weights.
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
-    "fp8-decode", "mtp-fp8-head", "kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
+    "fp8-decode", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
     "spark-prefill-reply-format", "spark-decode-reply-format",
     "spark-prefill-reply-format-explicit", "spark-decode-reply-format-explicit",
@@ -1142,7 +1142,7 @@ mod tests {
         b.settings = serde_json::json!({"model": "checkpoint", "settings": [
             {"name": "concurrency", "value": "16"},
             {"name": "pool-tokens", "value": "0"},
-            {"name": "kv-cache", "value": "bf16"}]});
+            {"name": "gqa-kv-cache", "value": "bf16"}]});
         let mut a = b.clone();
         a.settings["settings"][2]["value"] = serde_json::json!("fp8");
         assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);

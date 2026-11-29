@@ -22,7 +22,8 @@ pub(crate) struct GoldenArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    #[arg(long = "kv-cache", default_value = "fp8")]
+    /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_format: GqaRowKvLayout,
     /// JSON array of token ids.
     #[arg(long)]
@@ -69,7 +70,7 @@ pub(crate) struct GoldenArgs {
     pub draft: Option<PathBuf>,
     #[arg(long, requires = "draft")]
     pub draft_oracle: Option<PathBuf>,
-    #[arg(long, default_value = "fp8")]
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)]
     pub prefix: PrefixArgs,

@@ -1508,7 +1508,7 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
         assert values["MODEL_REVISION"] == revision
         assert values["SPECULATOR"] == "off"
         assert values["POOL_TOKENS"] == "auto"
-        assert values["KV_CACHE"] == "fp8"
+        assert values["MLA_KV_CACHE"] == "fp8"
         assert len(entry["sparks"]) == 6
         assert len(entry["gpus"]) == int(values["RTX_GPUS"])
     unsupported = [entry for entry in comparisons["unsupported"] if entry.get("checkpoint") == model]

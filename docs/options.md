@@ -134,7 +134,7 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `QWEN_FP8_DECODE` | Qwen4 | `QWEN_FP8_DECODE=on` (unset = checkpoint BF16) | Holds the GDN/attention projections as one resident E4M3 copy; with `QWEN_FP8_HEAD=on`, 1× RTX code C1 222→247 tok/s, C4 441→489, 8K prefill 6100→6177 (2026-10-03). | Converts target projections to FP8 at load: golden KL 0.036→0.046, top-1 88.5%→86.7%; fails the KL gate, so opt-in only. |
 | `ATTENTION_PRECISION` | V4, GLM 5.3 / ML4, GLM Flash | `ATTENTION_PRECISION=fp8` (default `bf16`) | Faster, lower-quality attention tier, only where the family has a qualified path. Model-level speed is unmeasured for this shared key. Prior SM120 MG microbench (#2146, 2752 rows, synthetic medium-entropy keys): BF16 latency / FP8 is GLM 1.07x, GLM Flash 1.03x, Kimi h96 1.08x / h48 1.03x; these are MG-only, not the shipping GLM native prefill baseline. | The optional path can add QK/PV rounding independently of KV storage loss. Same microbench output RMS vs F32: FP8 3.53-3.98% vs BF16 0.21-0.23%; not a Standard model fidelity result. |
 | `CORE_VIEW` | GLM 5.3 / ML4, GLM Flash, Kimi K3, Step-5, Muse, Inkling, Hy4-flash, Hy4, MiniMax | `CORE_VIEW=k8-compact`, `k6-compact` or `fp8-compact` (unset = original) | Stored MC core or generic load-time block FP8 of exactly the original variant's `core_tensors`; BF16 index only. GLM Flash K4 MC, 2 RTX PRO 6000 / 0 Sparks, DFlash2, fixed 425/425 W (2026-11-12): FP8 vs original C1/C16/8K prefill 171.12/741.93/7837.57 to 196.74/772.56/7741.92 tok/s (+15.0%/+4.1%/-1.2%); pool 1628160 to 2097152. K6 is non-inferior on both measured Standard-v2 paths, with +22.8% C1 and -12.5% 8K prefill vs original. Muse K4 MC `fp8-compact` is measured below (+15.2% C1, C16 flat, -5.1% 8K prefill; larger pool). GLM/Step whole-core FP8, 2 RTX PRO 6000 + 6 Sparks, 425 W/card (2026-11-16): GLM C1/C16/8K 49.04/180.68/3392 to 53.52/191.81/3122 tok/s (+9.1%/+6.2%/-8.0%), onboarded layers 5 to 8; Step 59.87/216.73/2740 to 68.98/266.95/2562 (+15.2%/+23.2%/-6.5%), onboarded layers 13 to 19. Both keep the 2,097,152-token pool; one warmed launch per arm, strict lossless 10/10. Step FP8 replay matches all 106 saved original prompt hashes. No thermal slowdown; prefill power-cap windows differ. Requires v52e exports. Other checkpoints unmeasured. | K8/K6 and FP8 quantize target weights. FP8 uses E4M3 + FP32 128x128 block scales. GLM generated Standard decode/prefill KL 0.03686/0.03100 to 0.04530/0.03880, top-1 94.544%/95.177% to 94.091%/94.775%; Step KL 0.01337/0.01164 to 0.01597/0.01429, top-1 96.069%/96.008% to 95.166%/95.811%. Absolute family bars pass; no paired non-inferiority claim. Original stays default. Matched Standard-v2 generated positions: FP8-minus-original KL to official BF16 ancestry +0.00289 decode/+0.00325 prefill, top-1 -0.013/-0.526 percentage points; absolute ancestry gates pass, paired decode non-inferiority passes but prefill fails (0.005 margin). Those figures ran W8A8 prefill over every group; W8A16 prefill (`FP8_PREFILL=off`) also fails prefill non-inferiority (top-1 loss 0.00263, upper95 0.00614). FP8 stays opt-in. Unsupported executor roles refuse by tensor name, never skip. Plain checkpoints refuse every compact selector, including the former plain Flash FP8 path. |
-| `KV_CACHE` | Muse | `KV_CACHE=fp8` (default `bf16`) | Muse K4 MC original, dev `5e28a1d30`, RTX PRO 6000 (2026-11-16): 1 RTX + 4 Sparks, speculation off, pool 510,272 to 1,056,768 tokens (2.071x), served context 510,272 to 1,048,576. Separate quiet 2 RTX + 6 Sparks pair with default NVIDIA DFlash2: C1 70.81 to 65.08 emitted tok/s (0.919x), C16 253.03 to 257.81 (1.019x), pool 2,009,216 to 2,097,152 and onboarded layers 0 to 9. One warmed launch per arm; no power-cap or thermal slowdown in timed windows. | Lossy native E4M3 target KV with per-token/head FP32 scales. Standard max generated decode: KL 0.00968 to 0.01689 (+0.00721), top-1 97.149% to 96.594% (-0.555 pp); prefill KL +0.00625, top-1 -0.716 pp. Absolute family bars pass, but paired quality and C1 default bars fail: remains opt-in. BF16 stays default; drafter storage is independent. |
+| `GQA_KV_CACHE`, `SWA_KV_CACHE` | Muse | `GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8` (default `bf16`) | Muse K4 MC original, dev `5e28a1d30`, RTX PRO 6000 (2026-11-16): 1 RTX + 4 Sparks, speculation off, pool 510,272 to 1,056,768 tokens (2.071x), served context 510,272 to 1,048,576. Separate quiet 2 RTX + 6 Sparks pair with default NVIDIA DFlash2: C1 70.81 to 65.08 emitted tok/s (0.919x), C16 253.03 to 257.81 (1.019x), pool 2,009,216 to 2,097,152 and onboarded layers 0 to 9. One warmed launch per arm; no power-cap or thermal slowdown in timed windows. | Lossy native E4M3 target KV with per-token/head FP32 scales. Standard max generated decode: KL 0.00968 to 0.01689 (+0.00721), top-1 97.149% to 96.594% (-0.555 pp); prefill KL +0.00625, top-1 -0.716 pp. Absolute family bars pass, but paired quality and C1 default bars fail: remains opt-in. BF16 stays default; drafter storage is independent. |
 | `QWEN_FP8_HEAD` | Qwen4 | `QWEN_FP8_HEAD=on` (unset = BF16) | Converts the shared target/MTP head to one E4M3 backing. Historical combined measurement is in the decode row; standalone effect unmeasured. | Changes target logits; the draft reads the same head, not a separate draft-only FP8 copy. |
 | `MIMO_FP8_HEAD`, `MIMO_FP8_O_PROJ` | MiMo | Set either to `on` (unset/auto = checkpoint) | Explicitly converts a BF16 target head or O projection; native FP8 stays FP8. Unmeasured. | Target-weight quantization, independent of drafter precision. |
 | `GLM5_FLASH_FP8_HEAD` | GLM Flash | `GLM5_FLASH_FP8_HEAD=on` (unset/auto = checkpoint BF16 on TP1 and TP2) | Converts the shared target/draft head to E4M3 on either topology; unmeasured. `packed` is a separate exact BF16 option on one GPU. | Changes target logits; metadata-selected block-FP8 and native trellis/EXLR8 heads ignore this setting; no second copy is created. |
@@ -319,7 +319,8 @@ measurement remains pending (#2320); no speed figure is claimed here. Inkling ac
 `PREFIX_CACHE_ENTRIES`, `HOST_CACHE_BYTES`, KV reservation and loop-abort keys,
 plus `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS` (a multiple of 64 up to
 4096), `PREFILL_WAVES` (1-3), `GPU_GRAPH_RESERVE`, its extra/cap keys and
-`GRAPH_TRACE` and `KV_CACHE=bf16|fp8`. `PREFILL_PACKING=unrestricted` is the
+`GRAPH_TRACE` and `GQA_KV_CACHE=bf16|fp8` (global layers; `SWA_KV_CACHE` accepts
+only the fixed local-ring `bf16`). `PREFILL_PACKING=unrestricted` is the
 packing Inkling always runs; `exact` refuses at startup (no attested
 coordinator packed-route cap). Global KV defaults to FP8; BF16 remains an explicit option;
 FP8 stores native E4M3 payloads with per-token/head FP32 K/V scales. Local
@@ -366,8 +367,9 @@ overlapped with earlier GPU layers.
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense-core
 view (`original` default; `k8-compact` and `k6-compact` use stored trellis cores;
 `fp8-compact` converts the original BF16 core tensors at load with block-128
-FP8). `KV_CACHE=fp8|bf16` defaults to `fp8` for absorbed MLA KV and keeps the
-FP8 indexer key cache default. `ATTENTION_PLACEMENT=auto` selects whole layers
+FP8). `MLA_KV_CACHE=fp8|bf16` defaults to `fp8` for absorbed MLA KV (the RoPE
+key stays BF16) and keeps the FP8 indexer key cache default. The SWA-512 layers
+store the same latent today, so `SWA_KV_CACHE` must name the same value. `ATTENTION_PLACEMENT=auto` selects whole layers
 on one RTX GPU and `context` (ContextSplit, parity-owned DSA KV/index pages with
 no DSA KV replication and head-split SWA-512) on two RTX GPUs; explicit
 `ATTENTION_PLACEMENT=heads` opts into replicated-KV head-split (`layers`
@@ -438,7 +440,7 @@ counts canonical rank-0 routes, including Spark routes; `off` omits its owners.
 `CORE_VIEW=original|k8-compact|k6-compact|fp8-compact` selects the dense-core
 view (`original` default; `k8-compact` and `k6-compact` use stored MUL1 trellis
 cores; `fp8-compact` converts the original BF16 core tensors at load with
-block-128 FP8). `KV_CACHE=fp8|bf16` defaults to `fp8` for absorbed DSA MLA KV
+block-128 FP8). `MLA_KV_CACHE=fp8|bf16` defaults to `fp8` for absorbed DSA MLA KV
 and keeps the FP8 IndexCache default (21 full layers, 57 shared layers).
 `ATTENTION_PLACEMENT=auto` selects whole layers on one RTX GPU and `context`
 (ContextSplit, parity-owned DSA KV/index pages with zero KV replication) on two
@@ -507,15 +509,16 @@ GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;
 `heads` and `context` are refused.
 
-KV caches. `KV_CACHE` is not an ERNIE key (an explicit `--kv-cache` must name the fixed `fp8`).
-MLA-DSA records use the shared MLA record (656 B FP8 default, 1152 B BF16) and its
-FP8 indexer keys (132 B); `MLA_KV_CACHE` selects them once that shared key lands.
+KV caches. ERNIE's keys are `MLA_KV_CACHE` and `DRAFT_KV_CACHE`, both fixed `fp8` today:
+the planner accepts that value spelled out (`--mla-kv-cache fp8`, `--draft-kv-cache fp8`)
+and refuses any other, and `GQA_KV_CACHE`/`SWA_KV_CACHE` name kinds ERNIE does not store.
+MLA-DSA records use the shared MLA record (656 B FP8; the 1152 B BF16 record becomes
+selectable once ERNIE's planner and programs take it) and its FP8 indexer keys (132 B).
 The HCA cache has no KV key: a fixed checkpoint-native 584 B record (576 payload +
 8 scale) in pages of 1,728 B per 256 tokens, plus per-slot SWA-128 rings
 (37 x 128 x 584 B) and compressor pending planes (1 MiB per HCA layer). The
 bundled dSpark context rings (3 x 128 x 528 B per slot) are FP8 only:
-`DRAFT_KV_CACHE=bf16` is refused because `v41_dspark_attention` reads FP8 rings;
-until `DRAFT_KV_CACHE` reaches ERNIE an explicit `--draft-kv-cache` must name `fp8`.
+`DRAFT_KV_CACHE=bf16` is refused because `v41_dspark_attention` reads FP8 rings.
 Per-slot state is charged for all 64 decode slots, not the default concurrency.
 
 ### MiniMax Serving
@@ -722,7 +725,7 @@ serial decode with actual block verification after an identical admitted prefix.
 This path loads the selected MC core view through serving startup and its
 required push transaction with real Spark experts. `--rtx-expert-layers`,
 `--pool-tokens`, `--max-sequences`, `--prefill-rows`, `--prefill-waves`, target
-`--kv-cache`, `--draft-kv-cache` and shared prefix args select the served shape.
+`--gqa-kv-cache`, `--draft-kv-cache` and shared prefix args select the served shape.
 Widths are 1..8 total verify rows (anchor included), independently of the
 64-row packed physical capacity. Exact prompt-end SWA/FIR marks are restored
 before each width; width 1 repeats after the wide pass. The JSON receipt names
@@ -941,10 +944,11 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `ATTENTION_PRECISION` | `bf16` | `bf16`, `fp8` | Shared MLA quality tier for prefill, decode and verification. The default `bf16` uses the fastest qualified kernel that meets BF16-tier accuracy, regardless of operand format. The opt-in `fp8` selects a faster, lower-quality route where available. Neither GLM 5.3 nor GLM Flash has a separate lower tier for native prefill: GLM 5.3 uses native BF16 and GLM Flash uses two-term E4M3 Q2P2 under both settings. The key still selects the qualified split-decode tier. Neither tier changes projection or weight precision or KV storage. Kimi K3 compact-record native prefill already widens to BF16 and uses BF16 MMAs: both settings keep it, and K3 prefill has no lower tier. K3.1 sparse MLA keeps its qualified attention under either setting. V4.1 accepts `fp8` but resolves it to `bf16`; it has no FP8 attention tier. Non-MLA families without an FP8-tier program keep their native attention under either setting. Plan, serve and golden use `--attention-precision`. |
 | `MAX_CONTEXT_TOKENS` | `auto` | `auto`, 1–1048576 | `auto`: serve min(model maximum context, admitted pool). A number pins context and requires the pool to cover it. Plan and every serve command use `--max-context-tokens` with `auto` or a number; explicit CLI overrides the config. Compiled workspace/table extent is internal, not a user context setting. |
 | `MAX_OUTPUT_TOKENS` | `131072` | integer | Generation cap. |
-| `KV_CACHE` | family default | `bf16`, `fp8`; MiMo also `int8` | See the precision table below. |
-| `SWA_KV_CACHE` | `int8` | `bf16`, `int8`, `fp8` | MiMo sliding/MTP rings. |
+| `MLA_KV_CACHE` | family default | `content[:rope]`: content `bf16`, `fp8`; RoPE `bf16` | Main-model MLA layers (GLM 5.3 / ML4, GLM Flash DSA layers, Kimi K3, Hy4, Hy4-flash). A bare value keeps the BF16 RoPE key (`fp8` is `fp8:bf16`). GLM families fix `fp8`; GLM Flash records are NoPE, so a non-`bf16` RoPE component is refused. Values per family: [KV cache keys](#family-support-option-values). |
+| `GQA_KV_CACHE` | family default | `k[:v]`: `bf16`, `fp8`; MiMo `i8`, `bf16` | Main-model full-attention GQA layers (Qwen4, dense Qwen, Step-5, Muse, Inkling, MiMo, MiniMax). A bare value names both halves (`i8` is `i8:i8`); no split K:V layout exists yet. MiniMax fixes `fp8`. |
+| `SWA_KV_CACHE` | family default | one value | Main-model sliding-window layers only (Step-5, Muse, Inkling, Hy4-flash, MiMo); drafter windows follow `DRAFT_KV_CACHE`. MiMo selects its sliding and native-MTP rings independently (`i8` default, `bf16`, `fp8`). Step-5, Muse and Hy4-flash sliding layers store the full-attention format today, so the two keys must name the same value; Inkling local rings are fixed `bf16`. On Hy4-flash it names the MLA latent; the RoPE key follows `MLA_KV_CACHE`. |
 | `DRAFT_CONTEXT_WINDOW` | `0` | Nonnegative token count | Kimi K3.1 DSpark context override (other launcher families reject this key). Unset/0 preserves native attention (full context for Lithos K3.1 DSpark, trained window for Inferact); a positive value selects a window, e.g. 2048. It never changes target KV or target taps. |
-| `DRAFT_KV_CACHE` | `fp8` | `bf16`, `fp8` | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling). Every drafter selects BF16/FP8 independently of target KV and body weights; default FP8. |
+| `DRAFT_KV_CACHE` | `fp8` | `bf16`, `fp8` (one value) | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling). Every drafter selects BF16/FP8 independently of target KV and body weights; default FP8. Mistral Large 4's bundled `mtp_dspark` ring is fixed `fp8`. |
 | `PREFIX_CACHE_ENTRIES` | `auto` | `auto`, non-negative | Snapshot entries; auto derives from context × concurrency. |
 | `PREFIX_CACHE_MARK_MIB` | unset | MiB | Recurrent/ring state retained per mark. |
 | `PREFIX_PARTIAL` | `off` | `on`, `off` | MiMo approximate partial reuse; off keeps exact restores only. V4.1 always uses its official bounded replay for partial divergence (approximate encoder SWA; 128 tokens, extended before overlapping images). Both pick the snapshot that leaves the fewest rows to prefill or replay; an exact restore wins a tie. A retained entry whose positional mark is gone restores by bounded replay from its own pages. Approximation is a label only (`ApproximateReplay`, `approximate_lineage_hits`), scoped to the replay's shared frontier: pages before it keep content identities and host dedup. Exact restores copy the retained state byte-exactly. Other families restore exact snapshot frontiers only and refuse `on`. |
@@ -1352,24 +1356,33 @@ the remaining layers on the Sparks. `all` and `N` are exact fit-or-refuse pins;
 and all-local layouts use the same per-layer executor. Two-RTX attention owns
 whole layer ranges (`ATTENTION_PLACEMENT=layers`), independent of expert homes.
 
-KV precision (`KV_CACHE`; `SWA_KV_CACHE` is MiMo only):
+KV cache keys (values a launch may name today, default first; `✗`: the family
+stores no cache of that kind and the key is a launch error naming the keys it
+has; `= KEY`: sliding-window layers that store that key's format today):
 
-| Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax |
+| Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `bf16` | n/a (fixed) | n/a | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ | ✓ | ✓ | ✓ | n/a |
-| `fp8` | n/a | n/a | n/a | n/a | ✗ | ✓ (default) | ✓ (default) | ✓ (default) | ✓ (default) | ✓ (opt-in) | ✓ (default) | ✓ (default) | ✓ (default) | ✓ (default) | n/a (FP8 fixed) |
-| `int8` | n/a | n/a | n/a | n/a | ✓ (default) | ✗ | ✗ | ✗ | ✗ | n/a | n/a | n/a | n/a | n/a | n/a |
-| `SWA_KV_CACHE` `fp8` | n/a | n/a | n/a | n/a | ✓ | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (fixed) | `fp8` (fixed, NoPE) | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | ✗ | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ |
+| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `bf16` (default), `fp8` (opt-in) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (fixed) |
+| `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | = `GQA_KV_CACHE`: `fp8` (default), `bf16` | = `GQA_KV_CACHE`: `bf16` (default), `fp8` | `bf16` (fixed) | `bf16` (fixed) | = `MLA_KV_CACHE`: `fp8` (default), `bf16` | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (fixed) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | ✗ |
 
-V4.1, V4, GLM 5.3/ML4 and GLM Flash fix their target cache formats. Muse
-accepts `KV_CACHE=bf16` (default) or experimental `fp8`: native E4M3 payloads
+Unset keys take the family default (there is no `auto`); a fixed cache accepts
+its own value spelled out and refuses any other. `i8` and `i4` have no layout
+outside MiMo's existing `i8` (symmetric, FP32 scale per 32 dims) and are refused
+until their kernels land, as are split K:V pairs and non-`bf16` RoPE components.
+Equivalent spellings are one choice: launch argv, logs, report settings and cards
+record the canonical form (`fp8:bf16` is `fp8`, `i8:i8` is `i8`), and prefix-cache
+identity follows the physical layout, so today's formats keep their identities.
+V4.1 and V4 fix their cache formats and take none of these keys.
+Muse `GQA_KV_CACHE=fp8` (with `SWA_KV_CACHE=fp8`) stores native E4M3 payloads
 with per-token/per-head FP32 K/V scales on both full and sliding layers.
 Muse FP8 passes absolute fidelity but fails paired quality and C1 default bars;
 it remains opt-in (measurements in the performance-levers table). GLM families and
 Muse, MiMo and Kimi block dSpark expose independent `DRAFT_KV_CACHE`
 (`bf16`/`fp8`, default `fp8`) for drafter rings; it never changes target KV.
 
-Inkling defaults to `KV_CACHE=fp8`; `bf16` is an explicit option for global layers. FP8 records hold 2,048 E4M3 payload bytes
+Inkling defaults to `GQA_KV_CACHE=fp8`; `bf16` is an explicit option for global layers. FP8 records hold 2,048 E4M3 payload bytes
 plus 16 FP32 per-token/head K/V scales: exactly 2,112 bytes per global layer
 per pool token, versus 4,096 bytes in BF16. Local rings stay BF16 and
 convolution marks stay FP32. Tail copies include the scales byte-exactly.
@@ -1462,8 +1475,9 @@ original core is already FP8, not an MC publication.
 | `ATTENTION_PRECISION` | ✓ (`fp8` resolves to `bf16`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `MAX_CONTEXT_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `MAX_OUTPUT_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
-| `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `MLA_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ |
+| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ |
+| `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ |
 | `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
 | `PREFIX_CACHE_ENTRIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_CACHE_MARK_MIB` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ |
@@ -1600,5 +1614,8 @@ views and renamed snapshots; otherwise it defaults off. Drafter packing validate
 actual FP8 matrix alignment, not the target family name. Explicit MTP defaults
 to one stage. These settings
 are resolved in Rust for both config planning and launching. MiMo plan uses
-`--mimo-kv-cache int8|bf16` for its full-attention records (separate from the
-MLA `--kv-cache`), matching the launcher's `KV_CACHE`.
+`--gqa-kv-cache i8|bf16` for its full-attention records and `--swa-kv-cache` for
+its sliding and native-MTP rings, matching the launcher's `GQA_KV_CACHE` and
+`SWA_KV_CACHE`. Every family's plan takes the KV cache key flags its serve command
+takes (`--mla-kv-cache`, `--gqa-kv-cache`, `--swa-kv-cache`, `--draft-kv-cache`)
+and refuses one for a kind of cache the family does not store.

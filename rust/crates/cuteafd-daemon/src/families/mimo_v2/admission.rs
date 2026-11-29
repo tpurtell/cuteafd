@@ -139,9 +139,9 @@ mod draft_prefix_tests {
             r#"{"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128}"#).unwrap();
         let cfg = MimoV2Config::from_hf(&config).unwrap();
         assert_eq!(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() }.mimo_swa_kv, MimoKvFormats::default().sliding);
-        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
+        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
             let cache = cuteafd_loader::serving_capacity::mimo_cache_geometry(
-                &cfg, cfg.layers, 1, MimoKvFormats { full: MimoKvLayout::Int8, sliding }, 0).unwrap();
+                &cfg, cfg.layers, 1, MimoKvFormats { full: MimoKvLayout::I8, sliding }, 0).unwrap();
             let target: u64 = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum();
             for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
                 cuteafd_core::GqaPlaneKvLayout::Fp8] {
@@ -1400,10 +1400,10 @@ mod tests {
     #[test]
     fn selected_swa_format_queries_target_and_unsplit_mtp_programs() {
         let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
-        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
+        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
             for (rank, decode) in [(0, true), (0, false), (1, true), (1, false)] {
                 let mut queried = Vec::new();
-                let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
+                let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
                 let bytes = workspace_scratch(&cfg, 2, rank, decode, kv, false, |name| {
                     queried.push(name.to_owned());
                     Ok(if name.contains("swa_attention") { 8192 } else { 4096 })

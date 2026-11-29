@@ -69,8 +69,8 @@ pub(crate) struct EngineArgs {
     /// Packed prefill arithmetic policy. Unset: unrestricted serving, exact --packed-check.
     #[arg(long, value_enum)]
     pub prefill_packing: Option<crate::shared::prefill_packing::PackingMode>,
-    /// Shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8")]
+    /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Checkpoint snapshot (coordinator weights, config, tokenizer).
     #[arg(long)]

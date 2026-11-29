@@ -635,12 +635,12 @@ def test_dense_27b_native_mtp_needs_no_external_checkpoint(tmp_path, model, dept
 @pytest.mark.parametrize("kv_format", ["bf16", "fp8"])
 def test_dense_qwen_wip_uses_native_single_gpu_and_no_workers(tmp_path: Path, cache_keys, entries, boundaries, kv_format) -> None:
     result = _family_launch_result(tmp_path, DENSE_CONFIG, "Qwen/Qwen3.5-9B",
-        "SPARK_COUNT=0\nCONCURRENCY=8\n" + f"KV_CACHE={kv_format}\n" + cache_keys,
+        "SPARK_COUNT=0\nCONCURRENCY=8\n" + f"GQA_KV_CACHE={kv_format}\n" + cache_keys,
         extra_args=("--wip", "dense-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line)
-    assert f"--kv-cache {kv_format}" in launch
+    assert f"--gqa-kv-cache {kv_format}" in launch
     assert "--max-sequences 8" in launch
     assert launch.count("--host-cache-bytes") == 1 and "--host-cache-bytes auto" in launch
     assert f"--prefix-cache-entries {entries}" in launch
@@ -1112,7 +1112,7 @@ if "--resolve-settings-only" in args:
             def option(flag, default): return args[args.index(flag) + 1] if flag in args else default
             qualified = (option("--checkpoint-model-id", "") == "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"
                 and option("--rtx", "1") in ("1", "2") and option("--core-view", "original") in ("original", "k6-compact")
-                and option("--kv-cache", "fp8") == "fp8" and option("--draft-kv-cache", "fp8") in ("fp8", "bf16"))
+                and option("--mla-kv-cache", "fp8") == "fp8" and option("--draft-kv-cache", "fp8") in ("fp8", "bf16"))
             selected = "dspark" if qualified else "off"
         if selected not in ("off", "dflash2", "dspark"):
             print(f"SPECULATOR={selected} does not apply to kimi_k3", file=sys.stderr)
@@ -2207,25 +2207,93 @@ def test_mimo_small_card_profile_keeps_explicit_overrides(tmp_path, embedding):
     assert "--pool-tokens 131072" in launch
 
 
-@pytest.mark.parametrize("setting,expected", [("", "fp8"), ("bf16", "bf16"), ("fp8", "fp8")])
+@pytest.mark.parametrize("setting,expected", [("", "fp8"), ("bf16", "bf16"), ("fp8", "fp8"), ("bf16:bf16", "bf16")])
 def test_qwen_kv_cache_is_explicit_and_fp8_default(tmp_path, setting, expected):
-    keys = "" if not setting else f"KV_CACHE={setting}\n"
+    keys = "" if not setting else f"GQA_KV_CACHE={setting}\n"
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", keys)
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--resolve-settings-only" not in line]
     assert plans
-    assert f"--kv-cache {expected}" in launch
-    assert all(f"--kv-cache {expected}" in line for line in plans)
-    assert "--kv-format" not in result.stderr
+    # Equivalent spellings reach plan and serve in their canonical form.
+    assert _kv_flag(launch, "--gqa-kv-cache") == expected
+    assert all(_kv_flag(line, "--gqa-kv-cache") == expected for line in plans)
+    assert "--kv-format" not in result.stderr and "--kv-cache" not in result.stderr
 
 
-def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path):
-    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", "KV_CACHE=int8\n")
+@pytest.mark.parametrize("setting", ["i8", "i4", "int8", "fp8:bf16"])
+def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")
     assert result.returncode == 2, result.stderr
-    assert "KV_CACHE must be bf16 or fp8" in result.stderr
+    assert f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16)" in result.stderr
     assert "serve-qwen4 --snapshot" not in result.stderr
     assert "docker run -d" not in result.stderr
+
+
+def _kv_flag(line: str, flag: str) -> str | None:
+    argv = shlex.split(line)
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def _kv_kind_config(family: str) -> dict:
+    return {
+        "qwen4": SPLIT_CONFIGS["qwen4"],
+        "mimo_flash": {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]},
+        "glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
+        "glm5_flash": SPLIT_CONFIGS["glm5_flash"],
+        "deepseek_v4": {"model_type": "deepseek_v4"},
+    }[family]
+
+
+@pytest.mark.parametrize("family", ["qwen4", "mimo_flash", "glm5", "deepseek_v4"])
+def test_removed_kv_cache_key_is_unknown(tmp_path, family):
+    model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
+    result = _family_launch_result(tmp_path, _kv_kind_config(family), model, "SPECULATOR=off\nKV_CACHE=fp8\n")
+    assert result.returncode == 2, result.stderr
+    assert "unknown configuration key: KV_CACHE" in result.stderr
+    assert "deprecated" not in result.stderr and "was removed" not in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("family,extra,message", [
+    ("glm5", "GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to glm5: it has no full-attention GQA cache this key "
+     "selects (its KV cache keys: MLA_KV_CACHE, DRAFT_KV_CACHE)"),
+    ("glm5_flash", "SWA_KV_CACHE=bf16\n", "SWA_KV_CACHE does not apply to glm5_flash: it has no sliding-window cache"),
+    ("qwen4", "MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to qwen4: it has no MLA cache this key selects "
+     "(its KV cache keys: GQA_KV_CACHE)"),
+    ("qwen4", "DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to qwen4: it has no selectable drafter cache"),
+    ("mimo_flash", "MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to mimo_v2: it has no MLA cache this key selects "
+     "(its KV cache keys: GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE)"),
+    ("deepseek_v4", "GQA_KV_CACHE=bf16\n", "(its KV cache keys: none)"),
+])
+def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, family, extra, message):
+    model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
+    result = _family_launch_result(tmp_path, _kv_kind_config(family), model, "SPECULATOR=off\n" + extra)
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("family,extra,message", [
+    ("glm5", "MLA_KV_CACHE=bf16\n", "MLA_KV_CACHE=bf16 is not a glm5 KV cache format (supported: fp8)"),
+    ("glm5_flash", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
+    ("glm5", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8 is not a glm5 KV cache format (supported: fp8)"),
+])
+def test_fixed_and_nope_mla_caches_refuse_other_values(tmp_path, family, extra, message):
+    model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
+    result = _family_launch_result(tmp_path, _kv_kind_config(family), model, "SPECULATOR=off\n" + extra)
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+@pytest.mark.parametrize("family", ["glm5", "glm5_flash"])
+@pytest.mark.parametrize("value", ["fp8", "fp8:bf16"])
+def test_fixed_mla_cache_accepts_its_format_spelled_out(tmp_path, family, value):
+    model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
+    result = _family_launch_result(tmp_path, _kv_kind_config(family), model, f"SPECULATOR=off\nMLA_KV_CACHE={value}\n")
+    assert result.returncode == 0, result.stderr
+    assert "--mla-kv-cache" not in result.stderr
 
 
 def test_kv_format_is_an_unknown_key(tmp_path):
@@ -2236,36 +2304,32 @@ def test_kv_format_is_an_unknown_key(tmp_path):
     assert "docker run -d" not in result.stderr
 
 
-@pytest.mark.parametrize("setting,expected", [("", None), ("int8", "int8"), ("bf16", "bf16")])
+@pytest.mark.parametrize("setting,expected", [("", None), ("i8", "i8"), ("i8:i8", "i8"), ("bf16", "bf16")])
 def test_mimo_kv_cache_omits_the_flag_unless_set(tmp_path, setting, expected):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
-    keys = "SPECULATOR=off\n" + ("" if not setting else f"KV_CACHE={setting}\n")
+    keys = "SPECULATOR=off\n" + ("" if not setting else f"GQA_KV_CACHE={setting}\n")
     result = _family_launch_result(tmp_path, config, "test/mimo", keys)
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "serve-mimo --snapshot" in line)
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--resolve-settings-only" not in line]
-    assert plans and all("--kv-cache" not in line for line in plans)
-    if expected is None:
-        assert "--kv-cache" not in launch
-    else:
-        assert f"--kv-cache {expected}" in launch
+    # The planner always charges the resolved format (the documented default when unset).
+    assert plans and all(_kv_flag(line, "--gqa-kv-cache") == (expected or "i8") for line in plans)
+    assert _kv_flag(launch, "--gqa-kv-cache") == expected
 
 
-def test_mimo_invalid_kv_cache_fails_before_launch(tmp_path):
+@pytest.mark.parametrize("setting", ["fp8", "int8", "i4", "i8:bf16"])
+def test_mimo_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
-    result = _family_launch_result(tmp_path, config, "test/mimo", "SPECULATOR=off\nKV_CACHE=fp8\n")
+    result = _family_launch_result(tmp_path, config, "test/mimo", f"SPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2, result.stderr
-    assert "KV_CACHE must be int8 or bf16" in result.stderr
+    assert f"GQA_KV_CACHE={setting} is not a mimo_v2 KV cache format (supported: i8, bf16)" in result.stderr
     assert "docker run -d" not in result.stderr
 
 
 @pytest.mark.parametrize("family,extra,unused", [
     ("qwen4", "MIMO_FP8_HEAD=on\n", "MIMO_FP8_HEAD"),
     ("mimo_flash", "QWEN_FP8_DECODE=on\n", "QWEN_FP8_DECODE"),
-    ("glm5", "KV_CACHE=fp8\n", "KV_CACHE"),
-    ("glm5_flash", "KV_CACHE=fp8\n", "KV_CACHE"),
-    ("deepseek_v4", "KV_CACHE=bf16\n", "KV_CACHE"),
-    ("deepseek_v41", "KV_CACHE=fp8\n", "KV_CACHE"),
+    ("deepseek_v41", "MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE"),
 ])
 def test_a_key_the_family_never_reads_fails_before_launch(tmp_path, family, extra, unused):
     configs = {
@@ -3595,11 +3659,12 @@ def test_drafter_kv_format_is_independent_of_target_kv(tmp_path, family, selecti
     assert f"--draft-kv-cache {expected}" in launch
 
 
-def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path):
+@pytest.mark.parametrize("value", ["invalid", "i8", "i4", "fp8:fp8"])
+def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/model",
-                                  "DRAFT_KV_CACHE=invalid\n")
+                                  f"DRAFT_KV_CACHE={value}\n")
     assert result.returncode == 2, result.stderr
-    assert "DRAFT_KV_CACHE must be bf16 or fp8" in result.stderr
+    assert f"DRAFT_KV_CACHE={value} is not a glm5_flash KV cache format (supported: fp8, bf16)" in result.stderr
     assert not any(line.startswith(("docker ", "ssh ", "nest ")) and "--resolve-settings-only" not in line
                    for line in result.stderr.splitlines())
 
@@ -5422,23 +5487,32 @@ def test_push_group_appends_coordinator_suffix_before_one_finish_and_upload(form
     ("mimo_v2_flash", "XiaomiMiMo/MiMo-V2-Flash"),
     ("mimo_v2", "XiaomiMiMo/MiMo-V2.6-Pro-MOPD"),
 ])
-@pytest.mark.parametrize("value", [None, "bf16", "int8", "fp8"])
+@pytest.mark.parametrize("value", [None, "bf16", "i8", "fp8"])
 def test_mimo_swa_record_format_reaches_serve_and_plan(tmp_path, value, model_type, model):
     config = {"model_type": model_type, "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     keys = "SPECULATOR=off\n" + (f"SWA_KV_CACHE={value}\n" if value else "")
     result = _family_launch_result(tmp_path, config, model, keys)
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "cuteafd serve-mimo" in line)
-    expected = value or "int8"
-    assert f"--swa-kv-cache {expected}" in launch
+    expected = value or "i8"
+    assert _kv_flag(launch, "--swa-kv-cache") == expected
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--resolve-settings-only" not in line]
-    assert plans and all(f"--mimo-swa-kv-cache {expected}" in line for line in plans)
+    assert plans and all(_kv_flag(line, "--swa-kv-cache") == expected for line in plans)
+
+
+@pytest.mark.parametrize("value", ["int8", "i4", "i8:i8"])
+def test_mimo_swa_refuses_values_without_a_layout(tmp_path, value):
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    result = _family_launch_result(tmp_path, config, "test/mimo", f"SPECULATOR=off\nSWA_KV_CACHE={value}\n")
+    assert result.returncode == 2, result.stderr
+    assert f"SWA_KV_CACHE={value} is not a mimo_v2 KV cache format (supported: i8, bf16, fp8)" in result.stderr
+    assert "docker run -d" not in result.stderr
 
 
 @pytest.mark.parametrize("kv", [None, "bf16", "fp8"])
 def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
     result = _family_launch_result(tmp_path, DENSE_CONFIG, "Qwen/Qwen3.5-9B",
-        "SPARK_COUNT=0\nSPECULATOR=off\n" + (f"KV_CACHE={kv}\n" if kv else ""),
+        "SPARK_COUNT=0\nSPECULATOR=off\n" + (f"GQA_KV_CACHE={kv}\n" if kv else ""),
         extra_args=("--wip", "dense-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
     assert result.returncode == 0, result.stderr
@@ -5447,8 +5521,8 @@ def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
     assert "--full-prefill-logits" not in launch
     assert "--full-prefill-logits" not in plan
     expected_kv = kv or "fp8"
-    assert f"--kv-cache {expected_kv}" in launch
-    assert f"--kv-cache {expected_kv}" in plan
+    assert f"--gqa-kv-cache {expected_kv}" in launch
+    assert f"--gqa-kv-cache {expected_kv}" in plan
 
 
 def test_dense_qwen_forwards_speculation_trace(tmp_path: Path) -> None:
@@ -5957,9 +6031,13 @@ def test_nondefault_config_handoff_matches_composed_serving_values(tmp_path, fam
     else:
         prefill = "PREFILL_BATCH_TOKENS" if family == "deepseek_v41" else "PREFILL_ROWS"
         keys += f"{prefill}=1024\nRTX_EXPERT_LAYERS=0\n"
+    kv_key = {"kimi_k3": "MLA_KV_CACHE"}.get(family, "GQA_KV_CACHE")
     has_kv = family in ("mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark")
     if has_kv:
-        keys += "KV_CACHE=bf16\n"
+        keys += f"{kv_key}=bf16\n"
+    if family == "step5":
+        # Step-5 sliding-window layers store the GQA format today: both keys name it.
+        keys += "SWA_KV_CACHE=bf16\n"
     result = _family_launch_result(tmp_path, configs[family], "deepseek-ai/DeepSeek-V4.1-Flash" if family == "deepseek_v41" else "test/nondefaults",
         keys, physical_gpus=(0,), root_launcher=True, extra_args=("--wip", "nondefaults"),
         encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32, "spark_ranks": count},
@@ -5973,12 +6051,13 @@ def test_nondefault_config_handoff_matches_composed_serving_values(tmp_path, fam
         assert value(plan, flag) == value(serve, flag), (family, flag, plan, serve)
     assert value(plan, "--concurrency") == value(serve, "--concurrency" if family == "deepseek_v41" else "--max-sequences") == "4"
     if has_kv:
-        assert value(plan, "--mimo-kv-cache" if family == "mimo_v2" else "--kv-cache") == value(serve, "--kv-cache")
+        flag = "--" + kv_key.lower().replace("_", "-")
+        assert value(plan, flag) == value(serve, flag) == "bf16", (family, plan, serve)
     if family != "deepseek_v41":
         # The planner's config side channel cannot re-ingest unrelated serving choices.
         mount = next(item for item in plan if item.endswith(":/run/cuteafd-plan.config:ro"))
         text = Path(mount.rsplit(":", 2)[0]).read_text()
-        for key in ("KV_CACHE", "PREFILL_ROWS", "RTX_EXPERT_LAYERS", "MAX_CONTEXT_TOKENS", "EXLR8_MANIFEST", "EXLR8_PREFILL_ACTIVATIONS"):
+        for key in ("MLA_KV_CACHE", "GQA_KV_CACHE", "SWA_KV_CACHE", "PREFILL_ROWS", "RTX_EXPERT_LAYERS", "MAX_CONTEXT_TOKENS", "EXLR8_MANIFEST", "EXLR8_PREFILL_ACTIVATIONS"):
             assert not any(line.startswith(key + "=") for line in text.splitlines()), (family, key, text)
 
 
@@ -6121,7 +6200,7 @@ def test_kimi_shared_speculation_trace_reaches_coordinator(tmp_path):
 
 @pytest.mark.parametrize("layout,enabled", [("RTX_GPUS=2\n", True), ("RTX_GPUS=1\n", True),
     ("RTX_GPUS=2\nCORE_VIEW=k6-compact\n", True), ("RTX_GPUS=2\nSPECULATOR=off\n", False),
-    ("RTX_GPUS=2\nDRAFT_KV_CACHE=fp8\n", True), ("RTX_GPUS=2\nKV_CACHE=bf16\n", False),
+    ("RTX_GPUS=2\nDRAFT_KV_CACHE=fp8\n", True), ("RTX_GPUS=2\nMLA_KV_CACHE=bf16\n", False),
     ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", True)])
 def test_k31_qualified_default_tracks_physical_tp_and_kv(tmp_path, layout, enabled):
     config = {"model_type": "kimi_k31", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
@@ -6181,7 +6260,7 @@ def test_inkling2_mini_tp1_launch_dispatch(tmp_path, extra, want_dspark, want_gr
     )
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-inkling2-mini" in line)
-    assert "--kv-cache fp8" in serve
+    assert "--gqa-kv-cache fp8" in serve
     assert f"--decode-graphs {want_graphs}" in serve
     assert "CUTEAFD_INKLING2_MINI_GRAPHS" not in result.stderr
     if want_dspark:
