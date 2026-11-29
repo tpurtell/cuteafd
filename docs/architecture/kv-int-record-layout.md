@@ -77,14 +77,15 @@ Records put the payload first and the metadata last:
 
 Field order:
 
-- MLA: latent codes, RoPE payload (BF16 or `u8`), latent scales, RoPE FP32
-  pair (`i8` RoPE only), latent zero points.
+- MLA (main caches and MLA drafter rings): latent codes, RoPE payload (BF16
+  or `u8`), latent scales, RoPE FP32 pair (`i8` RoPE only), latent zero
+  points.
 - GQA row (one row per token): K codes, V codes, K scales, V scales, K zero
   points, V zero points. Codes are `[H, D]`, scales `[H, D/64]`, and zero
   points `[H, bytes per head]`, heads in order. K and V may differ in width
   (MiMo: K 192, V 128) and in code (`i8:i4`).
-- GQA plane (Step-5 planes, drafter rings): one K or V plane with its codes,
-  scales and zero points.
+- GQA plane (Step-5 planes, GQA drafter rings): one K or V plane with its
+  codes, scales and zero points.
 
 ## Choices and names
 
@@ -95,6 +96,12 @@ Field order:
 | Main-model SWA | `i8` only, as the main cache's record kind (Hy4-flash: `i8` latent, RoPE as the main cache) | `SwaIntKvLayout` |
 | Drafter, windowed | `i8` (`i4` refused) | `DraftIntKvLayout` |
 | Drafter, full context | `i8`, `i4` | `DraftIntKvLayout` |
+
+A drafter's code applies to its ring's record kind: a GQA drafter stores K and
+V planes of that code (`DraftIntKvLayout::plane`), and an MLA drafter (Kimi K3
+MLA DFlash2, Mistral Large 4 `mtp_dspark`) stores MLA records with that latent
+code and its own RoPE storage (`DraftIntKvLayout::mla`), the same records as
+the main MLA cache.
 
 MLA labels follow K2's `canonical_mla_kv_cache`: `i8:bf16`, `i8:i8`,
 `i4:bf16`, `i4:i8`, and for NoPE `i8` and `i4`. Program tags follow K2's

@@ -39,8 +39,18 @@ MLA_FORMATS = (("i8", "bf16"), ("i8", "i8"), ("i4", "bf16"), ("i4", "i8"), ("i8"
 # Layout grids: shipping widths plus non-512 latents whose RoPE pair needs an alignment gap.
 MLA_LATENTS = (64, 128, 192, 256, 320, 448, 512)
 GQA_LAYOUT_HEADS = (1, 2, 4, 8, 16)
+# Record sets: every MLA layout at the shipping 512 latent, plus a 192 latent whose 3 scales
+# leave a zero gap before the 8 B aligned RoPE pair (i4:i8 also has an odd zero-point count).
+MLA_RECORD_SETS = tuple((c, r, 512) for c, r in MLA_FORMATS) + (("i8", "i8", 192), ("i4", "i8", 192))
 RECORD_TOKENS = 2
 RECORD_HEADS = 2
+# K1 groups the RoPE key's two tokens take: constant -7.25 (an all-offset pair at scale 0)
+# and the all-positive 10..12 ramp (a raw min offset and a non-zero scale), so its codes,
+# scale and offset are all non-zero.
+ROPE_GROUPS = (3, 11)
+# Sets of only four groups per head-dim slice (D = 64) start past K1's two zero groups, so
+# they hold the non-zero constants and the ties ramp.
+SMALL_SET_FIRST_GROUP = 2
 
 
 def load(root: Path):
@@ -122,12 +132,14 @@ def main() -> None:
     import torch
 
     cpu = torch.device("cpu")
+    table = adversarial(cpu, 256)
     groups = iter(())
+    assert len(ROPE_GROUPS) == RECORD_TOKENS
 
-    def restart() -> None:
-        """Each record set starts again at K1's edge-case groups."""
+    def restart(first: int = 0) -> None:
+        """Each record set starts again at K1's edge-case group `first`."""
         nonlocal groups
-        groups = iter(adversarial(cpu, 256))
+        groups = iter(table[first:])
 
     def draw(*shape: int):
         """The next adversarial 64-value BF16 groups, shaped [..., dims]."""
@@ -169,16 +181,15 @@ def main() -> None:
                 out["gqa_plane_layouts"].append(plane_layout_row(plane))
 
     out["mla_records"] = []
-    for c, r in MLA_FORMATS:
-        lay = kvq.mla_record_layout(c, r, latent_dim=512, rope_dim=64 if r else 0)
+    for c, r, latent_dim in MLA_RECORD_SETS:
+        lay = kvq.mla_record_layout(c, r, latent_dim=latent_dim, rope_dim=64 if r else 0)
         restart()
-        # RoPE first, so its i8 sees the zero, signed-zero and constant groups too.
-        rope = draw(RECORD_TOKENS, 64) if r else None
-        latent = draw(RECORD_TOKENS, 512)
+        latent = draw(RECORD_TOKENS, latent_dim)
+        rope = table[list(ROPE_GROUPS)] if r else None
         records = kvq.pack_mla_record_torch(latent, rope, lay)
         lat_hat, rope_hat = kvq.unpack_mla_record_torch(records, lay)
         out["mla_records"].append({
-            "content": c, "rope": r, "latent_dim": 512, "tokens": RECORD_TOKENS,
+            "content": c, "rope": r, "latent_dim": latent_dim, "tokens": RECORD_TOKENS,
             "records": hexbytes(records), "latent_sha256": digest(lat_hat),
             "rope_sha256": digest(rope_hat) if rope_hat is not None else None,
         })
@@ -187,7 +198,7 @@ def main() -> None:
     for k_dim, v_dim in GQA_HEAD_DIMS:
         for k_fmt, v_fmt in GQA_KV_FORMATS:
             lay = kvq.gqa_record_layout(RECORD_HEADS, k_dim, v_dim, k_fmt, v_fmt)
-            restart()
+            restart(SMALL_SET_FIRST_GROUP if k_dim == 64 else 0)
             k = draw(RECORD_TOKENS, RECORD_HEADS, k_dim)
             v = draw(RECORD_TOKENS, RECORD_HEADS, v_dim)
             records = kvq.pack_gqa_record_torch(k, v, lay)
@@ -201,7 +212,7 @@ def main() -> None:
     for dim in (64, 128, 192, 256):
         for fmt in PLANE_FORMATS:
             lay = kvq.gqa_record_layout(RECORD_HEADS, dim, 0, fmt)
-            restart()
+            restart(SMALL_SET_FIRST_GROUP if dim == 64 else 0)
             x = draw(RECORD_TOKENS, RECORD_HEADS, dim)
             records = kvq.pack_gqa_record_torch(x, None, lay)
             x_hat, _ = kvq.unpack_gqa_record_torch(records, lay)

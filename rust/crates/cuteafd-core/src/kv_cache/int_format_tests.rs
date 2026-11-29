@@ -74,14 +74,25 @@ fn unpack(bytes: &[u8], base: usize, index: usize, code: KvIntCode) -> u32 {
     }
 }
 
-/// One head's (or the latent's) groups as little-endian BF16: `(q - zp) * s`.
-fn dequant(record: &[u8], code: KvIntCode, dims: usize, payload: usize, scales: usize, zps: usize, out: &mut Vec<u8>) {
-    for i in 0..dims {
-        let group = i / KV_INT_GROUP;
-        let q = unpack(record, payload, i, code) as f32;
+/// One head's (or the latent's) groups as little-endian BF16: `(q - zp) * s`. Returns
+/// whether some group's codes differ, so a fixture can't pass on constant groups alone.
+fn dequant(record: &[u8], code: KvIntCode, dims: usize, payload: usize, scales: usize, zps: usize, out: &mut Vec<u8>) -> bool {
+    let groups = dims / KV_INT_GROUP;
+    let mut varied = false;
+    for group in 0..groups {
         let zp = unpack(record, zps, group, code) as f32;
-        out.extend(bf16((q - zp) * f16(u16_at(record, scales + 2 * group))).to_le_bytes());
+        let scale = f16(u16_at(record, scales + 2 * group));
+        let first = unpack(record, payload, group * KV_INT_GROUP, code);
+        for i in group * KV_INT_GROUP..(group + 1) * KV_INT_GROUP {
+            let q = unpack(record, payload, i, code);
+            varied |= q != first;
+            out.extend(bf16((q as f32 - zp) * scale).to_le_bytes());
+        }
     }
+    if code == KvIntCode::I4 && groups % 2 == 1 {
+        assert_eq!(record[zps + groups / 2] >> 4, 0, "{groups} i4 groups: the last zero-point byte's high nibble is unused and 0");
+    }
+    varied
 }
 
 /// Every byte outside `fields` (alignment gaps and tail padding) is zero.
@@ -200,35 +211,51 @@ fn rust_decoder_reproduces_the_k1_oracle_records() {
         records
     };
     let mla_sets = data["mla_records"].as_array().unwrap();
-    assert_eq!(mla_sets.len(), MlaIntKvLayout::ALL.len());
+    // Every layout at the shipping 512 latent, plus i8:i8 and i4:i8 at 192.
+    assert_eq!(mla_sets.len(), MlaIntKvLayout::ALL.len() + 2);
+    let mut internal_gaps = 0;
     for want in mla_sets {
         let layout = mla(want["content"].as_str().unwrap(), &want["rope"]);
         let r = layout.record_for(n(&want["latent_dim"]));
+        let what = format!("{} latent {}", layout.label(), r.latent_dims);
+        // A non-512 latent can leave a zero gap before the 8 B aligned RoPE pair.
+        internal_gaps += usize::from(r.rope_pair.bytes > 0 && r.rope_pair.offset > r.latent_scales.end());
         let (mut latent, mut rope) = (Vec::new(), Vec::new());
+        let (mut latent_varied, mut rope_varied) = (false, false);
         for record in tokens(want, r.record_bytes).chunks(r.record_bytes) {
-            assert_zero_outside(record, &mla_fields(&r), layout.label());
-            dequant(record, layout.content, r.latent_dims, r.latent_payload.offset, r.latent_scales.offset,
-                r.latent_zps.offset, &mut latent);
+            assert_zero_outside(record, &mla_fields(&r), &what);
+            latent_varied |= dequant(record, layout.content, r.latent_dims, r.latent_payload.offset,
+                r.latent_scales.offset, r.latent_zps.offset, &mut latent);
+            let payload = &record[r.rope_payload.offset..r.rope_payload.end()];
+            rope_varied |= payload.iter().any(|&b| b != payload[0]);
             match layout.rope {
-                MlaIntRope::Bf16 => rope.extend_from_slice(&record[r.rope_payload.offset..r.rope_payload.end()]),
+                MlaIntRope::Bf16 => rope.extend_from_slice(payload),
                 MlaIntRope::I8 => {
+                    // Every token's RoPE (a constant or a ramp) is non-zero, so its pair is too.
+                    let pair = &record[r.rope_pair.offset..r.rope_pair.end()];
+                    assert!(pair.iter().any(|&b| b != 0), "{what}: zero RoPE (scale, offset) pair");
                     let (scale, offset) = (f32_at(record, r.rope_pair.offset), f32_at(record, r.rope_pair.offset + 4));
-                    for &q in &record[r.rope_payload.offset..r.rope_payload.end()] {
+                    for &q in payload {
                         rope.extend(bf16(f32::from(q).mul_add(scale, offset)).to_le_bytes());
                     }
                 }
                 MlaIntRope::NoPe => {}
             }
         }
-        assert_eq!(sha256_hex(&latent), want["latent_sha256"].as_str().unwrap(), "{} latent", layout.label());
+        assert!(latent_varied, "{what}: every latent group is constant");
+        assert!(rope_varied || layout.rope == MlaIntRope::NoPe, "{what}: constant RoPE payload");
+        assert_eq!(sha256_hex(&latent), want["latent_sha256"].as_str().unwrap(), "{what} latent");
         assert_eq!(want["rope_sha256"].as_str().map(str::to_owned), (layout.rope != MlaIntRope::NoPe).then(|| sha256_hex(&rope)),
-            "{} RoPE", layout.label());
+            "{what} RoPE");
     }
+    assert_eq!(internal_gaps, 2, "both 192-latent sets have a gap before the RoPE pair");
     let heads = |out: &mut Vec<u8>, record: &[u8], s: &GqaIntSection, kv_heads: usize| {
+        let mut varied = false;
         for head in 0..kv_heads {
-            dequant(record, s.code, s.dims, s.payload.offset + head * s.head_payload_bytes,
+            varied |= dequant(record, s.code, s.dims, s.payload.offset + head * s.head_payload_bytes,
                 s.scales.offset + head * s.groups_per_head * 2, s.zps.offset + head * s.zp_bytes_per_head, out);
         }
+        varied
     };
     let row_sets = data["gqa_row_records"].as_array().unwrap();
     assert_eq!(row_sets.len(), 5 * GqaRowIntKvLayout::ALL.len());
@@ -238,11 +265,13 @@ fn rust_decoder_reproduces_the_k1_oracle_records() {
         let r = layout.record(kv_heads, n(&want["k_dim"]), n(&want["v_dim"]));
         let what = format!("{} {kv_heads} x {}/{}", layout.label(), r.k.dims, r.v.dims);
         let (mut k, mut v) = (Vec::new(), Vec::new());
+        let (mut k_varied, mut v_varied) = (false, false);
         for record in tokens(want, r.record_bytes).chunks(r.record_bytes) {
             assert_zero_outside(record, &[section_fields(&r.k), section_fields(&r.v)].concat(), &what);
-            heads(&mut k, record, &r.k, kv_heads);
-            heads(&mut v, record, &r.v, kv_heads);
+            k_varied |= heads(&mut k, record, &r.k, kv_heads);
+            v_varied |= heads(&mut v, record, &r.v, kv_heads);
         }
+        assert!(k_varied && v_varied, "{what}: every K or every V group is constant");
         assert_eq!(sha256_hex(&k), want["k_sha256"].as_str().unwrap(), "{what} K");
         assert_eq!(sha256_hex(&v), want["v_sha256"].as_str().unwrap(), "{what} V");
     }
@@ -252,14 +281,19 @@ fn rust_decoder_reproduces_the_k1_oracle_records() {
         let kv_heads = n(&want["kv_heads"]);
         let p = code(want["fmt"].as_str().unwrap()).plane(kv_heads, n(&want["dim"]));
         let what = format!("{} plane {kv_heads} x {}", p.section.code.label(), p.section.dims);
-        let mut values = Vec::new();
+        let (mut values, mut varied) = (Vec::new(), false);
         for record in tokens(want, p.record_bytes).chunks(p.record_bytes) {
             assert_zero_outside(record, &section_fields(&p.section), &what);
-            heads(&mut values, record, &p.section, kv_heads);
+            varied |= heads(&mut values, record, &p.section, kv_heads);
         }
+        assert!(varied, "{what}: every group is constant");
         assert_eq!(sha256_hex(&values), want["values_sha256"].as_str().unwrap(), "{what}");
     }
 }
+
+#[test]
+#[should_panic(expected = "i4 codes pack two per byte")]
+fn odd_i4_code_counts_are_refused() { let _ = KvIntCode::I4.payload_bytes(63); }
 
 #[test]
 fn every_field_is_ordered_disjoint_and_aligned() {
@@ -330,7 +364,12 @@ fn value_sets_follow_2942() {
         let layout = DraftIntKvLayout::resolve(DraftRing::FullContext, code).unwrap();
         assert_eq!((layout.code(), layout.label(), layout.plane(8, 128)), (code, code.label(), code.plane(8, 128)));
         assert_eq!((layout.planes().k(), layout.planes().v()), (code, code));
+        // MLA drafters (Kimi K3 MLA DFlash2, ML4 mtp_dspark): a `code` latent, RoPE as the drafter stores it.
+        for rope in [MlaIntRope::Bf16, MlaIntRope::I8, MlaIntRope::NoPe] {
+            assert_eq!(layout.mla(rope), MlaIntKvLayout::new(code, rope), "{code:?} {rope:?}");
+        }
     }
+    assert_eq!(DraftIntKvLayout::I4.mla(MlaIntRope::I8).record_bytes(), 352);
     assert_eq!(GqaPlaneIntKvLayout::I8I4.v_plane(4, 192), KvIntCode::I4.plane(4, 192));
 }
 

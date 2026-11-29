@@ -15,7 +15,7 @@
 //! | [`GqaRowIntKvLayout`] | one row: K codes, V codes, K scales, V scales, K zero points, V zero points | `i8`, `i8:i4`, `i4` |
 //! | [`GqaPlaneIntKvLayout`] | separate K and V planes, each its codes, scales, zero points | `i8`, `i8:i4`, `i4` |
 //! | [`SwaIntKvLayout`] | the main cache's record kind, `i8` only | `i8` |
-//! | [`DraftIntKvLayout`] | uniform K and V planes | windowed `i8`; full-context `i8`, `i4` |
+//! | [`DraftIntKvLayout`] | uniform K and V planes (GQA drafters) or MLA records (MLA drafters) | windowed `i8`; full-context `i8`, `i4` |
 //!
 //! These are definitions only, and no family can select them yet: they are not
 //! [`PhysicalKvLayout`](super::PhysicalKvLayout)s, they parse from no launch
@@ -67,9 +67,15 @@ impl KvIntCode {
         match self { Self::I8 => 255, Self::I4 => 15 }
     }
 
-    /// Bytes of `dims` codes.
+    /// Bytes of `dims` codes (an even count for `i4`).
     pub const fn payload_bytes(self, dims: usize) -> usize {
-        match self { Self::I8 => dims, Self::I4 => dims / 2 }
+        match self {
+            Self::I8 => dims,
+            Self::I4 => {
+                assert!(dims % 2 == 0, "i4 codes pack two per byte");
+                dims / 2
+            }
+        }
     }
 
     /// Bytes of `groups` zero points (an odd `i4` count leaves the last high nibble 0).
@@ -407,7 +413,9 @@ pub enum DraftRing {
     FullContext,
 }
 
-/// A drafter ring's integer layout: uniform K and V planes ([`KvIntCode::plane`]).
+/// A drafter ring's integer layout: uniform K and V planes ([`KvIntCode::plane`])
+/// for GQA drafters, or MLA records of that code ([`Self::mla`]) for MLA drafters
+/// (Kimi K3 MLA DFlash2, Mistral Large 4 mtp_dspark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DraftIntKvLayout {
     I8,
@@ -439,6 +447,9 @@ impl DraftIntKvLayout {
     pub const fn planes(self) -> GqaPlaneIntKvLayout {
         match self { Self::I8 => GqaPlaneIntKvLayout::I8, Self::I4 => GqaPlaneIntKvLayout::I4 }
     }
+
+    /// An MLA drafter's records: a `code` latent whose RoPE key is stored as `rope`.
+    pub const fn mla(self, rope: MlaIntRope) -> MlaIntKvLayout { MlaIntKvLayout::new(self.code(), rope) }
 }
 
 #[cfg(test)]
