@@ -228,6 +228,8 @@ pub struct Programs<'a> {
     /// prove that no kernel was loaded: [`Programs::load_all`], [`Programs::load_matching`] and
     /// resolving a program take `&self` and leave it unchanged.
     fresh: bool,
+    /// Every step of [`Programs::for_launch`] succeeded, so no later call may change these programs.
+    launched: bool,
 }
 
 impl NativeLibrary {
@@ -261,7 +263,7 @@ impl NativeLibrary {
         }
         Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(),
             raw_geometry: HashMap::new(), capacities: ProgramCapacities::default(),
-            families: serde_json::Value::Null, mla_record: None, precision_selected: false, fresh: true })
+            families: serde_json::Value::Null, mla_record: None, precision_selected: false, fresh: true, launched: false })
     }
 }
 
@@ -270,6 +272,10 @@ impl<'a> Programs<'a> {
     /// exporter manifest, rejecting any disagreement with the native table.
     /// Images built before the rename ship the manifest as DSV4_PROGRAMS.json;
     /// a missing PROGRAMS.json falls back to that name beside it.
+    ///
+    /// Only a set with no manifest attached and nothing selected can attach one; any other is
+    /// refused before the file is read. Attaching again would keep a selected export's native
+    /// index but replace its metadata.
     pub fn with_manifest(self, path: &Path) -> Result<Self> {
         self.with_manifest_resolving(path, None)
     }
@@ -284,6 +290,7 @@ impl<'a> Programs<'a> {
     /// Card plans resolve for `sms`, or for the current device's SM count (queried only
     /// when the manifest carries card plans).
     fn with_manifest_resolving(self, path: &Path, sms: Option<usize>) -> Result<Self> {
+        self.can_attach()?;
         let fallback = path.with_file_name("DSV4_PROGRAMS.json");
         let path = if !path.exists() && path.file_name() == Some("PROGRAMS.json".as_ref()) && fallback.exists() {
             fallback.as_path()
@@ -294,8 +301,21 @@ impl<'a> Programs<'a> {
         self.attach(serde_json::from_str(&text)?, sms)
     }
 
+    /// Attaching needs a fresh set. This reads no file and changes nothing.
+    fn can_attach(&self) -> Result<()> {
+        ensure!(self.fresh, cuteafd_core::coordinator_programs::launch::LaunchProgramsError::AttachNotFresh);
+        Ok(())
+    }
+
+    /// Precision and the attention plan can't change once [`Self::for_launch`] has succeeded.
+    fn can_change(&self) -> Result<()> {
+        ensure!(!self.launched, cuteafd_core::coordinator_programs::launch::LaunchProgramsError::Launched);
+        Ok(())
+    }
+
     /// Attaches a raw `manifest`, resolving its card plans as [`Self::with_manifest_resolving`] does.
     fn attach(mut self, mut manifest: serde_json::Value, sms: Option<usize>) -> Result<Self> {
+        self.can_attach()?;
         self.fresh = false;
         self.raw_geometry = manifest["programs"].as_array().into_iter().flatten()
             .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry["geometry"].clone()))).collect();
@@ -381,7 +401,8 @@ impl<'a> Programs<'a> {
     /// A set with a manifest attached or anything selected, or from a native table that repeats a
     /// name, is refused before anything changes; a later error drops the set. This does not check
     /// whether kernels were already loaded: the caller must load them only after this, and must
-    /// prove that order. `keep` chooses programs by normal name for precision and the attention plan.
+    /// prove that order. After it succeeds, precision and the attention plan can't change.
+    /// `keep` chooses programs by normal name for precision and the attention plan.
     pub fn for_launch(self, selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest,
         attention: Option<cuteafd_core::coordinator_programs::AttentionReductionPlan>, keep: impl Fn(&str) -> bool)
         -> Result<Self> {
@@ -402,10 +423,10 @@ impl<'a> Programs<'a> {
                 programs.programs.insert(name, program);
             }
         }
-        match attention {
-            Some(plan) => programs.with_attention_plan(plan, keep),
-            None => Ok(programs),
-        }
+        if let Some(plan) = attention { programs = programs.with_attention_plan(plan, keep)?; }
+        // Last, so that none of the steps above is refused.
+        programs.launched = true;
+        Ok(programs)
     }
 
     /// Takes out each route that `keep` accepts, by its normal name, and that has only its `_bf16`
@@ -478,6 +499,7 @@ impl<'a> Programs<'a> {
     pub fn with_sparse_mla_precision(mut self, precision: cuteafd_core::attention::AttentionPrecision,
         keep: impl Fn(&str) -> bool) -> Result<Self> {
         use cuteafd_core::attention::{AttentionPrecision, sparse_mla_precision_stem};
+        self.can_change()?;
         if let Some(record) = self.mla_record.filter(|record| *record != cuteafd_core::MlaKvLayout::Fp8) {
             bail!("{record} MLA records have one reader per route: precision selection does not apply to them");
         }
@@ -513,6 +535,7 @@ impl<'a> Programs<'a> {
     /// Retained per-card specs are narrowed independently; native ABI is unchanged.
     pub fn with_attention_plan(mut self, plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
         keep: impl Fn(&str) -> bool) -> Result<Self> {
+        self.can_change()?;
         self.fresh = false;
         let select = |spec: &mut ProgramSpec| -> Result<()> {
             cuteafd_core::coordinator_programs::select_core_view_scratch(&spec.geometry, &mut spec.scratch, plan)?;
@@ -1408,6 +1431,140 @@ void mock_sms(int count) {{ sms = count; }}
             let error = programs.for_launch(&i8, None, |_| true).err().unwrap_or_else(|| panic!("{case} was accepted"));
             assert!(matches!(error.downcast_ref(), Some(LaunchProgramsError::NotFresh)), "{case}: {error}");
         }
+    }
+
+    /// Each state a set can be in after its first call. None is fresh, and the last four are launches.
+    fn used_sets<'a>(library: &'a NativeLibrary, path: &'a Path) -> Vec<(&'static str, Box<dyn Fn() -> Programs<'a> + 'a>)> {
+        use cuteafd_core::attention::AttentionPrecision::{Bf16, Fp8};
+        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::{self, I8};
+        let plan = AttentionReductionPlan::new(64, None, None).unwrap();
+        let fresh = move || library.programs().unwrap();
+        let attached = move || fresh().with_manifest(path).unwrap();
+        let launch = move |family, record, precision, plan| move || fresh()
+            .for_launch(&selected(path, LaunchPrograms { family, record, precision }), plan, |_| true).unwrap();
+        vec![
+            ("attached", Box::new(attached)),
+            ("attached for one card", Box::new(move || fresh().with_manifest_for_sms(path, 188).unwrap())),
+            ("record", Box::new(move || attached().with_mla_record("glm5_flash", MlaKvLayout::Fp8).unwrap())),
+            ("record, no manifest", Box::new(move || fresh().with_mla_record("glm5", MlaKvLayout::Fp8).unwrap())),
+            ("precision", Box::new(move || attached().with_sparse_mla_precision(Fp8, |_| true).unwrap())),
+            ("precision, no manifest", Box::new(move || fresh().with_sparse_mla_precision(Fp8, |_| true).unwrap())),
+            ("attention plan", Box::new(move || attached().with_attention_plan(plan, |_| true).unwrap())),
+            ("attention plan, no manifest", Box::new(move || fresh().with_attention_plan(plan, |_| true).unwrap())),
+            ("an FP8 launch", Box::new(launch("glm5_flash", MlaKvLayout::Fp8, Fp8, None))),
+            ("a BF16-precision launch", Box::new(launch("glm5_flash", MlaKvLayout::Fp8, Bf16, Some(plan)))),
+            ("another family's launch", Box::new(launch("glm5", MlaKvLayout::Fp8, Fp8, None))),
+            ("an i8 launch", Box::new(launch("glm5_flash", I8, Bf16, Some(plan)))),
+        ]
+    }
+
+    /// Every way to attach is refused unless the set is fresh, before the file is read: the first two
+    /// name a file that doesn't exist. Every case runs before the test fails.
+    #[test]
+    fn a_manifest_is_attached_only_to_a_fresh_set() {
+        use cuteafd_core::coordinator_programs::launch::LaunchProgramsError;
+        let mock = RecordMock::new(&record_entries());
+        let library = mock.library();
+        let missing = mock.manifest.with_file_name("missing.json");
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&mock.manifest).unwrap()).unwrap();
+        let text = "a manifest can be attached only to a set with none attached and nothing selected";
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for (state, set) in used_sets(&library, &mock.manifest) {
+            for (way, result) in [("with_manifest", set().with_manifest(&missing)),
+                ("with_manifest_for_sms", set().with_manifest_for_sms(&missing, 188)),
+                ("with_manifest, a real file", set().with_manifest(&mock.manifest)),
+                ("attach", set().attach(value.clone(), Some(170)))] {
+                cases += 1;
+                let error = result.err();
+                if !error.as_ref().is_some_and(|e| matches!(e.downcast_ref(), Some(LaunchProgramsError::AttachNotFresh))
+                    && e.to_string() == text) {
+                    failures.push(format!("{state}, {way}: {:?}", error.map(|e| e.to_string())));
+                }
+            }
+        }
+        assert_eq!(cases, 12 * 4);
+        assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
+        // A fresh set still gives today's error for the missing file, and still attaches the real one.
+        for result in [library.programs().unwrap().with_manifest(&missing),
+            library.programs().unwrap().with_manifest_for_sms(&missing, 188)] {
+            assert_eq!(result.err().unwrap().to_string(), format!("reading {}", missing.display()));
+        }
+        assert!(library.programs().unwrap().with_manifest(&mock.manifest).is_ok());
+        assert!(library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 188).is_ok());
+    }
+
+    /// Without the check, this would attach: the counts, the names and the pointer counts all match. The
+    /// launch's i8 export would keep its native index but get the FP8 program's metadata.
+    #[test]
+    fn a_launch_keeps_its_own_metadata_when_the_same_names_could_attach_again() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::launch::{LaunchPrograms, LaunchProgramsError};
+        use cuteafd_core::MlaKvLayout::I8;
+        use serde_json::json;
+        let entry = |name: &str, geometry: serde_json::Value, scratch: u64| json!({"name": name, "pointers": [{"name": "p"}],
+            "capacity_rows": 64, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": scratch}});
+        let (base, export) = ("glmf_mla_producer_m64", "glmf_mla_producer_kvi8_m64");
+        let mock = RecordMock::new(&[entry(export, json!({"kv_cache": I8.program_tag(), "record_bytes": 544}), 8)]);
+        let library = mock.library();
+        let launch = LaunchPrograms { family: "glm5_flash", record: I8, precision: AttentionPrecision::Fp8 };
+        let launched = library.programs().unwrap().for_launch(&selected(&mock.manifest, launch), None, |_| true).unwrap();
+        assert_eq!((launched.names().collect::<Vec<_>>(), launched.export_name(base)), (vec![base], Some(export)));
+        let fp8 = mock.manifest.with_file_name("fp8.json");
+        std::fs::write(&fp8, serde_json::to_vec(&json!({"programs": [entry(base, json!({"record_bytes": 528}), 5)]})).unwrap()).unwrap();
+        let error = match launched.with_manifest(&fp8) {
+            Ok(changed) => panic!("attached again: {} has scratch {:?}", changed.export_name(base).unwrap(), changed.spec(base).unwrap().scratch),
+            Err(error) => error,
+        };
+        assert!(matches!(error.downcast_ref(), Some(LaunchProgramsError::AttachNotFresh)), "{error}");
+    }
+
+    /// Once a launch succeeds, its precision and attention plan can't change, whatever its record.
+    /// Other sets still accept the same calls in the same orders. Every case runs before the test fails.
+    #[test]
+    fn a_launch_refuses_later_precision_and_attention_plans() {
+        use cuteafd_core::attention::AttentionPrecision::{Bf16, Fp8};
+        use cuteafd_core::coordinator_programs::{launch::{LaunchPrograms, LaunchProgramsError}, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::{self, I4, I8};
+        let mock = RecordMock::new(&record_entries());
+        let library = mock.library();
+        let plan = AttentionReductionPlan::new(64, None, Some(8)).unwrap();
+        let text = "a launch's programs are final: their precision and attention plan can't change";
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for (family, record, precision) in [("glm5_flash", MlaKvLayout::Fp8, Fp8), ("glm5_flash", MlaKvLayout::Fp8, Bf16),
+            ("glm5", MlaKvLayout::Fp8, Fp8), ("glm5", MlaKvLayout::Fp8, Bf16), ("glm5_flash", MlaKvLayout::Bf16, Fp8),
+            ("glm5_flash", I8, Bf16), ("glm5_flash", I4, Fp8)] {
+            let launch = LaunchPrograms { family, record, precision };
+            for first in [None, Some(plan)] {
+                let launched = || library.programs().unwrap().for_launch(&selected(&mock.manifest, launch), first, |_| true).unwrap();
+                assert!(launched().launched && !launched().fresh);
+                for (call, result) in [("FP8 precision", launched().with_sparse_mla_precision(Fp8, |_| true)),
+                    ("BF16 precision", launched().with_sparse_mla_precision(Bf16, |_| true)),
+                    ("attention plan", launched().with_attention_plan(plan, |_| true))] {
+                    cases += 1;
+                    let error = result.err();
+                    if !error.as_ref().is_some_and(|e| matches!(e.downcast_ref(), Some(LaunchProgramsError::Launched))
+                        && e.to_string() == text) {
+                        failures.push(format!("{family} {record} {precision}, plan {}, {call}: {:?}", first.is_some(), error.map(|e| e.to_string())));
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 7 * 2 * 3);
+        assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
+        // Sets that weren't launched, in both orders and repeated.
+        let attached = || library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+        let keep = |name: &str| name.starts_with("glmf");
+        for programs in [attached().with_sparse_mla_precision(Bf16, keep).and_then(|p| p.with_attention_plan(plan, keep)),
+            attached().with_attention_plan(plan, keep).and_then(|p| p.with_sparse_mla_precision(Bf16, keep)),
+            attached().with_sparse_mla_precision(Fp8, keep).and_then(|p| p.with_sparse_mla_precision(Fp8, keep)),
+            attached().with_attention_plan(plan, keep).and_then(|p| p.with_attention_plan(plan, keep))] {
+            assert!(!programs.unwrap().launched);
+        }
+        let error = attached().with_mla_record("glm5_flash", I8).unwrap().with_sparse_mla_precision(Fp8, keep).err().unwrap();
+        assert!(error.to_string().contains("precision selection does not apply"), "{error}");
     }
 
     /// Attaching compares only counts and names, so a repeated name can hide another program. The
