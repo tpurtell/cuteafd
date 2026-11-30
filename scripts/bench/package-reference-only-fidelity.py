@@ -22,6 +22,7 @@ from fidelity_windows import (
     LONGCTX_WINDOWS,
     canonical,
     is_constructed_fixture_flag,
+    load_json_strict,
     validate_longctx_prefix_probe,
     validate_longctx_prefix_qualification,
     validate_public_metadata,
@@ -105,11 +106,23 @@ def verify_longctx_raw_prefix2_files(source, panel, meta, proof, inventory):
     for probe_meta_path in probe_metas:
         probe_dir_rel = probe_meta_path.parent.relative_to(source)
         contained_no_symlink(source, probe_dir_rel)
-        contained_no_symlink(source, probe_meta_path.relative_to(source))
+        pm_rel = str(probe_meta_path.relative_to(source))
+        contained_no_symlink(source, pm_rel)
         probe_win_path = probe_meta_path.parent / 'windows.json'
-        contained_no_symlink(source, probe_win_path.relative_to(source))
-        probe_set = json.loads(probe_win_path.read_text())
-        probe_meta = json.loads(probe_meta_path.read_text())
+        pw_rel = str(probe_win_path.relative_to(source))
+        contained_no_symlink(source, pw_rel)
+        # Read-once-hash-once for probe JSONs and verify both against golden-seal.json.
+        pw_bytes = probe_win_path.read_bytes()
+        pm_bytes = probe_meta_path.read_bytes()
+        pw_inv = inventory.get(pw_rel)
+        pm_inv = inventory.get(pm_rel)
+        if (pw_inv is None or pw_inv.get('sha256') != hashlib.sha256(pw_bytes).hexdigest()
+                or pw_inv.get('bytes') != len(pw_bytes)
+                or pm_inv is None or pm_inv.get('sha256') != hashlib.sha256(pm_bytes).hexdigest()
+                or pm_inv.get('bytes') != len(pm_bytes)):
+            raise ValueError('real longctx-v1 raw probe metadata missing, altered, or unsealed')
+        probe_set = load_json_strict(pw_bytes, pw_rel)
+        probe_meta = load_json_strict(pm_bytes, pm_rel)
         validate_longctx_prefix_probe(probe_set, panel)
         band = probe_set['length_band']
         if band in seen_bands:
@@ -120,11 +133,23 @@ def verify_longctx_raw_prefix2_files(source, panel, meta, proof, inventory):
                 or probe_meta.get('set_sha256') != probe_set['set_sha256']
                 or probe_meta.get('source_pin') != meta['source_pin']
                 or probe_meta.get('snapshot_identity') != meta['snapshot_identity']
+                or probe_meta.get('mtp') is not False
+                or probe_meta.get('use_cache') is not False
+                or probe_meta.get('attention') != 'eager'
+                or probe_meta.get('geometry', 'tiled') != 'tiled'
+                or 'official_full' in probe_meta
                 or len(probe_meta.get('windows', [])) != 2):
-            raise ValueError(f'real longctx-v1 {band} raw probe metadata differs from sealed golden')
+            raise ValueError(f'real longctx-v1 {band} raw probe metadata or execution policy differs from sealed golden')
         for i, entry in enumerate(probe_meta['windows']):
             size = band_proof['lengths'][i]
             expected_bytes = (size - band_proof['proof_score_from']) * vocab * 4
+            rel_tokens = str(probe_dir_rel / entry['path'] / 'tokens.bin')
+            tok_disk = contained_no_symlink(source, rel_tokens)
+            tok_inv = inventory.get(rel_tokens)
+            if (not tok_disk.is_file() or tok_inv is None
+                    or tok_inv.get('sha256') != digest(tok_disk)
+                    or tok_inv.get('bytes') != tok_disk.stat().st_size):
+                raise ValueError(f'real longctx-v1 {band} raw probe tokens.bin missing, altered, or unsealed')
             rel_logits = str(probe_dir_rel / entry['path'] / 'logits.bin')
             disk_path = contained_no_symlink(source, rel_logits)
             inv_entry = inventory.get(rel_logits)
@@ -138,7 +163,7 @@ def verify_longctx_raw_prefix2_files(source, panel, meta, proof, inventory):
         raise ValueError('real longctx-v1 packaging requires both 16-24K and 24-32K raw probes on disk')
 
 
-def expected_source_pins(meta):
+def expected_source_pins_from_meta(meta):
     """Load the identity provider recorded by the sealed golden, never a family alias."""
     import importlib
     provider = meta.get('source_identity_provider')
@@ -572,15 +597,25 @@ def official_forward_note(meta):
 
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
             text_source_description=None, text_source_provenance=None, profile='standard',
-            allow_constructed_fixture=False):
+            allow_constructed_fixture=False, pre_publish_check=None,
+            resolve_source_identity_provider=False):
     if profile not in ('standard', LONGCTX_PROFILE):
         raise ValueError(f'unsupported packaging profile: {profile}')
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
-    read = lambda name: json.loads(contained(source, name).read_text())
-    meta, panel = read('golden/meta.json'), read('golden/windows.json')
-    validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     is_longctx = profile == LONGCTX_PROFILE
+
+    def read_checked_json(name):
+        raw = contained(source, name).read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        parsed = load_json_strict(raw, name) if is_longctx else json.loads(raw)
+        return parsed, sha
+
+    meta, meta_sha = read_checked_json('golden/meta.json')
+    panel, panel_sha = read_checked_json('golden/windows.json')
+    validation, _ = read_checked_json('reference-validation.json')
+    seal, seal_sha = read_checked_json('golden-seal.json')
+    full_seal, full_seal_sha = read_checked_json('full.sha256.json')
     panel_constructed = is_constructed_fixture_flag(panel, 'panel')
     meta_constructed = is_constructed_fixture_flag(meta, 'golden meta')
     val_constructed = is_constructed_fixture_flag(validation, 'reference validation')
@@ -599,20 +634,19 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             if not (panel_constructed and meta_constructed and val_constructed and proof_constructed):
                 raise ValueError('constructed fixture requires non_quality_constructed_fixture=true in panel, meta, validation, and prefix_qualification')
         validate_set(panel, allow_constructed_fixture=allow_constructed_fixture)
+        if meta.get('family') != panel['family'] or meta.get('checkpoint') != panel['checkpoint']:
+            raise ValueError('golden meta family/checkpoint differs from panel')
+        # Finding #10: strict longctx snapshot binding applies ONLY to longctx-v1;
+        # standard panels retain optional-pin semantics (e.g., fidelity-set.py --backend probe).
+        validate_snapshot_binding(panel, meta['snapshot_identity'])
     else:
         if panel.get('profile') is not None:
             raise ValueError('standard packaging refuses non-standard panel profile')
         if is_constructed:
             raise ValueError('non_quality_constructed_fixture is refused in standard packaging')
-    if meta.get('family') != panel['family'] or meta.get('checkpoint') != panel['checkpoint']:
-        raise ValueError('golden meta family/checkpoint differs from panel')
-    if is_longctx:
-        # Finding #10: strict longctx snapshot binding applies ONLY to longctx-v1;
-        # standard panels retain optional-pin semantics (e.g., fidelity-set.py --backend probe).
-        validate_snapshot_binding(panel, meta['snapshot_identity'])
     validate_text_source(panel)
     text_description = text_source_note(panel, text_source_description)
-    rows = read('full/rows.json')
+    rows, rows_sha = read_checked_json('full/rows.json')
     set_id = panel['set_sha256']
     caveat = panel_caveat(panel)
     launch_note = sparse_launch_note(meta)
@@ -621,17 +655,24 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     layout_ok = (len(panel['windows']) == LONGCTX_WINDOWS) if is_longctx else bool(standard_layout(panel['windows']))
     if not (validation['passed'] is True and validation['engine_parity'] is False
             and validation['set_sha256'] == seal['set_sha256'] == full_seal['set_sha256'] == meta['set_sha256'] == rows['set_sha256'] == set_id
-            and validation['golden_seal_sha256'] == digest(source / 'golden-seal.json')
-            and validation['full_seal_sha256'] == seal['full_seal_sha256'] == digest(source / 'full.sha256.json')
+            and validation['golden_seal_sha256'] == seal_sha
+            and validation['full_seal_sha256'] == seal['full_seal_sha256'] == full_seal_sha
             and validation['scored_tokens'] == meta['scored_tokens'] == LONGCTX_SCORED_ROWS * len(panel['windows'])
             and np.isfinite(meta['nll']) and meta['nll'] >= 0 and abs(validation['nll'] - meta['nll']) <= 1e-8
             and layout_ok
             and meta['mtp'] is False and meta['use_cache'] is False and meta['attention'] == 'eager'):
         raise ValueError('unsealed or mismatched oracle evidence')
     inventory = {e['path']: e for e in seal['files']}
-    for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
-        if digest(source / name) != inventory[name]['sha256']:
+    for name, observed_sha in (
+        ('golden/meta.json', meta_sha),
+        ('golden/windows.json', panel_sha),
+        ('full/rows.json', rows_sha),
+    ):
+        if observed_sha != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
+    # Review #363 NIT 3: only import a family source_identity_provider AFTER golden/meta.json passes seal verification.
+    if is_longctx and expected_source_pins is None and resolve_source_identity_provider:
+        expected_source_pins = expected_source_pins_from_meta(meta)
     proof = meta.get('prefix_qualification')
     if is_longctx:
         # Finding #1: route longctx-v1 admission through validate_reference() so geometry="official-full"
@@ -667,19 +708,18 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             or tokenizer_pin.get('tokenizer_files') != meta['snapshot_identity'].get('tokenizer_files')):
         raise ValueError('reference tokenizer differs')
     for window in panel['windows']:
-        if window.get('media', []) != [] or len(window['tokens']) - window['score_from'] != 512:
+        bad_media = (window.get('media', []) != []) if is_longctx else bool(window.get('media'))
+        if bad_media or len(window['tokens']) - window['score_from'] != 512:
             raise ValueError('only the sealed text panel is supported')
         text = (tokenizer.decode(window['tokens']) if tokenizer_pin.get('tokenizer_kind') else
                 tokenizer.decode(window['tokens'], skip_special_tokens=False))
         validate_public_text(text, scored_text=True)
-    # Validate all provenance, platform, role metrics, policy floors, and full-row
-    # checksums BEFORE creating out/ so any failure leaves --out untouched.
     precision, arithmetic, runtime_source = root_description(meta, panel)
     public = public_panel(panel)
     provenance = reference_provenance(meta, panel)
-    if digest(source / 'platform.json') != inventory['platform.json']['sha256']:
+    runtime, runtime_sha = read_checked_json('platform.json')
+    if runtime_sha != inventory['platform.json']['sha256']:
         raise ValueError('sealed runtime provenance differs')
-    runtime = read('platform.json')
     provenance['runtime'] = validate_runtime_platform(runtime)
     equivalence = identity_note(identity, set_id) if identity else None
     if equivalence:
@@ -708,7 +748,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     sealed_rows = {e['path']: e for e in full_seal['files']}
     if set(entries) != {w['id'] for w in panel['windows']} or len(entries) != len(panel['windows']):
         raise ValueError('oracle coverage differs')
-    verified_windows = []
+    window_specs = []
     for window in panel['windows']:
         wid = window['id']
         if not wid or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_-' for c in wid):
@@ -716,36 +756,64 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         entry = entries[wid]
         path = contained(source / 'full', entry['path'])
         if (entry['positions'] != list(range(window['score_from'], len(window['tokens'])))
-                or entry['shape'] != [512, rows['vocab']] or path.stat().st_size != 512 * rows['vocab'] * 2
-                or digest(path) != entry['sha256'] or entry['sha256'] != sealed_rows[entry['path']]['sha256']):
+                or entry['shape'] != [512, rows['vocab']]
+                or entry['sha256'] != sealed_rows[entry['path']]['sha256']):
             raise ValueError('full oracle checksum or geometry differs')
-        verified_windows.append((window, wid, entry, path))
+        window_specs.append((window, wid, entry, path))
     if not license_path.is_file():
         raise ValueError(f'missing license file: {license_path}')
-    # Finding #3: stage inside a temporary sibling directory and atomically rename into --out
-    # ONLY after all writes, license copy, qualification, manifest, and README checks succeed.
+    # Review #363 #3 & #4: keep staging_parent private (0700), build inside a normal-umask
+    # child staged_out, copy-and-hash each row file once into private scratch before compacting
+    # (zero double-open TOCTOU), run ALL privacy/pre_publish checks BEFORE renaming staged_out -> out,
+    # and always clean up only this run's staging_parent in finally.
     out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f'.{out.name}.staging-', dir=out.parent))
+    staging_parent = Path(tempfile.mkdtemp(prefix=f'.{out.name}.staging-', dir=out.parent))
     try:
-        destination = staging / config
+        staged_out = staging_parent / out.name
+        staged_out.mkdir()
+        destination = staged_out / config
         destination.mkdir(parents=True)
         (destination / 'windows.json').write_bytes(canonical(public) + b'\n')
-        shutil.copyfile(license_path, destination / 'LICENSE')
+        license_bytes = license_path.read_bytes()
+        validate_public_text(license_bytes.decode('utf-8'))
+        (destination / 'LICENSE').write_bytes(license_bytes)
+        expected_row_bytes = 512 * rows['vocab'] * 2
         files = []
-        for window, wid, entry, path in verified_windows:
-            full = np.memmap(path, dtype='<f2', mode='r', shape=(512, rows['vocab']))
-            tensors = compact_tensors(full, window)
+        for window, wid, entry, path in window_specs:
+            # Copy source bytes ONCE into private 0700 parent while computing SHA-256 (eliminates TOCTOU).
+            private_copy = staging_parent / f'.row-{wid}.f16'
+            hasher = hashlib.sha256()
+            copied = 0
+            with path.open('rb') as src_stream, private_copy.open('wb') as dst_stream:
+                while chunk := src_stream.read(8 * 1024 * 1024):
+                    hasher.update(chunk)
+                    dst_stream.write(chunk)
+                    copied += len(chunk)
+            if copied != expected_row_bytes or hasher.hexdigest() != entry['sha256']:
+                raise ValueError('full oracle checksum or geometry differs')
+            try:
+                full = np.memmap(private_copy, dtype='<f2', mode='r', shape=(512, rows['vocab']))
+                tensors = compact_tensors(full, window)
+                del full
+            finally:
+                private_copy.unlink(missing_ok=True)
             target = destination / f'{wid}.safetensors'
             save_file(tensors, str(target))
             files.append(dict(window=wid, path=target.name, bytes=target.stat().st_size,
                               sha256=digest(target), shape=[512, 1024], source_full_sha256=entry['sha256']))
             print(f'packaged {config}/{wid}', flush=True)
         if is_longctx:
+            # Review #363 #5: encode staged-only / non-publishable limits inside qualification.json
+            # and manifest.json (before hashing) so copying the folder can never strip the staging guard.
             qualification = dict(schema='cuteafd.fidelity.qualification/2', profile=LONGCTX_PROFILE,
-                                 kind='reference', qualifies=not is_constructed,
+                                 kind='reference',
+                                 qualifies=False,
+                                 reference_checks_passed=not is_constructed,
+                                 staged_only=True,
+                                 publishable=False,
                                  **role_metrics,
                                  engine_parity=False,
-                                 qualification_scope='longctx-v1 (16K-32K only): reference logits, storage and prefix/2 invariance',
+                                 qualification_scope='longctx-v1 (16K-32K only): staged reference logits, storage and prefix/2 checks only; does not prove engine quality or authorize publishing',
                                  set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
                                  prefix_qualification=meta['prefix_qualification'], reference_validation=validation,
                                  reference_provenance=provenance, panel_caveat=caveat)
@@ -764,7 +832,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         (destination / 'qualification.json').write_bytes(canonical(qualification) + b'\n')
         snapshot = meta['snapshot_identity']
         manifest = dict(schema='cuteafd.fidelity.dataset/2' if is_longctx else 'cuteafd.fidelity.dataset/1',
-                        **({'profile': LONGCTX_PROFILE, 'scope_tokens': [16384, 32768]} if is_longctx else {}),
+                        **({'profile': LONGCTX_PROFILE, 'scope_tokens': [16384, 32768],
+                            'staged_only': True, 'publishable': False} if is_longctx else {}),
                         kind='reference-top1024-plus-tail', config=config,
                         family=panel['family'], checkpoint=panel['checkpoint'], root_checkpoint=dict(id=snapshot['checkpoint'], revision=snapshot['snapshot_revision']),
                         set_sha256=set_id, vocab=rows['vocab'], top_k=1024,
@@ -773,7 +842,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                         files=files, licence_files=[dict(path='LICENSE', sha256=digest(destination / 'LICENSE'))],
                         packaging_source_commit=subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip(),
                         packaging_source_sha256=digest(Path(__file__)),
-                        publication_status='CONSTRUCTED_MOCK_ONLY' if (is_longctx and is_constructed) else 'REFERENCE',
+                        publication_status=('CONSTRUCTED_MOCK_ONLY' if is_constructed else 'STAGED_ONLY') if is_longctx else 'REFERENCE',
                         text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
         if is_longctx and is_constructed:
             manifest['non_quality_constructed_fixture'] = True
@@ -791,11 +860,19 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             role_note_text = longctx_role_note(role_metrics, provider_limitation=provider_limitation)
             std_note_text = ''
             prefix_note_text = longctx_prefix_note(proof)
-            fixture_banner = (
-                '> **NON-QUALITY CONSTRUCTED FIXTURE:** Mock pipeline test artifact only (`non_quality_constructed_fixture: true`); '
-                'never valid fidelity or release evidence.\n\n'
-                if is_constructed else ''
-            )
+            publish_line = 'Staged reference checks only (`staged_only: true`, `publishable: false`); does not prove engine quality and is not publishable until dataset/2 consumer support is enabled.\n'
+            if is_constructed:
+                fixture_banner = (
+                    '> **NON-QUALITY CONSTRUCTED FIXTURE (`staged_only: true`, `publishable: false`):** '
+                    'Mock pipeline test artifact only (`non_quality_constructed_fixture: true`); '
+                    'never valid fidelity or release evidence.\n\n'
+                )
+            else:
+                fixture_banner = (
+                    '> **STAGED ONLY (`staged_only: true`, `publishable: false`):** '
+                    'Staged long-context reference bundle pending dataset/2 consumer support; '
+                    'does not prove engine quality and must not be published or used as quality evidence.\n\n'
+                )
         else:
             panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
                                  if own_text(panel) else
@@ -806,6 +883,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             role_note_text = reference_role_note(role_metrics, provider_limitation=provider_limitation)
             std_note_text = standard_generated_note(generated_rows)
             prefix_note_text = 'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n'
+            publish_line = 'No engine run is required to finish or publish this dataset.\n'
             fixture_banner = ''
         provider_json_block = (
             '\nCaptured text-source endpoint metadata:\n\n```json\n'
@@ -827,7 +905,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 f'{official_forward_note(meta)}'
                 f'{launch_note}'
                 f'{implementation_note(runtime_source)}'
-                'No engine run is required to finish or publish this dataset.\n'
+                f'{publish_line}'
                 f'Declared policy floors: top-1 >={expect["top1_min"]:.0%}, KL <={expect["kl_max"]:.2f} nat, '
                 'confident top-1 >=96%, top-3 >=97%.\n\n'
                 '## Storage\n\n'
@@ -854,12 +932,13 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 sha256=digest(destination / 'manifest.json'),
                 non_quality_constructed_fixture=True,
                 qualifies=False,
+                staged_only=True,
                 publishable=False,
                 publication_status='CONSTRUCTED_MOCK_ONLY',
             )
-            (staging / 'mock-fixture-receipt.json').write_bytes(canonical(result) + b'\n')
+            (staged_out / 'mock-fixture-receipt.json').write_bytes(canonical(result) + b'\n')
         elif is_longctx:
-            # Finding #9: keep longctx-v1 staged-only (no live config-entry.json advertisement)
+            # Finding #9 / #363 #5: keep longctx-v1 staged-only (no live config-entry.json advertisement)
             # until the cuteafd-bench dataset/2 + qualification/2 consumer lands on dev.
             result = dict(
                 name=config,
@@ -869,17 +948,19 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 consumer_schema='cuteafd.fidelity.dataset/2',
                 staged_only=True,
                 publishable=False,
+                publication_status='STAGED_ONLY',
             )
-            (staging / 'staged-entry.json').write_bytes(canonical(result) + b'\n')
+            (staged_out / 'staged-entry.json').write_bytes(canonical(result) + b'\n')
         else:
             # This is an index entry, not a replacement for the shared live configs.json.
             result = dict(name=config, path=f'{config}/manifest.json', sha256=digest(destination / 'manifest.json'))
-            (staging / 'config-entry.json').write_bytes(canonical(result) + b'\n')
-        staging.rename(out)
+            (staged_out / 'config-entry.json').write_bytes(canonical(result) + b'\n')
+        if pre_publish_check is not None:
+            pre_publish_check(destination, manifest)
+        staged_out.rename(out)
         return result
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)
 
 
 def main():
@@ -895,16 +976,18 @@ def main():
     parser.add_argument('--allow-constructed-fixture-for-mock-test', action='store_true',
                         help='mock-test only: admit non_quality_constructed_fixture=true inputs for longctx-v1')
     args = parser.parse_args()
-    expected = None
-    meta_path = args.source / 'golden/meta.json'
-    if meta_path.is_file():
-        expected = expected_source_pins(json.loads(meta_path.read_bytes()))
+    kwargs = dict(
+        text_source_description=args.text_source_description,
+        text_source_provenance=args.text_source_provenance,
+    )
+    if args.profile != 'standard':
+        kwargs.update(
+            profile=args.profile,
+            allow_constructed_fixture=args.allow_constructed_fixture_for_mock_test,
+            resolve_source_identity_provider=True,
+        )
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
-                             args.identity_proof, expected_source_pins=expected,
-                             text_source_description=args.text_source_description,
-                             text_source_provenance=args.text_source_provenance,
-                             profile=args.profile,
-                             allow_constructed_fixture=args.allow_constructed_fixture_for_mock_test), indent=2))
+                             args.identity_proof, **kwargs), indent=2))
     print('Staged only; no upload or engine qualification performed.')
 
 

@@ -375,6 +375,20 @@ def canonical(value: object) -> bytes:
                       allow_nan=False).encode()
 
 
+def load_json_strict(raw: bytes | str, label: str = "json") -> object:
+    """Parse JSON while refusing any duplicate object keys (Review #363 NIT 4)."""
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r} in {label}")
+            out[key] = value
+        return out
+
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
 def set_hash(manifest: dict) -> str:
     return hashlib.sha256(canonical({k: v for k, v in manifest.items() if k != "set_sha256"})).hexdigest()
 
@@ -470,6 +484,7 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
     seen_prompt_ids = set()
     seen_prompt_hashes = set()
     seen_window_hashes = set()
+    seen_scored_context_prefixes = set()
     cell_counts = {(b, band): 0 for b in LONGCTX_DOMAINS for band in ("16-24K", "24-32K")}
     upper_edge_counts = {b: 0 for b in LONGCTX_DOMAINS}
     has_ceiling_window = False
@@ -529,6 +544,17 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
         if win_sha in seen_window_hashes:
             raise ValueError("longctx-v1 requires distinct window token hashes")
         seen_window_hashes.add(win_sha)
+        # Review #363 #6: refuse prefix-overlapping windows that repeat scored positions & earlier context.
+        prefix_hasher = hashlib.sha256()
+        prefix_hasher.update(np.asarray(tokens[:start], dtype="<i4").tobytes())
+        for pos in range(start, len(tokens)):
+            ctx_digest = prefix_hasher.digest()
+            if ctx_digest in seen_scored_context_prefixes:
+                raise ValueError(
+                    f"longctx-v1 windows repeat scored position context prefix (window {name} pos {pos})"
+                )
+            seen_scored_context_prefixes.add(ctx_digest)
+            prefix_hasher.update(int(tokens[pos]).to_bytes(4, "little"))
         cell_counts[(block, band)] += 1
         if start >= LONGCTX_UPPER_EDGE_SCORE_FROM:
             upper_edge_counts[block] += 1
@@ -585,7 +611,12 @@ def validate_set(manifest: dict, *, allow_constructed_fixture: bool = False) -> 
 
 
 def load_set(path: Path, family: str | None = None, *, allow_constructed_fixture: bool = False) -> dict:
-    payload = json.loads(path.read_text())
+    raw = path.read_bytes()
+    payload = json.loads(raw)
+    if (isinstance(payload, dict)
+            and (payload.get("profile") == LONGCTX_PROFILE
+                 or payload.get("schema") == LONGCTX_PREFIX_PROBE_SCHEMA)):
+        payload = load_json_strict(raw, str(path.name))
     active_probe = _ACTIVE_LONGCTX_PROBE_CTX.get()
     if (active_probe is not None
             and payload.get("schema") == LONGCTX_PREFIX_PROBE_SCHEMA
@@ -768,6 +799,9 @@ def _qualify_longctx_prefix2(a, manifest: dict, execute) -> dict:
     if (longest_ext_array.shape != (LONGCTX_SCORED_ROWS, shared_vocab)
             or not bool(np.isfinite(longest_ext_array).all())):
         raise ValueError("longctx-v1 longest_boundary tail logits invalid or non-finite")
+    # Review #363 #2: never fabricate passed=True / bit_exact=True before the canonical longest
+    # window has been computed and compared bit-for-bit against the 24-32K extended probe tail.
+    # finish_golden() performs the real canonical-vs-probe comparison once canonical logits exist.
     longest_boundary = {
         "source_window": longest_window["id"],
         "source_window_tokens_sha256": tokens_sha256(longest_window["tokens"]),
@@ -775,12 +809,13 @@ def _qualify_longctx_prefix2(a, manifest: dict, execute) -> dict:
         "length": len(longest_window["tokens"]),
         "rows": LONGCTX_SCORED_ROWS,
         "vocab": shared_vocab,
-        "passed": True,
+        "comparison_status": "pending_canonical_comparison",
+        "passed": False,
         "finite": True,
-        "bit_exact": True,
+        "bit_exact": False,
         "different_rows": [],
         "argmax_disagreements": 0,
-        "logits_sha256": hashlib.sha256(longest_ext_array.tobytes()).hexdigest(),
+        "probe_tail_logits_sha256": hashlib.sha256(longest_ext_array.tobytes()).hexdigest(),
     }
     proof = {
         "schema": LONGCTX_PREFIX_SCHEMA,
@@ -791,17 +826,168 @@ def _qualify_longctx_prefix2(a, manifest: dict, execute) -> dict:
         "source_pin": shared_pin,
         "fixed_rows": 128,
         "vocab": shared_vocab,
-        "passed": True,
+        "passed": False,
         "finite": True,
         "bands": bands_proof,
         "longest_boundary": longest_boundary,
     }
     if allow_constructed:
         proof["non_quality_constructed_fixture"] = True
-    validate_longctx_prefix_qualification(
-        proof, manifest, shared_identity, shared_pin, allow_constructed_fixture=allow_constructed
-    )
     return proof
+
+
+def _no_symlink_under(base: Path, target: Path) -> Path:
+    rel = target.relative_to(base)
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinked golden path refused: {cur.relative_to(base)}")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base.resolve()):
+        raise ValueError(f"golden path escapes root: {target}")
+    return resolved
+
+
+def verify_longctx_longest_boundary_raw(
+    golden_dir: Path,
+    manifest: dict,
+    meta: dict,
+    *,
+    require_proof_match: bool = True,
+) -> dict:
+    """Compare on-disk canonical longest-window F32 logits against the 24-32K extended probe tail."""
+    golden_dir = golden_dir.resolve()
+    proof = meta.get("prefix_qualification")
+    if not isinstance(proof, dict):
+        raise ValueError("longctx-v1 missing prefix_qualification for longest_boundary check")
+    lb = proof.get("longest_boundary")
+    band2 = proof.get("bands", {}).get("24-32K")
+    if not isinstance(lb, dict) or not isinstance(band2, dict):
+        raise ValueError("longctx-v1 prefix/2 missing longest_boundary or 24-32K band proof")
+    vocab = proof.get("vocab")
+    if type(vocab) is not int or vocab < LONGCTX_MIN_VOCAB:
+        raise ValueError("longctx-v1 longest_boundary requires vocab > 1024")
+    source_wid = lb.get("source_window")
+    if band2.get("source_window") != source_wid:
+        raise ValueError("prefix/2 24-32K band probe must target the same longest canonical window as longest_boundary")
+    entries = {w["id"]: w for w in meta.get("windows", []) if isinstance(w, dict) and "id" in w}
+    lb_entry = entries.get(source_wid)
+    if lb_entry is None or not isinstance(lb_entry.get("path"), str):
+        raise ValueError("longctx-v1 golden meta missing longest_boundary canonical window entry")
+    canon_path = golden_dir / lb_entry["path"] / "logits.bin"
+    _no_symlink_under(golden_dir, canon_path)
+    expected_canon_bytes = LONGCTX_SCORED_ROWS * vocab * 4
+    if not canon_path.is_file() or canon_path.stat().st_size != expected_canon_bytes:
+        raise ValueError("longctx-v1 canonical longest_boundary logits.bin missing or wrong size")
+    canon_bytes = canon_path.read_bytes()
+    canon_sha = hashlib.sha256(canon_bytes).hexdigest()
+    canon_arr = np.frombuffer(canon_bytes, dtype="<f4").reshape(LONGCTX_SCORED_ROWS, vocab)
+
+    # Locate the raw 24-32K probe under golden_dir/prefix-gate-*/
+    probe_metas = sorted(golden_dir.glob("prefix-gate-*/meta.json"))
+    ext_bytes = None
+    ext_sha = None
+    for pm_path in probe_metas:
+        probe_root = pm_path.parent
+        _no_symlink_under(golden_dir, probe_root)
+        _no_symlink_under(golden_dir, pm_path)
+        pw_path = probe_root / "windows.json"
+        _no_symlink_under(golden_dir, pw_path)
+        probe_set = load_json_strict(pw_path.read_bytes(), str(pw_path.name))
+        if probe_set.get("length_band") != "24-32K":
+            continue
+        validate_longctx_prefix_probe(probe_set, manifest)
+        probe_meta = load_json_strict(pm_path.read_bytes(), str(pm_path.name))
+        if (probe_set.get("source_window") != source_wid
+                or probe_meta.get("set_sha256") != probe_set.get("set_sha256")
+                or probe_meta.get("source_pin") != meta.get("source_pin")
+                or probe_meta.get("snapshot_identity") != meta.get("snapshot_identity")
+                or probe_meta.get("mtp") is not False
+                or probe_meta.get("use_cache") is not False
+                or probe_meta.get("attention") != "eager"
+                or probe_meta.get("geometry", "tiled") != "tiled"
+                or "official_full" in probe_meta
+                or len(probe_meta.get("windows", [])) != 2):
+            raise ValueError("longctx-v1 24-32K probe provenance or execution policy mismatch")
+        ext_entry = probe_meta["windows"][1]
+        ext_path = probe_root / ext_entry["path"] / "logits.bin"
+        _no_symlink_under(golden_dir, ext_path)
+        ext_rows = band2["lengths"][1] - band2["proof_score_from"]
+        if not ext_path.is_file() or ext_path.stat().st_size != ext_rows * vocab * 4:
+            raise ValueError("longctx-v1 24-32K extended probe logits.bin missing or wrong size")
+        ext_bytes = ext_path.read_bytes()
+        ext_sha = hashlib.sha256(ext_bytes).hexdigest()
+        if ext_sha != band2["logits_sha256"][1]:
+            raise ValueError("longctx-v1 24-32K extended probe logits.bin sha256 mismatch")
+        break
+    if ext_bytes is None or ext_sha is None:
+        raise ValueError("longctx-v1 24-32K extended probe missing for longest_boundary comparison")
+    ext_rows = band2["lengths"][1] - band2["proof_score_from"]
+    ext_arr = np.frombuffer(ext_bytes, dtype="<f4").reshape(ext_rows, vocab)
+    tail_arr = ext_arr[LONGCTX_PROOF_SHIFT:]
+    observed = prefix_comparison(canon_arr, tail_arr)
+    bit_exact = bool(observed["passed"] and observed["different_rows"] == [])
+    if require_proof_match:
+        if (lb.get("logits_sha256") != canon_sha
+                or not observed["passed"]
+                or not observed["finite"]
+                or not bit_exact
+                or observed["rows"] != LONGCTX_SCORED_ROWS
+                or observed["different_rows"] != []
+                or observed["argmax_disagreements"] != 0):
+            raise ValueError("prefix/2 longest_boundary canonical F32 rows disagree with independent 24-32K extended probe")
+    return {
+        "source_window": source_wid,
+        "canonical_logits_sha256": canon_sha,
+        "probe_extended_logits_sha256": ext_sha,
+        "probe_tail_logits_sha256": hashlib.sha256(tail_arr.tobytes()).hexdigest(),
+        "bit_exact": bit_exact,
+        **observed,
+    }
+
+
+def finalize_longctx_longest_boundary(
+    golden_dir: Path,
+    manifest: dict,
+    rows: list[dict],
+    proof: dict,
+    meta_fields: dict,
+) -> dict:
+    """Resolve pending longest_boundary claims using the real canonical-vs-probe F32 comparison."""
+    probe_meta_view = {
+        "family": manifest["family"],
+        "checkpoint": manifest["checkpoint"],
+        "set_sha256": manifest["set_sha256"],
+        "windows": rows,
+        "prefix_qualification": proof,
+        **meta_fields,
+    }
+    observed = verify_longctx_longest_boundary_raw(
+        golden_dir, manifest, probe_meta_view, require_proof_match=False
+    )
+    updated = copy.deepcopy(proof)
+    lb = updated["longest_boundary"]
+    lb.update({
+        "passed": observed["passed"],
+        "finite": observed["finite"],
+        "bit_exact": observed["bit_exact"],
+        "different_rows": observed["different_rows"],
+        "argmax_disagreements": observed["argmax_disagreements"],
+        "logits_sha256": observed["canonical_logits_sha256"],
+        "probe_extended_logits_sha256": observed["probe_extended_logits_sha256"],
+        "comparison_status": "verified_against_24_32k_extended_probe" if observed["bit_exact"] else "failed_canonical_comparison",
+    })
+    bands_ok = all(
+        updated["bands"][b].get("passed") is True and updated["bands"][b].get("finite") is True
+        for b in ("16-24K", "24-32K")
+    )
+    updated["passed"] = bool(bands_ok and observed["passed"] and observed["bit_exact"])
+    updated["finite"] = bool(bands_ok and observed["finite"])
+    (golden_dir / "prefix-qualification.json").write_bytes(canonical(updated) + b"\n")
+    if not updated["passed"]:
+        raise ValueError("longctx-v1 longest_boundary canonical F32 rows disagree with independent 24-32K extended probe")
+    return updated
 
 
 def qualify_prefix(a, manifest: dict, execute) -> dict:
@@ -1339,6 +1525,13 @@ def collect_runtime_platform() -> dict:
 
 
 def finish_golden(out: Path, manifest: dict, rows: list[dict], **meta) -> None:
+    if (manifest.get("profile") == LONGCTX_PROFILE
+            and manifest.get("schema") == SET_SCHEMA
+            and isinstance(meta.get("prefix_qualification"), dict)):
+        meta = dict(meta)
+        meta["prefix_qualification"] = finalize_longctx_longest_boundary(
+            out, manifest, rows, meta["prefix_qualification"], meta
+        )
     if os.environ.get('CUTEAFD_REFERENCE_IMAGE') or meta.get('platform', {}).get('capability') is not None:
         runtime = collect_runtime_platform()
         (out / 'platform.json').write_bytes(canonical(runtime) + b'\n')

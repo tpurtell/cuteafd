@@ -20,7 +20,15 @@ import numpy as np
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python/reference"))
-from fidelity_windows import LONGCTX_PROFILE, canonical, load_set, validate_qualification, validate_reference
+from fidelity_windows import (
+    LONGCTX_PROFILE,
+    canonical,
+    load_json_strict,
+    load_set,
+    validate_qualification,
+    validate_reference,
+    verify_longctx_longest_boundary_raw,
+)
 
 
 def tail_log_mass(logp, order):
@@ -32,12 +40,20 @@ def tail_log_mass(logp, order):
 
 def convert_windows(args) -> None:
     manifest = load_set(args.windows)
-    meta = json.loads((args.golden / "meta.json").read_text())
+    is_longctx = manifest.get("profile") == LONGCTX_PROFILE
+    meta_raw = (args.golden / "meta.json").read_bytes()
+    meta = load_json_strict(meta_raw, "golden/meta.json") if is_longctx else json.loads(meta_raw)
     if (meta.get("set_sha256") != manifest["set_sha256"] or meta.get("checkpoint") != manifest["checkpoint"]
             or meta.get("family") != manifest["family"]):
         raise ValueError("golden/set checkpoint or set hash mismatch")
-    if manifest.get("profile") == LONGCTX_PROFILE:
+    lb_verification = None
+    if is_longctx:
         validate_reference(meta, manifest)
+        # Review #363 #2: independently verify canonical longest_boundary F32 rows against
+        # the 24-32K extended probe tail BEFORE creating rows_dir or any output file.
+        lb_verification = verify_longctx_longest_boundary_raw(
+            args.golden, manifest, meta, require_proof_match=True
+        )
     else:
         validate_qualification(meta.get("prefix_qualification"), manifest, meta.get("snapshot_identity"))
     entries = {entry["id"]: entry for entry in meta["windows"]}
@@ -109,7 +125,8 @@ def convert_windows(args) -> None:
         "source": {"golden": args.golden.name, "snapshot": meta.get("snapshot"),
                    "reference": meta.get("reference"), "experts_snapshot": meta.get("experts_snapshot"),
                    "snapshot_identity": meta.get("snapshot_identity"),
-                   "prefix_qualification": meta["prefix_qualification"]},
+                   "prefix_qualification": meta["prefix_qualification"],
+                   **({"longest_boundary_verification": lb_verification} if lb_verification is not None else {})},
         "expect": {"kl_max": args.kl_max if args.kl_max is not None else 0.06,
                    "top1_min": args.top1_min if args.top1_min is not None else 0.90},
         "quick_windows": manifest["quick_windows"], "windows": windows}

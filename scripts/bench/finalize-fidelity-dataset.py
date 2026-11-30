@@ -123,16 +123,20 @@ def main():
     meta = json.loads((args.source / 'golden/meta.json').read_bytes())
     expected = expected_source_pins(meta)
     packager.validate_source_pins(meta['source_pin'], expected)
-    package_kwargs = dict(expected_source_pins=expected, text_source_description=args.text_source_description)
+    def _pre_publish_validate(staged_config, manifest):
+        for path in sorted(staged_config.rglob('*')):
+            if path.is_file() and path.suffix != '.safetensors':
+                validate_output_file(path, staged_config, manifest)
+
+    package_kwargs = dict(
+        expected_source_pins=expected,
+        text_source_description=args.text_source_description,
+        pre_publish_check=_pre_publish_validate,
+    )
     if args.profile != 'standard':
         package_kwargs['profile'] = args.profile
     index = packager.package(args.source, args.out, args.config, args.tokenizer, args.license, args.identity_proof,
                              **package_kwargs)
-    config = args.out / args.config
-    manifest = json.loads((config / 'manifest.json').read_text())
-    for path in config.rglob('*'):
-        if path.is_file() and path.suffix != '.safetensors':
-            validate_output_file(path, config, manifest)
     print(json.dumps(index, indent=2))
     print('Finished fidelity dataset; no upload performed.')
 

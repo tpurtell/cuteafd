@@ -371,6 +371,23 @@ def _stage_longctx_source(
     return src, tok_path, lic, panel
 
 
+def _position_logits_f32(positions: list[int], vocab_size: int) -> np.ndarray:
+    """Distinct, deterministic F32 logit row per absolute token position (Review #363 #8)."""
+    n = len(positions)
+    arr = np.full((n, vocab_size), -9.0, dtype="<f4")
+    pos_arr = np.asarray(positions, dtype=np.int64)
+    c0 = pos_arr % vocab_size
+    c1 = (c0 + 1) % vocab_size
+    c2 = (c0 + 2) % vocab_size
+    c3 = (c0 + 3) % vocab_size
+    row_idx = np.arange(n)
+    arr[row_idx, c0] = (-1.0 - (pos_arr % 29) * 0.02).astype("<f4")
+    arr[row_idx, c1] = (-2.0 - (pos_arr % 19) * 0.015).astype("<f4")
+    arr[row_idx, c2] = (-2.6 - (pos_arr % 13) * 0.01).astype("<f4")
+    arr[row_idx, c3] = (-3.2 - (pos_arr % 11) * 0.01).astype("<f4")
+    return arr
+
+
 def _stage_raw_real_longctx_source(
     tmp_path: Path,
     *,
@@ -378,7 +395,7 @@ def _stage_raw_real_longctx_source(
     source_pin: dict | None = None,
     source_identity_provider: str | None = None,
 ) -> tuple[Path, Path, Path, dict]:
-    """Stage a complete unsealed real (non-constructed) longctx-v1 oracle with raw F32 logits and probes."""
+    """Stage a complete unsealed real (non-constructed) longctx-v1 oracle with distinct position-sensitive F32 logits."""
     tok_dir = tmp_path / "tok"
     tok_path, tok_sha = _make_local_tokenizer(tok_dir, vocab_size=vocab_size)
     panel = _make_longctx_panel(constructed=False, vocab_size=vocab_size, tokenizer_sha=tok_sha)
@@ -395,49 +412,40 @@ def _stage_raw_real_longctx_source(
     (src / "golden/windows").mkdir(parents=True)
     (src / "full").mkdir(parents=True)
 
-    # Deterministic F32 raw logits -> exact F64 log-softmax -> F16 stored rows
-    base_f32 = np.full(vocab_size, -9.0, dtype="<f4")
-    base_f32[0] = -1.5
-    base_f32[1] = -2.0
-    base_f32[2] = -2.5
-    base_f32[3] = -3.0
-    vals64 = base_f32.astype(np.float64)
-    lse = float(np.log(np.exp(vals64 - vals64.max()).sum()) + vals64.max())
-    logp = vals64 - lse
-    base_f16 = logp.astype("<f2")
-
-    raw_f32_block = np.broadcast_to(base_f32, (LONGCTX_SCORED_ROWS, vocab_size)).copy()
-    raw_f32_bytes = raw_f32_block.tobytes()
-    raw_f32_sha = _sha256_bytes(raw_f32_bytes)
-
-    raw_f16_block = np.broadcast_to(base_f16, (LONGCTX_SCORED_ROWS, vocab_size)).copy()
-    raw_f16_bytes = raw_f16_block.tobytes()
-    raw_f16_sha = _sha256_bytes(raw_f16_bytes)
-
-    # Compact summary top-4 record shared across rows (exact F64)
     top_k = 4
-    order = [0, 1, 2, 3]
-    top_items = [{"id": tid, "lp": float(logp[tid])} for tid in order]
-    omitted = np.ones(vocab_size, dtype=bool)
-    omitted[order] = False
-    tail_lp = float(np.log(max(float(np.exp(logp[omitted]).sum(dtype=np.float64)), 1e-30)))
-
     total_nll = 0.0
     meta_windows = []
     row_entries = []
     compact_windows = []
+    longest = max(panel["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    longest_f32_sha = None
 
     for w in panel["windows"]:
         wid = w["id"]
         positions = list(range(w["score_from"], len(w["tokens"])))
         targets = w["tokens"][w["score_from"]:]
-        w_nll = float((-logp[targets]).sum()) / len(positions)
-        total_nll += float((-logp[targets]).sum())
+        f32_block = _position_logits_f32(positions, vocab_size)
+        f32_bytes = f32_block.tobytes()
+        if wid == longest["id"]:
+            longest_f32_sha = _sha256_bytes(f32_bytes)
+
+        vals64 = f32_block.astype(np.float64)
+        peaks = vals64.max(axis=1, keepdims=True)
+        lse = peaks + np.log(np.exp(vals64 - peaks).sum(axis=1, keepdims=True))
+        logp = vals64 - lse
+        f16_bytes = logp.astype("<f2").tobytes()
+        f16_sha = _sha256_bytes(f16_bytes)
+
+        row_idx = np.arange(len(positions))
+        target_lps = logp[row_idx, targets]
+        w_loss = float((-target_lps).sum())
+        w_nll = w_loss / len(positions)
+        total_nll += w_loss
 
         w_dir = src / "golden/windows" / wid
         w_dir.mkdir(parents=True)
         np.asarray(w["tokens"], dtype="<i4").tofile(w_dir / "tokens.bin")
-        (w_dir / "logits.bin").write_bytes(raw_f32_bytes)
+        (w_dir / "logits.bin").write_bytes(f32_bytes)
         w_entry = {
             "id": wid,
             "path": f"windows/{wid}",
@@ -450,14 +458,31 @@ def _stage_raw_real_longctx_source(
         meta_windows.append(w_entry)
 
         rel_f16 = f"{wid}.f16"
-        (src / "full" / rel_f16).write_bytes(raw_f16_bytes)
+        (src / "full" / rel_f16).write_bytes(f16_bytes)
         row_entries.append({
             "id": wid,
             "path": rel_f16,
             "positions": positions,
             "shape": [LONGCTX_SCORED_ROWS, vocab_size],
-            "sha256": raw_f16_sha,
+            "sha256": f16_sha,
         })
+
+        # Compact top-4 per row (strictly distinct c0..c3 per position)
+        compact_pos = []
+        for i_row, (pos, target) in enumerate(zip(positions, targets)):
+            c0 = pos % vocab_size
+            order = [c0, (c0 + 1) % vocab_size, (c0 + 2) % vocab_size, (c0 + 3) % vocab_size]
+            row_lp = logp[i_row]
+            omitted = np.ones(vocab_size, dtype=bool)
+            omitted[order] = False
+            tail_lp = float(np.log(max(float(np.exp(row_lp[omitted]).sum(dtype=np.float64)), 1e-30)))
+            compact_pos.append({
+                "pos": pos,
+                "next": target,
+                "next_lp": float(row_lp[target]),
+                "tail_lp": tail_lp,
+                "top": [{"id": tid, "lp": float(row_lp[tid])} for tid in order],
+            })
         compact_windows.append({
             "id": wid,
             "block": w["block"],
@@ -466,13 +491,10 @@ def _stage_raw_real_longctx_source(
             "tokens": w["tokens"],
             "roles": w["roles"],
             "top_k": top_k,
-            "positions": [
-                {"pos": pos, "next": target, "next_lp": float(logp[target]), "tail_lp": tail_lp, "top": top_items}
-                for pos, target in zip(positions, targets)
-            ],
+            "positions": compact_pos,
         })
 
-    # Stage real raw prefix/2 band probes (16-24K & 24-32K) under golden/prefix-gate-*/
+    # Stage real raw prefix/2 band probes (16-24K & 24-32K) using the exact same position-sensitive F32 rows
     bands_proof = {}
     for band in ("16-24K", "24-32K"):
         probe = build_longctx_prefix_probe(panel, band)
@@ -483,8 +505,8 @@ def _stage_raw_real_longctx_source(
         probe_logit_hashes = []
         for idx_p, pw in enumerate(probe["windows"]):
             size = probe["lengths"][idx_p]
-            n_rows = size - probe["proof_score_from"]
-            p_block = np.broadcast_to(base_f32, (n_rows, vocab_size)).copy()
+            p_positions = list(range(probe["proof_score_from"], size))
+            p_block = _position_logits_f32(p_positions, vocab_size)
             p_bytes = p_block.tobytes()
             p_sha = _sha256_bytes(p_bytes)
             probe_logit_hashes.append(p_sha)
@@ -495,7 +517,7 @@ def _stage_raw_real_longctx_source(
             probe_meta_windows.append({
                 "id": pw["id"],
                 "path": pw["id"],
-                "positions": list(range(probe["proof_score_from"], size)),
+                "positions": p_positions,
                 "vocab": vocab_size,
             })
         probe_meta = {
@@ -529,7 +551,7 @@ def _stage_raw_real_longctx_source(
             "logits_sha256": probe_logit_hashes,
         }
 
-    longest = max(panel["windows"], key=lambda w: len(w["tokens"]))
+    assert longest_f32_sha is not None
     proof = {
         "schema": LONGCTX_PREFIX_SCHEMA,
         "profile": LONGCTX_PROFILE,
@@ -554,7 +576,7 @@ def _stage_raw_real_longctx_source(
             "bit_exact": True,
             "different_rows": [],
             "argmax_disagreements": 0,
-            "logits_sha256": raw_f32_sha,
+            "logits_sha256": longest_f32_sha,
         },
     }
 
@@ -715,8 +737,16 @@ def test_longctx_v1_packager_positive_e2e_constructed_and_real(tmp_path):
     m_real = json.loads((out_real / cfg_real / "manifest.json").read_text())
     q_real = json.loads((out_real / cfg_real / "qualification.json").read_text())
     r_real = (out_real / cfg_real / "README.md").read_text()
-    assert m_real["publication_status"] == "REFERENCE"
-    assert q_real["qualifies"] is True
+    # Review #363 #5: staged-only limits live INSIDE manifest.json, qualification.json, and README.md
+    assert m_real["staged_only"] is True
+    assert m_real["publishable"] is False
+    assert m_real["publication_status"] == "STAGED_ONLY"
+    assert q_real["staged_only"] is True
+    assert q_real["publishable"] is False
+    assert q_real["qualifies"] is False
+    assert q_real["reference_checks_passed"] is True
+    assert "STAGED ONLY" in r_real
+    assert "No engine run is required to finish or publish" not in r_real
     assert "non_quality_constructed_fixture" not in m_real
     assert "non_quality_constructed_fixture" not in q_real
     assert "NON-QUALITY CONSTRUCTED FIXTURE" not in r_real
@@ -1474,10 +1504,10 @@ def test_review_321_findings_5_6_11_qualify_prefix_snapshot_pins_and_converter(t
         converter.convert_windows(conv_args)
     assert not rows_dir.exists()
 
-    # Finding #5: exercise the REAL shape_invariant.qualify() -> qualify_prefix() path on a valid longctx-v1 panel!
+    # Finding #5 + Review #363 #2 & #8: exercise REAL shape_invariant.qualify() -> qualify_prefix()
+    # with distinct position-sensitive rows and verify pending -> finish_golden -> finalized proof!
+    from fidelity_windows import finish_golden
     vocab_size = 1025
-    base_f32 = np.full(vocab_size, -9.0, dtype="<f4")
-    base_f32[0] = -1.0
     qual_out = tmp_path / "qual_out"
     qual_out.mkdir()
     panel_path = tmp_path / "panel.json"
@@ -1486,7 +1516,6 @@ def test_review_321_findings_5_6_11_qualify_prefix_snapshot_pins_and_converter(t
     executed_bands = []
 
     def fake_golden_execute(probe_args):
-        # Calls the exact load_set(probe_args.windows, family) path that real family golden runners call!
         probe_manifest = load_set(probe_args.windows, base["family"])
         assert probe_manifest["schema"] == LONGCTX_PREFIX_PROBE_SCHEMA
         assert len(probe_manifest["windows"]) == 2
@@ -1497,7 +1526,7 @@ def test_review_321_findings_5_6_11_qualify_prefix_snapshot_pins_and_converter(t
             sub.mkdir(parents=True)
             np.asarray(pw["tokens"], dtype="<i4").tofile(sub / "tokens.bin")
             positions = list(range(pw["score_from"], len(pw["tokens"])))
-            block = np.broadcast_to(base_f32, (len(positions), vocab_size)).copy()
+            block = _position_logits_f32(positions, vocab_size)
             (sub / "logits.bin").write_bytes(block.tobytes())
             meta_windows.append({
                 "id": pw["id"], "path": pw["id"],
@@ -1517,11 +1546,536 @@ def test_review_321_findings_5_6_11_qualify_prefix_snapshot_pins_and_converter(t
         (probe_args.out / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
 
     runner_args = SimpleNamespace(windows=panel_path, out=qual_out, layers=None)
-    qual_proof = shape_invariant.qualify(runner_args, base, fake_golden_execute)
+    pending_proof = shape_invariant.qualify(runner_args, base, fake_golden_execute)
     assert executed_bands == ["16-24K", "24-32K"]
-    assert qual_proof["schema"] == LONGCTX_PREFIX_SCHEMA
+    assert pending_proof["schema"] == LONGCTX_PREFIX_SCHEMA
     assert (qual_out / "prefix-qualification.json").is_file()
-    validate_longctx_prefix_qualification(qual_proof, base, identity, pin)
+    # Review #363 #2: BEFORE canonical comparison, longest_boundary is pending (NOT hardcoded passed/bit_exact)!
+    assert pending_proof["passed"] is False
+    assert pending_proof["longest_boundary"]["passed"] is False
+    assert pending_proof["longest_boundary"]["bit_exact"] is False
+    assert pending_proof["longest_boundary"]["comparison_status"] == "pending_canonical_comparison"
+    with pytest.raises(ValueError, match="provenance|failed"):
+        validate_longctx_prefix_qualification(pending_proof, base, identity, pin)
+
+    # Hand-computed expected canonical longest-boundary hash (positions canonical_score_from..len(tokens))
+    longest_w = max(base["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    expected_positions = list(range(longest_w["score_from"], len(longest_w["tokens"])))
+    expected_canonical_bytes = _position_logits_f32(expected_positions, vocab_size).tobytes()
+    expected_canonical_sha = _sha256_bytes(expected_canonical_bytes)
+    assert len(expected_positions) == 512
+    assert expected_positions[0] == longest_w["score_from"]
+    assert expected_positions[-1] == len(longest_w["tokens"]) - 1
+
+    # Stage canonical longest window with WRONG offsets (-1, +1, and start[:512]) -> finish_golden MUST fail!
+    lb_dir = qual_out / "windows" / longest_w["id"]
+    lb_dir.mkdir(parents=True)
+    lb_row_meta = [{
+        "id": longest_w["id"], "path": f"windows/{longest_w['id']}",
+        "positions": expected_positions, "vocab": vocab_size,
+    }]
+    for bad_positions in (
+        list(range(longest_w["score_from"] - 1, len(longest_w["tokens"]) - 1)),  # -1 offset
+        list(range(longest_w["score_from"] + 1, len(longest_w["tokens"]) + 1)),  # +1 offset
+        list(range(longest_w["score_from"] - 64, longest_w["score_from"] - 64 + 512)),  # [:512] start!
+    ):
+        (lb_dir / "logits.bin").write_bytes(_position_logits_f32(bad_positions, vocab_size).tobytes())
+        with pytest.raises(ValueError, match="disagree with independent 24-32K extended probe"):
+            finish_golden(
+                qual_out, base, lb_row_meta,
+                snapshot_identity=identity, source_pin=pin,
+                prefix_qualification=pending_proof,
+                attention="eager", mtp=False, use_cache=False,
+            )
+
+    # Exact canonical rows -> finish_golden resolves real bit-exact comparison & validates cleanly!
+    (lb_dir / "logits.bin").write_bytes(expected_canonical_bytes)
+    finish_golden(
+        qual_out, base, lb_row_meta,
+        snapshot_identity=identity, source_pin=pin,
+        prefix_qualification=pending_proof,
+        attention="eager", mtp=False, use_cache=False,
+    )
+    final_meta = json.loads((qual_out / "meta.json").read_text())
+    final_proof = final_meta["prefix_qualification"]
+    assert final_proof["passed"] is True
+    assert final_proof["longest_boundary"]["bit_exact"] is True
+    assert final_proof["longest_boundary"]["logits_sha256"] == expected_canonical_sha
+    validate_longctx_prefix_qualification(final_proof, base, identity, pin)
+
     # Direct load_set() on the written probe outside qualify_prefix STILL fails closed!
     with pytest.raises(ValueError, match="unsupported fidelity set schema"):
         load_set(qual_out / "prefix-gate-16-24K/windows.json")
+
+
+def test_review_363_important_1_2_3_privacy_converter_and_toctou(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import os
+
+    # Important #1: forbidden LICENSE or forbidden generated file fails BEFORE creating --out (finalize & package)
+    src1, tok1, lic1, _ = _stage_raw_real_longctx_source(tmp_path / "imp1")
+    val1 = validator.validate_reference_only(src1, seal=True)
+    (src1 / "reference-validation.json").write_bytes(canonical(val1) + b"\n")
+    bad_lic = tmp_path / "BAD_LICENSE"
+    bad_lic.write_text("MIT License — private note for tpurtell\n")
+    out1 = tmp_path / "out_imp1"
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "finalize-fidelity-dataset.py",
+            "--source", str(src1), "--out", str(out1),
+            "--tokenizer", str(tok1), "--license", str(bad_lic),
+            "--config", "cfg-imp1", "--profile", LONGCTX_PROFILE,
+        ],
+    )
+    with pytest.raises(ValueError, match="personal-data"):
+        finalizer.main()
+    assert not out1.exists()
+    assert not list(tmp_path.glob(".out_imp1.staging-*"))
+    # Forbidden generated file caught by pre_publish_check BEFORE rename
+    def _reject_generated(staged_cfg, _manifest):
+        raise ValueError("forbidden generated file check")
+    with pytest.raises(ValueError, match="forbidden generated file check"):
+        packager.package(
+            src1, out1, "cfg-imp1", tok1, lic1,
+            profile=LONGCTX_PROFILE, pre_publish_check=_reject_generated,
+        )
+    assert not out1.exists()
+    # Retry with valid license succeeds!
+    res1 = packager.package(src1, out1, "cfg-imp1", tok1, lic1, profile=LONGCTX_PROFILE)
+    assert res1["publication_status"] == "STAGED_ONLY"
+    assert out1.is_dir()
+
+    # Important #2: make-fidelity-reference.py::convert_windows verifies canonical longest_boundary F32 vs 24-32K probe!
+    conv_spec = importlib.util.spec_from_file_location("make_fidelity_ref_363", ROOT / "scripts/bench/make-fidelity-reference.py")
+    converter = importlib.util.module_from_spec(conv_spec)
+    conv_spec.loader.exec_module(converter)
+    src2, _, _, panel2 = _stage_raw_real_longctx_source(tmp_path / "imp2_conv")
+    longest2 = max(panel2["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    lb_path2 = src2 / "golden/windows" / longest2["id"] / "logits.bin"
+    # Wrong offset (-1) with forged proof hash -> converter refuses BEFORE creating rows_dir or ref.json!
+    shifted_bytes = _position_logits_f32(
+        list(range(longest2["score_from"] - 1, len(longest2["tokens"]) - 1)), 1025
+    ).tobytes()
+    orig_bytes = lb_path2.read_bytes()
+    lb_path2.write_bytes(shifted_bytes)
+    m2 = json.loads((src2 / "golden/meta.json").read_text())
+    orig_lb_sha = m2["prefix_qualification"]["longest_boundary"]["logits_sha256"]
+    m2["prefix_qualification"]["longest_boundary"]["logits_sha256"] = _sha256_bytes(shifted_bytes)
+    (src2 / "golden/meta.json").write_bytes(canonical(m2) + b"\n")
+    rows_out_bad = tmp_path / "imp2_rows_bad"
+    ref_out_bad = tmp_path / "imp2_ref_bad.json"
+    with pytest.raises(ValueError, match="disagree with independent 24-32K extended probe"):
+        converter.convert_windows(SimpleNamespace(
+            windows=src2 / "golden/windows.json", golden=src2 / "golden",
+            rows_dir=rows_out_bad, top_k=4, out=ref_out_bad,
+            model=[panel2["checkpoint"]], name=None, kl_max=None, top1_min=None, quick_out=None,
+        ))
+    assert not rows_out_bad.exists()
+    assert not ref_out_bad.exists()
+    # Restore exact canonical bytes -> converter succeeds and records real longest_boundary_verification!
+    lb_path2.write_bytes(orig_bytes)
+    m2["prefix_qualification"]["longest_boundary"]["logits_sha256"] = orig_lb_sha
+    (src2 / "golden/meta.json").write_bytes(canonical(m2) + b"\n")
+    rows_out_ok = tmp_path / "imp2_rows_ok"
+    ref_out_ok = tmp_path / "imp2_ref_ok.json"
+    converter.convert_windows(SimpleNamespace(
+        windows=src2 / "golden/windows.json", golden=src2 / "golden",
+        rows_dir=rows_out_ok, top_k=4, out=ref_out_ok,
+        model=[panel2["checkpoint"]], name=None, kl_max=None, top1_min=None, quick_out=None,
+    ))
+    ref_doc = json.loads(ref_out_ok.read_text())
+    lb_ver = ref_doc["source"]["longest_boundary_verification"]
+    assert lb_ver["passed"] is True and lb_ver["bit_exact"] is True
+    assert lb_ver["canonical_logits_sha256"] == orig_lb_sha
+
+    # Important #3: row file swapped on disk after metadata checks -> refused during copy-and-hash with zero output!
+    src3, tok3, lic3, panel3 = _stage_longctx_source(tmp_path / "imp3_toctou", constructed=True)
+    second_wid = panel3["windows"][1]["id"]
+    second_row = src3 / "full" / f"{second_wid}.f16"
+    orig_compact = packager.compact_tensors
+    swapped = {"done": False}
+
+    def _swap_second_after_first(full_arr, window):
+        if not swapped["done"]:
+            swapped["done"] = True
+            # Overwrite 2nd window's row file with same size but flipped first byte before 2nd window is copied
+            raw = bytearray(second_row.read_bytes())
+            raw[0] ^= 0xFF
+            second_row.write_bytes(bytes(raw))
+        return orig_compact(full_arr, window)
+
+    monkeypatch.setattr(packager, "compact_tensors", _swap_second_after_first)
+    out3 = tmp_path / "out_imp3"
+    with pytest.raises(ValueError, match="full oracle checksum or geometry differs"):
+        packager.package(
+            src3, out3, "cfg-imp3", tok3, lic3,
+            profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+        )
+    assert swapped["done"] is True
+    assert not out3.exists()
+    assert not list(tmp_path.glob(".out_imp3.staging-*"))
+    monkeypatch.undo()
+
+
+def test_review_363_important_4_and_nit_2_standard_umask_and_unpinned_panel(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    # Build a real minimal Standard schema/1 dataset with an UNPINNED panel (no reference_snapshot,
+    # no snapshot_revision — matching `fidelity-set.py --backend probe`), 64 standard windows!
+    from fidelity_split import standard_layout
+    vocab_size = 1025
+    tok_path, tok_sha = _make_local_tokenizer(tmp_path / "std_tok", vocab_size=vocab_size)
+    # Exact 64 standard windows matching fidelity_split.json (legacy is block E, 32 decode / 32 prefill)
+    spec_blocks = (
+        [(f"a{i:02d}", "A") for i in range(26)]
+        + [(f"b{i:02d}", "B") for i in range(12)]
+        + [(f"c{i:02d}", "C") for i in range(10)]
+        + [(f"d{i:02d}", "D") for i in range(6)]
+        + [(f"e{i:02d}", "E") for i in range(9)]
+        + [("legacy", "E")]
+    )
+    windows = []
+    for idx, (wid, blk) in enumerate(spec_blocks):
+        toks = [1 + ((idx + j) % 1020) for j in range(640)]
+        roles = ["ctx"] * 64 + ["gen"] * 576
+        windows.append({
+            "id": wid, "block": blk, "bucket": "0-2K",
+            "score_from": 128, "tokens": toks, "roles": roles,
+        })
+    assert standard_layout(windows)
+    panel = {
+        "schema": SET_SCHEMA,
+        "family": "qwen3_5",
+        "checkpoint": "Qwen/Qwen3.5-9B",
+        "model": "Qwen/Qwen3.5-9B",
+        "tokenizer_sha256": tok_sha,
+        # Intentionally NO reference_snapshot and NO snapshot_revision (fidelity-set.py --backend probe)
+        "generation_arm": {"checkpoint": "Qwen/Qwen3.5-9B", "text_source": "local"},
+        "quick_windows": ["legacy", "a00", "a04", "a08", "a20", "c00", "d00", "e00"],
+        "windows": windows,
+    }
+    panel["set_sha256"] = set_hash(panel)
+    validate_set(panel)
+
+    identity = {
+        "checkpoint": "Qwen/Qwen3.5-9B",
+        "snapshot_revision": "1" * 40,
+        "config_sha256": "2" * 64,
+        "tokenizer_sha256": tok_sha,
+    }
+    pin = {
+        "checkpoint": "Qwen/Qwen3.5-9B",
+        "revision": "1" * 40,
+        "modeling_sha256": "3" * 64,
+    }
+    src = tmp_path / "std_src"
+    (src / "golden").mkdir(parents=True)
+    (src / "full").mkdir(parents=True)
+
+    base_row = np.full(vocab_size, -9.0, dtype=np.float64)
+    base_row[0] = -1.5
+    base_row -= np.log(np.exp(base_row).sum())
+    base_f16 = base_row.astype("<f2")
+    raw_bytes = np.broadcast_to(base_f16, (512, vocab_size)).copy().tobytes()
+    raw_sha = _sha256_bytes(raw_bytes)
+    norm = float(np.log(np.exp(base_f16.astype(np.float64)).sum()))
+    row_logp = base_f16.astype(np.float64) - norm
+
+    total_nll = 0.0
+    row_entries, full_seal_files = [], []
+    for w in windows:
+        rel = f"{w['id']}.f16"
+        (src / "full" / rel).write_bytes(raw_bytes)
+        targets = w["tokens"][w["score_from"]:]
+        total_nll += float((-row_logp[targets]).sum())
+        row_entries.append({
+            "id": w["id"], "path": rel,
+            "positions": list(range(w["score_from"], len(w["tokens"]))),
+            "shape": [512, vocab_size], "sha256": raw_sha,
+        })
+        full_seal_files.append({"path": rel, "sha256": raw_sha})
+
+    scored_total = 512 * len(windows)
+    mean_nll = total_nll / scored_total
+    (src / "full/rows.json").write_bytes(canonical({
+        "set_sha256": panel["set_sha256"], "vocab": vocab_size,
+        "dtype": "<f2", "kind": "log_softmax", "windows": row_entries,
+    }) + b"\n")
+    (src / "full.sha256.json").write_bytes(canonical({
+        "set_sha256": panel["set_sha256"], "files": full_seal_files,
+    }) + b"\n")
+    meta = {
+        "schema": "cuteafd.fidelity.golden/2",
+        "set_sha256": panel["set_sha256"], "family": panel["family"], "checkpoint": panel["checkpoint"],
+        "snapshot_identity": identity, "source_pin": pin,
+        "platform": {"gpu": "CPU-mock"}, "tokenizers": "0.21.0", "torch": "2.6.0",
+        "transformers": "4.57.6", "attention": "eager", "mtp": False, "use_cache": False,
+        "gates": {"fixed_rows": 128}, "scored_tokens": scored_total, "nll": mean_nll,
+        "prefix_qualification": {
+            "schema": "cuteafd.fidelity.prefix/1", "passed": True, "finite": True,
+            "rows": 512, "different_rows": [], "argmax_disagreements": 0,
+            "lengths": [576, 640], "score_from": 64, "fixed_rows": 128,
+            "family": panel["family"], "set_sha256": panel["set_sha256"],
+            "snapshot_identity": identity, "vocab": vocab_size,
+        },
+    }
+    (src / "golden/meta.json").write_bytes(canonical(meta) + b"\n")
+    (src / "golden/windows.json").write_bytes(canonical(panel) + b"\n")
+    (src / "platform.json").write_bytes(canonical({
+        "schema": "cuteafd.fidelity.platform/1", "image": "cuteafd-dev:test", "image_sha256": "5" * 64,
+        "compute_capability": [12, 0], "tokenizers_dist_sha256": "6" * 64,
+        "tokenizers_hash_kind": "sha256 of canonical RECORD-verified installed file inventory",
+        "tokenizers_record_sha256": "7" * 64, "tokenizers_native_sha256": "8" * 64,
+        "dependency_install": "Pinned Transformers source; RECORD verified",
+    }) + b"\n")
+    seal_files = [
+        {"path": n, "sha256": packager.digest(src / n)}
+        for n in ("golden/meta.json", "golden/windows.json", "full/rows.json", "platform.json")
+    ]
+    (src / "golden-seal.json").write_bytes(canonical({
+        "set_sha256": panel["set_sha256"],
+        "full_seal_sha256": packager.digest(src / "full.sha256.json"),
+        "files": seal_files,
+    }) + b"\n")
+    (src / "reference-validation.json").write_bytes(canonical({
+        "passed": True, "engine_parity": False, "set_sha256": panel["set_sha256"],
+        "golden_seal_sha256": packager.digest(src / "golden-seal.json"),
+        "full_seal_sha256": packager.digest(src / "full.sha256.json"),
+        "scored_tokens": scored_total, "nll": mean_nll,
+        "scored_tokens_gen": scored_total, "scored_tokens_ctx": 0,
+        "nll_gen": mean_nll, "nll_ctx": None, "gen_top1": 0.99,
+    }) + b"\n")
+    lic = tmp_path / "LICENSE"
+    lic.write_text("MIT License\n")
+
+    # Test Standard packaging under two explicit umask values (0o022 -> 0o755, 0o027 -> 0o750)
+    for mask, expected_dir_mode in ((0o022, 0o755), (0o027, 0o750)):
+        old_mask = os.umask(mask)
+        try:
+            out_dir = tmp_path / f"std_out_{mask:03o}"
+            idx = packager.package(src, out_dir, "qwen35-9b-std-test", tok_path, lic, profile="standard")
+        finally:
+            os.umask(old_mask)
+        assert (out_dir / "config-entry.json").is_file()
+        assert idx["name"] == "qwen35-9b-std-test"
+        assert stat.S_IMODE(out_dir.stat().st_mode) == expected_dir_mode
+        assert stat.S_IMODE((out_dir / "qwen35-9b-std-test").stat().st_mode) == expected_dir_mode
+
+    # Reverse of #321 #4: finalize --profile longctx-v1 --seal on this Standard panel fails BEFORE sealing!
+    unsealed_std = tmp_path / "std_unsealed"
+    (unsealed_std / "golden").mkdir(parents=True)
+    (unsealed_std / "golden/windows.json").write_bytes(canonical(panel) + b"\n")
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "finalize-fidelity-dataset.py",
+            "--source", str(unsealed_std), "--out", str(tmp_path / "out_rev4"),
+            "--tokenizer", str(tok_path), "--license", str(lic),
+            "--config", "cfg-rev4", "--profile", LONGCTX_PROFILE, "--seal",
+        ],
+    )
+    with pytest.raises(ValueError, match='profile="longctx-v1"'):
+        finalizer.main()
+    assert not (unsealed_std / "golden-seal.json").exists()
+    assert not (unsealed_std / "full.sha256.json").exists()
+    assert not (unsealed_std / "reference-validation.json").exists()
+
+
+def test_review_363_important_6_prefix_overlapping_windows_refused():
+    base = _make_longctx_panel(constructed=False)
+    validate_set(base)  # distinct independent windows pass
+
+    # Exact reviewer example: X[:16896] (score_from=16384) and X[:17000] (score_from=16488)
+    # share 408 scored positions with identical tokens and identical earlier context!
+    overlap = copy.deepcopy(base)
+    w0 = overlap["windows"][0]  # score_from=16384, len=16896
+    w1 = overlap["windows"][1]  # Band 1, make score_from=16488, len=17000 sharing prefix X[:16896]
+    assert w0["score_from"] == 16384 and len(w0["tokens"]) == 16896
+    x_ext = list(w0["tokens"]) + [42] * (17000 - 16896)
+    w1["score_from"] = 16488
+    w1["prompt_len"] = 16488
+    w1["tokens"] = x_ext
+    w1["roles"] = ["ctx"] * 16488 + ["gen"] * 512
+    w1["source_prompt_sha256"] = tokens_sha256(x_ext[:16488])
+    overlap["set_sha256"] = set_hash(overlap)
+    with pytest.raises(ValueError, match="repeat scored position context prefix"):
+        validate_set(overlap)
+
+
+def test_review_363_important_7_post_staging_cleanup_all_stages(tmp_path, monkeypatch):
+    src, tok, lic, _ = _stage_longctx_source(tmp_path / "imp7", constructed=True)
+    # Pre-existing unrelated staging folder from another run must NOT be touched!
+    keep_other = tmp_path / ".other-run.staging-keep"
+    keep_other.mkdir()
+    (keep_other / "sentinel.txt").write_text("keep")
+
+    def _assert_clean(out_path):
+        assert not out_path.exists()
+        assert not list(out_path.parent.glob(f".{out_path.name}.staging-*"))
+        assert (keep_other / "sentinel.txt").read_text() == "keep"
+
+    # 1. Failure during tensor writes AFTER first safetensors file is written inside staging!
+    orig_save = packager.save_file
+    seen_staging = {"created": False}
+
+    def _fail_second_tensor(tensors, path_str):
+        p = Path(path_str)
+        if not seen_staging["created"]:
+            orig_save(tensors, path_str)
+            assert p.is_file()
+            seen_staging["created"] = True
+            return
+        raise RuntimeError("simulated tensor write failure")
+
+    monkeypatch.setattr(packager, "save_file", _fail_second_tensor)
+    out_t = tmp_path / "out_fail_tensor"
+    with pytest.raises(RuntimeError, match="simulated tensor write failure"):
+        packager.package(src, out_t, "cfg-t", tok, lic, profile=LONGCTX_PROFILE, allow_constructed_fixture=True)
+    assert seen_staging["created"] is True
+    _assert_clean(out_t)
+    monkeypatch.undo()
+
+    # 2. Failure during manifest validation AFTER tensors and qualification.json are written!
+    orig_vpm = packager.validate_public_metadata
+    seen_qual = {"done": False}
+
+    def _fail_on_manifest(val):
+        if isinstance(val, dict) and val.get("schema") == "cuteafd.fidelity.dataset/2":
+            seen_qual["done"] = True
+            raise ValueError("simulated manifest failure")
+        return orig_vpm(val)
+
+    monkeypatch.setattr(packager, "validate_public_metadata", _fail_on_manifest)
+    out_m = tmp_path / "out_fail_manifest"
+    with pytest.raises(ValueError, match="simulated manifest failure"):
+        packager.package(src, out_m, "cfg-m", tok, lic, profile=LONGCTX_PROFILE, allow_constructed_fixture=True)
+    assert seen_qual["done"] is True
+    _assert_clean(out_m)
+    monkeypatch.undo()
+
+    # 3. Failure during README validation AFTER windows.json, tensors, qualification.json, and manifest.json are written!
+    orig_vpt = packager.validate_public_text
+    seen_card = {"done": False}
+
+    def _fail_on_card(text, **kwargs):
+        if text.startswith("# cfg-r\n"):
+            seen_card["done"] = True
+            raise ValueError("simulated README card failure")
+        return orig_vpt(text, **kwargs)
+
+    monkeypatch.setattr(packager, "validate_public_text", _fail_on_card)
+    out_r = tmp_path / "out_fail_readme"
+    with pytest.raises(ValueError, match="simulated README card failure"):
+        packager.package(src, out_r, "cfg-r", tok, lic, profile=LONGCTX_PROFILE, allow_constructed_fixture=True)
+    assert seen_card["done"] is True
+    _assert_clean(out_r)
+    monkeypatch.undo()
+
+    # 4. Failure during atomic rename AFTER entire staged output is complete!
+    orig_rename = Path.rename
+    seen_rename = {"done": False}
+
+    def _fail_rename(self, target):
+        if target == tmp_path / "out_fail_rename":
+            assert (self / "cfg-rn/manifest.json").is_file()
+            assert (self / "mock-fixture-receipt.json").is_file()
+            seen_rename["done"] = True
+            raise OSError("simulated rename failure")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _fail_rename)
+    out_rn = tmp_path / "out_fail_rename"
+    with pytest.raises(OSError, match="simulated rename failure"):
+        packager.package(src, out_rn, "cfg-rn", tok, lic, profile=LONGCTX_PROFILE, allow_constructed_fixture=True)
+    assert seen_rename["done"] is True
+    _assert_clean(out_rn)
+    monkeypatch.undo()
+
+
+def test_review_363_nits_1_3_4_granular_raw_checks_seal_before_import_and_duplicate_keys(tmp_path):
+    # NIT 1 & #321 #2: separate failing tests for canonical longest boundary, band probe size/hash,
+    # probe execution policy in packager, file-level symlink on logits.bin, and seal mismatch.
+    src, tok, lic, panel = _stage_raw_real_longctx_source(tmp_path / "nit1")
+    val = validator.validate_reference_only(src, seal=True)
+    (src / "reference-validation.json").write_bytes(canonical(val) + b"\n")
+
+    # (a) Canonical longest_boundary logits.bin altered on disk after sealing -> packager refuses!
+    longest = max(panel["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    lb_bin = src / "golden/windows" / longest["id"] / "logits.bin"
+    orig_lb = lb_bin.read_bytes()
+    lb_bin.write_bytes(bytes([orig_lb[0] ^ 0xFF]) + orig_lb[1:])
+    with pytest.raises(ValueError, match="longest_boundary raw logits.bin"):
+        packager.package(src, tmp_path / "out_lb_alt", "cfg-lb", tok, lic, profile=LONGCTX_PROFILE)
+    lb_bin.write_bytes(orig_lb)
+
+    # (b) 24-32K band probe logits.bin truncated -> packager refuses!
+    b2_bin = next((src / "golden/prefix-gate-24-32K").glob("*/logits.bin"))
+    orig_b2 = b2_bin.read_bytes()
+    b2_bin.write_bytes(orig_b2[:-4])
+    with pytest.raises(ValueError, match="24-32K raw probe logits.bin"):
+        packager.package(src, tmp_path / "out_b2_trunc", "cfg-b2", tok, lic, profile=LONGCTX_PROFILE)
+    b2_bin.write_bytes(orig_b2)
+
+    # (c) File-level symlink on probe logits.bin refused by BOTH sealer and packager!
+    ext_file = tmp_path / "external_logits.bin"
+    ext_file.write_bytes(orig_b2)
+    b2_bin.unlink()
+    b2_bin.symlink_to(ext_file)
+    with pytest.raises(ValueError, match="symlinked"):
+        packager.package(src, tmp_path / "out_symfile", "cfg-sym", tok, lic, profile=LONGCTX_PROFILE)
+    with pytest.raises(ValueError, match="symlinked"):
+        validator.validate_reference_only(src, seal=False)
+    b2_bin.unlink()
+    b2_bin.write_bytes(orig_b2)
+
+    # (d) Probe meta execution policy (use_cache=True) tampered with matching seal -> packager still refuses!
+    pmeta_p = src / "golden/prefix-gate-16-24K/meta.json"
+    orig_pmeta = pmeta_p.read_bytes()
+    bad_pmeta = json.loads(orig_pmeta)
+    bad_pmeta["use_cache"] = True
+    bad_pmeta_bytes = canonical(bad_pmeta) + b"\n"
+    pmeta_p.write_bytes(bad_pmeta_bytes)
+    # Reseal golden-seal.json & reference-validation.json to prove packager ITSELF checks probe execution policy
+    orig_seal = (src / "golden-seal.json").read_bytes()
+    orig_val = (src / "reference-validation.json").read_bytes()
+    seal_doc = json.loads(orig_seal)
+    for e in seal_doc["files"]:
+        if e["path"] == "golden/prefix-gate-16-24K/meta.json":
+            e["sha256"] = _sha256_bytes(bad_pmeta_bytes)
+            e["bytes"] = len(bad_pmeta_bytes)
+    (src / "golden-seal.json").write_bytes(canonical(seal_doc) + b"\n")
+    val_doc = json.loads(orig_val)
+    val_doc["golden_seal_sha256"] = packager.digest(src / "golden-seal.json")
+    (src / "reference-validation.json").write_bytes(canonical(val_doc) + b"\n")
+    with pytest.raises(ValueError, match="execution policy"):
+        packager.package(src, tmp_path / "out_pol", "cfg-pol", tok, lic, profile=LONGCTX_PROFILE)
+    pmeta_p.write_bytes(orig_pmeta)
+    (src / "golden-seal.json").write_bytes(orig_seal)
+    (src / "reference-validation.json").write_bytes(orig_val)
+
+    # NIT 3: source_identity_provider MUST NOT be imported when golden/meta.json fails seal verification!
+    orig_meta = (src / "golden/meta.json").read_bytes()
+    bad_prov_meta = json.loads(orig_meta)
+    bad_prov_meta["source_identity_provider"] = "families.nonexistent_should_never_import"
+    (src / "golden/meta.json").write_bytes(canonical(bad_prov_meta) + b"\n")
+    with pytest.raises(ValueError, match="sealed metadata differs"):
+        packager.package(
+            src, tmp_path / "out_unsealed_prov", "cfg-up", tok, lic,
+            profile=LONGCTX_PROFILE, resolve_source_identity_provider=True,
+        )
+    (src / "golden/meta.json").write_bytes(orig_meta)
+
+    # NIT 4: duplicate JSON keys in longctx-v1 files refused by load_set, sealer, and packager!
+    dup_win = tmp_path / "dup_windows.json"
+    dup_win.write_text('{"profile":"longctx-v1","schema":"cuteafd.fidelity.set/1","schema":"cuteafd.fidelity.set/1"}')
+    from fidelity_windows import load_set
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_set(dup_win)
+
+    orig_val_bytes = (src / "reference-validation.json").read_bytes()
+    (src / "reference-validation.json").write_text('{"passed":false,"passed":true}')
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        packager.package(src, tmp_path / "out_dup_val", "cfg-dv", tok, lic, profile=LONGCTX_PROFILE)
+    (src / "reference-validation.json").write_bytes(orig_val_bytes)

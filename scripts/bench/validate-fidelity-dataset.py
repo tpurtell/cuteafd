@@ -32,6 +32,7 @@ def validate_reference_only(root, *, seal=False):
         LONGCTX_SCORED_ROWS,
         canonical,
         is_constructed_fixture_flag,
+        load_json_strict,
         load_set,
         prefix_comparison,
         validate_longctx_prefix_probe,
@@ -57,8 +58,9 @@ def validate_reference_only(root, *, seal=False):
 
     manifest = load_set(golden / 'windows.json')
     is_longctx = manifest.get('profile') == LONGCTX_PROFILE
+    parse_json = (lambda raw, label: load_json_strict(raw, label)) if is_longctx else (lambda raw, _label: json.loads(raw))
     validate_text_source(manifest)
-    meta = json.loads((golden / 'meta.json').read_text())
+    meta = parse_json((golden / 'meta.json').read_bytes(), 'golden/meta.json')
     if is_constructed_fixture_flag(meta, 'golden meta'):
         raise ValueError('non_quality_constructed_fixture is refused by real reference validator/sealer')
     for key in ('family', 'checkpoint', 'set_sha256'):
@@ -95,8 +97,8 @@ def validate_reference_only(root, *, seal=False):
             no_symlink_under(golden, probe_win_path)
             required_probe_relpaths.add(str(probe_meta_path.relative_to(root)))
             required_probe_relpaths.add(str(probe_win_path.relative_to(root)))
-            probe_meta = json.loads(probe_meta_path.read_text())
-            probe_set = json.loads(probe_win_path.read_text())
+            probe_meta = parse_json(probe_meta_path.read_bytes(), str(probe_meta_path.relative_to(root)))
+            probe_set = parse_json(probe_win_path.read_bytes(), str(probe_win_path.relative_to(root)))
             validate_longctx_prefix_probe(probe_set, manifest)
             band = probe_set['length_band']
             if band in seen_bands:
@@ -191,8 +193,8 @@ def validate_reference_only(root, *, seal=False):
     expected = {w['id'] for w in manifest['windows']}
     if len(entries) != len(meta['windows']) or set(entries) != expected:
         raise ValueError('golden window coverage mismatch')
-    rows = json.loads((root / 'full/rows.json').read_text())
-    compact = json.loads((root / 'reference.json').read_text())
+    rows = parse_json((root / 'full/rows.json').read_bytes(), 'full/rows.json')
+    compact = parse_json((root / 'reference.json').read_bytes(), 'reference.json')
     if (rows.get('schema') != 'cuteafd.fidelity.rows/1' or rows.get('dtype') != '<f2'
             or rows.get('kind') != 'log_softmax' or compact.get('schema') != 'cuteafd.fidelity.reference/2'):
         raise ValueError('converted reference format mismatch')
