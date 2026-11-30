@@ -1106,6 +1106,21 @@ if "--resolve-settings-only" in args:
     from pathlib import Path
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if "/run/cuteafd-p3d-kv-check.config" in args:
+        source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3d-kv-check.config:ro"))
+        named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        model_type = checkpoint.get("model_type","")
+        refused = any((k == "GQA_KV_CACHE" and v in ("i8","i8:i4","i4")) or
+                      (k == "GQA_KV_CACHE" and v == "bf16" and "minimax" in model_type.lower()) or
+                      (k == "SWA_KV_CACHE" and v == "i8") or
+                      (k == "DRAFT_KV_CACHE" and (v in ("i8","i4") or
+                       (v == "fp8" and ("minimax" in model_type.lower() or model_type in ("qwen3_5","qwen3_8")))))
+                      for k,v in named.items())
+        if refused:
+            print("Error: P3-D KV record needs K3/K4 integrated serving",file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(dict(speculator="off")))
+        sys.exit(0)
     if "/run/cuteafd-p3c-kv-check.config" in args:
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3c-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
@@ -2248,7 +2263,10 @@ def test_qwen_kv_cache_is_explicit_and_fp8_default(tmp_path, setting, expected):
 def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")
     assert result.returncode == 2, result.stderr
-    assert f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16)" in result.stderr
+    if setting in ("i8", "i4"):
+        assert "needs K3/K4 integrated serving" in result.stderr
+    else:
+        assert f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16, i8, i8:i4, i4)" in result.stderr
     assert "serve-qwen4 --snapshot" not in result.stderr
     assert "docker run -d" not in result.stderr
 
@@ -3769,6 +3787,34 @@ def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
     for line in result.stderr.splitlines():
         assert not line.startswith(("docker rm","docker stop","docker run -d")),line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)),line
+
+
+@pytest.mark.parametrize("family,keys", [
+    ("qwen4", "GQA_KV_CACHE=i8:i4\n"),
+    ("qwen3_5", "GQA_KV_CACHE=i4\n"),
+    ("qwen3_5", "DRAFT_KV_CACHE=i4\n"),
+    ("inkling2", "SWA_KV_CACHE=i8\n"),
+    ("inkling2_mini", "GQA_KV_CACHE=i8:i4\n"),
+    ("minimax_m3", "GQA_KV_CACHE=bf16\n"),
+    ("minimax_m3", "DRAFT_KV_CACHE=i8\n"),
+])
+def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
+    configs = {
+        "qwen4": SPLIT_CONFIGS["qwen4"], "qwen3_5": DENSE_CONFIG,
+        "inkling2": {"model_type": "inkling2", "text_config": {"num_hidden_layers": 48}},
+        "inkling2_mini": {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}},
+        "minimax_m3": {"model_type": "minimax_m3_vl", "text_config": {
+            "num_hidden_layers": 60, "moe_layer_freq": [0] * 3 + [1] * 57}},
+    }
+    config = configs[family]
+    model = "Qwen/Qwen3.5-9B" if family == "qwen3_5" else "test/model"
+    topology = "SPARK_COUNT=0\n" if family == "qwen3_5" else ""
+    result = _family_launch_result(tmp_path, config, model,
+                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + topology + keys, restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
+                   for line in result.stderr.splitlines())
 
 
 @pytest.mark.parametrize("family", ["mimo_v2", "muse_spark"])

@@ -519,7 +519,9 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
     } else {
         cfg.get(DRAFT_KV_CACHE).filter(|v| !v.is_empty()).map(String::as_str)
     };
-    if let Err(error) = cuteafd_core::require_p3c_kv_serving(family, &set, draft_choice) {
+    if let Err(error) = cuteafd_core::require_p3c_kv_serving(family, &set, draft_choice)
+        .and_then(|()| cuteafd_core::require_p3d_kv_serving(family, &set, draft_choice))
+    {
         return match error {
             cuteafd_core::KvFormatError::Unknown(_) | cuteafd_core::KvFormatError::Single(_) => {
                 Err(anyhow::Error::new(error)).with_context(|| format!("{family} {DRAFT_KV_CACHE}"))
@@ -2309,8 +2311,8 @@ mod tests {
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i8:i8")]).contains("DRAFT_KV_CACHE"));
         assert!(refused("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).contains("minimax_m3 GQA_KV_CACHE=bf16"));
-        assert!(refused("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).contains("stores bf16 only"));
-        assert!(refused("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).contains("stores bf16 only"));
+        assert!(refused("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
+        assert!(refused("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
         for family in ["inkling2", "inkling2_mini"] {
             assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("stores bf16 only"), "{family}");
         }
@@ -2350,6 +2352,32 @@ mod tests {
         }
         // Single-valued keys take no colon form.
         assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "fp8:fp8")]).contains("DRAFT_KV_CACHE"));
+    }
+
+    #[test]
+    fn p3d_staged_records_refuse_before_resolving_shipping_layouts() {
+        if cuteafd_core::K3_P3D_KV_SERVING { return; }
+        for family in ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
+            for value in ["i8", "i8:i4", "i4"] {
+                let error = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap_err();
+                assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+            }
+            assert!(resolved_kv(family, &[]).is_ok());
+        }
+        for (family, key, value) in [
+            ("minimax_m3", "GQA_KV_CACHE", "bf16"),
+            ("minimax_m3", "DRAFT_KV_CACHE", "fp8"),
+            ("qwen3_5", "DRAFT_KV_CACHE", "i4"),
+            ("inkling2", "SWA_KV_CACHE", "i8"),
+            ("inkling2_mini", "DRAFT_KV_CACHE", "i8"),
+        ] {
+            let error = resolved_kv(family, &[(key, value)]).unwrap_err();
+            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+        }
+        for family in ["minimax_m3", "inkling2", "inkling2_mini"] {
+            let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
+            assert!(format!("{error:#}").contains("windowed or mixed"));
+        }
     }
 
     #[test]
@@ -2475,7 +2503,7 @@ mod tests {
             ("inkling2_mini", "GQA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("hy4_flash", "MLA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
-            let diagnostic = if matches!(family, "step5" | "muse_spark") {
+            let diagnostic = if matches!(family, "step5" | "muse_spark" | "qwen4" | "qwen3_5" | "inkling2" | "inkling2_mini") {
                 "needs K3/K4 integrated serving"
             } else {
                 "has no i8 layout"

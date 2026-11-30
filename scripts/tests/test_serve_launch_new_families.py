@@ -398,9 +398,9 @@ def test_inkling_bundled_drafter_matches_plan_and_serve(tmp_path: Path, cache: s
 
 
 @pytest.mark.parametrize("setting, message", [
-    ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE=fp16 is not a inkling2 KV cache format (supported: fp8, bf16)"),
-    ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: bf16)"),
-    ("GQA_KV_CACHE=i8", "GQA_KV_CACHE=i8 is not a inkling2 KV cache format (supported: fp8, bf16)"),
+    ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE=fp16 is not a inkling2 KV cache format (supported: fp8, bf16, i8)"),
+    ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: bf16, i8)"),
+    ("GQA_KV_CACHE=i8", "needs K3/K4 integrated serving"),
     ("MLA_KV_CACHE=fp8", "MLA_KV_CACHE does not apply to inkling2"),
     ("SPECULATOR_FP8=on", "Inkling SPECULATOR_FP8 must be auto or off"),
     ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to inkling2"),

@@ -97,6 +97,8 @@ pub enum KvFormatError {
     NeedsK2Kernels { family: String, choice: String },
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-C); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String },
+    #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-D); this build keeps its qualified records")]
+    NeedsK3P3dServing { family: String, key: &'static str, choice: String },
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -597,6 +599,59 @@ mod p3c_prep_tests {
             ));
         }
     }
+}
+
+/// P3-D selectors are staging only; serving requires native layout, admission,
+/// prefix identity, reader/writer and measured qualification on each family.
+pub const K3_P3D_KV_SERVING: bool = false;
+
+pub fn require_p3d_kv_serving(
+    family: &str,
+    set: &KvFormatSet,
+    draft: Option<&str>,
+) -> Result<(), KvFormatError> {
+    use KvPrecision::*;
+    let dense = family == "qwen3_5";
+    let minimax = family == "minimax_m3";
+    let inkling = matches!(family, "inkling2" | "inkling2_mini");
+    if !(family == "qwen4" || dense || minimax || inkling) {
+        return Ok(());
+    }
+    let reject = |key, choice: String| {
+        Err(KvFormatError::NeedsK3P3dServing {
+            family: family.into(), key, choice,
+        })
+    };
+    let draft = draft.map(str::parse::<KvPrecision>).transpose()?;
+    if (minimax || inkling) && draft == Some(I4) {
+        // MiniMax uses a windowed ring; Inkling has mixed context policies.
+        return Err(KvFormatError::Unsupported {
+            cache: "DRAFT_KV_CACHE (windowed or mixed)",
+            choice: "i4".into(),
+            supported: if minimax { "bf16" } else { "fp8, bf16" },
+        });
+    }
+    if !K3_P3D_KV_SERVING {
+        if let Some(gqa) = set.gqa {
+            if matches!((gqa.k, gqa.v), (I8, I8) | (I8, I4) | (I4, I4))
+                || (minimax && gqa == GqaKvFormat::uniform(Bf16))
+            {
+                return reject("GQA_KV_CACHE", gqa.to_string());
+            }
+        }
+        if inkling && set.swa == Some(I8) {
+            return reject("SWA_KV_CACHE", "i8".into());
+        }
+        if let Some(draft) = draft {
+            if (dense && matches!(draft, Fp8 | I8 | I4))
+                || (minimax && matches!(draft, Fp8 | I8))
+                || (inkling && draft == I8)
+            {
+                return reject("DRAFT_KV_CACHE", draft.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// GQA records as separate K and V planes, one row per token. FP8 stores each

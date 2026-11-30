@@ -1568,30 +1568,35 @@ if [[ -n "$wip_slot" ]]; then
     -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
-# Any non-default P3-C record is validated by the actual Rust resolver before
+# Any non-default P3-C/D record is validated by the actual Rust resolver before
 # restart. The registry supplies defaults; this does not duplicate the gate.
-p3c_candidate=0
-if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]]; then
-  p3c_check_settings=()
+p3_candidate=0
+p3_check_phase=
+case "$family" in
+  mimo_v2|step5|muse_spark) p3_check_phase=p3c; p3_check_label=P3-C ;;
+  qwen4|qwen3_5|inkling2|inkling2_mini|minimax_m3) p3_check_phase=p3d; p3_check_label=P3-D ;;
+esac
+if [[ -n "$p3_check_phase" ]]; then
+  p3_check_settings=()
   while read -r key default _; do
     [[ -z "$(get "$key")" ]] && continue
-    release_kv_cache p3c_check_value "$key"
-    p3c_check_settings+=("$key=$p3c_check_value")
-    [[ "$p3c_check_value" == "$default" ]] || p3c_candidate=1
+    release_kv_cache p3_check_value "$key"
+    p3_check_settings+=("$key=$p3_check_value")
+    [[ "$p3_check_value" == "$default" ]] || p3_candidate=1
   done < <(family_kv_caches "$family" "$checkpoint_family")
 fi
-if ((p3c_candidate)); then
+if ((p3_candidate)); then
   kv_check_dir="$(cuteafd_cache_root)/run-config"
   mkdir -p "$kv_check_dir"
-  kv_check_config="$(mktemp "$kv_check_dir/p3c-kv-check-XXXXXX.config")"
-  printf '%s\n' "${p3c_check_settings[@]}" >"$kv_check_config"
+  kv_check_config="$(mktemp "$kv_check_dir/${p3_check_phase}-kv-check-XXXXXX.config")"
+  printf '%s\n' "${p3_check_settings[@]}" >"$kv_check_config"
   kv_check_rc=0
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
-    -v "$kv_check_config:/run/cuteafd-p3c-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-p3c-kv-check.config \
+    -v "$kv_check_config:/run/cuteafd-${p3_check_phase}-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-${p3_check_phase}-kv-check.config \
     >/dev/null || kv_check_rc=$?
   rm -f "$kv_check_config"
-  ((kv_check_rc == 0)) || release_die "P3-C KV cache selection refused by the plan above; nothing was stopped"
+  ((kv_check_rc == 0)) || release_die "$p3_check_label KV cache selection refused by the plan above; nothing was stopped"
 fi
 if [[ "$family" == step5 ]]; then
   release_kv_cache step5_kv_cache GQA_KV_CACHE
