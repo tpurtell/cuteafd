@@ -47,6 +47,7 @@ use crate::attention::{select_sparse_mla_manifest, AttentionPrecision};
 use crate::MlaKvLayout;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -87,11 +88,19 @@ impl RawManifest {
         Self::from_planner_manifest(Arc::new(serde_json::from_slice(bytes)?))
     }
 
-    /// From the manifest the planner already parsed and has not changed.
+    /// From the manifest the planner already parsed and has not changed. It must be an object with
+    /// a `programs` list, and each program must have its own name. Attaching one checks only the
+    /// number of programs and that each name exists, so a repeated name could hide another program.
     pub fn from_planner_manifest(manifest: Arc<Value>) -> Result<Self, LaunchProgramsError> {
         if manifest.get(SELECTED).is_some() { return Err(LaunchProgramsError::AlreadySelected(SELECTED)); }
-        if manifest["programs"].as_array().into_iter().flatten().any(|entry| entry.get(EXPORT_NAME).is_some()) {
+        let programs = manifest.get("programs").and_then(Value::as_array).ok_or(MlaRecordError::Manifest)?;
+        if programs.iter().any(|entry| entry.get(EXPORT_NAME).is_some()) {
             return Err(LaunchProgramsError::AlreadySelected(EXPORT_NAME));
+        }
+        let mut names = BTreeSet::new();
+        for entry in programs {
+            let name = entry.get("name").and_then(Value::as_str).ok_or(MlaRecordError::Manifest)?;
+            if !names.insert(name) { return Err(MlaRecordError::Duplicate(name.into()).into()); }
         }
         let sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&*manifest)?));
         Ok(Self { manifest, sha256 })
