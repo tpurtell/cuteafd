@@ -919,7 +919,7 @@ mod tests {
             |p| p.0.tripwires.clear(),
             |p| { p.0.tripwires.clear(); p.0.pass = true; },
             |p| p.0.tripwires.push(BLOCK_C_TRIPWIRE.into()),
-            |p| p.1.candidate.nll = p.1.baseline.nll + 0.01,
+            |p| (p.1.candidate.nll, p.1.baseline.nll) = (0.01, 0.0),
             |p| p.1.candidate.nll = f64::NAN,
             |p| p.1.candidate.nll = f64::INFINITY,
             |p| p.1.skipped_by_policy = true,
