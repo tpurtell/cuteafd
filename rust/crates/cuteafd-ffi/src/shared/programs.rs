@@ -904,17 +904,27 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             let names: Vec<String> = entries.iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect();
             assert!(names.iter().all(|name| name.len() < 64));
             let list = names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
+            let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
+            let kinds = entries.iter().map(|e| {
+                let kinds: String = e["scalars"].as_array().into_iter().flatten().map(|scalar| match scalar["type"].as_str() {
+                    Some("int32") => 'i', Some("int64") => 'l', Some("float32") => 'f', other => panic!("scalar type {other:?}"),
+                }).collect();
+                format!("\"{kinds}\"")
+            }).collect::<Vec<_>>().join(",");
             std::fs::write(&source, format!(r#"
 #include <stdint.h>
 #include <string.h>
 struct Info {{ char name[64]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{list}}};
+static const char *kinds[] = {{{kinds}}};
+static const unsigned pointers[] = {{{pointers}}};
 static int loaded = -1, launched = -1, fail = 0, sms = 170;
 int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
 int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
 unsigned cuteafd_dsv4_program_count(void) {{ return {count}; }}
 int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
-  memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); p->pointers = 1; return 0;
+  memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); strcpy(p->kinds, kinds[i]);
+  p->pointers = pointers[i]; p->scalars = (uint32_t)strlen(kinds[i]); return 0;
 }}
 int cuteafd_dsv4_program_load(unsigned i) {{ loaded = (int)i; return fail; }}
 int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ launched = (int)i; return fail; }}
@@ -1134,6 +1144,130 @@ void mock_sms(int count) {{ sms = count; }}
             let error = load().with_mla_record("glm5_flash", I8).unwrap().with_sparse_mla_precision(precision, |_| true).err().unwrap();
             assert!(error.to_string().contains("precision selection does not apply"), "{error}");
         }
+    }
+
+    /// A loaded set's programs, with their native indices, and every card's specs.
+    fn launch_state(programs: &Programs<'_>) -> Vec<String> {
+        let mut out: Vec<_> = programs.programs.iter().map(|(name, (index, spec))| format!("{name} {index} {:?}", sorted(spec)))
+            .chain(programs.card_specs.iter().map(|(name, specs)| format!("{name} {:?}", specs.each_ref().map(sorted)))).collect();
+        out.sort();
+        out
+    }
+
+    fn sorted(spec: &ProgramSpec) -> (&str, &[String], &[u8], std::collections::BTreeMap<&String, &u64>, u32, &serde_json::Value) {
+        (&spec.name, &spec.pointers, &spec.scalar_kinds, spec.scratch.iter().collect(), spec.capacity_rows, &spec.geometry)
+    }
+
+    fn selected(path: &Path, launch: cuteafd_core::coordinator_programs::launch::LaunchPrograms<'_>)
+        -> cuteafd_core::coordinator_programs::launch::SelectedManifest {
+        use cuteafd_core::coordinator_programs::launch::{launch_manifest, RawManifest};
+        launch_manifest(&RawManifest::from_manifest_bytes(&std::fs::read(path).unwrap()).unwrap(), launch).unwrap()
+    }
+
+    /// The daemon's old calls against the entry point, on the real published table and on
+    /// constructed records: names, native indices, scratch and both cards' specs.
+    #[test]
+    fn an_fp8_launch_matches_the_old_calls_on_every_card() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, fp8_base_record, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::Fp8;
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (label, entries) in [("published", published["programs"].as_array().unwrap().clone()), ("constructed", record_entries())] {
+            let mock = RecordMock::new(&entries);
+            if label == "published" { std::fs::write(&mock.manifest, serde_json::to_vec(&published).unwrap()).unwrap(); }
+            let library = mock.library();
+            for (family, first, second) in [("glm5_flash", "glmf_", "glmf2_"), ("glm5", "glm_", "glm2_"),
+                ("mistral_large4", "ml4_", "ml42_")] {
+                for precision in [AttentionPrecision::Fp8, AttentionPrecision::Bf16] {
+                    let selected = selected(&mock.manifest, LaunchPrograms { family, record: Fp8, precision });
+                    for sms in [170, 188] {
+                        mock.set(&library, b"mock_sms", sms);
+                        for (split, wide) in [(false, false), (false, true), (true, false), (true, true)] {
+                            let keep = |name: &str| fp8_base_record(name) == Fp8
+                                && ((name.starts_with(first) && (wide || !name.ends_with("_m128"))) || (split && name.starts_with(second)));
+                            let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
+                            for plan in [None, Some(plan)] {
+                                let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap()
+                                    .with_sparse_mla_precision(precision, keep).unwrap();
+                                let old = match plan { Some(plan) => old.with_attention_plan(plan, keep).unwrap(), None => old };
+                                let new = library.programs().unwrap().for_launch(&selected, plan, keep).unwrap();
+                                assert!(launch_state(&new) == launch_state(&old),
+                                    "{label} {family} {precision} {sms} SMs split {split} wide {wide} plan {}", plan.is_some());
+                                assert_eq!(new.capacities, old.capacities);
+                                assert_eq!(new.families, old.families);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_newly_loaded_set_can_become_a_launch() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::{launch::{LaunchPrograms, LaunchProgramsError}, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::{Fp8, I8};
+        let mock = RecordMock::new(&record_entries());
+        let library = mock.library();
+        let launch = LaunchPrograms { family: "glm5_flash", record: I8, precision: AttentionPrecision::Fp8 };
+        let i8 = selected(&mock.manifest, launch);
+        let plan = AttentionReductionPlan::new(64, None, None).unwrap();
+        let fresh = || library.programs().unwrap();
+        let attached = || fresh().with_manifest(&mock.manifest).unwrap();
+        for (case, programs) in [("attached", attached()),
+            ("attached for one card", fresh().with_manifest_for_sms(&mock.manifest, 188).unwrap()),
+            ("record", attached().with_mla_record("glm5_flash", Fp8).unwrap()),
+            ("record, no manifest", fresh().with_mla_record("glm5", Fp8).unwrap()),
+            ("precision", attached().with_sparse_mla_precision(AttentionPrecision::Fp8, |_| true).unwrap()),
+            ("precision, no manifest", fresh().with_sparse_mla_precision(AttentionPrecision::Fp8, |_| true).unwrap()),
+            ("attention plan", attached().with_attention_plan(plan, |_| true).unwrap()),
+            ("attention plan, no manifest", fresh().with_attention_plan(plan, |_| true).unwrap()),
+            ("a launch", fresh().for_launch(&i8, None, |_| true).unwrap())] {
+            let error = programs.for_launch(&i8, None, |_| true).err().unwrap_or_else(|| panic!("{case} was accepted"));
+            assert!(matches!(error.downcast_ref(), Some(LaunchProgramsError::NotFresh)), "{case}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_non_fp8_launch_loads_what_planning_selected_and_never_rereads_the_file() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, mla_record::EXPORT_NAME, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::{Bf16, I4, I8};
+        let entries = record_entries();
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let launches: Vec<_> = [Bf16, I8, I4].into_iter().map(|record| selected(&mock.manifest,
+            LaunchPrograms { family: "glm5_flash", record, precision: AttentionPrecision::Bf16 })).collect();
+        // The file is gone, so every launch below can use only what was selected.
+        std::fs::remove_file(&mock.manifest).unwrap();
+        let plan = AttentionReductionPlan::new(64, None, Some(8)).unwrap();
+        let keep = |name: &str| name.starts_with("glmf");
+        for sms in [170u32, 188] {
+            mock.set(&library, b"mock_sms", sms as i32);
+            for selected in &launches {
+                let programs = library.programs().unwrap().for_launch(selected, Some(plan), keep).unwrap();
+                let planned = selected.for_card(sms).unwrap().with_attention_plan(plan, keep).unwrap();
+                let mut names = std::collections::BTreeSet::new();
+                for entry in planned.manifest()["programs"].as_array().unwrap() {
+                    let name = entry["name"].as_str().unwrap();
+                    let export = entry[EXPORT_NAME].as_str().unwrap_or(name);
+                    let (index, spec) = &programs.programs[name];
+                    let own = entries.iter().position(|e| e["name"] == export).unwrap();
+                    assert_eq!((*index as usize, spec.name.as_str()), (own, export));
+                    assert_eq!(programs.spec_for_sms(name, sms as usize).unwrap().scratch["scratch"],
+                        entry["scratch_bytes_at_capacity"]["scratch"], "{name} {sms}");
+                    names.insert(name);
+                }
+                assert_eq!(programs.names().collect::<std::collections::BTreeSet<_>>(), names);
+            }
+        }
+        // A set that doesn't match the selected manifest is refused.
+        let other = RecordMock::new(&entries[1..]);
+        let other_library = other.library();
+        let error = other_library.programs().unwrap().for_launch(&launches[0], None, keep).err().unwrap();
+        assert!(error.to_string().contains("manifest lists"), "{error}");
     }
 
     #[test]
