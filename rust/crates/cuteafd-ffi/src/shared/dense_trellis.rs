@@ -44,6 +44,15 @@ type Result<T> = std::result::Result<T, DenseTrellisError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrellisDType { Bf16, F32 }
+
+/// Execution entry point whose fused-program eligibility determines active decode thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrellisRoute {
+    /// Full local projection (`DenseTrellisDispatch::local`): uses fused only when `!raw_f32`.
+    Local,
+    /// Raw F32 core projection (`DenseTrellisDispatch::core`): uses fused only when `raw_f32`.
+    Core,
+}
 impl TrellisDType {
     fn bytes(self) -> usize { match self { Self::Bf16 => 2, Self::F32 => 4 } }
     fn name(self) -> &'static str { match self { Self::Bf16 => "bf16", Self::F32 => "f32" } }
@@ -143,12 +152,14 @@ impl<'a> DenseTrellis<'a> {
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
 
     /// Sorted unique row edges below `max_rows` where compiled decode kernels
-    /// switch internal variants. Empty when a fused program covers `1..=max_rows`
-    /// with no internal thresholds. Fails closed on malformed manifest entries.
-    pub fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+    /// switch internal variants for `route`. Matches `can_fused_local` / `can_fused_raw`
+    /// so `core()` callers on side=1 do not inherit side=1 local fused coverage.
+    /// Fails closed on malformed manifest entries.
+    pub fn decode_route_thresholds(&self, route: TrellisRoute, max_rows: usize) -> Result<Vec<usize>> {
         thresholds_from_specs(
-            self.fused.as_ref().map(|f| (f.program.spec(), f.max_rows)),
+            self.fused.as_ref().map(|f| (f.program.spec(), f.max_rows, f.raw_f32)),
             self.core.spec(),
+            route,
             max_rows,
         )
     }
@@ -296,10 +307,19 @@ fn parse_decode_route_thresholds(spec: &ProgramSpec) -> Result<Vec<usize>> {
     Ok(routes)
 }
 
-fn thresholds_from_specs(fused: Option<(&ProgramSpec, usize)>, core: &ProgramSpec, max_rows: usize) -> Result<Vec<usize>> {
+fn thresholds_from_specs(
+    fused: Option<(&ProgramSpec, usize, bool)>,
+    core: &ProgramSpec,
+    route: TrellisRoute,
+    max_rows: usize,
+) -> Result<Vec<usize>> {
     let core_edges = parse_decode_route_thresholds(core)?;
+    let active_fused = fused.filter(|&(_, _, raw_f32)| match route {
+        TrellisRoute::Local => !raw_f32,
+        TrellisRoute::Core => raw_f32,
+    });
     let mut edges = Vec::new();
-    if let Some((fused_spec, fused_max)) = fused {
+    if let Some((fused_spec, fused_max, _)) = active_fused {
         let fused_edges = parse_decode_route_thresholds(fused_spec)?;
         edges.extend(fused_edges.into_iter().filter(|&e| e < max_rows && e <= fused_max));
         if fused_max < max_rows {
@@ -527,14 +547,21 @@ mod tests {
     fn decode_route_thresholds_respect_fused_coverage_and_unfused_edges() {
         let mut s = specs(geometry());
         // Absent key (legacy manifest) is allowed and yields no thresholds.
-        assert_eq!(thresholds_from_specs(None, &s[1], 64).unwrap(), Vec::<usize>::new());
+        assert_eq!(thresholds_from_specs(None, &s[1], TrellisRoute::Local, 64).unwrap(), Vec::<usize>::new());
         s[1].geometry["decode_route_thresholds"] = json!([8, 16, 32, 48]);
-        assert_eq!(thresholds_from_specs(None, &s[1], 64).unwrap(), vec![8, 16, 32, 48]);
-        assert_eq!(thresholds_from_specs(None, &s[1], 32).unwrap(), vec![8, 16]);
+        assert_eq!(thresholds_from_specs(None, &s[1], TrellisRoute::Local, 64).unwrap(), vec![8, 16, 32, 48]);
+        assert_eq!(thresholds_from_specs(None, &s[1], TrellisRoute::Core, 32).unwrap(), vec![8, 16]);
         let mut fused = s[1].clone();
         fused.geometry["decode_route_thresholds"] = json!([]);
-        assert_eq!(thresholds_from_specs(Some((&fused, 129)), &s[1], 64).unwrap(), Vec::<usize>::new());
-        assert_eq!(thresholds_from_specs(Some((&fused, 24)), &s[1], 64).unwrap(), vec![24, 32, 48]);
+        // Side=1 local fused (raw_f32=false): applies to Local only; Core still uses unfused core edges.
+        assert_eq!(thresholds_from_specs(Some((&fused, 129, false)), &s[1], TrellisRoute::Local, 64).unwrap(), Vec::<usize>::new());
+        assert_eq!(thresholds_from_specs(Some((&fused, 24, false)), &s[1], TrellisRoute::Local, 64).unwrap(), vec![24, 32, 48]);
+        assert_eq!(thresholds_from_specs(Some((&fused, 129, false)), &s[1], TrellisRoute::Core, 64).unwrap(), vec![8, 16, 32, 48]);
+        assert_eq!(thresholds_from_specs(Some((&fused, 24, false)), &s[1], TrellisRoute::Core, 64).unwrap(), vec![8, 16, 32, 48]);
+        // Side=2 raw_f32 fused (raw_f32=true): applies to Core only; Local ignores raw_f32 fused.
+        assert_eq!(thresholds_from_specs(Some((&fused, 129, true)), &s[1], TrellisRoute::Core, 64).unwrap(), Vec::<usize>::new());
+        assert_eq!(thresholds_from_specs(Some((&fused, 24, true)), &s[1], TrellisRoute::Core, 64).unwrap(), vec![24, 32, 48]);
+        assert_eq!(thresholds_from_specs(Some((&fused, 129, true)), &s[1], TrellisRoute::Local, 64).unwrap(), vec![8, 16, 32, 48]);
         // Fail closed on malformed non-array, non-integer, negative, float, zero, or unsorted edges.
         for bad in [
             json!(null),
@@ -550,10 +577,11 @@ mod tests {
         ] {
             let mut bad_core = s[1].clone();
             bad_core.geometry["decode_route_thresholds"] = bad.clone();
-            assert!(thresholds_from_specs(None, &bad_core, 64).is_err(), "core should reject {bad}");
+            assert!(thresholds_from_specs(None, &bad_core, TrellisRoute::Local, 64).is_err(), "core should reject {bad}");
             let mut bad_fused = fused.clone();
             bad_fused.geometry["decode_route_thresholds"] = bad.clone();
-            assert!(thresholds_from_specs(Some((&bad_fused, 129)), &s[1], 64).is_err(), "fused should reject {bad}");
+            assert!(thresholds_from_specs(Some((&bad_fused, 129, false)), &s[1], TrellisRoute::Local, 64).is_err(), "fused local should reject {bad}");
+            assert!(thresholds_from_specs(Some((&bad_fused, 129, true)), &s[1], TrellisRoute::Core, 64).is_err(), "fused core should reject {bad}");
         }
     }
     #[test]
@@ -820,8 +848,8 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
-    pub fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
-        self.native.decode_route_thresholds(max_rows)
+    pub fn decode_route_thresholds(&self, route: TrellisRoute, max_rows: usize) -> Result<Vec<usize>> {
+        self.native.decode_route_thresholds(route, max_rows)
     }
     /// Emit only F32 core values. K-split callers must reduce these values before egress.
     pub fn core(&self, rows: usize, b: DenseTrellisBuffers, stream: *mut c_void) -> Result<()> {

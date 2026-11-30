@@ -64,7 +64,13 @@ impl<'a> NativeLinear<'a> {
     }
     pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
         match self {
-            Self::Trellis { projection, .. } => Ok(projection.program.decode_route_thresholds(max_rows)?),
+            Self::Trellis { weights, projection } => {
+                let route = match weights.side {
+                    TrellisSide::Output => cuteafd_ffi::dense_trellis::TrellisRoute::Local,
+                    TrellisSide::Input => cuteafd_ffi::dense_trellis::TrellisRoute::Core,
+                };
+                Ok(projection.program.decode_route_thresholds(route, max_rows)?)
+            }
             Self::Fp8 { .. } => Ok(Vec::new()),
         }
     }

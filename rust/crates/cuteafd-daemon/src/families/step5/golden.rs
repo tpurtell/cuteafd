@@ -1169,9 +1169,6 @@ fn same_logit_bits(left: &[f32], right: &[f32]) -> bool {
         a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits())
 }
 
-/// Every arm restores one committed page-aligned prompt into the same sequence
-/// and mark slot. Continuations are never published, including capture first-touch.
-#[allow(clippy::too_many_arguments)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OracleExpectation {
     Eager,
@@ -1200,6 +1197,9 @@ fn oracle_rank_expectation(arm: &str, rank_warmed_before: bool, any_cold: bool) 
     }
 }
 
+/// Every arm restores one committed page-aligned prompt into the same sequence
+/// and mark slot. Continuations are never published, including capture first-touch.
+#[allow(clippy::too_many_arguments)]
 fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
     caches: &[RefCell<CacheRank<'a>>; 2], stages: &[Staging<'a>; 2],
     pool: &RefCell<PrefixCache<StubCopyEngine, Frontier>>, placement: &mut Placement,
