@@ -225,6 +225,8 @@ pub struct Programs<'a> {
     /// prove that no kernel was loaded: [`Programs::load_all`], [`Programs::load_matching`] and
     /// resolving a program take `&self` and leave it unchanged.
     fresh: bool,
+    /// A manifest was attached successfully. A record other than FP8 needs one.
+    attached: bool,
     /// Every step of [`Programs::for_launch`] succeeded, so no later call may change these programs.
     launched: bool,
 }
@@ -260,7 +262,7 @@ impl NativeLibrary {
         }
         Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(),
             capacities: ProgramCapacities::default(), families: serde_json::Value::Null,
-            mla_record: None, precision_selected: false, fresh: true, launched: false })
+            mla_record: None, precision_selected: false, fresh: true, attached: false, launched: false })
     }
 }
 
@@ -382,6 +384,7 @@ impl<'a> Programs<'a> {
                 crate::minimax_m3::validate_entry(spec, entry)?;
             }
         }
+        self.attached = true;
         Ok(self)
     }
 
@@ -391,7 +394,8 @@ impl<'a> Programs<'a> {
     /// the family has a plan.
     ///
     /// Core checked the raw geometry and every card's when it made `selected`, before any card was
-    /// chosen; the record selection here checks them again. Each card keeps its own plan.
+    /// chosen; the record step here checks them again. It uses `selected`'s own selection, so it
+    /// never selects a second time. Each card keeps its own plan.
     ///
     /// A set with a manifest attached or anything selected, or from a native table that repeats a
     /// name, is refused before anything changes; a later error drops the set. This does not check
@@ -406,7 +410,7 @@ impl<'a> Programs<'a> {
         ensure!(self.programs.len() == self.native_entries as usize,
             "the native table lists {} programs under only {} names", self.native_entries, self.programs.len());
         let (launch, programs) = (selected.launch(), self.attach(selected.raw().clone(), None)?);
-        let mut programs = programs.with_mla_record(launch.family, launch.record, selected.raw())?;
+        let mut programs = programs.with_mla_record(selected, selected.raw())?;
         if launch.record == cuteafd_core::MlaKvLayout::Fp8 {
             let bf16_only = match launch.precision {
                 cuteafd_core::attention::AttentionPrecision::Bf16 => programs.take_bf16_only_routes(&keep)?,
@@ -448,28 +452,42 @@ impl<'a> Programs<'a> {
     /// Choose the launch's MLA record, once, after the manifest is attached and before precision
     /// selection, admission, loading and graph capture; the wrong order or a second selection is
     /// an error. FP8 changes no program. Another record
-    /// replaces precision selection (its readers have one arithmetic each). Both this and
-    /// planning's `select_mla_record_manifest` use core's plan for the same export names.
+    /// replaces precision selection (its readers have one arithmetic each). This applies the
+    /// selection that planning saved in `selected`, after checking it against the attached names.
     ///
     /// Each selected program is then found under its normal name. Its native index, geometry,
     /// scratch and card specs stay its own, and [`ProgramSpec::name`] stays its export name.
     /// `raw` must be the manifest that was attached, from before its card plans were selected. This
-    /// can't check that, and FP8 doesn't read it. Private: production code uses [`Self::for_launch`].
-    fn with_mla_record(mut self, family: &str, record: cuteafd_core::MlaKvLayout, raw: &serde_json::Value) -> Result<Self> {
+    /// checks only that its names match, not its other contents. FP8 doesn't read it. Every check
+    /// comes before any program changes. Private: production code uses [`Self::for_launch`].
+    fn with_mla_record(mut self, selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest,
+        raw: &serde_json::Value) -> Result<Self> {
         self.fresh = false;
-        use cuteafd_core::coordinator_programs::mla_record::{check_mla_record_geometry, select_mla_record,
-            MlaRecordError, SELECTING_FAMILY};
+        use cuteafd_core::coordinator_programs::mla_record::{check_mla_record_geometry, MlaRecordError, SELECTING_FAMILY};
+        use std::collections::BTreeSet;
+        let launch = selected.launch();
+        let (family, record) = (launch.family, launch.record);
+        let tracked = (family == SELECTING_FAMILY).then_some(record);
         if self.mla_record.is_some() { return Err(MlaRecordError::AlreadySelected.into()); }
         if self.precision_selected && family == SELECTING_FAMILY { return Err(MlaRecordError::AfterPrecision.into()); }
-        let selection = select_mla_record(family, record, self.names())?;
-        self.mla_record = (family == SELECTING_FAMILY).then_some(record);
-        let Some(selection) = selection else { return Ok(self) };
-        // Borrowed for the checks below, and only for the selected exports. A missing entry or
-        // geometry is null, and a repeated name's last entry counts.
+        if record == cuteafd_core::MlaKvLayout::Fp8 {
+            selected.selection(&BTreeSet::new())?;
+            self.mla_record = tracked;
+            return Ok(self);
+        }
+        ensure!(self.attached, MlaRecordError::NoManifest);
+        let attached: BTreeSet<&str> = self.names().collect();
+        let selection = selected.selection(&attached)?.ok_or(MlaRecordError::SelectionMismatch(record))?;
+        // With equal lengths and equal sets, no raw name is repeated.
+        let raw_names = raw["programs"].as_array().and_then(|entries|
+            entries.iter().map(|entry| entry["name"].as_str()).collect::<Option<Vec<_>>>());
+        ensure!(raw_names.is_some_and(|names| names.len() == attached.len()
+            && names.into_iter().collect::<BTreeSet<_>>() == attached), MlaRecordError::RawNames);
+        // Borrowed for the checks below, and only for the selected exports.
         let raw_geometry: HashMap<&str, &serde_json::Value> = raw["programs"].as_array().into_iter().flatten()
             .filter_map(|entry| Some((entry["name"].as_str()?, &entry["geometry"])))
-            .filter(|(name, _)| selection.rename.contains_key(*name)).collect();
-        for export in selection.rename.keys() {
+            .filter(|(name, _)| selection.rename().contains_key(*name)).collect();
+        for export in selection.rename().keys() {
             // As core does: the manifest's own geometry, then every card plan (a program without
             // card plans launches with the first). Card selection has replaced `spec.geometry`.
             check_mla_record_geometry(export, record,
@@ -478,14 +496,15 @@ impl<'a> Programs<'a> {
                 check_mla_record_geometry(export, record, &spec.geometry)?;
             }
         }
-        for name in &selection.remove {
+        self.mla_record = tracked;
+        for name in selection.remove() {
             self.programs.remove(name);
             self.card_specs.remove(name);
         }
-        for (export, normal) in selection.rename {
-            let program = self.programs.remove(&export).with_context(|| format!("no DeepSeek V4 program {export}"))?;
-            ensure!(self.programs.insert(normal.clone(), program).is_none(), MlaRecordError::Duplicate(normal));
-            if let Some(specs) = self.card_specs.remove(&export) { self.card_specs.insert(normal, specs); }
+        for (export, normal) in selection.rename() {
+            let program = self.programs.remove(export).ok_or_else(|| MlaRecordError::RenameNotAttached(export.clone()))?;
+            self.programs.insert(normal.clone(), program);
+            if let Some(specs) = self.card_specs.remove(export) { self.card_specs.insert(normal.clone(), specs); }
         }
         Ok(self)
     }
@@ -1028,6 +1047,14 @@ void mock_sms(int count) {{ sms = count; }}
         }
     }
 
+    /// What planning selects from this raw manifest for one record, with FP8 precision.
+    fn choose(raw: &serde_json::Value, family: &str, record: cuteafd_core::MlaKvLayout) -> std::result::Result<
+        cuteafd_core::coordinator_programs::launch::SelectedManifest, cuteafd_core::coordinator_programs::launch::LaunchProgramsError> {
+        use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+        launch_manifest(&RawManifest::from_manifest_bytes(&serde_json::to_vec(raw).unwrap())?,
+            LaunchPrograms { family, record, precision: cuteafd_core::attention::AttentionPrecision::Fp8 })
+    }
+
     const RECORD_BASES: [&str; 9] = ["glmf_mla_producer_m64", "glmf2_mla_producer_m4096", "glmf_sparse_mla_decode_m64",
         "glmf_sparse_mla_decode_m128", "glmf2_sparse_mla_decode_m64", "glmf_sparse_mla_prefill_m4096",
         "glmf_sparse_mla_partial_h32_s4_m64", "glmf_stage_rank_norm_m128", "glmf_paged_staging_gather_kv"];
@@ -1083,7 +1110,7 @@ void mock_sms(int count) {{ sms = count; }}
 
     #[test]
     fn a_selected_record_runs_only_its_own_exports_under_normal_names() {
-        use cuteafd_core::coordinator_programs::{mla_record::*, select_card_plans, AttentionReductionPlan};
+        use cuteafd_core::coordinator_programs::{mla_record::EXPORT_NAME, AttentionReductionPlan};
         use cuteafd_core::MlaKvLayout::{Bf16, I4, I8};
         let entries = record_entries();
         let mock = RecordMock::new(&entries);
@@ -1091,13 +1118,12 @@ void mock_sms(int count) {{ sms = count; }}
         let load = || library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
         let raw = serde_json::json!({"programs": entries});
         for record in [Bf16, I8, I4] {
-            let programs = load().with_mla_record("glm5_flash", record, &raw).unwrap();
+            let selected = choose(&raw, "glm5_flash", record).unwrap();
+            let programs = load().with_mla_record(&selected, &raw).unwrap();
             // Planning picks the same exports, with the same scratch, as the loaded programs.
-            let mut planned = serde_json::json!({"programs": entries});
-            select_mla_record_manifest(&mut planned, "glm5_flash", record).unwrap();
-            select_card_plans(&mut planned, 170).unwrap();
+            let planned = selected.for_card(170).unwrap();
             let mut plan_names = std::collections::BTreeMap::new();
-            for entry in planned["programs"].as_array().unwrap() {
+            for entry in planned.manifest()["programs"].as_array().unwrap() {
                 let name = entry["name"].as_str().unwrap();
                 plan_names.insert(name, entry[EXPORT_NAME].as_str().unwrap_or(name));
                 assert_eq!(programs.spec_for_sms(name, 170).unwrap().scratch["scratch"],
@@ -1148,7 +1174,7 @@ void mock_sms(int count) {{ sms = count; }}
         let library = mock.library();
         let raw = serde_json::json!({"programs": record_entries()});
         let programs = library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap()
-            .with_mla_record("glm5_flash", cuteafd_core::MlaKvLayout::I8, &raw).unwrap();
+            .with_mla_record(&choose(&raw, "glm5_flash", cuteafd_core::MlaKvLayout::I8).unwrap(), &raw).unwrap();
         let (normal, export) = ("glmf_mla_producer_m64", "glmf_mla_producer_kvi8_m64");
         for pointers in [&["wrong"][..], &["p", "p"]] {
             let error = format!("{:#}", programs.program(normal, pointers).err().unwrap());
@@ -1168,6 +1194,7 @@ void mock_sms(int count) {{ sms = count; }}
         let library = mock.library();
         let load = || library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&mock.manifest).unwrap()).unwrap();
+        let select = |family: &str, record| choose(&raw, family, record).unwrap();
         let state = |programs: &Programs<'_>| {
             let mut out: Vec<_> = programs.programs.iter().map(|(name, (index, spec))| format!("{name} {index} {spec:?}"))
                 .chain(programs.card_specs.iter().map(|(name, specs)| format!("{name} {specs:?}"))).collect();
@@ -1175,45 +1202,45 @@ void mock_sms(int count) {{ sms = count; }}
             out
         };
         for family in ["glm5_flash", "glm5", "deepseek_v4", "mimo_v2"] {
-            assert_eq!(state(&load()), state(&load().with_mla_record(family, Fp8, &raw).unwrap()), "{family}");
+            assert_eq!(state(&load()), state(&load().with_mla_record(&choose(&raw, family, Fp8).unwrap(), &raw).unwrap()), "{family}");
         }
         // FP8 then chooses its precision as before.
         for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
             let keep = |name: &str| name.starts_with("glmf_sparse_mla_decode_m") || name.starts_with("glmf2_sparse_mla_decode_m")
                 || name.starts_with("glmf_sparse_mla_partial_");
             let before = load().with_sparse_mla_precision(precision, keep).unwrap();
-            let after = load().with_mla_record("glm5_flash", Fp8, &raw).unwrap().with_sparse_mla_precision(precision, keep).unwrap();
+            let after = load().with_mla_record(&select("glm5_flash", Fp8), &raw).unwrap().with_sparse_mla_precision(precision, keep).unwrap();
             assert_eq!(state(&before), state(&after), "{precision}");
         }
         for first in [Fp8, I8] {
-            for second in MlaKvLayout::ALL.iter().copied() {
-                let error = load().with_mla_record("glm5_flash", first, &raw).unwrap().with_mla_record("glm5_flash", second, &raw).err().unwrap();
+            for second in [Fp8, MlaKvLayout::Bf16, I8, MlaKvLayout::I4] {
+                let error = load().with_mla_record(&select("glm5_flash", first), &raw).unwrap()
+                    .with_mla_record(&select("glm5_flash", second), &raw).err().unwrap();
                 assert!(error.to_string().contains("already selected"), "{first} {second}: {error}");
             }
         }
-        // Planning accepts and refuses the same calls, for the same reason.
-        let select = cuteafd_core::coordinator_programs::mla_record::select_mla_record_manifest;
+        // Planning gives a selection only for a record the family has. Only Flash's record is tracked, so
+        // only Flash refuses a second one.
         for family in ["glm5_flash", "glm5", "deepseek_v4"] {
-            for first in MlaKvLayout::ALL.iter().copied() {
-                for second in MlaKvLayout::ALL.iter().copied() {
-                    let mut planned = raw.clone();
-                    let plan = select(&mut planned, family, first).and_then(|()| select(&mut planned, family, second));
-                    let loaded = load().with_mla_record(family, first, &raw).and_then(|programs| programs.with_mla_record(family, second, &raw));
-                    assert_eq!(plan.err().map(|e| e.to_string()), loaded.err().map(|e| e.to_string()), "{family} {first} {second}");
-                }
+            let flash = family == "glm5_flash";
+            for record in MlaKvLayout::ALL.iter().copied() {
+                let allowed = record == Fp8 || (flash && [MlaKvLayout::Bf16, I8, MlaKvLayout::I4].contains(&record));
+                assert_eq!(choose(&raw, family, record).is_ok(), allowed, "{family} {record}");
             }
+            let twice = load().with_mla_record(&select(family, Fp8), &raw).unwrap().with_mla_record(&select(family, Fp8), &raw);
+            assert_eq!(twice.err().map(|e| e.to_string()), flash.then(|| "the launch's MLA record was already selected".to_owned()), "{family}");
         }
         // The record comes before precision, FP8 included; other families' FP8 stays a no-op.
         for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
             let chosen = || load().with_sparse_mla_precision(precision, |name| name == "glmf_sparse_mla_decode_m64").unwrap();
             for record in [Fp8, I8] {
-                let error = chosen().with_mla_record("glm5_flash", record, &raw).err().unwrap();
+                let error = chosen().with_mla_record(&select("glm5_flash", record), &raw).err().unwrap();
                 assert!(error.to_string().contains("before its attention precision"), "{precision} {record}: {error}");
             }
-            assert_eq!(state(&chosen()), state(&chosen().with_mla_record("glm5", Fp8, &raw).unwrap()));
+            assert_eq!(state(&chosen()), state(&chosen().with_mla_record(&select("glm5", Fp8), &raw).unwrap()));
         }
         for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
-            let error = load().with_mla_record("glm5_flash", I8, &raw).unwrap().with_sparse_mla_precision(precision, |_| true).err().unwrap();
+            let error = load().with_mla_record(&select("glm5_flash", I8), &raw).unwrap().with_sparse_mla_precision(precision, |_| true).err().unwrap();
             assert!(error.to_string().contains("precision selection does not apply"), "{error}");
         }
     }
@@ -1603,8 +1630,8 @@ void mock_sms(int count) {{ sms = count; }}
         let attached = || fresh().with_manifest(&mock.manifest).unwrap();
         for (case, programs) in [("attached", attached()),
             ("attached for one card", fresh().with_manifest_for_sms(&mock.manifest, 188).unwrap()),
-            ("record", attached().with_mla_record("glm5_flash", Fp8, &raw).unwrap()),
-            ("record, no manifest", fresh().with_mla_record("glm5", Fp8, &serde_json::Value::Null).unwrap()),
+            ("record", attached().with_mla_record(&choose(&raw, "glm5_flash", Fp8).unwrap(), &raw).unwrap()),
+            ("record, no manifest", fresh().with_mla_record(&choose(&raw, "glm5", Fp8).unwrap(), &serde_json::Value::Null).unwrap()),
             ("precision", attached().with_sparse_mla_precision(AttentionPrecision::Fp8, |_| true).unwrap()),
             ("precision, no manifest", fresh().with_sparse_mla_precision(AttentionPrecision::Fp8, |_| true).unwrap()),
             ("attention plan", attached().with_attention_plan(plan, |_| true).unwrap()),
@@ -1622,6 +1649,8 @@ void mock_sms(int count) {{ sms = count; }}
         use cuteafd_core::MlaKvLayout::{self, I8};
         let plan = AttentionReductionPlan::new(64, None, None).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let tracked = choose(&raw, "glm5_flash", MlaKvLayout::Fp8).unwrap();
+        let untracked = choose(&raw, "glm5", MlaKvLayout::Fp8).unwrap();
         let fresh = move || library.programs().unwrap();
         let attached = move || fresh().with_manifest(path).unwrap();
         let launch = move |family, record, precision, plan| move || fresh()
@@ -1629,8 +1658,8 @@ void mock_sms(int count) {{ sms = count; }}
         vec![
             ("attached", Box::new(attached)),
             ("attached for one card", Box::new(move || fresh().with_manifest_for_sms(path, 188).unwrap())),
-            ("record", Box::new(move || attached().with_mla_record("glm5_flash", MlaKvLayout::Fp8, &raw).unwrap())),
-            ("record, no manifest", Box::new(move || fresh().with_mla_record("glm5", MlaKvLayout::Fp8, &serde_json::Value::Null).unwrap())),
+            ("record", Box::new(move || attached().with_mla_record(&tracked, &raw).unwrap())),
+            ("record, no manifest", Box::new(move || fresh().with_mla_record(&untracked, &serde_json::Value::Null).unwrap())),
             ("precision", Box::new(move || attached().with_sparse_mla_precision(Fp8, |_| true).unwrap())),
             ("precision, no manifest", Box::new(move || fresh().with_sparse_mla_precision(Fp8, |_| true).unwrap())),
             ("attention plan", Box::new(move || attached().with_attention_plan(plan, |_| true).unwrap())),
@@ -1747,7 +1776,7 @@ void mock_sms(int count) {{ sms = count; }}
             assert!(!programs.unwrap().launched);
         }
         let raw = serde_json::json!({"programs": record_entries()});
-        let error = attached().with_mla_record("glm5_flash", I8, &raw).unwrap().with_sparse_mla_precision(Fp8, keep).err().unwrap();
+        let error = attached().with_mla_record(&choose(&raw, "glm5_flash", I8).unwrap(), &raw).unwrap().with_sparse_mla_precision(Fp8, keep).err().unwrap();
         assert!(error.to_string().contains("precision selection does not apply"), "{error}");
     }
 
@@ -1837,16 +1866,13 @@ void mock_sms(int count) {{ sms = count; }}
 
     #[test]
     fn a_record_selection_never_skips_a_check() {
-        use cuteafd_core::MlaKvLayout::{Bf16, I4, I8};
+        use cuteafd_core::coordinator_programs::mla_record::MlaRecordError;
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
+        use serde_json::{json, Value};
         let entries = record_entries();
-        let refused = |entries: &[serde_json::Value], family: &str, record| {
-            let mock = RecordMock::new(entries);
-            let library = mock.library();
-            let loaded = library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
-            let raw = serde_json::json!({"programs": entries});
-            let error = loaded.with_mla_record(family, record, &raw).err().unwrap();
-            error.to_string()
-        };
+        // Planning refuses these, so there is no selection to give the FFI.
+        let refused = |entries: &[Value], family: &str, record|
+            choose(&json!({"programs": entries}), family, record).unwrap_err().to_string();
         for record in [Bf16, I8, I4] {
             for base in ["glmf_mla_producer_m64", "glmf_sparse_mla_decode_m64", "glmf_sparse_mla_partial_h32_s4_m64",
                 "glmf_stage_rank_norm_m128", "glmf_paged_staging_gather_kv"] {
@@ -1867,11 +1893,28 @@ void mock_sms(int count) {{ sms = count; }}
                 assert!(refused(&entries, family, record).contains(family));
             }
         }
-        // With no manifest attached, and null passed as the raw one, the first export has no geometry.
+        // A record other than FP8 needs an attached manifest, even when the selection and the raw manifest
+        // are both valid. This comes before names and geometry. FP8 needs none.
         let mock = RecordMock::new(&entries);
         let library = mock.library();
-        let error = library.programs().unwrap().with_mla_record("glm5_flash", I8, &serde_json::Value::Null).err().unwrap();
-        assert!(error.to_string().contains("found null"), "{error}");
+        let raw = json!({"programs": entries});
+        for record in [Bf16, I8, I4] {
+            let selected = choose(&raw, "glm5_flash", record).unwrap();
+            for given in [&raw, &Value::Null, &json!({"programs": []})] {
+                let error = match library.programs().unwrap().with_mla_record(&selected, given) {
+                    Ok(_) => panic!("{record} was accepted with no manifest attached"),
+                    Err(error) => error,
+                };
+                assert_eq!(error.downcast_ref(), Some(&MlaRecordError::NoManifest), "{error}");
+                assert_eq!(error.to_string(), "the launch's MLA record needs an attached manifest");
+            }
+            assert!(library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap().with_mla_record(&selected, &raw).is_ok());
+        }
+        for family in ["glm5_flash", "glm5"] {
+            let fp8 = choose(&raw, family, Fp8).unwrap();
+            let after = library.programs().unwrap().with_mla_record(&fp8, &Value::Null).unwrap();
+            assert_eq!(launch_state(&after), launch_state(&library.programs().unwrap()), "{family}");
+        }
     }
 
     /// Core checks an entry's raw geometry and every card plan. So must the FFI, whose card
@@ -1879,12 +1922,13 @@ void mock_sms(int count) {{ sms = count; }}
     /// core's error, on either card and however the manifest is attached.
     #[test]
     fn core_and_the_ffi_check_raw_and_card_geometry_alike() {
-        use cuteafd_core::coordinator_programs::mla_record::select_mla_record_manifest;
         use cuteafd_core::MlaKvLayout::{Bf16, I4, I8};
         use serde_json::{json, Value};
         let entries = record_entries();
         let mock = RecordMock::new(&entries);
         let library = mock.library();
+        // Planning refuses bad geometry, so the FFI's own check gets a selection made from good geometry.
+        let good = |record| choose(&json!({"programs": entries}), "glm5_flash", record).unwrap();
         let legacy = mock._directory.path().join("legacy");
         std::fs::create_dir(&legacy).unwrap();
         let attach = |sms: usize| {
@@ -1904,12 +1948,10 @@ void mock_sms(int count) {{ sms = count; }}
         };
         let outcome = |entries: &[Value], record, case: &str| {
             let manifest = write(entries);
-            let mut planned = manifest.clone();
-            let core = select_mla_record_manifest(&mut planned, "glm5_flash", record).err().map(|e| e.to_string());
-            if core.is_some() { assert_eq!(planned, manifest, "{case}: core changed a refused manifest"); }
+            let core = choose(&manifest, "glm5_flash", record).err().map(|e| e.to_string());
             for sms in [170, 188] {
                 for (way, programs) in attach(sms) {
-                    let loaded = programs.with_mla_record("glm5_flash", record, &manifest).err().map(|e| e.to_string());
+                    let loaded = programs.with_mla_record(&good(record), &manifest).err().map(|e| e.to_string());
                     assert_eq!(loaded, core, "core and the FFI differ: {case} ({way}, {sms} SMs)");
                 }
             }
@@ -1940,7 +1982,7 @@ void mock_sms(int count) {{ sms = count; }}
                     let raw = json!({"programs": right});
                     for sms in [170, 188] {
                         for (way, programs) in attach(sms) {
-                            let programs = programs.with_mla_record("glm5_flash", record, &raw).unwrap();
+                            let programs = programs.with_mla_record(&good(record), &raw).unwrap();
                             let program = programs.program(base, &["p"]).unwrap();
                             for spec in [program.spec(), &program.bind().spec, &programs.programs[base].1] {
                                 let (plan, scratch) = if carded { (json!(sms), sms as u64) }
@@ -2005,6 +2047,7 @@ void mock_sms(int count) {{ sms = count; }}
         let entries = record_entries();
         let at = |export: &str| entries.iter().position(|e| e["name"] == export).unwrap();
         assert!(EARLY < LATE && at(LATE) < at(EARLY));
+        let good = choose(&json!({"programs": entries}), "glm5_flash", I8).unwrap();
         let mock = RecordMock::new(&entries);
         let library = mock.library();
         let mut failures = Vec::new();
@@ -2030,7 +2073,7 @@ void mock_sms(int count) {{ sms = count; }}
             };
             for (card, sms) in [("170 SMs", 170), ("188 SMs", 188)] {
                 let loaded = library.programs().unwrap().attach(raw.clone(), Some(sms)).unwrap();
-                check(card, loaded.with_mla_record("glm5_flash", I8, &raw).err().map(|e| e.to_string()), ffi);
+                check(card, loaded.with_mla_record(&good, &raw).err().map(|e| e.to_string()), ffi);
             }
             let planning = RawManifest::from_manifest_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
             let launch = LaunchPrograms { family: "glm5_flash", record: I8, precision: AttentionPrecision::Fp8 };
@@ -2040,71 +2083,97 @@ void mock_sms(int count) {{ sms = count; }}
         assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
     }
 
-    /// The private call against the map that attaching used to keep, copied here, and against
-    /// results written by hand. Only a direct private call can pass most of these manifests. FP8 reads none
-    /// of them, and an FP8 launch doesn't check the other records' geometry. Every case runs before the test fails.
+    /// The saved selection must fit the programs that are attached now. Each error comes before the raw
+    /// names, which are all null here.
     #[test]
-    fn the_raw_manifest_gives_the_same_errors_as_the_old_kept_map() {
+    fn a_saved_selection_must_fit_the_attached_programs() {
+        use cuteafd_core::coordinator_programs::mla_record::MlaRecordError::{self, *};
+        use cuteafd_core::MlaKvLayout::I8;
+        use serde_json::{json, Value};
+        let (base, export, other) = ("glmf_mla_producer_m64", "glmf_mla_producer_kvi8_m64", "glmf_mla_producer_kvbf16_m64");
+        let mut entries = record_entries();
+        let check = |entries: &[Value], change: &dyn Fn(&mut Programs<'_>), text: &str, expected: MlaRecordError| {
+            let mock = RecordMock::new(entries);
+            let library = mock.library();
+            let selected = choose(&json!({"programs": entries}), "glm5_flash", I8).unwrap();
+            let mut programs = library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
+            change(&mut programs);
+            let error = match programs.with_mla_record(&selected, &Value::Null) {
+                Ok(_) => panic!("accepted, not {text}"),
+                Err(error) => error,
+            };
+            assert_eq!((error.to_string().as_str(), error.downcast_ref()), (text, Some(&expected)));
+        };
+        check(&entries, &|programs| { programs.programs.remove(export); },
+            "no DeepSeek V4 program glmf_mla_producer_kvi8_m64", RenameNotAttached(export.into()));
+        check(&entries, &|programs| { programs.programs.remove(other); },
+            "removed program glmf_mla_producer_kvbf16_m64 is not attached", RemoveNotAttached(other.into()));
+        // With no FP8 program in the manifest, its name isn't removed, so a new one would be replaced.
+        entries.retain(|e| e["name"] != base);
+        check(&entries, &|programs| {
+            let program = programs.programs["glmf_kda_m64"].clone();
+            programs.programs.insert(base.into(), program);
+        }, "renaming to glmf_mla_producer_m64 would replace an attached program", TargetAttached(base.into()));
+    }
+
+    /// The raw manifest's names must be the attached ones, each once, before any geometry is checked. Only
+    /// a direct private call can pass these manifests. FP8 reads none of them, and an FP8 launch doesn't
+    /// check the other records' geometry. Every case runs before the test fails.
+    #[test]
+    fn raw_names_are_checked_before_geometry() {
         use cuteafd_core::attention::AttentionPrecision;
-        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, mla_record::check_mla_record_geometry};
+        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, mla_record::MlaRecordError};
         use cuteafd_core::MlaKvLayout::{Fp8, I8};
         use serde_json::{json, Value};
-        const FIRST: &str = "glmf2_mla_producer_kvi8_m4096";
-        const LATER: &str = "glmf_sparse_mla_decode_kvi8_m64";
+        const EXPORT: &str = "glmf_sparse_mla_decode_kvi8_m64";
+        let names = || Some("the raw manifest does not have the attached programs' names".to_owned());
         let entries = record_entries();
         let mock = RecordMock::new(&entries);
         let library = mock.library();
         let load = || library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
-        // The old expression from `attach`, with only its input changed.
-        let old_map = |manifest: &Value| -> HashMap<String, Value> {
-            manifest["programs"].as_array().into_iter().flatten()
-                .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry["geometry"].clone()))).collect()
-        };
+        let valid = json!({"programs": entries});
+        let selected = choose(&valid, "glm5_flash", I8).unwrap();
         let exports: std::collections::BTreeSet<String> = RECORD_BASES.iter().map(|base| record_export(base, I8)).collect();
-        assert_eq!(exports.first().map(String::as_str), Some(FIRST));
-        let at = entries.iter().position(|e| e["name"] == LATER).unwrap();
+        let at = entries.iter().position(|e| e["name"] == EXPORT).unwrap();
         let bad = |name: &str| json!({"name": name, "geometry": {"kv_cache": "fp8", "record_bytes": 544}});
         let with = |change: &dyn Fn(&mut Vec<Value>)| {
             let mut changed = entries.clone();
             change(&mut changed);
             json!({"programs": changed})
         };
-        let null = |export: &str| Some(format!("{export}: expected i8 records (kv_cache \"i8\"), found null"));
-        let fp8 = Some(format!("{LATER}: expected i8 records (kv_cache \"i8\"), found \"fp8\""));
-        let text = Some(format!("{LATER}: expected i8 records (record_bytes 544), found \"544\""));
+        let null = || Some(format!("{EXPORT}: expected i8 records (kv_cache \"i8\"), found null"));
+        let text = Some(format!("{EXPORT}: expected i8 records (record_bytes 544), found \"544\""));
         let cases = [
             ("unchanged", with(&|_| {}), None),
-            ("no manifest", Value::Null, null(FIRST)),
-            ("no programs list", json!({}), null(FIRST)),
-            ("programs isn't a list", json!({"programs": bad(FIRST)}), null(FIRST)),
-            ("the manifest is a list", json!([bad(FIRST)]), null(FIRST)),
-            ("a missing entry", with(&|e| { e.remove(at); }), null(LATER)),
-            ("a name that isn't a string", with(&|e| e[at]["name"] = json!(7)), null(LATER)),
-            ("no geometry", with(&|e| { e[at].as_object_mut().unwrap().remove("geometry"); }), null(LATER)),
-            ("null geometry", with(&|e| e[at]["geometry"] = Value::Null), null(LATER)),
-            ("geometry that is a string", with(&|e| e[at]["geometry"] = json!("i8")), null(LATER)),
-            ("geometry that is a list", with(&|e| e[at]["geometry"] = json!(["i8"])), null(LATER)),
+            ("no manifest", Value::Null, names()),
+            ("no programs list", json!({}), names()),
+            ("programs isn't a list", json!({"programs": bad(EXPORT)}), names()),
+            ("the manifest is a list", json!([bad(EXPORT)]), names()),
+            ("a missing entry", with(&|e| { e.remove(at); }), names()),
+            ("a missing entry and wrong geometry", with(&|e| { e[at] = bad(EXPORT); e.remove(0); }), names()),
+            ("an extra name", with(&|e| e.push(bad("not_in_the_library"))), names()),
+            ("a name replaced by another", with(&|e| e[0] = bad("not_in_the_library")), names()),
+            ("a name that isn't a string", with(&|e| e[at]["name"] = json!(7)), names()),
+            ("an entry that isn't an object", with(&|e| e.push(json!(7))), names()),
+            ("a repeated name with every name there", with(&|e| e.push(bad(EXPORT))), names()),
+            ("a repeated name in place of another", with(&|e| e[0] = bad(EXPORT)), names()),
+            ("no geometry", with(&|e| { e[at].as_object_mut().unwrap().remove("geometry"); }), null()),
+            ("null geometry", with(&|e| e[at]["geometry"] = Value::Null), null()),
+            ("geometry that is a string", with(&|e| e[at]["geometry"] = json!("i8")), null()),
+            ("geometry that is a list", with(&|e| e[at]["geometry"] = json!(["i8"])), null()),
             ("a size that is a string", with(&|e| e[at]["geometry"]["record_bytes"] = json!("544")), text),
-            ("entries that aren't objects", with(&|e| e.extend([Value::Null, json!(7), json!("x"), json!([])])), None),
-            ("repeated, the last is wrong", with(&|e| e.push(bad(LATER))), fp8),
-            ("repeated, the first is wrong", with(&|e| e.insert(0, bad(LATER))), None),
-            ("repeated, the last has no geometry", with(&|e| e.push(json!({"name": LATER}))), null(LATER)),
-            ("unselected exports, repeated and wrong",
-                with(&|e| e.extend([bad("glmf_sparse_mla_decode_m64"), bad("glmf_kda_m64"), bad("not_in_the_library")])), None),
         ];
-        assert_eq!(cases.len(), 17);
         let mut failures = Vec::new();
         for (case, raw, expected) in &cases {
-            // Every attached card spec is right, so the old code could find only raw errors here.
-            let map = old_map(raw);
-            let old = exports.iter().find_map(|export| check_mla_record_geometry(export, I8,
-                map.get(export).unwrap_or(&Value::Null)).err()).map(|e| e.to_string());
-            let new = load().with_mla_record("glm5_flash", I8, raw).err().map(|e| e.to_string());
-            for (which, found) in [("old", old), ("new", new)] {
-                if found != *expected { failures.push(format!("{case}, {which}: {}", found.as_deref().unwrap_or("accepted"))); }
+            let error = load().with_mla_record(&selected, raw).err();
+            if *expected == names() && !error.as_ref().is_some_and(|e| matches!(e.downcast_ref(), Some(MlaRecordError::RawNames))) {
+                failures.push(format!("{case}: not a RawNames error"));
             }
+            let found = error.map(|e| e.to_string());
+            if found != *expected { failures.push(format!("{case}: {}", found.as_deref().unwrap_or("accepted"))); }
             for family in ["glm5_flash", "glm5"] {
-                if !load().with_mla_record(family, Fp8, raw).is_ok_and(|fp8| launch_state(&fp8) == launch_state(&load())) {
+                let fp8 = choose(&valid, family, Fp8).unwrap();
+                if !load().with_mla_record(&fp8, raw).is_ok_and(|fp8| launch_state(&fp8) == launch_state(&load())) {
                     failures.push(format!("{case}, {family} FP8: changed or refused"));
                 }
             }

@@ -3,7 +3,8 @@
 //! The base exports of [`super::fp8_base_record`]'s families use FP8 records; the others carry
 //! `_kv{tag}`. Planning edits its manifest and the FFI edits its loaded programs, both from
 //! [`select_mla_record`]'s single plan. After it, the launch's programs have their normal (base)
-//! names, and each keeps its real export name beside that name ([`EXPORT_NAME`] here,
+//! names. The FFI reads that plan from the launch's manifest and never selects again. Each
+//! program keeps its real export name beside its normal one ([`EXPORT_NAME`] here,
 //! `ProgramSpec::name` in the FFI). Nothing falls back to another record.
 //!
 //! "Once" means one record selection for each copy a launch makes, on that copy's raw export
@@ -49,17 +50,67 @@ pub enum MlaRecordError {
     Metadata { name: String, record: MlaKvLayout, field: &'static str, expected: String, found: String },
     #[error("invalid program manifest")]
     Manifest,
+    #[error("the launch's MLA record needs an attached manifest")]
+    NoManifest,
+    #[error("the saved selection does not match {0} records")]
+    SelectionMismatch(MlaKvLayout),
+    #[error("the {0} record selection renames no program")]
+    EmptySelection(MlaKvLayout),
+    #[error("no DeepSeek V4 program {0}")]
+    RenameNotAttached(String),
+    #[error("removed program {0} is not attached")]
+    RemoveNotAttached(String),
+    #[error("program {0} is both renamed and removed")]
+    InBothLists(String),
+    #[error("two programs would be renamed to {0}")]
+    RepeatedTarget(String),
+    #[error("renaming to {0} would replace an attached program")]
+    TargetAttached(String),
+    #[error("the raw manifest does not have the attached programs' names")]
+    RawNames,
 }
 
-/// What one launch does with the programs it was given. Every name is an export name.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What one launch does with the programs it was given. Every name is an export name. Only this
+/// module makes one.
+#[derive(Debug, PartialEq, Eq)]
 pub struct MlaRecordSelection {
+    rename: BTreeMap<String, String>,
+    remove: BTreeSet<String>,
+}
+
+impl MlaRecordSelection {
+    fn empty() -> Self { Self { rename: BTreeMap::new(), remove: BTreeSet::new() } }
+
     /// Export name -> normal name, for the selected record's programs.
-    pub rename: BTreeMap<String, String>,
+    pub fn rename(&self) -> &BTreeMap<String, String> { &self.rename }
+
     /// Every other record's programs, and every BF16-arithmetic alternate (of any family):
     /// these records have one reader per route, so precision selection is skipped, which
     /// would otherwise have removed the alternates.
-    pub remove: BTreeSet<String>,
+    pub fn remove(&self) -> &BTreeSet<String> { &self.remove }
+}
+
+/// Checks a launch's saved `selection` against its attached program names, before anything changes.
+/// FP8 has none, so its names aren't read. A removed program can give up its name to a renamed one.
+pub(super) fn check_selection(selection: Option<&MlaRecordSelection>, record: MlaKvLayout, attached: &BTreeSet<&str>)
+    -> Result<(), MlaRecordError> {
+    if selection.is_some() != (record != MlaKvLayout::Fp8) { return Err(MlaRecordError::SelectionMismatch(record)); }
+    let Some(MlaRecordSelection { rename, remove }) = selection else { return Ok(()) };
+    if rename.is_empty() { return Err(MlaRecordError::EmptySelection(record)); }
+    let missing = |name: &&String| !attached.contains(name.as_str());
+    if let Some(name) = rename.keys().find(missing) { return Err(MlaRecordError::RenameNotAttached(name.clone())); }
+    if let Some(name) = remove.iter().find(missing) { return Err(MlaRecordError::RemoveNotAttached(name.clone())); }
+    if let Some(name) = rename.keys().find(|name| remove.contains(*name)) {
+        return Err(MlaRecordError::InBothLists(name.clone()));
+    }
+    let mut targets = BTreeSet::new();
+    if let Some(target) = rename.values().find(|target| !targets.insert(*target)) {
+        return Err(MlaRecordError::RepeatedTarget(target.clone()));
+    }
+    match targets.into_iter().find(|target| attached.contains(target.as_str()) && !remove.contains(*target)) {
+        Some(target) => Err(MlaRecordError::TargetAttached(target.clone())),
+        None => Ok(()),
+    }
 }
 
 /// A listed program's normal (FP8-base) name and the record it uses.
@@ -108,13 +159,13 @@ fn listed(name: &str) -> Listed {
 /// it has. `None` for FP8: that launch is unchanged and keeps its precision selection.
 /// Every program that has any record's export must have the selected record's one too. A `_bf16`
 /// alternate reads FP8 records, so it counts as one, even without its FP8 base.
-pub fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
+pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if record == MlaKvLayout::Fp8 { return Ok(None); }
     if family != SELECTING_FAMILY { return Err(MlaRecordError::Family { family: family.into(), record }); }
     if !NOPE_RECORDS.contains(&record) { return Err(MlaRecordError::Record(record)); }
     let (mut seen, mut bases) = (BTreeSet::new(), BTreeSet::new());
-    let mut selection = MlaRecordSelection::default();
+    let mut selection = MlaRecordSelection::empty();
     let mut found = HashMap::new();
     for name in names {
         if !seen.insert(name) { return Err(MlaRecordError::Duplicate(name.into())); }
@@ -182,8 +233,8 @@ pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &ser
     }
 }
 
-/// Edits the parsed manifest that planning reads, as `Programs::with_mla_record` edits the loaded
-/// programs. Call it once per copy, on the raw manifest and before precision selection, which
+/// Edits the parsed manifest that planning reads, and returns the selection that
+/// `Programs::with_mla_record` later makes on the loaded programs (`None` for FP8). Call it once per copy, on the raw manifest and before precision selection, which
 /// only FP8 then uses. For [`SELECTING_FAMILY`], FP8 only records the choice; FP8 in any other
 /// family changes nothing. Each renamed entry keeps its export name under [`EXPORT_NAME`]. On
 /// any error the manifest is unchanged.
@@ -192,20 +243,20 @@ pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &ser
 /// exported without alternates), so only the FFI refuses that order. It still cannot choose
 /// a wrong program here: precision selection never renames, edits or removes another record's
 /// export, and every FP8 program, whatever its arithmetic, is removed.
-pub fn select_mla_record_manifest(manifest: &mut serde_json::Value, family: &str, record: MlaKvLayout)
-    -> Result<(), MlaRecordError> {
+pub(super) fn select_mla_record_manifest(manifest: &mut serde_json::Value, family: &str, record: MlaKvLayout)
+    -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if manifest.get(SELECTED).is_some() { return Err(MlaRecordError::AlreadySelected); }
     let marker = serde_json::json!({"family": family, "record": record.label()});
     if record == MlaKvLayout::Fp8 {
         if family == SELECTING_FAMILY {
             manifest.as_object_mut().ok_or(MlaRecordError::Manifest)?.insert(SELECTED.into(), marker);
         }
-        return Ok(());
+        return Ok(None);
     }
     let entries = manifest["programs"].as_array().ok_or(MlaRecordError::Manifest)?;
     let names = entries.iter().map(|entry| entry["name"].as_str().ok_or(MlaRecordError::Manifest))
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(selection) = select_mla_record(family, record, names)? else { return Ok(()) };
+    let Some(selection) = select_mla_record(family, record, names)? else { return Ok(None) };
     for entry in entries {
         let Some(name) = entry["name"].as_str().filter(|name| selection.rename.contains_key(*name)) else { continue };
         check_mla_record_geometry(name, record, &entry["geometry"])?;
@@ -221,7 +272,7 @@ pub fn select_mla_record_manifest(manifest: &mut serde_json::Value, family: &str
         entry[EXPORT_NAME] = export;
     }
     manifest[SELECTED] = marker;
-    Ok(())
+    Ok(Some(selection))
 }
 
 #[cfg(test)]
@@ -314,6 +365,37 @@ mod tests {
                     check_mla_record_geometry(&export, record, &program["geometry"]).unwrap();
                 }
             }
+        }
+    }
+
+    /// Each check, and the first error when two apply. No real selection can be like these.
+    #[test]
+    fn a_saved_selection_must_match_the_record_and_the_attached_names() {
+        use MlaKvLayout::{Fp8, I8};
+        let saved = |rename: &[(&str, &str)], remove: &[&str]| MlaRecordSelection {
+            rename: rename.iter().map(|(export, normal)| (export.to_string(), normal.to_string())).collect(),
+            remove: remove.iter().map(|name| name.to_string()).collect() };
+        let check = |selection: &MlaRecordSelection, record, attached: &[&str]|
+            check_selection(Some(selection), record, &attached.iter().copied().collect()).map_err(|e| (e.to_string(), e));
+        let valid = saved(&[("a8", "a"), ("b8", "b")], &["a"]);
+        assert_eq!(check(&valid, I8, &["a", "a8", "b8", "other"]), Ok(()), "a removed name can be reused");
+        assert_eq!(check_selection(None, Fp8, &BTreeSet::new()), Ok(()));
+        let error = check_selection(None, I8, &BTreeSet::new()).unwrap_err();
+        assert_eq!((error.to_string().as_str(), &error), ("the saved selection does not match i8 records", &MlaRecordError::SelectionMismatch(I8)));
+        for (selection, record, attached, text, error) in [
+            (&valid, Fp8, &[][..], "the saved selection does not match fp8 records", MlaRecordError::SelectionMismatch(Fp8)),
+            (&saved(&[], &["gone"]), I8, &[], "the i8 record selection renames no program", MlaRecordError::EmptySelection(I8)),
+            (&valid, I8, &["b8"], "no DeepSeek V4 program a8", MlaRecordError::RenameNotAttached("a8".into())),
+            (&valid, I8, &["a8", "b", "b8"], "removed program a is not attached", MlaRecordError::RemoveNotAttached("a".into())),
+            (&saved(&[("a8", "x"), ("b8", "x")], &["a8"]), I8, &["a8", "b8"], "program a8 is both renamed and removed",
+                MlaRecordError::InBothLists("a8".into())),
+            (&saved(&[("a8", "x"), ("b8", "x")], &[]), I8, &["a8", "b8", "x"], "two programs would be renamed to x",
+                MlaRecordError::RepeatedTarget("x".into())),
+            (&valid, I8, &["a", "a8", "b", "b8"], "renaming to b would replace an attached program", MlaRecordError::TargetAttached("b".into())),
+            (&saved(&[("a8", "b8"), ("b8", "b")], &[]), I8, &["a8", "b8"], "renaming to b8 would replace an attached program",
+                MlaRecordError::TargetAttached("b8".into())),
+        ] {
+            assert_eq!(check(selection, record, attached), Err((text.to_owned(), error)));
         }
     }
 
