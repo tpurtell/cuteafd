@@ -485,11 +485,40 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             crate::fidelity_rows::score_compact(reference.vocab, window, dump.as_ref().unwrap(), &mut f)?;
         }
         missing += f.missing;
-        eprintln!("{}: {} rows, top1 {:.2}%, KL {:.6}", window.id, f.positions, 100.0 * f.top1, f.kl);
+        eprintln!("{}", format_window_progress_line(&window.id, &f));
         records.extend(f.records);
         progress(i + 1, windows.len(), &make_run(records.clone(), missing, engine.clone(), settings.clone(), shape.clone()));
     }
     Ok(make_run(records, missing, engine, settings, shape))
+}
+
+/// Format per-window stderr progress so generated rows (gated by `verdict()`) lead
+/// and context rows are explicitly marked ungated.
+fn format_window_progress_line(window_id: &str, f: &Fidelity) -> String {
+    if f.records.is_empty() {
+        return format!("{window_id}: {} rows, top1 {:.2}%, KL {:.6}", f.positions, 100.0 * f.top1, f.kl);
+    }
+    let gen_score = Fidelity::from_records(
+        f.records.iter().filter(|p| p.role == "gen").cloned().collect(),
+    );
+    let ctx_score = Fidelity::from_records(
+        f.records.iter().filter(|p| p.role == "ctx").cloned().collect(),
+    );
+    match (gen_score.positions, ctx_score.positions) {
+        (g, c) if g > 0 && c > 0 => format!(
+            "{window_id}: gen {g} rows, top1 {:.2}%, KL {:.6} | ctx {c} rows (context rows, not gated), top1 {:.2}%, KL {:.6}",
+            100.0 * gen_score.top1, gen_score.kl, 100.0 * ctx_score.top1, ctx_score.kl,
+        ),
+        (g, 0) if g > 0 => format!(
+            "{window_id}: gen {g} rows, top1 {:.2}%, KL {:.6}",
+            100.0 * gen_score.top1, gen_score.kl,
+        ),
+        (0, c) if c > 0 => format!(
+            "{window_id}: ctx {c} rows (context rows, not gated), top1 {:.2}%, KL {:.6}",
+            100.0 * ctx_score.top1, ctx_score.kl,
+        ),
+        _ => format!("{window_id}: {} rows, top1 {:.2}%, KL {:.6}", f.positions, 100.0 * f.top1, f.kl),
+    }
 }
 
 fn run_pass(run: &Run) -> bool {
@@ -1050,5 +1079,57 @@ mod tests {
             assert!(Cli::try_parse_from(["fidelity", "run", "--arm", "baseline", "--out", "run.json",
                 "--tier", "full", "--dataset", crate::fidelity_dataset::REPOSITORY, local_flag, "local"]).is_err());
         }
+    }
+
+    fn test_position(role: &str, pos: usize, agree: bool, kl: f64) -> crate::reference::Position {
+        crate::reference::Position {
+            window: "w0".into(), block: "b0".into(), bucket: "0-2K".into(), role: role.into(),
+            position: pos, agree, confident: true, top3_contained: agree, agree_text: agree,
+            finite: true, kl, nll: 0.5, ref_nll: 0.5, argmax: 1, reference_argmax: if agree { 1 } else { 2 },
+        }
+    }
+
+    #[test]
+    fn window_progress_line_leads_with_generated_rows_and_marks_context_ungated() {
+        // Mixed gen + ctx: gen rows appear first; ctx rows are explicitly labeled ungated.
+        let mixed = Fidelity::from_records(vec![
+            test_position("ctx", 1, false, 0.20),
+            test_position("ctx", 2, false, 0.40),
+            test_position("gen", 3, true, 0.01),
+            test_position("gen", 4, true, 0.03),
+        ]);
+        let line = format_window_progress_line("w_mixed", &mixed);
+        assert_eq!(
+            line,
+            "w_mixed: gen 2 rows, top1 100.00%, KL 0.020000 | ctx 2 rows (context rows, not gated), top1 0.00%, KL 0.300000"
+        );
+        assert!(line.find("gen 2 rows").unwrap() < line.find("ctx 2 rows").unwrap());
+
+        // Gen-only window: prints only gen metrics without ctx suffix.
+        let gen_only = Fidelity::from_records(vec![
+            test_position("gen", 1, true, 0.01),
+            test_position("gen", 2, false, 0.05),
+        ]);
+        assert_eq!(
+            format_window_progress_line("w_gen", &gen_only),
+            "w_gen: gen 2 rows, top1 50.00%, KL 0.030000"
+        );
+
+        // Context-only window (e.g., legacy or context-only probe): explicitly labeled ungated.
+        let ctx_only = Fidelity::from_records(vec![
+            test_position("ctx", 1, true, 0.12),
+            test_position("ctx", 2, true, 0.18),
+        ]);
+        assert_eq!(
+            format_window_progress_line("legacy", &ctx_only),
+            "legacy: ctx 2 rows (context rows, not gated), top1 100.00%, KL 0.150000"
+        );
+
+        // Empty records fallback: preserves summary fields.
+        let empty = Fidelity { positions: 3, top1: 0.5, kl: 0.025, ..Fidelity::default() };
+        assert_eq!(
+            format_window_progress_line("w_empty", &empty),
+            "w_empty: 3 rows, top1 50.00%, KL 0.025000"
+        );
     }
 }
