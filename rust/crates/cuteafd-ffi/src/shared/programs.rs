@@ -1442,10 +1442,11 @@ void mock_sms(int count) {{ sms = count; }}
                     if state != launch_state(&old) { other_failures.push(format!("{case}, another program differs")); }
                     // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
                     let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, capacities, families,
-                        mla_record, precision_selected, fresh, launched } = &new;
+                        mla_record, precision_selected, fresh, attached, launched } = &new;
                     assert!(std::ptr::eq(*own, &library) && std::ptr::eq(old.library, &library), "{case}");
                     assert_eq!((*load as usize, *launch as usize), (old.load as usize, old.launch as usize), "{case}");
                     assert_eq!((*native_entries, old.native_entries), (5, 5), "{case}");
+                    assert_eq!((*attached, old.attached), (true, true), "{case}");
                     assert_eq!((capacities, families), (&old.capacities, &old.families), "{case}");
                     assert_eq!((*mla_record, *precision_selected, *fresh, *launched), (None, true, false, true), "{case}");
                     assert_eq!((old.mla_record, old.precision_selected, old.fresh, old.launched), (None, true, false, false), "{case}");
@@ -2132,7 +2133,7 @@ void mock_sms(int count) {{ sms = count; }}
         let library = mock.library();
         let load = || library.programs().unwrap().with_manifest_for_sms(&mock.manifest, 170).unwrap();
         let valid = json!({"programs": entries});
-        let selected = choose(&valid, "glm5_flash", I8).unwrap();
+        let i8 = choose(&valid, "glm5_flash", I8).unwrap();
         let exports: std::collections::BTreeSet<String> = RECORD_BASES.iter().map(|base| record_export(base, I8)).collect();
         let at = entries.iter().position(|e| e["name"] == EXPORT).unwrap();
         let bad = |name: &str| json!({"name": name, "geometry": {"kv_cache": "fp8", "record_bytes": 544}});
@@ -2165,7 +2166,7 @@ void mock_sms(int count) {{ sms = count; }}
         ];
         let mut failures = Vec::new();
         for (case, raw, expected) in &cases {
-            let error = load().with_mla_record(&selected, raw).err();
+            let error = load().with_mla_record(&i8, raw).err();
             if *expected == names() && !error.as_ref().is_some_and(|e| matches!(e.downcast_ref(), Some(MlaRecordError::RawNames))) {
                 failures.push(format!("{case}: not a RawNames error"));
             }
