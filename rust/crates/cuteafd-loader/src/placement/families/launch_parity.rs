@@ -307,9 +307,11 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
     let (reader, i8_reader, i8_producer) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_kvi8_m64", "glmf_mla_producer_kvi8_m64");
     let bf16_reader = "glmf_sparse_mla_decode_m64_bf16";
     let other = carded("ml4_");
+    let other_bf16 = format!("{other}_bf16");
+    let names: std::collections::BTreeSet<_> = manifest["programs"].as_array().unwrap().iter().map(name).collect();
     let missing_plan = |entry: &Value| entry.get("card_plans").and_then(Value::as_array).map(|plans| json!([plans[0]]));
     let mut refused = 0;
-    for entry in [reader, bf16_reader, i8_reader, i8_producer, other.as_str()] {
+    for entry in [reader, bf16_reader, i8_reader, i8_producer, other.as_str(), other_bf16.as_str()] {
         let at = manifest["programs"].as_array().unwrap().iter().position(|p| name(p) == entry).unwrap();
         let mut bad = vec![Value::Null, json!("not a list"), json!({}), json!([])];
         bad.extend(missing_plan(&manifest["programs"][at]));
@@ -324,12 +326,13 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
                         let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision }).unwrap();
                         let error = assert_same_result(new_calls(&selected, sms, plan, keep),
                             old_calls(&broken, precision, sms, plan, keep), (family == "glm5_flash").then_some(Fp8), &case);
-                        // Precision drops one reader before cards are chosen; the BF16 reader kept takes the normal name.
-                        let expected = match (entry, precision) {
-                            (e, AttentionPrecision::Fp8) if e == bf16_reader => None,
-                            (e, AttentionPrecision::Bf16) if e == reader => None,
-                            (e, AttentionPrecision::Bf16) if e == bf16_reader => Some(reader),
-                            (e, _) => Some(e),
+                        // Before cards are chosen, precision keeps one reader of each pair, in every family. A BF16
+                        // reader that is kept takes the normal name, and one without a pair is never dropped.
+                        let expected = match (entry.strip_suffix("_bf16"), precision) {
+                            (Some(_), AttentionPrecision::Fp8) => None,
+                            (Some(normal), AttentionPrecision::Bf16) => Some(normal),
+                            (None, AttentionPrecision::Bf16) if names.contains(format!("{entry}_bf16").as_str()) => None,
+                            (None, _) => Some(entry),
                         };
                         assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
                         refused += usize::from(expected.is_some());
@@ -346,8 +349,8 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
                 let expected = match entry {
                     e if e == i8_reader => Some(reader),
                     e if e == i8_producer => Some("glmf_mla_producer_m64"),
-                    // Record selection removed these two before cards were chosen.
-                    e if e == reader || e == bf16_reader => None,
+                    // Record selection removed this reader, and every family's `_bf16` reader, before cards were chosen.
+                    e if e == reader || e.ends_with("_bf16") => None,
                     e => Some(e),
                 };
                 assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
