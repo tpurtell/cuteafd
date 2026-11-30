@@ -24,7 +24,7 @@ V2_PANEL_SNAPSHOT = Path(
     "/snapshots/54683731eb01c7c2fa5b801a0888e029a0e1b1c7"
 )
 FIDELITY_CACHE_ROOT = Path.home() / ".cache/cuteafd/fidelity/wrldsuksgo2mars--cuteafd-fidelity"
-OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE", str(Path.home() / ".ssh/open-router-general.apikey"))).expanduser()
+OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE") or str(Path.home() / ".ssh/open-router-general.apikey")).expanduser()
 
 REFERENCE_TOKENIZERS: dict[str, str] = {
     "deepseek_v41": (

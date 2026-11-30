@@ -64,23 +64,34 @@ idle_util_threshold_pct = 10.0
 idle_alert_cooldown_mins = 60
 
 [summarizer]
-# Background fast-LLM condenser (DeepSeek V4.1 Flash, thinking disabled) for crisp mobile/dashboard
-# titles, subagent labels, comms summaries, and live Swarm Pulse (cached by content hash in SQLite).
+# High-quality condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
+# All OpenRouter routes use the dedicated PeerSwarm key; general project clients use
+# ~/.ssh/open-router-general.apikey. Account-level provider/BYOK preferences select
+# the backend; PeerSwarm requests deny provider data collection.
 enabled = true
-api_base = "https://api.deepseek.com"
-model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
-api_key_env = "DEEPSEEK_API_KEY"
-api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
+api_base = "https://openrouter.ai/api/v1"
+model = "openai/gpt-6.2-astra"
+api_key_env = ""
+api_key_file = "~/.ssh/open-router-peerswarm.apikey"
+reasoning_effort = "high"
 batch_per_tick = 4
 pulse_interval_secs = 90
 
-# Direct paid DeepSeek first. OpenRouter is a separate PeerSwarm-only credential;
-# general project clients use ~/.ssh/open-router-general.apikey instead.
-# Higher-quality opt-in OpenRouter model IDs: openai/gpt-6.2-sol, anthropic/claude-opus-5.5.
-[summarizer.fallback]
+[[summarizer.fallbacks]]
+api_base = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-opus-5.5"
+api_key_file = "~/.ssh/open-router-peerswarm.apikey"
+reasoning_effort = "high"
+
+[[summarizer.fallbacks]]
 api_base = "https://openrouter.ai/api/v1"
 model = "deepseek/deepseek-v4.1-flash-1017"
 api_key_file = "~/.ssh/open-router-peerswarm.apikey"
+
+[[summarizer.fallbacks]]
+api_base = "https://api.deepseek.com"
+model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
+api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 
 [github]
 enabled = true

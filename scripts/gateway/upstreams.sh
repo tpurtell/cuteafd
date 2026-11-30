@@ -24,7 +24,14 @@ case "$provider" in
     openrouter-mimo)
         export CUTEAFD_TEST_URL=https://openrouter.ai/api/v1
         key_env=OPENROUTER_API_KEY
-        OPENROUTER_API_KEY=$(<"${OPENROUTER_KEY_FILE:-$HOME/.ssh/open-router-general.apikey}")
+        key_file=${OPENROUTER_KEY_FILE:-$HOME/.ssh/open-router-general.apikey}
+        if [[ $key_file == "~/"* ]]; then
+            key_file=$HOME/${key_file#\~/}
+        fi
+        OPENROUTER_API_KEY=$(<"$key_file")
+        # Trim surrounding whitespace (including CRLF) without printing the key.
+        OPENROUTER_API_KEY=${OPENROUTER_API_KEY#"${OPENROUTER_API_KEY%%[![:space:]]*}"}
+        OPENROUTER_API_KEY=${OPENROUTER_API_KEY%"${OPENROUTER_API_KEY##*[![:space:]]}"}
         : "${OPENROUTER_API_KEY:?OpenRouter general key file is empty}"
         export OPENROUTER_API_KEY
         model=${model:-xiaomi/mimo-v2.6-pro}

@@ -36,6 +36,64 @@ from scripts.corpus.long_context_specs import (
 )
 
 
+@pytest.mark.parametrize("override", [None, "", "~/.ssh/alternate.apikey"])
+def test_openrouter_general_key_resolution(tmp_path, override):
+    home = tmp_path / "home"
+    key = home / ".ssh" / ("alternate.apikey" if override else "open-router-general.apikey")
+    key.parent.mkdir(parents=True)
+    env = {**os.environ, "HOME": str(home)}
+    env.pop("OPENROUTER_KEY_FILE", None)
+    if override is not None:
+        env["OPENROUTER_KEY_FILE"] = override
+    code = """
+from pathlib import Path
+from scripts.corpus.long_context_specs import OPENROUTER_KEY_PATH
+from scripts.corpus.long_context_harness import _read_openrouter_key
+import sys
+assert OPENROUTER_KEY_PATH == Path(sys.argv[1])
+try:
+    assert _read_openrouter_key() == 'fake-project-key'
+except (FileNotFoundError, ValueError) as exc:
+    assert type(exc).__name__ == sys.argv[2]
+else:
+    assert sys.argv[2] == 'success'
+"""
+    def run(expected):
+        subprocess.run([sys.executable, "-c", code, str(key), expected],
+                       cwd=REPO_ROOT, env=env, check=True)
+    run("FileNotFoundError")
+    key.write_bytes(b" \t\r\n")
+    run("ValueError")
+    key.write_bytes(b" \tfake-project-key \r\n")
+    run("success")
+
+
+def test_openrouter_gateway_key_resolution_without_legacy_secrets(tmp_path):
+    home = tmp_path / "home"
+    key = home / ".ssh" / "alternate.apikey"
+    key.parent.mkdir(parents=True)
+    stub = tmp_path / "gateway"
+    stub.write_text("#!/usr/bin/env bash\n"
+                    "[[ $OPENROUTER_API_KEY == fake-project-key && "
+                    "$CUTEAFD_TEST_URL == https://openrouter.ai/api/v1 && "
+                    "$* == *'--upstream-key-env OPENROUTER_API_KEY --model xiaomi/mimo-v2.6-pro'* ]]\n")
+    stub.chmod(0o700)
+    env = {**os.environ, "HOME": str(home), "OPENROUTER_KEY_FILE": "~/.ssh/alternate.apikey",
+           "OPENROUTER_API_KEY": "wrong-key", "CUTEAFD_BIN": str(stub)}
+    def run():
+        return subprocess.run(["bash", str(REPO_ROOT / "scripts/gateway/upstreams.sh"), "openrouter-mimo"],
+                              env=env, capture_output=True, text=True)
+    assert run().returncode != 0
+    key.write_bytes(b" \t\r\n")
+    assert run().returncode != 0
+    key.write_bytes(b" \tfake-project-key \r\n")
+    assert run().returncode == 0
+    # With no override, choose the general (not PeerSwarm) key file.
+    env.pop("OPENROUTER_KEY_FILE")
+    key.rename(key.with_name("open-router-general.apikey"))
+    assert run().returncode == 0
+
+
 class _FakeEstimator:
     def estimate_messages(self, messages, tools=None):
         total = sum(len(json.dumps(m)) // 4 for m in messages)

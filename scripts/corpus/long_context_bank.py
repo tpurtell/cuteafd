@@ -265,8 +265,8 @@ def sanitize_reproduction_script(filename: str, text: str) -> str:
             'FIDELITY_CACHE_ROOT = Path(os.environ.get("FIDELITY_CACHE_ROOT", "./fidelity-reference"))',
         ),
         (
-            'OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE", str(Path.home() / ".ssh/open-router-general.apikey"))).expanduser()',
-            'OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE", "./openrouter-key"))',
+            'OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE") or str(Path.home() / ".ssh/open-router-general.apikey")).expanduser()',
+            'OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE") or "./openrouter-key").expanduser()',
         ),
         (
             'DEFAULT_WORK_ROOT = Path.home() / ".cache/cuteafd/builds/long-context-bank"',
