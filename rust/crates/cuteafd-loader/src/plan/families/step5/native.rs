@@ -402,6 +402,62 @@ pub fn mtp_metadata_planes(rows: usize) -> Result<[usize; 5]> {
     Ok([rows * 8, rows * 8, rows * 4, pages * 4, 8].map(|n| n.max(256)))
 }
 
+/// 8-byte aligned pinned upload half for one predictor stage.
+///
+/// One half holds either one full prefill unit's metadata + token ids + length
+/// uploads or a complete decode accept + draft wave across all admitted
+/// sequences (`<= 144 + 112 = 256` bytes per sequence) without wrapping.
+pub fn mtp_stage_upload_half_bytes(rows: usize, sequences: usize) -> Result<usize> {
+    ensure!(sequences > 0, "Step-5 predictor sequences must be positive");
+    let planes = mtp_metadata_planes(rows)?;
+    let align8 = |bytes: usize| bytes.checked_add(7).map(|n| n & !7);
+    let unit = [planes[0], planes[1], planes[2], planes[3], planes[2], 8]
+        .into_iter()
+        .try_fold(0usize, |sum, bytes| sum.checked_add(align8(bytes)?))
+        .context("Step-5 predictor stage upload byte overflow")?;
+    let decode_wave = sequences
+        .checked_mul(256)
+        .context("Step-5 predictor decode upload wave overflow")?;
+    Ok(unit.max(decode_wave))
+}
+
+/// Double-buffered pinned upload ring backing for one predictor stage.
+pub fn mtp_stage_upload_bytes(rows: usize, sequences: usize) -> Result<usize> {
+    mtp_stage_upload_half_bytes(rows, sequences)?
+        .checked_mul(2)
+        .context("Step-5 predictor upload ring byte overflow")
+}
+
+/// Pinned D2H landing bytes for one full wave of predictor greedy token/status
+/// words (`8` bytes per stage per admitted sequence).
+pub fn mtp_selected_bytes(depth: usize, sequences: usize) -> Result<usize> {
+    ensure!(depth <= 3, "Step-5 predictor depth must be 0..=3");
+    ensure!(sequences > 0, "Step-5 predictor sequences must be positive");
+    if depth == 0 {
+        return Ok(0);
+    }
+    depth
+        .checked_mul(sequences)
+        .and_then(|slots| slots.checked_mul(8))
+        .context("Step-5 predictor selected landing byte overflow")
+}
+
+/// Total pinned host staging for Step-5 MTP uploads and wave result landing.
+pub fn mtp_host_staging_bytes(rows: usize, depth: usize, sequences: usize) -> Result<u64> {
+    ensure!(depth <= 3, "Step-5 predictor depth must be 0..=3");
+    ensure!(sequences > 0, "Step-5 predictor sequences must be positive");
+    if depth == 0 {
+        return Ok(0);
+    }
+    let uploads = (mtp_stage_upload_bytes(rows, sequences)? as u64)
+        .checked_mul(depth as u64)
+        .context("Step-5 predictor host upload staging overflow")?;
+    let selected = mtp_selected_bytes(depth, sequences)? as u64;
+    uploads
+        .checked_add(selected)
+        .context("Step-5 predictor host staging overflow")
+}
+
 /// Predictor extent within the one Workspace sequential-scratch backing.
 /// Target and MTP reuse it in stream order; charge their maximum, not their sum.
 /// Only greedy token/status words survive across stages within a draft chain.

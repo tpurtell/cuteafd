@@ -165,12 +165,10 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
             assert_eq!(admitted.marks, 2);
             assert_eq!(admitted.cache.ranks[0].mtp_stage_hidden.len(), depth);
             assert!(admitted.cache.ranks[1].mtp_stage_hidden.is_empty());
-            let planes = native::mtp_metadata_planes(inputs.unit_rows())?;
             let uploads = admitted.solved.facts.allocations.iter()
                 .filter(|owner| owner.id == "step5.host.mtp.uploads")
                 .map(|owner| owner.bytes).sum::<u64>();
-            let per_stage = planes[..4].iter().sum::<usize>() + planes[2] + 8;
-            assert_eq!(uploads, (depth * (per_stage + 8)) as u64);
+            assert_eq!(uploads, native::mtp_host_staging_bytes(inputs.unit_rows(), depth, inputs.sequences)?);
             let contract = coordinator::CoordinatorContract::from_checkpoint(&cp)?;
             let scratch = native::mtp_native_scratch_from_contract(&cp, &contract, depth, inputs.unit_rows())?;
             for rank in 0..2 {
@@ -2397,5 +2395,37 @@ fn partial_step5_exl3_snapshot_with_extra_conflicting_mul1_fails_closed() -> any
     cp_unindexed.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     let err_unindexed = format!("{:#}", Model::open(&cp_unindexed).err().expect("unindexed header .mul1 must fail closed"));
     assert!(err_unindexed.contains("absent from checkpoint index"), "{err_unindexed}");
+    Ok(())
+}
+
+#[test]
+fn mtp_host_staging_sizes_cover_full_unit_and_decode_waves() -> Result<()> {
+    for (rows, sequences) in [(1, 1), (64, 16), (256, 16), (2752, 16), (4096, 64)] {
+        let half = native::mtp_stage_upload_half_bytes(rows, sequences)?;
+        assert_eq!(half % 8, 0);
+        assert!(half >= sequences * 256);
+        let planes = native::mtp_metadata_planes(rows)?;
+        let unit = planes[..4].iter().chain([&planes[2], &8usize])
+            .map(|&b| (b + 7) & !7).sum::<usize>();
+        assert!(half >= unit);
+        assert_eq!(native::mtp_stage_upload_bytes(rows, sequences)?, half * 2);
+        assert_eq!(native::mtp_selected_bytes(0, sequences)?, 0);
+        assert_eq!(native::mtp_host_staging_bytes(rows, 0, sequences)?, 0);
+        for depth in 1..=3 {
+            let selected = native::mtp_selected_bytes(depth, sequences)?;
+            assert_eq!(selected, depth * sequences * 8);
+            assert_eq!(
+                native::mtp_host_staging_bytes(rows, depth, sequences)?,
+                (half * 2 * depth + selected) as u64,
+            );
+        }
+    }
+    assert!(native::mtp_stage_upload_half_bytes(0, 16).is_err());
+    assert!(native::mtp_stage_upload_half_bytes(4097, 16).is_err());
+    assert!(native::mtp_stage_upload_half_bytes(256, 0).is_err());
+    assert!(native::mtp_selected_bytes(4, 16).is_err());
+    assert!(native::mtp_selected_bytes(3, 0).is_err());
+    assert!(native::mtp_host_staging_bytes(256, 4, 16).is_err());
+    assert!(native::mtp_host_staging_bytes(256, 3, 0).is_err());
     Ok(())
 }

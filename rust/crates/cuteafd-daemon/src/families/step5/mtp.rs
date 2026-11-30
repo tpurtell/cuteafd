@@ -223,6 +223,147 @@ impl Coordinates {
     }
 }
 
+fn align8(bytes: usize) -> Result<usize> {
+    bytes
+        .checked_add(7)
+        .map(|n| n & !7)
+        .context("Step-5 predictor upload alignment overflow")
+}
+
+/// Pure double-buffered ring state over `[0, 2 * half_bytes)`.
+///
+/// Invariants:
+/// - `pending[active]` is always `false`: `[cursor..half_bytes)` of `active`
+///   has no in-flight H2D reads on the stage stream.
+/// - When `pending[1 - active]` is `true`, its CUDA event was recorded on the
+///   stage stream after the last H2D read from that half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UploadRingState {
+    half_bytes: usize,
+    active: usize,
+    cursor: usize,
+    pending: [bool; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadPlan {
+    sync_half: Option<usize>,
+    record_half: Option<usize>,
+    half: usize,
+    offset: usize,
+    aligned: usize,
+}
+
+impl UploadRingState {
+    fn new(half_bytes: usize) -> Result<Self> {
+        ensure!(half_bytes > 0 && half_bytes % 8 == 0, "Step-5 predictor upload half geometry");
+        Ok(Self { half_bytes, active: 0, cursor: 0, pending: [false, false] })
+    }
+
+    fn plan(&self, len: usize) -> Result<UploadPlan> {
+        ensure!(len <= self.half_bytes, "Step-5 retained upload extent");
+        let aligned = align8(len)?;
+        if self.cursor.checked_add(aligned).is_some_and(|end| end <= self.half_bytes) {
+            Ok(UploadPlan {
+                sync_half: None,
+                record_half: None,
+                half: self.active,
+                offset: self.active * self.half_bytes + self.cursor,
+                aligned,
+            })
+        } else {
+            let next = 1 - self.active;
+            Ok(UploadPlan {
+                sync_half: self.pending[next].then_some(next),
+                record_half: (self.cursor > 0).then_some(self.active),
+                half: next,
+                offset: next * self.half_bytes,
+                aligned,
+            })
+        }
+    }
+
+    fn mark_synced(&mut self, half: usize) {
+        self.pending[half] = false;
+    }
+
+    fn switch_after_record(&mut self, recorded_half: Option<usize>, next_half: usize) {
+        if let Some(half) = recorded_half {
+            self.pending[half] = true;
+        }
+        self.active = next_half;
+        self.cursor = 0;
+        debug_assert!(!self.pending[self.active]);
+    }
+
+    fn commit(&mut self, aligned: usize) {
+        self.cursor += aligned;
+        debug_assert!(self.cursor <= self.half_bytes);
+    }
+
+    fn mark_drained(&mut self) {
+        self.active = 0;
+        self.cursor = 0;
+        self.pending = [false, false];
+    }
+}
+
+struct UploadRing<'a> {
+    storage: crate::shared::memory::HostAllocation<'a>,
+    state: UploadRingState,
+    done: [Event<'a>; 2],
+}
+impl<'a> UploadRing<'a> {
+    fn new(device: Device<'a>, half_bytes: usize) -> Result<Self> {
+        let state = UploadRingState::new(half_bytes)?;
+        let total = half_bytes.checked_mul(2).context("Step-5 predictor upload ring overflow")?;
+        let storage = crate::shared::memory::HostAllocation::new(
+            device.library,
+            total,
+            Tag::staging("step5/mtp-uploads"),
+        )?;
+        let done = [Event::new(device)?, Event::new(device)?];
+        Ok(Self { storage, state, done })
+    }
+
+    fn upload(&mut self, stream: &Stream<'a>, target: CuteafdDeviceBuffer, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= target.bytes, "Step-5 retained upload extent");
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let plan = self.state.plan(bytes.len())?;
+        if let Some(half) = plan.sync_half {
+            stream.device.run(|| {
+                // SAFETY: this event marks the last H2D read of this pinned half;
+                // no later stream operation reads its host bytes before reuse.
+                unsafe { stream.device.library.cuda_event_synchronize(self.done[half].raw) }
+            })?;
+            self.state.mark_synced(half);
+        }
+        if plan.half != self.state.active {
+            if let Some(half) = plan.record_half {
+                self.done[half].record(stream)?;
+            }
+            self.state.switch_after_record(plan.record_half, plan.half);
+        }
+        let range = plan.offset..plan.offset + bytes.len();
+        self.storage.bytes_mut()[range.clone()].copy_from_slice(bytes);
+        stream.device.run(|| {
+            // SAFETY: private pinned sources and device destinations survive
+            // the chain; every destination reader/writer uses this stream.
+            unsafe {
+                stream.device.library.copy_h2d_async(target, &self.storage.bytes()[range], stream.raw)
+            }
+        })?;
+        self.state.commit(plan.aligned);
+        Ok(())
+    }
+
+    fn mark_drained(&mut self) {
+        self.state.mark_drained();
+    }
+}
+
 /// Predictor weights and cache identity are private. Per-step scratch, including
 /// compact K/V producers, reuses the target's Workspace sequential-scratch arena
 /// on the admitted main stream, after retained outputs have been copied out.
@@ -232,8 +373,7 @@ pub(super) struct StageOwner<'a> {
     attention: super::swa::SwaLayer<'a>,
     head: super::head::TargetHeadOwner<'a>,
     metadata: Vec<Plane<'a>>,
-    uploads: Vec<crate::shared::memory::HostAllocation<'a>>,
-    upload_done: Vec<(Event<'a>, bool)>,
+    uploads: UploadRing<'a>,
     compact: Option<CompactKv<'a>>,
     kv_format: GqaPlaneKvLayout,
     stage: usize,
@@ -247,8 +387,9 @@ impl<'a> StageOwner<'a> {
         self.head.inventory(inventory, &format!("{prefix}.head"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(device: Device<'a>, programs: &'a Programs<'a>,
-        checkpoint: &'a Checkpoint, stage: usize, rows: usize,
+        checkpoint: &'a Checkpoint, stage: usize, rows: usize, sequences: usize,
         rope: Rc<super::rope::TargetTables<'a>>, available: u64, reservations: &[u64],
         arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: GqaPlaneKvLayout,
         contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
@@ -269,13 +410,9 @@ impl<'a> StageOwner<'a> {
         let head = super::head::TargetHeadOwner::load_in(device, programs, checkpoint,
             head, available, &[], Some((arena, 0)), Some(weight_arena))?;
         let sizes = native::mtp_metadata_planes(rows)?;
-        // Shared device scratch aliases between stages; pinned upload sources
-        // remain private and are reusable after their own H2D completion event.
-        let uploads = sizes[..4].iter().copied().chain([sizes[2], 8])
-            .map(|bytes| crate::shared::memory::HostAllocation::new(device.library, bytes, Tag::staging("step5/mtp-uploads")))
-            .collect::<Result<Vec<_>>>()?;
-        let upload_done = (0..uploads.len()).map(|_| Ok((Event::new(device)?, false)))
-            .collect::<Result<Vec<_>>>()?;
+        // Shared device scratch aliases between stages; pinned upload halves
+        // stay private and allow a whole decode wave without mid-wave event syncs.
+        let uploads = UploadRing::new(device, native::mtp_stage_upload_half_bytes(rows, sequences)?)?;
         let mut metadata = arena.planes(device, &sizes[..4],
             usize::try_from(native::mtp_metadata_offset(rows)?)?)?;
         // Tokens selected by earlier stages must survive reuse of shared scratch.
@@ -289,35 +426,14 @@ impl<'a> StageOwner<'a> {
                 Some((arena, usize::try_from(native::mtp_compact_offset(rows)?)?)),
                 Tag::workspace("step5/sequential-scratch"))?)
         } else { None };
-        Ok(Self { stream, input, attention, head, metadata, uploads, upload_done, compact, kv_format, stage, rows,
+        Ok(Self { stream, input, attention, head, metadata, uploads, compact, kv_format, stage, rows,
             cache_owner: std::cell::Cell::new(None) })
     }
 
-    /// The H2D copy is the pinned source's last consumer. Wait for that copy
-    /// only on reuse; later predictor kernels stay queued on the retained stream.
-    fn upload(&mut self, source: usize, target: CuteafdDeviceBuffer, bytes: &[u8]) -> Result<()> {
-        let staging = &mut self.uploads[source];
-        let (done, pending) = &mut self.upload_done[source];
-        ensure!(bytes.len() <= staging.buffer.bytes && bytes.len() <= target.bytes,
-            "Step-5 retained upload extent");
-        if *pending {
-            self.stream.device.run(|| {
-                // SAFETY: this event marks the last H2D read of this retained
-                // pinned source; no later stream operation reads its host bytes.
-                unsafe { self.stream.device.library.cuda_event_synchronize(done.raw) }
-            })?;
-            *pending = false;
-        }
-        staging.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
-        self.stream.device.run(|| {
-            // SAFETY: private pinned sources and device destinations survive
-            // the chain; every destination reader/writer uses this stream.
-            unsafe { self.stream.device.library.copy_h2d_async(target,
-                &staging.bytes()[..bytes.len()], self.stream.raw) }
-        })?;
-        done.record(&self.stream)?;
-        *pending = true;
-        Ok(())
+    /// The H2D copy is the pinned source's last consumer. Double-buffered halves
+    /// only synchronize when wrapping onto a half with an unretired H2D copy.
+    fn upload(&mut self, target: CuteafdDeviceBuffer, bytes: &[u8]) -> Result<()> {
+        self.uploads.upload(&self.stream, target, bytes)
     }
 
     /// Register once before any prefix capture or reset can observe this lane.
@@ -436,7 +552,7 @@ impl<'a> StageOwner<'a> {
         let mut guard = stream.cancellation_guard("Step-5 chained predictor borrow");
         self.gather_history(cache, sequence, base, rows)?;
         let ids = self.metadata[2].buffer;
-        self.upload(4, ids, &anchor.to_le_bytes())?;
+        self.upload(ids, &anchor.to_le_bytes())?;
         self.stream.device.run(|| {
             for (row, source) in earlier.iter().enumerate() {
                 // SAFETY: previous stages precede these reads on the same stream;
@@ -473,7 +589,7 @@ impl<'a> StageOwner<'a> {
         embedding.check(tokens)?;
         let ids = self.metadata[2].buffer;
         let bytes = tokens.iter().flat_map(|token| token.to_le_bytes()).collect::<Vec<_>>();
-        self.upload(4, ids, &bytes)?;
+        self.upload(ids, &bytes)?;
         self.stream.device.run(|| {
             // SAFETY: private pinned token ids and scratch output survive the
             // retained chain; the id upload precedes this identical gather.
@@ -516,7 +632,7 @@ impl<'e, 'a> StageStep<'e, 'a> {
             (1, self.coordinates.local.iter().flat_map(|n| n.to_le_bytes()).collect()),
             (2, vec![0; rows * 4]),
             (3, self.coordinates.table.iter().flat_map(|n| n.to_le_bytes()).collect())] {
-            self.owner.upload(plane, self.owner.metadata[plane].buffer, &bytes)?;
+            self.owner.upload(self.owner.metadata[plane].buffer, &bytes)?;
         }
         let stream = &*stream;
         let owner = &*self.owner;
@@ -586,7 +702,7 @@ impl<'e, 'a> StageStep<'e, 'a> {
             "Step-5 predictor accepted row extent");
         if accepted > 0 {
             let length = self.coordinates.base + accepted as u64;
-            self.owner.upload(5, self.components[2], &length.to_le_bytes())
+            self.owner.upload(self.components[2], &length.to_le_bytes())
                 .inspect_err(|_| self.cache.poisoned.set(true))?;
             self.cache.record_predictor_frontier(self.sequence, self.owner.stage, length)?;
         }
@@ -633,6 +749,83 @@ fn teacher_tokens(stage: usize, base: usize, start: usize, end: usize,
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DraftRequest<'s> {
+    pub(super) sequence: u64,
+    pub(super) frontier: usize,
+    pub(super) state: &'s DraftState,
+    pub(super) depth: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedDraft {
+    request_index: usize,
+    sequence: u64,
+    frontier: usize,
+    anchor: u32,
+    depth: usize,
+    landing_offset: usize,
+}
+
+fn plan_draft_wave(
+    requests: &[DraftRequest<'_>],
+    max_depth: usize,
+    landing_bytes: usize,
+) -> Result<Vec<PlannedDraft>> {
+    let mut planned = Vec::with_capacity(requests.len());
+    let mut offset = 0usize;
+    for (request_index, request) in requests.iter().enumerate() {
+        let Some(anchor) = request.state.anchor else {
+            ensure!(request.depth == 0, "Step-5 draft anchor is open");
+            continue;
+        };
+        ensure!(request.depth <= max_depth, "Step-5 draft depth exceeds admission");
+        let depth = request.depth.min(request.frontier);
+        if depth == 0 {
+            continue;
+        }
+        let bytes = depth.checked_mul(8).context("Step-5 draft landing extent overflow")?;
+        let next_offset = offset.checked_add(bytes).context("Step-5 draft landing offset overflow")?;
+        ensure!(
+            next_offset <= landing_bytes,
+            "Step-5 draft wave exceeds admitted pinned landing capacity"
+        );
+        planned.push(PlannedDraft {
+            request_index,
+            sequence: request.sequence,
+            frontier: request.frontier,
+            anchor,
+            depth,
+            landing_offset: offset,
+        });
+        offset = next_offset;
+    }
+    Ok(planned)
+}
+
+fn decode_draft_wave(
+    request_count: usize,
+    planned: &[PlannedDraft],
+    landing: &[u8],
+) -> Result<Vec<Vec<u32>>> {
+    let mut results = vec![Vec::new(); request_count];
+    for entry in planned {
+        let slice = landing
+            .get(entry.landing_offset..entry.landing_offset + entry.depth * 8)
+            .context("Step-5 draft landing slice out of bounds")?;
+        let mut tokens = Vec::with_capacity(entry.depth);
+        for bytes in slice.chunks_exact(8) {
+            ensure!(
+                u32::from_le_bytes(bytes[4..].try_into()?) == 0,
+                "Step-5 predictor logits contain a non-finite value"
+            );
+            tokens.push(u32::from_le_bytes(bytes[..4].try_into()?));
+        }
+        results[entry.request_index] = tokens;
+    }
+    Ok(results)
+}
+
 /// The shared scheduler owns acceptance. This runtime only catches up canonical
 /// teacher rows and leaves the triangular draft tail uncommitted.
 pub(super) struct Runtime<'a> {
@@ -658,6 +851,7 @@ impl<'a> Runtime<'a> {
         available: u64, reservations: &[u64]) -> Result<Self> {
         ensure!((1..=3).contains(&depth) && rows > depth,
             "Step-5 predictor runtime depth/row capacity");
+        let sequences = usize::try_from(cache.sequences())?;
         // One independently retired predictor arena, plus its single backing tail.
         let packed = RankWeightLayout::mtp_from_contract(checkpoint, contract, depth)?
             .mtp_arena(cache.stream.device.id)?;
@@ -674,13 +868,17 @@ impl<'a> Runtime<'a> {
         let mut stages = Vec::with_capacity(depth);
         for stage in 0..depth {
             let owner = StageOwner::load(cache.stream.device, programs, checkpoint, stage,
-                rows, rope.clone(), available, &[], arena, stream.clone(), cache.layout().kv_format, contract, &weight_arena)?;
+                rows, sequences, rope.clone(), available, &[], arena, stream.clone(), cache.layout().kv_format, contract, &weight_arena)?;
             owner.bind_cache(cache)?;
             stages.push(owner);
         }
-        let selected = crate::shared::memory::HostAllocation::new(cache.stream.device.library, depth * 8, Tag::staging("step5/mtp-selected"))?;
+        let selected = crate::shared::memory::HostAllocation::new(
+            cache.stream.device.library,
+            native::mtp_selected_bytes(depth, sequences)?,
+            Tag::staging("step5/mtp-selected"),
+        )?;
         Ok(Self { stages: std::cell::RefCell::new(stages),
-            tokens: std::cell::RefCell::new(vec![Vec::new(); cache.sequences() as usize]),
+            tokens: std::cell::RefCell::new(vec![Vec::new(); sequences]),
             selected: std::cell::RefCell::new(selected), rank: cache.rank() })
     }
 
@@ -740,39 +938,89 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    pub(super) fn draft_wave(
+        &self,
+        cache: &super::cache::CacheRank<'a>,
+        requests: &[DraftRequest<'_>],
+        embedding: &crate::shared::token_io::TokenEmbedding<'a>,
+    ) -> Result<Vec<Vec<u32>>> {
+        let mut stages = self.stages.borrow_mut();
+        let mut landing = self.selected.borrow_mut();
+        let planned = plan_draft_wave(requests, stages.len(), landing.buffer.bytes)?;
+        if planned.is_empty() {
+            return Ok(vec![Vec::new(); requests.len()]);
+        }
+        let stream = stages[0].stream.clone();
+        ensure!(
+            stages.iter().all(|owner| Rc::ptr_eq(&owner.stream, &stream)),
+            "Step-5 predictor stages must share their retained stream"
+        );
+        // Validate every sequence's cache/frontier state before queueing GPU work.
+        for entry in &planned {
+            cache.validate_reset(entry.sequence)?;
+            for stage in 0..entry.depth {
+                let base = entry
+                    .frontier
+                    .checked_sub(stage + 1)
+                    .context("Step-5 draft prefix too short")?;
+                ensure!(
+                    cache.predictor_frontier(entry.sequence, stage)? == base as u64,
+                    "Step-5 live predictor submission evidence differs from its frontier"
+                );
+            }
+        }
+        // Declare the cancellation guard after `stages` and `landing` so any
+        // error drains the stream before releasing pinned landing or stage borrows.
+        let mut guard = stream.cancellation_guard("Step-5 draft wave");
+        cache.fence()?;
+        let mut selected = Vec::with_capacity(stages.len());
+        for entry in &planned {
+            selected.clear();
+            for (stage, owner) in stages.iter_mut().take(entry.depth).enumerate() {
+                let base = entry
+                    .frontier
+                    .checked_sub(stage + 1)
+                    .context("Step-5 draft prefix too short")?;
+                selected.push(owner.propose(
+                    cache,
+                    entry.sequence,
+                    base as u64,
+                    entry.anchor,
+                    &selected,
+                    embedding,
+                )?);
+            }
+            let dst = &mut landing.bytes_mut()[entry.landing_offset..entry.landing_offset + entry.depth * 8];
+            for (bytes, &buffer) in dst.chunks_exact_mut(8).zip(&selected) {
+                stream.device.run(|| {
+                    // SAFETY: runtime-owned pinned landing slots are disjoint across
+                    // sequences/stages, and stage token planes stay valid until the
+                    // next sequence runs on this stream; the wave drains (or
+                    // cancellation-drains on error) before host reads or reuse.
+                    unsafe {
+                        stream.device.library.copy_d2h_async(bytes, slice(buffer, 0, 8)?, stream.raw)
+                    }
+                })?;
+            }
+        }
+        stream.drain()?;
+        for owner in stages.iter_mut() {
+            owner.uploads.mark_drained();
+        }
+        guard.complete = true;
+        decode_draft_wave(requests.len(), &planned, landing.bytes())
+    }
+
+    #[cfg(test)]
     pub(super) fn draft(&self, cache: &super::cache::CacheRank<'a>, sequence: u64,
         frontier: usize, state: &DraftState, depth: usize,
         embedding: &crate::shared::token_io::TokenEmbedding<'a>) -> Result<Vec<u32>> {
-        let Some(anchor) = state.anchor else { ensure!(depth == 0, "Step-5 draft anchor is open"); return Ok(Vec::new()); };
-        let mut stages = self.stages.borrow_mut();
-        ensure!(depth <= stages.len(), "Step-5 draft depth exceeds admission");
-        let depth = depth.min(frontier);
-        if depth == 0 { return Ok(Vec::new()); }
-        let stream = stages[0].stream.clone();
-        ensure!(stages.iter().all(|owner| Rc::ptr_eq(&owner.stream, &stream)),
-            "Step-5 predictor stages must share their retained stream");
-        let mut guard = stream.cancellation_guard("Step-5 draft chain");
-        cache.fence()?;
-        let mut selected = Vec::with_capacity(depth);
-        for (stage, owner) in stages.iter_mut().take(depth).enumerate() {
-            let base = frontier.checked_sub(stage + 1).context("Step-5 draft prefix too short")?;
-            selected.push(owner.propose(cache, sequence, base as u64, anchor, &selected, embedding)?);
-        }
-        let mut landing = self.selected.borrow_mut();
-        for (bytes, buffer) in landing.bytes_mut().chunks_exact_mut(8).zip(selected) {
-            stream.device.run(|| {
-                // SAFETY: runtime-owned pinned bytes and stage token planes stay
-                // live through the single wait after every result copy is queued.
-                unsafe { stream.device.library.copy_d2h_async(bytes, slice(buffer, 0, 8)?, stream.raw) }
-            })?;
-        }
-        stream.drain()?;
-        guard.complete = true;
-        landing.bytes()[..depth * 8].chunks_exact(8).map(|bytes| {
-            ensure!(u32::from_le_bytes(bytes[4..].try_into()?) == 0,
-                "Step-5 predictor logits contain a non-finite value");
-            Ok(u32::from_le_bytes(bytes[..4].try_into()?))
-        }).collect()
+        let mut results = self.draft_wave(
+            cache,
+            &[DraftRequest { sequence, frontier, state, depth }],
+            embedding,
+        )?;
+        Ok(results.pop().unwrap_or_default())
     }
 }
 
@@ -1046,8 +1294,8 @@ mod tests {
                     RankWeightLayout::mtp_stage_from_contract(&checkpoint, &contract, stage)?
                         .arena_layout(format!("step5/mtp/gpu{}", device.id), |_| true)?, crate::shared::memory::TEST_ARENA)?;
                 let mut owner = StageOwner::load(device, &programs, &checkpoint, stage, 64,
-                    rope.clone(), u64::MAX, &[], &arena, Rc::new(Stream::new(device)?), kv_format, &contract,
-                    &weight_arena)?;
+                    usize::try_from(cache.sequences())?, rope.clone(), u64::MAX, &[], &arena,
+                    Rc::new(Stream::new(device)?), kv_format, &contract, &weight_arena)?;
                 owner.bind_cache(&cache)?;
                 let mut boundaries: Vec<(&str, usize, Vec<u8>)> = [
                     ("enorm", H), ("hnorm", H), ("concat", 2 * H), ("eh", H),
@@ -1269,6 +1517,216 @@ mod tests {
         bad_norm = norm.clone();
         bad_norm.scalar_kinds.pop();
         assert!(validate_programs(&bad_norm, &eh, 256).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_ring_batches_full_decode_accept_and_draft_waves_without_mid_wave_syncs() -> Result<()> {
+        for (unit_rows, sequences) in [(1, 1), (64, 16), (256, 16), (2752, 16), (4096, 64)] {
+            let half = native::mtp_stage_upload_half_bytes(unit_rows, sequences)?;
+            let mut ring = UploadRingState::new(half)?;
+            let mut used = Vec::new();
+            // Simulate one complete decode accept wave (kept=4 -> 144 B/seq)
+            // followed by one complete draft wave (depth=3 -> 112 B/seq).
+            let accept_sizes = [16usize, 32, 32, 16, 40, 8];
+            let draft_sizes = [4usize, 24, 24, 12, 40];
+            for sizes in [&accept_sizes[..], &draft_sizes[..]] {
+                for _ in 0..sequences {
+                    for &len in sizes {
+                        let plan = ring.plan(len)?;
+                        assert_eq!(plan.sync_half, None, "decode wave must not mid-wave sync");
+                        assert_eq!(plan.record_half, None, "decode wave must stay inside active half");
+                        assert_eq!(plan.offset % 8, 0);
+                        assert!(plan.offset + len <= half);
+                        for &(start, end) in &used {
+                            assert!(plan.offset + len <= start || plan.offset >= end,
+                                "upload slices must never overlap before retirement");
+                        }
+                        used.push((plan.offset, plan.offset + len));
+                        ring.commit(plan.aligned);
+                    }
+                }
+            }
+            ring.mark_drained();
+            assert_eq!(ring.active, 0);
+            assert_eq!(ring.cursor, 0);
+            assert_eq!(ring.pending, [false, false]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upload_ring_wraps_halves_with_exact_event_record_and_sync_order() -> Result<()> {
+        let mut ring = UploadRingState::new(64)?;
+        assert!(ring.plan(65).is_err());
+        // Fill half 0 (24 + 24 = 48 B), leaving 16 B.
+        let p0 = ring.plan(20)?;
+        assert_eq!((p0.sync_half, p0.record_half, p0.half, p0.offset, p0.aligned), (None, None, 0, 0, 24));
+        ring.commit(p0.aligned);
+        let p1 = ring.plan(24)?;
+        assert_eq!((p1.sync_half, p1.record_half, p1.half, p1.offset, p1.aligned), (None, None, 0, 24, 24));
+        ring.commit(p1.aligned);
+        // Next 24 B overflows half 0: record half 0, switch to idle half 1 with no sync.
+        let p2 = ring.plan(24)?;
+        assert_eq!((p2.sync_half, p2.record_half, p2.half, p2.offset, p2.aligned), (None, Some(0), 1, 64, 24));
+        ring.switch_after_record(p2.record_half, p2.half);
+        ring.commit(p2.aligned);
+        assert_eq!(ring.pending, [true, false]);
+        // Fill rest of half 1 (40 B -> cursor 64).
+        let p3 = ring.plan(40)?;
+        assert_eq!((p3.sync_half, p3.record_half, p3.half, p3.offset, p3.aligned), (None, None, 1, 88, 40));
+        ring.commit(p3.aligned);
+        // Next upload overflows half 1: must sync pending half 0 before recording half 1 and switching back.
+        let p4 = ring.plan(8)?;
+        assert_eq!((p4.sync_half, p4.record_half, p4.half, p4.offset, p4.aligned), (Some(0), Some(1), 0, 0, 8));
+        // Simulate partial failure after sync but before record: invariant stays intact.
+        ring.mark_synced(0);
+        assert_eq!(ring.pending, [false, false]);
+        assert_eq!(ring.active, 1);
+        // Retry plan sees no redundant sync needed, records half 1, switches to half 0.
+        let retry = ring.plan(8)?;
+        assert_eq!((retry.sync_half, retry.record_half, retry.half, retry.offset, retry.aligned), (None, Some(1), 0, 0, 8));
+        ring.switch_after_record(retry.record_half, retry.half);
+        // Simulate failure on copy_h2d_async before commit: active is 0, cursor is 0, pending is [false, true].
+        assert_eq!((ring.active, ring.cursor, ring.pending), (0, 0, [false, true]));
+        ring.commit(retry.aligned);
+        assert_eq!((ring.active, ring.cursor, ring.pending), (0, 8, [false, true]));
+        ring.mark_drained();
+        assert_eq!((ring.active, ring.cursor, ring.pending), (0, 0, [false, false]));
+        Ok(())
+    }
+
+    #[test]
+    fn draft_wave_plans_disjoint_pinned_slots_and_decodes_mixed_depths() -> Result<()> {
+        let open = DraftState { anchor: None, open: true };
+        let closed = |anchor| DraftState { anchor: Some(anchor), open: false };
+        let states = [
+            closed(101), // depth 3, frontier 50 -> 3 stages
+            open,        // open anchor, depth 0 -> skipped
+            closed(202), // depth 3, frontier 2 -> clamped to 2 stages
+            closed(303), // depth 0, frontier 50 -> skipped
+            closed(404), // depth 3, frontier 0 -> clamped to 0 stages
+            closed(505), // depth 1, frontier 10 -> 1 stage
+            closed(606), // depth 3, frontier 64 -> 3 stages
+        ];
+        let requests = [
+            DraftRequest { sequence: 0, frontier: 50, state: &states[0], depth: 3 },
+            DraftRequest { sequence: 1, frontier: 50, state: &states[1], depth: 0 },
+            DraftRequest { sequence: 2, frontier: 2, state: &states[2], depth: 3 },
+            DraftRequest { sequence: 3, frontier: 50, state: &states[3], depth: 0 },
+            DraftRequest { sequence: 4, frontier: 0, state: &states[4], depth: 3 },
+            DraftRequest { sequence: 5, frontier: 10, state: &states[5], depth: 1 },
+            DraftRequest { sequence: 6, frontier: 64, state: &states[6], depth: 3 },
+        ];
+        let landing_bytes = native::mtp_selected_bytes(3, 16)?;
+        let planned = plan_draft_wave(&requests, 3, landing_bytes)?;
+        assert_eq!(planned.len(), 4);
+        assert_eq!(planned.iter().map(|p| (p.request_index, p.sequence, p.depth, p.landing_offset)).collect::<Vec<_>>(),
+            vec![(0, 0, 3, 0), (2, 2, 2, 24), (5, 5, 1, 40), (6, 6, 3, 48)]);
+        // Verify all landing ranges are strictly disjoint and within admitted bytes.
+        let mut landing = vec![0u8; landing_bytes];
+        let expected_tokens: [&[u32]; 7] = [&[11, 12, 13], &[], &[21, 22], &[], &[], &[51], &[61, 62, 63]];
+        for entry in &planned {
+            for (stage, &tok) in expected_tokens[entry.request_index].iter().enumerate() {
+                let at = entry.landing_offset + stage * 8;
+                landing[at..at + 4].copy_from_slice(&tok.to_le_bytes());
+                landing[at + 4..at + 8].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        let decoded = decode_draft_wave(requests.len(), &planned, &landing)?;
+        for (got, &want) in decoded.iter().zip(&expected_tokens) {
+            assert_eq!(got.as_slice(), want);
+        }
+        // Any non-finite status word in any sequence/stage fails closed.
+        let mut bad = landing.clone();
+        bad[48 + 8 + 4..48 + 8 + 8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_draft_wave(requests.len(), &planned, &bad).is_err());
+        // Empty and all-inactive waves produce empty plans without GPU work.
+        assert!(plan_draft_wave(&[], 3, landing_bytes)?.is_empty());
+        assert!(plan_draft_wave(&[requests[1], requests[3], requests[4]], 3, landing_bytes)?.is_empty());
+        // Open anchor with depth > 0, depth > max_depth, and overflowed landing capacity fail closed.
+        assert!(plan_draft_wave(&[DraftRequest { sequence: 0, frontier: 10, state: &states[1], depth: 1 }], 3, landing_bytes).is_err());
+        assert!(plan_draft_wave(&[DraftRequest { sequence: 0, frontier: 10, state: &states[0], depth: 4 }], 3, landing_bytes).is_err());
+        assert!(plan_draft_wave(&requests, 3, 64).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn draft_wave_enforces_single_fence_single_drain_and_cancellation_drop_order() {
+        let source = include_str!("mtp.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let wave = source
+            .split("pub(super) fn draft_wave(")
+            .nth(1)
+            .unwrap()
+            .split("pub(super) fn draft(")
+            .next()
+            .unwrap();
+        assert_eq!(wave.matches("cache.fence()?").count(), 1);
+        assert_eq!(wave.matches("stream.drain()?").count(), 1);
+        // Validate all sequences before fencing/enqueueing, and declare the
+        // cancellation guard after `landing` so drop drains before pinned reuse.
+        assert!(wave.find("cache.validate_reset(").unwrap()
+            < wave.find("let mut guard = stream.cancellation_guard(").unwrap());
+        assert!(wave.find("let mut landing = self.selected.borrow_mut();").unwrap()
+            < wave.find("let mut guard = stream.cancellation_guard(").unwrap());
+        assert!(wave.find("cache.fence()?").unwrap() < wave.find("owner.propose(").unwrap());
+        assert!(wave.find("copy_d2h_async(").unwrap() < wave.find("stream.drain()?").unwrap());
+        assert!(wave.find("stream.drain()?").unwrap() < wave.find("owner.uploads.mark_drained()").unwrap());
+        assert!(wave.find("owner.uploads.mark_drained()").unwrap() < wave.find("guard.complete = true").unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires sealed SM120 exports, real Step-5 weights and pinned MTP fixtures"]
+    fn multi_sequence_draft_wave_matches_serial_drains_byte_exact() -> Result<()> {
+        use super::super::{cache::CacheRank, rope::TargetTables};
+        use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
+        use cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract;
+        // SAFETY: this explicit GPU test selects the sealed slot's native ABI.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let device = crate::shared::memory::device::cache_test_device(&library)?;
+        let programs = library.programs()?.with_manifest(std::path::Path::new(&std::env::var("CUTEAFD_PROGRAM_MANIFEST")?))?;
+        let checkpoint = Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+        let cfg = Config::parse(&checkpoint)?;
+        let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
+            .unwrap_or_else(|_| "bf16".into()).parse()?;
+        let sequences = 4u64;
+        let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
+        let cache = CacheRank::new(device, layout.clone(), 0, sequences, 2, 1, usize::MAX)?;
+        let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
+        let rope = Rc::new(TargetTables::load(device, &programs, &contract, "step5_", u64::MAX, &[])?);
+        let arena = Arena::new(device, usize::try_from(native::mtp_forecast_workspace(64, 3, kv_format)?)?, crate::shared::memory::TEST)?;
+        let stream = Rc::new(Stream::new(device)?);
+        let (runtime, records) = crate::shared::experts::rtx::dense::recording(||
+            Runtime::load(&contract, rope.clone(), &arena, stream.clone(), &programs, &checkpoint,
+                &cache, 3, 64, u64::MAX, &[]))?;
+        crate::shared::experts::rtx::dense::fill_records_by_mount(&library, &records, |_| stream.raw)?;
+        let source = checkpoint.tensors.iter().find(|t| t.meta.name == "model.embed_tokens.weight")
+            .context("Step-5 embedding fixture source")?;
+        let source = EmbedSource::new(&checkpoint.snapshot, &source.shard, &source.meta, H)?;
+        let (embedding, ()) = device.run(|| TokenEmbedding::load(&library, source, EmbedPlacement::Gpu, || Ok(())))?;
+        let hidden = std::fs::read(std::path::Path::new(&std::env::var("CUTEAFD_STEP5_MTP_FIXTURE_DIR")?)
+            .join("target_hidden.bin"))?;
+        let frontiers = [32usize, 2, 48, 64];
+        let anchors = [19u32, 23, 29, 31];
+        let depths = [3usize, 3, 0, 2];
+        for (seq, &frontier) in frontiers.iter().enumerate() {
+            let tokens: Vec<u32> = (11..11 + frontier as u32).map(|t| t + seq as u32 * 7).collect();
+            cache.reset_sequence(seq as u64)?;
+            device.run(|| library.copy_h2d(cache.length(seq as u64, false)?, &(frontier as u64).to_le_bytes()))?;
+            let history = cache.request_component(layout.ranks[0].mtp_hidden.context("target hidden history")?, seq as u64)?;
+            device.run(|| library.copy_h2d(slice(history, 0, frontier * H * 2)?, &hidden[..frontier * H * 2]))?;
+            runtime.catch_up(&cache, seq as u64, 0, &tokens, &embedding)?;
+        }
+        let states: Vec<DraftState> = anchors.iter().map(|&a| DraftState { anchor: Some(a), open: false }).collect();
+        let serial: Vec<Vec<u32>> = (0..frontiers.len()).map(|i| {
+            runtime.draft(&cache, i as u64, frontiers[i], &states[i], depths[i], &embedding)
+        }).collect::<Result<_>>()?;
+        let wave_requests: Vec<DraftRequest<'_>> = (0..frontiers.len()).map(|i| DraftRequest {
+            sequence: i as u64, frontier: frontiers[i], state: &states[i], depth: depths[i],
+        }).collect();
+        let batched = runtime.draft_wave(&cache, &wave_requests, &embedding)?;
+        ensure!(batched == serial, "batched MTP draft wave differed from serial drains: {batched:?} != {serial:?}");
+        eprintln!("Step-5 multi-sequence MTP draft wave matched serial per-sequence drains byte-exact ({kv_format})");
         Ok(())
     }
 }

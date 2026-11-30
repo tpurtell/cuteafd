@@ -658,8 +658,13 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
         let mtp = self.mtp.context("Step-5 MTP runtime is not admitted")?;
         let started = std::time::Instant::now();
         let cache = self.ranks[mtp.rank()].borrow();
-        let output = sequences.iter_mut().map(|sequence| mtp.draft(&cache, sequence.placement.sequence,
-            sequence.placement.committed, sequence.seq, sequence.depth, self.embedding)).collect();
+        let requests = sequences.iter().map(|sequence| super::mtp::DraftRequest {
+            sequence: sequence.placement.sequence,
+            frontier: sequence.placement.committed,
+            state: sequence.seq,
+            depth: sequence.depth,
+        }).collect::<Vec<_>>();
+        let output = mtp.draft_wave(&cache, &requests, self.embedding);
         timing.seconds += started.elapsed().as_secs_f64();
         timing.steps += sequences.iter().map(|s| s.depth).sum::<usize>();
         output
