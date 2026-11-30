@@ -1,32 +1,36 @@
 """Candidate-only K3 target cache programs; no changes to shipping worklists."""
 
 import dataclasses
-from functools import partial
 import inspect
+from functools import partial
 
 INTEGER_FORMATS = ("i8", "i8:i4", "i4")
-FAMILIES = ("qwen4", "qwen35", "qwen38", "inkling2", "inkling2_mini", "minimax")
+FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax")
 
 
-def require_p3d_k3():
-    """Refuse an incomplete/pre-K3 pin before creating candidate catalog entries."""
+def require_p3d_k3(geometries):
+    """Refuse incomplete/pre-K3 pins for the selected candidate families."""
+    selected = set(geometries).intersection(FAMILIES)
+    if not selected:
+        return
     try:
         from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, SWA_INT_FORMATS
         from b12x.integration import cuteafd as c
-        from b12x.integration.cuteafd.inkling2_attention import record_bytes
-        from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
-        from b12x.integration.cuteafd.minimax_attention import compile_minimax_attention_aot
-        # The K1 constants exist before the family-specific K3 commits. Verify
-        # the actual CPU record selectors and MiniMax's extended signatures too.
-        ok = (GQA_INT_FORMATS == INTEGER_FORMATS and SWA_INT_FORMATS == ("i8",)
-              and all(g.kv_record_bytes(fmt) > 0
-                      for g in (c.QWEN38_FLASH_NEXT, c.QWEN35_9B, c.QWEN38_27B)
-                      for fmt in INTEGER_FORMATS)
-              and all(record_bytes(g, fmt) > 0
-                      for g in (c.INKLING2_SMALL, c.INKLING2_MINI)
-                      for fmt in INTEGER_FORMATS)
-              and all("kv_format" in inspect.signature(fn).parameters
-                      for fn in (compile_minimax_kv_pack_aot, compile_minimax_attention_aot)))
+        ok = GQA_INT_FORMATS == INTEGER_FORMATS and SWA_INT_FORMATS == ("i8",)
+        if "qwen4" in selected:
+            ok = ok and all(c.QWEN38_FLASH_NEXT.kv_record_bytes(fmt) > 0
+                            for fmt in INTEGER_FORMATS)
+        if selected.intersection(("inkling2", "inkling2_mini")):
+            from b12x.integration.cuteafd.inkling2_attention import record_bytes
+            owners = (getattr(c, symbol) for name, symbol in
+                      (("inkling2", "INKLING2_SMALL"), ("inkling2_mini", "INKLING2_MINI"))
+                      if name in selected)
+            ok = ok and all(record_bytes(g, fmt) > 0 for g in owners for fmt in INTEGER_FORMATS)
+        if "minimax" in selected:
+            from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
+            from b12x.integration.cuteafd.minimax_attention import compile_minimax_attention_aot
+            ok = ok and all("kv_format" in inspect.signature(fn).parameters
+                            for fn in (compile_minimax_kv_pack_aot, compile_minimax_attention_aot))
     except (ImportError, AttributeError, TypeError, ValueError):
         ok = False
     if not ok:
@@ -59,17 +63,6 @@ def programs(geometries, decode_rows, prefill_rows):
                     add(family, f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa",
                         a.compile_qwen4_sparse_gqa_aot,
                         dict(max_rows=rows, kv_format=fmt, route=route), c.QWEN38_FLASH_NEXT)
-        elif family in ("qwen35", "qwen38"):
-            from b12x.integration.cuteafd import qwen_dense as a
-            g = c.QWEN35_9B if family == "qwen35" else c.QWEN38_27B
-            for fmt in INTEGER_FORMATS:
-                tag = fmt.replace(":", "_")
-                add(family, f"attn_post_kv_{tag}", "attn_post", a.compile_qwen_dense_post_aot,
-                    dict(max_rows=prefill_rows, kv_format=fmt), g)
-                for rows in dict.fromkeys((decode_rows, prefill_rows)):
-                    add(family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa",
-                        a.compile_qwen_dense_full_gqa_aot,
-                        dict(max_rows=rows, max_splits=1, kv_format=fmt), g)
         elif family in ("inkling2", "inkling2_mini"):
             import torch
             from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot
