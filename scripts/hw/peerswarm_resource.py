@@ -171,6 +171,43 @@ def pick(pool: str, *, prefer: str | None = None, fallback: list[str] | None = N
     return res.stdout.strip()
 
 
+def _stop_proc(proc: subprocess.Popen, timeout: float = 15.0) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+@contextlib.contextmanager
+def _defer_signals():
+    """Temporarily defer callable main-thread termination handlers across child spawn
+    without modifying the kernel signal mask (so the child never inherits blocked signals)."""
+    deferred: list[tuple[int, object, object]] = []
+    saved: list[tuple[int, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            orig = signal.getsignal(sig)
+            if callable(orig):
+                saved.append((sig, orig))
+
+                def _defer(signum, frame, _orig=orig):
+                    deferred.append((signum, frame, _orig))
+
+                signal.signal(sig, _defer)
+    try:
+        yield deferred
+    finally:
+        for sig, orig in saved:
+            signal.signal(sig, orig)
+
+
 @contextlib.contextmanager
 def hold(
     locks,
@@ -190,9 +227,12 @@ def hold(
     ordered = canonical(locks)
     if preflight and not preflight_at_grant_only:
         check_preflight(preflight, preflight_timeout)
+    if cancelled is not None and cancelled():
+        raise Cancelled('cancelled while waiting for resource lease')
 
     with tempfile.TemporaryDirectory(prefix='peerswarm-hold-') as td:
         ready = Path(td) / 'granted.json'
+        stderr_path = Path(td) / 'hold.stderr'
         argv = [
             peerswarm_bin(),
             '--root', str(repo_root()),
@@ -209,14 +249,24 @@ def hold(
         if max_run is not None:
             argv.extend(['--max-run', str(max(1, int(max_run)))])
 
-        proc = subprocess.Popen(argv, env=_base_env())
+        proc: subprocess.Popen | None = None
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
         try:
+            with stderr_path.open('wb') as stderr_file, _defer_signals() as deferred:
+                proc = subprocess.Popen(
+                    argv,
+                    env=_base_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                )
+            if deferred:
+                sig, frame, handler = deferred[0]
+                handler(sig, frame)
             while not ready.is_file():
                 if cancelled is not None and cancelled():
-                    proc.terminate()
-                    proc.wait(timeout=10)
+                    _stop_proc(proc, timeout=10.0)
                     raise Cancelled('cancelled while waiting for resource lease')
                 ret = proc.poll()
                 if ret is not None:
@@ -224,7 +274,9 @@ def hold(
                         raise TimeoutError(f'timed out after {wait:.0f}s waiting for {",".join(ordered)}')
                     if ret == NESTED_EXIT:
                         raise ValueError(f'nested lock acquisition refused for {",".join(ordered)}')
-                    raise RuntimeError(f'peerswarm resource hold failed (exit {ret})')
+                    detail = stderr_path.read_text(errors='replace').strip()
+                    suffix = f': {detail[-300:]}' if detail else ''
+                    raise RuntimeError(f'peerswarm resource hold failed (exit {ret}){suffix}')
                 time.sleep(0.1)
 
             grant_data = json.loads(ready.read_text())
@@ -260,10 +312,5 @@ def hold(
         finally:
             if watchdog is not None:
                 watchdog.cancel()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            if proc is not None:
+                _stop_proc(proc, timeout=15.0)

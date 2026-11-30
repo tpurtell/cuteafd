@@ -1053,12 +1053,54 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
             process.terminate()
             process.communicate(timeout=10)
             assert process.returncode == 143
+            # No orphaned `peerswarm resource hold` child may outlive the terminated gate.
+            with pytest.raises(ProcessLookupError):
+                os.killpg(process.pid, 0)
             record = json.loads((builds_dir / 'terminated-lease/cpu-gate.json').read_text())
             assert record['verdict'] == 'terminated' and record['exit'] == 143
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, 9)
                 process.wait()
+
+
+def test_hold_reaps_child_when_sigterm_arrives_during_popen(tmp_path, monkeypatch):
+    """SIGTERM delivered right after Popen spawns `peerswarm resource hold` must not orphan it."""
+    import signal as sig_mod
+
+    state_dir = tmp_path / 'ps-state'
+    state_dir.mkdir(parents=True)
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ROOT))
+
+    real_popen = gate.HWLOCK.subprocess.Popen
+    spawned: list[subprocess.Popen] = []
+
+    def popen_with_mid_spawn_sigterm(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        os.kill(os.getpid(), sig_mod.SIGTERM)
+        return proc
+
+    monkeypatch.setattr(gate.HWLOCK.subprocess, 'Popen', popen_with_mid_spawn_sigterm)
+
+    received: list[int] = []
+
+    def raising_term_handler(signum, frame):
+        received.append(signum)
+        raise KeyboardInterrupt(f'signal {signum}')
+
+    prev = sig_mod.signal(sig_mod.SIGTERM, raising_term_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt, match='signal 15'):
+            with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-mid-spawn-sigterm'):
+                raise AssertionError('hold must unwind when SIGTERM arrived during Popen')
+    finally:
+        sig_mod.signal(sig_mod.SIGTERM, prev)
+
+    assert received == [sig_mod.SIGTERM]
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, 'peerswarm resource hold child was orphaned alive'
 
 
 def test_term_ignoring_suite_has_bounded_unwind_and_terminated_receipt(tmp_path, monkeypatch):
