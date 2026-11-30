@@ -1106,6 +1106,17 @@ if "--resolve-settings-only" in args:
     from pathlib import Path
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if "/run/cuteafd-kv-check.config" in args:
+        # The launcher's early GLM-family record check: like Rust MlaKvLayout::glm, refuse every
+        # record but fp8 unless the fixture says this build serves them.
+        source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
+        named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        refused = [f"{k}={v}" for k, v in named.items() if v != "fp8"]
+        if refused and not os.environ.get("STUB_K2_KERNELS"):
+            print(f"Error: glm5 {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(dict(speculator="off")))
+        sys.exit(0)
     if checkpoint.get("model_type", "") in ("kimi_k3", "kimi_k31"):
         selected = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
         if selected == "auto":
@@ -2276,7 +2287,7 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, fam
 
 # The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM-family
 # bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
-# kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_KERNELS; plan.rs kv_cache_keys tests): this
+# kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_SERVING; plan.rs kv_cache_keys tests): this
 # sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_not_serve checks they reach it.
 @pytest.mark.parametrize("family,extra,message", [
     ("glm5_flash", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
@@ -3687,17 +3698,44 @@ def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
     ("glm5", None, "fp8"), ("glm5", "fp8:bf16", "fp8"), ("glm5", "i8:bf16", "i8"), ("glm5", "i8:i8", "i8:i8"),
     ("glm5", "i4:i8", "i4:i8"), ("glm5", "bf16", "bf16"), ("glm5_flash", "i4", "i4"), ("glm5_flash", None, "fp8")])
 def test_glm_mla_kv_cache_reaches_the_plan_and_not_serve(tmp_path, family, value, canonical):
-    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan, which refuses every GLM-family
-    record but fp8 until the K2 kernels land; the fp8-only serve engine takes no MLA flag."""
+    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan; the fp8-only serve engine
+    takes no MLA flag. A build that serves the record (stubbed here) passes the early check."""
     config = ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
               if family == "glm5" else SPLIT_CONFIGS["glm5_flash"])
-    result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "")
+    result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "",
+                                   extra_env={"STUB_K2_KERNELS": "1"})
     assert result.returncode == 0, result.stderr
+    early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
+    assert len(early) == (0 if canonical == "fp8" else 1), early
     plan = shlex.split(next(line for line in result.stderr.splitlines()
                             if "cuteafd plan " in line and "--resolve-settings-only" not in line))
     assert plan[plan.index("--mla-kv-cache") + 1] == canonical
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
     assert "--mla-kv-cache" not in serve
+
+
+@pytest.mark.parametrize("family, keys", [
+    ("glm5", "MLA_KV_CACHE=i8\n"), ("glm5", "MLA_KV_CACHE=bf16\n"), ("glm5", "MLA_KV_CACHE=i4:i8\n"),
+    ("glm5_flash", "MLA_KV_CACHE=i4\n"), ("mistral_large4", "DRAFT_KV_CACHE=i8\n"),
+    ("mistral_large4", "MLA_KV_CACHE=i8:i8\n")])
+def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
+    """A GLM-family record this build cannot serve is refused by the Rust resolver (the
+    settings-only plan) before --restart tears down the running coordinator or workers."""
+    config = {"glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
+              "glm5_flash": SPLIT_CONFIGS["glm5_flash"],
+              "mistral_large4": {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
+                                 "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4,
+                                                 "first_k_dense_replace": 1}}}[family]
+    keys = ("SPECULATOR=off\nAUDIO=off\nVISION=off\n" if family == "mistral_large4" else "") + keys
+    result = _family_launch_result(tmp_path, config, "test/model", keys, restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "needs the K2 kernels" in result.stderr and "nothing was stopped" in result.stderr
+    lines = result.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line for line in lines)
+    for line in lines:
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

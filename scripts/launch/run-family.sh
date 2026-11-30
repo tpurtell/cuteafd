@@ -2168,17 +2168,34 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-# GLM 5.3 / ML4 and GLM Flash MLA records: the launch's plan resolves MLA_KV_CACHE (fp8
-# serves; BF16 and the K1 integer records are refused until the K2 kernels land), so the
-# serve engine stores fp8 and takes no MLA flag yet. ML4's mtp_dspark ring (an MLA
-# drafter, DRAFT_KV_CACHE) reaches the plan through its config channel (below); serve
-# reads only the fp8/bf16 values the plan admits.
+# GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE (fp8 serves; BF16 and
+# the K1 integer records are refused until this build serves them, cuteafd_core::MlaKvLayout::glm),
+# so the serve engine stores fp8 and takes no MLA flag yet. ML4's mtp_dspark ring (an MLA
+# drafter, DRAFT_KV_CACHE) reaches the plan through its config channel (below); serve reads
+# only the fp8/bf16 values the plan admits.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
   release_kv_cache glm_mla_kv MLA_KV_CACHE
 fi
 if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
   release_kv_cache draft_kv_cache DRAFT_KV_CACHE
   family_args+=(--draft-kv-cache "$draft_kv_cache")
+fi
+# A non-default GLM-family record is checked by the launch plan's own Rust resolver (the
+# settings-only plan) now, before --restart stops any service; refusals name the kernels.
+if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
+  [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$draft_kv_cache" != fp8 ) ]]; then
+  kv_check_dir="$(cuteafd_cache_root)/run-config"
+  mkdir -p "$kv_check_dir"
+  kv_check_config="$(mktemp "$kv_check_dir/kv-check-XXXXXX.config")"
+  { printf 'MLA_KV_CACHE=%s\n' "$glm_mla_kv"
+    [[ "$checkpoint_family" != mistral_large4 ]] || printf 'DRAFT_KV_CACHE=%s\n' "$draft_kv_cache"; } >"$kv_check_config"
+  kv_check_rc=0
+  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
+    -v "$kv_check_config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-kv-check.config \
+    >/dev/null || kv_check_rc=$?
+  rm -f "$kv_check_config"
+  ((kv_check_rc == 0)) || release_die "MLA_KV_CACHE=$glm_mla_kv${draft_kv_cache:+ DRAFT_KV_CACHE=$draft_kv_cache}: refused by the plan above; nothing was stopped"
 fi
 # GLM, GLM Flash, Hy4, Hy4-flash, MiMo, Qwen: L2_PREFETCH (off, auto = 3/4 of
 # the L2, or MiB; unset: auto for GLM 5.3, GLM 5.3 Flash, Hy4 and Hy4-flash,

@@ -504,7 +504,7 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
         match family {
             // GLM 5.3 and Mistral Large 4 latent records: FP8 (default), BF16 and the K1 integer
             // records (`i8`, `i8:i8`, `i4`, `i4:i8`; ML4 NoPE owners store the latent alone), the
-            // non-FP8 records refused until the K2 kernels land.
+            // non-FP8 records refused until this build serves the K2 records.
             "glm5" | "mistral_large4" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?.glm(family)?,
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
@@ -551,7 +551,7 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
     match family {
         // Mistral Large 4's bundled mtp_dspark is an MLA drafter: `DRAFT_KV_CACHE` names its
         // windowed rings' latent (`fp8` default, `bf16`, `i8`; a windowed ring has no `i4`), the
-        // non-FP8 records refused until the K2 kernels land. It reaches the plan through the
+        // non-FP8 records refused until this build serves the K2 records. It reaches the plan through the
         // config channel or an explicit BF16/FP8 `--draft-kv-cache`.
         "mistral_large4" => {
             let named = if args.explicit_settings.contains("draft_kv_cache") { Some(args.draft_kv_cache.label().to_string()) }
@@ -2227,7 +2227,7 @@ mod tests {
         assert_eq!((mimo.full, mimo.sliding), (Mimo::Bf16, Mimo::Fp8));
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().mimo;
         assert_eq!((mimo.full, mimo.sliding), (Mimo::I8, Mimo::Bf16));
-        // GLM families run FP8 records until the K2 kernels land, spelled either way.
+        // GLM families run FP8 records until this build serves the K2 records, spelled either way.
         for family in ["glm5", "mistral_large4", "glm5_flash"] {
             for value in ["fp8", "fp8:bf16"] { assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, Mla::Fp8); }
         }
@@ -2260,12 +2260,12 @@ mod tests {
         flag.mla_kv_cache = Some("fp8".parse().unwrap());
         assert!(resolve_family_config(&mut flag, "qwen4", &Default::default()).is_err());
         // GLM-family BF16 and K1 integer records wait for the K2 kernels (one switch,
-        // cuteafd_core::K2_MLA_KV_KERNELS); NoPE GLM Flash has no RoPE storage to name.
+        // cuteafd_core::K2_MLA_KV_SERVING); NoPE GLM Flash has no RoPE storage to name.
         let k2 = |family: &str, config: &[(&str, &str)]| {
             let error = refused(family, config);
             assert!(error.contains("needs the K2 kernels") && error.contains(family), "{family} {config:?}: {error}");
         };
-        if !cuteafd_core::K2_MLA_KV_KERNELS {
+        if !cuteafd_core::K2_MLA_KV_SERVING {
             for family in ["glm5", "mistral_large4"] {
                 for value in ["bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] { k2(family, &[("MLA_KV_CACHE", value)]); }
             }
@@ -2318,6 +2318,36 @@ mod tests {
         }
         // Single-valued keys take no colon form.
         assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "fp8:fp8")]).contains("DRAFT_KV_CACHE"));
+    }
+
+    #[test]
+    fn settings_only_plan_refuses_unserved_glm_records_for_the_launcher_check() {
+        // run-family.sh checks a non-default GLM-family record with this exact call (settings
+        // only, --speculator off, the record in --config) before --restart stops anything.
+        let dir = tempfile::tempdir().unwrap();
+        for (config, launch, refused) in [
+            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i8\n", true),
+            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i4:i8\n", true),
+            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=fp8\n", false),
+            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", true),
+            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n", false),
+        ] {
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+            let path = dir.path().join("kv-check.config");
+            std::fs::write(&path, launch).unwrap();
+            let mut request = args(dir.path(), 0, false);
+            request.config = Some(path);
+            request.layout = false;
+            request.resolve_settings_only = true;
+            request.speculator = "off".into();
+            let result = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"));
+            if refused && !cuteafd_core::K2_MLA_KV_SERVING {
+                let error = result.unwrap_err();
+                assert!(error.contains("needs the K2 kernels"), "{launch:?}: {error}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{launch:?}: {error}"));
+            }
+        }
     }
 
     #[test]
@@ -2406,8 +2436,8 @@ mod tests {
     #[test]
     fn integer_kv_layouts_are_selectable_by_no_family_yet() {
         // The v1 i8/i4 records are defined in cuteafd-core; the GLM families map MLA_KV_CACHE
-        // (and ML4's DRAFT_KV_CACHE) to the MLA records but refuse them until the K2 kernels
-        // land (cuteafd_core::K2_MLA_KV_KERNELS). Every spelling therefore fails closed on every
+        // (and ML4's DRAFT_KV_CACHE) to the MLA records but refuse them until this build serves
+        // the K2 records (cuteafd_core::K2_MLA_KV_SERVING). Every spelling therefore fails closed on every
         // KV key, whether the family stores that kind (no layout, or no kernels) or not (wrong
         // kind). Only MiMo's existing i8 (its legacy s8/g32 record, a different layout)
         // resolves, on its GQA and SWA keys.
@@ -2435,7 +2465,7 @@ mod tests {
                     if mimo_i8 {
                         let mimo = result.unwrap().mimo;
                         assert!(mimo.full == cuteafd_core::MimoKvLayout::I8 || mimo.sliding == cuteafd_core::MimoKvLayout::I8);
-                    } else if cuteafd_core::K2_MLA_KV_KERNELS && k2_selects(family, key, label) {
+                    } else if cuteafd_core::K2_MLA_KV_SERVING && k2_selects(family, key, label) {
                         let kv = result.unwrap();
                         assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some(), "{family} {key}={label}");
                     } else {
@@ -2551,7 +2581,9 @@ mod tests {
         for (family, flag) in [("glm5", "--mla-kv-cache"), ("glm5_flash", "--mla-kv-cache"),
             ("mistral_large4", "--mla-kv-cache"), ("minimax_m3", "--gqa-kv-cache")] {
             assert!(resolve_family_config(&mut plan(&[flag, "fp8"]), family, &Default::default()).is_ok(), "{family}");
-            assert!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_err(), "{family}");
+            // GLM-family BF16 records are refused until this build serves the K2 records.
+            let fixed = family == "minimax_m3" || !cuteafd_core::K2_MLA_KV_SERVING;
+            assert_eq!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_err(), fixed, "{family}");
         }
     }
 

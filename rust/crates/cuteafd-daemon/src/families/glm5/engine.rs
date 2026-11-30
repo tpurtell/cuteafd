@@ -110,7 +110,7 @@ pub(crate) const PAGE_ROWS: usize = 64;
 const SELECT_STATUS_OFFSET: usize = DECODE_ROWS * 4;
 /// One FP8 latent record with RoPE (656 B): the only records this engine stores. A launch
 /// naming any other `MLA_KV_CACHE` is refused before serving ([`cuteafd_core::MlaKvLayout::glm`]
-/// until the K2 kernels land) and [`GlmEngine::new`] refuses a configuration that names one.
+/// until this build serves the K2 records) and [`GlmEngine::new`] refuses a configuration that names one.
 pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.record_bytes();
 const RECORD_PAGE_BYTES: usize = PAGE_ROWS * RECORD_BYTES;
 pub(crate) const INDEX_PAGE_BYTES: usize = 8448;

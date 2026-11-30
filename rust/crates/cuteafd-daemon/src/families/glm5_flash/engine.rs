@@ -123,7 +123,7 @@ pub(crate) const SPARSE_TOPK: usize = 2112;
 const FP8_DECODE_ROWS: i32 = 64;
 /// FP8 NoPE latent record bytes (512 E4M3 + 4 FP32 group scales, 528 B): the only records this
 /// engine stores. A launch naming any other `MLA_KV_CACHE` is refused before serving
-/// ([`cuteafd_core::MlaKvLayout::glm`] until the K2 kernels land) and [`GlmfEngine::new`]
+/// ([`cuteafd_core::MlaKvLayout::glm`] until this build serves the K2 records) and [`GlmfEngine::new`]
 /// refuses a configuration that names one.
 pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.nope_record_bytes();
 

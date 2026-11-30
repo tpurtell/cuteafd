@@ -22,7 +22,7 @@
 //! launch stores the latent alone). The launch spelling is U0's (`i8` keeps the BF16
 //! RoPE key); [`MlaIntKvLayout::label`] stays the identity and kernel spelling
 //! (`i8:bf16`). The GLM families (P3-A) map their `MLA_KV_CACHE` to them and refuse
-//! them until the K2 kernels land ([`MlaKvLayout::glm`](super::MlaKvLayout::glm)); every
+//! them until the build serves them ([`MlaKvLayout::glm`](super::MlaKvLayout::glm)); every
 //! other MLA family keeps BF16/FP8 ([`MlaKvLayout::float`](super::MlaKvLayout::float)).
 //! The GQA, SWA and drafter-plane records are definitions only, and no family can
 //! select them yet: they parse from no launch value and deserialize from nothing, and

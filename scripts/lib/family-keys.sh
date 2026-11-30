@@ -29,8 +29,9 @@ release_reject_unused_keys() {
 # name (release_reject_kv_kinds). The planner reads the same keys and values
 # (rust/crates/cuteafd-daemon/src/commands/plan.rs `kv_cache_keys`). The GLM
 # families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring) are
-# accepted here and refused by the launch's plan until the K2 kernels land
-# (cuteafd_core::K2_MLA_KV_KERNELS, one switch).
+# accepted here; run-family.sh then checks them with the plan's Rust resolver before
+# stopping any service, which refuses them until the build serves them
+# (cuteafd_core::K2_MLA_KV_SERVING, one switch).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in

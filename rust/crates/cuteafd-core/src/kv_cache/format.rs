@@ -91,9 +91,9 @@ pub enum KvFormatError {
     /// A RoPE precision for MLA records that store no RoPE key.
     #[error("MLA records here have no RoPE key (NoPE): {0} names a {1} RoPE component; only bf16 (or a bare value) is accepted")]
     NoRope(String, KvPrecision),
-    /// A record whose kernels this build does not carry yet ([`K2_MLA_KV_KERNELS`]).
-    #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2), \
-        which this build does not carry; {family} stores fp8 until they land")]
+    /// A record whose kernels this build does not carry yet ([`K2_MLA_KV_SERVING`]).
+    #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2) and \
+        the GLM-family serving path for them, which this build does not serve; {family} stores fp8 until then")]
     NeedsK2Kernels { family: String, choice: String },
 }
 
@@ -337,11 +337,17 @@ pub const MLA_ROPE_DIMS: usize = 64;
 /// Latent dims sharing one FP32 scale in [`MlaKvLayout::Fp8`].
 pub const MLA_FP8_SCALE_GROUP: usize = 128;
 
-/// Whether this build's sparkinfer pin carries the K2 MLA record kernels (#2942 K2/K4:
-/// BF16 GLM-family MLA and the v1 `i8`/`i4` readers and writers). The one switch that
-/// flips with Pin Bump #2: while it is off, every layout that needs them is refused at
-/// plan and launch ([`MlaKvLayout::glm`]) with [`KvFormatError::NeedsK2Kernels`].
-pub const K2_MLA_KV_KERNELS: bool = false;
+/// Whether this build serves the GLM-family K2 MLA records (BF16 GLM-family MLA and the v1
+/// `i8`/`i4` records, #2942 K2/K4): the one switch [`MlaKvLayout::glm`] reads. While it is
+/// off, every such layout is refused at plan and launch with [`KvFormatError::NeedsK2Kernels`].
+/// The K2/K4 kernels in the sparkinfer pin (Pin Bump #2) are necessary but not sufficient:
+/// flip it only together with the integrated serving path, which today is FP8-only. That
+/// path needs serve-glm/serve-glmf MLA args forwarded by the launcher, the ML4 mtp_dspark
+/// drafter arg taking MLA layouts (it parses GQA planes today), the engines' record bytes,
+/// caches, prefix pages and program selection (`fp8_base_program_suffix`) following
+/// `kv_cache`, the K2 exports, serve-side admission from the same layout, and a qualified
+/// fidelity/speed run.
+pub const K2_MLA_KV_SERVING: bool = false;
 
 impl MlaKvLayout {
     /// The v1 integer record of a RoPE layer; `None` for BF16 and FP8.
@@ -456,10 +462,10 @@ impl MlaKvLayout {
     pub fn parse_float(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.float() }
 
     /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4, GLM 5.3 Flash) or the
-    /// ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record need the K2
-    /// kernels ([`K2_MLA_KV_KERNELS`]).
+    /// ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record wait until this
+    /// build serves them ([`K2_MLA_KV_SERVING`]: the K2 kernels plus the integrated serve path).
     pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
-        self.glm_with(family, K2_MLA_KV_KERNELS)
+        self.glm_with(family, K2_MLA_KV_SERVING)
     }
 
     /// [`Self::glm`] with the K2 switch given (tests cover both sides of the pin bump).
@@ -826,7 +832,7 @@ mod tests {
             assert!(error.to_string().contains("glm5 stores fp8"), "{error}");
         }
         assert_eq!(MlaKvLayout::Fp8.glm("glm5"), Ok(MlaKvLayout::Fp8));
-        assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_KERNELS);
+        assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_SERVING);
         // Float-only consumers keep the pre-K2 refusal for integer records.
         for value in ["bf16", "fp8"] { assert!(MlaKvLayout::parse_float(value).is_ok(), "{value}"); }
         for value in ["i8", "i8:i8", "i4", "i4:i8"] {

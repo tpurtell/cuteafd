@@ -16,7 +16,10 @@ use super::format::{
 /// One cache's records as a snapshot stores them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KvRecords {
-    /// MLA records of `latent` content dims and `rope` RoPE-key dims (0: NoPE records).
+    /// MLA records of `latent` content dims and `rope` RoPE-key dims (0: NoPE records). The
+    /// layout names the launch's record (`i8:bf16` for an `i8` launch), so a NoPE layer's
+    /// integer records read `mla-i8:bf16-v1[512+0]`: unambiguous by its dims, not K1's bare
+    /// NoPE `i8` label.
     Mla { layout: MlaKvLayout, latent: usize, rope: usize },
     /// Separate K and V planes of `kv_heads` heads of `head_dim` dims, one padded row per token.
     GqaPlanes { layout: GqaPlaneKvLayout, kv_heads: usize, head_dim: usize },
