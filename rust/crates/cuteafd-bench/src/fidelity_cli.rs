@@ -79,8 +79,9 @@ pub enum Action {
     },
     /// Report one candidate A / baseline B pair: comparison, verdicts, generated-row NLL and block C. CPU only.
     ///
-    /// Exit 0 means only that this report's checks were met. It is not proof that the record qualifies:
-    /// producer proof, every other required panel's report and the other checks are still needed.
+    /// Exit 0 means only that this report's checks were met. It is not proof that the record qualifies.
+    /// Qualification also needs separate producer proof, every other required panel's report and the
+    /// other checks. Without producer proof, the record is unproven.
     PairedEvidence {
         a: PathBuf,
         b: PathBuf,
@@ -2066,7 +2067,9 @@ mod tests {
         assert_eq!((bootstrap, seed), (crate::fidelity_evidence::BOOTSTRAP, crate::fidelity_evidence::SEED));
         let help = <Cli as clap::CommandFactory>::command().find_subcommand_mut("paired-evidence").unwrap()
             .render_long_help().to_string();
-        assert!(help.contains("not proof that the record qualifies") && help.contains("producer proof"), "{help}");
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("not proof that the record qualifies")
+            && help.contains("Without producer proof, the record is unproven"), "{help}");
     }
 
     #[test]

@@ -21,7 +21,8 @@ pub const NLL_LIMIT: f64 = 0.005;
 
 const SCOPE: &str = "This report covers one run pair: one tier and one scoring shape. A full result needs \
 a report for every required panel, and a missing report is not a pass. It is not proof that the record qualifies: \
-producer proof and every other check are still needed.";
+qualification also needs separate producer proof and every other check. Without producer proof, the record is \
+unproven. The outcome covers only what this report compared.";
 const SOURCE_RULE: &str = "Both arms' saved fields match the sealed dataset: exact identity, kl_kind, reference and \
 set hashes, reference selection, floors, tripwire limits, and every row for this tier and shape with its block, \
 bucket, role, reference argmax and ref_nll. run_with saves these fields for official dataset runs, where \
@@ -33,7 +34,7 @@ digits. It is within the limit when that f64 is <= the f64 limit, with no tolera
 const NOT_CHECKED: &[&str] = &[
     "producer provenance: each quality run needs its exact CLI and engine build, command, dataset revision and \
 hashes, recorded when it ran. An old run without them needs a CPU rescore from its verified dumps, \
-agreed separately; otherwise it is not settled",
+agreed separately; otherwise the record is unproven",
     "derived Standard (required, separate): each derived run's parent full run by hash, with identical nll values. \
 saved_derivation holds only what the file says",
     "the frozen manifest hash, when manifest_pinned_in_code is false",
@@ -1023,11 +1024,15 @@ mod tests {
             assert_eq!(first.starts_with("CHECKS NOT MET"), !e.report_checks_met);
             for text in [json["scope"].as_str().unwrap(), json["outcome"].as_str().unwrap(),
                 "not proof that the record qualifies", "a missing report is not a pass",
+                "Without producer proof, the record is unproven", "otherwise the record is unproven",
                 "Producer provenance: not_checked_by_this_report", "derived Standard (required, separate)",
                 &format!("difference {} (limit 0.005)", e.generated_nll.difference),
                 &format!("nll_within_limit {}", e.generated_nll.nll_within_limit)] {
                 assert!(summary.contains(text), "missing {text}: {summary}");
             }
+            // Only a proven block C failure is called not settled, never missing producer proof.
+            assert_eq!(summary.contains("not settled") || summary.contains("not_settled"),
+                e.outcome == Outcome::BlockCOnlyNotSettled, "{summary}");
             for reason in &e.outcome_reasons { assert!(summary.contains(reason)); }
             for item in NOT_CHECKED { assert!(summary.contains(item)); }
             for word in ["qualified", "approved", "safe"] {

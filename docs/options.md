@@ -708,9 +708,10 @@ C numbers by row role, and both input SHA256s. Both runs must match the sealed
 dataset in the local cache (`--dataset-cache`), row by row. Every `nll` must be
 finite and at least 0. A failure only in the block C check, with only `ctx`
 rows, is `block_c_only_not_settled`, which is never a pass. Exit 0 means only
-that this report's checks were met. It isn't proof that the record qualifies:
-producer proof, every other required panel and the report's `not_checked` list
-are still needed.
+that this report's checks were met. It isn't proof that the record qualifies.
+Qualification also needs separate producer proof, every other required panel
+and everything in the report's `not_checked` list. Without producer proof, the
+record is unproven.
 Diagnostic `--tap-layers 0,1,2,3` requires `--window` and unique layer IDs
 0..59. It writes F32 input/post-attention/final residuals and BF16 projected
 attention/local-MLP branches in `NEW_DIR/layer-taps/ID`, with zero-based input-row
