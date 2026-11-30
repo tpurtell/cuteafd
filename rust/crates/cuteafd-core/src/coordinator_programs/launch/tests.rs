@@ -59,6 +59,65 @@ fn both_constructors_give_one_hash_and_refuse_a_selected_manifest() {
     assert!(matches!(RawManifest::from_manifest_bytes(b"{"), Err(LaunchProgramsError::Json(_))));
 }
 
+/// Both constructors' results for one manifest: the hash, or the error.
+fn both(manifest: &Value) -> [Result<String, LaunchProgramsError>; 2] {
+    let hash = |raw: RawManifest| raw.sha256().to_owned();
+    [RawManifest::from_manifest_bytes(&serde_json::to_vec(manifest).unwrap()).map(hash),
+        RawManifest::from_planner_manifest(Arc::new(manifest.clone())).map(hash)]
+}
+
+#[test]
+fn both_constructors_refuse_a_manifest_without_one_list_of_named_programs() {
+    let mut failures = Vec::new();
+    for manifest in [json!([]), json!("programs"), json!(1), json!(true), json!(null), json!({}),
+        json!({"programs": null}), json!({"programs": {}}), json!({"programs": "x"}), json!({"programs": 1}),
+        json!({"programs": [{}]}), json!({"programs": [{"name": null}]}), json!({"programs": [{"name": 1}]}),
+        json!({"programs": ["a"]}), json!({"programs": [[]]}), json!({"programs": [{"name": "a"}, null]})] {
+        for (constructor, result) in ["bytes", "planner"].into_iter().zip(both(&manifest)) {
+            if !matches!(result, Err(LaunchProgramsError::Record(MlaRecordError::Manifest))) {
+                failures.push(format!("{constructor} {manifest}: {result:?}"));
+            }
+        }
+    }
+    // Two equal names, wherever they are and whatever else differs.
+    for manifest in [json!({"programs": [{"name": "a"}, {"name": "a"}]}),
+        json!({"programs": [{"name": "a", "geometry": 1}, {"name": "b"}, {"name": "a", "geometry": 2}]})] {
+        for (constructor, result) in ["bytes", "planner"].into_iter().zip(both(&manifest)) {
+            if !matches!(&result, Err(LaunchProgramsError::Record(MlaRecordError::Duplicate(name))) if name == "a") {
+                failures.push(format!("{constructor} {manifest}: {result:?}"));
+            }
+        }
+    }
+    // An already selected manifest keeps its own error, even if its names are repeated too.
+    for (manifest, marker) in [(json!({"programs": [], SELECTED: {}}), SELECTED),
+        (json!({"programs": [{"name": "a", EXPORT_NAME: "b"}, {"name": "a"}]}), EXPORT_NAME)] {
+        for (constructor, result) in ["bytes", "planner"].into_iter().zip(both(&manifest)) {
+            if !matches!(&result, Err(LaunchProgramsError::AlreadySelected(found)) if *found == marker) {
+                failures.push(format!("{constructor} {manifest}: {result:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// An accepted manifest keeps its contents, its key order and its hash. The expected hashes are
+/// `sha256sum` of the text here, so nothing in this crate computes them.
+#[test]
+fn an_accepted_manifest_and_its_hash_do_not_change() {
+    for (text, hash) in [
+        (r#"{"programs":[]}"#, "17db87a1cbdc9a71362f50964e3c1c875086bd5ceccf19204acf648f1e108de7"),
+        (r#"{"z":1,"programs":[{"name":"b"},{"name":"a"}],"a":2}"#, "6409d9fb1772f3a95cb7343c5bd00830bc4e6bc7ebd746df75d5259a8191831e"),
+    ] {
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        for raw in [RawManifest::from_manifest_bytes(text.as_bytes()).unwrap(),
+            RawManifest::from_planner_manifest(Arc::new(parsed.clone())).unwrap()] {
+            assert_eq!(raw.sha256(), hash, "{text}");
+            let selected = launch_manifest(&raw, LaunchPrograms { family: "glm5", ..FLASH }).unwrap();
+            assert_eq!(serde_json::to_string(selected.raw()).unwrap(), text);
+        }
+    }
+}
+
 #[test]
 fn launches_and_cards_from_one_raw_manifest_are_independent() {
     let manifest = manifest();

@@ -210,6 +210,9 @@ pub struct Programs<'a> {
     load: LoadFn,
     launch: LaunchFn,
     programs: HashMap<String, (u32, ProgramSpec)>,
+    /// How many entries the native table has. `programs` keeps one for each name, so it has fewer
+    /// if a name is repeated. Only [`Programs::for_launch`] refuses that.
+    native_entries: u32,
     card_specs: HashMap<String, [ProgramSpec; 2]>,
     /// The manifest's own geometry for each export, from before card plans replace it. Only
     /// checks read it; launches use the specs. The key is always the export name.
@@ -237,7 +240,8 @@ impl NativeLibrary {
         let launch = unsafe { *self.lib.get::<LaunchFn>(b"cuteafd_dsv4_program_launch")? };
         let mut programs = HashMap::new();
         // SAFETY: the count and info entry points only read the static table.
-        for index in 0..unsafe { count() } {
+        let native_entries = unsafe { count() };
+        for index in 0..native_entries {
             let mut raw = ProgramInfo::default();
             let status = unsafe { info(index, &mut raw) };
             if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("DeepSeek V4 program {index} info failed with {status}"))); }
@@ -255,7 +259,7 @@ impl NativeLibrary {
             };
             programs.insert(name, (index, spec));
         }
-        Ok(Programs { library: self, load, launch, programs, card_specs: HashMap::new(),
+        Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(),
             raw_geometry: HashMap::new(), capacities: ProgramCapacities::default(),
             families: serde_json::Value::Null, mla_record: None, precision_selected: false, fresh: true })
     }
@@ -374,15 +378,17 @@ impl<'a> Programs<'a> {
     /// Core checked the raw geometry and every card's when it made `selected`, before any card was
     /// chosen; the record selection here checks them again. Each card keeps its own plan.
     ///
-    /// A set with a manifest attached or anything selected is refused before anything changes; a
-    /// later error drops the set. This does not check whether kernels were already loaded: the caller
-    /// must load them only after this, and must prove that order. `keep` chooses programs by normal
-    /// name for precision and the attention plan.
+    /// A set with a manifest attached or anything selected, or from a native table that repeats a
+    /// name, is refused before anything changes; a later error drops the set. This does not check
+    /// whether kernels were already loaded: the caller must load them only after this, and must
+    /// prove that order. `keep` chooses programs by normal name for precision and the attention plan.
     pub fn for_launch(self, selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest,
         attention: Option<cuteafd_core::coordinator_programs::AttentionReductionPlan>, keep: impl Fn(&str) -> bool)
         -> Result<Self> {
         use cuteafd_core::coordinator_programs::launch::LaunchProgramsError;
         if !self.fresh { return Err(LaunchProgramsError::NotFresh.into()); }
+        ensure!(self.programs.len() == self.native_entries as usize,
+            "the native table lists {} programs under only {} names", self.native_entries, self.programs.len());
         let (launch, programs) = (selected.launch(), self.attach(selected.raw().clone(), None)?);
         let mut programs = programs.with_mla_record(launch.family, launch.record)?;
         if launch.record == cuteafd_core::MlaKvLayout::Fp8 {
@@ -1266,6 +1272,50 @@ void mock_sms(int count) {{ sms = count; }}
             ("a launch", fresh().for_launch(&i8, None, |_| true).unwrap())] {
             let error = programs.for_launch(&i8, None, |_| true).err().unwrap_or_else(|| panic!("{case} was accepted"));
             assert!(matches!(error.downcast_ref(), Some(LaunchProgramsError::NotFresh)), "{case}: {error}");
+        }
+    }
+
+    /// Attaching compares only counts and names, so a repeated name can hide another program. The
+    /// old direct calls still accept both sets below. The entry point must refuse them.
+    #[test]
+    fn a_launch_refuses_a_repeated_name_that_the_old_calls_accept() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::{launch::{launch_manifest, LaunchPrograms, LaunchProgramsError, RawManifest},
+            mla_record::MlaRecordError};
+        use cuteafd_core::MlaKvLayout::Fp8;
+        use serde_json::json;
+        let entry = |name: &str| json!({"name": name, "pointers": [{"name": "p"}], "capacity_rows": 64,
+            "geometry": {"rows": 64}, "scratch_bytes_at_capacity": {"scratch": 7}});
+        let (a, b) = ("glmf_kda_m64", "glmf_o_m64");
+
+        // The manifest repeats A, so it has as many entries as the native [A, B], but B gets no metadata.
+        let mock = RecordMock::new(&[entry(a), entry(b)]);
+        let library = mock.library();
+        let repeated = serde_json::to_vec(&json!({"programs": [entry(a), entry(a)]})).unwrap();
+        std::fs::write(&mock.manifest, &repeated).unwrap();
+        let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+        let hidden = old.spec(b).unwrap();
+        assert_eq!((hidden.pointers.as_slice(), hidden.scratch.len(), hidden.capacity_rows, &hidden.geometry),
+            (&["#0".to_string()][..], 0, 0, &serde_json::Value::Null));
+        assert!(old.program(b, &["wrong"]).is_ok(), "its pointer names aren't checked either");
+        let error = RawManifest::from_manifest_bytes(&repeated).unwrap_err();
+        assert!(matches!(&error, LaunchProgramsError::Record(MlaRecordError::Duplicate(name)) if name == a), "{error}");
+
+        // The native table repeats A. Its names collapse to one, so a manifest that lists A once attaches.
+        let mock = RecordMock::new(&[entry(a), entry(a)]);
+        let library = mock.library();
+        let single = serde_json::to_vec(&json!({"programs": [entry(a)]})).unwrap();
+        std::fs::write(&mock.manifest, &single).unwrap();
+        let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+        assert_eq!((old.names().collect::<Vec<_>>(), old.programs[a].0), (vec![a], 1), "only the last entry is left");
+        let raw = RawManifest::from_manifest_bytes(&single).unwrap();
+        for family in ["glm5_flash", "glm5"] {
+            for precision in [AttentionPrecision::Fp8, AttentionPrecision::Bf16] {
+                let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision }).unwrap();
+                let error = library.programs().unwrap().for_launch(&selected, None, |_| true).err()
+                    .unwrap_or_else(|| panic!("{family} {precision} was accepted"));
+                assert_eq!(error.to_string(), "the native table lists 2 programs under only 1 names", "{family} {precision}");
+            }
         }
     }
 
