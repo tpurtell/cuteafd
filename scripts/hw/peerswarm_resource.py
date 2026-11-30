@@ -183,14 +183,30 @@ def _stop_proc(proc: subprocess.Popen, timeout: float = 15.0) -> None:
         proc.wait()
 
 
+def _read_stderr_detail(stderr_path: Path, limit: int = 500) -> str:
+    try:
+        return stderr_path.read_text(errors='replace').strip()[-limit:] if stderr_path.is_file() else ''
+    except OSError:
+        return ''
+
+
+def _warn_best_effort(message: str) -> None:
+    try:
+        sys.stderr.write(message)
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def _defer_signals():
     """Temporarily defer callable main-thread termination handlers across child spawn
     without modifying the kernel signal mask (so the child never inherits blocked signals).
 
-    Installs inside `try:` and restores every swapped handler in `finally:` even if
-    an asynchronous signal interrupts installation or restoration, then replays all
-    deferred signals in arrival order after every handler has been restored.
+    Installs inside `try:` and protects the entire restoration loop in `finally:` so
+    every swapped handler is restored even if an asynchronous signal fires inside or
+    between swaps, then replays every deferred callback in arrival order while
+    preserving and re-raising the first exception.
     """
     deferred: list[tuple[int, object, object]] = []
     saved: dict[int, object] = {}
@@ -213,19 +229,29 @@ def _defer_signals():
         yield deferred
     finally:
         pending_exc: BaseException | None = None
-        for sig, orig in list(saved.items()):
-            for _ in range(8):
-                try:
+        remaining = list(saved.items())
+        attempts = 0
+        max_attempts = max(1, len(remaining)) * 8
+        while remaining and attempts < max_attempts:
+            attempts += 1
+            try:
+                while remaining:
+                    sig, orig = remaining[0]
                     signal.signal(sig, orig)
-                    break
-                except BaseException as exc:
-                    if pending_exc is None:
-                        pending_exc = exc
+                    remaining.pop(0)
+            except BaseException as exc:
+                if pending_exc is None:
+                    pending_exc = exc
+        for signum, frame, handler in list(deferred):
+            if not callable(handler):
+                continue
+            try:
+                handler(signum, frame)
+            except BaseException as exc:
+                if pending_exc is None:
+                    pending_exc = exc
         if pending_exc is not None:
             raise pending_exc
-        for signum, frame, handler in list(deferred):
-            if callable(handler):
-                handler(signum, frame)
 
 
 @contextlib.contextmanager
@@ -239,6 +265,7 @@ def hold(
     preflight_at_grant_only: bool = False,
     max_run: float | None = None,
     cancelled=None,
+    expected_exceptions: tuple[type[BaseException], ...] = (),
     exclusive: bool = False,
     gate: bool = False,
 ):
@@ -273,7 +300,8 @@ def hold(
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
         granted = False
-        body_interrupted = False
+        post_grant_exc: BaseException | None = None
+        lease_loss_raised = False
         try:
             with stderr_path.open('wb') as stderr_file, _defer_signals():
                 proc = subprocess.Popen(
@@ -293,56 +321,85 @@ def hold(
                         raise TimeoutError(f'timed out after {wait:.0f}s waiting for {",".join(ordered)}')
                     if ret == NESTED_EXIT:
                         raise ValueError(f'nested lock acquisition refused for {",".join(ordered)}')
-                    detail = stderr_path.read_text(errors='replace').strip()
-                    suffix = f': {detail[-300:]}' if detail else ''
+                    detail = _read_stderr_detail(stderr_path, limit=300)
+                    suffix = f': {detail}' if detail else ''
                     raise RuntimeError(f'peerswarm resource hold failed (exit {ret}){suffix}')
                 time.sleep(0.1)
 
             grant_data = json.loads(ready.read_text())
             granted = True
 
-            if preflight:
-                check_preflight(preflight, preflight_timeout)
-
-            if max_run is not None:
-                def _on_overrun():
-                    OVERRAN[0] = True
-                    os.kill(os.getpid(), signal.SIGTERM)
-
-                watchdog = threading.Timer(float(max_run), _on_overrun)
-                watchdog.daemon = True
-                watchdog.start()
-
-            prev_held = os.environ.get('CUTEAFD_HW_LOCKS_HELD')
-            prev_ps = os.environ.get('PEERSWARM_LOCKS_HELD')
-            merged = ','.join(canonical([*(prev_held.split(',') if prev_held else []), *ordered]))
-            os.environ['CUTEAFD_HW_LOCKS_HELD'] = merged
-            os.environ['PEERSWARM_LOCKS_HELD'] = merged
             try:
-                yield grant_data
-            except (KeyboardInterrupt, SystemExit):
-                body_interrupted = True
+                if preflight:
+                    check_preflight(preflight, preflight_timeout)
+
+                early_before_yield = proc.poll()
+                if early_before_yield is not None:
+                    if OVERRAN[0] or (cancelled is not None and cancelled()):
+                        raise Cancelled('cancelled while acquiring resource lease')
+                    detail = _read_stderr_detail(stderr_path)
+                    suffix = f': {detail}' if detail else ''
+                    lease_loss_raised = True
+                    raise RuntimeError(
+                        f'peerswarm resource hold for {",".join(ordered)} exited before yield '
+                        f'(exit {early_before_yield}){suffix}'
+                    )
+
+                if max_run is not None:
+                    def _on_overrun():
+                        OVERRAN[0] = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                    watchdog = threading.Timer(float(max_run), _on_overrun)
+                    watchdog.daemon = True
+                    watchdog.start()
+
+                prev_held = os.environ.get('CUTEAFD_HW_LOCKS_HELD')
+                prev_ps = os.environ.get('PEERSWARM_LOCKS_HELD')
+                merged = ','.join(canonical([*(prev_held.split(',') if prev_held else []), *ordered]))
+                os.environ['CUTEAFD_HW_LOCKS_HELD'] = merged
+                os.environ['PEERSWARM_LOCKS_HELD'] = merged
+                try:
+                    yield grant_data
+                finally:
+                    if prev_held is None:
+                        os.environ.pop('CUTEAFD_HW_LOCKS_HELD', None)
+                    else:
+                        os.environ['CUTEAFD_HW_LOCKS_HELD'] = prev_held
+                    if prev_ps is None:
+                        os.environ.pop('PEERSWARM_LOCKS_HELD', None)
+                    else:
+                        os.environ['PEERSWARM_LOCKS_HELD'] = prev_ps
+            except BaseException as exc:
+                post_grant_exc = exc
                 raise
-            finally:
-                if prev_held is None:
-                    os.environ.pop('CUTEAFD_HW_LOCKS_HELD', None)
-                else:
-                    os.environ['CUTEAFD_HW_LOCKS_HELD'] = prev_held
-                if prev_ps is None:
-                    os.environ.pop('PEERSWARM_LOCKS_HELD', None)
-                else:
-                    os.environ['PEERSWARM_LOCKS_HELD'] = prev_ps
         finally:
             if watchdog is not None:
                 watchdog.cancel()
             if proc is not None:
-                early_exit = proc.poll() if (granted and not OVERRAN[0] and not body_interrupted) else None
+                is_cancelled = False
+                if cancelled is not None:
+                    try:
+                        is_cancelled = bool(cancelled())
+                    except Exception:
+                        is_cancelled = False
+                expected_types = (KeyboardInterrupt, SystemExit, Cancelled, *expected_exceptions)
+                expected_shutdown = (
+                    OVERRAN[0]
+                    or is_cancelled
+                    or isinstance(post_grant_exc, expected_types)
+                )
+                early_exit = proc.poll() if (granted and not lease_loss_raised and not expected_shutdown) else None
+                _stop_proc(proc, timeout=15.0)
                 if early_exit is not None:
-                    detail = stderr_path.read_text(errors='replace').strip() if stderr_path.is_file() else ''
-                    suffix = f': {detail[-500:]}' if detail else ''
-                    sys.stderr.write(
+                    detail = _read_stderr_detail(stderr_path)
+                    suffix = f': {detail}' if detail else ''
+                    if post_grant_exc is None:
+                        raise RuntimeError(
+                            f'peerswarm resource hold for {",".join(ordered)} lost lease early '
+                            f'(exit {early_exit}){suffix}'
+                        )
+                    _warn_best_effort(
                         f'peerswarm_resource: hold helper for {",".join(ordered)} exited early '
                         f'(exit {early_exit}) while lease was held{suffix}\n'
                     )
-                    sys.stderr.flush()
-                _stop_proc(proc, timeout=15.0)

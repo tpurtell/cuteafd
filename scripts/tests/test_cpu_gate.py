@@ -1146,6 +1146,30 @@ def test_defer_signals_restores_all_handlers_on_install_and_restore_interrupt(mo
         assert sig_mod.getsignal(sig_mod.SIGTERM) is orig_term
         assert sig_mod.getsignal(sig_mod.SIGINT) is orig_int
         assert sig_mod.getsignal(sig_mod.SIGHUP) is orig_hup
+
+        # Case C: real signal fires BETWEEN swaps right after SIGTERM is restored, before SIGINT/SIGHUP.
+        between_fired = [False]
+
+        def raising_term(signum, frame):
+            between_fired[0] = True
+            raise KeyboardInterrupt('between-swaps')
+
+        real_signal(sig_mod.SIGTERM, raising_term)
+
+        def deliver_after_term_restore(signum, handler):
+            prev = real_signal(signum, handler)
+            if signum == sig_mod.SIGTERM and handler is raising_term and not between_fired[0]:
+                os.kill(os.getpid(), sig_mod.SIGTERM)
+            return prev
+
+        monkeypatch.setattr(gate.HWLOCK.signal, 'signal', deliver_after_term_restore)
+        with pytest.raises(KeyboardInterrupt, match='between-swaps'):
+            with gate.HWLOCK._defer_signals():
+                pass
+        assert between_fired[0]
+        assert sig_mod.getsignal(sig_mod.SIGTERM) is raising_term
+        assert sig_mod.getsignal(sig_mod.SIGINT) is orig_int
+        assert sig_mod.getsignal(sig_mod.SIGHUP) is orig_hup
     finally:
         real_signal(sig_mod.SIGTERM, prev_term)
         real_signal(sig_mod.SIGINT, prev_int)
@@ -1153,7 +1177,7 @@ def test_defer_signals_restores_all_handlers_on_install_and_restore_interrupt(mo
 
 
 def test_defer_signals_replays_all_in_order_and_on_popen_error(tmp_path, monkeypatch):
-    """Deferred signals replay in arrival order (even if earlier handlers return normally) and even if Popen raises."""
+    """Deferred signals replay in arrival order (even after a raising callback or restore error) and on Popen error."""
     import signal as sig_mod
 
     state_dir = tmp_path / 'ps-state'
@@ -1170,9 +1194,15 @@ def test_defer_signals_replays_all_in_order_and_on_popen_error(tmp_path, monkeyp
         events.append(signum)
         raise KeyboardInterrupt(f'signal {signum}')
 
+    def raising_int(signum, frame):
+        events.append(signum)
+        raise KeyboardInterrupt(f'signal {signum}')
+
     prev_hup = sig_mod.signal(sig_mod.SIGHUP, non_raising_hup)
     prev_term = sig_mod.signal(sig_mod.SIGTERM, raising_term)
+    prev_int = sig_mod.signal(sig_mod.SIGINT, raising_int)
     real_popen = gate.HWLOCK.subprocess.Popen
+    real_signal = sig_mod.signal
     try:
         # Case A: two signals arrive during spawn (non-raising SIGHUP then raising SIGTERM).
         spawned: list[subprocess.Popen] = []
@@ -1191,7 +1221,43 @@ def test_defer_signals_replays_all_in_order_and_on_popen_error(tmp_path, monkeyp
         assert events == [sig_mod.SIGHUP, sig_mod.SIGTERM]
         assert len(spawned) == 1 and spawned[0].poll() is not None
 
-        # Case B: Popen raises OSError after SIGHUP was queued; SIGHUP still replays and OSError propagates.
+        # Case B: raising handler FIRST (SIGINT) followed by non-raising SIGHUP — SIGHUP must still run,
+        # and the first exception (SIGINT) is preserved and re-raised.
+        events.clear()
+        spawned.clear()
+
+        def popen_raising_first(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            os.kill(os.getpid(), sig_mod.SIGINT)
+            os.kill(os.getpid(), sig_mod.SIGHUP)
+            return proc
+
+        monkeypatch.setattr(gate.HWLOCK.subprocess, 'Popen', popen_raising_first)
+        with pytest.raises(KeyboardInterrupt, match='signal 2'):
+            with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-raising-first'):
+                raise AssertionError('hold must unwind')
+        assert events == [sig_mod.SIGINT, sig_mod.SIGHUP]
+        assert len(spawned) == 1 and spawned[0].poll() is not None
+
+        # Case C: restoration exception still replays queued deferred callbacks and preserves first exception.
+        events.clear()
+        tripped = [False]
+
+        def fail_once_on_restore(signum, handler):
+            if signum == sig_mod.SIGINT and handler is raising_int and not tripped[0]:
+                tripped[0] = True
+                raise KeyboardInterrupt('restore-exc')
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(gate.HWLOCK.signal, 'signal', fail_once_on_restore)
+        with pytest.raises(KeyboardInterrupt, match='restore-exc'):
+            with gate.HWLOCK._defer_signals():
+                os.kill(os.getpid(), sig_mod.SIGHUP)
+        monkeypatch.setattr(gate.HWLOCK.signal, 'signal', real_signal)
+        assert events == [sig_mod.SIGHUP]
+
+        # Case D: Popen raises OSError after SIGHUP was queued; SIGHUP still replays and OSError propagates.
         events.clear()
 
         def popen_raises_after_hup(*args, **kwargs):
@@ -1205,23 +1271,32 @@ def test_defer_signals_replays_all_in_order_and_on_popen_error(tmp_path, monkeyp
         assert events == [sig_mod.SIGHUP]
         assert sig_mod.getsignal(sig_mod.SIGHUP) is non_raising_hup
         assert sig_mod.getsignal(sig_mod.SIGTERM) is raising_term
+        assert sig_mod.getsignal(sig_mod.SIGINT) is raising_int
     finally:
-        sig_mod.signal(sig_mod.SIGHUP, prev_hup)
-        sig_mod.signal(sig_mod.SIGTERM, prev_term)
+        real_signal(sig_mod.SIGHUP, prev_hup)
+        real_signal(sig_mod.SIGTERM, prev_term)
+        real_signal(sig_mod.SIGINT, prev_int)
 
 
-def test_hold_surfaces_stderr_when_helper_exits_early_post_grant(tmp_path, monkeypatch, capsys):
-    """Post-grant early exit of the hold helper surfaces hold.stderr without masking body exceptions."""
+def test_hold_fails_closed_on_lease_loss_and_respects_expected_shutdown(tmp_path, monkeypatch, capsys):
+    """Unexpected helper exit fails closed before or after yield without masking body errors or firing on expected shutdown."""
+    trigger = tmp_path / 'die-now'
+    pidfile = tmp_path / 'helper.pid'
     fake_bin = tmp_path / 'fake-peerswarm'
     fake_bin.write_text(
         '#!/usr/bin/env python3\n'
-        'import json, os, pathlib, sys\n'
+        'import json, os, pathlib, sys, time\n'
         'ready = pathlib.Path(sys.argv[sys.argv.index("--ready-file") + 1])\n'
+        f'trigger = pathlib.Path({str(trigger)!r})\n'
+        f'pidfile = pathlib.Path({str(pidfile)!r})\n'
+        'pidfile.write_text(str(os.getpid()))\n'
         'sys.stderr.write("lost lease diagnostic: parent fence expired\\n")\n'
         'sys.stderr.flush()\n'
         'tmp = ready.with_suffix(".tmp")\n'
         'tmp.write_text(json.dumps({"ticket_seq": 1, "pid": os.getpid(), "slots": {"cpu-gate": [0]}}))\n'
         'os.replace(tmp, ready)\n'
+        'while not trigger.exists():\n'
+        '    time.sleep(0.01)\n'
         'sys.exit(9)\n'
     )
     fake_bin.chmod(0o755)
@@ -1240,39 +1315,119 @@ def test_hold_surfaces_stderr_when_helper_exits_early_post_grant(tmp_path, monke
             time.sleep(0.01)
         raise AssertionError(f'fake helper pid {pid} did not exit within 5s')
 
-    # Case A: normal body exit still surfaces the early-exit stderr diagnostic.
-    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-normal') as grant:
-        wait_until_exited(grant['pid'])
-    err = capsys.readouterr().err
-    assert 'exited early (exit 9)' in err
-    assert 'lost lease diagnostic: parent fence expired' in err
+    # Case A: helper dies AFTER writing granted.json and BEFORE yield -> fails closed, body never runs.
+    trigger.write_text('die-before-yield')
+    body_ran = [False]
+    real_preflight = gate.HWLOCK.check_preflight
 
-    # Case B: body exception is never masked while early-exit stderr diagnostic is still surfaced.
+    def wait_in_preflight(command, timeout=300.0):
+        wait_until_exited(int(pidfile.read_text()))
+        return real_preflight(command, timeout)
+
+    monkeypatch.setattr(gate.HWLOCK, 'check_preflight', wait_in_preflight)
+    with pytest.raises(RuntimeError, match='exited before yield.*exit 9.*lost lease diagnostic'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-die-before-yield',
+                              preflight='true', preflight_at_grant_only=True):
+            body_ran[0] = True
+    monkeypatch.setattr(gate.HWLOCK, 'check_preflight', real_preflight)
+    assert not body_ran[0]
+    assert capsys.readouterr().err == ''
+
+    # Case B: helper dies DURING body and body returns normally -> fail closed with RuntimeError + hold.stderr.
+    trigger.unlink()
+    with pytest.raises(RuntimeError, match='lost lease early.*exit 9.*lost lease diagnostic'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-die-during-body') as grant:
+            trigger.write_text('die')
+            wait_until_exited(grant['pid'])
+
+    # Case C: body raises RuntimeError('body boom') -> never masked; stderr gets best-effort diagnostic,
+    # and a BrokenPipeError on stderr cannot mask the body exception either.
+    trigger.unlink()
     with pytest.raises(RuntimeError, match='body boom'):
-        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-exc') as grant:
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-body-exc') as grant:
+            trigger.write_text('die')
             wait_until_exited(grant['pid'])
             raise RuntimeError('body boom')
     err = capsys.readouterr().err
-    assert 'exited early (exit 9)' in err
-    assert 'lost lease diagnostic: parent fence expired' in err
+    assert 'exited early (exit 9)' in err and 'lost lease diagnostic' in err
 
-    # Case C: expected shutdown via max-run overrun, KeyboardInterrupt, or SystemExit emits no false warning.
-    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-overrun') as grant:
+    class BrokenStderr:
+        def write(self, _):
+            raise BrokenPipeError('closed pipe')
+        def flush(self):
+            raise BrokenPipeError('closed pipe')
+
+    trigger.unlink()
+    monkeypatch.setattr(gate.HWLOCK.sys, 'stderr', BrokenStderr())
+    with pytest.raises(RuntimeError, match='body boom'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-broken-stderr') as grant:
+            trigger.write_text('die')
+            wait_until_exited(grant['pid'])
+            raise RuntimeError('body boom')
+    monkeypatch.undo()
+    monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: str(fake_bin))
+
+    # Case D: expected shutdowns across preflight and body emit no false warning and do not raise RuntimeError.
+    trigger.unlink()
+    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-overrun') as grant:
+        trigger.write_text('die')
         wait_until_exited(grant['pid'])
         gate.HWLOCK.OVERRAN[0] = True
     assert capsys.readouterr().err == ''
     gate.HWLOCK.OVERRAN[0] = False
 
+    trigger.unlink()
     with pytest.raises(KeyboardInterrupt):
-        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-kbint') as grant:
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-kbint') as grant:
+            trigger.write_text('die')
             wait_until_exited(grant['pid'])
             raise KeyboardInterrupt('signal 15')
     assert capsys.readouterr().err == ''
 
+    trigger.unlink()
     with pytest.raises(SystemExit):
-        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-sysexit') as grant:
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-sysexit') as grant:
+            trigger.write_text('die')
             wait_until_exited(grant['pid'])
             raise SystemExit(143)
+    assert capsys.readouterr().err == ''
+
+    # Custom cancellation predicate (e.g. caller's own Interrupted exception or stop flag).
+    class CustomInterrupted(Exception):
+        pass
+
+    cancelled_flag = [False]
+    trigger.unlink()
+    with pytest.raises(CustomInterrupted):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-custom-cancel',
+                              cancelled=lambda: cancelled_flag[0]) as grant:
+            trigger.write_text('die')
+            wait_until_exited(grant['pid'])
+            cancelled_flag[0] = True
+            raise CustomInterrupted('signal 15')
+    assert capsys.readouterr().err == ''
+
+    trigger.unlink()
+    with pytest.raises(CustomInterrupted):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-expected-exc',
+                              expected_exceptions=(CustomInterrupted,)) as grant:
+            trigger.write_text('die')
+            wait_until_exited(grant['pid'])
+            raise CustomInterrupted('signal 15')
+    assert capsys.readouterr().err == ''
+
+    # Ctrl-C during at-grant preflight after grant also suppresses false early-exit warning.
+    trigger.write_text('die-during-preflight')
+
+    def kbint_in_preflight(command, timeout=300.0):
+        wait_until_exited(int(pidfile.read_text()))
+        raise KeyboardInterrupt('ctrl-c during preflight')
+
+    monkeypatch.setattr(gate.HWLOCK, 'check_preflight', kbint_in_preflight)
+    with pytest.raises(KeyboardInterrupt, match='ctrl-c during preflight'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-preflight-kbint',
+                              preflight='true', preflight_at_grant_only=True):
+            raise AssertionError('should not yield')
     assert capsys.readouterr().err == ''
 
 
