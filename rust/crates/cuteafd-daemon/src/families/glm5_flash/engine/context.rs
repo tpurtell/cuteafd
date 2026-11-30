@@ -738,16 +738,25 @@ mod tests {
         assert_eq!(r.pool_table, (0..9).collect::<Vec<_>>());
         assert_eq!(r.page_table, (0..36).collect::<Vec<_>>());
         let limit = context_commit_units(1200) as usize;
+        // Each GPU's blocks, written by hand: the unit, its place in this GPU's pool, its first row and how
+        // many rows, then its first pool and how many pools. `ids(9, 1)` puts unit `u` at place `u + 1`.
+        const BLOCKS: [&[[usize; 6]]; 2] = [
+            &[[2, 3, 0, 256, 0, 64], [4, 5, 0, 256, 0, 64]],
+            &[[1, 2, 44, 212, 11, 53], [3, 4, 0, 256, 0, 64], [5, 6, 0, 220, 0, 55]],
+        ];
         // Every NoPE record: FP8, BF16, i8 and i4.
         for record in [528, 1024, 544, 288] {
             let unit_record = UNIT_ROWS * record;
             let mut covered = vec![0u8; 1500];
             let mut pools = vec![0u8; 375];
+            let mut scales = vec![0u8; 375];
             for rank in 0..2 {
                 let (table, commits) = commit_tables(record, rank, 300, 1200, &seq, limit).unwrap();
                 assert_eq!(table.len(), 9 * limit);
                 for i in 0..commits[0] {
                     let (src, dst, bytes) = (table[i] as usize, table[limit + i] as usize, table[2 * limit + i] as usize);
+                    assert_eq!([src % record, dst % record, bytes % record], [0; 3],
+                        "record {record}, rank {rank}, block {i}: source, destination and length must be whole records");
                     let (unit, first) = (src / unit_record, src % unit_record / record);
                     assert_eq!(page_owner(unit), rank);
                     assert_eq!(dst, (seq[unit] >> 1) as usize * unit_record + first * record);
@@ -760,7 +769,29 @@ mod tests {
                     for pool in unit * 64 + first..unit * 64 + first + bytes / 128 { pools[pool] += 1; }
                     assert_eq!(table[6 * limit + i] as usize, unit * POOL_PAGE_BYTES + 64 * 128 + first * 4);
                 }
+                // Every source, destination and length, with each pool's scale as well as its key. A pool
+                // page is 8448 bytes: 64 keys of 128 bytes, then 64 four-byte scales.
+                let blocks = BLOCKS[rank];
+                assert_eq!(commits, [blocks.len(); 3], "record {record}, rank {rank}: record, key and scale blocks");
+                for (kind, (what, row_bytes, base, unit_bytes)) in [("record", record, 0, 256 * record),
+                    ("key", 128, 0, 8448), ("scale", 4, 8192, 8448)].into_iter().enumerate() {
+                    let lists = &table[3 * kind * limit..3 * (kind + 1) * limit];
+                    for (i, &[unit, place, first_row, rows, first_pool, pool_count]) in blocks.iter().enumerate() {
+                        let (first, count) = if what == "record" { (first_row, rows) } else { (first_pool, pool_count) };
+                        let expected = [unit * unit_bytes + base + first * row_bytes,
+                            place * unit_bytes + base + first * row_bytes, count * row_bytes];
+                        let found = [lists[i], lists[limit + i], lists[2 * limit + i]].map(|value| value as usize);
+                        assert_eq!(found, expected, "record {record}, rank {rank}, {what} block {i}: source, destination, length");
+                        if what == "scale" {
+                            for pool in unit * 64 + first..unit * 64 + first + found[2] / 4 { scales[pool] += 1; }
+                        }
+                    }
+                    for list in lists.chunks(limit) {
+                        assert!(list[blocks.len()..].iter().all(|&value| value == 0), "record {record}, rank {rank}: {what} padding");
+                    }
+                }
             }
+            assert!(scales[..75].iter().all(|&c| c == 0) && scales[75..].iter().all(|&c| c == 1), "record {record}: each scale once");
             assert!(covered[..300].iter().all(|&c| c == 0) && covered[300..].iter().all(|&c| c == 1));
             assert!(pools[..75].iter().all(|&c| c == 0) && pools[75..].iter().all(|&c| c == 1));
         }
