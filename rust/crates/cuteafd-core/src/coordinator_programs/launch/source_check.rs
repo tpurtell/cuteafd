@@ -1,5 +1,5 @@
 //! Production code may select a launch's record only through the entry points, and may select
-//! precision outside them only in the calls listed here.
+//! precision outside them, or make a raw manifest, only where listed here.
 //!
 //! The scan counts identifiers, not calls. A call, a function used as a value, a renamed import, a
 //! re-export and a use inside a macro all contain the function's name, so each one counts. It ignores
@@ -13,12 +13,17 @@ use std::path::{Path, PathBuf};
 
 const RECORD: [&str; 2] = ["select_mla_record_manifest", "with_mla_record"];
 const PRECISION: [&str; 2] = ["select_sparse_mla_manifest", "with_sparse_mla_precision"];
+/// Nothing calls these yet: planning and the daemon each get one call, listed when it is added.
+const RAW: [&str; 2] = ["from_manifest_bytes", "from_planner_manifest"];
 
 /// (file under `rust/crates`, enclosing function or "", name, count): the definitions and the entry points.
-const ENTRY_POINTS: [(&str, &str, &str, usize); 8] = [
+const ENTRY_POINTS: [(&str, &str, &str, usize); 11] = [
     ("cuteafd-core/src/attention.rs", "", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_mla_record_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_sparse_mla_manifest", 1),
+    ("cuteafd-core/src/coordinator_programs/launch.rs", "", "from_manifest_bytes", 1),
+    ("cuteafd-core/src/coordinator_programs/launch.rs", "", "from_planner_manifest", 1),
+    ("cuteafd-core/src/coordinator_programs/launch.rs", "from_manifest_bytes", "from_planner_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "launch_manifest", "select_mla_record_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "launch_manifest", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/mla_record.rs", "", "select_mla_record_manifest", 1),
@@ -255,7 +260,7 @@ fn scan(source: &str, mut test_file: bool) -> Result<Scan, String> {
                 } else if name == "mod" {
                     if let Some(name) = ident(tokens.get(at + 1)) { inline = Some((open.len(), name.to_owned())); }
                 }
-                if !in_test && (RECORD.contains(&name.as_str()) || PRECISION.contains(&name.as_str())) {
+                if !in_test && [RECORD, PRECISION, RAW].concat().contains(&name.as_str()) {
                     let around = open.iter().rev().find_map(|(_, function, _)| function.clone()).unwrap_or_default();
                     *out.found.entry((around, name.clone())).or_default() += 1;
                 }
