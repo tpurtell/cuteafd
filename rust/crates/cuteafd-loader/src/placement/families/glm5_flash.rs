@@ -638,7 +638,7 @@ pub(crate) mod tests {
     /// again on a clone. Every record, split and card has its own scratch, so any mix-up shows.
     #[test]
     fn a_selected_record_keeps_its_own_scratch_through_repeated_card_selection() {
-        use cuteafd_core::coordinator_programs::{mla_record::select_mla_record_manifest, select_card_plans,
+        use cuteafd_core::coordinator_programs::{launch::{launch_manifest, LaunchPrograms, RawManifest}, select_card_plans,
             select_core_view_plans, AttentionReductionPlan};
         use cuteafd_core::MlaKvLayout::{self, Bf16, Fp8, I4, I8};
         use serde_json::json;
@@ -677,9 +677,11 @@ pub(crate) mod tests {
                 "card_plans": cards, "scratch_bytes_at_capacity": {"scratch": 1}}));
         }
         let raw = json!({"programs": programs});
+        let choose = |manifest: &serde_json::Value, record| launch_manifest(
+            &RawManifest::from_manifest_bytes(&serde_json::to_vec(manifest).unwrap()).unwrap(),
+            LaunchPrograms { family: "glm5_flash", record, precision: cuteafd_core::attention::AttentionPrecision::Fp8 });
         for (index, record) in records.into_iter().enumerate() {
-            let mut selected = raw.clone();
-            select_mla_record_manifest(&mut selected, "glm5_flash", record).unwrap();
+            let selected = choose(&raw, record).unwrap().manifest().clone();
             for lead in [170u32, 188] {
                 // As plan/layout/glm5_flash.rs does, on its own copy.
                 let mut planned = selected.clone();
@@ -722,7 +724,7 @@ pub(crate) mod tests {
                 let missing = format!("glmf_sparse_mla_partial_h32_s9{}_m64", MlaKvLayout::fp8_base_program_suffix(record, false));
                 let mut broken = raw.clone();
                 broken["programs"].as_array_mut().unwrap().retain(|p| p["name"] != missing.as_str());
-                let error = select_mla_record_manifest(&mut broken, "glm5_flash", record).unwrap_err();
+                let error = choose(&broken, record).unwrap_err();
                 assert!(error.to_string().contains(&missing), "{error}");
             }
         }

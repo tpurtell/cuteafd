@@ -161,3 +161,21 @@ fn a_failed_step_leaves_nothing_usable_and_its_source_unchanged() {
     assert_eq!((selected.raw(), shared.sha256()), (&manifest, hash.as_str()));
     assert!(selected.for_card(188).is_ok());
 }
+
+/// Only private fields can disagree like this. The real launches each keep their own selection.
+#[test]
+fn a_launch_refuses_a_saved_selection_for_another_record() {
+    let raw = raw(&manifest());
+    let attached = ["glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16", "glmf_sparse_mla_decode_kvi8_m64"].into();
+    let mut fp8 = launch_manifest(&raw, FLASH).unwrap();
+    let mut i8 = launch_manifest(&raw, LaunchPrograms { record: I8, ..FLASH }).unwrap();
+    assert_eq!(fp8.selection(&attached), Ok(None));
+    let selection = i8.selection(&attached).unwrap().unwrap();
+    assert_eq!(selection.rename().iter().collect::<Vec<_>>(),
+        [(&"glmf_sparse_mla_decode_kvi8_m64".to_string(), &"glmf_sparse_mla_decode_m64".to_string())]);
+    assert_eq!(selection.remove().iter().collect::<Vec<_>>(), ["glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16"]);
+    std::mem::swap(&mut fp8.selection, &mut i8.selection);
+    for (selected, record) in [(&fp8, Fp8), (&i8, I8)] {
+        assert_eq!(selected.selection(&attached).unwrap_err(), MlaRecordError::SelectionMismatch(record));
+    }
+}

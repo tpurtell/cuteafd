@@ -41,7 +41,7 @@
 //! **Limit:** the types can't tell whether a constructor's input was edited first. Both refuse
 //! what a record selection leaves behind, but precision and card selection leave nothing to
 //! recognise. `source_check` therefore lists every production use of each constructor.
-use super::mla_record::{select_mla_record_manifest, MlaRecordError, EXPORT_NAME, SELECTED};
+use super::mla_record::{check_selection, select_mla_record_manifest, MlaRecordError, MlaRecordSelection, EXPORT_NAME, SELECTED};
 use super::{select_card_plans, select_core_view_plans, AttentionReductionPlan, AttentionScratchError, CardPlanError};
 use crate::attention::{select_sparse_mla_manifest, AttentionPrecision};
 use crate::MlaKvLayout;
@@ -122,6 +122,7 @@ impl RawManifest {
 pub struct SelectedManifest {
     raw: Arc<Value>,
     manifest: Value,
+    selection: Option<MlaRecordSelection>,
     family: String,
     record: MlaKvLayout,
     precision: AttentionPrecision,
@@ -130,9 +131,9 @@ pub struct SelectedManifest {
 /// Selects `launch`'s programs on a new copy of `raw`; `raw` never changes.
 pub fn launch_manifest(raw: &RawManifest, launch: LaunchPrograms<'_>) -> Result<SelectedManifest, LaunchProgramsError> {
     let mut manifest = Value::clone(&raw.manifest);
-    select_mla_record_manifest(&mut manifest, launch.family, launch.record)?;
+    let selection = select_mla_record_manifest(&mut manifest, launch.family, launch.record)?;
     if launch.record == MlaKvLayout::Fp8 { select_sparse_mla_manifest(&mut manifest, launch.precision); }
-    Ok(SelectedManifest { raw: raw.manifest.clone(), manifest, family: launch.family.to_owned(),
+    Ok(SelectedManifest { raw: raw.manifest.clone(), manifest, selection, family: launch.family.to_owned(),
         record: launch.record, precision: launch.precision })
 }
 
@@ -141,6 +142,13 @@ impl SelectedManifest {
 
     /// The manifest this was selected from, unchanged.
     pub fn raw(&self) -> &Value { &self.raw }
+
+    /// What the loaded programs must do for this launch's record: its one selection, checked
+    /// against their `attached` names first. `None` for FP8, which doesn't read them.
+    pub fn selection(&self, attached: &BTreeSet<&str>) -> Result<Option<&MlaRecordSelection>, MlaRecordError> {
+        check_selection(self.selection.as_ref(), self.record, attached)?;
+        Ok(self.selection.as_ref())
+    }
 
     pub fn launch(&self) -> LaunchPrograms<'_> {
         LaunchPrograms { family: &self.family, record: self.record, precision: self.precision }
