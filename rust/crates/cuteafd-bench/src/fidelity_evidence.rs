@@ -889,6 +889,22 @@ mod tests {
         says("empty cache", &error("empty cache", load_sealed(&run(), Some(empty.path()))), "is not in");
     }
 
+    /// `compare_paired` can't catch this, because both arms lack the same row. Only the sealed dataset can:
+    /// the missing-row error refuses it first, and the row count would refuse it too.
+    #[test]
+    fn a_row_missing_from_both_arms_is_refused() {
+        let (mut a, mut b) = (run(), run());
+        for r in [&mut a, &mut b] {
+            let row = r.score.records.pop().unwrap();
+            assert_eq!((row.window.as_str(), row.position), ("c01", 1));
+            r.score.positions -= 1;
+        }
+        assert!(compare_pair(&a, &b).expect("compare_paired must accept this pair").pass);
+        let case = "source, the same row missing from both arms";
+        let message = error(case, check_source(&a, &b, &sealed()));
+        assert_eq!(message, "candidate: missing sealed dataset row (\"c01\", 1)", "{case}: wrong message");
+    }
+
     #[test]
     fn a_clean_pair_passes_and_is_deterministic() {
         let e = evidence(&run(), &run()).unwrap();
