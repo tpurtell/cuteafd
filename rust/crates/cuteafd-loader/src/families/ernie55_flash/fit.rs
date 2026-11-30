@@ -115,12 +115,14 @@ fn resident_bytes(checkpoint: &Checkpoint, name: &str, bytes: u64) -> Result<u64
     Ok((n * k + 4 * n.div_ceil(128) * k.div_ceil(128)) as u64)
 }
 
-/// One coordinator GPU's resident non-expert weights by category.
+/// One coordinator GPU's resident non-expert weights and MLA layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoordinatorWeights {
     pub embedding: u64,
     pub target: u64,
     pub drafter: u64,
+    /// Header-derived projected KV-A row stride for this rank.
+    pub mla_stride: usize,
 }
 
 /// One non-expert tensor's resident bytes on each of `gpus` coordinator GPUs in
@@ -151,6 +153,12 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
         // Embedding is a view of this backing, not a second device allocation.
         slot.embedding = plan.tensors.get("model.embed_tokens.weight").map_or(0, |t| t.bytes() as u64);
         slot.target = plan.arena.bytes() as u64 - slot.embedding;
+        let mut strides = plan.linears.iter()
+            .filter(|(name, _)| name.ends_with(".self_attn.kv_a_proj_with_mqa"))
+            .map(|(_, l)| l.shape[0]);
+        slot.mla_stride = strides.next().context("ERNIE target rank lacks MLA KV-A")?;
+        ensure!(matches!(slot.mla_stride,576|640) && strides.all(|stride| stride == slot.mla_stride),
+            "ERNIE target rank has inconsistent native KV-A stride");
     }
     if drafter {
         for tensor in &checkpoint.tensors {
@@ -238,6 +246,10 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             experts.draft.values().map(|l| l.rank_bytes(intermediate / 2, intermediate)).sum::<Result<u64>>()?
         };
         let vocab_share = cfg.vocab.div_ceil(gpus) as u64;
+        let context = usize::try_from(if request.pool.context.required() == 0 {
+            request.pool.context.maximum
+        } else { request.pool.context.required() })?;
+        let mla_unit = super::execution::mla_unit_layout(request.stage_rows, context, w.mla_stride)?;
         let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
             1, SLOT_CAPACITY as usize, request.prefix_mark_slots, request.formats)?;
         let mut items = vec![
@@ -251,6 +263,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
             Item::new(Category::Kv, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
             Item::new(Category::Runtime, "CUDA context + cuBLAS", "", arch.context_bytes + arch.cublas_bytes, Basis::Calibrated),
+            Item::new(Category::Workspace, "MLA-DSA section workspace", "E3 fixed-stride selector + projections + metadata", mla_unit.bytes() as u64, Basis::Exact),
+            Item::new(Category::Workspace, "target phase tables", "plain MLA + target YaRN", super::execution::target_phase_bytes(context) as u64, Basis::Exact),
             Item::new(Category::Workspace, "F32 head logits", "f32", u64::from(request.decode_rows) * vocab_share * 4, Basis::Formula),
             Item::new(Category::Workspace, "prefill activations (estimate)", "", request.prefill_rows * PREFILL_ROW_BYTES / gpus as u64, Basis::Estimated),
             Item::new(Category::Runtime, "decode graphs (estimate)", "", DECODE_GRAPH_BYTES, Basis::Estimated)

@@ -91,7 +91,7 @@ mod tests {
 
 /// One ordinary target unit's rowwise workspaces. Rank-local, and distinct
 /// from the static weight arena, projection route scratch, cache, global
-/// phase table, and expert-transport owners. DSA scratch is not claimed here.
+/// phase table, and expert-transport owners. MLA section scratch is charged separately by mla_unit_layout.
 pub fn ordinary_unit_layout(rows: usize, ranks: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
     ensure!((1..=4096).contains(&rows) && matches!(ranks,1|2), "ERNIE ordinary unit geometry");
     let bf = |width:usize| rows*width*2;
@@ -130,6 +130,65 @@ fn ordinary_unit_views_match_target_geometry() -> Result<()> {
             assert_eq!(plan.view("partial").unwrap().bytes(),rows*4096*if ranks==1 {2}else{4});
             assert_eq!(plan.payload_bytes()+plan.padding_bytes(),plan.bytes());
         }
+    }
+    Ok(())
+}
+
+/// E3 selector scratch, in ABI order. All six disjoint planes have fixed
+/// row stride, independent of context or the live scan width.
+pub const SELECTOR_SCRATCH: [(&str, usize); 6] = [
+    ("logits", 2048 * 4), ("prefix", 4), ("values", 2048 * 4),
+    ("indices", 2048 * 4), ("values_alt", 2048 * 4), ("indices_alt", 2048 * 4),
+];
+
+/// One serialized attention section per coordinator rank (MLA intermediates
+/// and ordinary metadata for both attention kinds). The stage chain must
+/// order every reader before reusing it across units. Positions/page metadata
+/// use the same logical prefix pages as HCA, with a distinct producer slot.
+pub fn mla_unit_layout(rows: usize, context: usize, kv_a_stride: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context) && matches!(kv_a_stride,576|640), "ERNIE MLA unit geometry");
+    let bf = |width: usize| rows * width * 2;
+    let fp = |width: usize| rows * width * 4;
+    let planes = [
+        ("q_a", bf(1024)), ("kv_a", bf(kv_a_stride)), ("q_c", bf(1024)),
+        ("q_b", bf(64*256)), ("query", bf(64*576)),
+        ("iq", bf(64*128)), ("ik", bf(128)), ("iw", bf(64)),
+        ("index_query", bf(64*128)), ("index_weights", fp(64)),
+        ("selected", fp(2176)), ("lengths", fp(1)),
+        ("latent", bf(64*512)), ("lse", fp(64)), ("uv", bf(64*256)),
+        ("vha", fp(16*256)), ("mixed", bf(64*256)),
+        ("gate_logits", bf(64*256)), ("gated", bf(64*256)),
+        ("positions", fp(1)), ("slots", fp(1)), ("sequence_ids", fp(1)),
+        ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
+        ("pages", rows.min(kv::SLOT_CAPACITY as usize) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
+    ];
+    crate::serving_capacity::WeightArenaLayout::new("ernie55_flash.mla_unit",
+        planes.into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows))).map(|(n,b)| (n.into(), b)))
+}
+
+pub fn target_phase_bytes(context: usize) -> usize { 2 * context * 64 * 4 }
+
+#[test]
+fn mla_unit_has_fixed_selector_scratch() -> Result<()> {
+    for (rows, context) in [(1,4096), (64,8192)] {
+        let layout = mla_unit_layout(rows, context, 640)?;
+        let wider = mla_unit_layout(rows, context*2, 640)?;
+        let original = mla_unit_layout(rows, context, 576)?;
+        assert_eq!(original.view("kv_a").unwrap().bytes(), rows * 576 * 2);
+        let mut total = 0;
+        let mut end = 0;
+        for (name, per_row) in SELECTOR_SCRATCH {
+            let view = layout.view(name).unwrap();
+            assert_eq!(view.bytes(), rows * per_row);
+            assert_eq!(wider.view(name).unwrap().bytes(), view.bytes());
+            assert!(view.offset() >= end);
+            end = view.offset() + view.bytes();
+            total += view.bytes();
+        }
+        assert_eq!(total, rows * 40964);
+        assert_eq!(target_phase_bytes(context), context * 64 * 4 * 2);
+        assert_eq!(layout.view("kv_a").unwrap().bytes(), rows * 640 * 2);
+        assert_eq!(layout.view("selected").unwrap().bytes(), rows * 2176 * 4);
     }
     Ok(())
 }
