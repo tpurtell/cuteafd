@@ -20,10 +20,12 @@ from fidelity_windows import (
     LONGCTX_SCORED_ROWS,
     LONGCTX_WINDOWS,
     canonical,
+    is_constructed_fixture_flag,
     validate_longctx_prefix_qualification,
     validate_public_metadata,
     validate_public_text,
     validate_set,
+    validate_snapshot_binding,
     validate_text_source,
 )
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
@@ -54,6 +56,23 @@ def contained(root, relative):
     if not result.resolve().is_relative_to(root.resolve()) or result.is_symlink():
         raise ValueError('input escapes sealed root')
     return result
+
+
+def expected_source_pins(meta):
+    """Load the identity provider recorded by the sealed golden, never a family alias."""
+    import importlib
+    provider = meta.get('source_identity_provider')
+    if provider is None:
+        return None
+    if not isinstance(provider, str) or not re.fullmatch(r'families(?:\.[A-Za-z_]\w*)+', provider):
+        raise ValueError('invalid reference source identity provider')
+    module = importlib.import_module(provider)
+    identity = getattr(module, 'expected_source_identity', None)
+    if identity is None:
+        return None
+    runtime = {key: value for key, value in meta['source_pin'].items()
+               if key.endswith('_source_sha256')}
+    return identity(runtime)
 
 
 def validate_source_pins(pins, expected=None):
@@ -196,10 +215,12 @@ def longctx_prefix_note(proof):
     b1 = proof['bands']['16-24K']
     b2 = proof['bands']['24-32K']
     lb = proof['longest_boundary']
-    return (f'Long-context prefix/2 probes (16-24K: {b1["lengths"][0]}/{b1["lengths"][1]} at '
-            f'proof_score_from={b1["proof_score_from"]}; 24-32K: {b2["lengths"][0]}/{b2["lengths"][1]} at '
-            f'proof_score_from={b2["proof_score_from"]}; longest boundary {lb["length"]}) have 512 finite, '
-            'bit-identical common F32 rows and zero argmax disagreements.\n')
+    return (f'Long-context prefix/2 short/extended band checks (starting 64 tokens before each canonical scored suffix; '
+            f'16-24K: {b1["lengths"][0]}/{b1["lengths"][1]} at proof_score_from={b1["proof_score_from"]}; '
+            f'24-32K: {b2["lengths"][0]}/{b2["lengths"][1]} at proof_score_from={b2["proof_score_from"]}) '
+            'each have 512 finite, bit-identical common F32 rows and zero argmax disagreements.\n'
+            f'Longest-boundary check (single canonical length {lb["length"]} at canonical_score_from={lb["canonical_score_from"]}) '
+            'has 512 finite, bit-exact F32 rows and zero argmax disagreements.\n')
 
 
 def require_explicit_tripwires(expect):
@@ -480,26 +501,32 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
     validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     is_longctx = profile == LONGCTX_PROFILE
-    panel_constructed = panel.get('non_quality_constructed_fixture')
-    meta_constructed = meta.get('non_quality_constructed_fixture')
-    val_constructed = validation.get('non_quality_constructed_fixture')
-    if any(flag not in (None, True) for flag in (panel_constructed, meta_constructed, val_constructed)):
-        raise ValueError('non_quality_constructed_fixture must be literal true when present')
-    is_constructed = bool(panel_constructed or meta_constructed or val_constructed)
+    panel_constructed = is_constructed_fixture_flag(panel, 'panel')
+    meta_constructed = is_constructed_fixture_flag(meta, 'golden meta')
+    val_constructed = is_constructed_fixture_flag(validation, 'reference validation')
+    proof_obj = meta.get('prefix_qualification')
+    proof_constructed = (
+        is_constructed_fixture_flag(proof_obj, 'prefix_qualification')
+        if isinstance(proof_obj, dict) else False
+    )
+    is_constructed = panel_constructed or meta_constructed or val_constructed or proof_constructed
     if is_longctx:
         if panel.get('profile') != LONGCTX_PROFILE:
             raise ValueError('longctx-v1 packaging requires a panel with profile="longctx-v1"')
         if is_constructed:
             if not allow_constructed_fixture:
                 raise ValueError('non_quality_constructed_fixture is refused in real packaging paths')
-            if panel_constructed is not True or meta_constructed is not True:
-                raise ValueError('constructed fixture requires non_quality_constructed_fixture=true in both panel and meta')
+            if not (panel_constructed and meta_constructed and val_constructed and proof_constructed):
+                raise ValueError('constructed fixture requires non_quality_constructed_fixture=true in panel, meta, validation, and prefix_qualification')
         validate_set(panel, allow_constructed_fixture=allow_constructed_fixture)
     else:
         if panel.get('profile') is not None:
             raise ValueError('standard packaging refuses non-standard panel profile')
         if is_constructed:
             raise ValueError('non_quality_constructed_fixture is refused in standard packaging')
+    if meta.get('family') != panel['family'] or meta.get('checkpoint') != panel['checkpoint']:
+        raise ValueError('golden meta family/checkpoint differs from panel')
+    validate_snapshot_binding(panel, meta['snapshot_identity'])
     validate_text_source(panel)
     text_description = text_source_note(panel, text_source_description)
     rows = read('full/rows.json')
@@ -530,6 +557,24 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         )
         if proof['vocab'] != rows['vocab']:
             raise ValueError('prefix/2 vocab mismatches oracle rows vocab')
+        if not is_constructed:
+            proof_sha = hashlib.sha256(canonical(proof)).hexdigest()
+            if (validation.get('schema') != 'cuteafd.fidelity.reference-validation/2'
+                    or validation.get('profile') != LONGCTX_PROFILE
+                    or validation.get('prefix2_raw_verified') is not True
+                    or validation.get('prefix2_proof_sha256') != proof_sha):
+                raise ValueError('real longctx-v1 packaging requires raw-verified reference-validation/2 prefix/2 proof')
+            sealed_bin_hashes = {
+                entry['sha256'] for path_key, entry in inventory.items()
+                if path_key.endswith('.bin')
+            }
+            required_logit_hashes = (
+                list(proof['bands']['16-24K']['logits_sha256'])
+                + list(proof['bands']['24-32K']['logits_sha256'])
+                + [proof['longest_boundary']['logits_sha256']]
+            )
+            if not all(h in sealed_bin_hashes for h in required_logit_hashes):
+                raise ValueError('real longctx-v1 packaging requires all raw prefix/2 logits.bin files in golden-seal.json')
     else:
         if (not isinstance(proof, dict)
                 or proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
@@ -549,39 +594,15 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             or tokenizer_pin.get('tokenizer_files') != meta['snapshot_identity'].get('tokenizer_files')):
         raise ValueError('reference tokenizer differs')
     for window in panel['windows']:
-        if window.get('media') or len(window['tokens']) - window['score_from'] != 512:
+        if window.get('media', []) != [] or len(window['tokens']) - window['score_from'] != 512:
             raise ValueError('only the sealed text panel is supported')
         text = (tokenizer.decode(window['tokens']) if tokenizer_pin.get('tokenizer_kind') else
                 tokenizer.decode(window['tokens'], skip_special_tokens=False))
         validate_public_text(text, scored_text=True)
+    # Validate all provenance, platform, role metrics, policy floors, and full-row
+    # checksums BEFORE creating out/ so any failure leaves --out untouched.
     precision, arithmetic, runtime_source = root_description(meta, panel)
     public = public_panel(panel)
-    destination = out / config
-    destination.mkdir(parents=True)
-    (destination / 'windows.json').write_bytes(canonical(public) + b'\n')
-    shutil.copyfile(license_path, destination / 'LICENSE')
-    entries = {e['id']: e for e in rows['windows']}
-    sealed_rows = {e['path']: e for e in full_seal['files']}
-    if set(entries) != {w['id'] for w in panel['windows']} or len(entries) != len(panel['windows']):
-        raise ValueError('oracle coverage differs')
-    files = []
-    for window in panel['windows']:
-        wid = window['id']
-        if not wid or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_-' for c in wid):
-            raise ValueError('unsafe window id')
-        entry = entries[wid]
-        path = contained(source / 'full', entry['path'])
-        if (entry['positions'] != list(range(window['score_from'], len(window['tokens'])))
-                or entry['shape'] != [512, rows['vocab']] or path.stat().st_size != 512 * rows['vocab'] * 2
-                or digest(path) != entry['sha256'] or entry['sha256'] != sealed_rows[entry['path']]['sha256']):
-            raise ValueError('full oracle checksum or geometry differs')
-        full = np.memmap(path, dtype='<f2', mode='r', shape=(512, rows['vocab']))
-        tensors = compact_tensors(full, window)
-        target = destination / f'{wid}.safetensors'
-        save_file(tensors, str(target))
-        files.append(dict(window=wid, path=target.name, bytes=target.stat().st_size,
-                          sha256=digest(target), shape=[512, 1024], source_full_sha256=entry['sha256']))
-        print(f'packaged {config}/{wid}', flush=True)
     provenance = reference_provenance(meta, panel)
     if digest(source / 'platform.json') != inventory['platform.json']['sha256']:
         raise ValueError('sealed runtime provenance differs')
@@ -610,9 +631,38 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     if is_longctx:
         require_explicit_tripwires(expect)
     provider_provenance = load_text_source_provenance(text_source_provenance) if text_source_provenance else None
+    entries = {e['id']: e for e in rows['windows']}
+    sealed_rows = {e['path']: e for e in full_seal['files']}
+    if set(entries) != {w['id'] for w in panel['windows']} or len(entries) != len(panel['windows']):
+        raise ValueError('oracle coverage differs')
+    verified_windows = []
+    for window in panel['windows']:
+        wid = window['id']
+        if not wid or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_-' for c in wid):
+            raise ValueError('unsafe window id')
+        entry = entries[wid]
+        path = contained(source / 'full', entry['path'])
+        if (entry['positions'] != list(range(window['score_from'], len(window['tokens'])))
+                or entry['shape'] != [512, rows['vocab']] or path.stat().st_size != 512 * rows['vocab'] * 2
+                or digest(path) != entry['sha256'] or entry['sha256'] != sealed_rows[entry['path']]['sha256']):
+            raise ValueError('full oracle checksum or geometry differs')
+        verified_windows.append((window, wid, entry, path))
+    destination = out / config
+    destination.mkdir(parents=True)
+    (destination / 'windows.json').write_bytes(canonical(public) + b'\n')
+    shutil.copyfile(license_path, destination / 'LICENSE')
+    files = []
+    for window, wid, entry, path in verified_windows:
+        full = np.memmap(path, dtype='<f2', mode='r', shape=(512, rows['vocab']))
+        tensors = compact_tensors(full, window)
+        target = destination / f'{wid}.safetensors'
+        save_file(tensors, str(target))
+        files.append(dict(window=wid, path=target.name, bytes=target.stat().st_size,
+                          sha256=digest(target), shape=[512, 1024], source_full_sha256=entry['sha256']))
+        print(f'packaged {config}/{wid}', flush=True)
     if is_longctx:
         qualification = dict(schema='cuteafd.fidelity.qualification/2', profile=LONGCTX_PROFILE,
-                             kind='reference', qualifies=True,
+                             kind='reference', qualifies=not is_constructed,
                              **role_metrics,
                              engine_parity=False,
                              qualification_scope='longctx-v1 (16K-32K only): reference logits, storage and prefix/2 invariance',
@@ -643,7 +693,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     files=files, licence_files=[dict(path='LICENSE', sha256=digest(destination / 'LICENSE'))],
                     packaging_source_commit=subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip(),
                     packaging_source_sha256=digest(Path(__file__)),
-                    publication_status='REFERENCE',
+                    publication_status='CONSTRUCTED_MOCK_ONLY' if (is_longctx and is_constructed) else 'REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
     if is_longctx and is_constructed:
         manifest['non_quality_constructed_fixture'] = True
@@ -715,10 +765,22 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             'Reference data is MIT licensed; the official checkpoint remains subject to its own upstream license.\n')
     validate_public_text(card, scored_text=True)
     (destination / 'README.md').write_text(card)
+    if is_longctx and is_constructed:
+        # Constructed mock fixtures are NEVER publishable index entries; emit a
+        # non-qualifying receipt instead of config-entry.json.
+        receipt = dict(
+            name=config,
+            path=f'{config}/manifest.json',
+            sha256=digest(destination / 'manifest.json'),
+            non_quality_constructed_fixture=True,
+            qualifies=False,
+            publishable=False,
+            publication_status='CONSTRUCTED_MOCK_ONLY',
+        )
+        (out / 'mock-fixture-receipt.json').write_bytes(canonical(receipt) + b'\n')
+        return receipt
     # This is an index entry, not a replacement for the shared live configs.json.
     index = dict(name=config, path=f'{config}/manifest.json', sha256=digest(destination / 'manifest.json'))
-    if is_longctx and is_constructed:
-        index['non_quality_constructed_fixture'] = True
     (out / 'config-entry.json').write_bytes(canonical(index) + b'\n')
     return index
 
@@ -736,8 +798,13 @@ def main():
     parser.add_argument('--allow-constructed-fixture-for-mock-test', action='store_true',
                         help='mock-test only: admit non_quality_constructed_fixture=true inputs for longctx-v1')
     args = parser.parse_args()
+    expected = None
+    meta_path = args.source / 'golden/meta.json'
+    if meta_path.is_file():
+        expected = expected_source_pins(json.loads(meta_path.read_bytes()))
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
-                             args.identity_proof, text_source_description=args.text_source_description,
+                             args.identity_proof, expected_source_pins=expected,
+                             text_source_description=args.text_source_description,
                              text_source_provenance=args.text_source_provenance,
                              profile=args.profile,
                              allow_constructed_fixture=args.allow_constructed_fixture_for_mock_test), indent=2))

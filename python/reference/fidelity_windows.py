@@ -386,6 +386,38 @@ def _is_sha256_hex(value) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+def is_constructed_fixture_flag(doc: dict, label: str = "document") -> bool:
+    """Return True iff `non_quality_constructed_fixture` is present and literal True.
+
+    Rejects key presence with any other value (including None/null, False, 1, 1.0, or strings).
+    """
+    if "non_quality_constructed_fixture" not in doc:
+        return False
+    val = doc["non_quality_constructed_fixture"]
+    if val is not True:
+        raise ValueError(f"{label} non_quality_constructed_fixture must be literal true when present")
+    return True
+
+
+def validate_snapshot_binding(manifest: dict, identity: dict) -> None:
+    """Verify golden snapshot_identity matches the panel's pinned reference_snapshot."""
+    if not isinstance(identity, dict) or not identity.get("snapshot_revision"):
+        raise ValueError("reference prefix/2 qualification lacks snapshot identity")
+    pinned = manifest.get("reference_snapshot")
+    if pinned is None:
+        arm = manifest.get("generation_arm", {})
+        pinned = {
+            k: arm[k]
+            for k in ("checkpoint", "snapshot_revision", "config_sha256", "tokenizer_sha256")
+            if k in arm
+        }
+    if not isinstance(pinned, dict) or not pinned.get("snapshot_revision"):
+        raise ValueError("longctx-v1 panel lacks pinned reference_snapshot identity")
+    for key, expected in pinned.items():
+        if identity.get(key) != expected:
+            raise ValueError(f"golden snapshot_identity.{key} differs from panel pinned snapshot")
+
+
 def longctx_bucket(position: int) -> str:
     if type(position) is not int:
         raise ValueError("longctx-v1 score_from must be an integer")
@@ -401,12 +433,8 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
         raise ValueError("unsupported longctx-v1 fidelity set schema or profile")
     if manifest.get("set_sha256") != set_hash(manifest):
         raise ValueError("fidelity set hash mismatch")
-    constructed = manifest.get("non_quality_constructed_fixture")
-    if constructed is not None:
-        if constructed is not True:
-            raise ValueError("non_quality_constructed_fixture must be literal true when present")
-        if not allow_constructed_fixture:
-            raise ValueError("non_quality_constructed_fixture is refused outside explicit mock-test mode")
+    if is_constructed_fixture_flag(manifest, "longctx-v1 manifest") and not allow_constructed_fixture:
+        raise ValueError("non_quality_constructed_fixture is refused outside explicit mock-test mode")
     if manifest.get("quick_windows") != []:
         raise ValueError("longctx-v1 sets must have empty quick_windows")
     windows = manifest.get("windows")
@@ -430,7 +458,7 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
         if name in seen_ids:
             raise ValueError("duplicate window id")
         seen_ids.add(name)
-        if w.get("media"):
+        if w.get("media", []) != []:
             raise ValueError("longctx-v1 is text-only and forbids media spans")
         block = w.get("block")
         if block == "C" or block not in LONGCTX_DOMAINS:
@@ -444,10 +472,10 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
             raise ValueError("longctx-v1 score_from outside 16384..=32256")
         if len(tokens) != start + LONGCTX_SCORED_ROWS or len(tokens) > LONGCTX_MAX_TOKENS:
             raise ValueError("longctx-v1 requires len(tokens) == score_from + 512 <= 32768")
-        if "prompt_len" in w and w["prompt_len"] != start:
-            raise ValueError("longctx-v1 requires score_from == prompt_len")
-        if "generation_limit" in w and w["generation_limit"] != LONGCTX_SCORED_ROWS:
-            raise ValueError("longctx-v1 requires generation_limit == 512")
+        if "prompt_len" in w and (type(w["prompt_len"]) is not int or w["prompt_len"] != start):
+            raise ValueError("longctx-v1 requires integer score_from == prompt_len")
+        if "generation_limit" in w and (type(w["generation_limit"]) is not int or w["generation_limit"] != LONGCTX_SCORED_ROWS):
+            raise ValueError("longctx-v1 requires integer generation_limit == 512")
         if any(type(t) is not int or not 0 <= t <= 2147483647 for t in tokens):
             raise ValueError("token ids must be nonnegative i32")
         if len(roles) != len(tokens):
@@ -764,9 +792,9 @@ def validate_longctx_prefix_probe(
         raise ValueError("longctx-v1 prefix probe must declare profile=longctx-v1 and proof_only=true")
     if probe_panel.get("set_sha256") != set_hash(probe_panel):
         raise ValueError("longctx-v1 prefix probe set_sha256 mismatch")
-    parent_constructed = full_panel.get("non_quality_constructed_fixture") is True
-    probe_constructed = probe_panel.get("non_quality_constructed_fixture") is True
-    if probe_panel.get("non_quality_constructed_fixture") not in (None, True) or parent_constructed != probe_constructed:
+    parent_constructed = is_constructed_fixture_flag(full_panel, "full panel")
+    probe_constructed = is_constructed_fixture_flag(probe_panel, "prefix probe")
+    if parent_constructed != probe_constructed:
         raise ValueError("longctx-v1 prefix probe constructed-fixture stamp differs from full panel")
     if probe_constructed and not allow_constructed_fixture:
         raise ValueError("non_quality_constructed_fixture prefix probe refused outside mock-test mode")
@@ -790,21 +818,37 @@ def validate_longctx_prefix_probe(
         raise ValueError("longctx-v1 prefix proof_score_from escapes its band")
     expected_slices = [source["tokens"][:l_short], source["tokens"][:l_ext]]
     expected_hashes = [tokens_sha256(s) for s in expected_slices]
+    probe_lengths = probe_panel.get("lengths")
     if (probe_panel.get("source_window_tokens_sha256") != tokens_sha256(source["tokens"])
+            or type(probe_panel.get("canonical_score_from")) is not int
             or probe_panel.get("canonical_score_from") != canonical_score_from
+            or type(probe_panel.get("proof_score_from")) is not int
             or probe_panel.get("proof_score_from") != proof_score_from
-            or probe_panel.get("lengths") != [l_short, l_ext]
+            or not isinstance(probe_lengths, list)
+            or not all(type(x) is int for x in probe_lengths)
+            or probe_lengths != [l_short, l_ext]
             or probe_panel.get("slice_tokens_sha256") != expected_hashes
             or probe_panel.get("quick_windows") != []):
         raise ValueError("longctx-v1 prefix probe geometry or slice hashes mismatch")
     windows = probe_panel.get("windows")
     if not isinstance(windows, list) or len(windows) != 2:
         raise ValueError("longctx-v1 prefix probe must contain exactly 2 windows")
-    for w, expected_id, expected_tokens in zip(windows, ("prefix_short", "prefix_extended"), expected_slices):
-        if (not isinstance(w, dict) or w.get("id") != expected_id
-                or w.get("tokens") != expected_tokens
-                or w.get("roles") != ["ctx"] * len(expected_tokens)
+    for w, expected_id, expected_tokens, expected_hash in zip(
+        windows, ("prefix_short", "prefix_extended"), expected_slices, expected_hashes
+    ):
+        if not isinstance(w, dict):
+            raise ValueError("longctx-v1 prefix probe window must be a mapping")
+        if w.get("media", []) != []:
+            raise ValueError("longctx-v1 prefix probe is text-only and forbids media spans")
+        toks = w.get("tokens")
+        if (not isinstance(toks, list)
+                or any(type(t) is not int or not 0 <= t <= 2147483647 for t in toks)
+                or tokens_sha256(toks) != expected_hash
+                or toks != expected_tokens
+                or type(w.get("score_from")) is not int
                 or w.get("score_from") != proof_score_from
+                or w.get("id") != expected_id
+                or w.get("roles") != ["ctx"] * len(expected_tokens)
                 or w.get("bucket") != band or w.get("length_band") != band
                 or w.get("block") != source["block"] or w.get("domain") != source["domain"]
                 or w.get("source_window") != source["id"]):
@@ -822,23 +866,26 @@ def validate_longctx_prefix_qualification(
 ) -> None:
     if manifest.get("profile") != LONGCTX_PROFILE:
         raise ValueError("prefix/2 qualification applies only to longctx-v1 manifests")
-    if not isinstance(identity, dict) or not identity.get("snapshot_revision"):
-        raise ValueError("reference prefix/2 qualification lacks snapshot identity")
+    validate_snapshot_binding(manifest, identity)
     if not isinstance(proof, dict) or proof.get("schema") != LONGCTX_PREFIX_SCHEMA:
         raise ValueError("longctx-v1 reference requires cuteafd.fidelity.prefix/2 qualification")
     if proof.get("profile") != LONGCTX_PROFILE:
         raise ValueError("prefix/2 proof profile must be longctx-v1")
-    manifest_constructed = manifest.get("non_quality_constructed_fixture") is True
-    proof_constructed = proof.get("non_quality_constructed_fixture") is True
-    if proof.get("non_quality_constructed_fixture") not in (None, True) or manifest_constructed != proof_constructed:
+    manifest_constructed = is_constructed_fixture_flag(manifest, "manifest")
+    proof_constructed = is_constructed_fixture_flag(proof, "prefix/2 proof")
+    if manifest_constructed != proof_constructed:
         raise ValueError("prefix/2 constructed-fixture stamp mismatches manifest")
     if proof_constructed and not allow_constructed_fixture:
         raise ValueError("non_quality_constructed_fixture prefix/2 proof refused outside mock-test mode")
     vocab = proof.get("vocab")
     if type(vocab) is not int or vocab < LONGCTX_MIN_VOCAB:
         raise ValueError("prefix/2 qualification requires vocab > 1024")
+    # Once vocab is known, verify EVERY token across EVERY window (prompt + scored) is in [0, vocab).
+    for w in manifest["windows"]:
+        if any(type(t) is not int or not 0 <= t < vocab for t in w["tokens"]):
+            raise ValueError(f"longctx-v1 window {w.get('id')} contains token outside vocabulary ({vocab})")
     if (proof.get("passed") is not True or proof.get("finite") is not True
-            or proof.get("fixed_rows") != 128
+            or type(proof.get("fixed_rows")) is not int or proof.get("fixed_rows") != 128
             or proof.get("family") != manifest["family"]
             or proof.get("set_sha256") != manifest["set_sha256"]
             or proof.get("snapshot_identity") != identity):
@@ -846,8 +893,9 @@ def validate_longctx_prefix_qualification(
     proof_pin = proof.get("source_pin")
     if not isinstance(proof_pin, dict) or not proof_pin:
         raise ValueError("prefix/2 qualification requires non-empty source_pin")
-    if source_pin is not None and proof_pin != source_pin:
-        raise ValueError("prefix/2 qualification source_pin mismatches golden metadata")
+    if source_pin is not None:
+        if not isinstance(source_pin, dict) or not source_pin or proof_pin != source_pin:
+            raise ValueError("prefix/2 qualification source_pin mismatches golden metadata")
     windows_by_id = {w["id"]: w for w in manifest["windows"]}
     bands = proof.get("bands")
     if not isinstance(bands, dict) or set(bands.keys()) != {"16-24K", "24-32K"}:
@@ -871,18 +919,24 @@ def validate_longctx_prefix_qualification(
             raise ValueError(f"prefix/2 {band} proof length or start out of bounds")
         expected_slice_hashes = [tokens_sha256(src["tokens"][:l_short]), tokens_sha256(src["tokens"][:l_ext])]
         logits_hashes = entry.get("logits_sha256")
+        entry_lengths = entry.get("lengths")
         if (entry.get("length_band") != band
                 or entry.get("source_window_tokens_sha256") != tokens_sha256(src["tokens"])
+                or type(entry.get("canonical_score_from")) is not int
                 or entry.get("canonical_score_from") != canonical_score_from
+                or type(entry.get("proof_score_from")) is not int
                 or entry.get("proof_score_from") != proof_score_from
-                or entry.get("lengths") != [l_short, l_ext]
+                or not isinstance(entry_lengths, list)
+                or not all(type(x) is int for x in entry_lengths)
+                or entry_lengths != [l_short, l_ext]
                 or entry.get("slice_tokens_sha256") != expected_slice_hashes
-                or entry.get("rows") != LONGCTX_SCORED_ROWS
-                or entry.get("vocab") != vocab
-                or entry.get("fixed_rows") != 128
+                or type(entry.get("rows")) is not int or entry.get("rows") != LONGCTX_SCORED_ROWS
+                or type(entry.get("vocab")) is not int or entry.get("vocab") != vocab
+                or type(entry.get("fixed_rows")) is not int or entry.get("fixed_rows") != 128
                 or entry.get("passed") is not True
                 or entry.get("finite") is not True
                 or entry.get("different_rows") != []
+                or type(entry.get("argmax_disagreements")) is not int
                 or entry.get("argmax_disagreements") != 0
                 or not isinstance(logits_hashes, list) or len(logits_hashes) != 2
                 or not all(_is_sha256_hex(h) for h in logits_hashes)):
@@ -895,14 +949,16 @@ def validate_longctx_prefix_qualification(
     if lb_src is None or len(lb_src["tokens"]) != max_len or max_len > LONGCTX_MAX_TOKENS:
         raise ValueError("prefix/2 longest_boundary must reference a longest canonical window (<= 32768)")
     if (lb.get("source_window_tokens_sha256") != tokens_sha256(lb_src["tokens"])
+            or type(lb.get("canonical_score_from")) is not int
             or lb.get("canonical_score_from") != lb_src["score_from"]
-            or lb.get("length") != max_len
-            or lb.get("rows") != LONGCTX_SCORED_ROWS
-            or lb.get("vocab") != vocab
+            or type(lb.get("length")) is not int or lb.get("length") != max_len
+            or type(lb.get("rows")) is not int or lb.get("rows") != LONGCTX_SCORED_ROWS
+            or type(lb.get("vocab")) is not int or lb.get("vocab") != vocab
             or lb.get("passed") is not True
             or lb.get("finite") is not True
             or lb.get("bit_exact") is not True
             or lb.get("different_rows") != []
+            or type(lb.get("argmax_disagreements")) is not int
             or lb.get("argmax_disagreements") != 0
             or not _is_sha256_hex(lb.get("logits_sha256"))):
         raise ValueError("prefix/2 longest_boundary proof failed or mismatched provenance")
@@ -942,6 +998,33 @@ def validate_qualification(
 def validate_reference(meta: dict, manifest: dict, *, allow_constructed_fixture: bool = False) -> int:
     """Admit either qualified tiled replay or explicit full-sequence official arithmetic."""
     identity = meta.get("snapshot_identity")
+    if manifest.get("profile") == LONGCTX_PROFILE:
+        # Finding #7: longctx-v1 forbids official-full bypass; prefix/2 qualification is mandatory.
+        if meta.get("geometry", "tiled") != "tiled" or "official_full" in meta:
+            raise ValueError("longctx-v1 forbids official-full geometry; prefix/2 qualification is required")
+        # Finding #3: reject fixture stamp on golden meta unless it matches manifest and mock mode is enabled.
+        manifest_constructed = is_constructed_fixture_flag(manifest, "manifest")
+        meta_constructed = is_constructed_fixture_flag(meta, "golden meta")
+        if meta_constructed != manifest_constructed:
+            raise ValueError("golden meta constructed-fixture stamp mismatches manifest")
+        if meta_constructed and not allow_constructed_fixture:
+            raise ValueError("non_quality_constructed_fixture golden meta refused outside mock-test mode")
+        # Finding #1 & #8/#11: bind family/checkpoint/nonempty source_pin unconditionally.
+        if meta.get("family") != manifest["family"] or meta.get("checkpoint") != manifest["checkpoint"]:
+            raise ValueError("golden meta family/checkpoint differs from longctx-v1 manifest")
+        source_pin = meta.get("source_pin")
+        if not isinstance(source_pin, dict) or not source_pin:
+            raise ValueError("longctx-v1 reference admission requires non-empty golden source_pin")
+        validate_qualification(
+            meta.get("prefix_qualification"),
+            manifest,
+            identity,
+            source_pin=source_pin,
+            allow_constructed_fixture=allow_constructed_fixture,
+        )
+        return meta["prefix_qualification"]["vocab"]
+    if "non_quality_constructed_fixture" in meta:
+        raise ValueError("non_quality_constructed_fixture is not permitted on standard golden meta")
     if meta.get("geometry", "tiled") != "official-full":
         if "official_full" in meta:
             raise ValueError("official-full evidence requires explicit geometry")

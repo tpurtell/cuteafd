@@ -99,6 +99,8 @@ def main():
     for name in ('source', 'out', 'tokenizer', 'license'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
+    parser.add_argument('--profile', choices=('standard', 'longctx-v1'), default='standard',
+                        help='dataset profile (default: standard schema/1; longctx-v1 emits schema/2)')
     parser.add_argument('--seal', action='store_true')
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
     parser.add_argument('--text-source-description', help='public hosted-text provenance, forwarded to the reference packager')
@@ -110,8 +112,11 @@ def main():
     meta = json.loads((args.source / 'golden/meta.json').read_bytes())
     expected = expected_source_pins(meta)
     packager.validate_source_pins(meta['source_pin'], expected)
+    package_kwargs = dict(expected_source_pins=expected, text_source_description=args.text_source_description)
+    if args.profile != 'standard':
+        package_kwargs['profile'] = args.profile
     index = packager.package(args.source, args.out, args.config, args.tokenizer, args.license, args.identity_proof,
-                             expected_source_pins=expected, text_source_description=args.text_source_description)
+                             **package_kwargs)
     config = args.out / args.config
     manifest = json.loads((config / 'manifest.json').read_text())
     for path in config.rglob('*'):

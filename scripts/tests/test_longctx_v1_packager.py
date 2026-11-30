@@ -45,6 +45,20 @@ spec = importlib.util.spec_from_file_location(
 packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 
+val_spec = importlib.util.spec_from_file_location(
+    "validate_fidelity_longctx",
+    ROOT / "scripts/bench/validate-fidelity-dataset.py",
+)
+validator = importlib.util.module_from_spec(val_spec)
+val_spec.loader.exec_module(validator)
+
+fin_spec = importlib.util.spec_from_file_location(
+    "finalize_fidelity_longctx",
+    ROOT / "scripts/bench/finalize-fidelity-dataset.py",
+)
+finalizer = importlib.util.module_from_spec(fin_spec)
+fin_spec.loader.exec_module(finalizer)
+
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -357,28 +371,290 @@ def _stage_longctx_source(
     return src, tok_path, lic, panel
 
 
+def _stage_raw_real_longctx_source(
+    tmp_path: Path,
+    *,
+    vocab_size: int = 1025,
+    source_pin: dict | None = None,
+    source_identity_provider: str | None = None,
+) -> tuple[Path, Path, Path, dict]:
+    """Stage a complete unsealed real (non-constructed) longctx-v1 oracle with raw F32 logits and probes."""
+    tok_dir = tmp_path / "tok"
+    tok_path, tok_sha = _make_local_tokenizer(tok_dir, vocab_size=vocab_size)
+    panel = _make_longctx_panel(constructed=False, vocab_size=vocab_size, tokenizer_sha=tok_sha)
+    identity = copy.deepcopy(panel["reference_snapshot"])
+    if source_pin is None:
+        source_pin = {
+            "checkpoint": panel["checkpoint"],
+            "revision": identity["snapshot_revision"],
+            "modeling_sha256": "3" * 64,
+            "source_tree_sha256": "4" * 64,
+        }
+
+    src = tmp_path / "source"
+    (src / "golden/windows").mkdir(parents=True)
+    (src / "full").mkdir(parents=True)
+
+    # Deterministic F32 raw logits -> exact F64 log-softmax -> F16 stored rows
+    base_f32 = np.full(vocab_size, -9.0, dtype="<f4")
+    base_f32[0] = -1.5
+    base_f32[1] = -2.0
+    base_f32[2] = -2.5
+    base_f32[3] = -3.0
+    vals64 = base_f32.astype(np.float64)
+    lse = float(np.log(np.exp(vals64 - vals64.max()).sum()) + vals64.max())
+    logp = vals64 - lse
+    base_f16 = logp.astype("<f2")
+
+    raw_f32_block = np.broadcast_to(base_f32, (LONGCTX_SCORED_ROWS, vocab_size)).copy()
+    raw_f32_bytes = raw_f32_block.tobytes()
+    raw_f32_sha = _sha256_bytes(raw_f32_bytes)
+
+    raw_f16_block = np.broadcast_to(base_f16, (LONGCTX_SCORED_ROWS, vocab_size)).copy()
+    raw_f16_bytes = raw_f16_block.tobytes()
+    raw_f16_sha = _sha256_bytes(raw_f16_bytes)
+
+    # Compact summary top-4 record shared across rows (exact F64)
+    top_k = 4
+    order = [0, 1, 2, 3]
+    top_items = [{"id": tid, "lp": float(logp[tid])} for tid in order]
+    omitted = np.ones(vocab_size, dtype=bool)
+    omitted[order] = False
+    tail_lp = float(np.log(max(float(np.exp(logp[omitted]).sum(dtype=np.float64)), 1e-30)))
+
+    total_nll = 0.0
+    meta_windows = []
+    row_entries = []
+    compact_windows = []
+
+    for w in panel["windows"]:
+        wid = w["id"]
+        positions = list(range(w["score_from"], len(w["tokens"])))
+        targets = w["tokens"][w["score_from"]:]
+        w_nll = float((-logp[targets]).sum()) / len(positions)
+        total_nll += float((-logp[targets]).sum())
+
+        w_dir = src / "golden/windows" / wid
+        w_dir.mkdir(parents=True)
+        np.asarray(w["tokens"], dtype="<i4").tofile(w_dir / "tokens.bin")
+        (w_dir / "logits.bin").write_bytes(raw_f32_bytes)
+        w_entry = {
+            "id": wid,
+            "path": f"windows/{wid}",
+            "positions": positions,
+            "vocab": vocab_size,
+            "scored_tokens": len(positions),
+            "nll": w_nll,
+        }
+        (w_dir / "meta.json").write_bytes(canonical(w_entry) + b"\n")
+        meta_windows.append(w_entry)
+
+        rel_f16 = f"{wid}.f16"
+        (src / "full" / rel_f16).write_bytes(raw_f16_bytes)
+        row_entries.append({
+            "id": wid,
+            "path": rel_f16,
+            "positions": positions,
+            "shape": [LONGCTX_SCORED_ROWS, vocab_size],
+            "sha256": raw_f16_sha,
+        })
+        compact_windows.append({
+            "id": wid,
+            "block": w["block"],
+            "bucket": w["bucket"],
+            "score_from": w["score_from"],
+            "tokens": w["tokens"],
+            "roles": w["roles"],
+            "top_k": top_k,
+            "positions": [
+                {"pos": pos, "next": target, "next_lp": float(logp[target]), "tail_lp": tail_lp, "top": top_items}
+                for pos, target in zip(positions, targets)
+            ],
+        })
+
+    # Stage real raw prefix/2 band probes (16-24K & 24-32K) under golden/prefix-gate-*/
+    bands_proof = {}
+    for band in ("16-24K", "24-32K"):
+        probe = build_longctx_prefix_probe(panel, band)
+        probe_dir = src / f"golden/prefix-gate-{band}"
+        probe_dir.mkdir(parents=True)
+        (probe_dir / "windows.json").write_bytes(canonical(probe) + b"\n")
+        probe_meta_windows = []
+        probe_logit_hashes = []
+        for idx_p, pw in enumerate(probe["windows"]):
+            size = probe["lengths"][idx_p]
+            n_rows = size - probe["proof_score_from"]
+            p_block = np.broadcast_to(base_f32, (n_rows, vocab_size)).copy()
+            p_bytes = p_block.tobytes()
+            p_sha = _sha256_bytes(p_bytes)
+            probe_logit_hashes.append(p_sha)
+            sub_dir = probe_dir / pw["id"]
+            sub_dir.mkdir(parents=True)
+            np.asarray(pw["tokens"], dtype="<i4").tofile(sub_dir / "tokens.bin")
+            (sub_dir / "logits.bin").write_bytes(p_bytes)
+            probe_meta_windows.append({
+                "id": pw["id"],
+                "path": pw["id"],
+                "positions": list(range(probe["proof_score_from"], size)),
+                "vocab": vocab_size,
+            })
+        probe_meta = {
+            "set_sha256": probe["set_sha256"],
+            "family": panel["family"],
+            "checkpoint": panel["checkpoint"],
+            "snapshot_identity": identity,
+            "windows": probe_meta_windows,
+        }
+        (probe_dir / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
+        bands_proof[band] = {
+            "length_band": probe["length_band"],
+            "source_window": probe["source_window"],
+            "source_window_tokens_sha256": probe["source_window_tokens_sha256"],
+            "canonical_score_from": probe["canonical_score_from"],
+            "proof_score_from": probe["proof_score_from"],
+            "lengths": probe["lengths"],
+            "slice_tokens_sha256": probe["slice_tokens_sha256"],
+            "proof_range_note": probe["proof_range_note"],
+            "rows": LONGCTX_SCORED_ROWS,
+            "vocab": vocab_size,
+            "fixed_rows": 128,
+            "passed": True,
+            "finite": True,
+            "different_rows": [],
+            "argmax_disagreements": 0,
+            "logits_sha256": probe_logit_hashes,
+        }
+
+    longest = max(panel["windows"], key=lambda w: len(w["tokens"]))
+    proof = {
+        "schema": LONGCTX_PREFIX_SCHEMA,
+        "profile": LONGCTX_PROFILE,
+        "family": panel["family"],
+        "set_sha256": panel["set_sha256"],
+        "snapshot_identity": identity,
+        "source_pin": source_pin,
+        "fixed_rows": 128,
+        "vocab": vocab_size,
+        "passed": True,
+        "finite": True,
+        "bands": bands_proof,
+        "longest_boundary": {
+            "source_window": longest["id"],
+            "source_window_tokens_sha256": tokens_sha256(longest["tokens"]),
+            "canonical_score_from": longest["score_from"],
+            "length": len(longest["tokens"]),
+            "rows": LONGCTX_SCORED_ROWS,
+            "vocab": vocab_size,
+            "passed": True,
+            "finite": True,
+            "bit_exact": True,
+            "different_rows": [],
+            "argmax_disagreements": 0,
+            "logits_sha256": raw_f32_sha,
+        },
+    }
+
+    scored_total = LONGCTX_SCORED_ROWS * LONGCTX_WINDOWS
+    mean_nll = total_nll / scored_total
+
+    rows_json = {
+        "schema": "cuteafd.fidelity.rows/1",
+        "family": panel["family"],
+        "checkpoint": panel["checkpoint"],
+        "set_sha256": panel["set_sha256"],
+        "vocab": vocab_size,
+        "dtype": "<f2",
+        "kind": "log_softmax",
+        "windows": row_entries,
+    }
+    (src / "full/rows.json").write_bytes(canonical(rows_json) + b"\n")
+
+    compact_ref = {
+        "schema": "cuteafd.fidelity.reference/2",
+        "family": panel["family"],
+        "checkpoint": panel["checkpoint"],
+        "set_sha256": panel["set_sha256"],
+        "vocab": vocab_size,
+        "quick_windows": [],
+        "source": {
+            "snapshot_identity": identity,
+            "prefix_qualification": proof,
+        },
+        "windows": compact_windows,
+    }
+    (src / "reference.json").write_bytes(canonical(compact_ref) + b"\n")
+
+    meta = {
+        "schema": "cuteafd.fidelity.golden/2",
+        "set_sha256": panel["set_sha256"],
+        "family": panel["family"],
+        "checkpoint": panel["checkpoint"],
+        "snapshot_identity": identity,
+        "source_pin": source_pin,
+        "platform": {"gpu": "CPU-mock"},
+        "tokenizers": "0.21.0",
+        "torch": "2.6.0",
+        "transformers": "4.57.6",
+        "attention": "eager",
+        "mtp": False,
+        "use_cache": False,
+        "gates": {"fixed_rows": 128},
+        "scored_tokens": scored_total,
+        "nll": mean_nll,
+        "prefix_qualification": proof,
+        "windows": meta_windows,
+    }
+    if source_identity_provider is not None:
+        meta["source_identity_provider"] = source_identity_provider
+    (src / "golden/meta.json").write_bytes(canonical(meta) + b"\n")
+    (src / "golden/windows.json").write_bytes(canonical(panel) + b"\n")
+
+    runtime = {
+        "schema": "cuteafd.fidelity.platform/1",
+        "image": "cuteafd-coordinator-dev:test",
+        "image_sha256": "5" * 64,
+        "compute_capability": [12, 0],
+        "tokenizers_dist_sha256": "6" * 64,
+        "tokenizers_hash_kind": "sha256 of canonical RECORD-verified installed file inventory",
+        "tokenizers_record_sha256": "7" * 64,
+        "tokenizers_native_sha256": "8" * 64,
+        "dependency_install": "Pinned Transformers source; RECORD verified",
+    }
+    (src / "platform.json").write_bytes(canonical(runtime) + b"\n")
+
+    lic = tmp_path / "LICENSE"
+    lic.write_text("MIT License\n")
+    return src, tok_path, lic, panel
+
+
 def test_longctx_v1_packager_positive_e2e_constructed_and_real(tmp_path):
     # 1. Constructed mock-test packaging with explicit mock opt-in (vocab=1025 > 1024, W=32)
     src, tok_path, lic, panel = _stage_longctx_source(tmp_path / "mock", vocab_size=1025, constructed=True)
     out = tmp_path / "out_mock"
     cfg = "qwen35-9b-longctx-v1_20261201_mock"
-    index = packager.package(
+    receipt = packager.package(
         src, out, cfg, tok_path, lic,
         profile=LONGCTX_PROFILE,
         allow_constructed_fixture=True,
     )
-    assert index["non_quality_constructed_fixture"] is True
+    assert receipt["non_quality_constructed_fixture"] is True
+    assert receipt["qualifies"] is False
+    assert receipt["publishable"] is False
+    assert receipt["publication_status"] == "CONSTRUCTED_MOCK_ONLY"
+    assert (out / "mock-fixture-receipt.json").is_file()
+    assert not (out / "config-entry.json").exists()
 
     dest = out / cfg
     manifest = json.loads((dest / "manifest.json").read_text())
     qualification = json.loads((dest / "qualification.json").read_text())
     readme = (dest / "README.md").read_text()
 
-    # Exact dataset/2 schema & distinct storage vs qualification kind
+    # Exact dataset/2 schema & non-qualifying machine-readable mock status
     assert manifest["schema"] == "cuteafd.fidelity.dataset/2"
     assert manifest["profile"] == LONGCTX_PROFILE
     assert manifest["scope_tokens"] == [16384, 32768]
     assert manifest["kind"] == "reference-top1024-plus-tail"
+    assert manifest["publication_status"] == "CONSTRUCTED_MOCK_ONLY"
     assert manifest["vocab"] == 1025
     assert manifest["top_k"] == 1024
     assert len(manifest["files"]) == LONGCTX_WINDOWS == 32
@@ -388,7 +664,7 @@ def test_longctx_v1_packager_positive_e2e_constructed_and_real(tmp_path):
     assert qualification["schema"] == "cuteafd.fidelity.qualification/2"
     assert qualification["profile"] == LONGCTX_PROFILE
     assert qualification["kind"] == "reference"
-    assert qualification["qualifies"] is True
+    assert qualification["qualifies"] is False
     assert qualification["engine_parity"] is False
     assert qualification["scored_tokens"] == 16384
     assert qualification["scored_tokens_gen"] == 16384
@@ -406,23 +682,34 @@ def test_longctx_v1_packager_positive_e2e_constructed_and_real(tmp_path):
     assert tensors["roles"].tolist() == [1] * 512
     assert tensors["positions"].tolist() == list(range(ceiling_w["score_from"], len(ceiling_w["tokens"])))
 
-    # Accurate prefix/2 README wording (no 576/640, no quick subset)
+    # Accurate prefix/2 README wording (separated band probes vs single-length longest boundary; no 576/640)
     assert "prefix/2" in readme
     assert "16-24K" in readme and "24-32K" in readme
-    assert "longest boundary 32768" in readme
+    assert "starting 64 tokens before each canonical scored suffix" in readme
+    assert "Longest-boundary check (single canonical length 32768" in readme
     assert "NON-QUALITY CONSTRUCTED FIXTURE" in readme
     assert "576/640" not in readme
     assert "quick subset" not in readme
 
-    # 2. Non-constructed packaging (real path, allow_constructed_fixture=False)
-    src_real, tok_real, lic_real, _ = _stage_longctx_source(tmp_path / "real", vocab_size=1025, constructed=False)
+    # 2. Real non-constructed E2E via validate-fidelity-dataset.py::validate_reference_only(seal=True) + packager
+    src_real, tok_real, lic_real, _ = _stage_raw_real_longctx_source(tmp_path / "real", vocab_size=1025)
+    val_result = validator.validate_reference_only(src_real, seal=True)
+    assert val_result["schema"] == "cuteafd.fidelity.reference-validation/2"
+    assert val_result["profile"] == LONGCTX_PROFILE
+    assert val_result["prefix2_raw_verified"] is True
+    (src_real / "reference-validation.json").write_bytes(canonical(val_result) + b"\n")
+
     out_real = tmp_path / "out_real"
     cfg_real = "qwen35-9b-longctx-v1_20261201_real"
     idx_real = packager.package(src_real, out_real, cfg_real, tok_real, lic_real, profile=LONGCTX_PROFILE)
     assert "non_quality_constructed_fixture" not in idx_real
+    assert (out_real / "config-entry.json").is_file()
+    assert not (out_real / "mock-fixture-receipt.json").exists()
     m_real = json.loads((out_real / cfg_real / "manifest.json").read_text())
     q_real = json.loads((out_real / cfg_real / "qualification.json").read_text())
     r_real = (out_real / cfg_real / "README.md").read_text()
+    assert m_real["publication_status"] == "REFERENCE"
+    assert q_real["qualifies"] is True
     assert "non_quality_constructed_fixture" not in m_real
     assert "non_quality_constructed_fixture" not in q_real
     assert "NON-QUALITY CONSTRUCTED FIXTURE" not in r_real
@@ -469,10 +756,15 @@ def test_longctx_v1_refuses_block_c_and_non_gen_scored_rows(tmp_path):
     with pytest.raises(ValueError, match="prompt prefix roles must all be ctx"):
         validate_set(p_gen)
 
-    # Non-zero ctx count in reference-validation.json refused by packager
-    src, tok_path, lic, _ = _stage_longctx_source(tmp_path / "ctx_val", constructed=False, ctx_rows_override=1)
+    # Non-zero ctx count in reference-validation.json refused BEFORE creating --out (Finding #6)
+    src, tok_path, lic, _ = _stage_longctx_source(tmp_path / "ctx_val", constructed=True, ctx_rows_override=1)
+    out_ctx = tmp_path / "out_ctx"
     with pytest.raises(ValueError, match="zero context rows"):
-        packager.package(src, tmp_path / "out_ctx", "cfg-ctx", tok_path, lic, profile=LONGCTX_PROFILE)
+        packager.package(
+            src, out_ctx, "cfg-ctx", tok_path, lic,
+            profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+        )
+    assert not out_ctx.exists()
 
 
 def test_longctx_v1_refuses_length_gt_32768_and_band_violations():
@@ -720,3 +1012,247 @@ def test_standard_schema1_576_640_validation_remains_unchanged():
     # prefix/2 refused on ordinary schema/1 manifest
     with pytest.raises(ValueError, match="prefix-invariance qualification"):
         validate_qualification({**proof1, "schema": LONGCTX_PREFIX_SCHEMA}, manifest, identity)
+
+
+def test_review_301_finding_1_7_11_validate_reference_hardening():
+    panel = _make_longctx_panel(constructed=False)
+    identity = copy.deepcopy(panel["reference_snapshot"])
+    pin = {"checkpoint": panel["checkpoint"], "revision": "1" * 40, "modeling_sha256": "3" * 64, "source_tree_sha256": "4" * 64}
+    proof = _make_prefix2_proof(panel, identity, pin)
+    meta = {
+        "schema": "cuteafd.fidelity.golden/2",
+        "set_sha256": panel["set_sha256"],
+        "family": panel["family"],
+        "checkpoint": panel["checkpoint"],
+        "snapshot_identity": identity,
+        "source_pin": pin,
+        "attention": "eager",
+        "mtp": False,
+        "use_cache": False,
+        "gates": {"fixed_rows": 128},
+        "scored_tokens": LONGCTX_SCORED_ROWS * LONGCTX_WINDOWS,
+        "nll": 1.25,
+        "prefix_qualification": proof,
+    }
+    # Valid baseline passes
+    validate_reference(meta, panel)
+
+    # Finding #1: missing / None / empty golden source_pin must be refused unconditionally
+    for bad_pin in (None, {}, "pin"):
+        bad = copy.deepcopy(meta)
+        if bad_pin is None:
+            bad.pop("source_pin")
+        else:
+            bad["source_pin"] = bad_pin
+        with pytest.raises(ValueError, match="source_pin"):
+            validate_reference(bad, panel)
+
+    # Finding #7: geometry="official-full" refused on longctx-v1
+    bad_geom = copy.deepcopy(meta)
+    bad_geom["geometry"] = "official-full"
+    with pytest.raises(ValueError, match="official-full"):
+        validate_reference(bad_geom, panel)
+
+    # Finding #11: mismatched family or checkpoint on golden meta refused
+    bad_fam = copy.deepcopy(meta)
+    bad_fam["family"] = "other_family"
+    with pytest.raises(ValueError, match="family/checkpoint"):
+        validate_reference(bad_fam, panel)
+
+    bad_ckpt = copy.deepcopy(meta)
+    bad_ckpt["checkpoint"] = "Other/Model"
+    with pytest.raises(ValueError, match="family/checkpoint"):
+        validate_reference(bad_ckpt, panel)
+
+
+def test_review_301_finding_2_13_14_strict_int_media_and_vocab_bounds():
+    panel = _make_longctx_panel(constructed=False, vocab_size=1025)
+    identity = copy.deepcopy(panel["reference_snapshot"])
+    pin = {"checkpoint": panel["checkpoint"], "revision": "1" * 40, "modeling_sha256": "3" * 64, "source_tree_sha256": "4" * 64}
+    proof = _make_prefix2_proof(panel, identity, pin, vocab_size=1025)
+
+    # Finding #2: float/bool in integer fields refused
+    probe = build_longctx_prefix_probe(panel, "16-24K")
+    bad_probe_tok = copy.deepcopy(probe)
+    bad_probe_tok["windows"][0]["tokens"][0] = float(bad_probe_tok["windows"][0]["tokens"][0])
+    bad_probe_tok["set_sha256"] = set_hash(bad_probe_tok)
+    with pytest.raises(ValueError, match="canonical literal prefix slice|integer"):
+        validate_longctx_prefix_probe(bad_probe_tok, panel)
+
+    bad_probe_sf = copy.deepcopy(probe)
+    bad_probe_sf["windows"][0]["score_from"] = float(bad_probe_sf["windows"][0]["score_from"])
+    bad_probe_sf["set_sha256"] = set_hash(bad_probe_sf)
+    with pytest.raises(ValueError, match="canonical literal prefix slice|integer|score_from"):
+        validate_longctx_prefix_probe(bad_probe_sf, panel)
+
+    bad_proof_float = copy.deepcopy(proof)
+    bad_proof_float["bands"]["16-24K"]["canonical_score_from"] = float(
+        bad_proof_float["bands"]["16-24K"]["canonical_score_from"]
+    )
+    with pytest.raises(ValueError, match="mismatched literal prefix evidence"):
+        validate_longctx_prefix_qualification(bad_proof_float, panel, identity, pin)
+
+    bad_proof_bool = copy.deepcopy(proof)
+    bad_proof_bool["bands"]["16-24K"]["argmax_disagreements"] = False
+    with pytest.raises(ValueError, match="mismatched literal prefix evidence"):
+        validate_longctx_prefix_qualification(bad_proof_bool, panel, identity, pin)
+
+    # Finding #13: media: null / false / {} / non-empty refused in panel and probe
+    for bad_media in (None, False, {}, ["img.png"]):
+        bad_p = copy.deepcopy(panel)
+        bad_p["windows"][0]["media"] = bad_media
+        bad_p["set_sha256"] = set_hash(bad_p)
+        with pytest.raises(ValueError, match="text-only"):
+            validate_set(bad_p)
+
+        bad_pr = copy.deepcopy(probe)
+        bad_pr["windows"][0]["media"] = bad_media
+        bad_pr["set_sha256"] = set_hash(bad_pr)
+        with pytest.raises(ValueError, match="text-only"):
+            validate_longctx_prefix_probe(bad_pr, panel)
+
+    # Finding #14: out-of-vocab prompt token (>= vocab) refused once vocab is known
+    oov_panel = copy.deepcopy(panel)
+    oov_panel["windows"][0]["tokens"][0] = 1025  # == vocab -> out of bounds
+    oov_panel["windows"][0]["source_prompt_sha256"] = tokens_sha256(
+        oov_panel["windows"][0]["tokens"][:oov_panel["windows"][0]["score_from"]]
+    )
+    oov_panel["set_sha256"] = set_hash(oov_panel)
+    oov_proof = _make_prefix2_proof(oov_panel, identity, pin, vocab_size=1025)
+    with pytest.raises(ValueError, match="outside vocabulary"):
+        validate_longctx_prefix_qualification(oov_proof, oov_panel, identity, pin)
+
+
+def test_review_301_finding_3_4_strict_constructed_flag_and_parity(tmp_path):
+    base = _make_longctx_panel(constructed=False)
+
+    # Finding #3: null, False, 1, 1.0, "true" are ALL refused even with allow_constructed_fixture=True
+    for bad_val in (None, False, 1, 1.0, "true"):
+        bad = copy.deepcopy(base)
+        bad["non_quality_constructed_fixture"] = bad_val
+        bad["set_sha256"] = set_hash(bad)
+        with pytest.raises(ValueError, match="literal true"):
+            validate_set(bad, allow_constructed_fixture=True)
+
+    # Finding #3: meta constructed flag mismatching panel refused by validate_reference
+    identity = copy.deepcopy(base["reference_snapshot"])
+    pin = {"checkpoint": base["checkpoint"], "revision": "1" * 40, "modeling_sha256": "3" * 64, "source_tree_sha256": "4" * 64}
+    proof = _make_prefix2_proof(base, identity, pin)
+    meta = {
+        "schema": "cuteafd.fidelity.golden/2",
+        "set_sha256": base["set_sha256"],
+        "family": base["family"],
+        "checkpoint": base["checkpoint"],
+        "snapshot_identity": identity,
+        "source_pin": pin,
+        "attention": "eager",
+        "mtp": False,
+        "use_cache": False,
+        "gates": {"fixed_rows": 128},
+        "scored_tokens": LONGCTX_SCORED_ROWS * LONGCTX_WINDOWS,
+        "nll": 1.25,
+        "prefix_qualification": proof,
+        "non_quality_constructed_fixture": True,
+    }
+    with pytest.raises(ValueError, match="constructed-fixture stamp mismatches"):
+        validate_reference(meta, base, allow_constructed_fixture=True)
+
+    # Finding #4: constructed flag missing from validation or proof refused by packager
+    src, tok_path, lic, _ = _stage_longctx_source(tmp_path / "missing_val_flag", constructed=True)
+    val_path = src / "reference-validation.json"
+    val_doc = json.loads(val_path.read_text())
+    del val_doc["non_quality_constructed_fixture"]
+    val_path.write_bytes(canonical(val_doc) + b"\n")
+    with pytest.raises(ValueError, match="panel, meta, validation, and prefix_qualification"):
+        packager.package(
+            src, tmp_path / "out_missing_val", "cfg-mv", tok_path, lic,
+            profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+        )
+    assert not (tmp_path / "out_missing_val").exists()
+
+
+def test_review_301_finding_8_9_10_12_snapshot_binding_raw_seal_and_source_pins(tmp_path):
+    # Finding #8: golden/proof snapshot_identity must match panel.reference_snapshot
+    panel = _make_longctx_panel(constructed=False)
+    other_identity = copy.deepcopy(panel["reference_snapshot"])
+    other_identity["snapshot_revision"] = "9" * 40
+    pin = {"checkpoint": panel["checkpoint"], "revision": "9" * 40, "modeling_sha256": "3" * 64, "source_tree_sha256": "4" * 64}
+    proof_other = _make_prefix2_proof(panel, other_identity, pin)
+    with pytest.raises(ValueError, match="differs from panel pinned snapshot"):
+        validate_longctx_prefix_qualification(proof_other, panel, other_identity, pin)
+
+    # Finding #9 & #10: synthetic non-constructed source without raw-verified reference-validation/2 refused
+    src_synth, tok_s, lic_s, _ = _stage_longctx_source(tmp_path / "synth_real", constructed=False)
+    out_synth = tmp_path / "out_synth"
+    with pytest.raises(ValueError, match="raw-verified reference-validation/2"):
+        packager.package(src_synth, out_synth, "cfg-synth", tok_s, lic_s, profile=LONGCTX_PROFILE)
+    assert not out_synth.exists()
+
+    # Tampering raw probe logits in a real source fails validate_reference_only
+    src_bad_raw, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "bad_raw")
+    probe_logits = src_bad_raw / "golden/prefix-gate-16-24K"
+    first_bin = next(probe_logits.glob("*/logits.bin"))
+    data = bytearray(first_bin.read_bytes())
+    data[0] ^= 0xFF
+    first_bin.write_bytes(bytes(data))
+    with pytest.raises(ValueError, match="hash/extent mismatch"):
+        validator.validate_reference_only(src_bad_raw, seal=True)
+
+    # Finding #12: descriptive source_pin rejected without expected_source_pins, accepted with expected_source_pins
+    descriptive_pin = {
+        "checkpoint": "Qwen/Qwen3.5-9B",
+        "revision": "1" * 40,
+        "runtime_mode": "official-bf16-eager",
+        "modeling_sha256": "3" * 64,
+    }
+    src_desc, tok_d, lic_d, _ = _stage_raw_real_longctx_source(
+        tmp_path / "desc_pin", source_pin=descriptive_pin
+    )
+    val_d = validator.validate_reference_only(src_desc, seal=True)
+    (src_desc / "reference-validation.json").write_bytes(canonical(val_d) + b"\n")
+    with pytest.raises(ValueError, match="invalid source pin leaf"):
+        packager.package(src_desc, tmp_path / "out_desc_fail", "cfg-df", tok_d, lic_d, profile=LONGCTX_PROFILE)
+    assert not (tmp_path / "out_desc_fail").exists()
+    idx_desc = packager.package(
+        src_desc, tmp_path / "out_desc_ok", "cfg-do", tok_d, lic_d,
+        expected_source_pins=descriptive_pin, profile=LONGCTX_PROFILE,
+    )
+    assert (tmp_path / "out_desc_ok/config-entry.json").is_file()
+    assert idx_desc["name"] == "cfg-do"
+
+
+def test_review_301_finding_12_finalize_cli_forwards_longctx_profile_and_expected_pins(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    source = tmp_path / "source"
+    (source / "golden").mkdir(parents=True)
+    (source / "golden/meta.json").write_text(json.dumps({"source_pin": {}}))
+    calls = []
+
+    class Packaged(Exception):
+        pass
+
+    def fake_package(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise Packaged
+
+    validator_stub = SimpleNamespace(validate_reference_only=lambda *a, **k: {"passed": True})
+    packager_stub = SimpleNamespace(package=fake_package, validate_source_pins=lambda *a: None)
+    monkeypatch.setattr(finalizer, "load_tool", lambda name: validator_stub if name == "validate-fidelity-dataset" else packager_stub)
+    monkeypatch.setattr(finalizer, "expected_source_pins", lambda meta: {"expected": "longctx-pins"})
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "finalize-fidelity-dataset.py",
+            "--source", str(source),
+            "--out", str(tmp_path / "out"),
+            "--tokenizer", str(tmp_path / "tokenizer.json"),
+            "--license", str(ROOT / "LICENSE"),
+            "--config", "test-longctx",
+            "--profile", LONGCTX_PROFILE,
+        ],
+    )
+    with pytest.raises(Packaged):
+        finalizer.main()
+    assert len(calls) == 1
+    assert calls[0][1]["profile"] == LONGCTX_PROFILE
+    assert calls[0][1]["expected_source_pins"] == {"expected": "longctx-pins"}
