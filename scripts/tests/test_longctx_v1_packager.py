@@ -2079,3 +2079,64 @@ def test_review_363_nits_1_3_4_granular_raw_checks_seal_before_import_and_duplic
     with pytest.raises(ValueError, match="duplicate JSON key"):
         packager.package(src, tmp_path / "out_dup_val", "cfg-dv", tok, lic, profile=LONGCTX_PROFILE)
     (src / "reference-validation.json").write_bytes(orig_val_bytes)
+
+
+def test_review_384_single_inventory_hash_pass_and_shared_source_pins(tmp_path, monkeypatch):
+    # Review #384 [IMPORTANT]: validate_reference_only must hash the dataset inventory ONCE
+    # (not 3x for root + 2x for full/) in both seal=True and seal=False longctx modes.
+    from collections import Counter
+    import fidelity_windows
+
+    src, _tok, _lic, panel = _stage_raw_real_longctx_source(tmp_path / "r384")
+    longest = max(panel["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    longest_rel = f"golden/windows/{longest['id']}/logits.bin"
+
+    real_digest = validator.digest
+    for seal_flag in (True, False):
+        counts = Counter()
+
+        def counting_digest(path):
+            rel = str(Path(path).resolve().relative_to(src.resolve()))
+            counts[rel] += 1
+            return real_digest(path)
+
+        monkeypatch.setattr(validator, "digest", counting_digest)
+        val = validator.validate_reference_only(src, seal=seal_flag)
+        assert val["passed"] is True
+        if seal_flag:
+            (src / "reference-validation.json").write_bytes(canonical(val) + b"\n")
+
+        # Every non-longest-boundary canonical logits.bin (~9.7 GB of the 10 GB dataset)
+        # MUST be hashed exactly ONCE (single inventory(root) pass, never 3x!).
+        non_lb_logits = [
+            f"golden/windows/{w['id']}/logits.bin"
+            for w in panel["windows"]
+            if w["id"] != longest["id"]
+        ]
+        assert len(non_lb_logits) == LONGCTX_WINDOWS - 1
+        for rel in non_lb_logits:
+            assert counts[rel] == 1, f"seal={seal_flag}: {rel} hashed {counts[rel]} times (expected 1)"
+        # Longest boundary logits.bin: 1x explicit proof check + 1x single inventory pass = 2 (never 4x!).
+        assert counts[longest_rel] == 2, f"seal={seal_flag}: longest_boundary hashed {counts[longest_rel]} times"
+        # Full F16 row files: 1x row verification loop + 1x single inventory pass = 2 (never 6x!).
+        full_row_rels = [k for k in counts if k.startswith("full/") and k.endswith(".f16")]
+        assert len(full_row_rels) == LONGCTX_WINDOWS
+        for rel in full_row_rels:
+            assert counts[rel] == 2, f"seal={seal_flag}: {rel} hashed {counts[rel]} times (expected 2)"
+        # Metadata files hashed exactly once by the single inventory(root) pass.
+        for rel in ("golden/meta.json", "golden/windows.json", "full/rows.json", "reference.json"):
+            assert counts[rel] == 1, f"seal={seal_flag}: {rel} hashed {counts[rel]} times (expected 1)"
+
+    # Verify full.sha256.json files match the exact full/ subset of golden-seal.json.
+    full_seal = json.loads((src / "full.sha256.json").read_text())
+    golden_seal = json.loads((src / "golden-seal.json").read_text())
+    derived_full = [
+        {"path": e["path"][len("full/"):], "bytes": e["bytes"], "sha256": e["sha256"]}
+        for e in golden_seal["files"]
+        if e["path"].startswith("full/")
+    ]
+    assert full_seal["files"] == derived_full
+
+    # Review #384 [NIT 2]: finalize and packager share the exact single expected_source_pins helper.
+    assert finalizer.expected_source_pins is fidelity_windows.expected_source_pins
+    assert packager.expected_source_pins_from_meta is fidelity_windows.expected_source_pins

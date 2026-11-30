@@ -133,7 +133,7 @@ def validate_reference_only(root, *, seal=False):
                 if rel_entry.is_absolute() or not rel_entry.parts or any(p in ('.', '..') for p in rel_entry.parts):
                     raise ValueError(f'prefix/2 {band} probe path unsafe')
                 folder_raw = probe_root / rel_entry
-                folder = no_symlink_under(probe_root, folder_raw)
+                no_symlink_under(probe_root, folder_raw)
                 no_symlink_under(golden, folder_raw)
                 tok_file = folder_raw / 'tokens.bin'
                 no_symlink_under(golden, tok_file)
@@ -306,27 +306,43 @@ def validate_reference_only(root, *, seal=False):
         if any(not p.resolve().is_relative_to(base.resolve()) for p in paths):
             raise ValueError('sealed file escapes dataset root')
         return [{'path': str(p.relative_to(base)), 'bytes': p.stat().st_size, 'sha256': digest(p)} for p in paths]
-    if is_longctx:
-        root_inventory = inventory(root)
-        inv_paths = {entry['path'] for entry in root_inventory}
-        if not required_probe_relpaths <= inv_paths:
-            raise ValueError('longctx-v1 raw prefix/2 probe files missing from dataset inventory')
     if seal:
         for name in ('full.sha256.json', 'golden-seal.json'):
             if (root / name).exists():
                 raise ValueError('refusing to overwrite an immutable seal')
+    # Compute full dataset inventory ONCE and reuse it across longctx probe-coverage check,
+    # seal creation, and seal verification (also deriving full/ inventory without re-hashing).
+    root_inventory = inventory(root)
+    if is_longctx:
+        inv_paths = {entry['path'] for entry in root_inventory}
+        if not required_probe_relpaths <= inv_paths:
+            raise ValueError('longctx-v1 raw prefix/2 probe files missing from dataset inventory')
+    full_dir = root / 'full'
+    full_dir_resolved = full_dir.resolve()
+    full_inventory = []
+    for entry in root_inventory:
+        if entry['path'].startswith('full/'):
+            rel_full = entry['path'][len('full/'):]
+            if not (full_dir / rel_full).resolve().is_relative_to(full_dir_resolved):
+                raise ValueError('sealed file escapes dataset root')
+            full_inventory.append({'path': rel_full, 'bytes': entry['bytes'], 'sha256': entry['sha256']})
+    if seal:
         (root / 'full.sha256.json').write_bytes(canonical({'schema': 'cuteafd.fidelity.full-seal/1',
-            'set_sha256': manifest['set_sha256'], 'files': inventory(root / 'full')}) + b'\n')
+            'set_sha256': manifest['set_sha256'], 'files': full_inventory}) + b'\n')
+        full_seal_sha = digest(root / 'full.sha256.json')
         (root / 'golden-seal.json').write_bytes(canonical({'schema': 'cuteafd.fidelity.golden-seal/1',
             'set_sha256': manifest['set_sha256'], 'snapshot_identity': identity,
-            'full_seal_sha256': digest(root / 'full.sha256.json'), 'files': inventory(root)}) + b'\n')
+            'full_seal_sha256': full_seal_sha, 'files': root_inventory}) + b'\n')
+    else:
+        full_seal_sha = digest(root / 'full.sha256.json')
     full_seal = json.loads((root / 'full.sha256.json').read_text())
     golden_seal = json.loads((root / 'golden-seal.json').read_text())
-    if (full_seal['set_sha256'] != manifest['set_sha256'] or full_seal['files'] != inventory(root / 'full')
+    if (full_seal['set_sha256'] != manifest['set_sha256'] or full_seal['files'] != full_inventory
             or golden_seal['set_sha256'] != manifest['set_sha256'] or golden_seal['snapshot_identity'] != identity
-            or golden_seal['full_seal_sha256'] != digest(root / 'full.sha256.json')
-            or golden_seal['files'] != inventory(root)):
+            or golden_seal['full_seal_sha256'] != full_seal_sha
+            or golden_seal['files'] != root_inventory):
         raise ValueError('dataset seal mismatch')
+    golden_seal_sha = digest(root / 'golden-seal.json')
     if is_longctx:
         if role_counts['ctx'] != 0 or role_counts['gen'] != count:
             raise ValueError('longctx-v1 reference requires 100% generated rows and 0 context rows')
@@ -339,16 +355,16 @@ def validate_reference_only(root, *, seal=False):
                     nll_ctx=None,
                     gen_top1=gen_matches / role_counts['gen'],
                     scored_tokens_gen=role_counts['gen'], scored_tokens_ctx=0,
-                    set_sha256=manifest['set_sha256'], golden_seal_sha256=digest(root / 'golden-seal.json'),
-                    full_seal_sha256=digest(root / 'full.sha256.json'))
+                    set_sha256=manifest['set_sha256'], golden_seal_sha256=golden_seal_sha,
+                    full_seal_sha256=full_seal_sha)
     return dict(schema='cuteafd.fidelity.reference-validation/1', passed=True, engine_parity=False,
                 windows=len(entries), scored_tokens=count, nll=total / count,
                 nll_gen=role_losses['gen'] / role_counts['gen'] if role_counts['gen'] else None,
                 nll_ctx=role_losses['ctx'] / role_counts['ctx'] if role_counts['ctx'] else None,
                 gen_top1=gen_matches / role_counts['gen'] if role_counts['gen'] else None,
                 scored_tokens_gen=role_counts['gen'], scored_tokens_ctx=role_counts['ctx'],
-                set_sha256=manifest['set_sha256'], golden_seal_sha256=digest(root / 'golden-seal.json'),
-                full_seal_sha256=digest(root / 'full.sha256.json'))
+                set_sha256=manifest['set_sha256'], golden_seal_sha256=golden_seal_sha,
+                full_seal_sha256=full_seal_sha)
 
 
 if __name__ == '__main__':

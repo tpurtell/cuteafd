@@ -21,10 +21,10 @@ from fidelity_windows import (
     LONGCTX_SCORED_ROWS,
     LONGCTX_WINDOWS,
     canonical,
+    expected_source_pins as expected_source_pins_from_meta,
     is_constructed_fixture_flag,
     load_json_strict,
     validate_longctx_prefix_probe,
-    validate_longctx_prefix_qualification,
     validate_public_metadata,
     validate_public_text,
     validate_reference,
@@ -161,23 +161,6 @@ def verify_longctx_raw_prefix2_files(source, panel, meta, proof, inventory):
                 raise ValueError(f'real longctx-v1 {band} raw probe logits.bin missing, altered, or unsealed')
     if seen_bands != {'16-24K', '24-32K'}:
         raise ValueError('real longctx-v1 packaging requires both 16-24K and 24-32K raw probes on disk')
-
-
-def expected_source_pins_from_meta(meta):
-    """Load the identity provider recorded by the sealed golden, never a family alias."""
-    import importlib
-    provider = meta.get('source_identity_provider')
-    if provider is None:
-        return None
-    if not isinstance(provider, str) or not re.fullmatch(r'families(?:\.[A-Za-z_]\w*)+', provider):
-        raise ValueError('invalid reference source identity provider')
-    module = importlib.import_module(provider)
-    identity = getattr(module, 'expected_source_identity', None)
-    if identity is None:
-        return None
-    runtime = {key: value for key, value in meta['source_pin'].items()
-               if key.endswith('_source_sha256')}
-    return identity(runtime)
 
 
 def validate_source_pins(pins, expected=None):

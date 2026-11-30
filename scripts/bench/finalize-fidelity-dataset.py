@@ -9,7 +9,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import validate_public_metadata, validate_public_text
+from fidelity_windows import expected_source_pins, validate_public_metadata, validate_public_text
 
 
 def digest(path):
@@ -74,24 +74,6 @@ def load_tool(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def expected_source_pins(meta):
-    """Load the identity provider recorded by the sealed golden, never a family alias."""
-    import importlib
-    import re
-    provider = meta.get('source_identity_provider')
-    if provider is None:
-        return None
-    if not isinstance(provider, str) or not re.fullmatch(r'families(?:\.[A-Za-z_]\w*)+', provider):
-        raise ValueError('invalid reference source identity provider')
-    module = importlib.import_module(provider)
-    identity = getattr(module, 'expected_source_identity', None)
-    if identity is None:
-        return None
-    runtime = {key: value for key, value in meta['source_pin'].items()
-               if key.endswith('_source_sha256')}
-    return identity(runtime)
 
 
 def main():

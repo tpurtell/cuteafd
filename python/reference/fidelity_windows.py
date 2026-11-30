@@ -1524,6 +1524,23 @@ def collect_runtime_platform() -> dict:
     return runtime
 
 
+def expected_source_pins(meta: dict):
+    """Load the identity provider recorded by the sealed golden, never a family alias."""
+    import importlib
+    provider = meta.get("source_identity_provider")
+    if provider is None:
+        return None
+    if not isinstance(provider, str) or not re.fullmatch(r"families(?:\.[A-Za-z_]\w*)+", provider):
+        raise ValueError("invalid reference source identity provider")
+    module = importlib.import_module(provider)
+    identity = getattr(module, "expected_source_identity", None)
+    if identity is None:
+        return None
+    runtime = {key: value for key, value in meta["source_pin"].items()
+               if key.endswith("_source_sha256")}
+    return identity(runtime)
+
+
 def finish_golden(out: Path, manifest: dict, rows: list[dict], **meta) -> None:
     if (manifest.get("profile") == LONGCTX_PROFILE
             and manifest.get("schema") == SET_SCHEMA
