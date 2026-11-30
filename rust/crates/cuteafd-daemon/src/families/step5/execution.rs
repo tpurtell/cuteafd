@@ -1058,6 +1058,19 @@ impl<'e, 'a> Execution<'e, 'a> {
         Ok(())
     }
 
+    /// Drain every rank stream and settle recorded graph-cycle completion events so
+    /// offline diagnostics (`step5-golden --graph-oracle`) observe settled `captures`
+    /// and `charged` counters immediately after a capture or replay arm.
+    pub(super) fn settle_graph_cycles(&self) -> Result<()> {
+        if !self.main.graph_enabled.get() { return Ok(()); }
+        collect_lane_results(self.main.stages.iter().map(|stage| stage.stream.drain()))?;
+        self.main.require_live()?;
+        if let Some(cycles) = self.main.graph_cycles.borrow_mut().as_mut() {
+            cycles.poll()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_caches(&self, caches: &[&RefCell<CacheRank<'a>>], rows: usize) -> Result<()> {
         let owner = &self.main;
         ensure!(owner.rows == rows && caches.len() == owner.caches.len()

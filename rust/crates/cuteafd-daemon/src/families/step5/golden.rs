@@ -1252,6 +1252,9 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
             ensure!(logits.len() == rows * cfg.vocab && logits.iter().all(|v| v.is_finite()),
                 "Step-5 graph oracle invalid logits: {arm}, rows={rows}");
             drop(step);
+            if arm != "eager" {
+                execution.settle_graph_cycles()?;
+            }
             ensure!(placement.committed == PROMPT, "Step-5 graph oracle continuation published state");
             if let Some(eager) = outputs.first() {
                 ensure!(same_logit_bits(eager, &logits),
@@ -1269,17 +1272,20 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
                     OracleExpectation::Eager => {}
                     OracleExpectation::WarmEager => {
                         ensure!(*retained == old_retained && now.captures == old.captures,
-                            "Step-5 graph oracle cold first_touch must warm eagerly without capturing on rank {id}, rows={rows}");
+                            "Step-5 graph oracle cold first_touch must warm eagerly without capturing on rank {id}, rows={rows} (retained={retained} old_retained={old_retained} captures={} old_captures={})",
+                            now.captures, old.captures);
                     }
                     OracleExpectation::Capture => {
                         ensure!(*retained > 0 && *retained > old_retained && now.captures > old.captures,
-                            "Step-5 graph oracle did not retain native graphs on rank {id}, rows={rows}, arm={arm}");
+                            "Step-5 graph oracle did not retain native graphs on rank {id}, rows={rows}, arm={arm} (retained={retained} old_retained={old_retained} captures={} old_captures={} hits={} old_hits={})",
+                            now.captures, old.captures, now.hits, old.hits);
                         captured.push((*id, *retained));
                     }
                     OracleExpectation::Replay => {
                         ensure!(*retained == old_retained && now.captures == old.captures
                             && now.hits.saturating_sub(old.hits) >= *retained as u64,
-                            "Step-5 graph oracle did not replay every retained section on rank {id}, rows={rows}, arm={arm}");
+                            "Step-5 graph oracle did not replay every retained section on rank {id}, rows={rows}, arm={arm} (retained={retained} old_retained={old_retained} captures={} old_captures={} hits={} old_hits={})",
+                            now.captures, old.captures, now.hits, old.hits);
                     }
                 }
             }
@@ -2290,5 +2296,12 @@ mod tests {
         let rank1: Vec<_> = arms.iter().map(|&arm| oracle_rank_expectation(arm, mixed[1].1, true)).collect();
         assert_eq!(rank0, vec![Eager, Capture, Replay, Replay]);
         assert_eq!(rank1, vec![Eager, WarmEager, Capture, Replay]);
+
+        // Verify graph_oracle settles async EventCycles after each non-eager arm before inspecting counters.
+        let prod = include_str!("golden.rs").split("#[cfg(test)]").next().unwrap();
+        let settle = prod.find("execution.settle_graph_cycles()?").expect("graph_oracle must settle cycles");
+        let drop_step = prod[..settle].rfind("drop(step);").expect("settle after drop(step)");
+        let read_after = prod[settle..].find("let now = counters(*id, cycle)?;").expect("settle before counters");
+        assert!(drop_step < settle && read_after > 0);
     }
 }
