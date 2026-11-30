@@ -15,7 +15,17 @@ from safetensors.numpy import save_file
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import canonical, validate_public_metadata, validate_public_text, validate_text_source
+from fidelity_windows import (
+    LONGCTX_PROFILE,
+    LONGCTX_SCORED_ROWS,
+    LONGCTX_WINDOWS,
+    canonical,
+    validate_longctx_prefix_qualification,
+    validate_public_metadata,
+    validate_public_text,
+    validate_set,
+    validate_text_source,
+)
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_split import standard_layout
 
@@ -168,6 +178,38 @@ def reference_role_metrics(validation):
         raise ValueError('reference role aggregate NLL mismatch')
     return {key: validation[key] for key in
             ('nll_gen', 'nll_ctx', 'gen_top1', 'scored_tokens_gen', 'scored_tokens_ctx')}
+
+
+def longctx_role_note(metrics, provider_limitation=None):
+    top1 = f'{100 * metrics["gen_top1"]:.4f}%' if metrics['gen_top1'] is not None else 'n/a (no rows)'
+    limitation = ''
+    if provider_limitation:
+        validate_public_text(provider_limitation, scored_text=True)
+        limitation = f'Provider limitation: {provider_limitation.strip()}\n'
+    return (f'Generated-row NLL {metrics["nll_gen"]:.9f} nat/token '
+            f'({metrics["scored_tokens_gen"]:,} rows; 0 context rows; 0 block C rows); '
+            f'reference top-1 agreement with generated text {top1}.\n'
+            f'{limitation}')
+
+
+def longctx_prefix_note(proof):
+    b1 = proof['bands']['16-24K']
+    b2 = proof['bands']['24-32K']
+    lb = proof['longest_boundary']
+    return (f'Long-context prefix/2 probes (16-24K: {b1["lengths"][0]}/{b1["lengths"][1]} at '
+            f'proof_score_from={b1["proof_score_from"]}; 24-32K: {b2["lengths"][0]}/{b2["lengths"][1]} at '
+            f'proof_score_from={b2["proof_score_from"]}; longest boundary {lb["length"]}) have 512 finite, '
+            'bit-identical common F32 rows and zero argmax disagreements.\n')
+
+
+def require_explicit_tripwires(expect):
+    tripwires = expect.get('tripwires') if isinstance(expect, dict) else None
+    if (not isinstance(tripwires, dict)
+            or not all(isinstance(tripwires.get(k), (int, float)) and np.isfinite(tripwires[k])
+                       for k in ('confident_top1_min', 'top3_min', 'confident_drop_margin', 'top3_drop_margin'))
+            or not (0.0 <= tripwires['confident_top1_min'] <= 1.0 and 0.0 <= tripwires['top3_min'] <= 1.0)
+            or tripwires['confident_drop_margin'] != 0.01 or tripwires['top3_drop_margin'] != 0.005):
+        raise ValueError('longctx-v1 requires explicit valid POLICY_EXPECT tripwires')
 
 
 def reference_role_note(metrics, provider_limitation=None):
@@ -428,40 +470,74 @@ def official_forward_note(meta):
 
 
 def package(source, out, config, tokenizer_path, license_path, identity=None, *, expected_source_pins=None,
-            text_source_description=None, text_source_provenance=None):
+            text_source_description=None, text_source_provenance=None, profile='standard',
+            allow_constructed_fixture=False):
+    if profile not in ('standard', LONGCTX_PROFILE):
+        raise ValueError(f'unsupported packaging profile: {profile}')
     if out.exists() or not config or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' for c in config) or config in ('.', '..'):
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
+    validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
+    is_longctx = profile == LONGCTX_PROFILE
+    panel_constructed = panel.get('non_quality_constructed_fixture')
+    meta_constructed = meta.get('non_quality_constructed_fixture')
+    val_constructed = validation.get('non_quality_constructed_fixture')
+    if any(flag not in (None, True) for flag in (panel_constructed, meta_constructed, val_constructed)):
+        raise ValueError('non_quality_constructed_fixture must be literal true when present')
+    is_constructed = bool(panel_constructed or meta_constructed or val_constructed)
+    if is_longctx:
+        if panel.get('profile') != LONGCTX_PROFILE:
+            raise ValueError('longctx-v1 packaging requires a panel with profile="longctx-v1"')
+        if is_constructed:
+            if not allow_constructed_fixture:
+                raise ValueError('non_quality_constructed_fixture is refused in real packaging paths')
+            if panel_constructed is not True or meta_constructed is not True:
+                raise ValueError('constructed fixture requires non_quality_constructed_fixture=true in both panel and meta')
+        validate_set(panel, allow_constructed_fixture=allow_constructed_fixture)
+    else:
+        if panel.get('profile') is not None:
+            raise ValueError('standard packaging refuses non-standard panel profile')
+        if is_constructed:
+            raise ValueError('non_quality_constructed_fixture is refused in standard packaging')
     validate_text_source(panel)
     text_description = text_source_note(panel, text_source_description)
-    validation, seal, full_seal = read('reference-validation.json'), read('golden-seal.json'), read('full.sha256.json')
     rows = read('full/rows.json')
     set_id = panel['set_sha256']
     caveat = panel_caveat(panel)
     launch_note = sparse_launch_note(meta)
     if panel['family'] == 'step5' and not launch_note:
         raise ValueError('Step-5 reference must disclose its sparse launch configuration')
+    layout_ok = (len(panel['windows']) == LONGCTX_WINDOWS) if is_longctx else bool(standard_layout(panel['windows']))
     if not (validation['passed'] is True and validation['engine_parity'] is False
             and validation['set_sha256'] == seal['set_sha256'] == full_seal['set_sha256'] == meta['set_sha256'] == rows['set_sha256'] == set_id
             and validation['golden_seal_sha256'] == digest(source / 'golden-seal.json')
             and validation['full_seal_sha256'] == seal['full_seal_sha256'] == digest(source / 'full.sha256.json')
-            and validation['scored_tokens'] == meta['scored_tokens'] == 512 * len(panel['windows'])
-            and np.isfinite(meta['nll']) and abs(validation['nll'] - meta['nll']) <= 1e-8
-            and standard_layout(panel['windows'])
+            and validation['scored_tokens'] == meta['scored_tokens'] == LONGCTX_SCORED_ROWS * len(panel['windows'])
+            and np.isfinite(meta['nll']) and meta['nll'] >= 0 and abs(validation['nll'] - meta['nll']) <= 1e-8
+            and layout_ok
             and meta['mtp'] is False and meta['use_cache'] is False and meta['attention'] == 'eager'):
         raise ValueError('unsealed or mismatched oracle evidence')
     inventory = {e['path']: e for e in seal['files']}
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
-    proof = meta['prefix_qualification']
-    if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
-            or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
-            or proof.get('lengths') != [576, 640] or proof.get('score_from') != 64
-            or proof.get('fixed_rows') != 128 or proof.get('set_sha256') != set_id
-            or proof.get('snapshot_identity') != meta['snapshot_identity']):
-        raise ValueError('invalid reference prefix qualification')
+    proof = meta.get('prefix_qualification')
+    if is_longctx:
+        validate_longctx_prefix_qualification(
+            proof, panel, meta['snapshot_identity'], meta['source_pin'],
+            allow_constructed_fixture=allow_constructed_fixture,
+        )
+        if proof['vocab'] != rows['vocab']:
+            raise ValueError('prefix/2 vocab mismatches oracle rows vocab')
+    else:
+        if (not isinstance(proof, dict)
+                or proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
+                or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
+                or proof.get('lengths') != [576, 640] or proof.get('score_from') != 64
+                or proof.get('fixed_rows') != 128 or proof.get('set_sha256') != set_id
+                or proof.get('snapshot_identity') != meta['snapshot_identity']):
+            raise ValueError('invalid reference prefix qualification')
     validate_source_pins(meta['source_pin'], expected_source_pins)
     if meta['source_pin'].get('checkpoint', meta['checkpoint']) != meta['checkpoint']:
         raise ValueError('source pin checkpoint differs')
@@ -514,9 +590,16 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     equivalence = identity_note(identity, set_id) if identity else None
     if equivalence:
         provenance['equivalent_set'] = equivalence
-    generated_rows = standard_generated_rows(panel)
-    require_new_set_generated_rows(generated_rows)
     role_metrics = reference_role_metrics(validation)
+    if is_longctx:
+        if (role_metrics['scored_tokens_gen'] != LONGCTX_SCORED_ROWS * LONGCTX_WINDOWS
+                or role_metrics['scored_tokens_ctx'] != 0
+                or role_metrics['nll_ctx'] is not None):
+            raise ValueError('longctx-v1 requires 100% generated scored rows and zero context rows')
+        generated_rows = None
+    else:
+        generated_rows = standard_generated_rows(panel)
+        require_new_set_generated_rows(generated_rows)
     expect = copy.deepcopy(POLICY_EXPECT)
     expect_provenance = 'declared policy floors; independent of engine measurements'
     if panel['family'] == 'inkling2_mini':
@@ -524,19 +607,35 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         # Both payload (4.667) and payload plus block scales (5.125) are mid-tier.
         expect.update(top1_min=.93, kl_max=.05)
         expect_provenance = '3 to <6 routed expert bpw tier; pooled generated rows, independent of engine measurements'
+    if is_longctx:
+        require_explicit_tripwires(expect)
     provider_provenance = load_text_source_provenance(text_source_provenance) if text_source_provenance else None
-    qualification = dict(schema='cuteafd.fidelity.qualification/1', kind='reference', qualifies=True,
-                         **role_metrics, standard_generated_rows=generated_rows,
-                         engine_parity=False, qualification_scope='reference logits, storage and prefix invariance',
-                         set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
-                         prefix_qualification=meta['prefix_qualification'], reference_validation=validation,
-                         reference_provenance=provenance, panel_caveat=caveat)
+    if is_longctx:
+        qualification = dict(schema='cuteafd.fidelity.qualification/2', profile=LONGCTX_PROFILE,
+                             kind='reference', qualifies=True,
+                             **role_metrics,
+                             engine_parity=False,
+                             qualification_scope='longctx-v1 (16K-32K only): reference logits, storage and prefix/2 invariance',
+                             set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
+                             prefix_qualification=meta['prefix_qualification'], reference_validation=validation,
+                             reference_provenance=provenance, panel_caveat=caveat)
+        if is_constructed:
+            qualification['non_quality_constructed_fixture'] = True
+    else:
+        qualification = dict(schema='cuteafd.fidelity.qualification/1', kind='reference', qualifies=True,
+                             **role_metrics, standard_generated_rows=generated_rows,
+                             engine_parity=False, qualification_scope='reference logits, storage and prefix invariance',
+                             set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
+                             prefix_qualification=meta['prefix_qualification'], reference_validation=validation,
+                             reference_provenance=provenance, panel_caveat=caveat)
     if provider_provenance is not None:
         qualification['text_source_provenance'] = provider_provenance
     validate_public_metadata(qualification)
     (destination / 'qualification.json').write_bytes(canonical(qualification) + b'\n')
     snapshot = meta['snapshot_identity']
-    manifest = dict(schema='cuteafd.fidelity.dataset/1', kind='reference-top1024-plus-tail', config=config,
+    manifest = dict(schema='cuteafd.fidelity.dataset/2' if is_longctx else 'cuteafd.fidelity.dataset/1',
+                    **({'profile': LONGCTX_PROFILE, 'scope_tokens': [16384, 32768]} if is_longctx else {}),
+                    kind='reference-top1024-plus-tail', config=config,
                     family=panel['family'], checkpoint=panel['checkpoint'], root_checkpoint=dict(id=snapshot['checkpoint'], revision=snapshot['snapshot_revision']),
                     set_sha256=set_id, vocab=rows['vocab'], top_k=1024,
                     expect=expect, expect_provenance=expect_provenance,
@@ -546,33 +645,54 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
+    if is_longctx and is_constructed:
+        manifest['non_quality_constructed_fixture'] = True
     if launch_note:
         manifest['reference_execution'] = dict(sparse_attention_launch=meta['sparse_attention_launch'])
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
     validate_public_metadata(manifest)
     (destination / 'manifest.json').write_bytes(canonical(manifest) + b'\n')
-    panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
-                         if own_text(panel) else
-                         'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
-                         if panel.get('retokenized_text_source') else
-                         'All 64 windows, tokens, roles and score geometry are unchanged from the pinned shared panel.\n')
     provider_limitation = provider_provenance.get('provider_limitation') if provider_provenance else None
+    if is_longctx:
+        panel_description = ('Long-context panel (`longctx-v1`, 16,384-32,768 tokens ONLY, full tier only): '
+                             '32 independent windows (8 per block x length_band cell; blocks A and B only; '
+                             'zero block C rows; 100% generated scored rows; no quick or standard subsets).\n')
+        subset_line = ''
+        role_note_text = longctx_role_note(role_metrics, provider_limitation=provider_limitation)
+        std_note_text = ''
+        prefix_note_text = longctx_prefix_note(proof)
+        fixture_banner = (
+            '> **NON-QUALITY CONSTRUCTED FIXTURE:** Mock pipeline test artifact only (`non_quality_constructed_fixture: true`); '
+            'never valid fidelity or release evidence.\n\n'
+            if is_constructed else ''
+        )
+    else:
+        panel_description = ('Own-model text: fixed prompts, checkpoint chat template, and real fixture tool execution.\n'
+                             if own_text(panel) else
+                             'Provisional foreign-text panel: chat windows use the target chat template; all 64 windows were retokenized with character-span roles.\n'
+                             if panel.get('retokenized_text_source') else
+                             'All 64 windows, tokens, roles and score geometry are unchanged from the pinned shared panel.\n')
+        subset_line = 'The bench quick subset is legacy,a00,a04,a08,a20,c00,d00,e00 (4,096 rows).\n\n'
+        role_note_text = reference_role_note(role_metrics, provider_limitation=provider_limitation)
+        std_note_text = standard_generated_note(generated_rows)
+        prefix_note_text = 'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n'
+        fixture_banner = ''
     provider_json_block = (
         '\nCaptured text-source endpoint metadata:\n\n```json\n'
         + json.dumps(provider_provenance, indent=2, sort_keys=True)
         + '\n```\n\n'
         if provider_provenance else ''
     )
-    card = (f'# {config}\n\nNumerical fidelity reference dataset, not a training corpus or a general quality ranking.\n\n'
+    card = (f'# {config}\n\n{fixture_banner}Numerical fidelity reference dataset, not a training corpus or a general quality ranking.\n\n'
             f'Official {precision}: `{snapshot["checkpoint"]}` at `{snapshot["snapshot_revision"]}`.\n'
             f'{text_description}'
             f'{panel_description}'
-            'The bench quick subset is legacy,a00,a04,a08,a20,c00,d00,e00 (4,096 rows).\n\n'
+            f'{subset_line}'
             '## Qualification\n\n'
             f'{meta["scored_tokens"]:,} scored positions; reference NLL {meta["nll"]:.15f} nat/token.\n'
-            f'{reference_role_note(role_metrics, provider_limitation=provider_limitation)}'
-            f'{standard_generated_note(generated_rows)}'
-            'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n'
+            f'{role_note_text}'
+            f'{std_note_text}'
+            f'{prefix_note_text}'
             f'{arithmetic_note(meta, arithmetic)}\n'
             f'{official_forward_note(meta)}'
             f'{launch_note}'
@@ -597,6 +717,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     (destination / 'README.md').write_text(card)
     # This is an index entry, not a replacement for the shared live configs.json.
     index = dict(name=config, path=f'{config}/manifest.json', sha256=digest(destination / 'manifest.json'))
+    if is_longctx and is_constructed:
+        index['non_quality_constructed_fixture'] = True
     (out / 'config-entry.json').write_bytes(canonical(index) + b'\n')
     return index
 
@@ -606,13 +728,19 @@ def main():
     for name in ('source', 'out', 'tokenizer', 'license'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--config', required=True)
+    parser.add_argument('--profile', choices=('standard', LONGCTX_PROFILE), default='standard',
+                        help='dataset profile (default: standard schema/1; longctx-v1 emits schema/2)')
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
     parser.add_argument('--text-source-description', help='public text provenance; required for API text: model, provider, effort, hosted precision and independent reference logits')
     parser.add_argument('--text-source-provenance', type=Path, help='optional JSON file recording captured text-source endpoint/provider metadata and any provider limitation')
+    parser.add_argument('--allow-constructed-fixture-for-mock-test', action='store_true',
+                        help='mock-test only: admit non_quality_constructed_fixture=true inputs for longctx-v1')
     args = parser.parse_args()
     print(json.dumps(package(args.source, args.out, args.config, args.tokenizer, args.license,
                              args.identity_proof, text_source_description=args.text_source_description,
-                             text_source_provenance=args.text_source_provenance), indent=2))
+                             text_source_provenance=args.text_source_provenance,
+                             profile=args.profile,
+                             allow_constructed_fixture=args.allow_constructed_fixture_for_mock_test), indent=2))
     print('Staged only; no upload or engine qualification performed.')
 
 

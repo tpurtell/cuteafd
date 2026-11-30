@@ -21,6 +21,31 @@ from allocatable_memory import cuda_allocatable_memory_info
 SET_SCHEMA = "cuteafd.fidelity.set/1"
 MAX_TOKENS = 16384
 
+LONGCTX_PROFILE = "longctx-v1"
+LONGCTX_PREFIX_SCHEMA = "cuteafd.fidelity.prefix/2"
+LONGCTX_PREFIX_PROBE_SCHEMA = "cuteafd.fidelity.prefix-probe/2"
+LONGCTX_WINDOWS = 32
+LONGCTX_CELL_WINDOWS = 8
+LONGCTX_SCORED_ROWS = 512
+LONGCTX_MIN_SCORE_FROM = 16384
+LONGCTX_BAND_SPLIT = 24576
+LONGCTX_MAX_SCORE_FROM = 32256
+LONGCTX_MAX_TOKENS = 32768
+LONGCTX_PROOF_SHIFT = 64
+LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM = {
+    "16-24K": LONGCTX_MIN_SCORE_FROM + LONGCTX_PROOF_SHIFT,   # 16448 -> proof_score_from >= 16384
+    "24-32K": LONGCTX_BAND_SPLIT + LONGCTX_PROOF_SHIFT,       # 24640 -> proof_score_from >= 24576
+}
+LONGCTX_DOMAINS = {"A": "long_reasoning_retrieval", "B": "long_code"}
+LONGCTX_UPPER_EDGE_SCORE_FROM = 30720
+LONGCTX_UPPER_EDGE_PER_DOMAIN = 2
+LONGCTX_CEILING_MIN_SCORE_FROM = 32000
+LONGCTX_MIN_VOCAB = 1025
+LONGCTX_PROOF_RANGE_NOTE = (
+    "64-token-shifted prefix check on actual full-length canonical window; "
+    "not asserted to be its canonical scored suffix"
+)
+
 
 def validate_public_text(text: str, *, scored_text: bool = False) -> None:
     """Reject publication blockers without changing text or blocking public fabric names."""
@@ -353,11 +378,133 @@ def set_hash(manifest: dict) -> str:
     return hashlib.sha256(canonical({k: v for k, v in manifest.items() if k != "set_sha256"})).hexdigest()
 
 
-def validate_set(manifest: dict) -> dict:
+def tokens_sha256(tokens: list[int]) -> str:
+    return hashlib.sha256(canonical(tokens)).hexdigest()
+
+
+def _is_sha256_hex(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def longctx_bucket(position: int) -> str:
+    if type(position) is not int:
+        raise ValueError("longctx-v1 score_from must be an integer")
+    if LONGCTX_MIN_SCORE_FROM <= position < LONGCTX_BAND_SPLIT:
+        return "16-24K"
+    if LONGCTX_BAND_SPLIT <= position <= LONGCTX_MAX_SCORE_FROM:
+        return "24-32K"
+    raise ValueError("longctx-v1 score_from outside 16384..=32256")
+
+
+def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool = False) -> dict:
+    if manifest.get("schema") != SET_SCHEMA or manifest.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("unsupported longctx-v1 fidelity set schema or profile")
+    if manifest.get("set_sha256") != set_hash(manifest):
+        raise ValueError("fidelity set hash mismatch")
+    constructed = manifest.get("non_quality_constructed_fixture")
+    if constructed is not None:
+        if constructed is not True:
+            raise ValueError("non_quality_constructed_fixture must be literal true when present")
+        if not allow_constructed_fixture:
+            raise ValueError("non_quality_constructed_fixture is refused outside explicit mock-test mode")
+    if manifest.get("quick_windows") != []:
+        raise ValueError("longctx-v1 sets must have empty quick_windows")
+    windows = manifest.get("windows")
+    if not isinstance(windows, list) or len(windows) != LONGCTX_WINDOWS:
+        raise ValueError(f"longctx-v1 requires exactly {LONGCTX_WINDOWS} windows")
+    seen_ids = set()
+    seen_prompt_ids = set()
+    seen_prompt_hashes = set()
+    seen_window_hashes = set()
+    cell_counts = {(b, band): 0 for b in LONGCTX_DOMAINS for band in ("16-24K", "24-32K")}
+    upper_edge_counts = {b: 0 for b in LONGCTX_DOMAINS}
+    has_ceiling_window = False
+    has_band_proof_candidate = {"16-24K": False, "24-32K": False}
+    for w in windows:
+        if not isinstance(w, dict):
+            raise ValueError("longctx-v1 window must be a mapping")
+        name = w.get("id")
+        if not isinstance(name, str) or not name or any(
+                c not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in name):
+            raise ValueError("unsafe window id")
+        if name in seen_ids:
+            raise ValueError("duplicate window id")
+        seen_ids.add(name)
+        if w.get("media"):
+            raise ValueError("longctx-v1 is text-only and forbids media spans")
+        block = w.get("block")
+        if block == "C" or block not in LONGCTX_DOMAINS:
+            raise ValueError("longctx-v1 forbids block C and requires block in {'A', 'B'}")
+        if w.get("domain") != LONGCTX_DOMAINS[block]:
+            raise ValueError("longctx-v1 window domain does not match block")
+        tokens, roles, start = w.get("tokens"), w.get("roles"), w.get("score_from")
+        if type(start) is not int or not isinstance(tokens, list) or not isinstance(roles, list):
+            raise ValueError("longctx-v1 window tokens/roles/score_from malformed")
+        if not LONGCTX_MIN_SCORE_FROM <= start <= LONGCTX_MAX_SCORE_FROM:
+            raise ValueError("longctx-v1 score_from outside 16384..=32256")
+        if len(tokens) != start + LONGCTX_SCORED_ROWS or len(tokens) > LONGCTX_MAX_TOKENS:
+            raise ValueError("longctx-v1 requires len(tokens) == score_from + 512 <= 32768")
+        if "prompt_len" in w and w["prompt_len"] != start:
+            raise ValueError("longctx-v1 requires score_from == prompt_len")
+        if "generation_limit" in w and w["generation_limit"] != LONGCTX_SCORED_ROWS:
+            raise ValueError("longctx-v1 requires generation_limit == 512")
+        if any(type(t) is not int or not 0 <= t <= 2147483647 for t in tokens):
+            raise ValueError("token ids must be nonnegative i32")
+        if len(roles) != len(tokens):
+            raise ValueError("one ctx/gen role is required per token")
+        if any(r != "ctx" for r in roles[:start]):
+            raise ValueError("longctx-v1 prompt prefix roles must all be ctx")
+        if any(r != "gen" for r in roles[start:]):
+            raise ValueError("longctx-v1 requires 100% role == 'gen' across all 512 scored rows")
+        band = longctx_bucket(start)
+        if w.get("bucket") != band or w.get("length_band") != band:
+            raise ValueError("longctx-v1 bucket and length_band must match score_from band")
+        prompt_id = w.get("source_prompt_id")
+        if not isinstance(prompt_id, str) or not prompt_id.strip():
+            raise ValueError("longctx-v1 requires non-empty source_prompt_id per window")
+        if prompt_id in seen_prompt_ids:
+            raise ValueError("longctx-v1 requires distinct source_prompt_id per window")
+        seen_prompt_ids.add(prompt_id)
+        prompt_sha = tokens_sha256(tokens[:start])
+        if "source_prompt_sha256" in w and w["source_prompt_sha256"] != prompt_sha:
+            raise ValueError("longctx-v1 source_prompt_sha256 mismatch")
+        if prompt_sha in seen_prompt_hashes:
+            raise ValueError("longctx-v1 requires distinct prompt token hashes per window")
+        seen_prompt_hashes.add(prompt_sha)
+        win_sha = tokens_sha256(tokens)
+        if win_sha in seen_window_hashes:
+            raise ValueError("longctx-v1 requires distinct window token hashes")
+        seen_window_hashes.add(win_sha)
+        cell_counts[(block, band)] += 1
+        if start >= LONGCTX_UPPER_EDGE_SCORE_FROM:
+            upper_edge_counts[block] += 1
+        if start >= LONGCTX_CEILING_MIN_SCORE_FROM:
+            has_ceiling_window = True
+        if start >= LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM[band]:
+            has_band_proof_candidate[band] = True
+    if any(count != LONGCTX_CELL_WINDOWS for count in cell_counts.values()):
+        raise ValueError(f"longctx-v1 requires exactly {LONGCTX_CELL_WINDOWS} windows in each (block, length_band) cell")
+    if any(count < LONGCTX_UPPER_EDGE_PER_DOMAIN for count in upper_edge_counts.values()):
+        raise ValueError("longctx-v1 requires at least 2 upper-edge windows (>=30720) per domain")
+    if not has_ceiling_window:
+        raise ValueError("longctx-v1 requires at least 1 window with score_from >= 32000")
+    if not all(has_band_proof_candidate.values()):
+        raise ValueError("longctx-v1 requires band-contained prefix proof candidates in both bands")
+    return manifest
+
+
+def validate_set(manifest: dict, *, allow_constructed_fixture: bool = False) -> dict:
     if manifest.get("schema") != SET_SCHEMA:
         raise ValueError("unsupported fidelity set schema")
     if manifest.get("set_sha256") != set_hash(manifest):
         raise ValueError("fidelity set hash mismatch")
+    profile = manifest.get("profile")
+    if profile == LONGCTX_PROFILE:
+        return _validate_longctx_v1_set(manifest, allow_constructed_fixture=allow_constructed_fixture)
+    if profile is not None:
+        raise ValueError(f"unsupported fidelity set profile: {profile}")
+    if "non_quality_constructed_fixture" in manifest:
+        raise ValueError("non_quality_constructed_fixture is not permitted on standard sets")
     seen = set()
     for w in manifest["windows"]:
         name = w["id"]
@@ -383,8 +530,10 @@ def validate_set(manifest: dict) -> dict:
     return manifest
 
 
-def load_set(path: Path, family: str | None = None) -> dict:
-    manifest = validate_set(json.loads(path.read_text()))
+def load_set(path: Path, family: str | None = None, *, allow_constructed_fixture: bool = False) -> dict:
+    payload = json.loads(path.read_text())
+    manifest = (validate_set(payload, allow_constructed_fixture=True)
+                if allow_constructed_fixture else validate_set(payload))
     if family is not None and manifest["family"] != family:
         raise ValueError(f"set family {manifest['family']} does not match {family}")
     from fidelity_media import has_media_adapter
@@ -517,7 +666,261 @@ def qualify_prefix(a, manifest: dict, execute) -> dict:
     return proof
 
 
-def validate_qualification(proof: dict | None, manifest: dict, identity: dict) -> None:
+def build_longctx_prefix_probe(
+    full_panel: dict,
+    band: str,
+    source_window_id: str | None = None,
+    *,
+    allow_constructed_fixture: bool = False,
+) -> dict:
+    """Build a typed proof-only two-window prefix probe bound to a sealed longctx-v1 panel."""
+    validate_set(full_panel, allow_constructed_fixture=allow_constructed_fixture)
+    if full_panel.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("build_longctx_prefix_probe requires a longctx-v1 panel")
+    if band not in LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM:
+        raise ValueError(f"unsupported longctx-v1 band: {band}")
+    min_canonical = LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM[band]
+    if source_window_id is not None:
+        source = next((w for w in full_panel["windows"] if w["id"] == source_window_id), None)
+        if source is None:
+            raise ValueError(f"unknown longctx-v1 source window: {source_window_id}")
+        if source["length_band"] != band:
+            raise ValueError(f"window {source_window_id} is in band {source['length_band']}, expected {band}")
+        if source["score_from"] < min_canonical:
+            raise ValueError(
+                f"longctx-v1 {band} prefix proof requires canonical_score_from >= {min_canonical}, "
+                f"got {source['score_from']}"
+            )
+    else:
+        candidates = [
+            w for w in full_panel["windows"]
+            if w["length_band"] == band and w["score_from"] >= min_canonical
+        ]
+        if not candidates:
+            raise ValueError(f"no band-contained prefix proof candidate in {band} (>= {min_canonical})")
+        # Prefer longest eligible window in band (for 24-32K this naturally hits the longest boundary).
+        source = max(candidates, key=lambda w: (len(w["tokens"]), w["id"]))
+    l_ext = len(source["tokens"])
+    l_short = l_ext - LONGCTX_PROOF_SHIFT
+    proof_score_from = l_short - LONGCTX_SCORED_ROWS
+    canonical_score_from = source["score_from"]
+    if proof_score_from != canonical_score_from - LONGCTX_PROOF_SHIFT:
+        raise ValueError("inconsistent longctx-v1 prefix proof geometry")
+    short_tokens = list(source["tokens"][:l_short])
+    ext_tokens = list(source["tokens"][:l_ext])
+    probe_windows = []
+    for size, name, slice_tokens in (
+        (l_short, "prefix_short", short_tokens),
+        (l_ext, "prefix_extended", ext_tokens),
+    ):
+        probe_windows.append({
+            "id": name,
+            "block": source["block"],
+            "domain": source["domain"],
+            "bucket": longctx_bucket(proof_score_from),
+            "length_band": band,
+            "tokens": slice_tokens,
+            "roles": ["ctx"] * size,
+            "score_from": proof_score_from,
+            "source_window": source["id"],
+        })
+    probe = {
+        "schema": LONGCTX_PREFIX_PROBE_SCHEMA,
+        "profile": LONGCTX_PROFILE,
+        "proof_only": True,
+        "family": full_panel["family"],
+        "checkpoint": full_panel["checkpoint"],
+        "parent_set_sha256": full_panel["set_sha256"],
+        "length_band": band,
+        "source_window": source["id"],
+        "source_window_tokens_sha256": tokens_sha256(source["tokens"]),
+        "canonical_score_from": canonical_score_from,
+        "proof_score_from": proof_score_from,
+        "lengths": [l_short, l_ext],
+        "slice_tokens_sha256": [tokens_sha256(short_tokens), tokens_sha256(ext_tokens)],
+        "proof_range_note": LONGCTX_PROOF_RANGE_NOTE,
+        "quick_windows": [],
+        "windows": probe_windows,
+    }
+    if full_panel.get("non_quality_constructed_fixture") is True:
+        probe["non_quality_constructed_fixture"] = True
+    probe["set_sha256"] = set_hash(probe)
+    return validate_longctx_prefix_probe(probe, full_panel, allow_constructed_fixture=allow_constructed_fixture)
+
+
+def validate_longctx_prefix_probe(
+    probe_panel: dict,
+    full_panel: dict,
+    *,
+    allow_constructed_fixture: bool = False,
+) -> dict:
+    """Typed proof-only internal validation entry bound to the full sealed longctx-v1 panel."""
+    validate_set(full_panel, allow_constructed_fixture=allow_constructed_fixture)
+    if full_panel.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("validate_longctx_prefix_probe requires a longctx-v1 full panel")
+    if not isinstance(probe_panel, dict) or probe_panel.get("schema") != LONGCTX_PREFIX_PROBE_SCHEMA:
+        raise ValueError("expected typed cuteafd.fidelity.prefix-probe/2 proof-only panel")
+    if probe_panel.get("profile") != LONGCTX_PROFILE or probe_panel.get("proof_only") is not True:
+        raise ValueError("longctx-v1 prefix probe must declare profile=longctx-v1 and proof_only=true")
+    if probe_panel.get("set_sha256") != set_hash(probe_panel):
+        raise ValueError("longctx-v1 prefix probe set_sha256 mismatch")
+    parent_constructed = full_panel.get("non_quality_constructed_fixture") is True
+    probe_constructed = probe_panel.get("non_quality_constructed_fixture") is True
+    if probe_panel.get("non_quality_constructed_fixture") not in (None, True) or parent_constructed != probe_constructed:
+        raise ValueError("longctx-v1 prefix probe constructed-fixture stamp differs from full panel")
+    if probe_constructed and not allow_constructed_fixture:
+        raise ValueError("non_quality_constructed_fixture prefix probe refused outside mock-test mode")
+    if (probe_panel.get("parent_set_sha256") != full_panel["set_sha256"]
+            or probe_panel.get("family") != full_panel["family"]
+            or probe_panel.get("checkpoint") != full_panel["checkpoint"]):
+        raise ValueError("longctx-v1 prefix probe parent identity mismatch")
+    band = probe_panel.get("length_band")
+    if band not in LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM:
+        raise ValueError("longctx-v1 prefix probe band invalid")
+    source = next((w for w in full_panel["windows"] if w["id"] == probe_panel.get("source_window")), None)
+    if source is None or source["length_band"] != band:
+        raise ValueError("longctx-v1 prefix probe source_window missing or wrong band")
+    canonical_score_from = source["score_from"]
+    if canonical_score_from < LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM[band]:
+        raise ValueError("longctx-v1 prefix probe canonical_score_from falls outside band-contained proof floor")
+    l_ext = len(source["tokens"])
+    l_short = l_ext - LONGCTX_PROOF_SHIFT
+    proof_score_from = l_short - LONGCTX_SCORED_ROWS
+    if longctx_bucket(proof_score_from) != band:
+        raise ValueError("longctx-v1 prefix proof_score_from escapes its band")
+    expected_slices = [source["tokens"][:l_short], source["tokens"][:l_ext]]
+    expected_hashes = [tokens_sha256(s) for s in expected_slices]
+    if (probe_panel.get("source_window_tokens_sha256") != tokens_sha256(source["tokens"])
+            or probe_panel.get("canonical_score_from") != canonical_score_from
+            or probe_panel.get("proof_score_from") != proof_score_from
+            or probe_panel.get("lengths") != [l_short, l_ext]
+            or probe_panel.get("slice_tokens_sha256") != expected_hashes
+            or probe_panel.get("quick_windows") != []):
+        raise ValueError("longctx-v1 prefix probe geometry or slice hashes mismatch")
+    windows = probe_panel.get("windows")
+    if not isinstance(windows, list) or len(windows) != 2:
+        raise ValueError("longctx-v1 prefix probe must contain exactly 2 windows")
+    for w, expected_id, expected_tokens in zip(windows, ("prefix_short", "prefix_extended"), expected_slices):
+        if (not isinstance(w, dict) or w.get("id") != expected_id
+                or w.get("tokens") != expected_tokens
+                or w.get("roles") != ["ctx"] * len(expected_tokens)
+                or w.get("score_from") != proof_score_from
+                or w.get("bucket") != band or w.get("length_band") != band
+                or w.get("block") != source["block"] or w.get("domain") != source["domain"]
+                or w.get("source_window") != source["id"]):
+            raise ValueError("longctx-v1 prefix probe window content differs from canonical literal prefix slice")
+    return probe_panel
+
+
+def validate_longctx_prefix_qualification(
+    proof: dict | None,
+    manifest: dict,
+    identity: dict,
+    source_pin: dict | None = None,
+    *,
+    allow_constructed_fixture: bool = False,
+) -> None:
+    if manifest.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("prefix/2 qualification applies only to longctx-v1 manifests")
+    if not isinstance(identity, dict) or not identity.get("snapshot_revision"):
+        raise ValueError("reference prefix/2 qualification lacks snapshot identity")
+    if not isinstance(proof, dict) or proof.get("schema") != LONGCTX_PREFIX_SCHEMA:
+        raise ValueError("longctx-v1 reference requires cuteafd.fidelity.prefix/2 qualification")
+    if proof.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("prefix/2 proof profile must be longctx-v1")
+    manifest_constructed = manifest.get("non_quality_constructed_fixture") is True
+    proof_constructed = proof.get("non_quality_constructed_fixture") is True
+    if proof.get("non_quality_constructed_fixture") not in (None, True) or manifest_constructed != proof_constructed:
+        raise ValueError("prefix/2 constructed-fixture stamp mismatches manifest")
+    if proof_constructed and not allow_constructed_fixture:
+        raise ValueError("non_quality_constructed_fixture prefix/2 proof refused outside mock-test mode")
+    vocab = proof.get("vocab")
+    if type(vocab) is not int or vocab < LONGCTX_MIN_VOCAB:
+        raise ValueError("prefix/2 qualification requires vocab > 1024")
+    if (proof.get("passed") is not True or proof.get("finite") is not True
+            or proof.get("fixed_rows") != 128
+            or proof.get("family") != manifest["family"]
+            or proof.get("set_sha256") != manifest["set_sha256"]
+            or proof.get("snapshot_identity") != identity):
+        raise ValueError("prefix/2 qualification failed or mismatched provenance")
+    proof_pin = proof.get("source_pin")
+    if not isinstance(proof_pin, dict) or not proof_pin:
+        raise ValueError("prefix/2 qualification requires non-empty source_pin")
+    if source_pin is not None and proof_pin != source_pin:
+        raise ValueError("prefix/2 qualification source_pin mismatches golden metadata")
+    windows_by_id = {w["id"]: w for w in manifest["windows"]}
+    bands = proof.get("bands")
+    if not isinstance(bands, dict) or set(bands.keys()) != {"16-24K", "24-32K"}:
+        raise ValueError("prefix/2 qualification must cover exact bands 16-24K and 24-32K")
+    for band, min_canonical in LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM.items():
+        entry = bands[band]
+        if not isinstance(entry, dict):
+            raise ValueError(f"prefix/2 {band} entry malformed")
+        src = windows_by_id.get(entry.get("source_window"))
+        if src is None or src.get("length_band") != band:
+            raise ValueError(f"prefix/2 {band} source_window missing or wrong band")
+        canonical_score_from = src["score_from"]
+        if canonical_score_from < min_canonical:
+            raise ValueError(
+                f"prefix/2 {band} canonical_score_from {canonical_score_from} is below band-contained floor {min_canonical}"
+            )
+        l_ext = len(src["tokens"])
+        l_short = l_ext - LONGCTX_PROOF_SHIFT
+        proof_score_from = l_short - LONGCTX_SCORED_ROWS
+        if l_ext > LONGCTX_MAX_TOKENS or longctx_bucket(proof_score_from) != band:
+            raise ValueError(f"prefix/2 {band} proof length or start out of bounds")
+        expected_slice_hashes = [tokens_sha256(src["tokens"][:l_short]), tokens_sha256(src["tokens"][:l_ext])]
+        logits_hashes = entry.get("logits_sha256")
+        if (entry.get("length_band") != band
+                or entry.get("source_window_tokens_sha256") != tokens_sha256(src["tokens"])
+                or entry.get("canonical_score_from") != canonical_score_from
+                or entry.get("proof_score_from") != proof_score_from
+                or entry.get("lengths") != [l_short, l_ext]
+                or entry.get("slice_tokens_sha256") != expected_slice_hashes
+                or entry.get("rows") != LONGCTX_SCORED_ROWS
+                or entry.get("vocab") != vocab
+                or entry.get("fixed_rows") != 128
+                or entry.get("passed") is not True
+                or entry.get("finite") is not True
+                or entry.get("different_rows") != []
+                or entry.get("argmax_disagreements") != 0
+                or not isinstance(logits_hashes, list) or len(logits_hashes) != 2
+                or not all(_is_sha256_hex(h) for h in logits_hashes)):
+            raise ValueError(f"prefix/2 {band} proof failed or mismatched literal prefix evidence")
+    lb = proof.get("longest_boundary")
+    if not isinstance(lb, dict):
+        raise ValueError("prefix/2 qualification requires longest_boundary evidence")
+    max_len = max(len(w["tokens"]) for w in manifest["windows"])
+    lb_src = windows_by_id.get(lb.get("source_window"))
+    if lb_src is None or len(lb_src["tokens"]) != max_len or max_len > LONGCTX_MAX_TOKENS:
+        raise ValueError("prefix/2 longest_boundary must reference a longest canonical window (<= 32768)")
+    if (lb.get("source_window_tokens_sha256") != tokens_sha256(lb_src["tokens"])
+            or lb.get("canonical_score_from") != lb_src["score_from"]
+            or lb.get("length") != max_len
+            or lb.get("rows") != LONGCTX_SCORED_ROWS
+            or lb.get("vocab") != vocab
+            or lb.get("passed") is not True
+            or lb.get("finite") is not True
+            or lb.get("bit_exact") is not True
+            or lb.get("different_rows") != []
+            or lb.get("argmax_disagreements") != 0
+            or not _is_sha256_hex(lb.get("logits_sha256"))):
+        raise ValueError("prefix/2 longest_boundary proof failed or mismatched provenance")
+
+
+def validate_qualification(
+    proof: dict | None,
+    manifest: dict,
+    identity: dict,
+    *,
+    source_pin: dict | None = None,
+    allow_constructed_fixture: bool = False,
+) -> None:
+    if manifest.get("profile") == LONGCTX_PROFILE:
+        validate_longctx_prefix_qualification(
+            proof, manifest, identity, source_pin, allow_constructed_fixture=allow_constructed_fixture
+        )
+        return
     if not isinstance(identity, dict) or not identity.get("snapshot_revision"):
         raise ValueError("reference prefix qualification lacks snapshot identity")
     if not isinstance(proof, dict) or proof.get("schema") != "cuteafd.fidelity.prefix/1":
@@ -536,13 +939,19 @@ def validate_qualification(proof: dict | None, manifest: dict, identity: dict) -
         raise ValueError("reference prefix-invariance qualification failed or mismatched provenance")
 
 
-def validate_reference(meta: dict, manifest: dict) -> int:
+def validate_reference(meta: dict, manifest: dict, *, allow_constructed_fixture: bool = False) -> int:
     """Admit either qualified tiled replay or explicit full-sequence official arithmetic."""
     identity = meta.get("snapshot_identity")
     if meta.get("geometry", "tiled") != "official-full":
         if "official_full" in meta:
             raise ValueError("official-full evidence requires explicit geometry")
-        validate_qualification(meta.get("prefix_qualification"), manifest, identity)
+        validate_qualification(
+            meta.get("prefix_qualification"),
+            manifest,
+            identity,
+            source_pin=meta.get("source_pin"),
+            allow_constructed_fixture=allow_constructed_fixture,
+        )
         return meta["prefix_qualification"]["vocab"]
     if any(k in meta for k in ("prefix_qualification", "fixed_rows", "official_forward")):
         raise ValueError("official-full must not claim tiled qualification")
