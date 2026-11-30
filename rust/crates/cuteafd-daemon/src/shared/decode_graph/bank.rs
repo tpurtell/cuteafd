@@ -643,24 +643,48 @@ mod device_tests {
 
     /// A launch's graphs never outlive its banks: the same signature reuses a live bank's cold
     /// graph, but never a dropped bank's, even while another bank keeps the device cache alive.
+    ///
+    /// This uses the C stand-in, so it covers only the Rust cache and error handling. It doesn't show
+    /// real CUDA capture, update, instantiation, upload, stream order, handle rejection, cleanup or
+    /// memory use, and it doesn't replace any GPU test.
+    ///
+    /// The live cases check `bank_lane` and `cold_age`. In the dropped cases, `remove_bank` hides both
+    /// of them. If it leaves the record behind, the last case reuses that graph, through all three.
     #[test]
     fn a_dropped_bank_leaves_no_donor_for_the_same_signature() -> anyhow::Result<()> {
         use super::super::GraphOwner;
+        use anyhow::Context as _;
         use std::mem::ManuallyDrop;
         // The fixture frees a graph when its owner drops and, unlike the native side, never
         // rejects a stale handle. This test never frees its few graphs (the process leaks them, and each
         // test loads its own fixture), so a donor left behind by a bug fails an assertion instead
-        // of reading freed memory.
+        // of reading freed memory. The next test checks cleanup, where nothing can reuse the graph.
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory_usage(&library, 0, 128 << 20, 0)?;
-        // Only whether the donor bank is dropped differs between the two runs.
-        for (device, dropped) in [(-164_431, false), (-164_432, true)] {
+        // Written by hand: each lane's cycles before and after the donor's capture on lane 1, and whether
+        // it's reused. A graph is cold once its own lane is more than one cycle past its last use.
+        #[rustfmt::skip]
+        const CASES: [(i32, &str, bool, [usize; 2], [usize; 2], bool); 6] = [
+            (-264_501, "live, its own lane is cold", false, [0, 0], [0, 2], true),
+            (-264_502, "live, only the other lane is cold", false, [0, 0], [2, 0], false),
+            (-264_503, "live, used one cycle ago", false, [0, 3], [0, 1], false),
+            (-264_504, "live, both lanes are cold", false, [0, 0], [2, 2], true),
+            (-264_505, "dropped, its own lane is cold", true, [0, 0], [0, 2], false),
+            (-264_506, "dropped, both lanes are cold", true, [0, 0], [2, 2], false),
+        ];
+        for (device, case, dropped, before, after, reused) in CASES {
+            let first_event = fixture.events()?.len();
             let mut donor = GraphBank::new();
             let mut receiver = GraphBank::new();
             for bank in [&mut donor, &mut receiver] { bank.attach_device_for_test(device, 100, site())?; }
             donor.cache_lane_owner(1);
             receiver.cache_lane_owner(0);
+            let cache = receiver.device.as_ref().unwrap().cache.clone();
+            let advance = |cycles: [usize; 2]| for (lane, cycles) in cycles.into_iter().enumerate() {
+                cache.lock().unwrap().advance_for_update_fixture(lane, cycles);
+            };
+            advance(before);
             let mut ticket = donor.cache_ticket(&1, false, None).unwrap();
             // SAFETY: no fixture device work or captured allocations.
             let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
@@ -671,34 +695,107 @@ mod device_tests {
             let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, raw, ())? });
             donor.cache_commit(1, owner, ticket, nodes as u64, width, spans);
             donor.cache_measured(10);
-            let cache = receiver.device.as_ref().unwrap().cache.clone();
-            cache.lock().unwrap().advance_for_update_fixture(1, 2);
-            // Dropping a bank never lowers the charge, so both runs are at the limit and look for a donor.
+            advance(after);
+            // Dropping a bank never lowers the charge, so every case is at the limit and looks for a donor.
             cache.lock().unwrap().set_soft_limit_for_fixture(10);
             let donor = if dropped { drop(donor); None } else { Some(donor) };
-            let mut updated = false;
-            if let Some(mut ticket) = receiver.cache_ticket(&2, false, None) {
-                // SAFETY: source-only fixture records no work.
-                let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
-                assert_eq!(source.signature, signature, "both runs must offer the same signature");
-                if let Ok((new, nodes, width, spans, _)) = ticket.complete_source(&library, source, std::ptr::null_mut()) {
-                    updated = ticket.updated;
-                    // SAFETY: the receiver owns this new or transferred graph.
-                    let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, new, ())? });
-                    receiver.cache_commit(2, owner, ticket, nodes as u64, width, spans);
-                }
-            }
-            assert_eq!(updated, !dropped, "donor bank dropped: {dropped}");
+            // With no donor, the receiver still gets a ticket for a new graph, so every case must have one.
+            let mut ticket = receiver.cache_ticket(&2, false, None).with_context(|| format!("{case}: no ticket"))?;
+            // SAFETY: source-only fixture records no work.
+            let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+            assert_eq!(source.signature, signature, "{case}: the receiver must offer the same signature");
+            let (new, nodes, width, spans, _) = ticket.complete_source(&library, source, std::ptr::null_mut())
+                .with_context(|| format!("{case}: the receiver's graph failed"))?;
+            let updated = ticket.updated;
+            // SAFETY: the receiver owns this new or transferred graph.
+            let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, new, ())? });
+            receiver.cache_commit(2, owner, ticket, nodes as u64, width, spans);
+            assert_eq!(updated, reused, "{case}: reused a donor's graph");
+            // Instantiate and upload the donor's graph, then update and upload it, or make and upload a new one.
+            // The transfer has no event of its own.
+            assert_eq!(&fixture.events()?[first_event..], if reused { "GuUu" } else { "GuGu" }, "{case}");
             let snapshot = super::super::device::snapshots().into_iter().find(|row| row.device == device).unwrap();
-            assert!(snapshot.charged >= 10, "below the soft limit, no donor is looked for");
-            let (updates, failures, none_found) = snapshot.cycles.get(&Cycle::Decode).map_or((0, 0, 0),
-                |counters| (counters.updates_soft, counters.update_failures, counters.no_cold_donor_soft));
-            assert_eq!(updates, u64::from(!dropped), "donor bank dropped: {dropped}");
-            assert_eq!(none_found, u64::from(dropped), "the receiver must look, and find a donor only in a live bank");
+            assert!(snapshot.charged >= 10, "{case}: below the soft limit, no donor is looked for");
+            let counters = &snapshot.cycles[&Cycle::Decode];
             // The native side may reject a stale handle, so even offering one counts as a failure here.
-            assert_eq!(failures, 0, "a dropped bank's graph was offered as a donor");
+            assert_eq!((counters.updates_soft, counters.no_cold_donor_soft, counters.update_failures),
+                (u64::from(reused), u64::from(!reused), 0), "{case}: updates, no donor found, failed updates");
             drop((donor, receiver));
         }
+        Ok(())
+    }
+
+    /// The owner's drop destroys its graph exactly once, after its bank is gone. Only this bank used the
+    /// cache, and its ticket is settled, so nothing can use the graph, whatever `remove_bank` leaves
+    /// behind. The stand-in writes one `g` for each destroy call, so this never reads a freed graph. It
+    /// doesn't show real CUDA cleanup or memory use.
+    #[test]
+    fn a_graph_is_destroyed_once_after_its_bank_and_last_owner_are_dropped() -> anyhow::Result<()> {
+        use super::super::GraphOwner;
+        use std::rc::Rc;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory_usage(&library, 0, 128 << 20, 0)?;
+        let mut bank = GraphBank::new();
+        bank.attach_device_for_test(-264_511, 100, site())?;
+        let cache = std::sync::Arc::downgrade(&bank.device.as_ref().unwrap().cache);
+        let mut ticket = bank.cache_ticket(&1, false, None).unwrap();
+        // SAFETY: no fixture device work or captured allocations.
+        let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+        let (raw, nodes, width, spans, _) = ticket.complete_source(&library, source, std::ptr::null_mut())?;
+        // SAFETY: fixture graph never uses device allocations.
+        let owner = Rc::new(unsafe { GraphOwner::new(&library, 0, raw, ())? });
+        bank.cache_commit(1, Rc::clone(&owner), ticket, nodes as u64, width, spans);
+        assert_eq!((Rc::strong_count(&owner), fixture.events()?), (2, "Gu".to_owned()), "in the bank");
+        drop(bank);
+        assert_eq!((Rc::strong_count(&owner), fixture.events()?), (1, "Gu".to_owned()), "after the bank's drop");
+        assert!(cache.upgrade().is_none(), "nothing else has this device's cache");
+        drop(owner);
+        assert_eq!(fixture.events()?, "Gug", "destroyed once");
+        Ok(())
+    }
+
+    /// The stand-in refuses to instantiate a new graph. The exact error must reach the caller, and settling
+    /// it must leave no reservation. The same key can then capture again. This doesn't cover an update,
+    /// transfer or upload error, or any real CUDA error.
+    #[test]
+    fn a_new_graph_error_reaches_the_caller_and_leaves_no_reservation() -> anyhow::Result<()> {
+        use super::super::GraphOwner;
+        use std::mem::ManuallyDrop;
+        const DEVICE: i32 = -264_512;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory_usage(&library, 0, 128 << 20, 0)?;
+        let reserved = || {
+            let row = super::super::device::snapshots().into_iter().find(|row| row.device == DEVICE).unwrap();
+            (row.pending_capture, row.pools.live_execs)
+        };
+        let mut bank = GraphBank::new();
+        bank.attach_device_for_test(DEVICE, 100, site())?;
+        let mut ticket = bank.cache_ticket(&1, false, None).unwrap();
+        assert_eq!(reserved(), (10, 1), "the ticket's reservation");
+        // SAFETY: no fixture device work or captured allocations.
+        let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+        // 5 isn't the allocation-failure status, which has its own recovery.
+        fixture.configure_capture(&library, 5)?;
+        let failed = ticket.complete_source(&library, source, std::ptr::null_mut());
+        let error = ticket.capture_result(failed).err().expect("the failed graph was accepted");
+        fixture.configure_capture(&library, 0)?;
+        assert_eq!(error.downcast_ref(), Some(&cuteafd_ffi::NativeStatusError {
+            context: "cuda_graph_source_instantiate".into(), status: 5, detail: "injected CPU fixture failure".into() }),
+            "the exact error: {error:#}");
+        assert!(!ticket.updated);
+        drop(ticket);
+        assert_eq!((reserved(), fixture.events()?), ((0, 0), String::new()), "after the error");
+        let mut ticket = bank.cache_ticket(&1, false, None).expect("the same key can capture again");
+        // SAFETY: no fixture device work or captured allocations.
+        let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+        let (raw, nodes, width, spans, _) = ticket.complete_source(&library, source, std::ptr::null_mut())?;
+        // SAFETY: fixture graph never uses device allocations. Never freed, as in the donor test.
+        let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, raw, ())? });
+        bank.cache_commit(1, owner, ticket, nodes as u64, width, spans);
+        assert!(bank.cached_launch(&1).is_some());
+        assert_eq!(fixture.events()?, "Gu", "one new graph, then its upload");
         Ok(())
     }
 
