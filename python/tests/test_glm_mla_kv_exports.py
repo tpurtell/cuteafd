@@ -199,7 +199,7 @@ def test_worklist_adds_only_variants_without_precision_alternates(exporter, monk
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
     props = types.SimpleNamespace(major=12, minor=0)
     argv = ["--output-dir", str(tmp_path), "--geometry", "glm,glm2,glmf,glmf2,ml4", "--context-split", "on"]
-    _, default = exporter.build_worklist(exporter.parse_args(argv), props)
+    _, default = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "fp8"]), props)
     manifest, work = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "i8,bf16"]), props)
     names = lambda items: [(family, stem, op, params) for family, stem, op, params, _ in items]
     assert names(item for item in work if item[3].get("kv_cache", "fp8") == "fp8") == names(default)
@@ -211,6 +211,37 @@ def test_worklist_adds_only_variants_without_precision_alternates(exporter, monk
     assert {family for family, stem in added if stem.startswith("sparse_mla_partial_")} == {"glm", "glmf", "ml4"}
     # BF16 / integer records have one reader: no attention-precision alternates of them.
     assert not [stem for stem, params in added.items() if "attention_precision" in params]
+
+
+def test_each_geometry_exports_its_own_records_by_default(exporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    glm, flash = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"), ("fp8", "bf16", "i8", "i4")
+    expected = {**dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), glm),
+                **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), flash),
+                "flash": ("fp8",), "hy4": ("fp8",), "kimik3": ("fp8",), "qwen4": ("fp8",)}
+    assert exporter.geometry_kv_caches("families", list(expected), True) == expected
+    assert exporter.geometry_kv_caches("i8", ["glm", "qwen4"], False) == dict.fromkeys(("glm", "qwen4"), ("fp8", "i8"))
+    props = types.SimpleNamespace(major=12, minor=0)
+    argv = ["--output-dir", str(tmp_path), "--geometry", "glm,glm2,glmf,glmf2,glm_stage,glmf_stage,ml4",
+            "--context-split", "on"]
+    _, fp8 = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "fp8"]), props)
+    _, work = exporter.build_worklist(exporter.parse_args(argv), props)
+    names = lambda items: [(family, stem, op, params) for family, stem, op, params, _ in items]
+    # FP8's programs are the same, in the same order. The rest are only other records' programs.
+    added = [item for item in work if item[3].get("kv_cache", "fp8") != "fp8"]
+    assert names(item for item in work if item[3].get("kv_cache", "fp8") == "fp8") == names(fp8)
+    assert len({item[:2] for item in work}) == len(work) == len(fp8) + len(added)
+    flash_records = {params["kv_cache"] for family, _, _, params, _ in added if family.startswith("glmf")}
+    assert flash_records == {"bf16", "i8", "i4"}
+    assert {params["kv_cache"] for family, _, _, params, _ in added if family == "glm"} == {
+        "bf16", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8"}
+
+
+def test_both_builds_use_the_default_records():
+    """The native build and the placement inputs take each geometry's list from the exporter itself."""
+    for path in ("native/cmake/shared/dsv4_programs.cmake", "scripts/build/export-placement-inputs.py",
+                 "scripts/build/placement-jobs.json"):
+        assert "mla-kv-caches" not in (ROOT / path).read_text(), path
 
 
 def test_spellings_and_refusals(exporter, monkeypatch):
