@@ -1687,46 +1687,228 @@ mod tests {
         let programs = library.programs()?.with_manifest(std::path::Path::new(&std::env::var("CUTEAFD_PROGRAM_MANIFEST")?))?;
         let checkpoint = Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let cfg = Config::parse(&checkpoint)?;
-        let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
-            .unwrap_or_else(|_| "bf16".into()).parse()?;
-        let sequences = 4u64;
-        let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
-        let cache = CacheRank::new(device, layout.clone(), 0, sequences, 2, 1, usize::MAX)?;
         let contract = CoordinatorContract::from_checkpoint(&checkpoint)?;
         let rope = Rc::new(TargetTables::load(device, &programs, &contract, "step5_", u64::MAX, &[])?);
-        let arena = Arena::new(device, usize::try_from(native::mtp_forecast_workspace(64, 3, kv_format)?)?, crate::shared::memory::TEST)?;
-        let stream = Rc::new(Stream::new(device)?);
-        let (runtime, records) = crate::shared::experts::rtx::dense::recording(||
-            Runtime::load(&contract, rope.clone(), &arena, stream.clone(), &programs, &checkpoint,
-                &cache, 3, 64, u64::MAX, &[]))?;
-        crate::shared::experts::rtx::dense::fill_records_by_mount(&library, &records, |_| stream.raw)?;
         let source = checkpoint.tensors.iter().find(|t| t.meta.name == "model.embed_tokens.weight")
             .context("Step-5 embedding fixture source")?;
         let source = EmbedSource::new(&checkpoint.snapshot, &source.shard, &source.meta, H)?;
         let (embedding, ()) = device.run(|| TokenEmbedding::load(&library, source, EmbedPlacement::Gpu, || Ok(())))?;
         let hidden = std::fs::read(std::path::Path::new(&std::env::var("CUTEAFD_STEP5_MTP_FIXTURE_DIR")?)
             .join("target_hidden.bin"))?;
-        let frontiers = [32usize, 2, 48, 64];
-        let anchors = [19u32, 23, 29, 31];
-        let depths = [3usize, 3, 0, 2];
-        for (seq, &frontier) in frontiers.iter().enumerate() {
-            let tokens: Vec<u32> = (11..11 + frontier as u32).map(|t| t + seq as u32 * 7).collect();
-            cache.reset_sequence(seq as u64)?;
-            device.run(|| library.copy_h2d(cache.length(seq as u64, false)?, &(frontier as u64).to_le_bytes()))?;
-            let history = cache.request_component(layout.ranks[0].mtp_hidden.context("target hidden history")?, seq as u64)?;
-            device.run(|| library.copy_h2d(slice(history, 0, frontier * H * 2)?, &hidden[..frontier * H * 2]))?;
-            runtime.catch_up(&cache, seq as u64, 0, &tokens, &embedding)?;
+        let formats: Vec<GqaPlaneKvLayout> = match std::env::var("CUTEAFD_STEP5_KV_CACHE") {
+            Ok(value) => vec![value.parse()?],
+            Err(std::env::VarError::NotPresent) => vec![GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8],
+            Err(error) => return Err(error.into()),
+        };
+        let cases: [(usize, Option<u32>, usize); 5] = [
+            (32, Some(19), 3), // full depth 3
+            (2, Some(23), 3),  // frontier-clamped depth 2
+            (48, None, 0),     // open anchor, inactive
+            (40, Some(29), 0), // closed anchor, depth 0
+            (64, Some(31), 3), // trailing depth 3 after inactive/partial entries
+        ];
+        let count = cases.len();
+        let max_frontier = cases.iter().map(|&(f, _, _)| f).max().unwrap_or(0);
+        ensure!(hidden.len() >= max_frontier * H * 2, "Step-5 wave fixture history too short");
+
+        let read_bytes = |buffer: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+            let mut data = vec![0u8; buffer.bytes];
+            device.run(|| library.copy_d2h_quiescent(&mut data, buffer))?;
+            Ok(data)
+        };
+
+        for kv_format in formats {
+            let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(
+                &cfg, 1, 1024, 3, 64, 64, kv_format,
+            )?;
+            // Two disjoint sequence slot groups: [0..count) for the hand-drained
+            // serial reference arm, [count..2*count) for the batched draft_wave arm.
+            let mut cache = CacheRank::new(device, layout.clone(), 0, (count * 2) as u64, 2, 1, usize::MAX)?;
+            let arena = Arena::new(
+                device,
+                usize::try_from(native::mtp_forecast_workspace(64, 3, kv_format)?)?,
+                crate::shared::memory::TEST,
+            )?;
+            let stream = Rc::new(Stream::new(device)?);
+            let (runtime, records) = crate::shared::experts::rtx::dense::recording(|| {
+                Runtime::load(
+                    &contract, rope.clone(), &arena, stream.clone(), &programs, &checkpoint,
+                    &cache, 3, 64, u64::MAX, &[],
+                )
+            })?;
+            crate::shared::experts::rtx::dense::fill_records_by_mount(&library, &records, |_| stream.raw)?;
+
+            let kv_row_bytes = kv_format.plane_record_bytes(4, 192);
+            let history_ring = layout.mtp_history.context("Step-5 MTP hidden history ring")?;
+            let state = &layout.ranks[0];
+
+            // Initialize both disjoint slot groups with identical canonical history
+            // and distinct non-zero poison bytes in every speculative proposal slot.
+            for (arm, poison) in [(0usize, 0xA5u8), (1usize, 0x5Au8)] {
+                for (i, &(frontier, _, _)) in cases.iter().enumerate() {
+                    let seq = (arm * count + i) as u64;
+                    let tokens: Vec<u32> = (11..11 + frontier as u32).map(|t| t + i as u32 * 7).collect();
+                    cache.reset_sequence(seq)?;
+                    device.run(|| library.copy_h2d(cache.length(seq, false)?, &(frontier as u64).to_le_bytes()))?;
+                    let target_hist = cache.request_component(state.mtp_hidden.context("target hidden history")?, seq)?;
+                    device.run(|| library.copy_h2d(slice(target_hist, 0, frontier * H * 2)?, &hidden[..frontier * H * 2]))?;
+                    runtime.catch_up(&cache, seq, 0, &tokens, &embedding)?;
+                }
+                cache.drain()?;
+                for (i, &(frontier, _, _)) in cases.iter().enumerate() {
+                    let seq = (arm * count + i) as u64;
+                    for stage in 0..3 {
+                        let base = frontier.saturating_sub(stage + 1) as u64;
+                        let rows = (stage + 1) as u64;
+                        let sliding = state.sliding.iter().find(|s| s.mtp && s.layer == 92 + stage)
+                            .context("Step-5 predictor KV layer missing")?;
+                        for span in [sliding.key, sliding.value] {
+                            let plane = cache.request_component(span, seq)?;
+                            for run in layout.mtp_ring.proposal(base, rows).context("poison KV proposal")? {
+                                let dst = slice(plane, run.slot as usize * kv_row_bytes, run.rows as usize * kv_row_bytes)?;
+                                let fill = vec![poison; dst.bytes];
+                                device.run(|| library.copy_h2d(dst, &fill))?;
+                            }
+                        }
+                        let hist = cache.request_component(state.mtp_stage_hidden[stage], seq)?;
+                        for run in history_ring.proposal(base, rows).context("poison history proposal")? {
+                            let dst = slice(hist, run.slot as usize * H * 4, run.rows as usize * H * 4)?;
+                            let fill = vec![poison; dst.bytes];
+                            device.run(|| library.copy_h2d(dst, &fill))?;
+                        }
+                    }
+                }
+            }
+
+            // Arm 1: explicit hand-drained serial reference on slots [0..count),
+            // completely independent of `draft_wave` and `Runtime::selected`.
+            let mut serial_words: Vec<Vec<[u8; 8]>> = Vec::with_capacity(count);
+            let mut serial_tokens: Vec<Vec<u32>> = Vec::with_capacity(count);
+            for (i, &(frontier, anchor, depth)) in cases.iter().enumerate() {
+                let seq = i as u64;
+                let effective = anchor.map_or(0, |_| depth.min(frontier));
+                let mut words = Vec::with_capacity(effective);
+                let mut tokens = Vec::with_capacity(effective);
+                if let Some(anchor) = anchor.filter(|_| effective > 0) {
+                    let mut stages = runtime.stages.borrow_mut();
+                    cache.fence()?;
+                    let mut selected = Vec::with_capacity(effective);
+                    for (stage, owner) in stages.iter_mut().take(effective).enumerate() {
+                        let base = (frontier - stage - 1) as u64;
+                        let buf = owner.propose(&cache, seq, base, anchor, &selected, &embedding)?;
+                        stream.drain()?;
+                        let mut raw = [0u8; 8];
+                        device.run(|| library.copy_d2h_quiescent(&mut raw, slice(buf, 0, 8)?))?;
+                        ensure!(raw[4..] == [0; 4], "serial hand-drained predictor produced non-finite status");
+                        tokens.push(u32::from_le_bytes(raw[..4].try_into()?));
+                        words.push(raw);
+                        selected.push(buf);
+                    }
+                    for owner in stages.iter_mut() {
+                        owner.uploads.mark_drained();
+                    }
+                }
+                serial_words.push(words);
+                serial_tokens.push(tokens);
+            }
+
+            // Arm 2: batched `draft_wave` on independent slots [count..2*count)
+            // with pre-poisoned pinned landing storage so uncopied bytes fail closed.
+            runtime.selected.borrow_mut().bytes_mut().fill(0xCC);
+            let states: Vec<DraftState> = cases.iter().map(|&(_, anchor, _)| DraftState {
+                anchor,
+                open: anchor.is_none(),
+            }).collect();
+            let wave_requests: Vec<DraftRequest<'_>> = cases.iter().enumerate().map(|(i, &(frontier, _, depth))| {
+                DraftRequest {
+                    sequence: (count + i) as u64,
+                    frontier,
+                    state: &states[i],
+                    depth,
+                }
+            }).collect();
+            let batched_tokens = runtime.draft_wave(&cache, &wave_requests, &embedding)?;
+            ensure!(
+                batched_tokens == serial_tokens,
+                "batched MTP draft_wave tokens differed from hand-drained serial reference ({kv_format}): {batched_tokens:?} != {serial_tokens:?}"
+            );
+
+            // Verify raw 8-byte (token, nonfinite-status) words in Runtime::selected.
+            {
+                let landing = runtime.selected.borrow();
+                let planned = plan_draft_wave(&wave_requests, 3, landing.buffer.bytes)?;
+                for entry in &planned {
+                    let expected = &serial_words[entry.request_index];
+                    let actual_slice = &landing.bytes()[entry.landing_offset..entry.landing_offset + entry.depth * 8];
+                    let actual: Vec<[u8; 8]> = actual_slice
+                        .chunks_exact(8)
+                        .map(|c| c.try_into().unwrap())
+                        .collect();
+                    ensure!(
+                        actual == *expected,
+                        "batched MTP landing (token, status) bytes differed for request {} ({kv_format})",
+                        entry.request_index
+                    );
+                }
+            }
+
+            // Compare proposal KV/history bytes for active stages, verify inactive
+            // stages kept their arm-specific poison untouched, and verify canonical marks.
+            cache.drain()?;
+            for (i, &(frontier, anchor, depth)) in cases.iter().enumerate() {
+                let serial_seq = i as u64;
+                let batched_seq = (count + i) as u64;
+                let effective = anchor.map_or(0, |_| depth.min(frontier));
+                for stage in 0..3 {
+                    let base = frontier.saturating_sub(stage + 1) as u64;
+                    let rows = (stage + 1) as u64;
+                    let sliding = state.sliding.iter().find(|s| s.mtp && s.layer == 92 + stage)
+                        .context("Step-5 predictor KV layer missing")?;
+                    for (plane_name, span) in [("key", sliding.key), ("value", sliding.value)] {
+                        let serial_plane = cache.request_component(span, serial_seq)?;
+                        let batched_plane = cache.request_component(span, batched_seq)?;
+                        for run in layout.mtp_ring.proposal(base, rows).context("compare KV proposal")? {
+                            let off = run.slot as usize * kv_row_bytes;
+                            let len = run.rows as usize * kv_row_bytes;
+                            let a = read_bytes(slice(serial_plane, off, len)?)?;
+                            let b = read_bytes(slice(batched_plane, off, len)?)?;
+                            if stage < effective {
+                                ensure!(a == b, "proposal KV {plane_name} mismatch seq={i} stage={stage} ({kv_format})");
+                                ensure!(b.iter().any(|&v| v != 0x5A), "batched KV {plane_name} still poisoned seq={i} stage={stage}");
+                            } else {
+                                ensure!(a.iter().all(|&v| v == 0xA5) && b.iter().all(|&v| v == 0x5A),
+                                    "inactive stage KV {plane_name} mutated seq={i} stage={stage} ({kv_format})");
+                            }
+                        }
+                    }
+                    let serial_hist = cache.request_component(state.mtp_stage_hidden[stage], serial_seq)?;
+                    let batched_hist = cache.request_component(state.mtp_stage_hidden[stage], batched_seq)?;
+                    for run in history_ring.proposal(base, rows).context("compare history proposal")? {
+                        let off = run.slot as usize * H * 4;
+                        let len = run.rows as usize * H * 4;
+                        let a = read_bytes(slice(serial_hist, off, len)?)?;
+                        let b = read_bytes(slice(batched_hist, off, len)?)?;
+                        if stage < effective {
+                            ensure!(a == b, "proposal own-history mismatch seq={i} stage={stage} ({kv_format})");
+                            ensure!(b.iter().any(|&v| v != 0x5A), "batched own-history still poisoned seq={i} stage={stage}");
+                        } else {
+                            ensure!(a.iter().all(|&v| v == 0xA5) && b.iter().all(|&v| v == 0x5A),
+                                "inactive stage own-history mutated seq={i} stage={stage} ({kv_format})");
+                        }
+                    }
+                }
+                cache.capture(serial_seq, 0, frontier as u64)?;
+                cache.capture(batched_seq, 1, frontier as u64)?;
+                cache.drain()?;
+                let mark_serial = read_bytes(cache.mark_view(0)?)?;
+                let mark_batched = read_bytes(cache.mark_view(1)?)?;
+                ensure!(
+                    mark_serial == mark_batched,
+                    "canonical cache mark differed between serial and batched wave seq={i} ({kv_format})"
+                );
+            }
+            eprintln!("Step-5 multi-sequence MTP draft_wave matched hand-drained serial reference byte-exact (tokens, status, proposal KV/history, canonical marks; {kv_format})");
         }
-        let states: Vec<DraftState> = anchors.iter().map(|&a| DraftState { anchor: Some(a), open: false }).collect();
-        let serial: Vec<Vec<u32>> = (0..frontiers.len()).map(|i| {
-            runtime.draft(&cache, i as u64, frontiers[i], &states[i], depths[i], &embedding)
-        }).collect::<Result<_>>()?;
-        let wave_requests: Vec<DraftRequest<'_>> = (0..frontiers.len()).map(|i| DraftRequest {
-            sequence: i as u64, frontier: frontiers[i], state: &states[i], depth: depths[i],
-        }).collect();
-        let batched = runtime.draft_wave(&cache, &wave_requests, &embedding)?;
-        ensure!(batched == serial, "batched MTP draft wave differed from serial drains: {batched:?} != {serial:?}");
-        eprintln!("Step-5 multi-sequence MTP draft wave matched serial per-sequence drains byte-exact ({kv_format})");
         Ok(())
     }
 }
