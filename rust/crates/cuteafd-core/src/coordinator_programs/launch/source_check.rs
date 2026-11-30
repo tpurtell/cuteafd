@@ -622,7 +622,7 @@ fn anything_unclear_is_production_code() {
         ("one/src/lost.rs", &format!("mod kid; {USE}")),
         ("one/src/lost/kid.rs", USE),
     ]);
-    assert_eq!(undeclared.unwrap(), ["one/src/lost.rs", "one/src/lost/kid.rs"]);
+    assert_eq!(undeclared.unwrap(), ["one/src/lost/kid.rs", "one/src/lost.rs"]);
     let two_files = files_used("two-files", &[
         ("one/src/lib.rs", "#[cfg(test)] #[path = \"x.rs\"] mod beside; #[cfg(test)] #[path = \"lost/x.rs\"] mod inside;"),
         ("one/src/lost.rs", "#[cfg(test)] mod x;"),
