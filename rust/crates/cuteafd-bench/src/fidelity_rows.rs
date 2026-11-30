@@ -209,6 +209,53 @@ mod tests {
         assert!(normalize(&mut [f64::NAN]).is_err());
     }
     #[test]
+    fn normalized_log_probabilities_are_never_positive() {
+        let large = |peak: f64| (0..262_144).map(|i| if i == 77 { peak } else { -20.0 - (i % 97) as f64 * 0.37 })
+            .collect::<Vec<f64>>();
+        let mut cases = vec![vec![0.0], vec![-0.7; 2], vec![3.25; 1000], vec![-12.5; 262_144],
+            large(0.0), large(-1e-7), large(40.0)];
+        for other in [-1.0, -20.0, -36.0, -37.0, -50.0, -800.0, f64::NEG_INFINITY] {
+            for top in [0.0, -1e-17, -f64::from(f32::EPSILON), 1e-6, 17.3] {
+                cases.push(vec![top, other, other]);
+                cases.push(vec![f64::NEG_INFINITY, other, top]);
+            }
+        }
+        for mut row in cases {
+            normalize(&mut row).unwrap();
+            for lp in &row { assert!(-lp >= 0.0, "nll {:e} from {} values", -lp, row.len()); }
+        }
+    }
+    #[test]
+    fn only_compact_scoring_replaces_the_saved_nll() {
+        use crate::reference::{CompactPosition, Top};
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let temporary = tempfile::tempdir().unwrap();
+        let (root, dump) = (temporary.path(), temporary.path().join("dump"));
+        let path = root.join("reference.bin");
+        std::fs::write(&path, [0xb98bu16.to_le_bytes(), 0xb98bu16.to_le_bytes()].concat()).unwrap();
+        let rows = RowsManifest { schema: "cuteafd.fidelity.rows/1".into(), set_sha256: "set".into(),
+            checkpoint: "checkpoint".into(), vocab: 2, dtype: "<f2".into(), kind: "log_softmax".into(),
+            windows: vec![RowsWindow { id: "A1".into(), path: "reference.bin".into(), sha256: sha256(&path).unwrap(),
+                positions: vec![1], shape: vec![1, 2] }] };
+        let window = Window { id: "A1".into(), block: "A".into(), bucket: "0-2K".into(), tokens: vec![0, 0],
+            roles: vec!["ctx".into(), "gen".into()], score_from: 1, top_k: 2, media: Vec::new(),
+            positions: vec![CompactPosition { pos: 1, next: 0, next_lp: -2.0f64.ln(),
+                top: vec![Top { id: 0, lp: -2.0f64.ln() }, Top { id: 1, lp: -2.0f64.ln() }],
+                tail_lp: f64::NEG_INFINITY }] };
+        let probe = Probe::new(ProbeSpec { dump_rows: Some(dump.clone()), want: window.want(), top_k: 2,
+            ..ProbeSpec::default() });
+        probe.row(1, &[0.0, 0.0]);
+        let mut scored = window.score(&probe.record().rows);
+        scored.records[0].nll = 123.0;
+        score(root, &rows, &window, &dump, &mut scored).unwrap();
+        assert_eq!(scored.records[0].nll, 123.0);
+        let mut compact = window.clone();
+        compact.positions[0].top.truncate(1);
+        compact.positions[0].tail_lp = -2.0f64.ln();
+        score_compact(2, &compact, &dump, &mut scored).unwrap();
+        assert!((scored.records[0].nll - 2.0f64.ln()).abs() < 1e-12);
+    }
+    #[test]
     fn full_rows_match_probe_and_reject_corrupt_reference() {
         use crate::reference::{CompactPosition, Top};
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};

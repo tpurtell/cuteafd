@@ -346,7 +346,7 @@ fn store(local: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'static str> {
+pub(crate) fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'static str> {
     if repo != REPOSITORY { return None; }
     match (commit, config) {
         (FLASH_REVISION, FLASH_CONFIG) => Some(FLASH_MANIFEST_SHA256),

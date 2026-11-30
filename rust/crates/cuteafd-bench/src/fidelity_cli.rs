@@ -77,6 +77,23 @@ pub enum Action {
         #[arg(long)]
         layout_ab: bool,
     },
+    /// Report one candidate A / baseline B pair: comparison, verdicts, generated-row NLL and block C. CPU only.
+    ///
+    /// Exit 0 means only that this report's checks were met. It is not proof that the record qualifies:
+    /// producer proof, every other required panel's report and the other checks are still needed.
+    PairedEvidence {
+        a: PathBuf,
+        b: PathBuf,
+        /// The one scoring shape to report; both files must hold it (a Run or a wrapped report).
+        #[arg(long, value_parser = ["decode", "prefill"])]
+        score_path: String,
+        /// New JSON report; an existing file is never replaced.
+        #[arg(long)]
+        out: PathBuf,
+        /// Local sealed-dataset cache directory (never downloads).
+        #[arg(long)]
+        dataset_cache: Option<PathBuf>,
+    },
     /// Derive a Standard-v2 report from matching Full decode and Full prefill runs, CPU only.
     DeriveStandard {
         #[arg(long)]
@@ -559,6 +576,12 @@ fn cross_checkpoint_line(c: &CrossCheckpoints) -> String {
         c.candidate.checkpoint, c.candidate.revision, c.baseline.checkpoint, c.baseline.revision, c.reference_root)
 }
 
+/// A standalone run, or the `score_path` run inside a wrapped report.
+pub(crate) fn selected_run(value: Value, score_path: &str) -> Result<Run> {
+    let value = if value["schema"] == "cuteafd.fidelity.run/2" { value } else { value[score_path].clone() };
+    serde_json::from_value(value).context("missing selected scoring path")
+}
+
 /// Exit 0 pass / 3 gate failure / 1 error is handled at the daemon edge.
 pub fn execute(args: Args) -> Result<bool> {
     match args.action {
@@ -598,11 +621,7 @@ pub fn execute(args: Args) -> Result<bool> {
             Ok(comparison.pass)
         }
         Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab } => {
-            let load = |path: PathBuf| -> Result<Run> {
-                let value: Value = cuteafd_loader::read_json_file(&path)?;
-                let value = if value["schema"] == "cuteafd.fidelity.run/2" { value } else { value[&score_path].clone() };
-                serde_json::from_value(value).context("missing selected scoring path")
-            };
+            let load = |path: PathBuf| selected_run(cuteafd_loader::read_json_file(&path)?, &score_path);
             let a = load(a)?;
             let b = load(b)?;
             let margin = if a.tier == "quick" { 0.01 } else { 0.005 };
@@ -616,6 +635,8 @@ pub fn execute(args: Args) -> Result<bool> {
             eprintln!("This is a {}-only gate. Precision defaults require both decode and prefill full-tier results.", a.path_shape);
             Ok(comparison.pass)
         }
+        Action::PairedEvidence { a, b, score_path, out, dataset_cache } =>
+            crate::fidelity_evidence::execute(&a, &b, &score_path, dataset_cache.as_deref(), &out),
         Action::DeriveStandard { full_decode, full_prefill, out, verify_direct, dataset_cache } => {
             derive_standard(&DeriveStandardArgs {
                 full_decode,
@@ -800,7 +821,7 @@ fn parse_baked_code_provenance(commit: Option<&str>, dirty: Option<&str>, versio
     Ok((commit.to_string(), dirty, version.to_string()))
 }
 
-fn baked_code_provenance() -> Result<(String, bool, String)> {
+pub(crate) fn baked_code_provenance() -> Result<(String, bool, String)> {
     // Strictly compile-time baked binary identity — immune to runtime CUTEAFD_ENGINE_COMMIT overrides.
     parse_baked_code_provenance(
         option_env!("CUTEAFD_BUILD_COMMIT"),
@@ -1933,6 +1954,119 @@ mod tests {
         assert_eq!(derived["derivation"]["verified_direct"]["exact_match"], true);
         assert_eq!(derived["derivation"]["verified_direct"]["decode_gen_rows"], 8192);
         assert_eq!(derived["derivation"]["verified_direct"]["prefill_gen_rows"], 8192);
+    }
+
+    /// CONSTRUCTED TEST DATA: the constructed sealed cache under a pinned name with no pinned
+    /// manifest hash, and a Full run over all of its rows. Never quality evidence.
+    fn constructed_publication(dir: &std::path::Path) -> (PathBuf, Run) {
+        use crate::fidelity_dataset::{GLMF_CONFIG, GLMF_REVISION, REPOSITORY};
+        let root = "zai-org/GLM-5.3-Flash-BF16";
+        let (cache, _, _, _) = build_sealed_cache_fixture(dir);
+        let repo = cache.join(REPOSITORY.replace('/', "--"));
+        std::fs::create_dir(repo.join(GLMF_REVISION)).unwrap();
+        let base = repo.join(GLMF_REVISION).join(GLMF_CONFIG);
+        std::fs::rename(repo.join("1".repeat(40)).join("qwen4-v2_synthetic_test"), &base).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(base.join("manifest.json")).unwrap()).unwrap();
+        manifest["config"] = json!(GLMF_CONFIG);
+        manifest["root_checkpoint"]["id"] = json!(root);
+        write_json(&base.join("manifest.json"), &manifest);
+        let (reference, sha256, dataset) =
+            crate::fidelity_dataset::load_cached(&cache, REPOSITORY, GLMF_REVISION, GLMF_CONFIG).unwrap().unwrap();
+        let records = reference.windows.iter().flat_map(|w| w.positions.iter().map(|p| crate::reference::Position {
+            window: w.id.clone(), block: w.block.clone(), bucket: w.bucket.clone(), role: w.roles[p.pos].clone(),
+            position: p.pos, agree: true, confident: true, top3_contained: true, agree_text: true, finite: true,
+            kl: 0.002, nll: 0.4, ref_nll: -p.next_lp, argmax: p.top[0].id, reference_argmax: p.top[0].id,
+        })).collect();
+        let mut run = synthetic_full_run("decode-shaped", &sha256, records);
+        run.dataset = Some(dataset);
+        let selection = run.reference_selection.as_mut().unwrap();
+        (selection.reference_root, selection.revision, selection.config) =
+            (root.into(), GLMF_REVISION.into(), GLMF_CONFIG.into());
+        (cache, run)
+    }
+
+    #[test]
+    fn paired_evidence_runs_the_real_cli_on_real_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let (cache, full) = constructed_publication(dir.path());
+        let mut candidate = full.clone();
+        candidate.arm = "candidate".into();
+        candidate.score.records.iter_mut().for_each(|p| p.nll = 0.25);
+        let cli = |a: &str, b: &str, path: &str, out: &str| {
+            let argv = ["fidelity".into(), "paired-evidence".into(), file(a), file(b), "--score-path".into(), path.into(),
+                "--dataset-cache".into(), cache.clone(), "--out".into(), file(out)];
+            execute(Cli::try_parse_from(argv).unwrap().args)
+        };
+        write_json(&file("a.json"), &candidate);
+        write_json(&file("b.json"), &full);
+        std::fs::write(file("a-pretty.json"), serde_json::to_vec_pretty(&candidate).unwrap()).unwrap();
+
+        assert!(cli("a.json", "b.json", "decode", "one.json").unwrap());
+        // An existing output is never replaced.
+        let first = std::fs::read(file("one.json")).unwrap();
+        assert!(format!("{:#}", cli("a-pretty.json", "b.json", "decode", "one.json").unwrap_err()).contains("cannot write a new report"));
+        assert_eq!(std::fs::read(file("one.json")).unwrap(), first);
+        // The same run in other bytes: another hash, the same results.
+        assert!(cli("a-pretty.json", "b.json", "decode", "two.json").unwrap());
+        let mut one: Value = serde_json::from_slice(&first).unwrap();
+        let mut two: Value = serde_json::from_slice(&std::fs::read(file("two.json")).unwrap()).unwrap();
+        for (report, input) in [(&one, "a.json"), (&two, "a-pretty.json")] {
+            let sha256 = format!("{:x}", Sha256::digest(std::fs::read(file(input)).unwrap()));
+            assert_eq!(report["candidate"]["sha256"], sha256);
+        }
+        assert_ne!(one["candidate"]["sha256"], two["candidate"]["sha256"]);
+        assert_eq!(one["baseline"], two["baseline"]);
+        for report in [&mut one, &mut two] {
+            for key in ["path", "sha256"] { report["candidate"].as_object_mut().unwrap().remove(key); }
+        }
+        assert_eq!(one, two);
+        assert_eq!(one["source"]["source_fields"], "official_dataset");
+        assert_eq!(one["source"]["rows"], 64 * 512);
+        assert_eq!(one["outcome"], "comparison_passed");
+        assert_eq!(one["generated_nll"]["nll_within_limit"], true);
+        assert_eq!(one["candidate"]["saved_derivation"], Value::Null);
+
+        // A derived Standard report keeps its derivation, as saved, and each half is its own panel.
+        let mut prefill = full.clone();
+        prefill.path_shape = "prefill-shaped".into();
+        write_json(&file("p.json"), &prefill);
+        assert!(derive_standard(&DeriveStandardArgs { full_decode: file("b.json"), full_prefill: file("p.json"),
+            out: file("standard.json"), verify_direct: None, dataset_cache: Some(cache.clone()) }).unwrap());
+        assert!(cli("standard.json", "standard.json", "prefill", "half.json").unwrap());
+        let half: Value = serde_json::from_slice(&std::fs::read(file("half.json")).unwrap()).unwrap();
+        let standard: Value = serde_json::from_slice(&std::fs::read(file("standard.json")).unwrap()).unwrap();
+        assert_eq!(half["panel"]["path_shape"], "prefill-shaped");
+        assert_eq!(half["source"]["rows"], 32 * 512);
+        assert_eq!(half["candidate"]["saved_derivation"], standard["derivation"]);
+
+        // Bad input writes nothing.
+        std::fs::write(file("cut.json"), &serde_json::to_vec(&full).unwrap()[..1000]).unwrap();
+        for (a, path, wanted) in [("a.json", "prefill", "selected a decode-shaped run"),
+            ("cut.json", "decode", "invalid JSON"), ("none.json", "decode", "cannot read")] {
+            let message = format!("{:#}", cli(a, "b.json", path, "bad.json").unwrap_err());
+            assert!(message.contains(wanted), "{message}");
+            assert!(!file("bad.json").exists());
+        }
+    }
+
+    #[test]
+    fn paired_evidence_arguments_are_fixed() {
+        let base = ["fidelity", "paired-evidence", "a", "b", "--out", "o"];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra).copied());
+        assert!(parse(&["--score-path", "decode"]).is_ok());
+        assert!(parse(&[]).is_err(), "--score-path has no default");
+        for flag in [["--kl-margin", "1"], ["--bootstrap", "100"], ["--seed", "1"]] {
+            assert!(parse(&["--score-path", "decode", flag[0], flag[1]]).is_err());
+        }
+        assert!(parse(&["--score-path", "decode", "--cross-checkpoint"]).is_err());
+        // The fixed values are still compare's defaults.
+        let Action::Compare { bootstrap, seed, .. } =
+            Cli::try_parse_from(["fidelity", "compare", "a", "b"]).unwrap().args.action else { panic!("compare action") };
+        assert_eq!((bootstrap, seed), (crate::fidelity_evidence::BOOTSTRAP, crate::fidelity_evidence::SEED));
+        let help = <Cli as clap::CommandFactory>::command().find_subcommand_mut("paired-evidence").unwrap()
+            .render_long_help().to_string();
+        assert!(help.contains("not proof that the record qualifies") && help.contains("producer proof"), "{help}");
     }
 
     #[test]
