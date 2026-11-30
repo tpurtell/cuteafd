@@ -55,7 +55,7 @@ pub enum LaunchProgramsError {
     Json(#[from] serde_json::Error),
     #[error("a launch starts from the raw program manifest, but this one was already selected (it has `{0}`)")]
     AlreadySelected(&'static str),
-    #[error("a launch's programs start from a newly loaded set, before any manifest is attached or anything is selected")]
+    #[error("a launch's programs start from a set with no manifest attached and nothing selected")]
     NotFresh,
     #[error(transparent)]
     Record(#[from] MlaRecordError),
