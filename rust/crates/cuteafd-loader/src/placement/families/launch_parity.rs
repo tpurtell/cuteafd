@@ -7,7 +7,6 @@ use crate::serving_capacity::{glmf_core_step_scratch, glmf_manifest_scratch, Glm
     GlmfScratchOptions};
 use cuteafd_core::attention::{select_sparse_mla_manifest, AttentionPrecision};
 use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, LaunchProgramsError, RawManifest, SelectedManifest};
-use cuteafd_core::coordinator_programs::mla_record::select_mla_record_manifest;
 use cuteafd_core::coordinator_programs::{fp8_base_record, select_card_plans, select_core_view_plans, AttentionReductionPlan,
     CoordinatorPrograms};
 use cuteafd_core::MlaKvLayout::{self, Bf16, Fp8, I4, I8};
@@ -480,6 +479,27 @@ fn card_selection_keeps_every_key_in_its_place() {
     }
 }
 
+/// Whether the exporter says this is a BF16 reader, instead of using the name rule that selection uses.
+fn alternate(program: &Value) -> bool { program["params"]["attention_precision"] == "bf16" }
+
+/// What selecting `record` must leave, without core's selection code or its in-memory marker.
+fn selected_by_hand(manifest: &Value, record: MlaKvLayout) -> Value {
+    let bases: Vec<String> = bases(manifest).iter().map(|p| name(p).to_owned()).collect();
+    let all: Vec<_> = [Bf16, I8, I4].iter().flat_map(|r| bases.iter().map(|b| (export(b, *r), *r, b))).collect();
+    let mut expected = manifest.clone();
+    expected["programs"].as_array_mut().unwrap().retain_mut(|program| {
+        let old = name(program).to_owned();
+        if let Some((_, r, base)) = all.iter().find(|(export, ..)| *export == old) {
+            if *r != record { return false; }
+            program["name"] = base.as_str().into();
+            program["export_name"] = old.into();
+            return true;
+        }
+        !bases.contains(&old) && !alternate(program)
+    });
+    expected
+}
+
 /// A real launch's non-FP8 selection, on constructed entries: exactly that record's programs under
 /// their normal names, on each card.
 #[test]
@@ -488,8 +508,6 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
     let manifest = with_constructed_records(&published);
     let raw_manifest = raw(&manifest);
     let bases: Vec<String> = bases(&published).iter().map(|p| name(p).to_owned()).collect();
-    // What the exporter says each program is, not the name rule that selection uses.
-    let alternate = |program: &Value| program["params"]["attention_precision"] == "bf16";
     assert!(manifest["programs"].as_array().unwrap().iter().any(alternate));
     for (record, missing) in [(Bf16, "glmf_sparse_mla_decode_kvbf16_m128"), (I8, "glmf_sparse_mla_decode_kvi8_m128"),
         (I4, "glmf_sparse_mla_decode_kvi4_m128")] {
@@ -501,18 +519,7 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
         without["programs"].as_array_mut().unwrap().retain(|p| name(p) != missing);
         assert_eq!(launch_manifest(&raw(&without), launch).unwrap_err().to_string(),
             format!("{record} records need the missing coordinator export {missing}"));
-        let mut expected = manifest.clone();
-        let all: Vec<_> = [Bf16, I8, I4].iter().flat_map(|r| bases.iter().map(|b| (export(b, *r), *r, b))).collect();
-        expected["programs"].as_array_mut().unwrap().retain_mut(|program| {
-            let old = name(program).to_owned();
-            if let Some((_, r, base)) = all.iter().find(|(export, ..)| *export == old) {
-                if *r != record { return false; }
-                program["name"] = base.as_str().into();
-                program["export_name"] = old.into();
-                return true;
-            }
-            !bases.contains(&old) && !alternate(program)
-        });
+        let expected = selected_by_hand(&manifest, record);
         for precision in PRECISIONS {
             let selected = launch_manifest(&raw_manifest, LaunchPrograms { family: "glm5_flash", record, precision }).unwrap();
             assert_same(&without_marker(selected.manifest(), record), &expected, &format!("{record} {precision}"));
@@ -579,9 +586,8 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
                 let check = || {
                     let selected = launch_manifest(&raw, LaunchPrograms { family: "glm5_flash", record: I8,
                         precision: AttentionPrecision::Fp8 }).map_err(|e| format!("selection: {e}"))?;
-                    let mut by_hand = broken.clone();
-                    select_mla_record_manifest(&mut by_hand, "glm5_flash", I8).map_err(|e| format!("selection by hand: {e}"))?;
-                    let error = same_result(new_calls(&selected, sms, plan, keep), cards_and_plan(by_hand, sms, plan, keep), None)?;
+                    let error = same_result(new_calls(&selected, sms, plan, keep),
+                        cards_and_plan(selected_by_hand(&broken, I8), sms, plan, keep), Some(I8))?;
                     check_error(error, expected)
                 };
                 (cases, refused) = (cases + 1, refused + usize::from(expected.is_some()));
