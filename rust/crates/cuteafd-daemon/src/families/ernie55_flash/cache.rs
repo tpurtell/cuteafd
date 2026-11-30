@@ -53,11 +53,13 @@ impl HcaBatch {
     /// older units have completed; the shared schedule enforces causal layer
     /// order. Singleton unit offsets are relative to the submitted span.
     pub fn for_unit(unit: &crate::shared::prefill_pipeline::Unit, placements: &[Placement],
-        initial: &[usize], state_slots: usize, table_stride: usize) -> Result<Self> {
+        initial: &[usize], state_slots: usize, table_stride: usize,
+        pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Self> {
         let span = |seq: usize, start: usize, rows: usize| -> Result<Span<'_>> {
             let p = placements.get(seq).context("ERNIE prefill sequence")?;
             ensure!(start >= *initial.get(seq).context("ERNIE prefill initial frontier")?,
                 "ERNIE unit precedes submission origin");
+            Self::check_pages(&p.units, start, rows, pool)?;
             Ok(Span { slot: p.slot, start, rows, pages: &p.units })
         };
         let spans = if unit.segments.is_empty() {
@@ -77,6 +79,34 @@ impl HcaBatch {
             spans
         };
         Self::new(&spans, state_slots, table_stride)
+    }
+
+    /// Shared Qwen scheduler's ordinary append/verify input after prefix COW.
+    /// No frontier is published here: the completed forward owns that commit.
+    pub fn for_decode(sequences: &[(&mut Placement, &[u32])],
+        pool: &cuteafd_engine::prefix::RefPagePool, state_slots: usize, table_stride: usize) -> Result<Self> {
+        let spans = sequences.iter().map(|(p, tokens)| {
+            ensure!(p.len == p.state_len && !tokens.is_empty(), "ERNIE ordinary append frontier");
+            Self::check_pages(&p.units, p.len, tokens.len(), pool)?;
+            Ok(Span { slot: p.slot, start: p.len, rows: tokens.len(), pages: &p.units })
+        }).collect::<Result<Vec<_>>>()?;
+        Self::new(&spans, state_slots, table_stride)
+    }
+
+    fn check_pages(units: &[u32], start: usize, rows: usize,
+        pool: &cuteafd_engine::prefix::RefPagePool) -> Result<()> {
+        ensure!(!pool.is_parity() && rows > 0, "ERNIE uses uniform ordinary prefix pages");
+        let end = start.checked_add(rows).context("ERNIE append extent")?;
+        let pages = end.div_ceil(HCA_SOURCE_PAGE);
+        ensure!(pages <= units.len(), "ERNIE append page table");
+        for &page in &units[..pages] {
+            ensure!((page as usize) < pool.capacity() + pool.reserved() && pool.refs(page) > 0,
+                "ERNIE visible page ownership");
+        }
+        for &page in &units[start / HCA_SOURCE_PAGE..pages] {
+            ensure!(pool.refs(page) == 1, "ERNIE append requires private writable pages");
+        }
+        Ok(())
     }
 
     pub fn new(spans: &[Span<'_>], state_slots: usize, table_stride: usize) -> Result<Self> {
@@ -130,6 +160,51 @@ impl HcaBatch {
             }
         }
         Ok(batch)
+    }
+}
+
+/// MLA uses the very same ordinary causal span/page schedule as HCA. Only
+/// the producer write slot is separate from the nonnegative phase position.
+pub(crate) struct MlaBatch {
+    pub positions: Vec<i32>,
+    pub sequence_ids: Vec<i32>,
+    pub pages: Vec<i32>,
+    pub slots: Vec<i32>,
+    pub table_stride: usize,
+    pub width: usize,
+}
+
+impl MlaBatch {
+    pub fn from_hca(batch: &HcaBatch, pool_pages: usize, context: usize) -> Result<Self> {
+        ensure!(!batch.positions.is_empty() && batch.positions.len() == batch.sequence_ids.len(), "ERNIE MLA ordinary rows");
+        let mut slots = Vec::with_capacity(batch.positions.len());
+        let mut width = 1;
+        for (&pos, &seq) in batch.positions.iter().zip(&batch.sequence_ids) {
+            let pos = usize::try_from(pos)?;
+            let seq = usize::try_from(seq)?;
+            ensure!(pos < context && pos / HCA_SOURCE_PAGE < batch.table_stride, "ERNIE MLA phase/page extent");
+            let page = usize::try_from(*batch.compressed_pages.get(seq * batch.table_stride + pos / HCA_SOURCE_PAGE)
+                .context("ERNIE MLA page mapping")?)?;
+            ensure!(page < pool_pages, "ERNIE MLA physical page");
+            slots.push(i32::try_from(page * HCA_SOURCE_PAGE + pos % HCA_SOURCE_PAGE)?);
+            let prefix = (pos + 1).saturating_sub(WINDOW);
+            if prefix > 2048 { width = width.max(prefix); }
+        }
+        Ok(Self { positions: batch.positions.clone(), sequence_ids: batch.sequence_ids.clone(),
+            pages: batch.compressed_pages.clone(), slots, table_stride: batch.table_stride, width })
+    }
+
+    /// A padded row is a duplicate read of a visible ordinary record. It
+    /// must still rotate using a valid absolute phase and must never write
+    /// into either cache bank. No sentinel phase IDs.
+    pub fn pad_to(&mut self, rows: usize) -> Result<()> {
+        ensure!(rows >= self.positions.len(), "ERNIE MLA padding extent");
+        let pos = *self.positions.last().context("ERNIE MLA padding row")?;
+        let seq = *self.sequence_ids.last().context("ERNIE MLA padding sequence")?;
+        self.positions.resize(rows, pos);
+        self.sequence_ids.resize(rows, seq);
+        self.slots.resize(rows, -1);
+        Ok(())
     }
 }
 
@@ -193,6 +268,18 @@ mod tests {
         library.copy_h2d(slice_buf(page, source_page, payload.len())?, &payload)?;
         let scales = vec![127u8; 7];
         library.copy_h2d(slice_buf(page, source_page + 1152, 7)?, &scales)?;
+        let (mla, index) = rank.mla_banks(0)?;
+        assert_eq!(mla.bytes, 8 * HCA_SOURCE_PAGE * 656);
+        assert_eq!(index.bytes, 8 * HCA_SOURCE_PAGE * 132);
+        // Ordinary finite FP8 records with native F32 scale and BF16 rope.
+        let mut mla_record = vec![0x3cu8;512];
+        mla_record.extend(0.25f32.to_le_bytes().repeat(4));
+        mla_record.extend(0x3e80u16.to_le_bytes().repeat(64));
+        let mut index_record = vec![0x3cu8;128];
+        index_record.extend(0.5f32.to_le_bytes());
+        let token_slot = source.units[0] as usize * HCA_SOURCE_PAGE + 128;
+        library.copy_h2d(slice_buf(mla, token_slot * 656, 656)?, &mla_record)?;
+        library.copy_h2d(slice_buf(index, token_slot * 132, 132)?, &index_record)?;
         source.len = tokens.len();
         source.state_len = tokens.len();
         assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &source,
@@ -217,6 +304,12 @@ mod tests {
         let mut actual_scale = vec![0; scales.len()];
         library.copy_d2h_quiescent(&mut actual_scale, slice_buf(page, restored_page + 1152, scales.len())?)?;
         assert_eq!(actual_scale, scales);
+        let token_slot = restored.placement.units[0] as usize * HCA_SOURCE_PAGE + 128;
+        for (bank, bytes, expected) in [(mla, 656, mla_record), (index, 132, index_record)] {
+            let mut actual = vec![0u8; bytes];
+            library.copy_d2h_quiescent(&mut actual, slice_buf(bank, token_slot * bytes, bytes)?)?;
+            assert_eq!(actual, expected);
+        }
         cache.release(&family, &restored.placement.units)?;
         cache.release(&family, &source.units)?;
         Ok(())
@@ -225,9 +318,10 @@ mod tests {
     #[test]
     fn packed_shared_prefill_uses_absolute_segment_positions() -> Result<()> {
         use crate::shared::prefill_pipeline::{Unit, UnitSegment};
+        let mut pool = cuteafd_engine::prefix::RefPagePool::new(16, HCA_SOURCE_PAGE);
         let placements = [
-            Placement { units: vec![4, 7], slot: 0, len: 128, state_len: 128 },
-            Placement { units: vec![3], slot: 1, len: 10, state_len: 10 },
+            Placement { units: pool.alloc(2)?, slot: 0, len: 128, state_len: 128 },
+            Placement { units: pool.alloc(1)?, slot: 1, len: 10, state_len: 10 },
         ];
         let unit = Unit { index: 0, sequence: 0, rows: 0..4, layers: 0..43,
             slot: 0, barrier: false, segments: vec![
@@ -236,7 +330,7 @@ mod tests {
                 UnitSegment { sequence: 1, rows: 2..4, tokens: 10..12, prompt_end: true,
                     snapshot: true, head: true },
             ] };
-        let batch = HcaBatch::for_unit(&unit, &placements, &[128, 10], 2, 2)?;
+        let batch = HcaBatch::for_unit(&unit, &placements, &[128, 10], 2, 2, &pool)?;
         assert_eq!(batch.positions, [128,129,10,11]);
         assert_eq!(batch.sequence_ids, [0,0,1,1]);
         Ok(())
@@ -316,6 +410,23 @@ impl<'a> CacheRank<'a> {
         })?;
         Ok(Self { copies, _readers: readers, geometry, stage_rows, mla, index, compressed,
             swa, pending_kv, pending_score, marks })
+    }
+
+    pub fn mla_format(&self) -> cuteafd_core::MlaKvLayout { self.geometry.kv.formats.mla }
+
+    /// Native contiguous per-token records; identical physical page numbering
+    /// in both banks and in ordinary prefix snapshots/tail copies.
+    pub fn mla_banks(&self, owned_layer: usize) -> Result<(Buffer, Buffer)> {
+        ensure!(owned_layer < self.geometry.kv.owned_mla_layers, "ERNIE owned MLA layer");
+        let tokens = self.geometry.pages * HCA_SOURCE_PAGE;
+        let mla = tokens * self.geometry.kv.formats.mla.record_bytes();
+        let index = tokens * INDEXER_KEY_BYTES;
+        Ok((slice_buf(self.mla.buffer, owned_layer * mla, mla)?,
+            slice_buf(self.index.buffer, owned_layer * index, index)?))
+    }
+
+    pub fn mla_batch(&self, batch: &HcaBatch, context: usize) -> Result<MlaBatch> {
+        MlaBatch::from_hca(batch, self.geometry.pages, context)
     }
 
     pub fn swa_bank(&self, layer: usize) -> Result<Buffer> {
@@ -546,4 +657,39 @@ impl PrefixFamily for TargetPrefix<'_> {
         self.ranks.iter().filter_map(|rank| rank.mark(mark.0 as usize).ok())
             .map(crate::shared::prefix::cuda_copy::range).collect()
     }
+}
+
+#[test]
+fn ordinary_mla_metadata_uses_prefix_pages_and_valid_padding() -> Result<()> {
+    let pages: Vec<u32> = (10..20).rev().collect();
+    let batch = HcaBatch::new(&[
+        Span { slot: 2, start: 2175, rows: 3, pages: &pages },
+        Span { slot: 0, start: 127, rows: 2, pages: &[3] },
+    ], 4, 10)?;
+    let mut mla = MlaBatch::from_hca(&batch, 32, 4096)?;
+    assert_eq!(mla.positions, [2175,2176,2177,127,128]);
+    assert_eq!(mla.sequence_ids, [0,0,0,1,1]);
+    assert_eq!(mla.width, 2050);
+    assert_eq!(mla.slots, [pages[8] as i32 * 256 + 127, pages[8] as i32 * 256 + 128,
+        pages[8] as i32 * 256 + 129, 3*256+127, 3*256+128]);
+    mla.pad_to(8)?;
+    assert_eq!(&mla.positions[5..], &[128;3]);
+    assert_eq!(&mla.sequence_ids[5..], &[1;3]);
+    assert_eq!(&mla.slots[5..], &[-1;3]);
+    Ok(())
+}
+
+#[test]
+fn ordinary_decode_metadata_from_shared_prefix_pool() -> Result<()> {
+    let mut pool = cuteafd_engine::prefix::RefPagePool::new(32, HCA_SOURCE_PAGE);
+    let mut a = Placement { units: pool.alloc(10)?, slot: 4, len: 2176, state_len: 2176 };
+    let mut b = Placement { units: pool.alloc(2)?, slot: 1, len: 255, state_len: 255 };
+    let slots = [a.units[8] as i32 * 256 + 128, b.units[0] as i32 * 256 + 255, b.units[1] as i32 * 256];
+    let batch = HcaBatch::for_decode(&[(&mut a, &[11]), (&mut b, &[12,13])], &pool, 8, 16)?;
+    let mla = MlaBatch::from_hca(&batch, 32, 4096)?;
+    assert_eq!(mla.positions, [2176,255,256]);
+    assert_eq!(mla.slots, slots);
+    assert_eq!(mla.width, 2049);
+    assert_eq!((a.len,a.state_len,b.len,b.state_len), (2176,2176,255,255));
+    Ok(())
 }

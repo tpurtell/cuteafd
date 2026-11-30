@@ -14,3 +14,5 @@ pub(crate) mod forward;
 pub(crate) mod native;
 #[allow(dead_code)]
 pub(crate) mod graphs;
+#[allow(dead_code)]
+pub(crate) mod mla;

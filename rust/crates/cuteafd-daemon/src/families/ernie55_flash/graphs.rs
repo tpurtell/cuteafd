@@ -9,6 +9,7 @@ use std::{cell::RefCell, collections::HashSet, rc::Rc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
     HcaProjected,
+    MlaProjected,
     MhcPre,
     MhcPost,
     Router,
@@ -20,8 +21,10 @@ pub(crate) struct Key {
     pub layer: usize,
     pub rows: usize,
     pub section: Section,
-    /// The HCA launch takes table stride as a scalar. Other sections use zero.
+    /// HCA and MLA launch with a fixed table stride. Other sections use zero.
     pub table_stride: usize,
+    /// Fixed covering selector width for MLA captures, zero otherwise.
+    pub scan_width: usize,
 }
 
 pub(crate) struct TargetGraphs<'a> {
@@ -59,7 +62,8 @@ impl<'a> TargetGraphs<'a> {
     /// a given key. No host state or externally visible commit during capture.
     pub unsafe fn run(&self, key: Key, mut work: impl FnMut() -> Result<()>) -> Result<()> {
         ensure!(key.rows > 0 && key.rows <= 64 && key.layer <= 43 &&
-            (key.table_stride > 0) == (key.section == Section::HcaProjected),
+            (key.table_stride > 0) == matches!(key.section, Section::HcaProjected | Section::MlaProjected)
+            && (key.scan_width > 0) == (key.section == Section::MlaProjected),
             "ERNIE graph section geometry");
         let stream = &self.stream;
         if !self.bank.borrow().cache_attached() || self.eager.borrow().contains(&key)

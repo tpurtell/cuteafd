@@ -28,6 +28,8 @@ impl<'a> NativeTarget<'a> {
         Ok(Self { programs: loaded, capacity: rows, heads: 64 / tp, context })
     }
 
+    pub fn context(&self) -> usize { self.context }
+
     fn get(&self, name: &str) -> Result<&BoundProgram<'a>> {
         self.programs.get(name).with_context(|| format!("ERNIE rank has no {name} program"))
     }

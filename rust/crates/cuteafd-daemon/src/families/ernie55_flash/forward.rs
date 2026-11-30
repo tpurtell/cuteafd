@@ -2,6 +2,7 @@
 //! registration. Per-unit owners must retain scratch across asynchronous calls.
 use super::{
     cache::{CacheRank, HcaBatch},
+    mla::{MlaNative, AttentionUnit},
     native::{HcaOperands, NativeTarget, TargetHead},
     projections::TargetProjections,
 };
@@ -31,6 +32,7 @@ pub(crate) struct Forward<'w, 'a> {
     rowwise: ErnieTargetOps<'a>,
     query: cuteafd_ffi::programs::BoundProgram<'a>,
     query_rows: usize,
+    mla: MlaNative<'a>,
     add: cuteafd_ffi::Bf16Add<'a>,
     rank: usize,
     ranks: usize,
@@ -82,6 +84,8 @@ impl<'w, 'a> Forward<'w, 'a> {
         ranks: usize,
         rows: usize,
         programs: &cuteafd_ffi::programs::Programs<'a>,
+        cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+        format: cuteafd_core::MlaKvLayout,
     ) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && rank < ranks, "ERNIE forward rank");
         let rowwise = device.run(|| device.library.ernie_target_ops())?;
@@ -103,6 +107,15 @@ impl<'w, 'a> Forward<'w, 'a> {
         );
         let query = device.run(|| programs.bound(&name, &pointers))?;
         let add = device.run(|| device.library.bf16_add())?;
+        let mut strides = cfg.mla_layers().into_iter()
+            .filter(|&layer| cfg.mla_owner(layer, ranks) == Some(rank))
+            .map(|layer| weights.layout(&format!("model.layers.{layer}.self_attn.kv_a_proj_with_mqa"))
+                .map(|l| l.shape[0]));
+        let stride = strides.next().ok_or_else(|| anyhow::anyhow!("ERNIE rank has no MLA layer"))??;
+        for other in strides {
+            ensure!(other? == stride, "ERNIE MLA checkpoint stride must be uniform on the rank");
+        }
+        let mla = device.run(|| MlaNative::load(programs, rows, native.context(), format, stride))?;
         Ok(Self {
             weights,
             native,
@@ -110,6 +123,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             rowwise,
             query,
             query_rows: rows,
+            mla,
             add,
             rank,
             ranks,
@@ -180,6 +194,82 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.weights.project(&stem, rows, x, out, scratch, stream)?;
         }
         Ok(l.shape[0])
+    }
+
+    pub fn mla_native(&self) -> &MlaNative<'a> { &self.mla }
+
+    /// Full native whole-owned MLA attention, including both cache producers,
+    /// exact DSA, absorbed attention, VHA, gate and native output projection.
+    /// Same entry for prefill and decode; width is a covering scan extent,
+    /// not a kernel selection policy.
+    ///
+    /// # Safety
+    /// Stage metadata was uploaded from this ordinary batch; all earlier
+    /// visible records are initialized. The caller orders the layer against
+    /// the shared unit chain and retains the cache, weights and row views.
+    pub unsafe fn mla_attention(
+        &self,
+        layer: usize,
+        owned_layer: usize,
+        rows: usize,
+        width: usize,
+        table_stride: usize,
+        x: Buffer,
+        output: Buffer,
+        cache: &CacheRank<'_>,
+        phase: Buffer,
+        unit: &AttentionUnit<'_>,
+        scratch: Option<&ProjectionScratch<'_>>,
+    ) -> Result<()> {
+        let stream = unit.stream();
+        let a = format!("model.layers.{layer}.self_attn");
+        let i = format!("{a}.core_attention.indexer");
+        let b = |name| unit.buffer(name);
+        let (kv, index) = cache.mla_banks(owned_layer)?;
+        ensure!(cache.mla_format() == self.mla.format() && unit.context() == self.mla.context()
+            && stream.device.id == self.device.id && rows > 0 && rows <= self.query_rows
+            && phase.bytes >= self.mla.context() * 64 * 4, "ERNIE MLA rank geometry");
+        ensure!(self.weights.layout(&format!("{a}.kv_a_proj_with_mqa"))?.shape[0] == self.mla.stride(),
+            "ERNIE MLA KV-A stride differs from bound producer");
+        let t = |suffix: &str| self.weights.tensor(&format!("{a}.{suffix}"));
+        self.device.run(|| unsafe {
+            self.weights.project(&format!("{a}.q_a_proj"), rows, x, b("q_a")?, scratch, stream)?;
+            self.mla_kv_a(layer, rows, x, b("kv_a")?, scratch, stream)?;
+            self.mla.rank_pack([
+                b("q_a")?, b("kv_a")?, t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?,
+                b("positions")?, b("slots")?, phase, b("q_c")?, kv,
+            ], rows, stream)?;
+            self.weights.project(&format!("{a}.q_b_proj"), rows, b("q_c")?, b("q_b")?, scratch, stream)?;
+            self.mla.row_launch("ernie55_mla_q_absorb", [
+                b("q_b")?, t("kv_b_proj.uk")?, b("positions")?, phase, b("query")?,
+            ], rows, stream)?;
+            self.mla.row_launch("ernie55_index_project", [
+                x, b("q_c")?, self.weights.tensor(&format!("{i}.wq_b.weight"))?,
+                self.weights.tensor(&format!("{i}.wk.weight"))?,
+                self.weights.tensor(&format!("{i}.weights_proj.weight"))?,
+                b("iq")?, b("ik")?, b("iw")?,
+            ], rows, stream)?;
+            self.mla.row_launch("ernie55_index_post", [
+                b("iq")?, b("ik")?, b("iw")?, self.weights.tensor(&format!("{i}.k_norm.weight"))?,
+                self.weights.tensor(&format!("{i}.k_norm.bias"))?,
+                b("positions")?, b("slots")?, phase, b("index_query")?, b("index_weights")?, index,
+            ], rows, stream)?;
+            self.mla.select([
+                b("index_query")?, b("index_weights")?, index, b("positions")?, b("sequence_ids")?,
+                b("pages")?, b("logits")?, b("prefix")?, b("values")?, b("indices")?,
+                b("values_alt")?, b("indices_alt")?, b("selected")?, b("lengths")?,
+            ], rows, width, table_stride, stream)?;
+            self.mla.attention([
+                b("query")?, kv, b("selected")?, b("lengths")?, t("core_attention.softmax_offset")?,
+                b("latent")?, b("lse")?,
+            ], rows, stream)?;
+            self.mla.row_launch("ernie55_mla_uv", [b("latent")?, t("kv_b_proj.uv")?, b("uv")?], rows, stream)?;
+            self.native.vha_partial(true, b("uv")?, t("vha_postmix_U")?, b("vha")?, rows, stream)?;
+            self.native.mla_vha_apply([b("uv")?, t("vha_postmix_V")?, b("vha")?, b("mixed")?], rows, stream)?;
+            self.weights.project(&format!("{a}.gate_proj"), rows, b("q_c")?, b("gate_logits")?, scratch, stream)?;
+            self.native.output_gate(true, [b("mixed")?, b("gate_logits")?, b("gated")?], rows, stream)?;
+            self.weights.project(&format!("{a}.o_proj"), rows, b("gated")?, output, scratch, stream)
+        })
     }
 
     /// # Safety
@@ -724,6 +814,224 @@ impl<'w, 'a> Forward<'w, 'a> {
             )
         })
     }
+}
+
+/// Ordinary layer executor inputs. Both prefill Units and decode appends
+/// arrive through HcaBatch; the MLA owner derives its exact page/phase metadata
+/// from there. Residual and output views belong to the scheduled unit, while
+/// the attention section scratch is stream-serialized across units.
+pub(crate) struct OrdinaryRank<'r, 'w, 'a> {
+    pub forward: &'r Forward<'w, 'a>,
+    pub cache: &'r CacheRank<'a>,
+    pub phases: &'r super::mla::TargetPhases<'a>,
+    pub section: &'r AttentionUnit<'a>,
+    pub ordinary: &'r OrdinaryUnit<'a>,
+    pub scratch: Option<&'r ProjectionScratch<'a>>,
+    pub residual: Buffer,
+    pub output: Buffer,
+}
+
+impl OrdinaryRank<'_, '_, '_> {
+    fn b(&self, name: &str) -> Result<Buffer> { self.ordinary.buffer(name) }
+
+    unsafe fn pre(&self, layer: usize, rows: usize) -> Result<()> {
+        self.validate_rows(rows)?;
+        unsafe { self.forward.mhc_pre(layer, false, rows, self.residual, self.b("post")?,
+            self.b("comb")?, self.b("normalized")?, self.b("mhc_scratch")?, self.section.stream()) }
+    }
+
+    fn validate_rows(&self, rows: usize) -> Result<()> {
+        let device = self.section.stream().device.id;
+        ensure!(rows > 0 && rows <= self.forward.query_rows
+            && self.residual.bytes >= rows * 4 * 4096 * 2
+            && self.output.bytes >= rows * 4 * 4096 * 2
+            && self.b("residual")?.bytes >= rows * 4 * 4096 * 2
+            && self.residual.device_id == device && self.output.device_id == device
+            && self.forward.device.id == device && self.residual.ptr != self.output.ptr,
+            "ERNIE ordinary unit residual extent");
+        Ok(())
+    }
+
+    unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
+        unsafe { self.forward.mhc_post(rows, delta, self.residual, self.b("post")?,
+            self.b("comb")?, self.output, self.section.stream()) }
+    }
+
+    unsafe fn hca_produce(&self, layer: usize, hca_index: usize, batch: &HcaBatch) -> Result<()> {
+        self.section.upload_hca(batch)?;
+        let b = |n| self.b(n);
+        let input = HcaInput {
+            q_down: b("q_down")?, q_latent: b("q_latent")?, q_raw: b("q_raw")?,
+            query: b("query")?, kv: b("kv")?, compress_kv: b("compress_kv")?,
+            compress_gate: b("compress_gate")?, positions: self.section.buffer("positions")?,
+            phase: self.phases.hca.buffer,
+        };
+        let meta = HcaMetadata {
+            sequence_ids: self.section.buffer("sequence_ids")?,
+            compressed_pages: self.section.buffer("pages")?,
+            compressor: self.section.buffer("compressor")?,
+            swa_write_slots: self.section.buffer("swa_write_slots")?,
+            swa_read_slots: self.section.buffer("swa_read_slots")?,
+        };
+        let rows = batch.positions.len();
+        let stream = self.section.stream();
+        unsafe {
+            self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
+            self.forward.hca_read(layer, hca_index, &input, &meta, batch, self.cache, b("attention")?, b("lse")?, stream)?;
+            self.forward.hca_vha_partial(layer, rows, b("attention")?, b("vha_partial")?, stream)
+        }
+    }
+
+    unsafe fn hca_finish(&self, layer: usize, rows: usize, vha: Buffer, output: Buffer) -> Result<()> {
+        let b = |n| self.b(n);
+        let stream = self.section.stream();
+        unsafe {
+            self.forward.hca_vha_apply(layer, rows, b("attention")?, vha, self.section.buffer("positions")?,
+                self.phases.hca.buffer, b("mixed")?, stream)?;
+            self.forward.hca_output(layer, rows, &HcaOutput {
+                mixed: b("mixed")?, q_latent: b("q_latent")?, group_in: b("group_in")?,
+                group_out: b("group_out")?, grouped: b("grouped")?, gate_logits: b("gate_logits")?,
+                gated: b("gated")?, output,
+            }, self.scratch, stream)
+        }
+    }
+}
+
+/// Execute the real attention half of an ordinary target layer on TP1 or
+/// TP2. Both ranks use their existing mHC adapters; whole-owned MLA returns
+/// one BF16 delta, not two partials. HCA keeps its two F32 meets. No private
+/// batching or collective protocol.
+///
+/// # Safety
+/// Caller retains all owners until the shared stage chain has completed;
+/// exchange slots belong to this in-flight unit until both ranks consume them.
+/// Cache pages were admitted/COWed for the absolute spans and all earlier
+/// layer records are initialized. No prefix publication until full layer and
+/// request completion.
+pub(crate) unsafe fn ordinary_attention(
+    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+    layer: usize,
+    batch: &HcaBatch,
+    ranks: &[OrdinaryRank<'_, '_, '_>],
+    exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
+) -> Result<()> {
+    let rows = batch.positions.len();
+    ensure!(!batch.positions.is_empty() && matches!(ranks.len(), 1|2)
+        && ranks.iter().enumerate().all(|(i, r)| r.forward.rank == i && r.forward.ranks == ranks.len()),
+        "ERNIE ordinary attention rank geometry");
+    if ranks.len() == 2 {
+        let (peer, _, slots) = exchange.ok_or_else(|| anyhow::anyhow!("ERNIE TP2 attention exchange"))?;
+        ensure!(slots[0] != slots[1], "ERNIE TP2 VHA and output require distinct receive slots");
+        ensure!(ranks.iter().enumerate().all(|(i,r)| peer.device(i) == r.forward.device.id
+            && peer.stream(i) == r.section.stream().raw), "ERNIE attention exchange stream");
+    }
+    for r in ranks {
+        unsafe { r.pre(layer, rows)?; }
+    }
+    if let Some(owner) = cfg.mla_owner(layer, ranks.len()) {
+        let ordinal = cfg.mla_layers().iter().position(|&l| l == layer)
+            .ok_or_else(|| anyhow::anyhow!("ERNIE MLA layer ordinal"))? / ranks.len();
+        let r = &ranks[owner];
+        let mla = r.cache.mla_batch(batch, r.section.context())?;
+        r.section.upload(&mla)?;
+        let delta = r.b("delta")?;
+        unsafe {
+            r.forward.mla_attention(layer, ordinal, rows, mla.width, mla.table_stride,
+                r.b("normalized")?, delta, r.cache, r.phases.mla.buffer, r.section, r.scratch)?;
+        }
+        if ranks.len() == 2 {
+            let (peer, _, [_, slot]) = exchange.unwrap();
+            let bytes = rows * 4096 * 2;
+            let other = 1 - owner;
+            // Only the layer owner publishes; peer consumes the BF16 delta
+            // after the matching shared wait, without an extra reduction.
+            peer.push(owner, slot, delta.ptr, bytes)?;
+            peer.wait(other, slot)?;
+            let remote = Buffer { ptr: peer.recv(other, slot)?, bytes, device_id: peer.device(other), flags: 0 };
+            unsafe { ranks[other].post(rows, remote)?; }
+        }
+        unsafe { r.post(rows, delta)?; }
+    } else {
+        let hca_index = cfg.hca_layers().iter().position(|&l| l == layer)
+            .ok_or_else(|| anyhow::anyhow!("ERNIE HCA layer ordinal"))?;
+        for r in ranks {
+            unsafe { r.hca_produce(layer, hca_index, batch)?; }
+        }
+        if ranks.len() == 1 {
+            let r = &ranks[0];
+            unsafe {
+                r.hca_finish(layer, rows, r.b("vha_partial")?, r.b("delta")?)?;
+                r.post(rows, r.b("delta")?)?;
+            }
+        } else {
+            let (peer, meet, [vha_slot, output_slot]) = exchange.unwrap();
+            let a = &ranks[0];
+            let b = &ranks[1];
+            unsafe {
+                meet.sum(peer, vha_slot, rows * 16 * 512,
+                    [a.b("vha_partial")?, b.b("vha_partial")?], [a.b("vha_sum")?, b.b("vha_sum")?])?;
+                for r in ranks { r.hca_finish(layer, rows, r.b("vha_sum")?, r.b("partial")?)?; }
+                meet.sum(peer, output_slot, rows * 4096,
+                    [a.b("partial")?, b.b("partial")?], [a.b("sum")?, b.b("sum")?])?;
+                for r in ranks {
+                    r.forward.weights.egress(&format!("model.layers.{layer}.self_attn.o_proj"), rows,
+                        r.b("sum")?, r.b("delta")?, r.section.stream())?;
+                    r.post(rows, r.b("delta")?)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dense layers use the same ordinary mHC/FFN buffers and rank-ordered
+/// exchange as routed layers will use for their shared expert. This is a
+/// complete local FFN section, not a substitute for routed experts.
+///
+/// # Safety
+/// The caller orders this section after attention, with residual/output
+/// supplied from the unit's alternating residual views. The exchange slot
+/// must be exclusive until both rank consumers complete.
+pub(crate) unsafe fn ordinary_local_ffn(
+    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
+    layer: usize,
+    rows: usize,
+    ranks: &[OrdinaryRank<'_, '_, '_>],
+    exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, usize)>,
+) -> Result<()> {
+    ensure!(layer < cfg.first_dense && rows > 0 && matches!(ranks.len(), 1|2)
+        && ranks.iter().enumerate().all(|(i,r)| r.forward.rank == i && r.forward.ranks == ranks.len()),
+        "ERNIE local dense FFN geometry");
+    if ranks.len() == 2 {
+        let (peer, _, _) = exchange.ok_or_else(|| anyhow::anyhow!("ERNIE TP2 dense FFN exchange"))?;
+        ensure!(ranks.iter().enumerate().all(|(i,r)| peer.device(i) == r.forward.device.id
+            && peer.stream(i) == r.section.stream().raw), "ERNIE dense FFN exchange stream");
+    }
+    for r in ranks {
+        r.validate_rows(rows)?;
+        let stream = r.section.stream();
+        unsafe {
+            r.forward.mhc_pre(layer, true, rows, r.residual, r.b("post")?,
+                r.b("comb")?, r.b("normalized")?, r.b("mhc_scratch")?, stream)?;
+            r.forward.ffn(layer, false, rows, r.b("normalized")?, &FfnBuffers {
+                gate: r.b("ffn_gate")?, up: r.b("ffn_up")?, activated: r.b("ffn_activated")?,
+                output: r.b(if ranks.len() == 2 { "partial" } else { "delta" })?,
+            }, r.scratch, stream)?;
+        }
+    }
+    if ranks.len() == 2 {
+        let (peer, meet, slot) = exchange.unwrap();
+        unsafe {
+            meet.sum(peer, slot, rows * 4096, [ranks[0].b("partial")?, ranks[1].b("partial")?],
+                [ranks[0].b("sum")?, ranks[1].b("sum")?])?;
+            for r in ranks {
+                r.forward.weights.egress(&format!("model.layers.{layer}.mlp.down_proj"), rows,
+                    r.b("sum")?, r.b("delta")?, r.section.stream())?;
+            }
+        }
+    }
+    for r in ranks { unsafe { r.post(rows, r.b("delta")?)?; } }
+    Ok(())
 }
 
 /// Full-precision TP2 meet for HCA VHA z, K-split linear cores, or routed
