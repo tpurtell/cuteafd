@@ -36,6 +36,9 @@ const NVFP4_REVISION: &str = "bc246cc2848e17b37f377eda8fd825c5b3018d1f";
 /// wrldsuksgo2mars/Step-5-Preview-EXL3-K4-Core-K6, immutable published revision.
 const EXL3_REVISION: &str = "83d47a384eabc07ea6fcfaac4779b0e5f013ce89";
 const HQA_REVISION: &str = "61f9275e7f604cb11a5ae9a64a07ff1c600174b7";
+/// wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC, immutable published revision and cuteafd-mc.json SHA-256.
+const MC_REVISION: &str = "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4";
+const MC_MANIFEST_SHA256: &str = "849bf2f08af90bcb68e26f2c8e6f0240ec4aaec284495a29d48e9b21429b04f1";
 const BF16_REVISION: &str = "7734b7ffac118d70d8398bfa3eb0fab007eb45b1";
 
 #[derive(Debug, Clone, clap::Args)]
@@ -896,8 +899,38 @@ fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint:
     Ok((selected, selection))
 }
 
+fn graph_oracle_policies(
+    layout: Option<cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout>,
+    ranks: usize,
+) -> Result<Vec<cuteafd_loader::placement::graph_reserve::Resolved>> {
+    graph_oracle_policies_with(ranks, |rank| {
+        cuteafd_loader::serving_capacity::step5_graphs::policy(layout, ranks, rank)
+    })
+}
+
+fn graph_oracle_policies_with(
+    ranks: usize,
+    mut resolve: impl FnMut(usize) -> std::result::Result<
+        cuteafd_loader::placement::graph_reserve::Resolved,
+        cuteafd_loader::placement::graph_reserve::Error,
+    >,
+) -> Result<Vec<cuteafd_loader::placement::graph_reserve::Resolved>> {
+    let mut policies = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        let policy = resolve(rank)?;
+        ensure!(
+            policy.bytes > 0,
+            "Step-5 graph oracle requires explicit nonzero graph reserve on rank {rank} (source={})",
+            policy.source
+        );
+        policies.push(policy);
+    }
+    Ok(policies)
+}
+
 fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
-    reference: Reference, layers: &[usize], format: &super::experts::StepExperts) -> Result<()> {
+    catalog: &cuteafd_loader::OfficialV41Catalog, reference: Reference, layers: &[usize],
+    format: &super::experts::StepExperts) -> Result<()> {
     use super::execution::Execution;
     use crate::shared::spark_intake::SparkLink;
     use std::sync::Arc;
@@ -928,7 +961,29 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     let context = if args.graph_oracle { cfg.max_context } else { rows as u64 };
     let slots = u64::from(args.graph_oracle);
     let layout = Step5CacheLayout::for_execution(cfg, &ownership, context, 0, rows as u64, rows as u64, args.kv_cache)?;
-    if args.check_headers { println!("Step-5 shared headers/reference validated: rows={rows} ranks=2; no CUDA or numerical qualification"); return Ok(()); }
+    let contract = cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract::from_checkpoint(checkpoint)?;
+    let graph_layout = cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
+        catalog, &contract, 2, args.peers.len());
+    let graph_policies = args.graph_oracle
+        .then(|| graph_oracle_policies(graph_layout, 2))
+        .transpose()?;
+    if args.check_headers {
+        if let Some(policies) = &graph_policies {
+            println!(
+                "Step-5 shared headers/reference validated: rows={rows} ranks=2 onboard_layers=0 \
+                 graph_layout={graph_layout:?} graph_reserve=[rank0:bytes={},soft_cap={},source={:?}; \
+                 rank1:bytes={},soft_cap={},source={:?}]; no CUDA or numerical qualification",
+                policies[0].bytes, policies[0].base_bytes, policies[0].source,
+                policies[1].bytes, policies[1].base_bytes, policies[1].source,
+            );
+        } else {
+            println!(
+                "Step-5 shared headers/reference validated: rows={rows} ranks=2 onboard_layers=0; \
+                 no CUDA or numerical qualification"
+            );
+        }
+        return Ok(());
+    }
     cuteafd_core::set_expert_geometry(ExpertGeometry::STEP5)
         .map_err(|_| anyhow::anyhow!("Step-5 golden requires an isolated process"))?;
     // SAFETY: sealed runner library outlives every allocation, transport and program.
@@ -959,11 +1014,9 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
         let admission = Execution::serving_admission(&programs, checkpoint, &ownership, rank, unit, rows, rows)?;
         chain_bytes[rank] = admission.check( u64::MAX, &[])?;
         cache_bytes[rank] = super::cache::Reservation::new(&layout, rank, 1, slots, pages, usize::MAX)?.total as u64;
-        let graph_reserve = if args.graph_oracle {
-            let reserve = cuteafd_loader::placement::graph_reserve::current(rank, false, 0, 0)?.bytes;
-            ensure!(reserve > 0, "Step-5 graph oracle requires explicit nonzero graph reserve on rank {rank}");
-            reserve
-        } else { 0 };
+        let graph_reserve = graph_policies.as_ref().map_or(0, |policies| policies[rank].bytes);
+        let graph_soft_cap = graph_policies.as_ref().map_or(0, |policies| policies[rank].base_bytes);
+        let graph_reserve_source = graph_policies.as_ref().map_or("disabled", |policies| policies[rank].source);
         staging_bytes[rank] = Staging::bytes(&layout, rank)? as u64;
         let pending = crate::shared::inventory::pending_code(&library, devices[rank].id, rank, true, "step5", &format.package_name(), &selected)?;
         let hops = cuteafd_loader::placement::hop_buffer_bytes(ownership.execution().hops(), &ownership.execution().spec(), 2)
@@ -978,8 +1031,10 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
             .context("Step-5 shared reservation overflow")?;
         let total = chain_bytes[rank].checked_add(reservations[rank]).context("Step-5 shared admission overflow")?;
         ensure!(total <= available[rank], "Step-5 shared rank {rank} needs {total} bytes, available {}", available[rank]);
-        tracing::info!(rank, rows, chain_bytes=chain_bytes[rank], cache_bytes=cache_bytes[rank],
-            staging_bytes=staging_bytes[rank], peer, pending, total, available=available[rank], "Step-5 shared golden admission");
+        tracing::info!(rank, rows, onboard_layers=0, ?graph_layout, graph_reserve, graph_soft_cap,
+            graph_reserve_source, chain_bytes=chain_bytes[rank], cache_bytes=cache_bytes[rank],
+            staging_bytes=staging_bytes[rank], peer, pending, total, available=available[rank],
+            "Step-5 shared golden admission");
     }
     let started = std::time::Instant::now();
     let caches = [RefCell::new(CacheRank::new(devices[0], layout.clone(), 0, 1, slots, pages, cache_bytes[0] as usize)?),
@@ -1014,7 +1069,7 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     execution.retain_diagnostic_outputs(&retained_layers)?;
     tracing::info!(seconds=started.elapsed().as_secs_f64(), "Step-5 shared readiness");
     if args.graph_oracle {
-        execution.configure_graphs(true, None)?;
+        execution.configure_graphs(true, graph_layout)?;
         graph_oracle(&execution, &caches, &stages, &pool, &mut placement, &input,
             checkpoint, cfg, &reference.tokens)?;
         pool.borrow_mut().release(&family, &placement.pages)?;
@@ -1194,21 +1249,63 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
     Ok(())
 }
 
-fn checkpoint_identity(revision: Option<&str>, format: &super::experts::StepExperts,
-    fp8_diagnostic: bool) -> Result<()> {
+fn checkpoint_identity(
+    view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+    format: &super::experts::StepExperts,
+    fp8_diagnostic: bool,
+) -> Result<()> {
+    let revision = view.snapshot().file_name().and_then(|s| s.to_str());
+    let mc_manifest_sha256 = view
+        .is_mc()
+        .then(|| view.metadata_sha256("cuteafd-mc.json"))
+        .transpose()?;
+    checkpoint_identity_parts(
+        revision,
+        view.mode(),
+        mc_manifest_sha256.as_deref(),
+        format,
+        fp8_diagnostic,
+    )
+}
+
+fn checkpoint_identity_parts(
+    revision: Option<&str>,
+    mode: cuteafd_loader::plan::checkpoint::CoreView,
+    mc_manifest_sha256: Option<&str>,
+    format: &super::experts::StepExperts,
+    fp8_diagnostic: bool,
+) -> Result<()> {
     use super::experts::StepExperts;
     use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+    use cuteafd_loader::plan::checkpoint::CoreView;
+    let canonical_mc_view = matches!(mode, CoreView::Original | CoreView::K8Compact | CoreView::K6Compact);
     let pinned = match format {
-        StepExperts::Native(ExpertFormat::Fp8Block128) => revision == Some(FP8_REVISION),
-        StepExperts::Native(ExpertFormat::Nvfp4) => revision == Some(NVFP4_REVISION),
-        StepExperts::Exl3(tiers, codebook) => tiers == &[4, 6]
-            && *codebook == cuteafd_loader::Exl3Codebook::Mcg
-            && matches!(revision, Some(EXL3_REVISION | HQA_REVISION)),
+        StepExperts::Native(ExpertFormat::Fp8Block128) => {
+            revision == Some(FP8_REVISION) && mode == CoreView::Original && mc_manifest_sha256.is_none()
+        }
+        StepExperts::Native(ExpertFormat::Nvfp4) => {
+            revision == Some(NVFP4_REVISION) && mode == CoreView::Original && mc_manifest_sha256.is_none()
+        }
+        StepExperts::Exl3(tiers, codebook) => {
+            tiers == &[4, 6]
+                && *codebook == cuteafd_loader::Exl3Codebook::Mcg
+                && ((matches!(revision, Some(EXL3_REVISION | HQA_REVISION))
+                    && mode == CoreView::Original
+                    && mc_manifest_sha256.is_none())
+                    || (revision == Some(MC_REVISION)
+                        && canonical_mc_view
+                        && mc_manifest_sha256 == Some(MC_MANIFEST_SHA256)))
+        }
         StepExperts::Native(_) => false,
     };
-    ensure!(pinned, "Step-5 golden requires a matching pinned FP8, NVFP4 or EXL3 K4/K6 revision and expert headers");
-    ensure!(!fp8_diagnostic || format == &StepExperts::Native(ExpertFormat::Fp8Block128),
-        "native-FP8 diagnostic reference cannot qualify an NVFP4 or EXL3 checkpoint; use the BF16 root");
+    ensure!(
+        pinned,
+        "Step-5 golden requires a matching pinned FP8, NVFP4 or EXL3 K4/K6 (or K4-MC) revision, view, and expert headers"
+    );
+    ensure!(
+        !fp8_diagnostic || format == &StepExperts::Native(ExpertFormat::Fp8Block128),
+        "native-FP8 diagnostic reference cannot qualify an NVFP4 or EXL3 checkpoint; use the BF16 root"
+    );
     Ok(())
 }
 
@@ -1235,8 +1332,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     let format = super::experts::StepExperts::from_catalog(&catalog)?;
     if !token_only(&args)? {
-        checkpoint_identity(args.snapshot.file_name().and_then(|s| s.to_str()), &format,
-            args.fp8_diagnostic_reference)?;
+        checkpoint_identity(&view, &format, args.fp8_diagnostic_reference)?;
     }
     let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
     let cfg = Config::parse(&checkpoint)?;
@@ -1246,7 +1342,7 @@ fn run(args: GoldenArgs) -> Result<()> {
             expected: vec![], logits: None, positions: vec![], hidden: vec![], final_norm: None }
     } else { reference(&args, cfg.vocab)? };
     if args.dump_layer0.is_some() { return layer0_run(&args, &checkpoint, &cfg, reference); }
-    if args.split_device.is_some() { return split_run(&args, &checkpoint, &cfg, reference, &layers, &format); }
+    if args.split_device.is_some() { return split_run(&args, &checkpoint, &cfg, &catalog, reference, &layers, &format); }
     let Reference { tokens, expected, logits: reference_logits, positions, hidden, final_norm } = reference;
     let reference_kind = if args.fp8_diagnostic_reference { "native-FP8 diagnostic" } else { "BF16-root diagnostic" };
     let rows = tokens.len();
@@ -1994,30 +2090,100 @@ mod tests {
     fn golden_checkpoint_revision_and_native_format_must_agree() -> Result<()> {
         use super::super::experts::StepExperts;
         use cuteafd_loader::formats::fp8_experts::ExpertFormat;
+        use cuteafd_loader::plan::checkpoint::CoreView;
         let native = |format| StepExperts::Native(format);
-        checkpoint_identity(Some(FP8_REVISION), &native(ExpertFormat::Fp8Block128), false)?;
-        checkpoint_identity(Some(FP8_REVISION), &native(ExpertFormat::Fp8Block128), true)?;
-        checkpoint_identity(Some(NVFP4_REVISION), &native(ExpertFormat::Nvfp4), false)?;
-        checkpoint_identity(Some(EXL3_REVISION), &StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), false)?;
-        checkpoint_identity(Some(HQA_REVISION), &StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), false)?;
-        for (revision, format, diagnostic) in [
-            (Some(FP8_REVISION), native(ExpertFormat::Nvfp4), false),
-            (Some(NVFP4_REVISION), native(ExpertFormat::Fp8Block128), false),
-            (Some(NVFP4_REVISION), native(ExpertFormat::Nvfp4), true),
-            (Some(BF16_REVISION), native(ExpertFormat::Bf16), false),
-            (Some("unpinned"), native(ExpertFormat::Nvfp4), false),
-            (None, native(ExpertFormat::Fp8Block128), false),
-            // Only the published revision and matching expert tiers qualify.
-            (Some("0123456789abcdef0123456789abcdef01234567"), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), false),
-            (Some(EXL3_REVISION), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), true),
-            (Some(HQA_REVISION), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), true),
-            (Some(HQA_REVISION), StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
-            (Some(EXL3_REVISION), StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
-            (Some(EXL3_REVISION), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1), false),
-            (None, StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg), false),
-        ] {
-            assert!(checkpoint_identity(revision, &format, diagnostic).is_err());
+        let exl3_k46 = || StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mcg);
+        checkpoint_identity_parts(Some(FP8_REVISION), CoreView::Original, None, &native(ExpertFormat::Fp8Block128), false)?;
+        checkpoint_identity_parts(Some(FP8_REVISION), CoreView::Original, None, &native(ExpertFormat::Fp8Block128), true)?;
+        checkpoint_identity_parts(Some(NVFP4_REVISION), CoreView::Original, None, &native(ExpertFormat::Nvfp4), false)?;
+        checkpoint_identity_parts(Some(EXL3_REVISION), CoreView::Original, None, &exl3_k46(), false)?;
+        checkpoint_identity_parts(Some(HQA_REVISION), CoreView::Original, None, &exl3_k46(), false)?;
+        // Published K4-MC checkpoint passes across all three stored canonical views when cuteafd-mc.json matches.
+        for mode in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+            checkpoint_identity_parts(Some(MC_REVISION), mode, Some(MC_MANIFEST_SHA256), &exl3_k46(), false)?;
         }
+        let tampered_manifest = "0000000000000000000000000000000000000000000000000000000000000000";
+        for (revision, mode, manifest, format, diagnostic) in [
+            (Some(FP8_REVISION), CoreView::Original, None, native(ExpertFormat::Nvfp4), false),
+            (Some(NVFP4_REVISION), CoreView::Original, None, native(ExpertFormat::Fp8Block128), false),
+            (Some(NVFP4_REVISION), CoreView::Original, None, native(ExpertFormat::Nvfp4), true),
+            (Some(BF16_REVISION), CoreView::Original, None, native(ExpertFormat::Bf16), false),
+            (Some("unpinned"), CoreView::Original, None, native(ExpertFormat::Nvfp4), false),
+            (None, CoreView::Original, None, native(ExpertFormat::Fp8Block128), false),
+            // Only the published revision and matching expert tiers qualify.
+            (Some("0123456789abcdef0123456789abcdef01234567"), CoreView::Original, None, exl3_k46(), false),
+            (Some(EXL3_REVISION), CoreView::Original, None, exl3_k46(), true),
+            (Some(HQA_REVISION), CoreView::Original, None, exl3_k46(), true),
+            (Some(HQA_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
+            (Some(EXL3_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![3, 4], cuteafd_loader::Exl3Codebook::Mcg), false),
+            (Some(EXL3_REVISION), CoreView::Original, None, StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1), false),
+            (Some(EXL3_REVISION), CoreView::K8Compact, None, exl3_k46(), false),
+            (Some(EXL3_REVISION), CoreView::Original, Some(MC_MANIFEST_SHA256), exl3_k46(), false),
+            (Some(FP8_REVISION), CoreView::Original, Some(MC_MANIFEST_SHA256), native(ExpertFormat::Fp8Block128), false),
+            (None, CoreView::Original, None, exl3_k46(), false),
+            // Fail-closed MC identity checks: missing/tampered manifest, wrong revision, derived fp8-compact,
+            // wrong tiers/codebook, and fp8_diagnostic must all fail.
+            (Some(MC_REVISION), CoreView::Original, None, exl3_k46(), false),
+            (Some(MC_REVISION), CoreView::K8Compact, None, exl3_k46(), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(tampered_manifest), exl3_k46(), false),
+            (Some("0123456789abcdef0123456789abcdef01234567"), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), false),
+            (Some(MC_REVISION), CoreView::Fp8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4], cuteafd_loader::Exl3Codebook::Mcg), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), StepExperts::Exl3(vec![4, 6], cuteafd_loader::Exl3Codebook::Mul1), false),
+            (Some(MC_REVISION), CoreView::K8Compact, Some(MC_MANIFEST_SHA256), exl3_k46(), true),
+        ] {
+            assert!(
+                checkpoint_identity_parts(revision, mode, manifest, &format, diagnostic).is_err(),
+                "expected rejection for rev={revision:?} mode={mode:?} manifest={manifest:?} format={format:?} diag={diagnostic}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_oracle_policies_derive_real_admission_reserves_and_fail_closed_on_zero() -> Result<()> {
+        use cuteafd_loader::placement::graph_reserve::{self, WorkingSet};
+        use cuteafd_loader::serving_capacity::step5_graphs::{self, Step5GraphLayout};
+
+        // K8-compact / original 2xRTX+6Sparks (Exl3McMax): exact measured working-set reserves.
+        let mc = graph_oracle_policies(Some(Step5GraphLayout::Exl3McMax), 2)?;
+        assert_eq!(mc.len(), 2);
+        assert_eq!(mc[0].bytes, 2_483_027_968);
+        assert_eq!(mc[0].base_bytes, 2280 << 20);
+        assert_eq!(mc[0].source, "working-set reserve");
+        assert_eq!(mc[1].bytes, 2_208_301_056);
+        assert_eq!(mc[1].base_bytes, 2026 << 20);
+        assert_eq!(mc[1].source, "working-set reserve");
+
+        // K6-compact 2xRTX+6Sparks (Exl3Max): traced reserve matches step5_graphs::reserve.
+        let k6 = graph_oracle_policies(Some(Step5GraphLayout::Exl3Max), 2)?;
+        assert_eq!(k6.len(), 2);
+        for rank in 0..2 {
+            let (base, tail) = step5_graphs::reserve(Some(Step5GraphLayout::Exl3Max), rank)
+                .expect("Exl3Max traced reserve");
+            assert_eq!(k6[rank].base_bytes, base + tail);
+            assert_eq!(k6[rank].bytes, k6[rank].base_bytes + k6[rank].effective_extra_bytes);
+            assert!(k6[rank].bytes > 0);
+        }
+
+        // Explicit CUTEAFD_GPU_GRAPH_RESERVE override is honored; explicit 0 fails closed.
+        let measured = WorkingSet { w1: 1900 << 20, step_growth: 44 << 20, capture_growth: 44 << 20 };
+        let overridden = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve_working_set(Some("512MiB"), None, None, rank, measured)
+        })?;
+        assert_eq!(overridden[0].bytes, 512 << 20);
+        assert_eq!(overridden[1].bytes, 512 << 20);
+        assert_eq!(overridden[0].source, "user total");
+
+        let zero_ws = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve_working_set(Some("0"), None, None, rank, measured)
+        });
+        assert!(zero_ws.unwrap_err().to_string().contains("nonzero graph reserve"));
+
+        let zero_traced = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve(Some("0"), rank, false, 64 << 20, 2 << 20)
+        });
+        assert!(zero_traced.unwrap_err().to_string().contains("nonzero graph reserve"));
         Ok(())
     }
 
