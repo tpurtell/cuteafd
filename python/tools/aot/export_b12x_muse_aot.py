@@ -84,13 +84,36 @@ def builders(heads=128, group="pointwise", max_rows=4096):
     raise ValueError(f"unknown Muse export group: {group}")
 
 
-def programs(heads=128, max_rows=4096):
+def k3_kv_programs(heads, max_rows):
+    """Additional K3 cache writers/readers/commit; keep existing FP8/BF16 stems."""
+    from b12x.integration.cuteafd import muse as m, _muse_attention as a
+    ring_rows = ((WINDOW + SWA_RING_STEP + 64 - 1) // 64) * 64
+    out = []
+    for kind, choices in (("full", ("i8", "i8:i4", "i4")), ("swa", ("i8",))):
+        for kv in choices:
+            suffix = "_kv_" + kv.replace(":", "_")
+            producer = "qk_norm_nope_full" if kind == "full" else "qk_norm_rope_swa"
+            name = producer + suffix
+            out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
+                        partial(m.compile_qk_norm_rope_aot, heads=heads, kind=kind, kv_cache=kv)))
+            for route in ("prefill", "decode"):
+                name = f"attention_{kind}_{route}{suffix}"
+                out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
+                    partial(a.compile_attention_aot, heads=heads, kind=kind, route=route,
+                            max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv)))
+    out.append(("swa_commit_kv_i8", "swa_commit_kv_i8", {"max_rows":max_rows,"kv_cache":"i8"},
+                partial(a.compile_swa_commit_aot, heads=heads, max_rows=max_rows, ring_rows=ring_rows, kv_cache="i8")))
+    return out
+
+
+def programs(heads=128, max_rows=4096, *, p3c_k3_kv=False):
     groups = ("pointwise", "projections", "attention")
     if heads == 128:
         groups += ("tp-combine",)
-    return [(name, name, {"max_rows": max_rows}, build)
+    out = [(name, name, {"max_rows": max_rows}, build)
             for group in groups
             for name, build in builders(heads, group, max_rows).items()]
+    return out + k3_kv_programs(heads,max_rows) if p3c_k3_kv else out
 
 
 def main():

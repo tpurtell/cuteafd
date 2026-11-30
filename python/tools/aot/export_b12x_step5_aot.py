@@ -110,13 +110,33 @@ def builders(heads, group, summary_capacity=131072, max_staged_regions=513):
     return result
 
 
-def programs(heads, max_rows, max_context):
+def k3_kv_programs(heads, max_rows):
+    """Additional K3 selected GQA readers and independently packed K/V planes."""
+    from functools import partial
+    from b12x.integration.cuteafd import region_attention as a, pointwise as p
+    groups = heads // 16
+    out = []
+    for code in ("i8", "i4"):
+        name = f"pack_int_kv_plane_{code}"
+        out.append((name, name, {"max_rows":max_rows,"kv_format":code},
+                    partial(p.compile_pack_int_kv_plane_aot, kv_heads=groups, head_dim=192, kv_format=code)))
+    for kind, choices in (("swa", ("i8",)), ("csa", ("i8", "i8:i4", "i4"))):
+        for kv in choices:
+            name=f"{kind}_attention_kv_{kv.replace(':','_')}"
+            kwargs={"selection_width":512,"selection_groups":1} if kind=="swa" else {}
+            out.append((name, name, {"max_rows":max_rows,"kv_format":kv},
+                        partial(a.compile_selected_gqa_aot, query_heads=heads, kv_heads=groups, kv_format=kv, **kwargs)))
+    return out
+
+
+def programs(heads, max_rows, max_context, *, p3c_k3_kv=False):
     """Entries for the existing Programs dispatcher; no separate native ABI."""
     capacity = (max_context + 7) // 8
     maximum = (max_rows + 14) // 8
-    return [(name, name, {"max_rows": max_rows}, build)
+    out = [(name, name, {"max_rows": max_rows}, build)
             for group in ("pointwise", "projections", "attention", "metadata", "native")
             for name, build in builders(heads, group, capacity, maximum).items()]
+    return out + k3_kv_programs(heads,max_rows) if p3c_k3_kv else out
 
 
 def main():

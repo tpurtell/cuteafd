@@ -1128,7 +1128,7 @@ def glm_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context:
     return [item for item in glm_programs(g, decode_rows, prefill_rows, max_context) if item[0].startswith(keep)]
 
 
-def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False):
     """MiMo V2 programs, same (stem suffix, op, params, thunk) shape as ``programs``.
     Full-attention producers and attention retain BF16 and int8 ``_kvint8``.
     SWA additionally exports E4M3 ``_kvfp8`` with direct compact reads. QKV and
@@ -1183,16 +1183,39 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                         {"kind": kind, "max_rows": prefill_rows, "kv": kv},
                         lambda k=kind, r=prefill_rows, c=kv: attn.compile_mimo_qkv_post_aot(
                             g, kind=k, max_rows=r, kv=c)))
+    if p3c_k3_kv:
+        out += mimo_k3_kv_programs(g, decode_rows, prefill_rows)
     return out
 
 
-def mimo_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+def mimo_k3_kv_programs(g, decode_rows, prefill_rows):
+    """K3-only cache variants; legacy signed int8 and FP8 SWA exports stay unchanged."""
+    from b12x.integration.cuteafd import mimo_attention as a
+    formats = {
+        "full": (("fp8", "_kvfp8"), ("i8", "_kv_i8"), ("i8:i4", "_kv_i8_i4"), ("i4", "_kv_i4")),
+        "swa": (("i8", "_kv_i8"),),
+    }
+    out = []
+    for kind, choices in formats.items():
+        for kv, tag in choices:
+            out.append((f"{kind}_qkv_post{tag}", "qkv_post",
+                        {"kind": kind, "max_rows": prefill_rows, "kv": kv},
+                        lambda k=kind, c=kv: a.compile_mimo_qkv_post_aot(g, kind=k, max_rows=prefill_rows, kv=c)))
+            for route, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
+                out.append((f"{kind}_attention{tag}_{route}_m{rows}", "attention",
+                            {"kind": kind, "route": route, "max_rows": rows, "kv": kv},
+                            lambda k=kind, c=kv, m=route, r=rows: a.compile_mimo_attention_aot(
+                                g, kind=k, route=m, max_rows=r, kv=c)))
+    return out
+
+
+def mimo_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p3c_k3_kv=False):
     """One GPU's share of a two-GPU head split (``g`` the half geometry: half the query and
     KV heads, half the dense intermediate): the qkv producers, attention, o_proj (a partial
     over its heads) and dense FFN (a partial over its intermediate); norms, router, expert
     input and the LM head stay the whole model's programs."""
     keep = ("o_m", "o_w8_m", "ffn_m", "full_qkv_", "swa_qkv_", "full_attention_", "swa_attention_")
-    return [item for item in mimo_programs(g, decode_rows, prefill_rows, max_context) if item[0].startswith(keep)]
+    return [item for item in mimo_programs(g, decode_rows, prefill_rows, max_context, p3c_k3_kv=p3c_k3_kv) if item[0].startswith(keep)]
 
 
 def compile_glmf_head_block_fp8(g, vocab=154880):
@@ -2320,7 +2343,7 @@ def build_worklist(args, props):
             heads = 128 if name == "muse" else 64
             manifest["families"][name] = {"heads": heads, "kv_heads": heads // 8, "head_dim": 64,
                                            "hidden": 8192, "window": 2048}
-            work += [(name, *item) for item in muse_programs(heads, args.prefill_rows)]
+            work += [(name, *item) for item in muse_programs(heads, args.prefill_rows, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))]
             continue
         if name == "ml4":
             from b12x.integration.cuteafd.mistral_large4 import ML4, ML4_TP2
@@ -2364,7 +2387,7 @@ def build_worklist(args, props):
             extent = geometry_context(name, args.max_context)
             manifest["families"][name] = {"heads": heads, "groups": heads // 16, "head_dim": 192}
             manifest["family_capacities"][name] = {"max_context": extent}
-            work += [(name, *item) for item in step5_programs(heads, args.prefill_rows, extent)]
+            work += [(name, *item) for item in step5_programs(heads, args.prefill_rows, extent, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))]
             continue
         # mimop2: V2.6 Pro split over two GPUs by heads (64 query / 4 KV heads each, the
         # dense MLP by intermediate).
@@ -2419,6 +2442,8 @@ def build_worklist(args, props):
         elif args.context_split_only:
             family_work = (kimi_context_programs(args.decode_rows, extent) if name == "kimik3" else
                            context_split_programs(g, args.decode_rows, extent))
+        elif name in ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"):
+            family_work = make(g, args.decode_rows, args.prefill_rows, extent, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))
         else:
             family_work = make(g, args.decode_rows, args.prefill_rows, extent)
         work += [(family, *item) for item in family_work]
@@ -2844,6 +2869,8 @@ def parse_args(argv=None):
     parser.add_argument("--prefill-rows", type=int, default=4096)
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT)
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
+    parser.add_argument("--p3c-k3-kv", action="store_true",
+                        help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",
                         help="export K1 primitives for flash/pro/glm/glmf/kimik3, no engine wiring")
     parser.add_argument("--context-split", choices=("off", "on", "only"), default="off",
