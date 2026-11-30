@@ -48,10 +48,10 @@ family_kv_caches() {
     qwen4) echo 'GQA_KV_CACHE fp8 bf16' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8' 'DRAFT_KV_CACHE bf16' ;;
-    step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
-    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8' 'SWA_KV_CACHE bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
+    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 fp8 i8' 'DRAFT_KV_CACHE fp8 bf16 i8 i4' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
-    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
+    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8 i4' ;;
   esac
 }
 # Sliding-window layers that store the full-attention cache's format today: SWA_KV_CACHE

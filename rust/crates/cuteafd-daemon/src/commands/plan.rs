@@ -495,6 +495,18 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             this key selects (its KV cache keys: {})",
             if keys.is_empty() { "none".to_string() } else { keys.join(", ") });
     }
+    // P3-C's integer drafter candidates arrive through the config channel until
+    // their actual serve argument lands. The existing float CLI remains exact.
+    if matches!(family,"step5"|"muse_spark"|"mimo_v2") {
+        let draft_choice = if args.explicit_settings.contains("draft_kv_cache") {
+            Some(args.draft_kv_cache.format().k)
+        } else {
+            cfg.get(DRAFT_KV_CACHE).filter(|v|!v.is_empty())
+                .map(|v|v.parse::<KvPrecision>()).transpose()
+                .with_context(||format!("{family} {DRAFT_KV_CACHE}"))?
+        };
+        cuteafd_core::require_p3c_kv_serving(family,&set,draft_choice)?;
+    }
     // Every refusal names the family and the values it was given (canonical spelling).
     let named = [(MLA_KV_CACHE, set.mla.map(|f| f.to_string())), (GQA_KV_CACHE, set.gqa.map(|f| f.to_string())),
         (SWA_KV_CACHE, set.swa.map(|p| p.to_string()))].into_iter()
@@ -2318,6 +2330,23 @@ mod tests {
         }
         // Single-valued keys take no colon form.
         assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "fp8:fp8")]).contains("DRAFT_KV_CACHE"));
+    }
+
+    #[test]
+    fn p3c_prepared_values_refuse_pending_records_and_keep_current_defaults() {
+        if cuteafd_core::K3_P3C_KV_SERVING { return; }
+        for (family,key,value) in [
+            ("mimo_v2","GQA_KV_CACHE","fp8"),("mimo_v2","GQA_KV_CACHE","i8:i4"),
+            ("mimo_v2","DRAFT_KV_CACHE","i8"),("step5","GQA_KV_CACHE","i8"),
+            ("step5","SWA_KV_CACHE","i8"),("muse_spark","GQA_KV_CACHE","i4"),
+            ("muse_spark","DRAFT_KV_CACHE","i4"),
+        ] {
+            let error = resolved_kv(family,&[(key,value)]).unwrap_err();
+            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"),"{family} {key} {value}: {error:#}");
+        }
+        assert_eq!(resolved_kv("mimo_v2",&[("GQA_KV_CACHE","i8")]).unwrap().mimo.full,cuteafd_core::MimoKvLayout::I8);
+        assert_eq!(resolved_kv("step5",&[]).unwrap().step5,cuteafd_core::GqaPlaneKvLayout::Fp8);
+        assert_eq!(resolved_kv("muse_spark",&[]).unwrap().muse,cuteafd_core::GqaRowKvLayout::Bf16);
     }
 
     #[test]

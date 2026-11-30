@@ -1531,10 +1531,6 @@ if [[ "$family" == qwen3_5 ]]; then
   ranks=0
   backend=local
 fi
-if [[ "$family" == step5 ]]; then
-  release_kv_cache step5_kv_cache GQA_KV_CACHE
-  release_kv_swa_follows step5_swa_kv "$step5_kv_cache"
-fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
 # --wip SLOT serves a ./wip.sh slot: the development images run its artifacts, staged from
 # the WIP containers into a release-shaped /opt/cuteafd layout per host (as ./run.sh --wip
@@ -1571,6 +1567,32 @@ if [[ -n "$wip_slot" ]]; then
     -v \$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
     -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
+fi
+# P3-C's proposed cache records are validated by the actual Rust resolver
+# before restart or any serving argv is assembled. Do not duplicate its gate.
+if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]] &&
+   [[ -n "$(get GQA_KV_CACHE)$(get SWA_KV_CACHE)$(get DRAFT_KV_CACHE)" ]]; then
+  p3c_check_settings=()
+  for key in GQA_KV_CACHE SWA_KV_CACHE DRAFT_KV_CACHE; do
+    [[ -z "$(get "$key")" ]] && continue
+    release_kv_cache p3c_check_value "$key"
+    p3c_check_settings+=("$key=$p3c_check_value")
+  done
+  kv_check_dir="$(cuteafd_cache_root)/run-config"
+  mkdir -p "$kv_check_dir"
+  kv_check_config="$(mktemp "$kv_check_dir/p3c-kv-check-XXXXXX.config")"
+  printf '%s\n' "${p3c_check_settings[@]}" >"$kv_check_config"
+  kv_check_rc=0
+  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
+    -v "$kv_check_config:/run/cuteafd-p3c-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-p3c-kv-check.config \
+    >/dev/null || kv_check_rc=$?
+  rm -f "$kv_check_config"
+  ((kv_check_rc == 0)) || release_die "P3-C KV cache selection refused by the plan above; nothing was stopped"
+fi
+if [[ "$family" == step5 ]]; then
+  release_kv_cache step5_kv_cache GQA_KV_CACHE
+  release_kv_swa_follows step5_swa_kv "$step5_kv_cache"
 fi
 # Families with their own serve command: refuse a WIP slot whose binary
 # predates it before planning or touching any service.

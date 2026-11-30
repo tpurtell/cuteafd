@@ -1106,6 +1106,18 @@ if "--resolve-settings-only" in args:
     from pathlib import Path
     hf = Path(os.environ["HF_HOME"])
     checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if "/run/cuteafd-p3c-kv-check.config" in args:
+        source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3c-kv-check.config:ro"))
+        named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        mimo = checkpoint.get("model_type","").startswith("mimo")
+        refused = any((k == "GQA_KV_CACHE" and (v in ("i8:i4","i4") or (v == "i8" and not mimo) or (v == "fp8" and mimo))) or
+                      (k == "SWA_KV_CACHE" and v == "i8" and not mimo) or
+                      (k == "DRAFT_KV_CACHE" and v in ("i8","i4")) for k,v in named.items())
+        if refused:
+            print("Error: P3-C KV record needs K3/K4 integrated serving",file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(dict(speculator="off")))
+        sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
         # The launcher's early GLM-family record check: like Rust MlaKvLayout::glm, refuse every
         # record but fp8 unless the fixture says this build serves them.
@@ -2344,7 +2356,10 @@ def test_mimo_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     result = _family_launch_result(tmp_path, config, "test/mimo", f"SPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2, result.stderr
-    assert f"GQA_KV_CACHE={setting} is not a mimo_v2 KV cache format (supported: i8, bf16)" in result.stderr
+    if setting in ("fp8", "i4"):
+        assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    else:
+        assert f"GQA_KV_CACHE={setting} is not a mimo_v2 KV cache format" in result.stderr
     assert "docker run -d" not in result.stderr
 
 
@@ -3736,6 +3751,24 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
         assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
+
+
+@pytest.mark.parametrize("family,keys",[
+    ("mimo_v2","GQA_KV_CACHE=i8:i4\n"),
+    ("mimo_v2","DRAFT_KV_CACHE=i8\n"),
+    ("step5","GQA_KV_CACHE=i8\n"),
+    ("muse_spark","SWA_KV_CACHE=i8\n"),
+    ("muse_spark","DRAFT_KV_CACHE=i4\n"),
+])
+def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
+    from test_serve_launch_new_families import STEP5, MUSE
+    config = {"model_type":"mimo_v2_flash","num_hidden_layers":2,"moe_layer_freq":[0,1]} if family=="mimo_v2" else {"step5":STEP5,"muse_spark":MUSE}[family]
+    result = _family_launch_result(tmp_path,config,"test/model","SPECULATOR=off\nVISION=off\nAUDIO=off\n"+keys,restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm","docker stop","docker run -d")),line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)),line
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

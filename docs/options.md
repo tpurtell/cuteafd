@@ -1363,9 +1363,9 @@ has; `= KEY`: sliding-window layers that store that key's format today):
 | Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (K2 kernels) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; K2 kernels) | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | ✗ | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ |
-| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `bf16` (default), `fp8` (opt-in) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (fixed) |
-| `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | = `GQA_KV_CACHE`: `fp8` (default), `bf16` | = `GQA_KV_CACHE`: `bf16` (default), `fp8` | `bf16` (fixed) | `bf16` (fixed) | = `MLA_KV_CACHE`: `fp8` (default), `bf16` | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (K2 kernels) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `bf16` (fixed) | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `bf16` (fixed) |
+| `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (K3 serving) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (K3 serving) | `bf16` (default), `fp8` (opt-in), `i8`, `i8:i4`, `i4` (K3 serving) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (fixed) |
+| `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | = `GQA_KV_CACHE`: `fp8` (default), `bf16`, `i8` (K3 serving) | = `GQA_KV_CACHE`: `bf16` (default), `fp8`, `i8` (K3 serving) | `bf16` (fixed) | `bf16` (fixed) | = `MLA_KV_CACHE`: `fp8` (default), `bf16` | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (K2 kernels) | `fp8` (default), `bf16` | `fp8` (default), `bf16`, `i8`, `i4` (K3 serving) | ✗ | `bf16` (fixed) | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16`, `i8`, `i4` (K3 serving) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `bf16` (fixed) |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
@@ -1382,6 +1382,8 @@ not sufficient). The integer records' prefix-cache identity is K1's format strin
 (`i8:bf16`, `i8:i8`, `i4:bf16`, `i4:i8`) with the record's latent and RoPE dims; a
 NoPE layer's record is named by its launch's string with RoPE dims 0
 (`mla-i8:bf16-v1[512+0]`), not K1's bare NoPE `i8`.
+P3-C preparatory values for MiMo, Step-5 and Muse are accepted by the launch registry but refused by the Rust settings-only resolver before restarting any workers. The asymmetric K1/K3 per-64 integer layouts remain distinct from MiMo's shipping signed per-32 `i8` record; MiMo defaults and native bytes do not change. Step-5 and Muse keep their respective FP8 and BF16 defaults and coupled sliding formats. The new full/SWA/drafter records require integrated K3/K4 serving and qualification (`K3_P3C_KV_SERVING`), not a kernel pin alone. Drafter `i4` is a full-context candidate only; windowed rings must refuse it. Step-5 native MTP still follows its existing cache rather than an independent drafter key.
+
 Equivalent spellings are one choice: launch argv, logs, report settings and cards
 record the canonical form (`fp8:bf16` is `fp8`; for GQA and MiMo `i8:i8` is `i8`,
 while for MLA `i8:i8` is its own record with an `i8` RoPE key and `i8:bf16` is
