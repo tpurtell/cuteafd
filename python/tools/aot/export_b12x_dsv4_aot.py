@@ -404,6 +404,13 @@ MLA_KV_FORMATS = {
     "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
 }
 MLA_KV_ALIASES = {"i8:bf16": "i8", "i4:bf16": "i4"}
+# The records each geometry exports beside FP8 by default, for both the native build and the
+# placement inputs. A launch takes one record's programs, so FP8 and BF16 launches of a family load
+# none of the others. A geometry that isn't listed here exports none.
+MLA_KV_FAMILY_CACHES = {
+    **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8")),
+    **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), ("bf16", "i8", "i4")),
+}
 # Windowed drafter rings (ML4 mtp_dspark) take only these (Rust DraftIntKvLayout: no windowed i4).
 WINDOWED_DRAFT_KV_CACHES = ("bf16", "i8")
 
@@ -434,6 +441,14 @@ def mla_kv_caches(spelling: str, geometries, context_split: bool) -> tuple[str, 
                          "the importable SparkInfer's MLA entry points take no kv_cache"
                          + (" or lack K4's MLA staging gather" if context_split else ""))
     return kv_caches
+
+
+def geometry_kv_caches(spelling: str, geometries, context_split: bool) -> dict[str, tuple[str, ...]]:
+    """Each geometry's :func:`mla_kv_caches`: its own ``MLA_KV_FAMILY_CACHES`` for ``families``, else ``spelling``."""
+    if spelling != "families":
+        return dict.fromkeys(geometries, mla_kv_caches(spelling, geometries, context_split))
+    return {name: mla_kv_caches(",".join(MLA_KV_FAMILY_CACHES.get(name, ())), [name], context_split)
+            for name in geometries}
 
 
 def mla_kv_variants(entries, kv_caches, rope: bool):
@@ -2545,13 +2560,15 @@ def build_worklist(args, props):
         from b12x.integration.cuteafd import KDAGeometry
         kimi_kda = KDAGeometry(hidden=7168, kda_heads=96).head_split(2)
     selected = set(args.only.split(",")) if args.only else None
-    kv_caches = mla_kv_caches(args.mla_kv_caches, geometries, args.context_split != "off")
-    check_kimi_hy4_kv_caches(kv_caches, geometries)
+    kv_caches = geometry_kv_caches(args.mla_kv_caches, geometries, args.context_split != "off")
+    for name, caches in kv_caches.items():
+        check_kimi_hy4_kv_caches(caches, [name])
     # Only a K3/K3.1 stock packed writer needs the #2b ABI. Context-only,
     # Kimi split and Hy4-only exports remain independent, as do --only lists
     # that cannot emit a packed integer writer.
     if not args.context_split_only and any(name in ("kimik3", "kimik31") for name in geometries):
-        packed_records = [(cache, tag) for cache, tag in mla_int_records(kv_caches)
+        packed_caches = dict.fromkeys(kv for name in ("kimik3", "kimik31") for kv in kv_caches.get(name, ()))
+        packed_records = [(cache, tag) for cache, tag in mla_int_records(packed_caches)
                           if selected is None or f"mla_packed_rank_norm_{tag}_m4096" in selected]
         if packed_records:
             from export_b12x_kimi_split_aot import check_stock_integer_rank_norm_abi
@@ -2605,18 +2622,18 @@ def build_worklist(args, props):
                 manifest["families"]["glmf_stage"] = dataclasses.asdict(GLM53_FLASH)
             work += glmf_stage_worklist(name, g, GLM53_FLASH,
                 max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows,
-                "glmf_stage" in geometries, kv_caches)
+                "glmf_stage" in geometries, kv_caches[name])
             continue
         if name in ("glm_stage", "glm2_stage"):
             g = glm_stage_geometry(GLM53, name == "glm2_stage")
             manifest["families"][name] = dataclasses.asdict(g)
-            work += [(name, *item) for item in glm_stage_programs(g, args.decode_rows, args.prefill_rows, kv_caches)]
+            work += [(name, *item) for item in glm_stage_programs(g, args.decode_rows, args.prefill_rows, kv_caches[name])]
             continue
         if name == "kimi_split":
             from export_b12x_kimi_split_aot import programs as kimi_split_programs
             manifest["families"][name] = {"abi_version": 1}
             work += [(name, suffix, "kimi_split", {"max_rows": capacity}, thunk)
-                     for suffix, thunk, capacity in kimi_split_programs(mla_int_records(kv_caches))]
+                     for suffix, thunk, capacity in kimi_split_programs(mla_int_records(kv_caches[name]))]
             continue
         if name == "expert_reply":
             from b12x.moe._shared.kernels.w4a16.expert_reply import (compile_expert_reply_aot,
@@ -2664,13 +2681,13 @@ def build_worklist(args, props):
             extent = geometry_context(name, args.max_context)
             manifest["families"][name] = dataclasses.asdict(ML4)
             manifest["family_capacities"][name] = {"max_context": extent}
-            work += [(name, *item) for item in ml4_programs(ML4, args.decode_rows, args.prefill_rows, extent, kv_caches)]
+            work += [(name, *item) for item in ml4_programs(ML4, args.decode_rows, args.prefill_rows, extent, kv_caches[name])]
             # One GPU of the two-GPU head split (heads and context placement), after the
             # whole model's programs.
             manifest["families"]["ml42"] = dataclasses.asdict(ML4_TP2)
             manifest["family_capacities"]["ml42"] = {"max_context": geometry_context("ml42", args.max_context)}
             work += [("ml42", *item) for item in ml4_head_split_programs(ML4_TP2, args.decode_rows,
-                                                                         args.prefill_rows, extent, kv_caches)]
+                                                                         args.prefill_rows, extent, kv_caches[name])]
             continue
         if name == "dense_trellis_k6":
             from export_b12x_dense_trellis_k6_aot import programs as dense_programs, row_policies
@@ -2749,9 +2766,9 @@ def build_worklist(args, props):
                 "glmf": glmf_programs, "glmf2": glmf_head_split_programs,
                 "qwen4": qwen4_programs, "kimik3": kimi_kda_programs, "kimik31": kimi_k31_programs}.get(name, programs)
         if name in ("glm", "glm2", "glmf", "glmf2"):
-            make = functools.partial(make, kv_caches=kv_caches)  # the GLM-family lists take the K2 records
+            make = functools.partial(make, kv_caches=kv_caches[name])  # the GLM-family lists take the K2 records
         if name in ("kimik3", "kimik31"):
-            make = functools.partial(make, kv_caches=kv_caches)  # and Kimi's (integer records only)
+            make = functools.partial(make, kv_caches=kv_caches[name])  # and Kimi's (integer records only)
         if name in ("qwen35", "qwen38"):
             # These exports target the named official checkpoints' native norm storage.
             norm_dtype = torch.float32 if name == "qwen35" else torch.bfloat16
@@ -2765,9 +2782,9 @@ def build_worklist(args, props):
         else:
             family_work = make(g, args.decode_rows, args.prefill_rows, extent)
         if args.context_split_only and name in ("glm", "glmf"):
-            family_work += context_split_kv_variants(g, args.decode_rows, extent, kv_caches)
+            family_work += context_split_kv_variants(g, args.decode_rows, extent, kv_caches[name])
         if args.context_split_only and name == "kimik3":
-            family_work += kimi_context_kv_variants(args.decode_rows, extent, kv_caches)
+            family_work += kimi_context_kv_variants(args.decode_rows, extent, kv_caches[name])
         work += [(family, *item) for item in family_work]
     if "kimik31" in geometries and not args.context_split_only and "kimik3" not in geometries:
         # Runtime intentionally shares these unchanged K3 kernels. A K3.1-only
@@ -2780,7 +2797,7 @@ def build_worklist(args, props):
         # Last, so every program above compiles exactly as before.
         work += [("glmf", *item) for item in glmf_wide_decode_programs(GLM53_FLASH, args.decode_rows,
                                                                        args.glmf_wide_decode_rows, geometry_context("glmf", args.max_context),
-                                                                       kv_caches)]
+                                                                       kv_caches["glmf"])]
     if args.context_split == "on":
         # After every other program, so each existing object and table index is unchanged.
         bases = {"flash": FLASH, "pro": PRO, "glm": GLM53, "glmf": GLM53_FLASH}
@@ -2790,12 +2807,12 @@ def build_worklist(args, props):
                 bases[name], args.decode_rows, geometry_context(name, args.max_context))]
             if name in ("glm", "glmf"):
                 work += [(families[name], *item) for item in context_split_kv_variants(
-                    bases[name], args.decode_rows, geometry_context(name, args.max_context), kv_caches)]
+                    bases[name], args.decode_rows, geometry_context(name, args.max_context), kv_caches[name])]
         if "ml4" in geometries:
             # Mistral Large 4's token-split extras: both record contracts' partials and gathers.
             from b12x.integration.cuteafd.mistral_large4 import ML4
             work += [("ml4", *item) for item in ml4_context_split_programs(
-                ML4, args.decode_rows, geometry_context("ml4", args.max_context), kv_caches)]
+                ML4, args.decode_rows, geometry_context("ml4", args.max_context), kv_caches["ml4"])]
         if "glmf2" in geometries:
             # GLM Flash context keeps the compact index cache on two GPUs: each GPU's share commits
             # its KDA heads and rebuilds the (replicated) index tails in one launch.
@@ -2939,9 +2956,9 @@ def build_worklist(args, props):
         from export_b12x_hy4_aot import programs as hy4_programs
         draft_shared = {"rms_norm_3072", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
                         "mla_q_absorb_dsa", "mla_sink_gate_uv_dsa", "mla_rank_norm_pack_bf16", "mla_rank_norm_pack_fp8"}
-        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches)}
+        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches["hy4f2"])}
         work += [("hy4f", *item) for item in hy4_programs(1, args.decode_rows, args.prefill_rows, args.max_context,
-                                                          mla_int_records(kv_caches))
+                                                          mla_int_records(kv_caches["hy4f2"]))
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4f", "hy4f2"):
         if hy4_name in geometries:
@@ -2955,7 +2972,7 @@ def build_worklist(args, props):
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
             work += [(hy4_name, *item) for item in hy4_programs(tp, args.decode_rows, args.prefill_rows, extent,
-                                                                mla_int_records(kv_caches))]
+                                                                mla_int_records(kv_caches[hy4_name]))]
     if "hy4f" in geometries or "hy4f2" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4F_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -2974,9 +2991,9 @@ def build_worklist(args, props):
         from export_b12x_hy4_aot import hy4_programs as hy4_full_programs
         draft_shared = {"rms_norm_6144", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
                         "mla_q_absorb_dsa", "mla_sink_gate_uv_dsa", "mla_rank_norm_pack_bf16", "mla_rank_norm_pack_fp8"}
-        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches)}
+        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches["hy42"])}
         work += [("hy4", *item) for item in hy4_full_programs(1, args.decode_rows, args.prefill_rows, min(int(args.max_context), 1048576),
-                                                              mla_int_records(kv_caches))
+                                                              mla_int_records(kv_caches["hy42"]))
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4", "hy42"):
         if hy4_name in geometries:
@@ -2990,7 +3007,7 @@ def build_worklist(args, props):
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
             work += [(hy4_name, *item) for item in hy4_full_programs(tp, args.decode_rows, args.prefill_rows, extent,
-                                                                     mla_int_records(kv_caches))]
+                                                                     mla_int_records(kv_caches[hy4_name]))]
     if "hy4" in geometries or "hy42" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -3227,8 +3244,9 @@ def parse_args(argv=None):
     parser.add_argument("--context-split", choices=("off", "on", "only"), default="off",
                         help="token-split attention primitives for flash/pro/glm/glmf/kimik3: on appends them after "
                              "every other program (existing stems unchanged); only exports nothing else")
-    parser.add_argument("--mla-kv-caches", default="fp8",
-                        help="comma-separated MLA records for glm/glm2/glmf/glmf2/ml4 and the glm/glmf stages and "
+    parser.add_argument("--mla-kv-caches", default="families",
+                        help="families (the default: each geometry's own MLA_KV_FAMILY_CACHES), or comma-separated "
+                             "MLA records for glm/glm2/glmf/glmf2/ml4 and the glm/glmf stages and "
                              "token-split programs: fp8 (the existing programs, always), bf16, i8, i8:i8, i4, i4:i8 "
                              "(i8:bf16 / i4:bf16 alias i8 / i4; GLM 5.3 Flash records are NoPE: no :i8). Each other "
                              "record adds its writers, readers and record gathers as *_kv{tag}[_m{rows}] stems "
