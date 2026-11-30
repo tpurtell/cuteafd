@@ -45,7 +45,8 @@ fn export(base: &str, record: MlaKvLayout) -> String {
 }
 
 /// Constructed, not published: what the exporter writes for every record, except `entry` and
-/// `object_sha256`, which need a real build (`generate.py`, beside it, says how it is made).
+/// `object_sha256`, which need a real build (`generate.py`, beside it, says how it is made). Review
+/// every change to it. The FP8 comparison below can't tell when only another record's rules change.
 fn fixture() -> Vec<Value> {
     let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/glmf_record_programs/programs.json")).unwrap();
     fixture["programs"].as_array().unwrap().clone()
@@ -75,7 +76,11 @@ fn the_constructed_records_come_from_the_exporter_and_change_nothing_else() {
     let fixture = fixture();
     let fp8: std::collections::BTreeMap<_, _> = fixture.iter().filter(|p| fp8_base_record(name(p)) == Fp8).map(without_built).collect();
     let expected: std::collections::BTreeMap<_, _> = bases(&published).iter().map(without_built).collect();
-    assert!(fp8 == expected, "the fixture no longer matches the published FP8 programs: run generate.py again");
+    assert!(fp8 == expected, "the published FP8 record programs changed, so this fixture may be out of date. Regenerate it \
+        from the checkout's real path, then review every change:\n  checkout=\"$(pwd -P)\"; \
+        fixture=rust/crates/cuteafd-loader/tests/fixtures/glmf_record_programs\n  \
+        scripts/build/cuteafd-dev.sh cpu -- python3 -B \"$checkout/$fixture/generate.py\" \"$checkout\" \
+        | sed -n '/^{{/,$p' > \"$fixture/programs.json\"");
     let names: std::collections::BTreeSet<_> = constructed().iter().map(|p| name(p).to_owned()).collect();
     let exports: std::collections::BTreeSet<_> = [Bf16, I8, I4].iter()
         .flat_map(|record| expected.keys().map(|base| export(base, *record))).collect();

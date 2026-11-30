@@ -2,7 +2,8 @@
 
 They are CONSTRUCTED, not published. The exporter's own work list, options and constructors describe every program, and only
 the compile is replaced: `compile_program` records what it was given and compiles nothing. `entry` and `object_sha256` need
-a real build, so they are left out. A test checks that the FP8 programs equal the published ones in every other field.
+a real build, so they are left out. A test checks that the FP8 programs equal the published ones in every other field. It
+can't tell when only another record's rules change: for that, run this again and compare. Review every change to programs.json.
 
 Run it from the checkout's real path, after a SparkInfer pin or exporter change that the test reports:
   checkout="$(pwd -P)"; fixture=rust/crates/cuteafd-loader/tests/fixtures/glmf_record_programs
