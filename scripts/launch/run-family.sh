@@ -164,8 +164,8 @@ vision="$(get VISION auto)"
 audio="$(get AUDIO auto)"
 vision_replicas="$(get VISION_REPLICAS 1)"
 [[ "$vision_replicas" =~ ^[1-8]$ ]] || release_die "VISION_REPLICAS must be 1..8"
-[[ "$vision" =~ ^(auto|off|rtx|spark)(:[0-9]+)?$ && ( "$vision" != auto:* && "$vision" != off:* ) ]] || release_die "VISION must be auto, off, rtx[:gpu] or spark[:rank]"
-[[ "$audio" =~ ^(auto|off|rtx|spark)(:[0-9]+)?$ && ( "$audio" != auto:* && "$audio" != off:* ) ]] || release_die "AUDIO must be auto, off, rtx[:gpu] or spark[:rank]"
+release_validate_media_placement VISION "$vision"
+release_validate_media_placement AUDIO "$audio"
 # One device memory policy for every family (docs/options.md): caps, reserves
 # and KV target/min/max become global cuteafd flags on the plan and the serve
 # argv alike; the Spark cap and reserve also reach every Spark worker.

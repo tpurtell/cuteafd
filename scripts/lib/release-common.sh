@@ -1398,6 +1398,15 @@ release_validate_host_value() {
   fi
 }
 
+# Shared VISION / AUDIO placement grammar used by release_load_config (launch
+# and stop) and scripts/launch/run-family.sh so every valid launcher config is
+# stoppable while invalid forms (such as auto:0 or off:0) remain refused.
+release_validate_media_placement() {
+  local key="$1" value="$2"
+  [[ "$value" =~ ^(auto|off|(rtx|spark)(:[0-9]+)?)$ ]] ||
+    release_die "$key must be auto, off, rtx[:gpu] or spark[:rank]"
+}
+
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1566,9 +1575,8 @@ release_load_config() {
     MODEL_REVISION=
   fi
 
-  [[ "$VISION" =~ ^(auto|off|rtx|spark)(:[0-9]+)?$ && ( "$VISION" != auto:* && "$VISION" != off:* ) ]] ||
-    release_die "VISION must be auto, off, rtx[:gpu] or spark[:rank]"
-  case "$AUDIO" in auto|off) ;; *) release_die "AUDIO must be auto or off" ;; esac
+  release_validate_media_placement VISION "$VISION"
+  release_validate_media_placement AUDIO "$AUDIO"
   [[ -z "$DRAFT_LENGTH" || "$DRAFT_LENGTH" =~ ^[1-9][0-9]*$ ]] ||
     release_die "DRAFT_LENGTH must be a positive integer"
   if [[ "$mode" == stop ]]; then

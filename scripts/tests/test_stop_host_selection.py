@@ -604,5 +604,258 @@ class StopHelperScopeTest(unittest.TestCase):
             self.assertIn("failed to stop WIP process", result.stderr)
 
 
+STATEFUL_DOCKER_STUB = """#!/usr/bin/env bash
+set -euo pipefail
+[[ -n "${MOCK_DOCKER_LOG:-}" ]] && printf '%s\\n' "$*" >> "$MOCK_DOCKER_LOG"
+state_dir="${MOCK_DOCKER_STATE:?}"
+case "${1:-}" in
+  info) exit 0 ;;
+  container)
+    [[ "${2:-}" == inspect && -n "${3:-}" && -f "$state_dir/$3" ]]
+    ;;
+  inspect)
+    fmt=""
+    name=""
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -f|--format) fmt="${2:-}"; shift 2 ;;
+        *) name="$1"; shift ;;
+      esac
+    done
+    [[ -n "$name" && -f "$state_dir/$name" ]] || exit 1
+    case "$fmt" in
+      *State.Running*)
+        if [[ "$(cat "$state_dir/$name")" == running ]]; then
+          printf 'true\\n'
+        else
+          printf 'false\\n'
+        fi
+        ;;
+      *cuteafd.graceful-stop*)
+        printf '0\\n'
+        ;;
+      *)
+        printf '\\n'
+        ;;
+    esac
+    ;;
+  stop)
+    name="${@: -1}"
+    [[ -f "$state_dir/$name" ]] && printf 'stopped\\n' > "$state_dir/$name"
+    exit 0
+    ;;
+  rm)
+    name="${@: -1}"
+    rm -f "$state_dir/$name"
+    exit 0
+    ;;
+  exec)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"""
+
+
+class StopAudioPlacementTest(StopHarness):
+    """Unified AUDIO/VISION placement validation and container scoping in stop mode."""
+
+    VALID_MEDIA_VALUES = (
+        "auto", "off", "rtx", "rtx:0", "rtx:1", "spark", "spark:0", "spark:3", "spark:12",
+    )
+    INVALID_MEDIA_VALUES = (
+        "auto:0", "auto:1", "off:0", "off:1", "auto:", "off:",
+        "spark:", "rtx:", "spark:-1", "rtx:abc", "spark:0:1",
+        "cpu", "host", "SPARK:0", "",
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.docker_state = self.root / "fake-docker"
+        self.docker_state.mkdir()
+        docker = self.bin / "docker"
+        docker.write_text(STATEFUL_DOCKER_STUB)
+        docker.chmod(0o755)
+
+    def seed_containers(self, *names):
+        for path in self.docker_state.iterdir():
+            path.unlink()
+        for name in names:
+            (self.docker_state / name).write_text("running\n")
+
+    def live_containers(self):
+        return {p.name: p.read_text().strip() for p in self.docker_state.iterdir()}
+
+    def run_stop(self, *args, fail_host=None):
+        self.ssh_log.write_text("")
+        self.docker_log.write_text("")
+        env = dict(os.environ)
+        env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
+        env["MOCK_LOG"] = str(self.ssh_log)
+        env["MOCK_DOCKER_LOG"] = str(self.docker_log)
+        env["MOCK_DOCKER_STATE"] = str(self.docker_state)
+        if fail_host:
+            env["MOCK_FAIL_HOST"] = fail_host
+        result = subprocess.run(
+            ["bash", str(STOP), *args], cwd=ROOT, env=env,
+            text=True, capture_output=True,
+        )
+        return result, self.ssh_lines(), self.docker_log.read_text()
+
+    def load_config(self, config, mode="stop"):
+        return subprocess.run(
+            ["bash", "-euc",
+             f'source scripts/lib/release-common.sh; release_load_config "$1" {mode}; '
+             'printf "%s\\n" "$AUDIO"',
+             "test", str(config)],
+            cwd=ROOT, text=True, capture_output=True,
+        )
+
+    def test_stop_accepts_all_valid_launcher_audio_values_and_only_removes_matching_container(self):
+        unmatched = (
+            "cuteafd-coordinator",
+            "cuteafd-coordinator-other",
+            "cuteafd-coordinator-other-nonce",
+            "cuteafd-coordinator-wip",
+        )
+        for audio in self.VALID_MEDIA_VALUES:
+            with self.subTest(audio=audio):
+                self.seed_containers("cuteafd-coordinator-own", *unmatched)
+                config = write_config(
+                    self.root / "audio-valid.config",
+                    ["ostrich"],
+                    spark_count=1,
+                    extra=f"INSTANCE=own\nEXPERT_PORT=19555\nAUDIO={audio}",
+                )
+                for mode in ("stop", "launch"):
+                    loaded = self.load_config(config, mode)
+                    self.assertEqual(loaded.returncode, 0, loaded.stderr)
+                    self.assertEqual(loaded.stdout.strip(), audio)
+
+                result, ssh_lines, docker_log = self.run_stop("--config", str(config))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                docker_lines = docker_log.splitlines()
+                self.assertIn("stop -t 30 cuteafd-coordinator-own", docker_lines)
+                self.assertIn("rm -f cuteafd-coordinator-own", docker_lines)
+                stop_or_rm = [
+                    line for line in docker_lines
+                    if line.startswith(("stop ", "rm "))
+                ]
+                self.assertEqual(
+                    stop_or_rm,
+                    ["stop -t 30 cuteafd-coordinator-own", "rm -f cuteafd-coordinator-own"],
+                )
+                self.assertEqual(
+                    self.live_containers(),
+                    {name: "running" for name in unmatched},
+                )
+                self.assertTrue(
+                    any("cuteafd-spark-expert-ostrich-19555" in line for line in ssh_lines),
+                    ssh_lines,
+                )
+                self.assertFalse(
+                    any("19441" in line or ("bash -s --" in line and "cuteafd-spark-expert-wip" in line)
+                        for line in ssh_lines),
+                    ssh_lines,
+                )
+
+    def test_stop_refuses_auto_with_index_and_invalid_audio_before_any_side_effect(self):
+        containers = (
+            "cuteafd-coordinator-own",
+            "cuteafd-coordinator",
+            "cuteafd-coordinator-other",
+            "cuteafd-coordinator-wip",
+        )
+        for audio in self.INVALID_MEDIA_VALUES:
+            with self.subTest(audio=audio):
+                self.seed_containers(*containers)
+                config = write_config(
+                    self.root / "audio-invalid.config",
+                    ["ostrich"],
+                    spark_count=1,
+                    extra=f"INSTANCE=own\nAUDIO={audio}",
+                )
+                for mode in ("stop", "launch"):
+                    loaded = self.load_config(config, mode)
+                    self.assertEqual(loaded.returncode, 2, loaded.stdout)
+                    self.assertIn("AUDIO must be auto, off, rtx[:gpu] or spark[:rank]", loaded.stderr)
+
+                result, ssh_lines, docker_log = self.run_stop("--config", str(config))
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("AUDIO must be auto, off, rtx[:gpu] or spark[:rank]", result.stderr)
+                self.assertEqual(ssh_lines, [])
+                self.assert_no_side_effects(docker_log)
+                self.assertEqual(
+                    self.live_containers(),
+                    {name: "running" for name in containers},
+                )
+
+    def test_stop_audio_spark0_never_removes_non_matching_containers(self):
+        config = write_config(
+            self.root / "audio-spark0.config",
+            ["ostrich"],
+            spark_count=1,
+            extra="INSTANCE=job-alpha\nEXPERT_PORT=19666\nAUDIO=spark:0",
+        )
+        # Non-matching containers (including a prefix-similar name and another owner)
+        # must remain running whether or not the target container exists.
+        unmatched = (
+            "cuteafd-coordinator",
+            "cuteafd-coordinator-job-beta",
+            "cuteafd-coordinator-job-alpha-extra",
+            "cuteafd-coordinator-wip",
+        )
+        self.seed_containers("cuteafd-coordinator-job-alpha", *unmatched)
+        result, _, docker_log = self.run_stop("--config", str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.live_containers(),
+            {name: "running" for name in unmatched},
+        )
+        self.assertIn("rm -f cuteafd-coordinator-job-alpha", docker_log.splitlines())
+
+        # When only non-matching containers exist, stop makes zero stop/rm calls.
+        self.seed_containers(*unmatched)
+        result, _, docker_log = self.run_stop("--config", str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_side_effects(docker_log)
+        self.assertEqual(
+            self.live_containers(),
+            {name: "running" for name in unmatched},
+        )
+
+    def test_release_common_and_run_family_share_media_placement_validator(self):
+        common_text = COMMON.read_text()
+        launcher_text = (ROOT / "scripts" / "launch" / "run-family.sh").read_text()
+        self.assertIn('release_validate_media_placement VISION "$VISION"', common_text)
+        self.assertIn('release_validate_media_placement AUDIO "$AUDIO"', common_text)
+        self.assertIn('release_validate_media_placement VISION "$vision"', launcher_text)
+        self.assertIn('release_validate_media_placement AUDIO "$audio"', launcher_text)
+
+        for value in self.VALID_MEDIA_VALUES:
+            with self.subTest(vision_valid=value):
+                result = subprocess.run(
+                    ["bash", "-euc",
+                     'source scripts/lib/release-common.sh; release_validate_media_placement VISION "$1"',
+                     "test", value],
+                    cwd=ROOT, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        for value in self.INVALID_MEDIA_VALUES:
+            with self.subTest(vision_invalid=value):
+                result = subprocess.run(
+                    ["bash", "-euc",
+                     'source scripts/lib/release-common.sh; release_validate_media_placement VISION "$1"',
+                     "test", value],
+                    cwd=ROOT, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("VISION must be auto, off, rtx[:gpu] or spark[:rank]", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
