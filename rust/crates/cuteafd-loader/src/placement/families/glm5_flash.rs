@@ -644,8 +644,11 @@ pub(crate) mod tests {
         use serde_json::json;
         let plan = AttentionReductionPlan::new(64, None, None).unwrap();
         let records = [Fp8, Bf16, I8, I4];
-        // Partials: s4 serves 170 SMs and s9 serves 188, and the h32 half needs one byte more.
-        let partial = |record: usize, splits: usize, begin: usize| (100_000 * (record + 1) + 1_000 * splits + begin) as u64;
+        // Partials: s4 serves 170 SMs and s9 serves 188. The h0 half is larger for s4, and h32 for s9.
+        let partial = |record: usize, splits: usize, begin: usize|
+            (100_000 * (record + 1) + 1_000 * splits + if (splits, begin) == (4, 0) || (splits, begin) == (9, 32) { 32 } else { 0 }) as u64;
+        // The larger half on each card, written by hand: 170 SMs (h0), then 188 (h32).
+        const MAXIMA: [[u64; 2]; 4] = [[104_032, 109_032], [204_032, 209_032], [304_032, 309_032], [404_032, 409_032]];
         let reader = |record: usize, sms: u32| 10_000_000 * (record as u64 + 1) + u64::from(sms);
         let mut programs: Vec<_> = CONTEXT_PROGRAMS.iter().filter(|name| !name.ends_with("gather_kv"))
             .chain(&["glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096"])
@@ -684,9 +687,24 @@ pub(crate) mod tests {
                 select_core_view_plans(&mut planned, plan, |name| recipe_program(name, false, true)).unwrap();
                 assert_eq!(crate::serving_capacity::glmf_manifest_scratch(&planned)("glmf_sparse_mla_decode_m64"),
                     Some(reader(index, lead)), "{record} lead {lead}");
-                for (cards, splits) in [(&[170][..], 4), (&[188], 9), (&[170, 188], 9), (&[188, 170], 9)] {
+                for (cards, largest) in [(&[170][..], 0), (&[188], 1), (&[170, 188], 1), (&[188, 170], 1)] {
                     let context = manifest_context_for_cards(&planned, 64, cards, plan).unwrap().unwrap();
-                    assert_eq!(context.partial_scratch, partial(index, splits, 32), "{record} lead {lead} cards {cards:?}");
+                    assert_eq!(context.partial_scratch, MAXIMA[index][largest], "{record} lead {lead} cards {cards:?}");
+                }
+                // The helper selects each card itself. Only the other card's recipe is broken, so the lead card
+                // alone works, and any list with the other card fails.
+                let other = if lead == 170 { 188 } else { 170 };
+                let mut broken = planned.clone();
+                let entry = broken["programs"].as_array_mut().unwrap().iter_mut()
+                    .find(|p| p["name"] == "glmf_sparse_mla_decode_m64").unwrap();
+                let card = entry["card_plans"].as_array_mut().unwrap().iter_mut().find(|card| card["sm_count"] == other).unwrap();
+                card["geometry"]["attention_plan_scratch"] = json!("broken");
+                let (lead_card, other_card) = (lead as usize, other as usize);
+                assert!(manifest_context_for_cards(&broken, 64, &[lead_card], plan).unwrap().is_some(), "{record} lead {lead}");
+                for cards in [&[other_card][..], &[lead_card, other_card], &[other_card, lead_card]] {
+                    let error = manifest_context_for_cards(&broken, 64, cards, plan).err()
+                        .unwrap_or_else(|| panic!("{record} lead {lead}: cards {cards:?} were accepted"));
+                    assert_eq!(error.to_string(), "invalid attention recipe scratch contract or numerical domain mismatch");
                 }
                 // What each repeated card selection leaves for the reader on that card.
                 for sms in [170u32, 188] {
