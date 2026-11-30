@@ -123,33 +123,66 @@ fn new_calls(selected: &SelectedManifest, sms: u32, plan: AttentionReductionPlan
     Ok(selected.for_card(sms).map_err(error)?.with_attention_plan(plan, keep).map_err(error)?.manifest().clone())
 }
 
-/// Both must succeed with the same manifest, or fail with the same error, which it returns.
-fn assert_same_result(new: Planned, old: Planned, marker: Option<MlaKvLayout>, case: &str) -> Option<String> {
+/// Both must succeed with the same manifest (None), or fail with the same error, which it returns.
+/// Anything else is an `Err`.
+fn same_result(new: Planned, old: Planned, marker: Option<MlaKvLayout>) -> Result<Option<String>, String> {
     match (new, old) {
         (Ok(new), Ok(old)) => {
-            let new = match marker { Some(record) => without_marker(&new, record), None => new };
-            assert_same(&new, &old, case);
-            None
+            let new = match marker { Some(record) => take_marker(&new, record)?, None => new };
+            difference(&new, &old).map_or(Ok(None), |difference| Err(format!("old and new differ: {difference}")))
         }
-        (Err(new), Err(old)) => { assert_eq!(new, old, "{case}"); Some(new) }
-        (new, old) => panic!("{case}: new {:?}, old {:?}", new.map(|_| "accepted"), old.map(|_| "accepted")),
+        (Err(new), Err(old)) if new == old => Ok(Some(new)),
+        (new, old) => Err(format!("old and new differ: new {:?}, old {:?}", new.map(|_| "accepted"), old.map(|_| "accepted"))),
     }
 }
 
-/// Removes the marker an FP8 launch of this family leaves in memory, checking it exactly.
-fn without_marker(manifest: &Value, record: MlaKvLayout) -> Value {
+fn assert_same_result(new: Planned, old: Planned, marker: Option<MlaKvLayout>, case: &str) -> Option<String> {
+    same_result(new, old, marker).unwrap_or_else(|error| panic!("{case}: {error}"))
+}
+
+/// `manifest` with `entry`'s card plans replaced by `value`.
+fn with_card_plans(manifest: &Value, entry: &str, value: &Value) -> Value {
     let mut manifest = manifest.clone();
-    assert_eq!(manifest.as_object_mut().unwrap().shift_remove("selected_mla_record"),
-        Some(json!({"family": "glm5_flash", "record": record.label()})));
+    let program = manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| name(p) == entry);
+    program.unwrap_or_else(|| panic!("no program {entry}")).as_object_mut().unwrap().insert("card_plans".into(), value.clone());
     manifest
 }
 
-/// Compares whole manifests and, on a difference, reports the first one without printing them.
-fn assert_same(new: &Value, old: &Value, case: &str) {
-    if new == old { return; }
+/// Runs an FP8 launch both ways and checks that they agree, and that the error names `expected` (None: both accept it).
+fn check_fp8(raw: &RawManifest, broken: &Value, family: &str, precision: AttentionPrecision, sms: u32,
+    plan: AttentionReductionPlan, expected: Option<&str>) -> Result<(), String> {
+    let keep = |name: &str| recipe_program(name, true, true);
+    let selected = launch_manifest(raw, LaunchPrograms { family, record: Fp8, precision }).map_err(|e| format!("selection: {e}"))?;
+    let error = same_result(new_calls(&selected, sms, plan, keep), old_calls(broken, precision, sms, plan, keep),
+        (family == "glm5_flash").then_some(Fp8))?;
+    check_error(error, expected)
+}
+
+fn check_error(error: Option<String>, expected: Option<&str>) -> Result<(), String> {
+    let expected = expected.map(|name| format!("CardPlanError {{ name: {name:?} }}"));
+    if error == expected { Ok(()) } else { Err(format!("both gave {error:?}, expected {expected:?}")) }
+}
+
+/// Removes the marker a launch of this family leaves in memory, checking it exactly.
+fn take_marker(manifest: &Value, record: MlaKvLayout) -> Result<Value, String> {
+    let mut manifest = manifest.clone();
+    let marker = manifest.as_object_mut().unwrap().shift_remove("selected_mla_record");
+    if marker == Some(json!({"family": "glm5_flash", "record": record.label()})) { Ok(manifest) }
+    else { Err(format!("wrong marker {marker:?}")) }
+}
+
+fn without_marker(manifest: &Value, record: MlaKvLayout) -> Value { take_marker(manifest, record).unwrap() }
+
+/// The first difference between two whole manifests, without printing them.
+fn difference(new: &Value, old: &Value) -> Option<String> {
+    if new == old { return None; }
     let (a, b) = (new["programs"].as_array().unwrap(), old["programs"].as_array().unwrap());
     let first = a.iter().zip(b).find(|(a, b)| a != b);
-    panic!("{case}: {} and {} programs; first difference: {first:#?}", a.len(), b.len());
+    Some(format!("{} and {} programs; first difference: {first:#?}", a.len(), b.len()))
+}
+
+fn assert_same(new: &Value, old: &Value, case: &str) {
+    if let Some(difference) = difference(new, old) { panic!("{case}: {difference}"); }
 }
 
 fn only_flash(manifest: &Value) -> Value {
@@ -295,37 +328,29 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
 
 /// Card selection reads every entry that has `card_plans`, whatever its family or record. The entry
 /// point must accept and refuse the same manifests as the old calls, naming the same entry. This
-/// keeps the two alike; it doesn't say that one entry should stop another family.
+/// keeps the two alike; it doesn't say that one entry should stop another family. Every case runs,
+/// and all failures are reported together. These predictions follow precision selection's own rule;
+/// the next test's results are written by hand.
 #[test]
 fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
     let published = published();
     let manifest = with_constructed_records(&published);
     let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
     let keep = |name: &str| recipe_program(name, true, true);
-    let carded = |prefix: &str| published["programs"].as_array().unwrap().iter()
-        .find(|p| name(p).starts_with(prefix) && p.get("card_plans").is_some()).map(|p| name(p).to_owned()).unwrap();
-    let (reader, i8_reader, i8_producer) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_kvi8_m64", "glmf_mla_producer_kvi8_m64");
-    let bf16_reader = "glmf_sparse_mla_decode_m64_bf16";
-    let other = carded("ml4_");
-    let other_bf16 = format!("{other}_bf16");
     let names: std::collections::BTreeSet<_> = manifest["programs"].as_array().unwrap().iter().map(name).collect();
-    let missing_plan = |entry: &Value| entry.get("card_plans").and_then(Value::as_array).map(|plans| json!([plans[0]]));
-    let mut refused = 0;
-    for entry in [reader, bf16_reader, i8_reader, i8_producer, other.as_str(), other_bf16.as_str()] {
-        let at = manifest["programs"].as_array().unwrap().iter().position(|p| name(p) == entry).unwrap();
+    let (reader, i8_reader, i8_producer) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_kvi8_m64", "glmf_mla_producer_kvi8_m64");
+    let (mut cases, mut refused, mut failures) = (0, 0, Vec::new());
+    for entry in [reader, "glmf_sparse_mla_decode_m64_bf16", i8_reader, i8_producer, "ml4_sparse_mla_decode_m64",
+        "ml4_sparse_mla_decode_m64_bf16", "ml4_draft_producer_m64"] {
+        let program = manifest["programs"].as_array().unwrap().iter().find(|p| name(p) == entry).unwrap();
         let mut bad = vec![Value::Null, json!("not a list"), json!({}), json!([])];
-        bad.extend(missing_plan(&manifest["programs"][at]));
+        bad.extend(program.get("card_plans").and_then(Value::as_array).map(|plans| json!([plans[0]])));
         for value in bad {
-            let mut broken = manifest.clone();
-            broken["programs"][at].as_object_mut().unwrap().insert("card_plans".into(), value.clone());
+            let broken = with_card_plans(&manifest, entry, &value);
             let raw = raw(&broken);
             for sms in [170, 188] {
                 for family in ["glm5_flash", "glm5", "mistral_large4"] {
                     for precision in PRECISIONS {
-                        let case = format!("{entry} = {value}, {family} FP8, {precision}, {sms} SMs");
-                        let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision }).unwrap();
-                        let error = assert_same_result(new_calls(&selected, sms, plan, keep),
-                            old_calls(&broken, precision, sms, plan, keep), (family == "glm5_flash").then_some(Fp8), &case);
                         // Before cards are chosen, precision keeps one reader of each pair, in every family. A BF16
                         // reader that is kept takes the normal name, and one without a pair is never dropped.
                         let expected = match (entry.strip_suffix("_bf16"), precision) {
@@ -334,18 +359,13 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
                             (None, AttentionPrecision::Bf16) if names.contains(format!("{entry}_bf16").as_str()) => None,
                             (None, _) => Some(entry),
                         };
-                        assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
-                        refused += usize::from(expected.is_some());
+                        (cases, refused) = (cases + 1, refused + usize::from(expected.is_some()));
+                        if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
+                            failures.push(format!("{entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
+                        }
                     }
                 }
                 // An i8 launch. There is no old one, so the same steps called by hand are the expected result.
-                let case = format!("{entry} = {value}, i8, {sms} SMs");
-                let selected = launch_manifest(&raw, LaunchPrograms { family: "glm5_flash", record: I8,
-                    precision: AttentionPrecision::Fp8 }).unwrap();
-                let mut by_hand = broken.clone();
-                select_mla_record_manifest(&mut by_hand, "glm5_flash", I8).unwrap();
-                let error = assert_same_result(new_calls(&selected, sms, plan, keep),
-                    cards_and_plan(by_hand, sms, plan, keep), None, &case);
                 let expected = match entry {
                     e if e == i8_reader => Some(reader),
                     e if e == i8_producer => Some("glmf_mla_producer_m64"),
@@ -353,9 +373,77 @@ fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
                     e if e == reader || e.ends_with("_bf16") => None,
                     e => Some(e),
                 };
-                assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
+                let check = || {
+                    let selected = launch_manifest(&raw, LaunchPrograms { family: "glm5_flash", record: I8,
+                        precision: AttentionPrecision::Fp8 }).map_err(|e| format!("selection: {e}"))?;
+                    let mut by_hand = broken.clone();
+                    select_mla_record_manifest(&mut by_hand, "glm5_flash", I8).map_err(|e| format!("selection by hand: {e}"))?;
+                    let error = same_result(new_calls(&selected, sms, plan, keep), cards_and_plan(by_hand, sms, plan, keep), None)?;
+                    check_error(error, expected)
+                };
+                (cases, refused) = (cases + 1, refused + usize::from(expected.is_some()));
+                if let Err(error) = check() { failures.push(format!("{entry} = {value}, i8, {sms} SMs: {error}")); }
             }
         }
     }
-    assert!(refused > 0);
+    assert!(refused > 0 && refused < cases, "{refused} of {cases} cases are refused");
+    assert!(failures.is_empty(), "{} of {cases} cases failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Named entries, each with the result written by hand. Nothing here uses precision selection's
+/// rule, so a wrong rule can't agree with itself. The old and new calls must also give the same
+/// result. The result doesn't depend on the family being launched.
+#[test]
+fn named_bad_card_plans_give_the_results_written_here() {
+    const FP8: AttentionPrecision = AttentionPrecision::Fp8;
+    const BF16: AttentionPrecision = AttentionPrecision::Bf16;
+    #[rustfmt::skip]
+    const CASES: [(&str, &str, AttentionPrecision, Option<&str>); 22] = [
+        // BF16 removes an FP8 reader that has a `_bf16` version, so its bad plans are never read.
+        ("removed by BF16", "glmf_sparse_mla_decode_m64", BF16, None),
+        ("removed by BF16", "ml4_sparse_mla_decode_m64", BF16, None),
+        // BF16 keeps the `_bf16` reader, under the normal name, and refuses its bad plans.
+        ("kept by BF16", "glmf_sparse_mla_decode_m64_bf16", BF16, Some("glmf_sparse_mla_decode_m64")),
+        ("kept by BF16", "ml4_sparse_mla_decode_m64_bf16", BF16, Some("ml4_sparse_mla_decode_m64")),
+        // FP8 removes the `_bf16` reader.
+        ("removed by FP8", "glmf_sparse_mla_decode_m64_bf16", FP8, None),
+        ("removed by FP8", "ml4_sparse_mla_decode_m64_bf16", FP8, None),
+        // FP8 keeps the FP8 reader: one for each program family that publishes card plans, and Flash's wide one.
+        ("kept by FP8", "glmf_sparse_mla_decode_m64", FP8, Some("glmf_sparse_mla_decode_m64")),
+        ("kept by FP8", "glmf_sparse_mla_decode_m128", FP8, Some("glmf_sparse_mla_decode_m128")),
+        ("kept by FP8", "glmf2_sparse_mla_decode_m64", FP8, Some("glmf2_sparse_mla_decode_m64")),
+        ("kept by FP8", "glm_sparse_mla_decode_m64", FP8, Some("glm_sparse_mla_decode_m64")),
+        ("kept by FP8", "glm2_sparse_mla_decode_m64", FP8, Some("glm2_sparse_mla_decode_m64")),
+        ("kept by FP8", "ml4_sparse_mla_decode_m64", FP8, Some("ml4_sparse_mla_decode_m64")),
+        ("kept by FP8", "ml42_sparse_mla_decode_m64", FP8, Some("ml42_sparse_mla_decode_m64")),
+        ("kept by FP8", "dsv4f_sparse_mla_decode_win_m64", FP8, Some("dsv4f_sparse_mla_decode_win_m64")),
+        ("kept by FP8", "dsv4f2_sparse_mla_decode_win_m64", FP8, Some("dsv4f2_sparse_mla_decode_win_m64")),
+        ("kept by FP8", "dsv4p_sparse_mla_decode_win_m64", FP8, Some("dsv4p_sparse_mla_decode_win_m64")),
+        ("kept by FP8", "dsv4p2_sparse_mla_decode_win_m64", FP8, Some("dsv4p2_sparse_mla_decode_win_m64")),
+        // Neither precision removes a program that isn't a sparse reader, or an unselected record's reader.
+        ("unrelated", "glmf_mla_producer_m64", FP8, Some("glmf_mla_producer_m64")),
+        ("unrelated", "glmf_mla_producer_m64", BF16, Some("glmf_mla_producer_m64")),
+        ("unrelated", "ml4_draft_producer_m64", FP8, Some("ml4_draft_producer_m64")),
+        ("unrelated", "ml4_draft_producer_m64", BF16, Some("ml4_draft_producer_m64")),
+        ("unrelated", "glmf_sparse_mla_decode_kvi8_m64", BF16, Some("glmf_sparse_mla_decode_kvi8_m64")),
+    ];
+    let manifest = with_constructed_records(&published());
+    let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
+    let (mut checked, mut failures) = (0, Vec::new());
+    for (group, entry, precision, expected) in CASES {
+        for value in [Value::Null, json!("not a list")] {
+            let broken = with_card_plans(&manifest, entry, &value);
+            let raw = raw(&broken);
+            for family in ["glm5_flash", "mistral_large4"] {
+                for sms in [170, 188] {
+                    checked += 1;
+                    if let Err(error) = check_fp8(&raw, &broken, family, precision, sms, plan, expected) {
+                        failures.push(format!("{group}: {entry} = {value}, {family} FP8, {precision}, {sms} SMs: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 22 * 2 * 2 * 2);
+    assert!(failures.is_empty(), "{} of {checked} cases failed:\n{}", failures.len(), failures.join("\n"));
 }
