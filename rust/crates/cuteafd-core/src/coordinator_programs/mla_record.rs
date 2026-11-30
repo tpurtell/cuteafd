@@ -399,6 +399,38 @@ mod tests {
         }
     }
 
+    /// MiMo, Step-5 and Muse have their own record filters. Those never drop a Flash program, and a
+    /// Flash selection never renames, removes or changes their programs. The names and results are
+    /// written by hand.
+    #[test]
+    fn flash_selection_and_other_families_record_filters_leave_each_other_alone() {
+        use crate::coordinator_programs::{muse_legacy_kv_program, p3c_staged_kv_program};
+        const STAGED: [&str; 5] = ["mimo_full_qkv_post_kv_i8", "mimof2_swa_attention_kv_i8_decode_m64",
+            "mimop_full_attention_kvfp8_prefill_m4096", "step5_csa_attention_kv_i8_i4", "step52_pack_int_kv_plane_i4"];
+        const MUSE: [&str; 2] = ["muse_attention_full_decode_kv_i8", "muse2_swa_commit_kv_i8"];
+        for name in STAGED { assert!(p3c_staged_kv_program(name), "{name} is staged"); }
+        for name in MUSE { assert!(!muse_legacy_kv_program(name, crate::GqaRowKvLayout::Bf16), "{name} isn't a BF16 program"); }
+        let others: Vec<Value> = STAGED.iter().chain(&MUSE).map(|name| json!({"name": name, "geometry": {"own": name}})).collect();
+        for record in NOPE_RECORDS {
+            for base in BASES {
+                for name in [base.to_owned(), export_name(base, record)] {
+                    assert!(!p3c_staged_kv_program(&name), "{name}");
+                    assert!(muse_legacy_kv_program(&name, crate::GqaRowKvLayout::Bf16), "{name}");
+                }
+            }
+            let mut selected = manifest(mixed().into_iter().chain(others.clone()).collect());
+            let selection = select_mla_record_manifest(&mut selected, "glm5_flash", record)
+                .unwrap_or_else(|error| panic!("{record}: {error}")).unwrap();
+            let programs = selected["programs"].as_array().unwrap();
+            for other in &others {
+                let name = other["name"].as_str().unwrap();
+                assert_eq!(programs.iter().filter(|p| p["name"] == name).collect::<Vec<_>>(), [other], "{record} {name}");
+                assert!(!selection.rename().contains_key(name) && !selection.remove().contains(name)
+                    && !selection.rename().values().any(|normal| normal == name), "{record} {name}");
+            }
+        }
+    }
+
     #[test]
     fn export_names_match_the_exporter() {
         for (base, record, export) in [
