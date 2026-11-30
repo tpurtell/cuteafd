@@ -237,7 +237,7 @@ impl ContextLayout {
                         && geometry["row_chunk_size"].as_u64() == Some(decode_cap.min(descriptor_chunk.unwrap()) as u64)
                         && geometry["page_size"] == 1 && geometry["topk"] == 2048
                         && geometry["num_splits"] == 16 && geometry["lse_base"] == 2
-                        && geometry["norm_eps"] == 1e-5 && geometry["kv_cache"] == format.label(),
+                        && geometry["norm_eps"] == 1e-5 && geometry["kv_cache"] == format.kernel_kv_cache(true),
                         "Kimi DSA context {name} selected partial contract differs");
                 } else {
                     let tile = if name.contains("_t8_") { 8 } else { 16 };
@@ -329,7 +329,7 @@ impl ContextLayout {
 
 #[cfg(test)]
 pub(crate) fn add_manifest_programs(manifest: &mut serde_json::Value) {
-    for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+    for &format in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
         for name in program_names(format) {
             let splits = 16;
             let bytes = if name.contains("_partial") {
@@ -458,7 +458,7 @@ mod tests {
     fn named_runtime_allocations_equal_planner_context_charges() {
         let mut manifest = serde_json::json!({"programs":[]});
         add_manifest_programs(&mut manifest);
-        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+        for &format in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
             for extent in [262_144, 524_288, 1_048_576] {
                 let layout = ContextLayout::from_manifest(&manifest, format, extent, 2752, 3).unwrap();
                 let buffers = layout.buffers();
@@ -485,16 +485,33 @@ mod tests {
 
     #[test]
     fn k31_context_admits_selected_partials_and_exact_candidate_owners() -> Result<()> {
-        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+        // Every record; sparkinfer's manifests spell the kernel kv_cache (`i8` is `i8:bf16`).
+        for &format in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
             let scratch = ROWS * HEADS * 16 * (512 * 2 + 4);
-            let entries = variant_program_names(format, true, ROWS).into_iter().map(|name| {
+            let entries = |kv_cache: &str| variant_program_names(format, true, ROWS).into_iter().map(|name| {
                 let begin = if name.contains("_h0_") { 0 } else { HEADS };
                 serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":scratch},
                     "geometry":{"heads":96,"head_begin":begin,"head_count":HEADS,"max_rows":ROWS,
                         "page_size":1,"topk":2048,"num_splits":16,"lse_base":2,"norm_eps":1e-5,
-                        "kv_cache":format.label(),"unit_rows":ROWS,"row_chunk_size":ROWS}})
+                        "kv_cache":kv_cache,"unit_rows":ROWS,"row_chunk_size":ROWS}})
             }).collect::<Vec<_>>();
-            let mut manifest = serde_json::json!({"programs":entries});
+            let manifest_for = |kv_cache: &str| {
+                let mut manifest = serde_json::json!({"programs":entries(kv_cache)});
+                for rows in [64, 4096] {
+                    manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                        "name":format!("kimik31_index_producer_m{rows}"),
+                        "geometry":{"sparse_mla_row_chunk_size":ROWS}}));
+                }
+                manifest["programs"][0]["geometry"] = serde_json::json!({"heads":HEADS,"has_sink":false});
+                manifest["programs"][2]["geometry"] = serde_json::json!({"row_bytes":format.record_bytes(),
+                    "page_rows":ROWS,"page_bytes":ROWS * format.record_bytes()});
+                manifest
+            };
+            if format.kernel_kv_cache(true) != format.label() {
+                // A launch spelling where the kernels record their canonical one names no export.
+                assert!(ContextLayout::from_variant(&manifest_for(format.label()), format, 8192, 2752, 3, true, ROWS).is_err());
+            }
+            let mut manifest = serde_json::json!({"programs":entries(format.kernel_kv_cache(true))});
             for rows in [64, 4096] {
                 manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
                     "name":format!("kimik31_index_producer_m{rows}"),

@@ -69,6 +69,8 @@ pub struct FactsRequest<'a> {
     pub cfg: &'a Hy4FlashConfig,
     pub model_core: &'a BTreeMap<String, CoreProjection>,
     pub kv_format: MlaKvLayout,
+    /// SWA-512 ring records (`SWA_KV_CACHE` latent, `kv_format`'s RoPE key).
+    pub swa_format: MlaKvLayout,
     pub dfly2: bool,
     pub tp2_dflash: bool,
     pub manifest_path: Option<&'a Path>,
@@ -389,6 +391,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let cache0 = CacheLayout::for_unit(
         cfg,
         request.kv_format,
+        request.swa_format,
         request.sequences as usize,
         cfg.sparse_layers().len(),
         cfg.swa_layers().len(),
@@ -633,6 +636,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         cfg: cfg.clone(),
         vision,
         kv_format: request.kv_format,
+        swa_format: request.swa_format,
         gpus,
         spark_ranks: ranks,
         context,

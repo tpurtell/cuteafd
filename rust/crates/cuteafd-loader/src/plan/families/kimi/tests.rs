@@ -609,9 +609,10 @@ fn cache_geometry_preserves_actual_physical_owners_and_mla_copies() {
     assert_eq!(single.ranks[0].persistent_unit_bytes,
         (24 * 64 * CacheOptions::default().mla_kv.record_bytes()) as u64);
     assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 3, ..Default::default() }).is_err());
+    // Every MLA record, the K1 integer ones included (672/608/416/352 B against FP8's 656 B).
     for (attention, format) in [AttentionPlacement::Layers, AttentionPlacement::Heads].into_iter()
-        .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
-            .map(|format| (attention, format))) {
+        .flat_map(|attention| <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter()
+            .map(move |&format| (attention, format))) {
         let cache = model.cache_geometry(CacheOptions { coordinator_ranks: 2, mla_kv: format,
             attention_placement: Some(attention), ..Default::default() }).unwrap().unwrap();
         assert_eq!(cache.placement, KvPlacement::PartitionedLayers);
@@ -629,6 +630,13 @@ fn cache_geometry_preserves_actual_physical_owners_and_mla_copies() {
     assert_eq!(context.placement, KvPlacement::PartitionedContext);
     assert_eq!(context.ranks[0].persistent_unit_bytes, single.ranks[0].persistent_unit_bytes / 2);
     assert_eq!(context.ranks[0], context.ranks[1]);
+    for &format in <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+        let context = model.cache_geometry(CacheOptions { coordinator_ranks: 2, mla_kv: format,
+            attention_placement: Some(AttentionPlacement::Context), ..Default::default() }).unwrap().unwrap();
+        // Parity-owned pages: half of every logical unit on each rank.
+        assert_eq!(context.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>(),
+            vec![(24 * 64 * format.record_bytes() / 2) as u64; 2], "{format}");
+    }
     assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 1,
         attention_placement: Some(AttentionPlacement::Context), ..Default::default() }).is_err());
 }

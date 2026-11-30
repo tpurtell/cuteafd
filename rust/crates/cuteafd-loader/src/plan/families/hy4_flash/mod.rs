@@ -510,6 +510,7 @@ impl FamilyModel for Model {
             })?;
         let modes = placement_hy4::layer_modes(&self.cfg, gpus, attention);
         let kv_format = options.mla_kv;
+        let swa_format = options.hy4_swa_kv.unwrap_or(kv_format);
         let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
         let logical_unit_rows = if context_split { 2 * PAGE_ROWS as u64 } else { PAGE_ROWS as u64 };
         let placement = if gpus == 1 {
@@ -541,6 +542,7 @@ impl FamilyModel for Model {
             let layout = CacheLayout::for_unit(
                 &self.cfg,
                 kv_format,
+                swa_format,
                 1,
                 owned_dsa,
                 owned_swa,

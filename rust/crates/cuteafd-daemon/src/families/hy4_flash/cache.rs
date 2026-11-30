@@ -75,7 +75,8 @@ impl<'a> Hy4CacheRank<'a> {
         ensure!(pages > 0 && sequences > 0, "Hy4-flash cache requires positive pages and sequences");
         let dsa_layers = cfg.sparse_layers().len();
         let swa_layers = cfg.swa_layers().len();
-        let layout = CacheLayout::for_unit(cfg, kv_format, sequences, dsa_layers, swa_layers, max_chunk_rows)?;
+        // The engine's SWA rings store the MLA record (one --mla-kv-cache, BF16/FP8).
+        let layout = CacheLayout::for_unit(cfg, kv_format, kv_format, sequences, dsa_layers, swa_layers, max_chunk_rows)?;
         let swa_ring_pages = layout.swa_ring_pages;
         let swa_ring_rows = layout.swa_ring_rows;
         let swa_ring = cuteafd_core::prefix::AppendRing {

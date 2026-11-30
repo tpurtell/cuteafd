@@ -665,6 +665,7 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
+        swa_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![rtx_bytes] },
         attention: AttentionPlacement::Heads,
@@ -697,6 +698,7 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
+        swa_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Measured {
             samples: vec![(rtx_bytes, rtx_bytes, rtx_bytes - arch.context_bytes)],
@@ -766,6 +768,7 @@ fn hy4_flash_admission_refuses_invalid_or_unfitting_rtx_expert_layers() -> anyho
         cfg: &model.cfg,
         model_core: &model.core,
         kv_format: MlaKvLayout::Fp8,
+        swa_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96u64 << 30] },
         attention: AttentionPlacement::Heads,
@@ -861,6 +864,42 @@ fn hy4_flash_cache_geometry_auto_resolves_context_on_2gpu_and_whole_on_1gpu() ->
     Ok(())
 }
 
+/// DSA pages size from the MLA record and the SWA-512 rings (and their prefix marks) from the
+/// SWA record, the `SWA_KV_CACHE` latent with the MLA layers' RoPE key; `None` stores the MLA
+/// record on both, as the BF16/FP8 engine does.
+#[test]
+fn hy4_flash_cache_geometry_sizes_dsa_pages_and_swa_rings_from_their_own_records() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::execution::{CacheLayout, INDEX_GROUP_RECORD_BYTES};
+    use crate::plan::family::FamilyModel;
+    use crate::serving_capacity::CacheOptions;
+    use cuteafd_core::MlaKvLayout::{self, *};
+
+    let (dir, _manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+    let cfg = &model.cfg;
+    let (dsa, swa) = (cfg.sparse_layers().len(), cfg.swa_layers().len());
+    let pending = dsa * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 4;
+    for (mla, ring) in [(Fp8, None), (Bf16, None), (Fp8, Some(I8)), (Fp8, Some(Bf16)), (I8, Some(I8)), (I4, Some(I8)),
+        (I4RopeI8, Some(I8RopeI8)), (I8RopeI8, Some(I8RopeI8)), (I4, Some(Bf16)), (I4, None)] {
+        let one = model.cache_geometry(CacheOptions { coordinator_ranks: 1, mla_kv: mla, hy4_swa_kv: ring,
+            ..CacheOptions::default() })?.expect("1-GPU cache geometry");
+        let ring = ring.unwrap_or(mla);
+        let layout = CacheLayout::for_unit(cfg, mla, ring, 1, dsa, swa, 4096)?;
+        assert_eq!(one.ranks[0].persistent_unit_bytes,
+            (dsa * (64 * mla.record_bytes() + 64 / cfg.indexer_compress_ratio * INDEX_GROUP_RECORD_BYTES)) as u64, "{mla} {ring}");
+        assert_eq!(one.ranks[0].active_state_per_sequence_bytes,
+            (swa * layout.swa_ring_rows * ring.record_bytes() + pending) as u64, "{mla} {ring}");
+        assert_eq!(one.ranks[0].retained_mark_bytes, (swa * cfg.sliding_window * ring.record_bytes() + pending) as u64,
+            "{mla} {ring}");
+    }
+    // The SWA record keeps the MLA layers' RoPE key.
+    assert!(CacheLayout::for_unit(cfg, I8RopeI8, I8, 1, dsa, swa, 0).is_err());
+    assert!(CacheLayout::for_unit(cfg, Fp8, I8RopeI8, 1, dsa, swa, 0).is_err());
+    Ok(())
+}
+
 #[test]
 #[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_table() -> anyhow::Result<()> {
@@ -896,6 +935,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
                 cfg: &model.cfg,
                 model_core: &model.core,
                 kv_format: MlaKvLayout::Fp8,
+                swa_format: MlaKvLayout::Fp8,
                 dfly2: true,
                 tp2_dflash,
                 manifest_path: Some(&manifest),

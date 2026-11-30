@@ -485,8 +485,11 @@ mod tests {
         Ok(())
     }
 
+    /// The planner's host unit (`cache_geometry`), the admitted MLA cache layout per unit and the
+    /// admission's host-tier page bytes agree for owned, head-split and parity-owned Context MLA,
+    /// in every MLA record (BF16, FP8 and the K1 integer records).
     #[test]
-    fn planner_equals_daemon_owned_and_head_split_host_layout() -> Result<()> {
+    fn planner_equals_daemon_owned_head_split_and_context_host_layout() -> Result<()> {
         use cuteafd_loader::{plan::{checkpoint::Checkpoint, family}, serving_capacity::{CacheOptions, KvPlacement}};
         let checkpoint = Checkpoint { view: None, snapshot: Default::default(),
             config: cuteafd_loader::plan::testing::kimi_k3_config(), quantize_config: None,
@@ -495,22 +498,32 @@ mod tests {
             tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
         let model = family::detect(&checkpoint).context("Kimi family")?.open(&checkpoint)?;
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-        for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads].into_iter()
-            .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
-                .map(|format| (attention, format))) {
+        for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads, AttentionPlacement::Context]
+            .into_iter().flat_map(|attention| <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter().map(move |&format| (attention, format))) {
+            let context = attention == AttentionPlacement::Context;
             let planned = model.cache_geometry(CacheOptions { coordinator_ranks: 2, mla_kv: cache_format,
                 attention_placement: Some(attention), ..Default::default() })?.context("host layout")?;
             let mut input = super::super::admission::tests::inputs(&cfg);
             input.attention = Some(attention);
             input.cache_format = cache_format;
+            if context {
+                input.lanes = 1;
+                input.lane_layouts.truncate(1);
+                input.context = Some(super::super::admission::tests::context_layout(cache_format)?);
+                input.requested_pool = Some(1_048_576);
+                let initial = super::super::graphs::owned_inventory(&cfg, 1, 2048, input.state_slots, 0)?;
+                input.startup = (0..2).map(|rank| super::super::graphs::demand(&initial.inventory, rank)).collect();
+            }
             let admitted = super::super::admission::admit(input)?;
-            let executor = cuteafd_loader::placement::families::executor("kimi_k3")
-                .context("Kimi serve executor registry entry")?;
-            executor.check(&admitted.placement)?;
-            assert_eq!(executor.attention, AttentionPlacement::Layers);
+            if !context {
+                let executor = cuteafd_loader::placement::families::executor("kimi_k3")
+                    .context("Kimi serve executor registry entry")?;
+                executor.check(&admitted.placement)?;
+                assert_eq!(executor.attention, AttentionPlacement::Layers);
+            }
             assert_eq!(planned.logical_unit_rows, MLA_PAGE_ROWS as u64);
-            assert_eq!(planned.placement, KvPlacement::PartitionedLayers,
-                "host copies every physical owner, including both head-split MLA copies");
+            assert_eq!(planned.placement, if context { KvPlacement::PartitionedContext } else { KvPlacement::PartitionedLayers },
+                "host copies every physical owner, including both head-split MLA copies; Context owns parity pages");
             for rank in 0..2 {
                 let mla = super::super::mla::CacheLayout::new(&cfg, &admitted.placement, rank, cache_format)?;
                 let kda = super::super::state::KdaLayout::new(&cfg, 2, 2, 2)?;
@@ -520,7 +533,13 @@ mod tests {
                 assert_eq!(planned.ranks[rank].active_state_per_sequence_bytes, kda.mark_bytes() as u64);
             }
             let pages = planned.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>();
-            assert_eq!(pages, (24 * 64 * cache_format.record_bytes()) as u64 * if attention == AttentionPlacement::Heads { 2 } else { 1 });
+            assert_eq!(pages, (24 * 64 * cache_format.record_bytes()) as u64 * if attention == AttentionPlacement::Heads { 2 } else { 1 },
+                "{attention:?} {cache_format}");
+            // Admission's host tier, from the modes it admitted.
+            let modes = admitted.placement.layers.iter().map(|assignment| assignment.mode).collect::<Vec<_>>();
+            let host = super::super::admission::host_geometry(&cfg, &modes, 2, cache_format, context, None)?;
+            assert_eq!(host.page_bytes, pages, "{attention:?} {cache_format}: admission host units");
+            assert_eq!(host.unit_rows, planned.logical_unit_rows);
             assert_eq!(planned.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>(), 449_372_160);
         }
         Ok(())

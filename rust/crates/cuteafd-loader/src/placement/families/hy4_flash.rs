@@ -139,6 +139,8 @@ pub struct SparkCharge {
 pub struct Hy4Inputs {
     pub cfg: Hy4FlashConfig,
     pub kv_format: MlaKvLayout,
+    /// SWA-512 ring records (`SWA_KV_CACHE` latent, `kv_format`'s RoPE key).
+    pub swa_format: MlaKvLayout,
     pub gpus: usize,
     pub spark_ranks: usize,
     pub context: Context,
@@ -590,6 +592,7 @@ impl Hy4Inputs {
         let cache = CacheLayout::for_unit(
             cfg,
             self.kv_format,
+            self.swa_format,
             self.sequences as usize,
             owned_dsa,
             owned_swa,

@@ -91,10 +91,11 @@ pub enum KvFormatError {
     /// A RoPE precision for MLA records that store no RoPE key.
     #[error("MLA records here have no RoPE key (NoPE): {0} names a {1} RoPE component; only bf16 (or a bare value) is accepted")]
     NoRope(String, KvPrecision),
-    /// A record whose kernels this build does not carry yet ([`K2_MLA_KV_SERVING`]).
+    /// A record whose kernels and serving path this build does not carry yet (one switch per
+    /// lane: [`K2_MLA_KV_SERVING`], [`KIMI_K2_MLA_KV_SERVING`], [`HY4_K2_MLA_KV_SERVING`]).
     #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2) and \
-        the GLM-family serving path for them, which this build does not serve; {family} stores fp8 until then")]
-    NeedsK2Kernels { family: String, choice: String },
+        {family}'s serving path for them, which this build does not serve; {family} stores {served} until then")]
+    NeedsK2Kernels { family: String, choice: String, served: &'static str },
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-C); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String },
 }
@@ -351,6 +352,33 @@ pub const MLA_FP8_SCALE_GROUP: usize = 128;
 /// fidelity/speed run.
 pub const K2_MLA_KV_SERVING: bool = false;
 
+/// Whether this build serves Kimi K3 / K3.1's v1 integer MLA records (`i8`, `i8:i8`, `i4`,
+/// `i4:i8`; #2942 K2/K4): the switch [`MlaKvLayout::kimi`] reads for the target MLA cache and
+/// the MLA DFlash2 drafters' rings (windowed, so no `i4` there). BF16 and FP8 serve today
+/// either way. While it is off, every integer record is refused at plan and launch with
+/// [`KvFormatError::NeedsK2Kernels`]. The K2/K4 Kimi kernels in the sparkinfer pin (Pin Bump
+/// #2: `kimi_mla`, `kimi_split`, `kimi_mla_prefill_int`, `kimi_dsa`, `context_split`) are
+/// necessary but not sufficient: flip it only together with the integrated serving path, which
+/// today runs BF16/FP8 records only. That path needs serve-kimi `--mla-kv-cache` /
+/// `--draft-kv-cache` taking the integer layouts (both parse BF16/FP8 today), the engine's
+/// cache, context-split partials/gather, prefix pages and program selection
+/// ([`MlaKvLayout::program_suffix`]) following `kv_cache`, the K2 Kimi exports, serve-side
+/// admission from the same layout, and a qualified fidelity/speed run.
+pub const KIMI_K2_MLA_KV_SERVING: bool = false;
+
+/// Whether this build serves Hy4 / Hy4-flash's v1 integer MLA records (`i8`, `i8:i8`, `i4`,
+/// `i4:i8` on full-history DSA layers, and Hy4-flash's SWA-512 MLA ring, `SWA_KV_CACHE=i8`;
+/// #2942 K2/K4): the switch [`MlaKvLayout::hy4`] reads. BF16 and FP8 serve today either way.
+/// While it is off, every integer record is refused at plan and launch with
+/// [`KvFormatError::NeedsK2Kernels`]. The K2/K4 `hy4_mla` kernels in the sparkinfer pin (Pin
+/// Bump #2) are necessary but not sufficient: flip it only together with the integrated serving
+/// path, which today runs one BF16/FP8 record for both layer kinds. That path needs serve-hy4 /
+/// serve-hy4-flash `--mla-kv-cache` taking the integer layouts and a separate SWA record
+/// (both parse BF16/FP8 today), the engines' DSA and SWA caches, prefix pages, DSA partials and
+/// program selection following their own records, the K2 Hy4 exports, serve-side admission from
+/// the same layouts, and a qualified fidelity/speed run.
+pub const HY4_K2_MLA_KV_SERVING: bool = false;
+
 impl MlaKvLayout {
     /// The v1 integer record of a RoPE layer; `None` for BF16 and FP8.
     pub const fn int(self) -> Option<MlaIntKvLayout> {
@@ -475,9 +503,26 @@ impl MlaKvLayout {
         match self {
             Self::Fp8 => Ok(self),
             _ if k2_kernels => Ok(self),
-            _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into() }),
+            _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into(), served: "fp8" }),
         }
     }
+
+    /// This layout for a family that serves BF16 and FP8 records today and whose v1 integer
+    /// records wait for its K2 lane (`serving`: [`KIMI_K2_MLA_KV_SERVING`],
+    /// [`HY4_K2_MLA_KV_SERVING`]; tests pass either side).
+    pub fn k2_int_with(self, family: &str, serving: bool) -> Result<Self, KvFormatError> {
+        match self.int() {
+            Some(_) if !serving => Err(KvFormatError::NeedsK2Kernels {
+                family: family.into(), choice: self.label().into(), served: "bf16 or fp8" }),
+            _ => Ok(self),
+        }
+    }
+
+    /// [`Self::k2_int_with`] for Kimi K3 / K3.1 target and MLA drafter records.
+    pub fn kimi(self, family: &str) -> Result<Self, KvFormatError> { self.k2_int_with(family, KIMI_K2_MLA_KV_SERVING) }
+
+    /// [`Self::k2_int_with`] for Hy4 / Hy4-flash records (DSA layers and the SWA-512 ring).
+    pub fn hy4(self, family: &str) -> Result<Self, KvFormatError> { self.k2_int_with(family, HY4_K2_MLA_KV_SERVING) }
 }
 
 impl PhysicalKvLayout for MlaKvLayout {
@@ -920,6 +965,20 @@ mod tests {
         }
         assert_eq!(MlaKvLayout::Fp8.glm("glm5"), Ok(MlaKvLayout::Fp8));
         assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_SERVING);
+        // Kimi and Hy4 serve BF16/FP8 today; their integer records wait for their own lane.
+        for (family, serving) in [("kimi_k3", KIMI_K2_MLA_KV_SERVING), ("hy4", HY4_K2_MLA_KV_SERVING)] {
+            for &layout in MlaKvLayout::ALL {
+                assert_eq!(layout.k2_int_with(family, true), Ok(layout));
+                let today = layout.k2_int_with(family, false);
+                if layout.int().is_none() { assert_eq!(today, Ok(layout)); continue; }
+                let error = today.unwrap_err().to_string();
+                assert!(error.contains("needs the K2 kernels") && error.contains(&format!("{family} stores bf16 or fp8")), "{error}");
+                assert_eq!(layout.k2_int_with(family, serving).is_ok(), serving);
+            }
+        }
+        assert_eq!(MlaKvLayout::I4.kimi("kimi_k3").is_ok(), KIMI_K2_MLA_KV_SERVING);
+        assert_eq!(MlaKvLayout::I8RopeI8.hy4("hy4").is_ok(), HY4_K2_MLA_KV_SERVING);
+        assert_eq!((MlaKvLayout::Bf16.kimi("kimi_k3"), MlaKvLayout::Fp8.hy4("hy4")), (Ok(MlaKvLayout::Bf16), Ok(MlaKvLayout::Fp8)));
         // Float-only consumers keep the pre-K2 refusal for integer records.
         for value in ["bf16", "fp8"] { assert!(MlaKvLayout::parse_float(value).is_ok(), "{value}"); }
         for value in ["i8", "i8:i8", "i4", "i4:i8"] {

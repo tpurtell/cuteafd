@@ -405,6 +405,27 @@ fn hy4_pages_only_cache_geometry_charges_21_full_indexers_and_zero_marks() {
     assert_eq!(geom_2x.ranks[1].persistent_unit_bytes, expected_rank);
 }
 
+/// Every MLA record (BF16, FP8 and the K1 integer records, refused at plan until the Hy4 K2
+/// lane serves them) sizes the 1x pages and the 2x parity-owned Context units from its bytes.
+#[test]
+fn hy4_cache_geometry_sizes_pages_from_every_mla_record() {
+    let dir = synthetic_hy4_snapshot(false, None);
+    let checkpoint = Checkpoint::inventory(dir.path()).unwrap();
+    let model = Model::open(&checkpoint).unwrap();
+    for &format in <MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+        let geometry = |ranks, attention_placement| model.cache_geometry(crate::serving_capacity::CacheOptions {
+            coordinator_ranks: ranks, attention_placement, mla_kv: format, ..Default::default() }).unwrap().unwrap();
+        assert_eq!(geometry(1, None).ranks[0].persistent_unit_bytes,
+            78 * 64 * format.record_bytes() as u64 + 21 * INDEX_PAGE_BYTES as u64, "{format}");
+        let context = geometry(2, Some(AttentionPlacement::Context));
+        let expected = CacheLayout::new(format, 78, 21).unwrap().persistent_unit_bytes().unwrap();
+        assert_eq!((context.ranks[0].persistent_unit_bytes, context.ranks[1].persistent_unit_bytes), (expected, expected), "{format}");
+    }
+    // 672/608/416/352 B records against FP8's 656 B.
+    assert_eq!(CacheLayout::new(MlaKvLayout::I4RopeI8, 78, 21).unwrap().persistent_unit_bytes().unwrap(),
+        78 * 64 * 352 + 21 * INDEX_PAGE_BYTES as u64);
+}
+
 #[test]
 fn hy4_bf16_source_contract_and_arena_sizes_match_expectations() {
     let dir = synthetic_hy4_snapshot(false, None);

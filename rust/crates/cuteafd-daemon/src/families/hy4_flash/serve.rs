@@ -557,6 +557,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 dfly2: worker_args.dfly2 == Some(true),
                 tp2_dflash: worker_args.tp2_dflash,
                 kv_format: worker_args.kv_format,
+                // The engine's SWA rings store the MLA record (one --mla-kv-cache).
+                swa_format: worker_args.kv_format,
                 manifest_path: Some(&worker_args.manifest),
                 coordinator: Coordinator::Measured { samples, loaded_code },
                 attention: attention_placement,
@@ -1183,6 +1185,7 @@ mod tests {
             vision: None,
             cfg,
             kv_format: MlaKvLayout::Fp8,
+            swa_format: MlaKvLayout::Fp8,
             gpus: 1,
             spark_ranks: 1,
             context,

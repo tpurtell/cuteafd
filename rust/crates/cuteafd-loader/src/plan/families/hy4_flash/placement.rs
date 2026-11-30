@@ -117,6 +117,7 @@ pub(super) fn layout(
         dfly2: opts.hy4_dfly2,
         tp2_dflash,
         kv_format,
+        swa_format: opts.hy4_swa_kv.unwrap_or(kv_format),
         manifest_path: manifest_path.as_deref(),
         coordinator: Coordinator::Planned { rtx_bytes: opts.rtx_bytes.clone() },
         attention,

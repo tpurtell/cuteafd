@@ -110,6 +110,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_draft_kv: args.kv.dense_qwen_draft,
                 minimax_draft_kv: args.kv.minimax_draft,
                 ml4_draft_kv: args.kv.ml4_draft,
+                kimi_mla_draft_kv: args.kv.kimi_mla_draft,
+                hy4_swa_kv: args.kv.hy4_swa,
                 draft_context_window: args.draft_context_window,
                 draft_context_slots: args.draft_context_slots,
                 decode_graphs: args.decode_graphs == "on",
@@ -403,6 +405,8 @@ pub(crate) struct PlanKv {
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
+    pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
+    pub(crate) hy4_swa: Option<cuteafd_core::MlaKvLayout>,
     pub(crate) step5: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) inkling: cuteafd_core::GqaRowKvLayout,
     pub(crate) muse: cuteafd_core::GqaRowKvLayout,
@@ -414,7 +418,8 @@ impl Default for PlanKv {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
         Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv, minimax_draft: layout.minimax_draft_kv,
-            ml4_draft: layout.ml4_draft_kv, step5: layout.step5_kv,
+            ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_swa: layout.hy4_swa_kv,
+            step5: layout.step5_kv,
             inkling: layout.inkling_kv, muse: layout.muse_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
@@ -487,10 +492,49 @@ fn swa_follows_gqa(
     Ok(())
 }
 
+/// Hy4-flash's SWA-512 ring is an MLA record (`hy4_mla` `window_size=512` geometry, its own
+/// `kv_cache`): `SWA_KV_CACHE` names its latent and the RoPE key follows `MLA_KV_CACHE`'s RoPE
+/// component. The value set is `bf16` and `i8` (no `i4`); `fp8` only as the MLA layers' own FP8
+/// record. Until this build serves a separate SWA record (the Hy4 K2 lane), the ring stores the
+/// MLA record, so the two keys must name the same latent; its `i8` waits for that lane too.
+fn hy4_flash_swa(selected: cuteafd_core::KvPrecision, default: bool, mla: cuteafd_core::MlaKvLayout,
+    hy4_serving: bool) -> Result<cuteafd_core::MlaKvLayout> {
+    use cuteafd_core::{KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout};
+    let rope = mla.format().rope;
+    anyhow::ensure!(selected != KvPrecision::I4, "hy4_flash SWA-512 rings have no i4 record \
+        (SWA_KV_CACHE: bf16, i8; fp8 with MLA_KV_CACHE=fp8)");
+    let swa = MlaKvLayout::resolve(MlaKvFormat { content: selected, rope })
+        .with_context(|| format!("hy4_flash SWA_KV_CACHE={selected} keeps MLA_KV_CACHE={mla}'s {rope} RoPE key"))?
+        .k2_int_with("hy4_flash SWA-512", hy4_serving)?;
+    if swa != mla {
+        anyhow::ensure!(hy4_serving, "hy4_flash sliding-window layers store the {MLA_KV_CACHE} format today: \
+            SWA_KV_CACHE={selected}{} and {MLA_KV_CACHE}={} must match", if default { " (default)" } else { "" },
+            mla.format().content);
+        anyhow::ensure!(selected != KvPrecision::Fp8, "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 \
+            record (SWA rings take bf16 or i8 with MLA_KV_CACHE={mla})");
+    }
+    Ok(swa)
+}
+
+/// The per-lane K2 integer-record serving switches the KV resolver reads (the GLM families
+/// read `cuteafd_core::K2_MLA_KV_SERVING` through `MlaKvLayout::glm`); tests pass either side.
+#[derive(Debug, Clone, Copy)]
+struct K2Serving { kimi: bool, hy4: bool }
+
+impl K2Serving {
+    const BUILD: Self = Self { kimi: cuteafd_core::KIMI_K2_MLA_KV_SERVING, hy4: cuteafd_core::HY4_K2_MLA_KV_SERVING };
+}
+
 /// The four KV cache keys as serve reads them for `family`, resolved to its physical
 /// layouts. A key for a kind of cache the family does not store, a value no layout of
 /// that kind stores, or a non-default value for a fixed cache is refused, never ignored.
 fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    resolve_kv_config_with(args, family, cfg, K2Serving::BUILD)
+}
+
+/// [`resolve_kv_config`] with the K2 switches given.
+fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>,
+    serving: K2Serving) -> Result<()> {
     use cuteafd_core::{KvPrecision, PhysicalKvLayout};
     // The launcher refuses an unknown key whatever its value (an empty `KV_CACHE=` too); a
     // direct planner config must too, rather than plan the family default as if no KV cache
@@ -545,13 +589,14 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             "ernie55_flash" => fixed_kv(family, MLA_KV_CACHE, set.mla.map(|f| cuteafd_core::MlaKvLayout::resolve(f)
                 .and_then(cuteafd_core::MlaKvLayout::float)).transpose()?,
                 cuteafd_core::MlaKvLayout::Fp8)?,
-            // Kimi and Hy4 run BF16/FP8 records; their K1 integer wiring is P3-B's.
-            "kimi_k3" | "hy4" => kv.mla = set.mla(kv.mla)?.float()?,
+            // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default); the K1 integer
+            // records (`i8`, `i8:i8`, `i4`, `i4:i8`) are refused until this build serves that lane.
+            "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
+            "hy4" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?,
             "hy4_flash" => {
                 let default = kv.mla.format().content;
-                kv.mla = set.mla(kv.mla)?.float()?;
-                // The SWA latent follows MLA_KV_CACHE; the RoPE key follows its RoPE component.
-                swa_follows(family, set.swa, default, MLA_KV_CACHE, kv.mla.format().content)?;
+                kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?;
+                kv.hy4_swa = Some(hy4_flash_swa(set.swa.unwrap_or(default), set.swa.is_none(), kv.mla, serving.hy4)?);
             }
             "qwen4" => kv.qwen = set.gqa_rows(kv.qwen)?,
             "qwen3_5" => kv.dense_qwen = set.gqa_rows(kv.dense_qwen)?,
@@ -608,7 +653,35 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             if family == "qwen3_5" { args.kv.dense_qwen_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
             else { args.kv.minimax_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
         }
+        "kimi_k3" => resolve_kimi_draft_kv(args, cfg, serving.kimi)?,
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, cfg)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Kimi's `DRAFT_KV_CACHE` names the selected drafter's ring. The GQA block dSpark (K3.1)
+/// stores GQA planes (`draft_kv_cache`: `bf16`, `fp8`); the MLA DFlash2 drafters store MLA
+/// records with a BF16 RoPE key (`kimi_mla_draft`): K3's has full-context and 4096-window
+/// layers and K3.1's causal one 1024-window layers, so its ring is windowed (`bf16`, `fp8`,
+/// `i8`; no `i4`), and `i8` waits for the Kimi K2 lane (`kimi_serving`). Which drafter runs is
+/// known only once its checkpoint is read: the block dSpark refuses an integer value there.
+fn resolve_kimi_draft_kv(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, String>,
+    kimi_serving: bool) -> Result<()> {
+    use cuteafd_core::{GqaPlaneKvLayout, MlaKvLayout};
+    let named = if args.explicit_settings.contains("draft_kv_cache") { Some(args.draft_kv_cache.label().to_string()) }
+        else { cfg.get(DRAFT_KV_CACHE).filter(|v| !v.is_empty()).cloned() };
+    let context = || format!("kimi_k3 {DRAFT_KV_CACHE}={}", named.as_deref().unwrap_or_default());
+    let precision = named.as_deref().map(str::parse::<cuteafd_core::KvPrecision>).transpose().with_context(context)?;
+    let default = match args.draft_kv_cache { GqaPlaneKvLayout::Bf16 => MlaKvLayout::Bf16, GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8 };
+    let mla = cuteafd_core::KvFormatSet { draft: precision, ..Default::default() }
+        .draft_mla(default, cuteafd_core::DraftRing::Windowed)
+        .and_then(|layout| layout.k2_int_with("kimi_k3 DFlash2", kimi_serving)).with_context(context)?;
+    args.kv.kimi_mla_draft = mla;
+    match mla {
+        MlaKvLayout::Bf16 => args.draft_kv_cache = GqaPlaneKvLayout::Bf16,
+        MlaKvLayout::Fp8 => args.draft_kv_cache = GqaPlaneKvLayout::Fp8,
+        // An integer MLA ring has no GQA plane: the block dSpark refuses it at placement.
         _ => {}
     }
     Ok(())
@@ -1291,7 +1364,8 @@ fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeM
         rtx: args.rtx,
         // Only launch values the Kimi qualification table knows; anything else is unqualified.
         target_kv: args.kv.mla.label(),
-        draft_kv: args.draft_kv_cache.label(),
+        // An integer MLA DFlash2 ring has no GQA plane spelling (resolve_kimi_draft_kv).
+        draft_kv: if args.kv.kimi_mla_draft.int().is_some() { args.kv.kimi_mla_draft.label() } else { args.draft_kv_cache.label() },
     }
 }
 
@@ -1309,7 +1383,7 @@ fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
-        resolve_draft_kv_config(args, cfg)?;
+        resolve_kimi_draft_kv(args, cfg, K2Serving::BUILD.kimi)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
         args.speculator=cuteafd_core::launch_settings::kimi_speculator(
             (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?.value;
@@ -2221,6 +2295,69 @@ mod tests {
         }
     }
 
+    /// The KV resolution with the Kimi / Hy4 K2 switches given, both sides of their pin bump.
+    fn resolved_kv_with(family: &str, config: &[(&str, &str)], serving: K2Serving) -> Result<PlanArgs> {
+        let mut request = args(std::path::Path::new("/model"), 6, false);
+        let cfg = config.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+        resolve_kv_config_with(&mut request, family, &cfg, serving)?;
+        Ok(request)
+    }
+
+    #[test]
+    fn kimi_and_hy4_integer_records_resolve_only_once_their_lane_serves_them() {
+        use cuteafd_core::{GqaPlaneKvLayout as Plane, MlaKvLayout as Mla};
+        let on = K2Serving { kimi: true, hy4: true };
+        let off = K2Serving { kimi: false, hy4: false };
+        let error = |family: &str, config: &[(&str, &str)], serving| format!("{:#}",
+            resolved_kv_with(family, config, serving).err().unwrap_or_else(|| panic!("{family} {config:?} must refuse")));
+        for (value, layout) in [("i8", Mla::I8), ("i8:bf16", Mla::I8), ("i8:i8", Mla::I8RopeI8), ("i4", Mla::I4),
+            ("i4:bf16", Mla::I4), ("i4:i8", Mla::I4RopeI8)] {
+            for family in ["kimi_k3", "hy4"] {
+                assert_eq!(resolved_kv_with(family, &[("MLA_KV_CACHE", value)], on).unwrap().kv.mla, layout, "{family} {value}");
+                let refused = error(family, &[("MLA_KV_CACHE", value)], off);
+                assert!(refused.contains("needs the K2 kernels") && refused.contains(&format!("{family} stores bf16 or fp8")),
+                    "{family} {value}: {refused}");
+            }
+        }
+        for (family, value, layout) in [("kimi_k3", "bf16", Mla::Bf16), ("kimi_k3", "fp8", Mla::Fp8), ("hy4", "bf16", Mla::Bf16)] {
+            assert_eq!(resolved_kv_with(family, &[("MLA_KV_CACHE", value)], off).unwrap().kv.mla, layout);
+        }
+        // Kimi's MLA DFlash2 ring is windowed: bf16, fp8, i8 (no i4). The block dSpark keeps GQA
+        // planes; an integer ring leaves them alone (its placement refuses one).
+        for (value, mla, plane) in [("bf16", Mla::Bf16, Plane::Bf16), ("fp8", Mla::Fp8, Plane::Fp8), ("i8", Mla::I8, Plane::Bf16)] {
+            let resolved = resolved_kv_with("kimi_k3", &[("DRAFT_KV_CACHE", value)], on).unwrap();
+            assert_eq!((resolved.kv.kimi_mla_draft, resolved.draft_kv_cache), (mla, plane), "{value}");
+        }
+        assert!(error("kimi_k3", &[("DRAFT_KV_CACHE", "i8")], off).contains("kimi_k3 DFlash2 MLA KV cache i8 needs the K2 kernels"));
+        assert!(error("kimi_k3", &[("DRAFT_KV_CACHE", "i4")], on).contains("windowed drafter"));
+        // Hy4-flash's SWA-512 ring: its own MLA record once served (latent SWA_KV_CACHE, RoPE key
+        // MLA_KV_CACHE's); until then the MLA record, so the two keys name one latent.
+        for (mla, swa, layouts) in [
+            ("fp8", "fp8", (Mla::Fp8, Mla::Fp8)), ("bf16", "bf16", (Mla::Bf16, Mla::Bf16)),
+            ("fp8", "i8", (Mla::Fp8, Mla::I8)), ("fp8", "bf16", (Mla::Fp8, Mla::Bf16)), ("i8", "i8", (Mla::I8, Mla::I8)),
+            ("i4", "i8", (Mla::I4, Mla::I8)), ("i4:i8", "i8", (Mla::I4RopeI8, Mla::I8RopeI8)),
+            ("i8:i8", "i8", (Mla::I8RopeI8, Mla::I8RopeI8)), ("i4", "bf16", (Mla::I4, Mla::Bf16))] {
+            let kv = resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], on).unwrap().kv;
+            assert_eq!((kv.mla, kv.hy4_swa), (layouts.0, Some(layouts.1)), "MLA {mla} SWA {swa}");
+            if layouts.0 == layouts.1 && layouts.0.int().is_none() {
+                assert_eq!(resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], off).unwrap().kv.hy4_swa,
+                    Some(layouts.1));
+            } else {
+                let refused = error("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], off);
+                assert!(refused.contains("needs the K2 kernels") || refused.contains("must match"), "MLA {mla} SWA {swa}: {refused}");
+            }
+        }
+        for (config, message) in [
+            (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4")][..], "no i4 record"),
+            (&[("MLA_KV_CACHE", "i8")], "only the MLA layers' own FP8"),
+            (&[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")], "only the MLA layers' own FP8"),
+            (&[("MLA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")], "no bf16:i8 layout"),
+            (&[("MLA_KV_CACHE", "i4:i8"), ("SWA_KV_CACHE", "fp8")], "no fp8:i8 layout")] {
+            assert!(error("hy4_flash", config, on).contains(message), "{config:?}: {}", error("hy4_flash", config, on));
+        }
+        assert!(error("hy4_flash", &[("SWA_KV_CACHE", "i8")], off).contains("hy4_flash SWA-512 MLA KV cache i8 needs the K2 kernels"));
+    }
+
     fn resolved_kv(family: &str, config: &[(&str, &str)]) -> Result<PlanKv> {
         let mut request = args(std::path::Path::new("/model"), 6, false);
         let cfg = config.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
@@ -2325,15 +2462,21 @@ mod tests {
             ("hy4_flash", &[("MLA_KV_CACHE", "bf16")]), ("hy4_flash", &[("SWA_KV_CACHE", "bf16")])] {
             assert!(refused(family, config).contains("sliding-window layers store"), "{family} {config:?}");
         }
-        // i8 and i4 have no layout outside MiMo's i8 and the GLM families' MLA records (Kimi
-        // and Hy4 keep BF16/FP8 until P3-B); `int8` is not a spelling.
-        for value in ["i8", "i8:i8", "i4", "i4:i8"] {
-            for family in ["kimi_k3", "hy4"] {
-                assert!(refused(family, &[("MLA_KV_CACHE", value)]).contains(&format!("no {value} layout")), "{family} {value}");
+        // Kimi and Hy4 map MLA_KV_CACHE (and Kimi's MLA DFlash2 DRAFT_KV_CACHE, Hy4-flash's
+        // SWA-512 ring) to the K1 records, refused until this build serves their K2 lane
+        // (cuteafd_core::KIMI_K2_MLA_KV_SERVING / HY4_K2_MLA_KV_SERVING); `int8` is not a spelling.
+        for value in ["i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] {
+            if !cuteafd_core::KIMI_K2_MLA_KV_SERVING { k2("kimi_k3", &[("MLA_KV_CACHE", value)]); }
+            if !cuteafd_core::HY4_K2_MLA_KV_SERVING {
+                k2("hy4", &[("MLA_KV_CACHE", value)]);
+                k2("hy4_flash", &[("MLA_KV_CACHE", value), ("SWA_KV_CACHE", "i8")]);
             }
-            assert!(refused("hy4_flash", &[("MLA_KV_CACHE", value), ("SWA_KV_CACHE", &value[..2])])
-                .contains(&format!("no {value} layout")), "hy4_flash {value}");
         }
+        if !cuteafd_core::KIMI_K2_MLA_KV_SERVING { k2("kimi_k3", &[("DRAFT_KV_CACHE", "i8")]); }
+        if !cuteafd_core::HY4_K2_MLA_KV_SERVING { k2("hy4_flash", &[("SWA_KV_CACHE", "i8")]); }
+        // Windowed drafter rings and SWA-512 rings have no i4 record.
+        assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
+        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i4")]).contains("no i4 record"));
         for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("qwen4", "GQA_KV_CACHE"),
             ("qwen3_5", "GQA_KV_CACHE"), ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
             ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE"),
@@ -2419,21 +2562,50 @@ mod tests {
             (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", true),
             (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n", false),
         ] {
-            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-            let path = dir.path().join("kv-check.config");
-            std::fs::write(&path, launch).unwrap();
-            let mut request = args(dir.path(), 0, false);
-            request.config = Some(path);
-            request.layout = false;
-            request.resolve_settings_only = true;
-            request.speculator = "off".into();
-            let result = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"));
-            if refused && !cuteafd_core::K2_MLA_KV_SERVING {
-                let error = result.unwrap_err();
-                assert!(error.contains("needs the K2 kernels"), "{launch:?}: {error}");
-            } else {
-                result.unwrap_or_else(|error| panic!("{launch:?}: {error}"));
-            }
+            settings_only_kv_check(dir.path(), config, launch, refused && !cuteafd_core::K2_MLA_KV_SERVING);
+        }
+    }
+
+    /// run-family.sh's early record check: the settings-only plan, --speculator off, the
+    /// record in --config.
+    fn settings_only_kv_check(dir: &std::path::Path, config: serde_json::Value, launch: &str, refused: bool) {
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let path = dir.join("kv-check.config");
+        std::fs::write(&path, launch).unwrap();
+        let mut request = args(dir, 0, false);
+        request.config = Some(path);
+        request.layout = false;
+        request.resolve_settings_only = true;
+        request.speculator = "off".into();
+        let result = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"));
+        if refused {
+            let error = result.unwrap_err();
+            assert!(error.contains("needs the K2 kernels"), "{launch:?}: {error}");
+        } else {
+            result.unwrap_or_else(|error| panic!("{launch:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn settings_only_plan_refuses_unserved_kimi_and_hy4_records_for_the_launcher_check() {
+        // run-family.sh checks a non-default integer Kimi / Hy4 / Hy4-flash record with the same
+        // call before --restart stops anything; served BF16/FP8 records pass.
+        let dir = tempfile::tempdir().unwrap();
+        let hy4 = |model_type: &str| serde_json::json!({"model_type": model_type, "num_hidden_layers": 2,
+            "mlp_layer_types": ["dense", "sparse"]});
+        let (kimi, hy4_lane) = (cuteafd_core::KIMI_K2_MLA_KV_SERVING, cuteafd_core::HY4_K2_MLA_KV_SERVING);
+        for (config, launch, refused) in [
+            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=i8\n", !kimi),
+            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=i4:i8\n", !kimi),
+            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", !kimi),
+            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
+            (hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", !hy4_lane),
+            (hy4("hy_v4_vl"), "MLA_KV_CACHE=bf16\n", false),
+            (hy4("hy_v4_flash"), "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", !hy4_lane),
+            (hy4("hy_v4_flash"), "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", !hy4_lane),
+            (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", false),
+        ] {
+            settings_only_kv_check(dir.path(), config, launch, refused);
         }
     }
 
@@ -2470,9 +2642,9 @@ mod tests {
     #[test]
     fn configured_kv_cache_without_a_layout_fails_closed_on_every_planner_path() {
         let model = std::path::Path::new("/model");
-        for (family, key) in [("qwen4", "GQA_KV_CACHE"), ("qwen3_5", "GQA_KV_CACHE"), ("kimi_k3", "MLA_KV_CACHE"),
+        for (family, key) in [("qwen4", "GQA_KV_CACHE"), ("qwen3_5", "GQA_KV_CACHE"),
             ("step5", "GQA_KV_CACHE"), ("muse_spark", "GQA_KV_CACHE"), ("inkling2", "GQA_KV_CACHE"),
-            ("inkling2_mini", "GQA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("hy4_flash", "MLA_KV_CACHE")] {
+            ("inkling2_mini", "GQA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
             let diagnostic = if matches!(family, "step5" | "muse_spark") {
@@ -2481,6 +2653,14 @@ mod tests {
                 "has no i8 layout"
             };
             assert!(format!("{error:#}").contains(diagnostic), "{family}: {error:#}");
+        }
+        // Kimi and Hy4 map i8 to the K1 MLA record, refused until their lane serves it.
+        for (family, serving) in [("kimi_k3", cuteafd_core::KIMI_K2_MLA_KV_SERVING), ("hy4", cuteafd_core::HY4_K2_MLA_KV_SERVING),
+            ("hy4_flash", cuteafd_core::HY4_K2_MLA_KV_SERVING)] {
+            if serving { continue; }
+            let i8 = [(MLA_KV_CACHE.into(), "i8".into())].into_iter().collect();
+            let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
+            assert!(format!("{error:#}").contains("needs the K2 kernels"), "{family}: {error:#}");
         }
         // End to end: the settings-only and storage-only (no --layout) paths return before
         // layout options are built, so the family configuration itself must refuse.
@@ -2535,12 +2715,22 @@ mod tests {
         // resolves, on its GQA and SWA keys.
         let spellings = cuteafd_core::MlaIntKvLayout::ALL.map(cuteafd_core::MlaIntKvLayout::label).into_iter()
             .chain(cuteafd_core::GqaRowIntKvLayout::ALL.map(cuteafd_core::GqaRowIntKvLayout::label));
-        // Once the K2 kernels land: GLM-family MLA records (NoPE GLM Flash names no RoPE
-        // storage) and ML4's windowed mtp_dspark i8 ring.
+        // Once each lane serves its K2 records: GLM-family MLA records (NoPE GLM Flash names no
+        // RoPE storage) and ML4's windowed mtp_dspark i8 ring; Kimi and Hy4 MLA records, Kimi's
+        // windowed MLA DFlash2 i8 ring and Hy4-flash's SWA-512 i8 ring (alone: the MLA default
+        // fp8 is not an SWA value).
+        let (glm, kimi, hy4) = (cuteafd_core::K2_MLA_KV_SERVING, cuteafd_core::KIMI_K2_MLA_KV_SERVING,
+            cuteafd_core::HY4_K2_MLA_KV_SERVING);
         let k2_selects = |family: &str, key: &str, label: &str| match key {
-            MLA_KV_CACHE => matches!(family, "glm5" | "mistral_large4" | "glm5_flash")
-                && label.parse::<cuteafd_core::MlaKvLayout>().is_ok() && (family != "glm5_flash" || !label.ends_with(":i8")),
-            DRAFT_KV_CACHE => family == "mistral_large4" && label == "i8",
+            MLA_KV_CACHE => label.parse::<cuteafd_core::MlaKvLayout>().is_ok() && match family {
+                "glm5" | "mistral_large4" => glm,
+                "glm5_flash" => glm && !label.ends_with(":i8"),
+                "kimi_k3" => kimi,
+                "hy4" => hy4,
+                _ => false,
+            },
+            DRAFT_KV_CACHE => label == "i8" && ((glm && family == "mistral_large4") || (kimi && family == "kimi_k3")),
+            SWA_KV_CACHE => label == "i8" && hy4 && family == "hy4_flash",
             _ => false,
         };
         let families = ["glm5", "glm5_flash", "mistral_large4", "kimi_k3", "ernie55_flash", "hy4", "hy4_flash", "qwen4",
@@ -2557,9 +2747,10 @@ mod tests {
                     if mimo_i8 {
                         let mimo = result.unwrap().mimo;
                         assert!(mimo.full == cuteafd_core::MimoKvLayout::I8 || mimo.sliding == cuteafd_core::MimoKvLayout::I8);
-                    } else if cuteafd_core::K2_MLA_KV_SERVING && k2_selects(family, key, label) {
+                    } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
-                        assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some(), "{family} {key}={label}");
+                        assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
+                            || kv.hy4_swa.is_some_and(|swa| swa.int().is_some()), "{family} {key}={label}");
                     } else {
                         assert!(result.is_err(), "{family} {key}={label} must fail closed");
                     }

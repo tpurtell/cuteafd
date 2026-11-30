@@ -281,7 +281,8 @@ impl<'a> DraftRank<'a> {
                 bound.insert(key, programs.program(&format!("hy4_{suffix}"), args)?);
             }
         }
-        let f = format.label();
+        // DFly2 reads the target's BF16/FP8 records (integer programs wait for the Hy4 K2 lane).
+        let f = format.float()?.program_tag();
         bound.insert(
             "gather",
             programs.program(&format!("hy4_draft_gather_{f}"), &["pool", "table", "staging"])?,

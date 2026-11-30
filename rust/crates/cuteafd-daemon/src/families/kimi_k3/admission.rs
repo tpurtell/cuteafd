@@ -816,6 +816,26 @@ fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bo
         draft_page_bytes: usize::try_from(host.draft_page_bytes)? })
 }
 
+/// The host-tier geometry admission charges for `modes` over `ranks` physical owners: target
+/// MLA units from `cache_format`'s records (parity-owned halves under Context), KDA plus
+/// drafter window marks and the drafter's full-context pages; `KimiPrefix` rebuilds the same
+/// from its live banks.
+pub(super) fn host_geometry(cfg: &KimiK3Config, modes: &[LayerMode], ranks: usize, cache_format: cuteafd_core::MlaKvLayout,
+    context: bool, draft: Option<&DraftLayout>) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+    let resident = modes.iter().enumerate().fold(vec![0usize; ranks], |mut resident, (layer, mode)| {
+        if cfg.attention[layer] == KimiAttention::Mla {
+            for (rank, layers) in resident.iter_mut().enumerate() {
+                if !matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(*gpu) != rank) { *layers += 1; }
+            }
+        }
+        resident
+    });
+    let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, cache_format, context)?;
+    let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
+    cuteafd_loader::placement::families::kimi::host_prefix_geometry(page_bytes,
+        geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft)
+}
+
 pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi admission physical rank count");
     let cfg = inputs.cfg;
@@ -989,19 +1009,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
     let sparks = spark_budget.as_ref().map_or_else(Vec::new, |budget| (0..budget.resident.len()).map(|rank| budget.rank_budget(rank)).collect());
     let mut budgets = kimi::budgets(&cards, request.inventory.gpus[0].reserve_bytes, &vec![0; RANKS], &sparks)?;
     let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
-    let resident = modes.iter().enumerate().fold(vec![0usize; RANKS], |mut resident, (layer, mode)| {
-        if cfg.attention[layer] == KimiAttention::Mla {
-            for rank in 0..RANKS {
-                if !matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(*gpu) != rank) { resident[rank] += 1; }
-            }
-        }
-        resident
-    });
-    let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(
-        cfg, &resident, cache_format, placement_mode == AttentionPlacement::Context)?;
-    let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
-    let host = kimi::host_prefix_geometry(page_bytes,
-        geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft.as_ref())?;
+    let host = host_geometry(cfg, &modes, RANKS, cache_format, placement_mode == AttentionPlacement::Context, draft.as_ref())?;
     let host_prefix = prefix_args.map(|args| args.resolve_host_config(host_prefix_layout(host,
         placement_mode == AttentionPlacement::Context)?, usize::try_from(request.pool.compiled_context())?, graph_slots))
         .transpose()?.flatten();
@@ -1591,7 +1599,8 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn context_layout(format: cuteafd_core::MlaKvLayout) -> Result<cuteafd_loader::families::kimi_k3::context::ContextLayout> {
+    pub(in crate::families::kimi_k3) fn context_layout(format: cuteafd_core::MlaKvLayout)
+        -> Result<cuteafd_loader::families::kimi_k3::context::ContextLayout> {
         let scratch = (64usize * 48 * 16 * 512 * 2).next_multiple_of(1024) + 64 * 48 * 16 * 4;
         let programs = cuteafd_loader::families::kimi_k3::context::program_names(format).into_iter()
             .map(|name| {

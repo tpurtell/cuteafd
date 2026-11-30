@@ -164,6 +164,8 @@ pub struct CacheOptions {
     pub step5_kv: GqaPlaneKvLayout,
     pub muse_kv: cuteafd_core::GqaRowKvLayout,
     pub mla_kv: cuteafd_core::MlaKvLayout,
+    /// Hy4-flash SWA-512 ring records; `None` stores the `mla_kv` record.
+    pub hy4_swa_kv: Option<cuteafd_core::MlaKvLayout>,
     /// One staged prefill unit (one wave's rows): the largest step a shared
     /// prefill kernel reads at once. Rings sized by the whole multi-wave span
     /// are oversized ([`cuteafd_core::prefix::swa_ring`]).
@@ -192,6 +194,7 @@ impl Default for CacheOptions {
             step5_kv: crate::plan::families::step5::DEFAULT_KV,
             muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
+            hy4_swa_kv: None,
             prefill_rows: 4096,
             prefill_span_rows: 0,
             glmf_index: GlmfIndexCache::Keys,

@@ -168,6 +168,12 @@ pub struct LayoutOptions {
     pub minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout,
     /// Mistral Large 4 bundled mtp_dspark drafter KV format (shipping default FP8).
     pub ml4_draft_kv: cuteafd_core::MlaKvLayout,
+    /// Kimi MLA DFlash2 drafter ring records (`DRAFT_KV_CACHE`; its block dSpark takes
+    /// `draft_kv_cache` planes), independent of the target's `mla_kv`.
+    pub kimi_mla_draft_kv: cuteafd_core::MlaKvLayout,
+    /// Hy4-flash SWA-512 ring records (`SWA_KV_CACHE` latent, `mla_kv`'s RoPE key); `None`
+    /// stores the `mla_kv` record.
+    pub hy4_swa_kv: Option<cuteafd_core::MlaKvLayout>,
     pub draft_context_window: usize,
     /// Explicit MiMo DFlash context arena; does not widen its draft batch.
     pub draft_context_slots: Option<u64>,
@@ -367,6 +373,8 @@ impl Default for LayoutOptions {
             dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
             minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
             ml4_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
+            kimi_mla_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
+            hy4_swa_kv: None,
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,
@@ -843,9 +851,11 @@ mod draft_prefix_tests {
                 "conv_kernel_size":2, "conv_group_size":16, "selector_rank":256,
                 "selector_top_k":16, "target_layer_ids":[0,1], "mask_token_id":163592}});
         std::fs::write(draft.path().join("config.json"), config.to_string())?;
-        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+        // The drafter's window marks retain its own records, independent of the target's.
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8};
+        for (format, draft_format) in [(Bf16, Bf16), (Fp8, Fp8), (Bf16, Fp8), (Fp8, Bf16), (Fp8, I8)] {
             let mut options = LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], concurrency: 2,
-                mla_kv: format, prefix_slots: Some(2), host_cache_bytes: Some(0),
+                mla_kv: format, kimi_mla_draft_kv: draft_format, prefix_slots: Some(2), host_cache_bytes: Some(0),
                 onboard: Some(crate::placement::OnboardSetting::Layers(5)), ..Default::default() };
             let mut report = plan::plan(target.path(), &PlanOptions {
                 placement: ExpertPlacement::Sparks { ranks: 6 }, layout: Some(options.clone()),
@@ -861,7 +871,7 @@ mod draft_prefix_tests {
             assert_eq!(base.page_bytes, 24 * 64 * format.record_bytes() as u64);
             options.kimi_drafter_snapshot = Some(draft.path().to_path_buf());
             let (with_draft, _, _) = selected_host_geometry(&mut report, &options, checkpoint, model, &input)?;
-            assert_eq!(with_draft.mark_bytes - base.mark_bytes, 4 * 4160 * format.record_bytes() as u64);
+            assert_eq!(with_draft.mark_bytes - base.mark_bytes, 4 * 4160 * draft_format.record_bytes() as u64);
             assert_eq!(with_draft.page_bytes, base.page_bytes);
             for context in [262_144, 524_288, 1_048_576] {
                 options.context_tokens = context;
@@ -1581,7 +1591,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         native_mtp_layers: if matches!(id, "deepseek_v4" | "qwen4") { shape.native_layers } else { 0 },
         mimo_kv: crate::families::mimo_v2::MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
         dense_qwen_kv: options.dense_qwen_kv, qwen_kv: options.qwen_kv, mla_kv: options.mla_kv,
-        step5_kv: options.step5_kv, muse_kv: options.muse_kv,
+        hy4_swa_kv: options.hy4_swa_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv,
         prefill_rows: report.prefill_unit_rows.unwrap_or(admitted_rows.unwrap_or(shape.prefill_rows)),
         prefill_span_rows: admitted_rows.unwrap_or(0),
         glmf_index: options.glmf_index, kda_state_bytes: options.glmf_kda_state.bytes(),
@@ -1623,8 +1633,9 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
     if id == "kimi_k3" {
         if let Some(snapshot) = &options.kimi_drafter_snapshot {
             let draft = crate::formats::dflash::MlaDflashConfig::read(snapshot)?;
+            // Window marks retain the drafter's own records, not the target's.
             let windows = draft.paged_cache_layout(1, usize::try_from(context)?,
-                usize::try_from(context)?, options.mla_kv)?.window_bytes;
+                usize::try_from(context)?, options.kimi_mla_draft_kv)?.window_bytes;
             mark_bytes = mark_bytes.checked_add(windows).context("Kimi draft mark overflow")?;
         }
     }

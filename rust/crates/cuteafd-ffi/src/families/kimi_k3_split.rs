@@ -183,7 +183,7 @@ fn validate_mla_variant(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_s
     }
     let scratch_bytes = |rows: usize| (rows*2112*2).div_ceil(1024)*1024;
     if specs[0].geometry["kv_stride"].as_u64()!=Some(kv_stride as u64)
-        || specs[0].geometry["kv_cache"].as_str()!=Some(cache_format.label())
+        || specs[0].geometry["kv_cache"].as_str()!=Some(cache_format.kernel_kv_cache(true))
         || specs[0].scratch.get("scratch").copied()!=Some(scratch_bytes(RANK_CAPACITY) as u64)
         || specs[0].scratch.len()!=1 || !specs[1].scratch.is_empty() || !specs[2].scratch.is_empty() {
         return Err(KimiSplitError::Invalid("MLA manifest stride/scratch"));

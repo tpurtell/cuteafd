@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use crate::serving_capacity::WeightArenaLayout;
 
 use super::Hy4FlashConfig;
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
 
 /// KV page quantum for the 12 DSA layers (64-token pages).
 pub const PAGE_ROWS: usize = 64;
@@ -176,23 +176,31 @@ impl CacheLayout {
     pub fn new(
         cfg: &Hy4FlashConfig,
         kv_format: MlaKvLayout,
+        swa_format: MlaKvLayout,
         sequences: usize,
         owned_dsa_layers: usize,
         owned_swa_layers: usize,
     ) -> Result<Self> {
-        Self::for_unit(cfg, kv_format, sequences, owned_dsa_layers, owned_swa_layers, 0)
+        Self::for_unit(cfg, kv_format, swa_format, sequences, owned_dsa_layers, owned_swa_layers, 0)
     }
 
+    /// `kv_format` stores the DSA layers' pages, `swa_format` the SWA-512 rings and their marks
+    /// (an MLA record of its own: `SWA_KV_CACHE` latent with `kv_format`'s RoPE key).
+    #[allow(clippy::too_many_arguments)]
     pub fn for_unit(
         cfg: &Hy4FlashConfig,
         kv_format: MlaKvLayout,
+        swa_format: MlaKvLayout,
         sequences: usize,
         owned_dsa_layers: usize,
         owned_swa_layers: usize,
         unit_rows: usize,
     ) -> Result<Self> {
         ensure!(sequences > 0, "Hy4-flash requires at least one admitted sequence");
+        ensure!(swa_format.format().rope == kv_format.format().rope,
+            "Hy4-flash SWA records keep the MLA layers' RoPE key ({swa_format} vs {kv_format})");
         let rec = kv_format.record_bytes();
+        let swa_rec = swa_format.record_bytes();
         let dsa_kv_page_bytes = PAGE_ROWS.checked_mul(rec).context("DSA KV page overflow")?;
         let groups_per_page = PAGE_ROWS / cfg.indexer_compress_ratio;
         let dsa_index_page_bytes = groups_per_page
@@ -205,7 +213,7 @@ impl CacheLayout {
             .context("SWA ring rows overflow")?;
         let swa_ring_per_seq = owned_swa_layers
             .checked_mul(swa_ring_rows)
-            .and_then(|v| v.checked_mul(rec))
+            .and_then(|v| v.checked_mul(swa_rec))
             .context("SWA ring overflow")?;
         let active_swa_ring_bytes = swa_ring_per_seq
             .checked_mul(sequences)
@@ -215,7 +223,7 @@ impl CacheLayout {
         // plus `compress_ratio - 1` (3) pending token keys (F32[128]) per DSA layer.
         let swa_mark_per_seq = owned_swa_layers
             .checked_mul(cfg.sliding_window)
-            .and_then(|v| v.checked_mul(rec))
+            .and_then(|v| v.checked_mul(swa_rec))
             .context("SWA mark overflow")?;
         let pending_per_seq = owned_dsa_layers
             .checked_mul(cfg.indexer_compress_ratio - 1)
@@ -662,7 +670,7 @@ mod tests {
                 }
             }
         }
-        let cache = CacheLayout::for_unit(&cfg, MlaKvLayout::Fp8, 16, 12, 30, 2752)?;
+        let cache = CacheLayout::for_unit(&cfg, MlaKvLayout::Fp8, MlaKvLayout::Fp8, 16, 12, 30, 2752)?;
         assert_eq!(cache.swa_ring_pages, swa_ring_pages(512, 2752));
         assert_eq!(cache.swa_ring_rows, cache.swa_ring_pages * PAGE_ROWS);
         Ok(())

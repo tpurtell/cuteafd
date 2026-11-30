@@ -107,7 +107,7 @@ fn validate_stock_producer(specs: [&ProgramSpec; 3], heads: usize, rows: usize, 
         || specs[2].scratch.len() != 1 || specs[2].scratch.get("scratch").copied() != Some(expected as u64)
         || a["hidden"].as_u64() != Some(7168)
         || rank["norm_eps"].as_f64() != Some(if k31 { 1e-5 } else { 1e-6 })
-        || rank["kv_cache"].as_str() != Some(format.label())
+        || rank["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
         || rank["q_lora_rank"].as_u64() != Some(1536) || rank["kv_lora_rank"].as_u64() != Some(512)
         || rank["page_rows"].as_u64() != Some(64)
         || b["q_lora_rank"].as_u64() != Some(1536) || b["heads"].as_u64() != Some(heads as u64)
@@ -647,7 +647,7 @@ fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, forma
             ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64),
             ("page_size", 1), ("max_rows", rows), ("topk", 2048), ("num_splits", 16)]
             .iter().any(|&(key, n)| g[key].as_u64() != Some(n as u64))
-        || g["norm_eps"].as_f64() != Some(1e-5) || g["kv_cache"].as_str() != Some(format.label())
+        || g["norm_eps"].as_f64() != Some(1e-5) || g["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
         || (if partial { g["lse_base"].as_u64() != Some(2) } else { g["lse_base"].as_str() != Some("e") })
         || begin.is_some_and(|b| g["head_begin"].as_u64() != Some(b as u64) || g["head_count"].as_u64() != Some(48)) {
         return Err(KimiMlaError::Invalid("selected MLA manifest geometry/LSE units/ABI"));
@@ -815,7 +815,7 @@ fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, form
     if !matches!(begin, 0 | 48) || !(1..=4096).contains(&rows)
         || !matches!(g["heads_per_tile"].as_u64(), Some(8 | 16))
         || spec.capacity_rows as usize != rows || spec.scalar_kinds != b"il"
-        || g["kv_cache"].as_str() != Some(format.label())
+        || g["kv_cache"].as_str() != Some(format.kernel_kv_cache(true))
         || g["head_begin"].as_u64() != Some(begin as u64)
         || g["norm_eps"].as_f64() != Some(1e-6)
         || [("heads", 96), ("head_count", 48), ("hidden", 7168), ("q_lora_rank", 1536),
@@ -842,7 +842,7 @@ fn validate_manifest(specs: [&ProgramSpec; 2], heads: usize, rows: usize, mode: 
     -> Result<(usize, usize, [usize; 3])> {
     for (i, spec) in specs.iter().enumerate() {
         let geometry = &spec.geometry;
-        if (i == 0 && geometry["kv_cache"].as_str() != Some(cache_format.label()))
+        if (i == 0 && geometry["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true)))
             || spec.capacity_rows as usize != rows || geometry["heads"].as_u64() != Some(heads as u64)
             || [("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
