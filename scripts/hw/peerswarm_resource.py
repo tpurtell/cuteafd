@@ -171,6 +171,24 @@ def pick(pool: str, *, prefer: str | None = None, fallback: list[str] | None = N
     return res.stdout.strip()
 
 
+def _stop_proc(proc: subprocess.Popen, timeout: float = 15.0) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 @contextlib.contextmanager
 def hold(
     locks,
@@ -190,9 +208,12 @@ def hold(
     ordered = canonical(locks)
     if preflight and not preflight_at_grant_only:
         check_preflight(preflight, preflight_timeout)
+    if cancelled is not None and cancelled():
+        raise Cancelled('cancelled while waiting for resource lease')
 
     with tempfile.TemporaryDirectory(prefix='peerswarm-hold-') as td:
         ready = Path(td) / 'granted.json'
+        err_path = Path(td) / 'hold.stderr'
         argv = [
             peerswarm_bin(),
             '--root', str(repo_root()),
@@ -209,14 +230,48 @@ def hold(
         if max_run is not None:
             argv.extend(['--max-run', str(max(1, int(max_run)))])
 
-        proc = subprocess.Popen(argv, env=_base_env())
+        # Spawn under a mutex on a worker thread (signals only interrupt the main thread
+        # in Python): `finally:` acquires the same lock to either cancel spawn before Popen
+        # runs or reap the already-spawned child; DEVNULL stdin/stdout and a private
+        # stderr file hold zero caller pipe FDs open while preserving error diagnostics.
+        spawn_lock = threading.Lock()
+        cancel_spawn = False
+        spawned: list[subprocess.Popen | None] = [None]
+        spawn_error: list[BaseException | None] = [None]
+        spawn_done = threading.Event()
+        env = _base_env()
+
+        def _spawn() -> None:
+            try:
+                with spawn_lock:
+                    if cancel_spawn:
+                        return
+                    with err_path.open('wb') as err_file:
+                        spawned[0] = subprocess.Popen(
+                            argv,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=err_file,
+                        )
+            except BaseException as exc:
+                spawn_error[0] = exc
+            finally:
+                spawn_done.set()
+
+        spawner = threading.Thread(target=_spawn, daemon=True)
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
         try:
+            spawner.start()
+            spawn_done.wait()
+            if spawn_error[0] is not None:
+                raise spawn_error[0]
+            proc = spawned[0]
+            assert proc is not None
             while not ready.is_file():
                 if cancelled is not None and cancelled():
-                    proc.terminate()
-                    proc.wait(timeout=10)
+                    _stop_proc(proc, timeout=10.0)
                     raise Cancelled('cancelled while waiting for resource lease')
                 ret = proc.poll()
                 if ret is not None:
@@ -224,7 +279,12 @@ def hold(
                         raise TimeoutError(f'timed out after {wait:.0f}s waiting for {",".join(ordered)}')
                     if ret == NESTED_EXIT:
                         raise ValueError(f'nested lock acquisition refused for {",".join(ordered)}')
-                    raise RuntimeError(f'peerswarm resource hold failed (exit {ret})')
+                    try:
+                        detail = err_path.read_text(encoding='utf-8', errors='replace').strip()[-300:]
+                    except OSError:
+                        detail = ''
+                    suffix = f': {detail}' if detail else ''
+                    raise RuntimeError(f'peerswarm resource hold failed (exit {ret}){suffix}')
                 time.sleep(0.1)
 
             grant_data = json.loads(ready.read_text())
@@ -258,12 +318,10 @@ def hold(
                 else:
                     os.environ['PEERSWARM_LOCKS_HELD'] = prev_ps
         finally:
+            with spawn_lock:
+                cancel_spawn = True
+                proc_to_stop = spawned[0]
             if watchdog is not None:
                 watchdog.cancel()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            if proc_to_stop is not None:
+                _stop_proc(proc_to_stop, timeout=15.0)

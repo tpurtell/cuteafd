@@ -1053,12 +1053,63 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
             process.terminate()
             process.communicate(timeout=10)
             assert process.returncode == 143
+            with pytest.raises(ProcessLookupError):
+                os.killpg(process.pid, 0)
             record = json.loads((builds_dir / 'terminated-lease/cpu-gate.json').read_text())
             assert record['verdict'] == 'terminated' and record['exit'] == 143
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, 9)
                 process.wait()
+
+
+def test_hold_reaps_helper_when_sigterm_hits_popen(tmp_path, monkeypatch):
+    """SIGTERM delivered during Popen must still terminate and reap `peerswarm resource hold`."""
+    import signal as sig_mod
+
+    state_dir = tmp_path / 'ps-state'
+    state_dir.mkdir(parents=True)
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ROOT))
+
+    real_popen = gate.HWLOCK.subprocess.Popen
+    spawned: list[subprocess.Popen] = []
+
+    def popen_with_mid_spawn_sigterm(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        os.kill(os.getpid(), sig_mod.SIGTERM)
+        return proc
+
+    monkeypatch.setattr(gate.HWLOCK.subprocess, 'Popen', popen_with_mid_spawn_sigterm)
+    prev = sig_mod.signal(sig_mod.SIGTERM, lambda s, _f: (_ for _ in ()).throw(KeyboardInterrupt(f'signal {s}')))
+    try:
+        with pytest.raises(KeyboardInterrupt, match='signal 15'):
+            with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-mid-spawn-sigterm'):
+                raise AssertionError('hold must unwind on SIGTERM')
+    finally:
+        sig_mod.signal(sig_mod.SIGTERM, prev)
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, 'peerswarm resource hold helper was orphaned alive'
+
+
+def test_hold_preserves_helper_stderr_on_failure(tmp_path, monkeypatch):
+    """Non-zero hold helper exit surfaces its stderr tail in RuntimeError without holding caller pipes."""
+    fake_bin = tmp_path / 'fake-peerswarm-fail'
+    fake_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'import sys\n'
+        'sys.stderr.write("sqlite schema mismatch: expected v24\\n")\n'
+        'sys.stderr.flush()\n'
+        'sys.exit(3)\n'
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: str(fake_bin))
+
+    with pytest.raises(RuntimeError, match=r'exit 3.*sqlite schema mismatch: expected v24'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=5, owner='test-stderr-detail'):
+            raise AssertionError('hold must fail when helper exits non-zero')
 
 
 def test_term_ignoring_suite_has_bounded_unwind_and_terminated_receipt(tmp_path, monkeypatch):
