@@ -58,6 +58,10 @@ pub enum LaunchProgramsError {
     AlreadySelected(&'static str),
     #[error("a launch's programs start from a set with no manifest attached and nothing selected")]
     NotFresh,
+    #[error("a manifest can be attached only to a set with none attached and nothing selected")]
+    AttachNotFresh,
+    #[error("a launch's programs are final: their precision and attention plan can't change")]
+    Launched,
     #[error(transparent)]
     Record(#[from] MlaRecordError),
     #[error(transparent)]
