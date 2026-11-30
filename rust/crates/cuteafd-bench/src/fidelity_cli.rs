@@ -2055,7 +2055,7 @@ mod tests {
         std::fs::write(file("cut.json"), &serde_json::to_vec(&full).unwrap()[..1000]).unwrap();
         for (a, path, wanted) in [("a.json", "prefill", "selected a decode-shaped run"),
             ("cut.json", "decode", "invalid JSON"), ("none.json", "decode", "cannot read")] {
-            let message = format!("{:#}", cli(a, "b.json", path, "bad.json").unwrap_err());
+            let message = format!("{:#}", cli(a, "b.json", path, "bad.json").expect_err(wanted));
             assert!(message.contains(wanted), "{message}");
             assert!(!file("bad.json").exists());
         }

@@ -839,11 +839,17 @@ mod tests {
         for arm in [&c.candidate, &c.baseline] {
             assert_eq!((arm.rows, &arm.rows_by_role), (2, &BTreeMap::from([("ctx".to_owned(), 2)])));
         }
-        // A block C row that isn't ctx makes it an ordinary failure.
+        // A block C row that isn't ctx makes it an ordinary failure. That row has the same nll in both
+        // arms, so the ctx row alone trips block C and the generated-row NLL stays equal.
         let (mut a, mut b) = block_c_pair();
-        for r in [&mut a, &mut b] { r.score.records.iter_mut().rfind(|p| p.block == "C").unwrap().role = "gen".into(); }
+        for r in [&mut a, &mut b] {
+            let row = r.score.records.iter_mut().rfind(|p| p.block == "C").unwrap();
+            (row.role, row.nll) = ("gen".into(), 0.5);
+        }
         let e = evidence(&a, &b).unwrap();
         assert_eq!(e.outcome, Outcome::Failed);
+        assert_eq!((e.block_c.difference, e.block_c.tripped), (Some(0.25), true));
+        assert_eq!((e.generated_nll.difference, e.generated_nll.nll_within_limit), (0.0, true));
         assert!(e.outcome_reasons.iter().any(|r| r.contains("not all ctx")), "{:?}", e.outcome_reasons);
         assert_eq!(e.block_c.candidate.rows_by_role, BTreeMap::from([("ctx".to_owned(), 1), ("gen".to_owned(), 1)]));
     }
