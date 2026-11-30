@@ -5,15 +5,15 @@
 //! after the record and precision. Loaded programs keep every card's plans, and the record
 //! selection checks the raw geometry and all of them. No other production code may select a record.
 //!
-//! For planning, the types make that order a compile-time rule. [`RawManifest`] only comes from the manifest
-//! file's bytes, [`SelectedManifest`] only from a raw manifest, and [`CardManifest`] only from a
+//! For planning, the types make that order a compile-time rule. [`RawManifest`] only comes from one of its two
+//! constructors, [`SelectedManifest`] only from a raw manifest, and [`CardManifest`] only from a
 //! selected one. Each step works on its own copy, so a failed step leaves nothing to use and a
 //! shared raw manifest never changes:
 //!
 //! ```
 //! use cuteafd_core::{attention::AttentionPrecision, MlaKvLayout};
 //! use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
-//! let raw = RawManifest::parse(br#"{"programs": []}"#).unwrap();
+//! let raw = RawManifest::from_manifest_bytes(br#"{"programs": []}"#).unwrap();
 //! let launch = LaunchPrograms { family: "glm5_flash", record: MlaKvLayout::Fp8, precision: AttentionPrecision::Fp8 };
 //! let card = launch_manifest(&raw, launch).unwrap().for_card(188).unwrap();
 //! assert!(card.manifest()["programs"].as_array().unwrap().is_empty());
@@ -34,17 +34,18 @@
 //! The card comes after the record and precision, never before:
 //! ```compile_fail
 //! use cuteafd_core::coordinator_programs::launch::RawManifest;
-//! RawManifest::parse(br#"{"programs": []}"#).unwrap().for_card(188).unwrap();
+//! RawManifest::from_manifest_bytes(br#"{"programs": []}"#).unwrap().for_card(188).unwrap();
 //! ```
 //!
-//! **Limit:** code that writes an edited manifest back to bytes and parses them can still get
-//! past the types. [`RawManifest::parse`] refuses what a record selection leaves behind, but
-//! precision selection and card selection leave nothing that it could recognise.
+//! **Limit:** the types can't tell whether a constructor's input was edited first. Both refuse
+//! what a record selection leaves behind, but precision and card selection leave nothing to
+//! recognise. `source_check` therefore lists every production use of each constructor.
 use super::mla_record::{select_mla_record_manifest, MlaRecordError, EXPORT_NAME, SELECTED};
 use super::{select_card_plans, select_core_view_plans, AttentionReductionPlan, AttentionScratchError, CardPlanError};
 use crate::attention::{select_sparse_mla_manifest, AttentionPrecision};
 use crate::MlaKvLayout;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -72,19 +73,32 @@ pub struct LaunchPrograms<'a> {
     pub precision: AttentionPrecision,
 }
 
-/// A program manifest exactly as its file holds it. It is never edited, so launches can share it.
+/// A program manifest before any selection, and its hash. It is read-only, so launches can share it.
 #[derive(Debug)]
-pub struct RawManifest(Arc<Value>);
+pub struct RawManifest {
+    manifest: Arc<Value>,
+    sha256: String,
+}
 
 impl RawManifest {
-    pub fn parse(bytes: &[u8]) -> Result<Self, LaunchProgramsError> {
-        let manifest: Value = serde_json::from_slice(bytes)?;
+    /// From the manifest file, which each launch reads once.
+    pub fn from_manifest_bytes(bytes: &[u8]) -> Result<Self, LaunchProgramsError> {
+        Self::from_planner_manifest(Arc::new(serde_json::from_slice(bytes)?))
+    }
+
+    /// From the manifest the planner already parsed and has not changed.
+    pub fn from_planner_manifest(manifest: Arc<Value>) -> Result<Self, LaunchProgramsError> {
         if manifest.get(SELECTED).is_some() { return Err(LaunchProgramsError::AlreadySelected(SELECTED)); }
         if manifest["programs"].as_array().into_iter().flatten().any(|entry| entry.get(EXPORT_NAME).is_some()) {
             return Err(LaunchProgramsError::AlreadySelected(EXPORT_NAME));
         }
-        Ok(Self(Arc::new(manifest)))
+        let sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&*manifest)?));
+        Ok(Self { manifest, sha256 })
     }
+
+    /// SHA-256 of the parsed manifest written back as compact JSON. Both constructors give the
+    /// same hash for the same content in the same key order; it is not the file's own SHA-256.
+    pub fn sha256(&self) -> &str { &self.sha256 }
 }
 
 /// One launch's own copy, with its record (and, for FP8, its precision) selected and no card
@@ -101,10 +115,10 @@ pub struct SelectedManifest {
 
 /// Selects `launch`'s programs on a new copy of `raw`; `raw` never changes.
 pub fn launch_manifest(raw: &RawManifest, launch: LaunchPrograms<'_>) -> Result<SelectedManifest, LaunchProgramsError> {
-    let mut manifest = Value::clone(&raw.0);
+    let mut manifest = Value::clone(&raw.manifest);
     select_mla_record_manifest(&mut manifest, launch.family, launch.record)?;
     if launch.record == MlaKvLayout::Fp8 { select_sparse_mla_manifest(&mut manifest, launch.precision); }
-    Ok(SelectedManifest { raw: raw.0.clone(), manifest, family: launch.family.to_owned(),
+    Ok(SelectedManifest { raw: raw.manifest.clone(), manifest, family: launch.family.to_owned(),
         record: launch.record, precision: launch.precision })
 }
 
@@ -143,3 +157,5 @@ impl CardManifest {
 
 #[cfg(test)]
 mod source_check;
+#[cfg(test)]
+mod tests;
