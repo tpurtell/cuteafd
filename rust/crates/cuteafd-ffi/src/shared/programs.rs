@@ -960,7 +960,17 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
     struct RecordMock { _directory: tempfile::TempDir, shared: std::path::PathBuf, manifest: std::path::PathBuf, names: Vec<String> }
 
     impl RecordMock {
-        fn new(entries: &[serde_json::Value]) -> Self {
+        fn new(entries: &[serde_json::Value]) -> Self { Self::build(entries).unwrap() }
+
+        /// Refuses more scalar kinds than the native table can hold, before it creates or compiles anything.
+        fn build(entries: &[serde_json::Value]) -> Result<Self> {
+            let kinds = entries.iter().map(|e| {
+                let kinds: String = e["scalars"].as_array().into_iter().flatten().map(|scalar| match scalar["type"].as_str() {
+                    Some("int32") => 'i', Some("int64") => 'l', Some("float32") => 'f', other => panic!("scalar type {other:?}"),
+                }).collect();
+                ensure!(kinds.len() <= 16, "{} has {} scalar kinds; the native table holds 16", e["name"], kinds.len());
+                Ok(kinds)
+            }).collect::<Result<Vec<_>>>()?;
             let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
             let directory = tempfile::tempdir_in(parent).unwrap();
             let (source, shared) = (directory.path().join("mock.c"), directory.path().join("mock.so"));
@@ -969,26 +979,22 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             assert!(names.iter().all(|name| name.len() < 64));
             let list = names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
             let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
-            let kinds = entries.iter().map(|e| {
-                let kinds: String = e["scalars"].as_array().into_iter().flatten().map(|scalar| match scalar["type"].as_str() {
-                    Some("int32") => 'i', Some("int64") => 'l', Some("float32") => 'f', other => panic!("scalar type {other:?}"),
-                }).collect();
-                format!("\"{kinds}\"")
-            }).collect::<Vec<_>>().join(",");
+            let scalars = kinds.iter().map(|kinds| kinds.len().to_string()).collect::<Vec<_>>().join(",");
+            let kinds = kinds.iter().map(|kinds| format!("\"{kinds}\"")).collect::<Vec<_>>().join(",");
             std::fs::write(&source, format!(r#"
 #include <stdint.h>
 #include <string.h>
 struct Info {{ char name[64]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{list}}};
 static const char *kinds[] = {{{kinds}}};
-static const unsigned pointers[] = {{{pointers}}};
+static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
 static int loaded = -1, launched = -1, fail = 0, sms = 170;
 int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
 int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
 unsigned cuteafd_dsv4_program_count(void) {{ return {count}; }}
 int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
-  memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); strcpy(p->kinds, kinds[i]);
-  p->pointers = pointers[i]; p->scalars = (uint32_t)strlen(kinds[i]); return 0;
+  memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); memcpy(p->kinds, kinds[i], scalars[i]);
+  p->pointers = pointers[i]; p->scalars = scalars[i]; return 0;
 }}
 int cuteafd_dsv4_program_load(unsigned i) {{ loaded = (int)i; return fail; }}
 int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ launched = (int)i; return fail; }}
@@ -1002,7 +1008,7 @@ void mock_sms(int count) {{ sms = count; }}
                 .arg(&source).arg("-o").arg(&shared).output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries})).unwrap()).unwrap();
-            Self { _directory: directory, shared, manifest, names }
+            Ok(Self { _directory: directory, shared, manifest, names })
         }
 
         fn library(&self) -> NativeLibrary {
@@ -1220,8 +1226,10 @@ void mock_sms(int count) {{ sms = count; }}
         out
     }
 
+    /// Every field, by name, so that a new one doesn't compile until it is compared.
     fn sorted(spec: &ProgramSpec) -> (&str, &[String], &[u8], std::collections::BTreeMap<&String, &u64>, u32, &serde_json::Value) {
-        (&spec.name, &spec.pointers, &spec.scalar_kinds, spec.scratch.iter().collect(), spec.capacity_rows, &spec.geometry)
+        let ProgramSpec { name, pointers, scalar_kinds, scratch, capacity_rows, geometry } = spec;
+        (name, pointers, scalar_kinds, scratch.iter().collect(), *capacity_rows, geometry)
     }
 
     fn selected(path: &Path, launch: cuteafd_core::coordinator_programs::launch::LaunchPrograms<'_>)
@@ -1260,16 +1268,23 @@ void mock_sms(int count) {{ sms = count; }}
                                 let new = library.programs().unwrap().for_launch(&selected, plan, keep).unwrap();
                                 let mut state = launch_state(&new);
                                 // The one difference: this constructed route has only its `_bf16` export. The old calls
-                                // drop it, and a launch binds that export, with its own index and both cards' specs.
+                                // drop it. A launch binds exactly what attaching, and then the plan, gave that export.
                                 if (label, family, precision) == ("constructed", "glm5", AttentionPrecision::Bf16) {
                                     let (route, export) = ("glm_sparse_mla_decode_m64", "glm_sparse_mla_decode_m64_bf16");
                                     assert!(!old.contains(route));
                                     let index = entries.iter().position(|e| e["name"] == export).unwrap();
                                     assert_eq!((new.programs[route].0 as usize, new.export_name(route)), (index, Some(export)));
-                                    assert!(new.card_specs[route].iter().all(|spec| spec.name == export));
-                                    let before = state.len();
-                                    state.retain(|line| !line.starts_with("glm_sparse_mla_decode_m64 "));
-                                    assert_eq!(before - state.len(), 2, "its program and its cards' specs");
+                                    let attached = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+                                    // `keep` takes normal names, and the old route kept its export name.
+                                    let attached = match plan.filter(|_| keep(route)) {
+                                        Some(plan) => attached.with_attention_plan(plan, |name| name == export).unwrap(),
+                                        None => attached,
+                                    };
+                                    let expected: Vec<String> = launch_state(&attached).into_iter()
+                                        .filter_map(|line| Some(format!("{route} {}", line.strip_prefix(export)?.strip_prefix(' ')?))).collect();
+                                    let (found, rest): (Vec<_>, Vec<_>) = state.into_iter().partition(|line| line.starts_with("glm_sparse_mla_decode_m64 "));
+                                    assert_eq!((found.len(), &found), (2, &expected), "its program and its cards' specs");
+                                    state = rest;
                                 }
                                 assert!(state == launch_state(&old),
                                     "{label} {family} {precision} {sms} SMs split {split} wide {wide} plan {}", plan.is_some());
@@ -1281,6 +1296,168 @@ void mock_sms(int count) {{ sms = count; }}
                 }
             }
         }
+    }
+
+    /// `found`'s fields that differ from `expected`, with the values found. Each field is named, so that
+    /// a new one doesn't compile until it is compared.
+    fn spec_differences(found: &ProgramSpec, expected: &ProgramSpec) -> Vec<String> {
+        let ProgramSpec { name, pointers, scalar_kinds, scratch, capacity_rows, geometry } = found;
+        let scratch_found: std::collections::BTreeMap<_, _> = scratch.iter().collect();
+        [(*name != expected.name, format!("name {name}")),
+            (*pointers != expected.pointers, format!("pointers {pointers:?}")),
+            (*scalar_kinds != expected.scalar_kinds, format!("scalar kinds {:?}", String::from_utf8_lossy(scalar_kinds))),
+            (*scratch != expected.scratch, format!("scratch {scratch_found:?}")),
+            (*capacity_rows != expected.capacity_rows, format!("capacity {capacity_rows}")),
+            (*geometry != expected.geometry, format!("geometry {geometry}"))]
+            .into_iter().filter_map(|(differs, text)| differs.then_some(text)).collect()
+    }
+
+    /// GLM 5.3's route with only a `_bf16` export, against values written by hand. Every field and card has its
+    /// own value, and none is a default, so a dropped or mixed-up field can't pass. The old calls drop the
+    /// route; everything else must match them. Every case runs before the test fails.
+    #[test]
+    fn a_restored_route_keeps_every_field_of_its_bf16_export() {
+        use cuteafd_core::attention::AttentionPrecision::{Bf16, Fp8};
+        use cuteafd_core::coordinator_programs::{launch::LaunchPrograms, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout;
+        use serde_json::json;
+        const ROUTE: &str = "glm_sparse_mla_decode_m64";
+        const EXPORT: &str = "glm_sparse_mla_decode_m64_bf16";
+        const INDEX: u32 = 3;
+        let other = |name: &str, id: u64, geometry: serde_json::Value| json!({"name": name, "pointers": [{"name": format!("p{id}")}],
+            "scalars": [{"type": "int64"}], "capacity_rows": id, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": id}});
+        let entries = [
+            other("glm_other_m64", 100, json!({"other": true})),
+            other("glm_sparse_mla_decode_m128", 101, json!({"base": true})),
+            other("glm_sparse_mla_decode_m128_bf16", 102, json!({"attention_precision": "bf16"})),
+            json!({"name": EXPORT, "pointers": [{"name": "q"}, {"name": "kv"}, {"name": "out"}],
+                "scalars": [{"type": "int32"}, {"type": "int64"}, {"type": "float32"}], "capacity_rows": 48,
+                "scratch_bytes_at_capacity": {"scratch": 9001, "work": 9002},
+                "geometry": {"attention_precision": "bf16", "place": "raw", "attention_plan_capacity_rows": 64,
+                    "attention_plan_scratch": [{"rows_cap": 8, "scratch": 9011}, {"rows_cap": 64, "scratch": 9012}]},
+                "card_plans": [
+                    {"sm_count": 170, "scratch_bytes_at_capacity": {"scratch": 1701, "work": 1702},
+                        "geometry": {"attention_precision": "bf16", "place": "card 170", "attention_plan_capacity_rows": 64,
+                            "attention_plan_scratch": [{"rows_cap": 8, "scratch": 1711}, {"rows_cap": 64, "scratch": 1712}]}},
+                    {"sm_count": 188, "scratch_bytes_at_capacity": {"scratch": 1881, "work": 1882},
+                        "geometry": {"attention_precision": "bf16", "place": "card 188", "attention_plan_capacity_rows": 64,
+                            "attention_plan_scratch": [{"rows_cap": 8, "scratch": 1891}, {"rows_cap": 64, "scratch": 1892}]}}]}),
+            other("glmf_other_m64", 104, json!({"other": false})),
+        ];
+        // Written out again, not read from the entries above. A plan for 8 rows changes only `scratch`.
+        let expected = |sms: usize, planned: bool| {
+            let (scratch, work, geometry) = match (sms, planned) {
+                (170, false) => (1701, 1702, r#"{"attention_precision":"bf16","place":"card 170","attention_plan_capacity_rows":64,"attention_plan_scratch":[{"rows_cap":8,"scratch":1711},{"rows_cap":64,"scratch":1712}]}"#),
+                (170, true) => (1711, 1702, r#"{"attention_precision":"bf16","place":"card 170","attention_plan_capacity_rows":64,"attention_plan_scratch":[{"rows_cap":8,"scratch":1711},{"rows_cap":64,"scratch":1712}]}"#),
+                (188, false) => (1881, 1882, r#"{"attention_precision":"bf16","place":"card 188","attention_plan_capacity_rows":64,"attention_plan_scratch":[{"rows_cap":8,"scratch":1891},{"rows_cap":64,"scratch":1892}]}"#),
+                (188, true) => (1891, 1882, r#"{"attention_precision":"bf16","place":"card 188","attention_plan_capacity_rows":64,"attention_plan_scratch":[{"rows_cap":8,"scratch":1891},{"rows_cap":64,"scratch":1892}]}"#),
+                other => panic!("no expected value for {other:?}"),
+            };
+            ProgramSpec { name: EXPORT.to_owned(), pointers: vec!["q".to_owned(), "kv".to_owned(), "out".to_owned()],
+                scalar_kinds: vec![b'i', b'l', b'f'], capacity_rows: 48, geometry: serde_json::from_str(geometry).unwrap(),
+                scratch: HashMap::from([("scratch".to_owned(), scratch), ("work".to_owned(), work)]) }
+        };
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let mut failures = Vec::new();
+        // The program under `key` and both cards' specs. The program has the current card's values.
+        let mut check = |case: &str, programs: &Programs<'_>, key: &str, sms: usize, planned: bool| {
+            let mut found = Vec::new();
+            match programs.programs.get(key) {
+                Some((index, spec)) => {
+                    if *index != INDEX { found.push(format!("program: index {index}")); }
+                    found.extend(spec_differences(spec, &expected(sms, planned)).into_iter().map(|text| format!("program: {text}")));
+                }
+                None => found.push("program: missing".to_owned()),
+            }
+            for (at, card) in [170, 188].into_iter().enumerate() {
+                match programs.card_specs.get(key) {
+                    Some(specs) => found.extend(spec_differences(&specs[at], &expected(card, planned)).into_iter()
+                        .map(|text| format!("card {card}: {text}"))),
+                    None => found.push(format!("card {card}: missing")),
+                }
+            }
+            failures.extend(found.into_iter().map(|text| format!("{case}, {text}")));
+        };
+        let mut other_failures = Vec::new();
+        let keep = |name: &str| name.starts_with("glm_");
+        let eight_rows = AttentionReductionPlan::new(64, None, Some(8)).unwrap();
+        for sms in [170, 188] {
+            mock.set(&library, b"mock_sms", sms as i32);
+            let fresh = || library.programs().unwrap();
+            check(&format!("{sms} SMs, just attached"), &fresh().with_manifest(&mock.manifest).unwrap(), EXPORT, sms, false);
+            for precision in [Bf16, Fp8] {
+                let selected = selected(&mock.manifest, LaunchPrograms { family: "glm5", record: MlaKvLayout::Fp8, precision });
+                for plan in [None, Some(eight_rows)] {
+                    let case = format!("{sms} SMs, {precision}, plan {}", plan.is_some());
+                    let old = fresh().with_manifest(&mock.manifest).unwrap().with_sparse_mla_precision(precision, keep).unwrap();
+                    let old = match plan { Some(plan) => old.with_attention_plan(plan, keep).unwrap(), None => old };
+                    let new = fresh().for_launch(&selected, plan, keep).unwrap();
+                    let restored = precision == Bf16;
+                    assert!(!old.contains(ROUTE) && !old.contains(EXPORT) && !new.contains(EXPORT), "{case}");
+                    assert_eq!((new.contains(ROUTE), new.card_specs.contains_key(EXPORT)), (restored, false), "{case}");
+                    if restored {
+                        check(&case, &new, ROUTE, sms, plan.is_some());
+                        let bound = new.bound(ROUTE, &["q", "kv", "out"]).unwrap();
+                        let BoundProgram { _library: own, launch, index, spec } = &bound;
+                        // SAFETY: only the symbol's address is read.
+                        let native_launch = unsafe { *library.lib.get::<LaunchFn>(b"cuteafd_dsv4_program_launch").unwrap() };
+                        assert!(std::ptr::eq(*own, &library) && *launch as usize == native_launch as usize, "{case}");
+                        if *index != INDEX { other_failures.push(format!("{case}, bound: index {index}")); }
+                        other_failures.extend(spec_differences(spec, &expected(sms, plan.is_some())).into_iter()
+                            .map(|text| format!("{case}, bound: {text}")));
+                        let loaded = mock.last(&library, b"mock_loaded");
+                        if loaded != EXPORT { other_failures.push(format!("{case}, loaded: {loaded}")); }
+                    }
+                    // Only that route may differ. Every other program and card spec matches the old calls.
+                    let mut state = launch_state(&new);
+                    if restored { state.retain(|line| !line.starts_with("glm_sparse_mla_decode_m64 ")); }
+                    if state != launch_state(&old) { other_failures.push(format!("{case}, another program differs")); }
+                    // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
+                    let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, capacities, families,
+                        mla_record, precision_selected, fresh, launched } = &new;
+                    assert!(std::ptr::eq(*own, &library) && std::ptr::eq(old.library, &library), "{case}");
+                    assert_eq!((*load as usize, *launch as usize), (old.load as usize, old.launch as usize), "{case}");
+                    assert_eq!((*native_entries, old.native_entries), (5, 5), "{case}");
+                    assert_eq!((capacities, families), (&old.capacities, &old.families), "{case}");
+                    assert_eq!((*mla_record, *precision_selected, *fresh, *launched), (None, true, false, true), "{case}");
+                    assert_eq!((old.mla_record, old.precision_selected, old.fresh, old.launched), (None, true, false, false), "{case}");
+                }
+            }
+        }
+        failures.extend(other_failures);
+        assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// `ProgramInfo` holds 16 scalar kinds, so 16 leave no room for a terminator. The bytes after it
+    /// must not change, and the Rust reader must stop at its end.
+    #[test]
+    fn the_mock_and_the_reader_take_16_scalar_kinds_and_17_are_refused() {
+        use serde_json::json;
+        let entry = |count: usize| {
+            let types = ["int32", "int64", "float32"];
+            let scalars: Vec<_> = (0..count).map(|at| json!({"type": types[at % 3]})).collect();
+            json!({"name": "many_scalars", "pointers": [{"name": "p"}], "capacity_rows": 1, "geometry": {},
+                "scratch_bytes_at_capacity": {}, "scalars": scalars})
+        };
+        const SIXTEEN: &[u8; 16] = b"ilfilfilfilfilfi";
+        let mock = RecordMock::new(&[entry(16)]);
+        let library = mock.library();
+        #[repr(C)]
+        struct Guarded { info: ProgramInfo, after: [u8; 8] }
+        let mut guarded = Guarded { info: ProgramInfo::default(), after: [0xa5; 8] };
+        // SAFETY: the mock writes one `ProgramInfo`. The pointer covers the bytes after it too, so a
+        // terminator written past its end stays inside `guarded`.
+        let status = unsafe { (*library.lib.get::<InfoFn>(b"cuteafd_dsv4_program_info").unwrap())(0, std::ptr::addr_of_mut!(guarded).cast()) };
+        assert_eq!((status, guarded.info.scalars, &guarded.info.scalar_kinds, guarded.after), (0, 16, SIXTEEN, [0xa5; 8]));
+        let programs = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+        assert_eq!(programs.spec("many_scalars").unwrap().scalar_kinds, SIXTEEN);
+
+        let error = match RecordMock::build(&[entry(17)]) {
+            Ok(_) => panic!("17 scalar kinds were accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(error, "\"many_scalars\" has 17 scalar kinds; the native table holds 16");
     }
 
     /// Planning and launches, each against one list written by hand, on a set where some routes have
