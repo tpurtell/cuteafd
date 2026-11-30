@@ -130,6 +130,89 @@ AGENTIC_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# Neutral mount root for host toolchains that live under the hidden $HOME.
+SANDBOX_TOOLS_ROOT = "/opt/sandbox-tools"
+# Base PATH inside every sandbox; home toolchain bin dirs go in front of it.
+SANDBOX_SYSTEM_PATH = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
+# The only $HOME layouts that are self-contained toolchain installs: an nvm node
+# prefix (node, npm and npm globals such as codex/claude) and a rustup toolchain.
+_HOME_TOOLCHAIN_LAYOUTS = ((".nvm", "versions", "node"), (".rustup", "toolchains"))
+
+
+def _home_toolchain_prefix(binary: Path, home: Path) -> Path | None:
+    """The allowed toolchain prefix under `home` that contains `binary`, else None."""
+    try:
+        rel = binary.relative_to(home).parts
+    except ValueError:
+        return None
+    for layout in _HOME_TOOLCHAIN_LAYOUTS:
+        n = len(layout)
+        if len(rel) > n + 1 and rel[:n] == layout:
+            return home.joinpath(*rel[: n + 1])
+    return None
+
+
+def _resolve_host_tool(name: str, host_path: str, home: Path) -> Path | None:
+    """Real path of `name` on the host PATH; a rustup proxy resolves to its active toolchain."""
+    found = shutil.which(name, path=host_path)
+    if not found:
+        return None
+    real = Path(os.path.realpath(found))
+    if real.name == "rustup":
+        # The proxy finds its toolchains under RUSTUP_HOME, which defaults from $HOME;
+        # pin it to the account's real home so a redirected HOME still resolves.
+        env = {**os.environ, "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(home / ".rustup")}
+        try:
+            sysroot = subprocess.run(
+                [found, "--print", "sysroot"], capture_output=True, text=True, timeout=30, check=True, env=env
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        real = Path(os.path.realpath(Path(sysroot) / "bin" / name))
+    return real if real.exists() else None
+
+
+def home_toolchain_binds(
+    tools: tuple[str, ...], *, home: Path, host_path: str | None = None
+) -> tuple[list[str], list[str]]:
+    """Read-only bwrap binds and sandbox PATH entries for host tools installed under $HOME.
+
+    The sandbox never mounts $HOME. For each tool the host would run (resolved on
+    `host_path`, symlinks followed), only its whole toolchain prefix is bound read-only,
+    at /opt/sandbox-tools/<tool>, so the mount path carries no host username and nothing
+    else in $HOME (credentials, ssh keys, caches, other nvm versions) becomes visible.
+    Only the nvm node and rustup toolchain layouts qualify; a tool under any other $HOME
+    path gets no bind and is taken from an already-bound prefix (e.g. the nvm prefix that
+    supplies node) when that prefix has it. Tools outside $HOME (/usr, /home/linuxbrew)
+    are reached through the sandbox's system binds and need nothing here. A global npm
+    config under <prefix>/etc is masked with an empty tmpfs.
+    """
+    host_path = os.environ.get("PATH", "") if host_path is None else host_path
+    home = Path(os.path.realpath(home))
+    mounts: dict[Path, str] = {}
+    for name in tools:
+        real = _resolve_host_tool(name, host_path, home)
+        if real is None:
+            continue
+        prefix = _home_toolchain_prefix(real, home)
+        if prefix is None:
+            try:
+                real.relative_to(home)
+            except ValueError:
+                continue  # outside $HOME: visible through the system binds
+            prefix = next((p for p in mounts if (p / "bin" / name).exists()), None)
+            if prefix is None:
+                continue
+        mounts.setdefault(prefix, f"{SANDBOX_TOOLS_ROOT}/{name}")
+    argv: list[str] = []
+    path_entries: list[str] = []
+    for prefix, dest in mounts.items():
+        argv.extend(["--ro-bind", str(prefix), dest])
+        if (prefix / "etc").is_dir():
+            argv.extend(["--tmpfs", f"{dest}/etc"])
+        path_entries.append(f"{dest}/bin")
+    return argv, path_entries
+
 
 class TokenEstimator:
     """Fast local multi-tokenizer length estimator (never persists token IDs)."""
@@ -185,11 +268,15 @@ class TokenEstimator:
 class WorkspaceSandbox:
     """Strictly contained bwrap sandbox workspace for executing untrusted model tool calls."""
 
+    # Toolchains run_shell offers; any that live under $HOME are bound read-only by prefix.
+    SHELL_TOOLS = ("node", "rustc", "cargo", "go")
+
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.work_dir = self.root / "work"
         self.home_dir = self.root / ".sandbox_home"
         self.tmp_dir = self.root / ".sandbox_tmp"
+        self._tool_binds_cache: tuple[list[str], list[str]] | None = None
         if self.root.exists():
             shutil.rmtree(self.root)
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -232,8 +319,16 @@ class WorkspaceSandbox:
         hostname.write_text("sandbox\n", encoding="utf-8")
         return passwd, group, hostname
 
-    def _clean_env(self) -> dict[str, str]:
-        safe_path = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
+    def _tool_binds(self) -> tuple[list[str], list[str]]:
+        """Home toolchain binds for run_shell (resolved once per sandbox)."""
+        if self._tool_binds_cache is None:
+            self._tool_binds_cache = home_toolchain_binds(
+                self.SHELL_TOOLS, home=Path(pwd.getpwuid(os.getuid()).pw_dir)
+            )
+        return self._tool_binds_cache
+
+    def _clean_env(self, tool_path: list[str] | None = None) -> dict[str, str]:
+        safe_path = ":".join([*(tool_path or []), SANDBOX_SYSTEM_PATH])
         return {
             "PATH": safe_path,
             "HOME": "/sandbox/.sandbox_home",
@@ -289,6 +384,8 @@ class WorkspaceSandbox:
         )
         if Path("/home/linuxbrew/.linuxbrew").is_dir():
             argv.extend(["--ro-bind", "/home/linuxbrew/.linuxbrew", "/home/linuxbrew/.linuxbrew"])
+        tool_binds, tool_path = self._tool_binds()
+        argv.extend(tool_binds)
         argv.extend(
             [
                 "--tmpfs", "/tmp",
@@ -298,7 +395,7 @@ class WorkspaceSandbox:
                 "--chdir", "/sandbox/work",
             ]
         )
-        for k, v in self._clean_env().items():
+        for k, v in self._clean_env(tool_path).items():
             argv.extend(["--setenv", k, v])
         argv.extend(["--", *inner_cmd])
         return argv
@@ -1194,18 +1291,16 @@ def build_cli_bwrap_argv(
     if cli_kind == "codex":
         argv.extend(["--bind", str(cred_dir), "/sandbox_cred/codex"])
         cli_env["CODEX_HOME"] = "/sandbox_cred/codex"
-        cli_env["PATH"] = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
     elif cli_kind == "claude":
-        nvm_dir = real_home / ".nvm"
-        if nvm_dir.is_dir():
-            argv.extend(["--ro-bind", str(nvm_dir), "/opt/nvm"])
         argv.extend(["--bind", str(cred_dir), "/sandbox_cred/claude"])
         cli_env["CLAUDE_CONFIG_DIR"] = "/sandbox_cred/claude"
-        cands = sorted((nvm_dir / "versions/node").glob("*/bin/claude")) if nvm_dir.is_dir() else []
-        node_ver = cands[-1].parent.parent.name if cands else "v24.18.0"
-        cli_env["PATH"] = f"/opt/nvm/versions/node/{node_ver}/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
     else:
         raise ValueError(f"Unknown cli_kind: {cli_kind}")
+    # The CLI and the node that runs it, as the host resolves them (nvm prefix under $HOME
+    # bound read-only by itself, or the system/linuxbrew install already bound above).
+    tool_binds, tool_path = home_toolchain_binds(("node", cli_kind), home=real_home)
+    argv.extend(tool_binds)
+    cli_env["PATH"] = ":".join([*tool_path, SANDBOX_SYSTEM_PATH])
 
     for k, v in cli_env.items():
         argv.extend(["--setenv", k, v])

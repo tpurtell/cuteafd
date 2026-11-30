@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import sys
 
@@ -27,6 +28,7 @@ from scripts.corpus.long_context_harness import (
     check_trace_quality,
     cut_at_message_boundary,
     ephemeral_cli_cred_dir,
+    home_toolchain_binds,
 )
 from scripts.corpus.long_context_specs import (
     CASES,
@@ -403,3 +405,90 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
             assert vproc.returncode == 0, f"{cli_kind} --version inside bwrap failed: {vproc.stderr}"
         # After context exit, ephemeral credential directory must be completely deleted
         assert not cred_dir.exists()
+
+
+def _fake_nvm_home(root: Path) -> tuple[Path, Path, Path]:
+    """A home with an nvm node prefix (node + an npm-global codex), shims in ~/.local/bin,
+    a global npmrc, secrets beside it, and a CLI installed outside any toolchain layout."""
+    home = root / "home" / "someone"
+    prefix = home / ".nvm/versions/node/v99.0.0"
+    (prefix / "bin").mkdir(parents=True)
+    node = prefix / "bin/node"
+    node.write_text("#!/bin/sh\necho fake-node\n")
+    node.chmod(0o755)
+    codex_js = prefix / "lib/node_modules/@openai/codex/bin/codex.js"
+    codex_js.parent.mkdir(parents=True)
+    codex_js.write_text("#!/bin/sh\necho fake-codex 1.0\n")
+    codex_js.chmod(0o755)
+    (prefix / "bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
+    (prefix / "etc").mkdir()
+    (prefix / "etc/npmrc").write_text("//registry.npmjs.org/:_authToken=npm_secret\n")
+    shims = home / ".local/bin"
+    shims.mkdir(parents=True)
+    for tool in ("node", "codex"):
+        (shims / tool).symlink_to(prefix / "bin" / tool)
+    for secret in (".ssh/id_ed25519", ".codex/auth.json", ".config/cuteafd/secrets/openrouter-key"):
+        (home / secret).parent.mkdir(parents=True, exist_ok=True)
+        (home / secret).write_text("secret\n")
+    stray = home / ".local/share/stray/bin/stray"
+    stray.parent.mkdir(parents=True)
+    stray.write_text("#!/bin/sh\necho stray\n")
+    stray.chmod(0o755)
+    (shims / "stray").symlink_to(stray)
+    return home, prefix, shims
+
+
+def test_home_toolchain_binds_expose_only_the_nvm_prefix(tmp_path):
+    home, prefix, shims = _fake_nvm_home(tmp_path)
+    system = tmp_path / "usr/bin"
+    system.mkdir(parents=True)
+    (system / "go").write_text("#!/bin/sh\n")
+    (system / "go").chmod(0o755)
+    host_path = f"{shims}:{system}"
+
+    argv, path = home_toolchain_binds(("node", "codex", "go", "stray", "missing"), home=home, host_path=host_path)
+
+    # node and codex share one prefix, bound once, read-only, at a neutral path; the global
+    # npmrc is masked; go (outside $HOME) and stray (no toolchain layout) get nothing.
+    assert argv == [
+        "--ro-bind", str(prefix), "/opt/sandbox-tools/node",
+        "--tmpfs", "/opt/sandbox-tools/node/etc",
+    ]
+    assert path == ["/opt/sandbox-tools/node/bin"]
+    assert "someone" not in " ".join(argv[2::3] + path)
+
+
+def test_home_toolchain_binds_take_a_cli_from_the_bound_prefix(tmp_path):
+    home, prefix, shims = _fake_nvm_home(tmp_path)
+    # A codex earlier on PATH from an unrecognised $HOME layout (e.g. ~/.bun) is not bound;
+    # the nvm prefix that supplies node has its own codex, so that one serves.
+    bun = home / ".bun/bin"
+    bun.mkdir(parents=True)
+    (bun / "codex").write_text("#!/bin/sh\n")
+    (bun / "codex").chmod(0o755)
+    argv, path = home_toolchain_binds(("node", "codex"), home=home, host_path=f"{bun}:{shims}")
+    assert argv[:3] == ["--ro-bind", str(prefix), "/opt/sandbox-tools/node"]
+    assert path == ["/opt/sandbox-tools/node/bin"]
+    assert str(bun) not in argv
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bubblewrap")
+def test_cli_bwrap_runs_home_nvm_codex_with_home_hidden(tmp_path, monkeypatch):
+    home, prefix, shims = _fake_nvm_home(tmp_path)
+    monkeypatch.setenv("PATH", f"{shims}:/usr/bin:/bin")
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    cred_dir = sb.root / "cred"
+    cred_dir.mkdir()
+    probe = (
+        f"test ! -e {home} && test ! -e {tmp_path / 'home'} && "
+        "test ! -e /opt/sandbox-tools/node/etc/npmrc && "
+        "test ! -w /opt/sandbox-tools/node/bin && "
+        "command -v codex && codex"
+    )
+    cmd = build_cli_bwrap_argv(
+        sandbox_root=sb.root, cred_dir=cred_dir, cli_kind="codex",
+        inner_cmd=["/bin/sh", "-c", probe], host_home=home,
+    )
+    proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["/opt/sandbox-tools/node/bin/codex", "fake-codex", "1.0"]
