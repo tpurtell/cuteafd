@@ -5,7 +5,7 @@ use crate::shared::decode_graph::sites::{Scope, Table};
 
 // (site, scope, capture and host-issue-order evidence).
 pub(super) const SITES: &Table = &[
-    ("step5.section", Scope::Local, "execution.rs:1343 Shared section per rank; TP2 push_to/wait at :1398,:1402 and replicate_result :1631 are issued outside capture; csa.rs:852 and swa.rs:838 enqueue on the owner stream only"),
+    ("step5.section", Scope::Local, "execution.rs: rank-local Projection (optionally prefixed by deferred previous routed Finish + copy), Attention (optionally suffixed by Whole-layer copy + Dense/Frontend/Shared), HeadSplit Dense, and HeadSplit Frontend (including TP2 onboarded copy + frontend + shared) on each rank stream; step.stage KV writes, head_partials, Spark exchange send/land/reduce + RDMA-shadow shared_on, hop finish_on, TP2 pair push_to/wait, and replicate_result stay outside capture"),
 ];
 
 pub(super) fn spans(name: &str, declared: bool) -> bool {

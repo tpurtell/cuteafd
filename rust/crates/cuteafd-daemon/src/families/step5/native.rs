@@ -62,6 +62,12 @@ impl<'a> NativeLinear<'a> {
         match self {Self::Trellis {weights,projection}=>ProjectionScratchLayout::new_with_fused(weights.shape[1],weights.shape[0],rows,projection.program.has_fused()),
             Self::Fp8 {..}=>Ok(ProjectionScratchLayout {rows,extents:BTreeMap::from([("fp8",256)])})}
     }
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        match self {
+            Self::Trellis { projection, .. } => projection.program.decode_route_thresholds(max_rows),
+            Self::Fp8 { .. } => Vec::new(),
+        }
+    }
 }
 
 /// A layer's native operands by checkpoint `.weight` name.
@@ -200,6 +206,16 @@ impl<'a> NativeAttention<'a> {
             match &mut merged { Some(layout) => layout.merge(&next)?, None => merged = Some(next) }
         }
         merged.context("native attention scratch")
+    }
+
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        let mut edges = Vec::new();
+        for linear in self.qkv.iter().flatten().chain(self.o.iter()) {
+            edges.extend(linear.decode_route_thresholds(max_rows));
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
     }
 }
 

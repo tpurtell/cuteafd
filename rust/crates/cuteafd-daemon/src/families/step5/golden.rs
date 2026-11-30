@@ -1205,9 +1205,14 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
         (MAX_ROWS, ExpertV2SourceKind::MtpVerify, Cycle::Verify)] {
         let mut outputs: Vec<Vec<f32>> = Vec::new();
         let mut captured = Vec::new();
-        // First-touch eagerly initializes modules/workspaces before the capture
-        // arm. It is compared too, but never counted as evidence of graph replay.
-        for arm in ["eager", "first_touch", "capture", "replay"] {
+        let already_warmed = execution.graph_regime_warmed(rows);
+        let arms: &[&str] = if already_warmed {
+            &["eager", "capture", "replay"]
+        } else {
+            // Cold row regime warms modules/workspaces eagerly before capture.
+            &["eager", "first_touch", "capture", "replay"]
+        };
+        for &arm in arms {
             for cache in caches { cache.borrow_mut().restore(0, 0, PROMPT as u64)?; }
             upload(&tokens[PROMPT..PROMPT + rows])?;
             let before = execution.retained_graph_rows(rows)?.into_iter()
@@ -1233,7 +1238,10 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
             for ((id, retained), (old_id, old_retained, old)) in after.iter().zip(before) {
                 ensure!(*id == old_id, "Step-5 graph oracle rank order changed");
                 let now = counters(*id, cycle)?;
-                if arm == "capture" {
+                if arm == "first_touch" {
+                    ensure!(*retained == old_retained && now.captures == old.captures,
+                        "Step-5 graph oracle cold first_touch must warm eagerly without capturing on rank {id}, rows={rows}");
+                } else if arm == "capture" {
                     ensure!(*retained > 0 && *retained > old_retained && now.captures > old.captures,
                         "Step-5 graph oracle did not retain native graphs on rank {id}, rows={rows}");
                     captured.push((*id, *retained));
@@ -1244,7 +1252,7 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
                 }
             }
         }
-        println!("Step-5 graph oracle: rows={rows} cycle={cycle:?} ranks={captured:?}; eager/first-touch/capture/replay every logit float-bit identical");
+        println!("Step-5 graph oracle: rows={rows} cycle={cycle:?} warmed={already_warmed} ranks={captured:?}; every logit float-bit identical");
     }
     Ok(())
 }

@@ -142,6 +142,17 @@ impl<'a> DenseTrellis<'a> {
 
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
 
+    /// Sorted unique row edges below `max_rows` where compiled decode kernels
+    /// switch internal variants. Empty when a fused program covers `1..=max_rows`
+    /// with no internal thresholds.
+    pub fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        thresholds_from_specs(
+            self.fused.as_ref().map(|f| (f.program.spec(), f.max_rows)),
+            self.core.spec(),
+            max_rows,
+        )
+    }
+
     fn can_fused_local(&self, rows: usize) -> bool {
         self.fused.as_ref().is_some_and(|f| !f.raw_f32 && rows <= f.max_rows)
     }
@@ -262,6 +273,28 @@ impl<'a> DenseTrellis<'a> {
         if rows == 0 || rows > self.geometry.rows { return Err(DenseTrellisError::Invalid("live rows")); }
         Ok(())
     }
+}
+
+fn thresholds_from_specs(fused: Option<(&ProgramSpec, usize)>, core: &ProgramSpec, max_rows: usize) -> Vec<usize> {
+    let parse = |spec: &ProgramSpec| -> Vec<usize> {
+        spec.geometry.get("decode_route_thresholds")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok())).collect())
+            .unwrap_or_default()
+    };
+    let mut edges = Vec::new();
+    if let Some((fused_spec, fused_max)) = fused {
+        edges.extend(parse(fused_spec).into_iter().filter(|&e| e < max_rows && e <= fused_max));
+        if fused_max < max_rows {
+            edges.push(fused_max);
+            edges.extend(parse(core).into_iter().filter(|&e| e > fused_max && e < max_rows));
+        }
+    } else {
+        edges.extend(parse(core).into_iter().filter(|&e| e < max_rows));
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges
 }
 
 fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook: &str,
@@ -469,6 +502,18 @@ mod tests {
         validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", w).unwrap();
         s[2].geometry["output_dtype"] = json!("bf16");
         assert!(validate_manifest([&s[0], &s[1], &s[2]], g, "mcg", w).is_err());
+    }
+
+    #[test]
+    fn decode_route_thresholds_respect_fused_coverage_and_unfused_edges() {
+        let mut s = specs(geometry());
+        s[1].geometry["decode_route_thresholds"] = json!([8, 16, 32, 48]);
+        assert_eq!(thresholds_from_specs(None, &s[1], 64), vec![8, 16, 32, 48]);
+        assert_eq!(thresholds_from_specs(None, &s[1], 32), vec![8, 16]);
+        let mut fused = s[1].clone();
+        fused.geometry["decode_route_thresholds"] = json!([]);
+        assert_eq!(thresholds_from_specs(Some((&fused, 129)), &s[1], 64), Vec::<usize>::new());
+        assert_eq!(thresholds_from_specs(Some((&fused, 24)), &s[1], 64), vec![24, 32, 48]);
     }
     #[test]
     fn fused_k8_manifest_and_policy_validation_cover_local_f32_and_raw_side2() {
@@ -734,6 +779,9 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
+    pub fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        self.native.decode_route_thresholds(max_rows)
+    }
     /// Emit only F32 core values. K-split callers must reduce these values before egress.
     pub fn core(&self, rows: usize, b: DenseTrellisBuffers, stream: *mut c_void) -> Result<()> {
         self.native.rows(rows)?;

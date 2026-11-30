@@ -3,7 +3,7 @@ use super::{scratch::Arena, cache::CacheRank, csa::CsaLayer, ffn::{DenseFfn, Den
     rope::TargetTables, routed::{RoutedFfn, RoutedPlan}, swa::SwaLayer,
     transaction::{Staging, Step}};
 use crate::shared::{experts::{rtx::pair::{self, SubmissionScope}, staging::RouteStaging},
-    memory::{device::{Allocation, Device, DeviceOwner}, Tag},
+    memory::{device::{Allocation, Device, DeviceOwner, Stream}, Tag},
     peer_split::{PeerExchange, RankDevice, attention::{self, AttentionStateOwners,
         HeadKernels, HeadMerge, HeadPrecision, HeadProjection, HeadSequence,
         LaneOrder, LayerKernels, LayerProtocol, PipelineKernels}, hop::{HopLink, HopTicket}, TerminalState}, spark_intake::SparkLink};
@@ -101,6 +101,19 @@ impl<'a> Layer<'a> {
     }
     fn ffn_input(&self) -> CuteafdDeviceBuffer {
         match &self.ffn { Ffn::Dense(l) => l.input(), Ffn::Routed(l) => l.input() }
+    }
+    fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        let mut edges = match &self.attention {
+            Attention::Sliding(l) => l.decode_route_thresholds(max_rows),
+            Attention::Sparse(l) => l.decode_route_thresholds(max_rows),
+        };
+        match &self.ffn {
+            Ffn::Dense(l) => edges.extend(l.decode_route_thresholds(max_rows)),
+            Ffn::Routed(l) => edges.extend(l.decode_route_thresholds(max_rows)),
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
     }
 }
 
@@ -830,7 +843,10 @@ impl<'e, 'a> MainExecution<'e, 'a> {
                 step.compose(0, input, |_, _| Ok(()))?;
                 attention::replicate_terminal(self.exchange.peer()?, input.buffer, self.layer(1, 0)?.input(), step.rows() * H * 4)?;
                 let mut binding = Bindings { execution: self, step, scope,
-                    current: vec![None, Some(self.layer(1, 0)?.input())], input: input.buffer,
+                    current: vec![None, Some(self.layer(1, 0)?.input())],
+                    pending_finish: vec![None; self.ownership.ranks()],
+                    ffn_prefused: vec![None; self.ownership.ranks()],
+                    input: input.buffer,
                     kind: ExpertV2SourceKind::Benchmark, layer: 0, diagnostic: Some(directory), units: false, lane: 0 };
                 binding.heads(0)?;
                 binding.ffn(0, None)?;
@@ -948,7 +964,15 @@ impl<'e, 'a> Execution<'e, 'a> {
             let ranks = self.main.graphs.len();
             for rank in 0..ranks {
                 let device = self.main.device(rank)?;
-                self.main.graphs[rank].attach(device.library, device.id, rank, ranks, layout, self.main.rows)?;
+                let mut thresholds = Vec::new();
+                if let Some(layers) = self.main.native.ranks.get(rank) {
+                    for layer in layers.iter().flatten() {
+                        thresholds.extend(layer.decode_route_thresholds(self.main.rows));
+                    }
+                }
+                thresholds.sort_unstable();
+                thresholds.dedup();
+                self.main.graphs[rank].attach(device.library, device.id, rank, ranks, layout, self.main.rows, &thresholds)?;
             }
         }
         if enabled {
@@ -957,6 +981,10 @@ impl<'e, 'a> Execution<'e, 'a> {
         }
         self.main.graph_enabled.set(enabled);
         Ok(())
+    }
+
+    pub(super) fn graph_regime_warmed(&self, rows: usize) -> bool {
+        !self.main.graphs.is_empty() && self.main.graphs.iter().all(|bank| bank.regime_warmed(rows))
     }
 
     /// Diagnostic-only inventory, inspected after all rank streams have completed.
@@ -1092,10 +1120,15 @@ impl<'e, 'a> Execution<'e, 'a> {
             self.begin_graph_cycle()?;
             step.compose(main.ownership.execution().spec().entry_gpu as usize, input, |_, _| Ok(()))?;
             let mut binding = Bindings { execution: main, step, scope, current: vec![None; main.ownership.ranks()],
+                pending_finish: vec![None; main.ownership.ranks()],
+                ffn_prefused: vec![None; main.ownership.ranks()],
                 input: input.buffer, kind, layer: 0, diagnostic: None, units: false, lane: 0 };
             let rows = binding.step.rows();
             attention::layer_pipeline_with(scope, main.ownership.execution(), &main.exchange,
                 LaneOrder::Independent, &[rows], std::slice::from_mut(&mut binding))?;
+            ensure!(binding.pending_finish.iter().all(Option::is_none)
+                && binding.ffn_prefused.iter().all(Option::is_none),
+                "Step-5 pipeline ended with unconsumed deferred graph sections");
             let head = main.ownership.execution().spec().head_gpu as usize;
             let output = binding.current[head].context("Step-5 pipeline omitted terminal head output")?;
             ensure!(output.device_id == main.device(head)?.id, "Step-5 terminal output rank mismatch");
@@ -1143,6 +1176,8 @@ impl<'e, 'a> Execution<'e, 'a> {
             // Routed waves build, post and land on the main link's exchange
             // worker while this thread queues GPU work.
             let binding = Bindings { execution: main, step, scope, current: vec![None; main.ownership.ranks()],
+                pending_finish: vec![None; main.ownership.ranks()],
+                ffn_prefused: vec![None; main.ownership.ranks()],
                 input: input.buffer, kind, layer: 0, diagnostic: None, units: true, lane: 0 };
             let mut hooks = UnitHooks { binding, span: input.buffer,
                 current: units.iter().map(|_| vec![None; main.ownership.ranks()]).collect(),
@@ -1309,9 +1344,75 @@ fn request_identity(ordinal: u64) -> Result<u64> {
     ordinal.checked_add(1).context("Step-5 request namespace exhausted")
 }
 
+/// Returns true when rank `rank`'s routed FFN finish at `layer` can fuse into
+/// the start of `layer + 1`'s `Projection` section without crossing a hop or
+/// rank handoff.
+fn plan_fuses_finish(plan: &cuteafd_loader::placement::LayerExecutionPlan,
+    layers: usize, rank: usize, layer: usize) -> Result<bool> {
+    let next = layer + 1;
+    if next >= layers { return Ok(false); }
+    let runs_next = match plan.mode(next)? {
+        LayerMode::HeadSplit => true,
+        LayerMode::Whole { gpu, .. } => usize::from(gpu) == rank,
+        LayerMode::ContextSplit => false,
+    };
+    if !runs_next { return Ok(false); }
+    let has_hop = plan.hops().iter().any(|hop| {
+        hop.at == HopPoint::BeforeLayer(next)
+            && (usize::from(hop.from) == rank || usize::from(hop.to) == rank)
+    });
+    Ok(!has_hop)
+}
+
+fn copy_post_to_ffn<'a>(local: &Layer<'a>, rows: usize, stream: &Stream<'a>) -> Result<()> {
+    let dst = local.ffn_input();
+    let src = local.post();
+    ensure!(dst.device_id == stream.device.id && src.device_id == dst.device_id
+        && !src.ptr.is_null() && !dst.ptr.is_null()
+        && src.bytes >= rows * H * 4 && dst.bytes >= rows * H * 4,
+        "Step-5 FFN residual copy live rank extent");
+    if src.ptr == dst.ptr { return Ok(()); }
+    stream.device.run(|| {
+        // SAFETY: `local.post()` and `local.ffn_input()` are persistent same-device planes owned by `execution`.
+        unsafe {
+            crate::shared::memory::device::copy_device_ordered(
+                stream.device.library, dst, src, rows * H * 4, stream.raw,
+            )
+        }
+    })
+}
+
+fn enqueue_ffn_prelude<'e, 'a>(execution: &MainExecution<'e, 'a>, rank: usize, layer: usize,
+    rows: usize, stream: &Stream<'a>) -> Result<()> {
+    let local = execution.layer(rank, layer)?;
+    copy_post_to_ffn(local, rows, stream)?;
+    match &local.ffn {
+        Ffn::Dense(ffn) => ffn.enqueue_on(rows, stream),
+        Ffn::Routed(ffn) => {
+            let tp2 = execution.tp2.is_some() && execution.ownership.onboarded(layer);
+            let dispatch = execution.ownership.layer(layer, rank)?.routed_wave;
+            let onboarded = execution.ownership.onboarded(layer);
+            if tp2 || (dispatch && onboarded) {
+                ffn.frontend_on(rows, stream)?;
+                ffn.shared_on(rows, stream)
+            } else if dispatch {
+                ffn.frontend_on(rows, stream)
+            } else {
+                ffn.normalize_on(rows, stream)
+            }
+        }
+    }
+}
+
 struct Bindings<'s, 'b, 'e, 'a, 'g, E: CopyEngine> {
     execution: &'s MainExecution<'e, 'a>, step: &'b mut Step<'s, 'a, E>,
     scope: &'g SubmissionScope<'g>, current: Vec<Option<CuteafdDeviceBuffer>>,
+    /// Per rank: preceding routed layer whose `finish_on` + residual copy is
+    /// deferred to fuse into the next layer's `Section::Projection`.
+    pending_finish: Vec<Option<usize>>,
+    /// Per rank: whole-owned layer whose `copy + Dense/Frontend[+Shared]` was
+    /// already fused into `Section::Attention`.
+    ffn_prefused: Vec<Option<usize>>,
     input: CuteafdDeviceBuffer, kind: ExpertV2SourceKind, layer: usize,
     diagnostic: Option<&'s std::path::Path>,
     /// Prefill units: residuals and hop landings are slot-owned per unit.
@@ -1320,11 +1421,18 @@ struct Bindings<'s, 'b, 'e, 'a, 'g, E: CopyEngine> {
     /// TP2 route slots and exchange planes.
     lane: usize,
 }
-impl<'s, E: CopyEngine> Bindings<'s, '_, '_, '_, '_, E> {
+impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
     fn graphing(&self) -> bool {
         self.execution.graph_enabled.get() && !self.units && self.diagnostic.is_none()
             && !self.execution.poison_scratch.get()
             && matches!(self.kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify)
+    }
+    fn can_defer_finish(&self) -> bool {
+        self.graphing() && self.execution.diagnostic_outputs.borrow().is_empty()
+    }
+    fn next_layer_fuses_finish(&self, rank: usize, layer: usize) -> Result<bool> {
+        if !self.can_defer_finish() { return Ok(false); }
+        plan_fuses_finish(self.execution.ownership.execution(), self.execution.inventory.len(), rank, layer)
     }
     /// Rows of the selected unit: every hook runs these, never the span.
     fn rows(&self) -> usize { self.step.unit_rows().len() }
@@ -1394,14 +1502,24 @@ impl<'s, E: CopyEngine> Bindings<'s, '_, '_, '_, '_, E> {
         // Router, shared expert and wire rows on each rank that holds the FFN.
         for &rank in &routers {
             let local = execution.layer(rank, layer)?;
-            self.copy(rank, local.ffn_input(), local.post())?;
             let Ffn::Routed(ffn) = &local.ffn else { anyhow::bail!("Step-5 TP2 layer without a routed FFN"); };
-            self.step.compose(rank, ffn, |ffn, meta| ffn.frontend_on(meta.rows, meta.stream))?;
-            self.step.compose(rank, ffn, |ffn, meta| {
-                            if graphing { execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                                section: super::graphs::Section::Shared }, meta.stream, || ffn.shared_on(meta.rows, meta.stream)) }
-                            else { ffn.shared_on(meta.rows, meta.stream) }
-                        })?;
+            if self.ffn_prefused[rank].take() != Some(layer) {
+                if graphing {
+                    self.step.compose(rank, ffn, |ffn, meta| {
+                        execution.graphs[rank].run(super::graphs::Key {
+                            layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
+                        }, meta.stream, || {
+                            copy_post_to_ffn(local, meta.rows, meta.stream)?;
+                            ffn.frontend_on(meta.rows, meta.stream)?;
+                            ffn.shared_on(meta.rows, meta.stream)
+                        })
+                    })?;
+                } else {
+                    self.copy(rank, local.ffn_input(), local.post())?;
+                    self.step.compose(rank, ffn, |ffn, meta| ffn.frontend_on(meta.rows, meta.stream))?;
+                    self.step.compose(rank, ffn, |ffn, meta| ffn.shared_on(meta.rows, meta.stream))?;
+                }
+            }
             self.current[rank] = Some(local.output());
         }
         let slot = if source.is_some() { 5 } else { 4 };
@@ -1485,20 +1603,71 @@ impl<'s, E: CopyEngine> Bindings<'s, '_, '_, '_, '_, E> {
             unsafe { crate::shared::memory::device::copy_device_ordered(meta.stream.device.library, destination, source, meta.rows * H * 4, meta.stream.raw) }
         }))
     }
-    fn attention(&mut self, rank: usize, layer: usize) -> Result<()> {
-        let owner = self.execution.layer(rank, layer)?;
+    fn attention_with_post(&mut self, rank: usize, layer: usize, fuse_ffn: bool) -> Result<()> {
+        let execution = self.execution;
+        let owner = execution.layer(rank, layer)?;
         let source = self.current[rank].unwrap_or(self.input);
-        self.copy(rank, owner.input(), source)?;
-        if self.execution.poison_scratch.get() {
-            self.execution.stages[rank].stream.drain()?;
-            self.execution.native.arenas[rank].poison_after(self.rows() * H * 4)?;
-        }
-        if self.graphing() {
-            match &owner.attention {
-                Attention::Sliding(owner) => owner.enqueue_attention_graphed(self.step, rank, &self.execution.graphs[rank]),
-                Attention::Sparse(owner) => owner.enqueue_attention_graphed(self.step, rank, &self.execution.graphs[rank]),
+        let prev_finish = self.pending_finish[rank].take();
+        if let Some(prev_layer) = prev_finish {
+            let prev_local = execution.layer(rank, prev_layer)?;
+            ensure!(source.ptr == prev_local.output().ptr,
+                "Step-5 deferred finish source differs from previous layer output on rank {rank} layer {layer}");
+            if source.ptr != owner.input().ptr {
+                ensure!(owner.input().device_id == execution.device(rank)?.id
+                    && source.device_id == owner.input().device_id
+                    && !source.ptr.is_null() && !owner.input().ptr.is_null()
+                    && source.bytes >= self.rows() * H * 4 && owner.input().bytes >= self.rows() * H * 4,
+                    "Step-5 deferred residual copy live rank extent");
             }
         } else {
+            self.copy(rank, owner.input(), source)?;
+        }
+        if execution.poison_scratch.get() {
+            execution.stages[rank].stream.drain()?;
+            execution.native.arenas[rank].poison_after(self.rows() * H * 4)?;
+        }
+        if self.graphing() {
+            let pre_project = |rows: usize, stream: &Stream<'a>| -> Result<()> {
+                let Some(prev_layer) = prev_finish else { return Ok(()); };
+                let prev_local = execution.layer(rank, prev_layer)?;
+                let Ffn::Routed(prev_ffn) = &prev_local.ffn else {
+                    anyhow::bail!("Step-5 deferred finish requires routed FFN on rank {rank} layer {prev_layer}");
+                };
+                prev_ffn.finish_on(rows, stream)?;
+                let src = prev_local.output();
+                let dst = owner.input();
+                if src.ptr != dst.ptr {
+                    stream.device.run(|| {
+                        // SAFETY: both internal layer planes belong to `execution` and survive stream drainage.
+                        unsafe {
+                            crate::shared::memory::device::copy_device_ordered(
+                                stream.device.library, dst, src, rows * H * 4, stream.raw,
+                            )
+                        }
+                    })?;
+                }
+                Ok(())
+            };
+            let post_attention = |rows: usize, stream: &Stream<'a>| -> Result<()> {
+                if fuse_ffn {
+                    enqueue_ffn_prelude(execution, rank, layer, rows, stream)?;
+                }
+                Ok(())
+            };
+            let batched = match &owner.attention {
+                Attention::Sliding(owner) => owner.enqueue_attention_graphed(
+                    self.step, rank, &execution.graphs[rank], prev_finish.is_some(), pre_project, post_attention)?,
+                Attention::Sparse(owner) => owner.enqueue_attention_graphed(
+                    self.step, rank, &execution.graphs[rank], prev_finish.is_some(), pre_project, post_attention)?,
+            };
+            if fuse_ffn && batched {
+                ensure!(self.ffn_prefused[rank].is_none(),
+                    "Step-5 previous prefused FFN unconsumed on rank {rank} layer {layer}");
+                self.ffn_prefused[rank] = Some(layer);
+            }
+            Ok(())
+        } else {
+            ensure!(prev_finish.is_none(), "Step-5 deferred finish requires active decode graphs");
             match &owner.attention {
                 Attention::Sliding(owner) => owner.enqueue_attention_step(self.step, rank),
                 Attention::Sparse(owner) => owner.enqueue_attention_step(self.step, rank),
@@ -1508,6 +1677,8 @@ impl<'s, E: CopyEngine> Bindings<'s, '_, '_, '_, '_, E> {
 }
 impl<E: CopyEngine> LayerKernels for Bindings<'_, '_, '_, '_, '_, E> {
     fn pack(&mut self, hop: Hop) -> Result<*const c_void> {
+        ensure!(self.pending_finish[hop.from as usize].is_none(),
+            "Step-5 deferred finish unconsumed before hop pack from rank {}", hop.from);
         Ok(self.current[hop.from as usize].unwrap_or(self.input).ptr.cast_const())
     }
     fn entry_destination(&mut self, rank: usize) -> Result<*mut c_void> {
@@ -1524,14 +1695,16 @@ impl<E: CopyEngine> LayerKernels for Bindings<'_, '_, '_, '_, '_, E> {
     fn adopt(&mut self, hop: Hop, residual: *mut c_void) -> Result<()> {
         ensure!(matches!(hop.at, HopPoint::Entry | HopPoint::BeforeLayer(_) | HopPoint::Exit),
             "Step-5 whole native FFN never broadcasts after attention");
+        ensure!(self.pending_finish[hop.to as usize].is_none(),
+            "Step-5 deferred finish unconsumed before hop adopt on rank {}", hop.to);
         self.current[hop.to as usize] = Some(CuteafdDeviceBuffer { ptr: residual,
             bytes: self.rows() * H * 4, device_id: self.execution.device(hop.to as usize)?.id, flags: 0 });
         Ok(())
     }
     fn heads(&mut self, layer: usize) -> Result<()> {
         self.layer = layer;
-        self.attention(0, layer)?;
-        self.attention(1, layer)?;
+        self.attention_with_post(0, layer, false)?;
+        self.attention_with_post(1, layer, false)?;
         if let Some(directory) = self.diagnostic {
             // Capture before merge reuses the normalized input plane.
             for rank in 0..2 {
@@ -1553,7 +1726,12 @@ impl<E: CopyEngine> LayerKernels for Bindings<'_, '_, '_, '_, '_, E> {
     }
     fn owned(&mut self, layer: usize, rank: usize) -> Result<()> {
         self.layer = layer;
-        self.attention(rank, layer)
+        let fuse_ffn = self.graphing() && matches!(
+            self.execution.ownership.execution().mode(layer)?,
+            LayerMode::Whole { gpu, ffn: cuteafd_loader::placement::FfnMode::Owner } if usize::from(gpu) == rank
+        );
+        if fuse_ffn { self.select_ffn(layer)?; }
+        self.attention_with_post(rank, layer, fuse_ffn)
     }
     fn ffn(&mut self, layer: usize, owner: Option<usize>) -> Result<()> {
         let ticket = self.begin_ffn(layer, owner)?;
@@ -1578,35 +1756,66 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
         for rank in 0..execution.ownership.ranks() {
             if owner.is_some_and(|owner| owner != rank) { continue; }
             let local = execution.layer(rank, layer)?;
-            self.copy(rank, local.ffn_input(), local.post())?;
+            let prefused = self.ffn_prefused[rank].take() == Some(layer);
             match &local.ffn {
                 Ffn::Dense(ffn) => {
-                    let graphing = self.graphing();
-                    self.step.compose(rank, ffn, |ffn, meta| {
-                        if graphing { execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                            section: super::graphs::Section::Dense }, meta.stream, || ffn.enqueue_on(meta.rows, meta.stream)) }
-                        else { ffn.enqueue_on(meta.rows, meta.stream) }
-                    })?;
+                    if !prefused {
+                        let graphing = self.graphing();
+                        if graphing {
+                            self.step.compose(rank, ffn, |ffn, meta| {
+                                execution.graphs[rank].run(super::graphs::Key {
+                                    layer, rows: meta.rows, section: super::graphs::Section::Dense, prev_finish: false,
+                                }, meta.stream, || {
+                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
+                                    ffn.enqueue_on(meta.rows, meta.stream)
+                                })
+                            })?;
+                        } else {
+                            self.copy(rank, local.ffn_input(), local.post())?;
+                            self.step.compose(rank, ffn, |ffn, meta| ffn.enqueue_on(meta.rows, meta.stream))?;
+                        }
+                    }
                 },
                 Ffn::Routed(ffn) => {
                     let dispatch = execution.ownership.layer(layer, rank)?.routed_wave;
+                    let onboarded = execution.ownership.onboarded(layer);
                     let graphing = self.graphing();
-                    self.step.compose(rank, ffn, |ffn, meta| {
-                        if dispatch && graphing {
-                            execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                                section: super::graphs::Section::Frontend }, meta.stream, || ffn.frontend_on(meta.rows, meta.stream))
-                        } else if dispatch { ffn.frontend_on(meta.rows, meta.stream) }
-                        else { ffn.normalize_on(meta.rows, meta.stream) }
-                    })?;
-                    if dispatch && execution.ownership.onboarded(layer) {
+                    if !prefused {
+                        if dispatch && onboarded && graphing {
+                            self.step.compose(rank, ffn, |ffn, meta| {
+                                execution.graphs[rank].run(super::graphs::Key {
+                                    layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
+                                }, meta.stream, || {
+                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
+                                    ffn.frontend_on(meta.rows, meta.stream)?;
+                                    ffn.shared_on(meta.rows, meta.stream)
+                                })
+                            })?;
+                        } else if dispatch && graphing {
+                            self.step.compose(rank, ffn, |ffn, meta| {
+                                execution.graphs[rank].run(super::graphs::Key {
+                                    layer, rows: meta.rows, section: super::graphs::Section::Frontend, prev_finish: false,
+                                }, meta.stream, || {
+                                    copy_post_to_ffn(local, meta.rows, meta.stream)?;
+                                    ffn.frontend_on(meta.rows, meta.stream)
+                                })
+                            })?;
+                        } else if dispatch && onboarded {
+                            self.copy(rank, local.ffn_input(), local.post())?;
+                            self.step.compose(rank, ffn, |ffn, meta| ffn.frontend_on(meta.rows, meta.stream))?;
+                            self.step.compose(rank, ffn, |ffn, meta| ffn.shared_on(meta.rows, meta.stream))?;
+                        } else if dispatch {
+                            self.copy(rank, local.ffn_input(), local.post())?;
+                            self.step.compose(rank, ffn, |ffn, meta| ffn.frontend_on(meta.rows, meta.stream))?;
+                        } else {
+                            self.copy(rank, local.ffn_input(), local.post())?;
+                            self.step.compose(rank, ffn, |ffn, meta| ffn.normalize_on(meta.rows, meta.stream))?;
+                        }
+                    }
+                    if dispatch && onboarded {
                         // Onboarded: the entry GPU's EXL3 experts replace the Spark wave.
                         ensure!(wave.is_none(), "Step-5 duplicate routed dispatch");
                         let experts = execution.native.onboarded.as_ref().context("Step-5 onboarded experts not loaded")?;
-                        self.step.compose(rank, ffn, |ffn, meta| {
-                            if graphing { execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                                section: super::graphs::Section::Shared }, meta.stream, || ffn.shared_on(meta.rows, meta.stream)) }
-                            else { ffn.shared_on(meta.rows, meta.stream) }
-                        })?;
                         self.step.compose(rank, ffn, |ffn, meta| ffn.onboard_on(experts, meta.rows, meta.stream))?;
                         wave = Some(rank);
                     } else if dispatch {
@@ -1635,20 +1844,13 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
                                     dtype, descriptors, routes, wire))) }
                         }))?;
                         drop(transport);
-                        // The shared expert runs while the worker sends and the Sparks compute.
-                        self.step.compose(rank, ffn, |ffn, meta| {
-                            if graphing { execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                                section: super::graphs::Section::Shared }, meta.stream, || ffn.shared_on(meta.rows, meta.stream)) }
-                            else { ffn.shared_on(meta.rows, meta.stream) }
-                        })?;
+                        // The shared expert runs eagerly in the Spark RDMA round-trip shadow.
+                        self.step.compose(rank, ffn, |ffn, meta| ffn.shared_on(meta.rows, meta.stream))?;
                         execution.pending_wave.borrow_mut().push_back(ticket);
                         wave = Some(rank);
                     } else {
-                        self.step.compose(rank, ffn, |ffn, meta| {
-                            if graphing { execution.graphs[rank].run(super::graphs::Key { layer, rows: meta.rows,
-                                section: super::graphs::Section::Shared }, meta.stream, || ffn.shared_on(meta.rows, meta.stream)) }
-                            else { ffn.shared_on(meta.rows, meta.stream) }
-                        })?;
+                        // Receiving rank runs shared expert eagerly in the Spark RDMA shadow.
+                        self.step.compose(rank, ffn, |ffn, meta| ffn.shared_on(meta.rows, meta.stream))?;
                     }
                 }
             }
@@ -1697,12 +1899,14 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
         for at in 0..execution.ownership.ranks() {
             if !split && at != rank { continue; }
             let Ffn::Routed(ffn) = &execution.layer(at, layer)?.ffn else { anyhow::bail!("Step-5 native routed join missing"); };
-            let graphing = self.graphing();
-            self.step.compose(at, ffn, |ffn, meta| {
-                if graphing { execution.graphs[at].run(super::graphs::Key { layer, rows: meta.rows,
-                    section: super::graphs::Section::Finish }, meta.stream, || ffn.finish_on(meta.rows, meta.stream)) }
-                else { ffn.finish_on(meta.rows, meta.stream) }
-            })?;
+            if self.next_layer_fuses_finish(at, layer)? {
+                ensure!(self.pending_finish[at].is_none(),
+                    "Step-5 previous deferred finish unconsumed on rank {at} layer {layer}");
+                self.pending_finish[at] = Some(layer);
+            } else {
+                // Hop boundaries and non-graphed passes run the 4-op join eagerly (no standalone Finish graph).
+                self.step.compose(at, ffn, |ffn, meta| ffn.finish_on(meta.rows, meta.stream))?;
+            }
         }
         self.retain_diagnostic_output(layer)
     }
@@ -2772,5 +2976,71 @@ mod decode_extent_tests {
                 assert_eq!(PackedRoutes::with_input_bytes(rows, 8, kind.input_row_bytes(H)), routes.bytes + input);
             }
         }
+    }
+
+    #[test]
+    fn finish_fusion_and_coalesced_section_budget_match_1x_and_2x_step5_plans() -> Result<()> {
+        use cuteafd_loader::placement::*;
+        let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: (H * 4) as u64,
+            rows: 64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
+        let build_plan = |modes: Vec<LayerMode>| -> Result<LayerExecutionPlan> {
+            let placement = Placement {
+                pool_tokens: 0, pool_limits: PoolLimits(vec![]),
+                attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![], peer_row_bytes: 0,
+                onboard_layers: 0, max_pool_tokens_no_onboard: None,
+                layers: modes.iter().map(|&mode| LayerAssignment { mode, experts: ExpertHome::Spark }).collect(),
+                movables: vec![], expert_ranges: vec![],
+                residual: residual_homes(&modes, &spec)?,
+                hops: plan_hops(&modes, &spec)?,
+                tp2: None, items: vec![],
+            };
+            Ok(LayerExecutionPlan::new(&placement, spec)?)
+        };
+
+        // 1x RTX: zero hops, every routed layer 3..90 fuses Finish into next Projection.
+        let one = build_plan(vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; 92])?;
+        let mut fused_1x = 0usize;
+        for layer in 3..91 {
+            if plan_fuses_finish(&one, 92, 0, layer)? { fused_1x += 1; }
+        }
+        assert_eq!(fused_1x, 88, "1x RTX must fuse all 88 routed Finish sections into next Projection");
+        assert!(!plan_fuses_finish(&one, 92, 0, 91)?, "terminal layer has no successor");
+
+        // 2x RTX: SWA layers HeadSplit, CSA layers (l % 4 == 3) alternating Whole on GPU 0 / GPU 1.
+        let mut csa_ordinal = 0usize;
+        let two_modes: Vec<LayerMode> = (0..92).map(|layer| {
+            if layer % 4 == 3 {
+                let gpu = (csa_ordinal % 2) as u8;
+                csa_ordinal += 1;
+                LayerMode::Whole { gpu, ffn: FfnMode::Owner }
+            } else {
+                LayerMode::HeadSplit
+            }
+        }).collect();
+        let two = build_plan(two_modes)?;
+        let mut fused_2x = [0usize; 2];
+        let mut unfused_2x = [0usize; 2];
+        for layer in 3..91 {
+            let mode = two.mode(layer)?;
+            for rank in 0..2 {
+                let runs = matches!(mode, LayerMode::HeadSplit)
+                    || matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(gpu) == rank);
+                if !runs { continue; }
+                if plan_fuses_finish(&two, 92, rank, layer)? {
+                    fused_2x[rank] += 1;
+                    assert!(!two.hops().iter().any(|h| h.at == HopPoint::BeforeLayer(layer + 1)
+                        && (usize::from(h.from) == rank || usize::from(h.to) == rank)));
+                } else {
+                    unfused_2x[rank] += 1;
+                }
+            }
+        }
+        // 55 SWA->SWA + SWA->owned-CSA transitions fuse per rank; 22 CSA handoffs stay non-deferred.
+        assert_eq!(fused_2x, [55, 55], "2x fused={fused_2x:?}, unfused={unfused_2x:?}");
+        assert_eq!(unfused_2x, [22, 22]);
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!prod.contains("Section::Shared"));
+        assert!(!prod.contains("Section::Finish"));
+        Ok(())
     }
 }

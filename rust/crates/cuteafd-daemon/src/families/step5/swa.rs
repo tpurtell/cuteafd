@@ -830,27 +830,38 @@ impl<'a> SwaLayer<'a> {
         })
     }
 
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        self.immutable.native.as_ref().map_or_else(Vec::new, |native| native.decode_route_thresholds(max_rows))
+    }
+
     pub(super) fn enqueue_attention_graphed<'e, E: cuteafd_hostcache::copy::CopyEngine>(
         &'e self, step: &mut Step<'e, 'a, E>, rank: usize, graphs: &super::graphs::Graphs<'a>,
-    ) -> Result<()> {
+        prev_finish: bool,
+        pre_project: impl Fn(usize, &Stream<'a>) -> Result<()>,
+        post_attention: impl Fn(usize, &Stream<'a>) -> Result<()>,
+    ) -> Result<bool> {
         use super::graphs::{Key, Section};
         ensure!(self.ffn.is_none(), "shared SWA owns its FFN separately");
         step.project(rank, self.immutable.layer, self, |layer, input| {
             layer.check_input(&input)?;
-            graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection },
-                input.stream, || layer.project_on(input.rows, input.positions, input.stream))
+            graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection, prev_finish },
+                input.stream, || {
+                    pre_project(input.rows, input.stream)?;
+                    layer.project_on(input.rows, input.positions, input.stream)
+                })
         })?;
         step.stage(rank, self.immutable.layer, &self.planes[KPAGES], &self.planes[VPAGES], None)?;
         let batched = step.attend_batched(rank, self.immutable.layer, self, |layer, read| {
             let rows = read.inputs.rows;
             let stream = read.inputs.stream;
-            graphs.run(Key { layer: self.immutable.layer, rows, section: Section::Attention }, stream, || {
+            graphs.run(Key { layer: self.immutable.layer, rows, section: Section::Attention, prev_finish: false }, stream, || {
                 layer.read_attention_on(read.clone())?;
-                layer.finish_on(rows, stream)
+                layer.finish_on(rows, stream)?;
+                post_attention(rows, stream)
             })
         })?;
         ensure!(batched, "Step-5 SWA graph path requires a whole decode wave");
-        Ok(())
+        Ok(batched)
     }
 
     fn check_input(&self, input: &StepInputs<'_, 'a>) -> Result<()> {

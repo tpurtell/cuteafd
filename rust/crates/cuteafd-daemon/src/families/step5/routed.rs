@@ -347,6 +347,17 @@ impl<'a> RoutedFfn<'a> {
         cuteafd_loader::plan::families::step5::native::plane_bytes(&self.admission.planes).expect("admitted planes")
     }
 
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        let Some((native, _)) = &self.immutable.native else { return Vec::new(); };
+        let mut edges = Vec::new();
+        for linear in native {
+            edges.extend(linear.decode_route_thresholds(max_rows));
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
     pub(super) fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         prefix: &str) -> Result<()> {
         let weights = &self.immutable;

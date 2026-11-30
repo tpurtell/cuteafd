@@ -842,25 +842,41 @@ impl<'a> CsaLayer<'a> {
         step.attend(rank, self.immutable.layer, self, |layer, read| layer.read_attention_on(read))
     }
 
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        self.immutable.native.as_ref().map_or_else(Vec::new, |native| native.decode_route_thresholds(max_rows))
+    }
+
     pub(super) fn enqueue_attention_graphed<'e, E: cuteafd_hostcache::copy::CopyEngine>(
         &'e self, step: &mut Step<'e, 'a, E>, rank: usize, graphs: &super::graphs::Graphs<'a>,
-    ) -> Result<()> {
+        prev_finish: bool,
+        pre_project: impl Fn(usize, &Stream<'a>) -> Result<()>,
+        post_attention: impl Fn(usize, &Stream<'a>) -> Result<()>,
+    ) -> Result<bool> {
         use super::graphs::{Key, Section};
         ensure!(self.ffn.is_none(), "shared CSA owns its FFN separately");
         step.project(rank, self.immutable.layer, self, |layer, input| {
             layer.check_input(&input)?;
-            graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection },
-                input.stream, || layer.project_on(input.rows, input.positions, input.stream))
+            graphs.run(Key { layer: self.immutable.layer, rows: input.rows, section: Section::Projection, prev_finish },
+                input.stream, || {
+                    pre_project(input.rows, input.stream)?;
+                    layer.project_on(input.rows, input.positions, input.stream)
+                })
         })?;
         step.stage(rank, self.immutable.layer, &self.planes[KEY], &self.planes[VALUE],
             Some((&self.planes[IK], &self.planes[IZ])))?;
-        if !step.attend_batched(rank, self.immutable.layer, self, |layer, read| {
-            graphs.run(Key { layer: self.immutable.layer, rows: read.inputs.rows, section: Section::Attention },
-                read.inputs.stream, || layer.read_attention_on(read.clone()))
-        })? {
+        let batched = step.attend_batched(rank, self.immutable.layer, self, |layer, read| {
+            let rows = read.inputs.rows;
+            let stream = read.inputs.stream;
+            graphs.run(Key { layer: self.immutable.layer, rows, section: Section::Attention, prev_finish: false },
+                stream, || {
+                    layer.read_attention_on(read.clone())?;
+                    post_attention(rows, stream)
+                })
+        })?;
+        if !batched {
             step.attend(rank, self.immutable.layer, self, |layer, read| layer.read_attention_on(read))?;
         }
-        Ok(())
+        Ok(batched)
     }
 
     fn check_input(&self, input: &StepInputs<'_, 'a>) -> Result<()> {
