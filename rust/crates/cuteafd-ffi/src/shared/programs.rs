@@ -220,8 +220,10 @@ pub struct Programs<'a> {
     mla_record: Option<cuteafd_core::MlaKvLayout>,
     /// Set by [`Programs::with_sparse_mla_precision`], which must come after the record.
     precision_selected: bool,
-    /// Straight from the native table: no manifest attached and nothing selected. It is the only
-    /// state [`Programs::for_launch`] accepts, since attaching a manifest already chooses cards.
+    /// No manifest has been attached and nothing has been selected. It is the only state
+    /// [`Programs::for_launch`] accepts, since attaching a manifest already chooses cards. It does not
+    /// prove that no kernel was loaded: [`Programs::load_all`], [`Programs::load_matching`] and
+    /// resolving a program take `&self` and leave it unchanged.
     fresh: bool,
 }
 
@@ -364,16 +366,18 @@ impl<'a> Programs<'a> {
         Ok(self)
     }
 
-    /// Sets a newly loaded set up for the launch that planning selected, on the current device's
-    /// card: attaches the raw manifest `selected` came from (never read again), then selects the
-    /// same record, precision (FP8 only), and `attention`'s scratch if the family has a plan.
+    /// Sets up a set with no manifest attached and nothing selected for the launch that planning
+    /// selected, on the current device's card: attaches the raw manifest `selected` came from (never
+    /// read again), then selects the same record, precision (FP8 only), and `attention`'s scratch if
+    /// the family has a plan.
     ///
     /// Core checked the raw geometry and every card's when it made `selected`, before any card was
     /// chosen; the record selection here checks them again. Each card keeps its own plan.
     ///
     /// A set with a manifest attached or anything selected is refused before anything changes; a
-    /// later error drops the set. `keep` chooses programs by normal name for precision and the
-    /// attention plan.
+    /// later error drops the set. This does not check whether kernels were already loaded: the caller
+    /// must load them only after this, and must prove that order. `keep` chooses programs by normal
+    /// name for precision and the attention plan.
     pub fn for_launch(self, selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest,
         attention: Option<cuteafd_core::coordinator_programs::AttentionReductionPlan>, keep: impl Fn(&str) -> bool)
         -> Result<Self> {
