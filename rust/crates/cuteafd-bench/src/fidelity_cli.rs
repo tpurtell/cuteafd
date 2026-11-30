@@ -2061,6 +2061,22 @@ mod tests {
         }
     }
 
+    /// CONSTRUCTED TEST DATA: this sealed dataset loads from the cache (the fixture checks that), so only
+    /// the pinned-publication check can refuse it.
+    #[test]
+    fn paired_evidence_refuses_an_unpinned_dataset_that_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, sha256, _, _) = build_sealed_cache_fixture(dir.path());
+        let run = synthetic_full_run("decode-shaped", &sha256, Vec::new());
+        match crate::fidelity_evidence::load_sealed(&run, Some(cache.as_path())) {
+            Ok(_) => panic!("unpinned dataset was accepted"),
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(message.contains("not a pinned publication"), "unpinned dataset: wrong message: {message}");
+            }
+        }
+    }
+
     #[test]
     fn paired_evidence_arguments_are_fixed() {
         let base = ["fidelity", "paired-evidence", "a", "b", "--out", "o"];

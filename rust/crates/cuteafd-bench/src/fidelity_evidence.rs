@@ -596,14 +596,24 @@ mod tests {
             manifest_sha256: String::new(), manifest_pinned_in_code: false, rows: 0 };
         report(&loaded("candidate", a), &loaded("baseline", b), compare_pair(a, b)?, source)
     }
-    fn error<T>(result: Result<T>) -> String {
-        format!("{:#}", result.err().expect("must be refused"))
+    const ARMS: [&str; 2] = ["candidate", "baseline"];
+    /// The error of `case`. If that case gets through, the panic names it.
+    fn error<T>(case: &str, result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("{case}: must be refused"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+    /// A wrong error names its case too.
+    fn says(case: &str, message: &str, wanted: &str) {
+        assert!(message.contains(wanted), "{case}: wrong message: {message}");
     }
     /// Apply `edit` to the candidate, then to the baseline, and return both errors.
-    fn each_arm(edit: impl Fn(&mut Run)) -> [String; 2] {
+    fn each_arm(case: &str, edit: impl Fn(&mut Run)) -> [String; 2] {
         let mut bad = run();
         edit(&mut bad);
-        [error(evidence(&bad, &run())), error(evidence(&run(), &bad))]
+        [error(&format!("{case}, bad candidate"), evidence(&bad, &run())),
+            error(&format!("{case}, bad baseline"), evidence(&run(), &bad))]
     }
 
     #[test]
@@ -618,8 +628,8 @@ mod tests {
             assert_eq!(e.generated_nll.nll_within_limit, within, "{candidate:e}");
             // A passing comparison never hides an NLL failure.
             assert_eq!(e.outcome, Outcome::ComparisonPassed);
-            assert_eq!(e.report_checks_met, within);
-            assert_eq!(e.headline.starts_with("CHECKS NOT MET: generated-row NLL is over"), !within);
+            assert_eq!(e.report_checks_met, within, "{candidate:e}");
+            assert_eq!(e.headline.starts_with("CHECKS NOT MET: generated-row NLL is over"), !within, "{candidate:e}");
             let over = format!("generated-row NLL difference {candidate} is over its limit 0.005");
             assert_eq!(e.outcome_reasons, if within { vec![] } else { vec![over] });
         }
@@ -654,15 +664,16 @@ mod tests {
     fn exact_sum_rounds_once_in_any_order() {
         let cases: [(&[f64], f64); 4] = [(&[1e16, 1.0, -1e16], 1.0), (&[0.1; 10], 1.0),
             (&[1e16, 1.0, 1e-16], 10000000000000002.0), (&[], 0.0)];
-        for (values, sum) in cases {
-            assert_eq!(exact_sum(values.iter().copied()), Some(sum));
-            assert_eq!(exact_sum(values.iter().rev().copied()), Some(sum));
+        for (i, (values, sum)) in cases.into_iter().enumerate() {
+            assert_eq!(exact_sum(values.iter().copied()), Some(sum), "sum case {i}");
+            assert_eq!(exact_sum(values.iter().rev().copied()), Some(sum), "sum case {i}, reversed");
         }
         assert_eq!(exact_sum([f64::MAX, f64::MAX]), None);
         assert_eq!(exact_sum([f64::NAN]), None);
         let (mut a, b) = (run(), run());
         gen_rows(&mut a).for_each(|p| p.nll = f64::MAX);
-        assert!(error(evidence(&a, &b)).contains("overflows"));
+        let case = "gen nll f64::MAX, bad candidate";
+        says(case, &error(case, evidence(&a, &b)), "overflows");
     }
 
     #[test]
@@ -675,20 +686,25 @@ mod tests {
                 row.nll = nll;
                 let key = format!("{:?}", (&row.window, row.position));
                 assert!(row.finite && bad.score.non_finite == 0);
-                let direct = error(lowest_nll("arm", &bad.score.records));
-                assert!(direct.contains("non-finite nll") && direct.contains(&key), "{direct}");
+                let case = format!("{role} nll {nll}");
+                let direct = error(&format!("{case}, lowest_nll"), lowest_nll("arm", &bad.score.records));
+                for wanted in ["non-finite nll", key.as_str()] { says(&format!("{case}, lowest_nll"), &direct, wanted); }
                 // The existing pairing check refuses them too.
-                for message in [error(evidence(&bad, &run())), error(evidence(&run(), &bad))] {
-                    assert!(message.contains("nonfinite position"), "{message}");
+                let messages = [error(&format!("{case}, bad candidate"), evidence(&bad, &run())),
+                    error(&format!("{case}, bad baseline"), evidence(&run(), &bad))];
+                for (arm, message) in ARMS.iter().zip(&messages) {
+                    says(&format!("{case}, bad {arm}"), message, "nonfinite position");
                 }
                 // serde_json saves them as null, and no command loads that back.
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("run.json");
                 std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
-                assert!(error(load(&path, "decode")).contains("invalid type: null, expected f64"));
+                let saved = format!("{case}, saved file");
+                says(&saved, &error(&saved, load(&path, "decode")), "invalid type: null, expected f64");
                 let text = serde_json::to_string(&run()).unwrap().replacen("\"nll\":0.5", "\"nll\":1e999", 1);
                 std::fs::write(&path, text).unwrap();
-                assert!(error(load(&path, "decode")).contains("number out of range"));
+                let saved = format!("{case}, 1e999 in the file");
+                says(&saved, &error(&saved, load(&path, "decode")), "number out of range");
             }
         }
     }
@@ -697,12 +713,14 @@ mod tests {
     fn negative_nll_is_refused_but_negative_zero_is_kept() {
         for role in ["gen", "ctx"] {
             for nll in [-f64::from_bits(1), -1e-10, -0.5] {
-                for (arm, message) in ["candidate", "baseline"].iter().zip(each_arm(|r| {
+                let case = format!("{role} nll {nll:e}");
+                for (arm, message) in ARMS.iter().zip(each_arm(&case, |r| {
                     r.score.records.iter_mut().find(|p| p.role == role && p.window == "a01").unwrap().nll = nll;
                 })) {
                     let position = if role == "ctx" { 1 } else { 5 };
-                    assert!(message.contains(&format!("{arm}: row (\"a01\", {position}) has negative nll")), "{message}");
-                    assert!(message.contains("never rounding"), "{message}");
+                    for wanted in [format!("{arm}: row (\"a01\", {position}) has negative nll").as_str(), "never rounding"] {
+                        says(&format!("{case}, bad {arm}"), &message, wanted);
+                    }
                 }
             }
         }
@@ -734,15 +752,65 @@ mod tests {
             ("row metadata differ", |r| r.score.records[0].ref_nll = 4.0),
         ];
         for (i, (wanted, edit)) in cases.into_iter().enumerate() {
-            for message in each_arm(edit) { assert!(message.contains(wanted), "case {i}: {message}"); }
+            let case = format!("rows case {i}");
+            for (arm, message) in ARMS.iter().zip(each_arm(&case, edit)) {
+                says(&format!("{case}, bad {arm}"), &message, wanted);
+            }
         }
         let mut none = run();
         none.score = Fidelity::from_records(none.score.records.into_iter().filter(|p| p.role == "ctx").collect());
-        assert!(error(evidence(&none, &none)).contains("no assistant-generated positions"));
+        let case = "rows, no generated rows";
+        says(case, &error(case, evidence(&none, &none)), "no assistant-generated positions");
         // The NLL itself also refuses rows that aren't compare_paired's.
         let mut other = compare_pair(&run(), &run()).unwrap();
         other.positions += 1;
-        assert!(error(generated_nll(&run(), &run(), &other)).contains("differ from the rows compare_paired used"));
+        let case = "rows, one more position than compare_paired";
+        says(case, &error(case, generated_nll(&run(), &run(), &other)), "differ from the rows compare_paired used");
+    }
+
+    /// Each case changes one field of one block A ctx row. `evidence` starts after the source check, which
+    /// also compares every field here except `confident`. Nothing after it refuses these changes except
+    /// compare_paired's metadata check. Role isn't here, because the generated-row count check also refuses it.
+    #[test]
+    fn each_row_metadata_field_except_role_must_match() {
+        let cases: [(&str, fn(&mut Position)); 5] = [
+            ("block", |p| p.block = "D".into()), ("bucket", |p| p.bucket = "2-8K".into()),
+            ("reference_argmax", |p| p.reference_argmax = 2), ("ref_nll", |p| p.ref_nll = 4.0),
+            ("confident", |p| p.confident = false)];
+        let mut accepted = [Vec::new(), Vec::new()];
+        for (field, edit) in cases {
+            let mut bad = run();
+            let row = &mut bad.score.records[0];
+            assert_eq!((row.role.as_str(), row.block.as_str()), ("ctx", "A"));
+            edit(row);
+            for (arm, (a, b)) in [(&bad, &run()), (&run(), &bad)].into_iter().enumerate() {
+                match evidence(a, b) {
+                    // Only a field that meets every check has got through by name alone.
+                    Ok(e) if e.report_checks_met => accepted[arm].push(field.to_owned()),
+                    Ok(e) => accepted[arm].push(format!("{field} [{:?}]", e.outcome)),
+                    Err(e) => says(&format!("metadata {field}, bad {}", ARMS[arm]), &format!("{e:#}"), "row metadata differ"),
+                }
+            }
+        }
+        assert!(accepted.iter().all(Vec::is_empty), "bad candidate accepted: {}; bad baseline accepted: {}",
+            accepted[0].join(", "), accepted[1].join(", "));
+    }
+
+    /// This tests only `compare_pair`. In the full report, `lowest_nll` also refuses this row.
+    #[test]
+    fn the_pairing_check_refuses_an_infinite_nll() {
+        let mut bad = run();
+        let row = &mut bad.score.records[0];
+        assert_eq!((row.role.as_str(), row.block.as_str()), ("ctx", "A"));
+        row.nll = f64::INFINITY;
+        let mut accepted = Vec::new();
+        for (arm, a, b) in [("bad candidate", &bad, &run()), ("bad baseline", &run(), &bad)] {
+            match compare_pair(a, b) {
+                Ok(_) => accepted.push(arm),
+                Err(e) => says(&format!("pairing nll inf, {arm}"), &format!("{e:#}"), "nonfinite position"),
+            }
+        }
+        assert!(accepted.is_empty(), "pairing accepted nll inf: {}", accepted.join(", "));
     }
 
     #[test]
@@ -753,8 +821,11 @@ mod tests {
             ("different tiers", |r| r.path_shape = "prefill-shaped".into()),
             ("different tiers", |r| r.kl_kind = "full-vocabulary".into()),
         ];
-        for (wanted, edit) in cases {
-            for message in each_arm(edit) { assert!(message.contains(wanted), "{message}"); }
+        for (i, (wanted, edit)) in cases.into_iter().enumerate() {
+            let case = format!("pair case {i}");
+            for (arm, message) in ARMS.iter().zip(each_arm(&case, edit)) {
+                says(&format!("{case}, bad {arm}"), &message, wanted);
+            }
         }
         // kv-format is a precision setting, so the existing pairing rules let it differ.
         let mut a = run();
@@ -795,24 +866,27 @@ mod tests {
             let mut bad = run();
             edit(&mut bad);
             // Both arms missing one window, or both local, still don't match the dataset.
-            for (a, b, arm) in [(&bad, &run(), "candidate"), (&run(), &bad, "baseline"), (&bad, &bad, "candidate")] {
-                let message = error(check_source(a, b, &sealed));
-                assert!(message.contains(wanted) && message.contains(arm), "case {i}: {message}");
+            for (a, b, arm, which) in [(&bad, &run(), "candidate", "bad candidate"),
+                (&run(), &bad, "baseline", "bad baseline"), (&bad, &bad, "candidate", "both bad")] {
+                let case = format!("source case {i}, {which}");
+                let message = error(&case, check_source(a, b, &sealed));
+                for text in [wanted, arm] { says(&case, &message, text); }
             }
         }
         for tier in ["quick", "standard"] {
             let mut r = run();
             r.tier = tier.into();
-            assert!(error(check_source(&r, &r, &sealed)).contains(&format!("not {tier}")));
+            let case = format!("source tier {tier}");
+            says(&case, &error(&case, check_source(&r, &r, &sealed)), &format!("not {tier}"));
         }
         let mut local = run();
         local.dataset = None;
-        assert!(error(load_sealed(&local, None)).contains("not an official dataset run"));
+        says("local run", &error("local run", load_sealed(&local, None)), "not an official dataset run");
         let mut unpinned = run();
         unpinned.dataset.as_mut().unwrap()["revision"] = json!("f".repeat(40));
-        assert!(error(load_sealed(&unpinned, None)).contains("not a pinned publication"));
+        says("unpinned revision", &error("unpinned revision", load_sealed(&unpinned, None)), "not a pinned publication");
         let empty = tempfile::tempdir().unwrap();
-        assert!(error(load_sealed(&run(), Some(empty.path()))).contains("is not in"));
+        says("empty cache", &error("empty cache", load_sealed(&run(), Some(empty.path()))), "is not in");
     }
 
     #[test]
@@ -1037,13 +1111,13 @@ mod tests {
             |r| gen_rows(r).next().unwrap().agree = false, |r| gen_rows(r).for_each(|p| p.kl = 0.03),
             |r| gen_rows(r).for_each(|p| p.kl = 0.1), |r| gen_rows(r).for_each(|p| p.top3_contained = false)];
         let mut passed = 0;
-        for edit in edits {
+        for (i, edit) in edits.into_iter().enumerate() {
             let mut a = run();
             edit(&mut a);
             let c = compare_pair(&a, &run()).unwrap();
             // Written out again on purpose: it fails if the shared rule changes.
             assert_eq!(c.pass, c.windows >= 2 && c.absolute_pass && c.tripwires.is_empty()
-                && c.top1_upper95 < c.top1_margin && c.kl_upper95 < c.kl_margin);
+                && c.top1_upper95 < c.top1_margin && c.kl_upper95 < c.kl_margin, "rule case {i}");
             passed += usize::from(c.pass);
         }
         assert_eq!(passed, 1);
