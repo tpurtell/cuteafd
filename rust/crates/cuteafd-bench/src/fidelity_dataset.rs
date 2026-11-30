@@ -226,6 +226,105 @@ pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Re
     Ok(halves[usize::from(path == "prefill")].iter().map(|w| (*w).clone()).collect())
 }
 
+#[derive(Debug, Clone)]
+pub struct DerivedStandardSplit {
+    pub decode_ids: Vec<String>,
+    pub prefill_ids: Vec<String>,
+    pub balance: Value,
+}
+
+/// Validate that a full run's scored records satisfy the complete Standard-v2 layout,
+/// 512-row-per-window coverage, sealed 64-window floor, generated-row minimum, and bucket balance.
+pub fn validate_full_records_for_standard(records: &[crate::reference::Position]) -> Result<DerivedStandardSplit> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let split = split();
+    ensure!(!records.is_empty(), "full run has no scored records");
+
+    // Preserve first-seen window order while enforcing per-window block/bucket consistency and unique positions.
+    let mut window_order: Vec<String> = Vec::new();
+    let mut windows: BTreeMap<String, (String, String, BTreeSet<usize>, usize, usize)> = BTreeMap::new();
+    for p in records {
+        ensure!(matches!(p.role.as_str(), "gen" | "ctx"), "invalid role {} in window {}", p.role, p.window);
+        let entry = windows.entry(p.window.clone()).or_insert_with(|| {
+            window_order.push(p.window.clone());
+            (p.block.clone(), p.bucket.clone(), BTreeSet::new(), 0, 0)
+        });
+        ensure!(entry.0 == p.block, "window {} has inconsistent block ({} vs {})", p.window, entry.0, p.block);
+        ensure!(entry.1 == p.bucket, "window {} has inconsistent bucket ({} vs {})", p.window, entry.1, p.bucket);
+        ensure!(entry.2.insert(p.position), "duplicate position {} in window {}", p.position, p.window);
+        if p.role == "gen" { entry.3 += 1; } else { entry.4 += 1; }
+    }
+
+    // Every sealed window of the base 64-window split must be present (catches dropped blocks/windows).
+    let present: BTreeSet<&str> = windows.keys().map(String::as_str).collect();
+    for required in split.decode.iter().chain(&split.prefill) {
+        ensure!(present.contains(required.as_str()),
+            "full run is missing required sealed window {required}");
+    }
+
+    // Exact same block-count / prefix / anchor continuity check as `standard_layout`.
+    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, (block, _, positions, _, _)) in &windows {
+        ensure!(positions.len() == 512,
+            "window {id} has {} scored positions, expected 512", positions.len());
+        *block_counts.entry(block.clone()).or_insert(0) += 1;
+    }
+    let mut expected: BTreeSet<String> = BTreeSet::new();
+    for (block, count) in &block_counts {
+        let prefix = &split.blocks.iter().find(|(b, _)| b == block)
+            .with_context(|| format!("block {block} outside the standard split"))?.1;
+        let anchored = usize::from(*block == split.anchor_block);
+        ensure!(*count >= anchored, "block {block} lacks its anchor");
+        for index in 0..count - anchored { expected.insert(format!("{prefix}{index:02}")); }
+        if anchored == 1 { expected.insert(split.anchor.clone()); }
+    }
+    let present_owned: BTreeSet<String> = windows.keys().cloned().collect();
+    ensure!(present_owned == expected,
+        "full run window ids differ from its declared block counts (gap, duplicate or misnamed window)");
+    for (id, (block, _, _, _, _)) in &windows {
+        let prefix = &split.blocks.iter().find(|(b, _)| b == block).unwrap().1;
+        ensure!(id == &split.anchor || id.starts_with(prefix.as_str()), "window {id} block {block} differs");
+        standard_half(id)?;
+    }
+
+    let mut decode_ids = Vec::new();
+    let mut prefill_ids = Vec::new();
+    for id in &window_order {
+        match standard_half(id)? {
+            "decode" => decode_ids.push(id.clone()),
+            "prefill" => prefill_ids.push(id.clone()),
+            other => anyhow::bail!("unexpected standard half {other} for window {id}"),
+        }
+    }
+    decode_ids.sort_by_key(|id| split.decode.iter().position(|s| s == id).unwrap_or(usize::MAX));
+    prefill_ids.sort_by_key(|id| split.prefill.iter().position(|s| s == id).unwrap_or(usize::MAX));
+
+    let mut balance = json!({});
+    let mut half_buckets: Vec<BTreeMap<String, i32>> = Vec::new();
+    for (half_name, ids) in [("decode", &decode_ids), ("prefill", &prefill_ids)] {
+        let mut buckets_i32: BTreeMap<String, i32> = BTreeMap::new();
+        let mut buckets_usize: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut gen_total, mut ctx_total) = (0usize, 0usize);
+        for id in ids {
+            let (_, bucket, _, gen_n, ctx_n) = &windows[id];
+            *buckets_i32.entry(bucket.clone()).or_insert(0) += 1;
+            *buckets_usize.entry(bucket.clone()).or_insert(0) += 1;
+            gen_total += gen_n;
+            ctx_total += ctx_n;
+        }
+        ensure!(ctx_total > 0, "standard-v2 {half_name} half requires context and generated rows");
+        ensure!(gen_total >= STANDARD_GENERATED_MIN,
+            "standard-v2 {half_name} half has {gen_total} scored generated rows, under {STANDARD_GENERATED_MIN}");
+        balance[half_name] = json!({"context_buckets": buckets_usize, "generated_positions": gen_total});
+        half_buckets.push(buckets_i32);
+    }
+    ensure!(half_buckets[0].keys().chain(half_buckets[1].keys()).all(|k|
+        (half_buckets[0].get(k).copied().unwrap_or(0) - half_buckets[1].get(k).copied().unwrap_or(0)).abs() <= STANDARD_BUCKET_DIFF_MAX),
+        "standard-v2 context buckets are not balanced");
+
+    Ok(DerivedStandardSplit { decode_ids, prefill_ids, balance })
+}
+
 pub fn ensure_valid_publication(repo: &str, commit: &str, config: &str) -> Result<()> {
     ensure!(!(repo == REPOSITORY && config == RETIRED_FLASH_CONFIG),
         "superseded MiMo Flash fidelity reference at {commit}, scores not valid (QKV scale bug); use {FLASH_CONFIG} at {FLASH_REVISION}");
@@ -346,6 +445,54 @@ fn store(local: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'static str> {
+    if repo != REPOSITORY { return None; }
+    match (commit, config) {
+        (FLASH_REVISION, FLASH_CONFIG) => Some(FLASH_MANIFEST_SHA256),
+        (MIMO_PRO_REVISION, MIMO_PRO_CONFIG) => Some(MIMO_PRO_MANIFEST_SHA256),
+        (QWEN35_9B_REVISION, QWEN35_9B_CONFIG) => Some(QWEN35_9B_MANIFEST_SHA256),
+        (QWEN38_27B_REVISION, QWEN38_27B_CONFIG) => Some(QWEN38_27B_MANIFEST_SHA256),
+        (STEP5_REVISION, STEP5_CONFIG) => Some(STEP5_MANIFEST_SHA256),
+        (V41_1017_REVISION, V41_1017_CONFIG) => Some(V41_1017_MANIFEST_SHA256),
+        (KIMI_K3_REVISION, KIMI_K3_CONFIG) => Some(KIMI_K3_MANIFEST_SHA256),
+        (KIMI_K31_REVISION, KIMI_K31_CONFIG) => Some(KIMI_K31_MANIFEST_SHA256),
+        (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
+        (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
+        (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG) => Some(MINIMAX_M3_MANIFEST_SHA256),
+        (INKLING2_REVISION, INKLING2_CONFIG) => Some(INKLING2_MANIFEST_SHA256),
+        (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG) => Some(INKLING2_MINI_MANIFEST_SHA256),
+        (HY4_REVISION, HY4_CONFIG) => Some(HY4_MANIFEST_SHA256),
+        (HY4_FULL_REVISION, HY4_FULL_CONFIG) => Some(HY4_FULL_MANIFEST_SHA256),
+        (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
+        (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
+        (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
+        (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
+        _ => None,
+    }
+}
+
+/// Offline-only loader for an already-cached sealed dataset publication.
+/// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
+pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String)>> {
+    ensure_valid_publication(repo, commit, config)?;
+    ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
+    let parts: Vec<_> = repo.split('/').collect();
+    ensure!(parts.len() == 2 && parts.iter().all(|p| component(p)) && component(config), "unsafe dataset identity");
+    let base = cache.join(parts.join("--")).join(commit).join(config);
+    let manifest_path = base.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&manifest_path)?;
+    if let Some(expected) = pinned_manifest_sha256(repo, commit, config) {
+        ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
+    }
+    let manifest: Value = serde_json::from_slice(&bytes)?;
+    ensure!(manifest["config"] == config, "dataset config identity differs");
+    let reference = load(&base, &manifest)?;
+    Ok(Some((reference, digest(&bytes))))
+}
+
 pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, config: &str)
     -> Result<(Reference, String, Value)> {
     ensure_valid_publication(repo, commit, config)?;
@@ -361,30 +508,8 @@ pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, con
     let path = matches[0]["path"].as_str().context("config path")?;
     ensure!(path == format!("{config}/manifest.json"), "unexpected config manifest path");
     let bytes = fetch(agent, &root, repo, commit, path, Some(matches[0]["sha256"].as_str().context("manifest checksum")?))?;
-    if repo == REPOSITORY {
-        let expected = match (commit, config) {
-            (FLASH_REVISION, FLASH_CONFIG) => Some(FLASH_MANIFEST_SHA256),
-            (MIMO_PRO_REVISION, MIMO_PRO_CONFIG) => Some(MIMO_PRO_MANIFEST_SHA256),
-            (QWEN35_9B_REVISION, QWEN35_9B_CONFIG) => Some(QWEN35_9B_MANIFEST_SHA256),
-            (QWEN38_27B_REVISION, QWEN38_27B_CONFIG) => Some(QWEN38_27B_MANIFEST_SHA256),
-            (STEP5_REVISION, STEP5_CONFIG) => Some(STEP5_MANIFEST_SHA256),
-            (V41_1017_REVISION, V41_1017_CONFIG) => Some(V41_1017_MANIFEST_SHA256),
-            (KIMI_K3_REVISION, KIMI_K3_CONFIG) => Some(KIMI_K3_MANIFEST_SHA256),
-            (KIMI_K31_REVISION, KIMI_K31_CONFIG) => Some(KIMI_K31_MANIFEST_SHA256),
-            (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
-            (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG) => Some(MISTRAL_LARGE4_MANIFEST_SHA256),
-            (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG) => Some(MINIMAX_M3_MANIFEST_SHA256),
-            (INKLING2_REVISION, INKLING2_CONFIG) => Some(INKLING2_MANIFEST_SHA256),
-            (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG) => Some(INKLING2_MINI_MANIFEST_SHA256),
-            (HY4_REVISION, HY4_CONFIG) => Some(HY4_MANIFEST_SHA256),
-            (HY4_FULL_REVISION, HY4_FULL_CONFIG) => Some(HY4_FULL_MANIFEST_SHA256),
-            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
-            (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
-            (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
-            (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
-            _ => None,
-        };
-        if let Some(expected) = expected { ensure!(digest(&bytes) == expected, "pinned manifest checksum differs"); }
+    if let Some(expected) = pinned_manifest_sha256(repo, commit, config) {
+        ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
     ensure!(manifest["config"] == config, "dataset config identity differs");
