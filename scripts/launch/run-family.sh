@@ -1570,6 +1570,7 @@ if [[ -n "$wip_slot" ]]; then
 fi
 # P3-C's proposed cache records are validated by the actual Rust resolver
 # before restart or any serving argv is assembled. Do not duplicate its gate.
+p3c_candidate=0
 if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]] &&
    [[ -n "$(get GQA_KV_CACHE)$(get SWA_KV_CACHE)$(get DRAFT_KV_CACHE)" ]]; then
   p3c_check_settings=()
@@ -1577,7 +1578,18 @@ if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]] &
     [[ -z "$(get "$key")" ]] && continue
     release_kv_cache p3c_check_value "$key"
     p3c_check_settings+=("$key=$p3c_check_value")
+    # Only proposed records require this additional resolver round trip.
+    # Qualified float and legacy MiMo records follow the unchanged launch path.
+    case "$family:$key:$p3c_check_value" in
+      mimo_v2:GQA_KV_CACHE:fp8|*:GQA_KV_CACHE:i8:i4|*:GQA_KV_CACHE:i4|\
+      step5:GQA_KV_CACHE:i8|muse_spark:GQA_KV_CACHE:i8|\
+      step5:SWA_KV_CACHE:i8|muse_spark:SWA_KV_CACHE:i8|\
+      *:DRAFT_KV_CACHE:i8|*:DRAFT_KV_CACHE:i4)
+        p3c_candidate=1 ;;
+    esac
   done
+fi
+if ((p3c_candidate)); then
   kv_check_dir="$(cuteafd_cache_root)/run-config"
   mkdir -p "$kv_check_dir"
   kv_check_config="$(mktemp "$kv_check_dir/p3c-kv-check-XXXXXX.config")"

@@ -2417,7 +2417,12 @@ mod tests {
             ("inkling2_mini", "GQA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("hy4_flash", "MLA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
-            assert!(format!("{error:#}").contains("has no i8 layout"), "{family}: {error:#}");
+            let diagnostic = if matches!(family, "step5" | "muse_spark") {
+                "needs K3/K4 integrated serving"
+            } else {
+                "has no i8 layout"
+            };
+            assert!(format!("{error:#}").contains(diagnostic), "{family}: {error:#}");
         }
         // End to end: the settings-only and storage-only (no --layout) paths return before
         // layout options are built, so the family configuration itself must refuse.

@@ -444,7 +444,7 @@ def test_optional_levers_are_default_off_and_documented():
                 assert lever["families"] == ["Muse"]
                 assert default == "family default"
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
-                assert kv_caches("muse_spark")[key] == ["bf16", "fp8"]
+                assert kv_caches("muse_spark")[key][:2] == ["bf16", "fp8"]
             elif key == "ATTENTION_PRECISION":
                 assert default == "bf16"
                 assert "`ATTENTION_PRECISION=fp8`" in lever["enable"]
@@ -601,7 +601,7 @@ done
             expected = first if second in ("", "bf16") else value
         elif key == "GQA_KV_CACHE":
             # A bare GQA value names both halves; `x:x` is the same choice.
-            expected = first if second in ("", first) else None
+            expected = first if second in ("", first) else value
         else:
             expected = None if second else first
         accepted = expected in registry[key]
@@ -639,9 +639,10 @@ def test_removed_kv_cache_spellings_are_unknown():
 
 
 def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
-    assert KV_CACHES["GQA_KV_CACHE"]["Muse"] == "`bf16` (default), `fp8` (opt-in)"
-    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8"], "SWA_KV_CACHE": ["bf16", "fp8"],
-                                       "DRAFT_KV_CACHE": ["fp8", "bf16"]}
+    assert KV_CACHES["GQA_KV_CACHE"]["Muse"].startswith("`bf16` (default), `fp8` (opt-in),")
+    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8", "i8", "i8:i4", "i4"],
+                                       "SWA_KV_CACHE": ["bf16", "fp8", "i8"],
+                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8", "i4"]}
     assert swa_follows("muse_spark") == "GQA_KV_CACHE"
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
