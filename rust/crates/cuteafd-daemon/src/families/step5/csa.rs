@@ -842,8 +842,8 @@ impl<'a> CsaLayer<'a> {
         step.attend(rank, self.immutable.layer, self, |layer, read| layer.read_attention_on(read))
     }
 
-    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
-        self.immutable.native.as_ref().map_or_else(Vec::new, |native| native.decode_route_thresholds(max_rows))
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+        self.immutable.native.as_ref().map_or_else(|| Ok(Vec::new()), |native| native.decode_route_thresholds(max_rows))
     }
 
     pub(super) fn enqueue_attention_graphed<'e, E: cuteafd_hostcache::copy::CopyEngine>(

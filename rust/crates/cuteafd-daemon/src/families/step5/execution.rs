@@ -102,18 +102,18 @@ impl<'a> Layer<'a> {
     fn ffn_input(&self) -> CuteafdDeviceBuffer {
         match &self.ffn { Ffn::Dense(l) => l.input(), Ffn::Routed(l) => l.input() }
     }
-    fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+    fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
         let mut edges = match &self.attention {
-            Attention::Sliding(l) => l.decode_route_thresholds(max_rows),
-            Attention::Sparse(l) => l.decode_route_thresholds(max_rows),
+            Attention::Sliding(l) => l.decode_route_thresholds(max_rows)?,
+            Attention::Sparse(l) => l.decode_route_thresholds(max_rows)?,
         };
         match &self.ffn {
-            Ffn::Dense(l) => edges.extend(l.decode_route_thresholds(max_rows)),
-            Ffn::Routed(l) => edges.extend(l.decode_route_thresholds(max_rows)),
+            Ffn::Dense(l) => edges.extend(l.decode_route_thresholds(max_rows)?),
+            Ffn::Routed(l) => edges.extend(l.decode_route_thresholds(max_rows)?),
         }
         edges.sort_unstable();
         edges.dedup();
-        edges
+        Ok(edges)
     }
 }
 
@@ -967,7 +967,7 @@ impl<'e, 'a> Execution<'e, 'a> {
                 let mut thresholds = Vec::new();
                 if let Some(layers) = self.main.native.ranks.get(rank) {
                     for layer in layers.iter().flatten() {
-                        thresholds.extend(layer.decode_route_thresholds(self.main.rows));
+                        thresholds.extend(layer.decode_route_thresholds(self.main.rows)?);
                     }
                 }
                 thresholds.sort_unstable();
@@ -983,8 +983,10 @@ impl<'e, 'a> Execution<'e, 'a> {
         Ok(())
     }
 
-    pub(super) fn graph_regime_warmed(&self, rows: usize) -> bool {
-        !self.main.graphs.is_empty() && self.main.graphs.iter().all(|bank| bank.regime_warmed(rows))
+    pub(super) fn graph_regime_warmed_per_rank(&self, rows: usize) -> Result<Vec<(i32, bool)>> {
+        self.main.graphs.iter().enumerate()
+            .map(|(rank, bank)| Ok((self.main.device(rank)?.id, bank.regime_warmed(rows))))
+            .collect()
     }
 
     /// Diagnostic-only inventory, inspected after all rank streams have completed.
@@ -1404,6 +1406,16 @@ fn enqueue_ffn_prelude<'e, 'a>(execution: &MainExecution<'e, 'a>, rank: usize, l
     }
 }
 
+fn consume_prefused(slot: &mut Option<usize>, rank: usize, layer: usize) -> Result<bool> {
+    match slot.take() {
+        None => Ok(false),
+        Some(prev) => {
+            ensure!(prev == layer, "Step-5 stale prefused FFN {prev} on rank {rank} at layer {layer}");
+            Ok(true)
+        }
+    }
+}
+
 struct Bindings<'s, 'b, 'e, 'a, 'g, E: CopyEngine> {
     execution: &'s MainExecution<'e, 'a>, step: &'b mut Step<'s, 'a, E>,
     scope: &'g SubmissionScope<'g>, current: Vec<Option<CuteafdDeviceBuffer>>,
@@ -1433,6 +1445,9 @@ impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
     fn next_layer_fuses_finish(&self, rank: usize, layer: usize) -> Result<bool> {
         if !self.can_defer_finish() { return Ok(false); }
         plan_fuses_finish(self.execution.ownership.execution(), self.execution.inventory.len(), rank, layer)
+    }
+    fn take_prefused(&mut self, rank: usize, layer: usize) -> Result<bool> {
+        consume_prefused(&mut self.ffn_prefused[rank], rank, layer)
     }
     /// Rows of the selected unit: every hook runs these, never the span.
     fn rows(&self) -> usize { self.step.unit_rows().len() }
@@ -1503,7 +1518,7 @@ impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
         for &rank in &routers {
             let local = execution.layer(rank, layer)?;
             let Ffn::Routed(ffn) = &local.ffn else { anyhow::bail!("Step-5 TP2 layer without a routed FFN"); };
-            if self.ffn_prefused[rank].take() != Some(layer) {
+            if !self.take_prefused(rank, layer)? {
                 if graphing {
                     self.step.compose(rank, ffn, |ffn, meta| {
                         execution.graphs[rank].run(super::graphs::Key {
@@ -1756,7 +1771,7 @@ impl<E: CopyEngine> PipelineKernels for Bindings<'_, '_, '_, '_, '_, E> {
         for rank in 0..execution.ownership.ranks() {
             if owner.is_some_and(|owner| owner != rank) { continue; }
             let local = execution.layer(rank, layer)?;
-            let prefused = self.ffn_prefused[rank].take() == Some(layer);
+            let prefused = self.take_prefused(rank, layer)?;
             match &local.ffn {
                 Ffn::Dense(ffn) => {
                     if !prefused {
@@ -3041,6 +3056,15 @@ mod decode_extent_tests {
         let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!prod.contains("Section::Shared"));
         assert!(!prod.contains("Section::Finish"));
+        // Fail-closed consumption of prefused FFN markers rejects stale layer indices.
+        let mut slot = None;
+        assert!(!consume_prefused(&mut slot, 0, 7)?);
+        slot = Some(7);
+        assert!(consume_prefused(&mut slot, 0, 7)?);
+        assert!(slot.is_none());
+        slot = Some(3);
+        let stale = consume_prefused(&mut slot, 1, 7).unwrap_err().to_string();
+        assert!(stale.contains("stale prefused FFN 3 on rank 1 at layer 7"), "got: {stale}");
         Ok(())
     }
 }

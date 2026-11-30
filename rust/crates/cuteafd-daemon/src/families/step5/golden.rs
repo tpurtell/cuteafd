@@ -1172,6 +1172,34 @@ fn same_logit_bits(left: &[f32], right: &[f32]) -> bool {
 /// Every arm restores one committed page-aligned prompt into the same sequence
 /// and mark slot. Continuations are never published, including capture first-touch.
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OracleExpectation {
+    Eager,
+    WarmEager,
+    Capture,
+    Replay,
+}
+
+fn oracle_arms(warmed_per_rank: &[(i32, bool)]) -> &'static [&'static str] {
+    if warmed_per_rank.iter().any(|&(_, warmed)| !warmed) {
+        // At least one rank is cold for this row regime: run a first_touch arm so
+        // cold ranks warm eagerly while already-warmed ranks capture immediately.
+        &["eager", "first_touch", "capture", "replay"]
+    } else {
+        &["eager", "capture", "replay"]
+    }
+}
+
+fn oracle_rank_expectation(arm: &str, rank_warmed_before: bool, any_cold: bool) -> OracleExpectation {
+    match arm {
+        "eager" => OracleExpectation::Eager,
+        "first_touch" => if rank_warmed_before { OracleExpectation::Capture } else { OracleExpectation::WarmEager },
+        "capture" => if any_cold && rank_warmed_before { OracleExpectation::Replay } else { OracleExpectation::Capture },
+        "replay" => OracleExpectation::Replay,
+        _ => unreachable!("unexpected Step-5 graph oracle arm: {arm}"),
+    }
+}
+
 fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
     caches: &[RefCell<CacheRank<'a>>; 2], stages: &[Staging<'a>; 2],
     pool: &RefCell<PrefixCache<StubCopyEngine, Frontier>>, placement: &mut Placement,
@@ -1205,13 +1233,9 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
         (MAX_ROWS, ExpertV2SourceKind::MtpVerify, Cycle::Verify)] {
         let mut outputs: Vec<Vec<f32>> = Vec::new();
         let mut captured = Vec::new();
-        let already_warmed = execution.graph_regime_warmed(rows);
-        let arms: &[&str] = if already_warmed {
-            &["eager", "capture", "replay"]
-        } else {
-            // Cold row regime warms modules/workspaces eagerly before capture.
-            &["eager", "first_touch", "capture", "replay"]
-        };
+        let warmed_before = execution.graph_regime_warmed_per_rank(rows)?;
+        let any_cold = warmed_before.iter().any(|&(_, warmed)| !warmed);
+        let arms = oracle_arms(&warmed_before);
         for &arm in arms {
             for cache in caches { cache.borrow_mut().restore(0, 0, PROMPT as u64)?; }
             upload(&tokens[PROMPT..PROMPT + rows])?;
@@ -1235,24 +1259,32 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
             }
             outputs.push(logits);
             let after = execution.retained_graph_rows(rows)?;
-            for ((id, retained), (old_id, old_retained, old)) in after.iter().zip(before) {
-                ensure!(*id == old_id, "Step-5 graph oracle rank order changed");
+            ensure!(after.len() == warmed_before.len(), "Step-5 graph oracle rank count changed");
+            for (((id, retained), (old_id, old_retained, old)), &(warm_id, rank_warmed_before)) in
+                after.iter().zip(before).zip(&warmed_before)
+            {
+                ensure!(*id == old_id && *id == warm_id, "Step-5 graph oracle rank order changed");
                 let now = counters(*id, cycle)?;
-                if arm == "first_touch" {
-                    ensure!(*retained == old_retained && now.captures == old.captures,
-                        "Step-5 graph oracle cold first_touch must warm eagerly without capturing on rank {id}, rows={rows}");
-                } else if arm == "capture" {
-                    ensure!(*retained > 0 && *retained > old_retained && now.captures > old.captures,
-                        "Step-5 graph oracle did not retain native graphs on rank {id}, rows={rows}");
-                    captured.push((*id, *retained));
-                } else if arm == "replay" {
-                    ensure!(*retained == old_retained && now.captures == old.captures
-                        && now.hits.saturating_sub(old.hits) >= *retained as u64,
-                        "Step-5 graph oracle did not replay every retained section on rank {id}, rows={rows}");
+                match oracle_rank_expectation(arm, rank_warmed_before, any_cold) {
+                    OracleExpectation::Eager => {}
+                    OracleExpectation::WarmEager => {
+                        ensure!(*retained == old_retained && now.captures == old.captures,
+                            "Step-5 graph oracle cold first_touch must warm eagerly without capturing on rank {id}, rows={rows}");
+                    }
+                    OracleExpectation::Capture => {
+                        ensure!(*retained > 0 && *retained > old_retained && now.captures > old.captures,
+                            "Step-5 graph oracle did not retain native graphs on rank {id}, rows={rows}, arm={arm}");
+                        captured.push((*id, *retained));
+                    }
+                    OracleExpectation::Replay => {
+                        ensure!(*retained == old_retained && now.captures == old.captures
+                            && now.hits.saturating_sub(old.hits) >= *retained as u64,
+                            "Step-5 graph oracle did not replay every retained section on rank {id}, rows={rows}, arm={arm}");
+                    }
                 }
             }
         }
-        println!("Step-5 graph oracle: rows={rows} cycle={cycle:?} warmed={already_warmed} ranks={captured:?}; every logit float-bit identical");
+        println!("Step-5 graph oracle: rows={rows} cycle={cycle:?} warmed={warmed_before:?} ranks={captured:?}; every logit float-bit identical");
     }
     Ok(())
 }
@@ -2225,5 +2257,38 @@ mod tests {
         };
         assert_eq!(args.last_layer, 87);
         assert_eq!(args.peers.len(), 6);
+    }
+
+    #[test]
+    fn graph_oracle_expectations_handle_cold_warmed_and_mixed_threshold_ranks() {
+        use OracleExpectation::*;
+        // Both ranks cold (e.g. rows=1 on startup): 4 arms, both warm eagerly then capture then replay.
+        let both_cold = [(0, false), (1, false)];
+        let arms = oracle_arms(&both_cold);
+        assert_eq!(arms, &["eager", "first_touch", "capture", "replay"]);
+        for &(_, warmed) in &both_cold {
+            let seq: Vec<_> = arms.iter().map(|&arm| oracle_rank_expectation(arm, warmed, true)).collect();
+            assert_eq!(seq, vec![Eager, WarmEager, Capture, Replay]);
+        }
+
+        // Both ranks already warmed (e.g. K8 single-regime at rows=2,4,64): 3 arms, immediate capture then replay.
+        let both_warmed = [(0, true), (1, true)];
+        let arms = oracle_arms(&both_warmed);
+        assert_eq!(arms, &["eager", "capture", "replay"]);
+        for &(_, warmed) in &both_warmed {
+            let seq: Vec<_> = arms.iter().map(|&arm| oracle_rank_expectation(arm, warmed, false)).collect();
+            assert_eq!(seq, vec![Eager, Capture, Replay]);
+        }
+
+        // Heterogeneous ranks (e.g. rank 0 single-regime warmed at rows=1; rank 1 has edge at 2, cold at rows=4):
+        // 4 arms run so rank 1 warms during first_touch while rank 0 captures immediately in first_touch and
+        // replays in capture + replay.
+        let mixed = [(0, true), (1, false)];
+        let arms = oracle_arms(&mixed);
+        assert_eq!(arms, &["eager", "first_touch", "capture", "replay"]);
+        let rank0: Vec<_> = arms.iter().map(|&arm| oracle_rank_expectation(arm, mixed[0].1, true)).collect();
+        let rank1: Vec<_> = arms.iter().map(|&arm| oracle_rank_expectation(arm, mixed[1].1, true)).collect();
+        assert_eq!(rank0, vec![Eager, Capture, Replay, Replay]);
+        assert_eq!(rank1, vec![Eager, WarmEager, Capture, Replay]);
     }
 }

@@ -33,6 +33,8 @@ pub(super) struct Graphs<'a> {
     eager: RefCell<HashSet<Key>>,
     // Regimes whose eager first-touch pass has already drained and been observed.
     warmed: RefCell<HashSet<WarmKey>>,
+    // Regimes that have completed a full drained first-touch step (O(1) lookup).
+    warmed_regimes: RefCell<HashSet<usize>>,
     // Regimes executed eagerly in the current step; promoted on `observed()`.
     pending_warm: RefCell<HashSet<WarmKey>>,
     // Sorted unique row edges where compiled decode kernels switch variants.
@@ -48,6 +50,7 @@ impl<'a> Graphs<'a> {
         Self { bank: RefCell::new(GraphBank::with_family("step5")),
             eager: RefCell::new(HashSet::new()),
             warmed: RefCell::new(HashSet::new()),
+            warmed_regimes: RefCell::new(HashSet::new()),
             pending_warm: RefCell::new(HashSet::new()),
             row_thresholds: Vec::new(),
             device: -1,
@@ -88,9 +91,10 @@ impl<'a> Graphs<'a> {
     pub(super) fn row_regime(&self, rows: usize) -> usize {
         regime_for(&self.row_thresholds, rows)
     }
+    /// True once a complete step in `rows`'s regime has finished its eager
+    /// first-touch pass, drained, and been promoted by `observed()`.
     pub(super) fn regime_warmed(&self, rows: usize) -> bool {
-        let regime = self.row_regime(rows);
-        self.warmed.borrow().iter().any(|key| key.regime == regime)
+        self.warmed_regimes.borrow().contains(&self.row_regime(rows))
     }
     pub(super) fn first_touch_pending(&self) -> bool { self.first_touch_pending.get() }
     pub(super) fn is_warming(&self) -> bool { self.warming.get() }
@@ -98,7 +102,12 @@ impl<'a> Graphs<'a> {
         self.first_touch_pending.set(false);
         let mut pending = self.pending_warm.borrow_mut();
         if !pending.is_empty() {
-            self.warmed.borrow_mut().extend(pending.drain());
+            let mut warmed = self.warmed.borrow_mut();
+            let mut regimes = self.warmed_regimes.borrow_mut();
+            for key in pending.drain() {
+                regimes.insert(key.regime);
+                warmed.insert(key);
+            }
         }
     }
     pub(super) fn tick(&self) { self.bank.borrow_mut().cache_tick(); }

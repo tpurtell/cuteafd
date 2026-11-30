@@ -484,15 +484,15 @@ impl<'a> DenseFfn<'a> {
         super::weights::validate_live_weights(device.id, &self.immutable.weights)
     }
 
-    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
-        let Some(native) = &self.immutable.native else { return Vec::new(); };
+    pub(super) fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+        let Some(native) = &self.immutable.native else { return Ok(Vec::new()); };
         let mut edges = Vec::new();
         for linear in native {
-            edges.extend(linear.decode_route_thresholds(max_rows));
+            edges.extend(linear.decode_route_thresholds(max_rows)?);
         }
         edges.sort_unstable();
         edges.dedup();
-        edges
+        Ok(edges)
     }
 
     /// Live planes (INPUT, OUTPUT) are viewed at the selected unit's rows.
