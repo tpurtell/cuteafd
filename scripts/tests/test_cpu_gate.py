@@ -1431,6 +1431,84 @@ def test_hold_fails_closed_on_lease_loss_and_respects_expected_shutdown(tmp_path
     assert capsys.readouterr().err == ''
 
 
+def test_hold_classifies_max_run_overrun_without_false_lease_loss(tmp_path, monkeypatch, capsys):
+    """Helper reaching --max-run before Python's watchdog fires must classify as overrun, not lost lease."""
+    trigger = tmp_path / 'die-now'
+    exit_code_file = tmp_path / 'exit-code'
+    pidfile = tmp_path / 'helper.pid'
+    fake_bin = tmp_path / 'fake-peerswarm-maxrun'
+    fake_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, pathlib, sys, time\n'
+        'ready = pathlib.Path(sys.argv[sys.argv.index("--ready-file") + 1])\n'
+        f'trigger = pathlib.Path({str(trigger)!r})\n'
+        f'exit_code_file = pathlib.Path({str(exit_code_file)!r})\n'
+        f'pidfile = pathlib.Path({str(pidfile)!r})\n'
+        'pidfile.write_text(str(os.getpid()))\n'
+        'sys.stderr.write("helper diagnostic\\n")\n'
+        'sys.stderr.flush()\n'
+        'tmp = ready.with_suffix(".tmp")\n'
+        'tmp.write_text(json.dumps({"ticket_seq": 1, "pid": os.getpid(), "slots": {"cpu-gate": [0]}}))\n'
+        'os.replace(tmp, ready)\n'
+        'while not trigger.exists():\n'
+        '    time.sleep(0.01)\n'
+        'sys.exit(int(exit_code_file.read_text().strip()))\n'
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: str(fake_bin))
+
+    def wait_until_exited(pid: int) -> None:
+        deadline = time.monotonic() + 5.0
+        stat = Path(f'/proc/{pid}/stat')
+        while time.monotonic() < deadline:
+            try:
+                state = stat.read_text().rsplit(')', 1)[1].split()[0]
+                if state == 'Z':
+                    return
+            except FileNotFoundError:
+                return
+            time.sleep(0.01)
+        raise AssertionError(f'fake helper pid {pid} did not exit within 5s')
+
+    # Case A: helper exits with MAX_RUN_EXIT (124) during slow at-grant preflight before watchdog fires.
+    exit_code_file.write_text(str(gate.HWLOCK.MAX_RUN_EXIT))
+    trigger.write_text('overrun-in-preflight')
+    real_preflight = gate.HWLOCK.check_preflight
+
+    def wait_in_preflight(command, timeout=300.0):
+        wait_until_exited(int(pidfile.read_text()))
+        return real_preflight(command, timeout)
+
+    monkeypatch.setattr(gate.HWLOCK, 'check_preflight', wait_in_preflight)
+    body_ran = [False]
+    with pytest.raises(TimeoutError, match='max-run.*reached before yield'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-overrun-preflight',
+                              max_run=60.0, preflight='true', preflight_at_grant_only=True):
+            body_ran[0] = True
+    monkeypatch.setattr(gate.HWLOCK, 'check_preflight', real_preflight)
+    assert not body_ran[0]
+    assert gate.HWLOCK.OVERRAN[0] is True
+    assert capsys.readouterr().err == ''
+
+    # Case B: helper exits with MAX_RUN_EXIT (124) during body before watchdog fires; no false RuntimeError.
+    trigger.unlink()
+    exit_code_file.write_text(str(gate.HWLOCK.MAX_RUN_EXIT))
+    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-overrun-body', max_run=60.0) as grant:
+        trigger.write_text('overrun-in-body')
+        wait_until_exited(grant['pid'])
+    assert gate.HWLOCK.OVERRAN[0] is True
+    assert capsys.readouterr().err == ''
+
+    # Case C: genuine unexpected crash (exit 9) well before max_run=60 still fails closed with RuntimeError.
+    trigger.unlink()
+    exit_code_file.write_text('9')
+    with pytest.raises(RuntimeError, match='lost lease early.*exit 9.*helper diagnostic'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-crash-before-maxrun', max_run=60.0) as grant:
+            trigger.write_text('crash')
+            wait_until_exited(grant['pid'])
+    assert gate.HWLOCK.OVERRAN[0] is False
+
+
 def test_term_ignoring_suite_has_bounded_unwind_and_terminated_receipt(tmp_path, monkeypatch):
     import threading
     (tmp_path / 'logs').mkdir()

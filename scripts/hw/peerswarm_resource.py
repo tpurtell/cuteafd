@@ -25,6 +25,7 @@ ORDER = ('sparks', 'gpu0', 'gpu1', 'rhea', 'moa', *LAN_SEEDS, 'maxq', 'maxq-buil
 STOP_GRACE_S = 80.0
 HARD_STOP_S = STOP_GRACE_S + 5.0
 NESTED_EXIT = 77
+MAX_RUN_EXIT = 124
 OVERRAN = [False]
 # Optional explicit state-dir override (used by test fixtures isolating locks).
 LOCK_DIR: Path | None = None
@@ -280,6 +281,7 @@ def hold(
     with tempfile.TemporaryDirectory(prefix='peerswarm-hold-') as td:
         ready = Path(td) / 'granted.json'
         stderr_path = Path(td) / 'hold.stderr'
+        helper_max_run = max(1, int(max_run)) if max_run is not None else None
         argv = [
             peerswarm_bin(),
             '--root', str(repo_root()),
@@ -293,15 +295,30 @@ def hold(
             argv.append('--exclusive')
         if gate:
             argv.append('--gate')
-        if max_run is not None:
-            argv.extend(['--max-run', str(max(1, int(max_run)))])
+        if helper_max_run is not None:
+            argv.extend(['--max-run', str(helper_max_run)])
 
         proc: subprocess.Popen | None = None
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
         granted = False
+        grant_t: float | None = None
         post_grant_exc: BaseException | None = None
         lease_loss_raised = False
+
+        def _is_overrun(exit_code: int | None) -> bool:
+            if OVERRAN[0]:
+                return True
+            if helper_max_run is None:
+                return False
+            if exit_code == MAX_RUN_EXIT:
+                OVERRAN[0] = True
+                return True
+            if grant_t is not None and (time.monotonic() - grant_t) >= helper_max_run:
+                OVERRAN[0] = True
+                return True
+            return False
+
         try:
             with stderr_path.open('wb') as stderr_file, _defer_signals():
                 proc = subprocess.Popen(
@@ -328,14 +345,28 @@ def hold(
 
             grant_data = json.loads(ready.read_text())
             granted = True
+            grant_t = time.monotonic()
 
             try:
+                if helper_max_run is not None:
+                    def _on_overrun():
+                        OVERRAN[0] = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                    watchdog = threading.Timer(float(helper_max_run), _on_overrun)
+                    watchdog.daemon = True
+                    watchdog.start()
+
                 if preflight:
                     check_preflight(preflight, preflight_timeout)
 
                 early_before_yield = proc.poll()
                 if early_before_yield is not None:
-                    if OVERRAN[0] or (cancelled is not None and cancelled()):
+                    if _is_overrun(early_before_yield):
+                        raise TimeoutError(
+                            f'max-run ({helper_max_run}s) reached before yield for {",".join(ordered)}'
+                        )
+                    if cancelled is not None and cancelled():
                         raise Cancelled('cancelled while acquiring resource lease')
                     detail = _read_stderr_detail(stderr_path)
                     suffix = f': {detail}' if detail else ''
@@ -344,15 +375,6 @@ def hold(
                         f'peerswarm resource hold for {",".join(ordered)} exited before yield '
                         f'(exit {early_before_yield}){suffix}'
                     )
-
-                if max_run is not None:
-                    def _on_overrun():
-                        OVERRAN[0] = True
-                        os.kill(os.getpid(), signal.SIGTERM)
-
-                    watchdog = threading.Timer(float(max_run), _on_overrun)
-                    watchdog.daemon = True
-                    watchdog.start()
 
                 prev_held = os.environ.get('CUTEAFD_HW_LOCKS_HELD')
                 prev_ps = os.environ.get('PEERSWARM_LOCKS_HELD')
@@ -383,13 +405,14 @@ def hold(
                         is_cancelled = bool(cancelled())
                     except Exception:
                         is_cancelled = False
+                raw_exit = proc.poll() if (granted and not lease_loss_raised) else None
                 expected_types = (KeyboardInterrupt, SystemExit, Cancelled, *expected_exceptions)
                 expected_shutdown = (
-                    OVERRAN[0]
+                    _is_overrun(raw_exit)
                     or is_cancelled
                     or isinstance(post_grant_exc, expected_types)
                 )
-                early_exit = proc.poll() if (granted and not lease_loss_raised and not expected_shutdown) else None
+                early_exit = raw_exit if not expected_shutdown else None
                 _stop_proc(proc, timeout=15.0)
                 if early_exit is not None:
                     detail = _read_stderr_detail(stderr_path)
