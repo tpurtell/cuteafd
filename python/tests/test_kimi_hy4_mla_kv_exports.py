@@ -58,6 +58,7 @@ def kimi_stems(kv_caches):
             out.add(f"dense_mla_extend{h}_{tag}_m{PREFILL}")
         out |= {f"mla_partial_{tag}_h{b}_t{t}_m{r}" for b in (0, 48) for t in (8, 16) for r in (DECODE, WIDE)}
         out.add(f"paged_staging_gather_{tag}")
+        out.add(f"mla_packed_rank_norm_{tag}_m4096")
     if "i8" in kv_caches:
         out |= {f"mla_draft_producer_i8_m{DECODE}", f"mla_draft_producer_fp8_weights_i8_m{DECODE}"}
         out |= {f"mla_draft_{op}_{w}_i8_m{DECODE}" for op in ("attention", "partial") for w in ("full", "w4096")}
@@ -71,6 +72,7 @@ def k31_stems(kv_caches):
             out |= {f"sparse_mla{h}_{tag}_m{r}" for h in ("", "_h96")}
             out |= {f"sparse_mla_partial_{tag}_h{b}_m{r}" for b in (0, 48)}
         out.add(f"paged_staging_gather_{tag}")
+        out.add(f"mla_packed_rank_norm_{tag}_m4096")
     if "i8" in kv_caches:
         out |= {"mla_draft_producer_causal_h96_i8_m64", "mla_draft_attention_causal_w1024_i8_m64",
                 "mla_draft_producer_fp8_weights_causal_h96_i8_m64"}
@@ -140,8 +142,16 @@ def test_records_bind_the_canonical_kernel_kv_cache(exporter, hy4, kimi_split):
         op, params, thunk = k3[f"paged_staging_gather_{tag}"]
         assert params == {"page_rows": 64, "kv_cache": kernel}
         assert k3[f"mla_partial_{tag}_h48_t8_m{WIDE}"][2].__defaults__ == (kernel, 48, 8)
+    for tag, kernel in INT.values():
+        op, params, thunk = k3[f"mla_packed_rank_norm_{tag}_m4096"]
+        assert (op, params) == ("mla_packed_rank_norm", {"max_rows": 4096, "kv_cache": kernel, "norm_eps": 1e-6})
+        assert thunk.args == (kernel, 1e-6)
     assert k3[f"mla_draft_partial_w4096_i8_m{DECODE}"][1]["kv_cache"] == "i8:bf16"
     k31 = by_stem(lists["kimik31"][0](ALL))
+    for tag, kernel in INT.values():
+        op, params, thunk = k31[f"mla_packed_rank_norm_{tag}_m4096"]
+        assert (op, params) == ("mla_packed_rank_norm", {"max_rows": 4096, "kv_cache": kernel, "norm_eps": 1e-5})
+        assert thunk.args == (kernel, 1e-5)
     assert k31[f"sparse_mla_partial_i4_i8_h0_m{PREFILL}"][2].__defaults__ == (PREFILL, "i4:i8", 0)
     assert k31["mla_draft_attention_causal_w1024_i8_m64"][1]["window_size"] == 1024
     split = {stem: thunk for stem, thunk, _ in kimi_split.programs(exporter.mla_int_records(ALL))}
@@ -168,6 +178,7 @@ def test_worklist_appends_kimi_and_hy4_records(exporter, monkeypatch, tmp_path):
     assert set(names(default)) <= set(names(work))
     added = set(names(work)) - set(names(default))
     assert {("kimik3", f"dense_mla_decode_i8_m{DECODE}"), ("kimik3", "paged_staging_gather_i4_i8"),
+            ("kimik3", "mla_packed_rank_norm_i8_m4096"), ("kimik31", "mla_packed_rank_norm_i4_i8_m4096"),
             ("kimik3", f"mla_draft_producer_i8_m{DECODE}"), ("kimik31", "sparse_mla_h96_i4_i8_m4096"),
             ("kimik31", "paged_staging_gather_i8"), ("kimi_split", "kimik31_mla_rank_norm_kv576_i8_m4096"),
             ("hy4f", "mla_swa_extend_i8_i8"), ("hy4f2", "mla_dsa_partial_i4_i8_h16"),
@@ -202,3 +213,19 @@ def test_k2_probe_reads_the_geometries_and_k4_gather(exporter, monkeypatch):
     assert exporter.kimi_hy4_kv_kernels() is True
     monkeypatch.delattr(context_split, "compile_mla_paged_staging_gather_aot")
     assert exporter.kimi_hy4_kv_kernels() is False
+
+
+def test_packed_integer_rank_norm_fails_closed_on_old_cache_abi(exporter, kimi_split, monkeypatch):
+    import torch
+    from b12x.integration.cuteafd import kimi_mla
+    from b12x.integration.cuteafd._common import Operand
+    entries = kimi_split.stock_integer_rank_norm_programs(True, exporter.mla_int_records(("i8",)))
+    assert len(entries) == 1
+    build = entries[0][-1]
+    old = types.SimpleNamespace(operands=(Operand("cache", torch.bfloat16, "[pages,64,576]", "inout"),))
+    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, max_rows: old)
+    with pytest.raises(RuntimeError, match="format-aware cache ABI"):
+        build()
+    good = types.SimpleNamespace(operands=(Operand("cache", torch.uint8, "[pages,64,672]", "inout"),))
+    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, max_rows: good)
+    assert build() is good

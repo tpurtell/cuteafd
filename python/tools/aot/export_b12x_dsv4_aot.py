@@ -1833,7 +1833,9 @@ def kimi_kv_variants(decode_rows: int, prefill_rows: int, max_context: int, kv_c
                                 max_context=max_context, mode=m)))
     for rows in [decode_rows] + wide:
         out += kimi_context_kv_variants(rows, max_context, kv_caches, gather=rows == decode_rows)
-    return out + kimi_draft_kv_variants(decode_rows, max_context, kv_caches, causal=False)
+    from export_b12x_kimi_split_aot import stock_integer_rank_norm_programs
+    return (out + kimi_draft_kv_variants(decode_rows, max_context, kv_caches, causal=False)
+            + stock_integer_rank_norm_programs(False, mla_int_records(kv_caches)))
 
 
 def kimi_k31_kv_variants(decode_rows: int, prefill_rows: int, max_context: int, kv_caches):
@@ -1859,7 +1861,9 @@ def kimi_k31_kv_variants(decode_rows: int, prefill_rows: int, max_context: int, 
                                     lambda r=rows, k=kernel, b=begin: kimi_dsa.compile_kimi_sparse_mla_partial_aot(
                                         geometry(96, k), max_rows=r, head_begin=b, row_chunk_size=chunk)))
         out.append(kimi_gather_kv_variant(kernel, tag))
-    return out + kimi_draft_kv_variants(64, max_context, kv_caches, causal=True)
+    from export_b12x_kimi_split_aot import stock_integer_rank_norm_programs
+    return (out + kimi_draft_kv_variants(64, max_context, kv_caches, causal=True)
+            + stock_integer_rank_norm_programs(True, mla_int_records(kv_caches)))
 
 
 def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
