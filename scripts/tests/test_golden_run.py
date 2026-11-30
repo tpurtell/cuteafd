@@ -940,34 +940,75 @@ def test_run_timeout_tears_down_workers(spark_env, monkeypatch):
     assert argv[argv.index('--entrypoint') + 1] == 'timeout' and argv[image + 1:image + 3] == ['--kill-after=30', str(1 + 1500 + 120)]
 
 
-def test_sigterm_tears_down_workers_and_releases_locks(spark_env, monkeypatch):
-    import threading
+def coordinator_running(env):
+    return env['state'].exists() and any(
+        n.get('name') == 'golden-gr-a' for n in json.loads(env['state'].read_text() or '{}').values())
+
+
+def _exit_with_main(argv):
+    code = 1
+    try:
+        code = golden.main(argv)
+    except SystemExit as exit_:
+        code = exit_.code if isinstance(exit_.code, int) else 1
+    finally:
+        os._exit(code if isinstance(code, int) else 1)
+
+
+def signalled_main(argv, ready, wait=60, reap=120):
+    """golden.main(argv) in a forked child that gets SIGTERM once ready() holds, and is always reaped.
+
+    Only the child is ever signalled, so no SIGTERM can reach the pytest worker, however late or
+    early main returns. The fork keeps the fixtures' monkeypatches; the child exits with os._exit
+    so it never runs pytest's teardown. Returns the child's exit code (a negative signal number if
+    it died of one)."""
+    import multiprocessing
     import time
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)  # fork() beside xdist's threads; the child only runs main
+        child = multiprocessing.get_context('fork').Process(target=_exit_with_main, args=(argv,), daemon=True)
+        child.start()
+    try:
+        deadline = time.monotonic() + wait
+        while child.is_alive() and time.monotonic() < deadline and not ready():
+            time.sleep(0.05)
+        if child.exitcode is None:
+            os.kill(child.pid, signal.SIGTERM)  # unreaped until join: the pid cannot be reused
+        child.join(reap)
+    finally:
+        if child.exitcode is None:
+            child.kill()
+            child.join()
+    return child.exitcode
+
+
+def test_sigterm_tears_down_workers_and_releases_locks(spark_env, monkeypatch):
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
     # Signal once the coordinator container exists (under load a fixed delay can
     # fire before the workers start, which tests nothing).
-    # Never signal after main returned: a stray SIGTERM kills whatever test this xdist worker runs next.
-    returned = threading.Event()
-
-    def signal_when_running():
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and not returned.is_set():
-            if spark_env['state'].exists() and any(
-                    n.get('name') == 'golden-gr-a' for n in json.loads(spark_env['state'].read_text() or '{}').values()):
-                break
-            time.sleep(0.05)
-        if not returned.is_set():
-            os.kill(os.getpid(), signal.SIGTERM)
-    threading.Thread(target=signal_when_running, daemon=True).start()
-    try:
-        code = golden.main(spark_argv(spark_env))
-    finally:
-        returned.set()
+    code = signalled_main(spark_argv(spark_env), lambda: coordinator_running(spark_env))
     assert code == 130
     assert json.loads(spark_env['state'].read_text()) == {}
     for name in ('sparks', 'gpu1', 'rhea', 'moa'):
         with open(spark_env['locks'] / f'{name}.lock', 'a') as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_signalled_main_never_signals_the_pytest_worker(spark_env, monkeypatch):
+    """Whether main returns before it is ready (on maxq a refused lease returned 2 at once) or is
+    signalled mid-run, only the child is signalled and reaped; this process never sees SIGTERM."""
+    import time
+    received = []
+    previous = signal.signal(signal.SIGTERM, lambda *_: received.append(time.monotonic()))
+    try:
+        monkeypatch.setenv('STUB_RUN_SLEEP', '30')
+        assert signalled_main(['--no-such-flag'], lambda: False, wait=5) == 2
+        assert signalled_main(spark_argv(spark_env), lambda: coordinator_running(spark_env)) == 130
+        time.sleep(1.0)  # a late sender would land here
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert received == []
 
 
 def test_spark_slot_from_other_sources_is_refused_before_locks(spark_env, monkeypatch, capsys):
@@ -1747,28 +1788,10 @@ def test_sm121_timeout_removes_container_and_scratch(sm121_env, monkeypatch):
 
 
 def test_sm121_sigterm_removes_container_and_releases_locks(sm121_env, monkeypatch):
-    import threading
-    import time
     env = sm121_env
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
-
-    # Never signal after main returned: a stray SIGTERM kills whatever test this xdist worker runs next.
-    returned = threading.Event()
-
-    def signal_when_running():
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and not returned.is_set():
-            if env['state'].exists() and any(n.get('name') == 'golden-gr-a'
-                                             for n in json.loads(env['state'].read_text() or '{}').values()):
-                break
-            time.sleep(0.05)
-        if not returned.is_set():
-            os.kill(os.getpid(), signal.SIGTERM)
-    threading.Thread(target=signal_when_running, daemon=True).start()
-    try:
-        code = golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--', 'true'])
-    finally:
-        returned.set()
+    code = signalled_main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--', 'true'],
+                          lambda: coordinator_running(env))
     assert code == 130
     assert json.loads(env['state'].read_text()) == {}
     assert not (env['home'] / SPARK_BUILDS / 'gr/golden-sm121').exists()
