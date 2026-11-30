@@ -1204,6 +1204,41 @@ void mock_sms(int count) {{ sms = count; }}
         }
     }
 
+    /// Attaching reads every entry's `card_plans`. The entry point must refuse the same sets as the
+    /// daemon's old calls, with the same error. The bad entry is selected, removed, or another family's.
+    #[test]
+    fn bad_card_plans_are_refused_as_the_old_calls_refuse_them() {
+        use cuteafd_core::attention::AttentionPrecision;
+        use cuteafd_core::coordinator_programs::launch::LaunchPrograms;
+        use cuteafd_core::MlaKvLayout::{Fp8, I8};
+        use serde_json::json;
+        let valid = record_entries();
+        for name in ["glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16", "glmf_sparse_mla_decode_kvi8_m64",
+            "glmf_mla_producer_kvbf16_m64", "glm_sparse_mla_decode_m64_bf16"] {
+            let at = valid.iter().position(|e| e["name"] == name).unwrap();
+            let mut bad = vec![serde_json::Value::Null, json!("not a list"), json!([])];
+            bad.extend(valid[at].get("card_plans").map(|plans| json!([plans[0]])));
+            for value in bad {
+                let mut entries = valid.clone();
+                entries[at].as_object_mut().unwrap().insert("card_plans".into(), value.clone());
+                let mock = RecordMock::new(&entries);
+                let library = mock.library();
+                for sms in [170, 188] {
+                    mock.set(&library, b"mock_sms", sms);
+                    let old = format!("{:#}", library.programs().unwrap().with_manifest(&mock.manifest).err().unwrap());
+                    assert!(old.contains(name) && old.contains("card-plan"), "{old}");
+                    for (record, precision) in [(Fp8, AttentionPrecision::Fp8), (Fp8, AttentionPrecision::Bf16), (I8, AttentionPrecision::Fp8)] {
+                        let selected = selected(&mock.manifest, LaunchPrograms { family: "glm5_flash", record, precision });
+                        let new = library.programs().unwrap().for_launch(&selected, None, |_| true).err()
+                            .unwrap_or_else(|| panic!("{name} = {value} was accepted"));
+                        assert_eq!(format!("{new:#}"), old, "{name} = {value}, {record}, {precision}, {sms} SMs");
+                        assert!(new.downcast_ref::<cuteafd_core::coordinator_programs::CardPlanError>().is_some());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_a_newly_loaded_set_can_become_a_launch() {
         use cuteafd_core::attention::AttentionPrecision;
