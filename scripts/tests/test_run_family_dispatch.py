@@ -3758,7 +3758,7 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
     ("mimo_v2","DRAFT_KV_CACHE=i8\n"),
     ("step5","GQA_KV_CACHE=i8\n"),
     ("muse_spark","SWA_KV_CACHE=i8\n"),
-    ("muse_spark","DRAFT_KV_CACHE=i4\n"),
+    ("muse_spark","DRAFT_KV_CACHE=i8\n"),
 ])
 def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
     from test_serve_launch_new_families import STEP5, MUSE
@@ -3769,6 +3769,18 @@ def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
     for line in result.stderr.splitlines():
         assert not line.startswith(("docker rm","docker stop","docker run -d")),line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)),line
+
+
+@pytest.mark.parametrize("family", ["mimo_v2", "muse_spark"])
+def test_p3c_windowed_draft_i4_refused_before_restart(tmp_path, family):
+    from test_serve_launch_new_families import MUSE
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]} if family == "mimo_v2" else MUSE
+    result = _family_launch_result(tmp_path, config, "test/model",
+                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\nDRAFT_KV_CACHE=i4\n", restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "DRAFT_KV_CACHE=i4 is not a" in result.stderr
+    assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
+                   for line in result.stderr.splitlines())
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

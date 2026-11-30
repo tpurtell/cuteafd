@@ -642,7 +642,7 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
     assert KV_CACHES["GQA_KV_CACHE"]["Muse"].startswith("`bf16` (default), `fp8` (opt-in),")
     assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8", "i8", "i8:i4", "i4"],
                                        "SWA_KV_CACHE": ["bf16", "fp8", "i8"],
-                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8", "i4"]}
+                                       "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert swa_follows("muse_spark") == "GQA_KV_CACHE"
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher

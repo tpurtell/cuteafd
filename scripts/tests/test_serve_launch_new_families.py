@@ -1328,9 +1328,9 @@ def test_muse_forwards_supported_packing_modes(tmp_path: Path, mode: str) -> Non
     ("ATTENTION_PLACEMENT=layers\n", "Muse has no context/layers attention executor"),
     ("SPECULATOR=mtp\n", "SPECULATOR=mtp does not apply to muse_spark"),
     ("SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=RadixArk/Muse-Spark-Open-DFlash2\nDRAFT_KV_CACHE=fp16\n",
-     "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8, i4)"),
+     "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8)"),
     # Speculation off still validates the drafter cache key: a bad value is refused, not ignored.
-    ("DRAFT_KV_CACHE=fp16\n", "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8, i4)"),
+    ("DRAFT_KV_CACHE=fp16\n", "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8)"),
     ("DRAFT_KV_CACHE=i8\n", "needs K3/K4 integrated serving"),
 ])
 def test_muse_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:

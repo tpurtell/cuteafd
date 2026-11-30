@@ -1568,26 +1568,17 @@ if [[ -n "$wip_slot" ]]; then
     -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
-# P3-C's proposed cache records are validated by the actual Rust resolver
-# before restart or any serving argv is assembled. Do not duplicate its gate.
+# Any non-default P3-C record is validated by the actual Rust resolver before
+# restart. The registry supplies defaults; this does not duplicate the gate.
 p3c_candidate=0
-if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]] &&
-   [[ -n "$(get GQA_KV_CACHE)$(get SWA_KV_CACHE)$(get DRAFT_KV_CACHE)" ]]; then
+if [[ "$family" == mimo_v2 || "$family" == step5 || "$family" == muse_spark ]]; then
   p3c_check_settings=()
-  for key in GQA_KV_CACHE SWA_KV_CACHE DRAFT_KV_CACHE; do
+  while read -r key default _; do
     [[ -z "$(get "$key")" ]] && continue
     release_kv_cache p3c_check_value "$key"
     p3c_check_settings+=("$key=$p3c_check_value")
-    # Only proposed records require this additional resolver round trip.
-    # Qualified float and legacy MiMo records follow the unchanged launch path.
-    case "$family:$key:$p3c_check_value" in
-      mimo_v2:GQA_KV_CACHE:fp8|*:GQA_KV_CACHE:i8:i4|*:GQA_KV_CACHE:i4|\
-      step5:GQA_KV_CACHE:i8|muse_spark:GQA_KV_CACHE:i8|\
-      step5:SWA_KV_CACHE:i8|muse_spark:SWA_KV_CACHE:i8|\
-      *:DRAFT_KV_CACHE:i8|*:DRAFT_KV_CACHE:i4)
-        p3c_candidate=1 ;;
-    esac
-  done
+    [[ "$p3c_check_value" == "$default" ]] || p3c_candidate=1
+  done < <(family_kv_caches "$family" "$checkpoint_family")
 fi
 if ((p3c_candidate)); then
   kv_check_dir="$(cuteafd_cache_root)/run-config"

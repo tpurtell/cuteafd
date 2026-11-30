@@ -49,9 +49,9 @@ family_kv_caches() {
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8' 'DRAFT_KV_CACHE bf16' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
-    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 fp8 i8' 'DRAFT_KV_CACHE fp8 bf16 i8 i4' ;;
+    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 fp8 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
-    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8 i4' ;;
+    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
   esac
 }
 # Sliding-window layers that store the full-attention cache's format today: SWA_KV_CACHE
@@ -120,7 +120,9 @@ release_kv_swa_follows() {
   release_kv_cache "$1" SWA_KV_CACHE
   main_key="$(family_kv_swa_follows "$family")"
   [[ -n "$main_key" ]] || release_die "$family sliding-window layers have their own KV cache format"
-  [[ "$_release_swa_value" == "${main%%:*}" ]] ||
+  local coupled="$main"
+  [[ "$main_key" != MLA_KV_CACHE ]] || coupled="${main%%:*}"
+  [[ "$_release_swa_value" == "$coupled" ]] ||
     release_die "$family sliding-window layers store the $main_key format today: SWA_KV_CACHE=$_release_swa_value and $main_key=$main must match"
 }
 _spark_slot_keys() {

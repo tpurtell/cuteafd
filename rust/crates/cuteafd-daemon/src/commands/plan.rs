@@ -470,6 +470,23 @@ fn swa_follows(family: &str, swa: Option<cuteafd_core::KvPrecision>, default: cu
     Ok(())
 }
 
+/// A coupled GQA sliding ring must match both K and V, not just K.
+fn swa_follows_gqa(
+    family: &str,
+    swa: Option<cuteafd_core::KvPrecision>,
+    default: cuteafd_core::KvPrecision,
+    main: cuteafd_core::GqaKvFormat,
+) -> Result<()> {
+    let selected = swa.unwrap_or(default);
+    anyhow::ensure!(
+        cuteafd_core::GqaKvFormat::uniform(selected) == main,
+        "{family} sliding-window layers store the {GQA_KV_CACHE} format today: \
+         SWA_KV_CACHE={selected}{} and {GQA_KV_CACHE}={main} must match",
+        if swa.is_none() { " (default)" } else { "" }
+    );
+    Ok(())
+}
+
 /// The four KV cache keys as serve reads them for `family`, resolved to its physical
 /// layouts. A key for a kind of cache the family does not store, a value no layout of
 /// that kind stores, or a non-default value for a fixed cache is refused, never ignored.
@@ -495,17 +512,20 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             this key selects (its KV cache keys: {})",
             if keys.is_empty() { "none".to_string() } else { keys.join(", ") });
     }
-    // P3-C's integer drafter candidates arrive through the config channel until
-    // their actual serve argument lands. The existing float CLI remains exact.
-    if matches!(family,"step5"|"muse_spark"|"mimo_v2") {
-        let draft_choice = if args.explicit_settings.contains("draft_kv_cache") {
-            Some(args.draft_kv_cache.format().k)
-        } else {
-            cfg.get(DRAFT_KV_CACHE).filter(|v|!v.is_empty())
-                .map(|v|v.parse::<KvPrecision>()).transpose()
-                .with_context(||format!("{family} {DRAFT_KV_CACHE}"))?
+    // Proposed P3-C drafter precisions reach the config resolver before the
+    // existing concrete BF16/FP8 CLI and arena layouts are selected.
+    let draft_choice = if args.explicit_settings.contains("draft_kv_cache") {
+        Some(args.draft_kv_cache.label())
+    } else {
+        cfg.get(DRAFT_KV_CACHE).filter(|v| !v.is_empty()).map(String::as_str)
+    };
+    if let Err(error) = cuteafd_core::require_p3c_kv_serving(family, &set, draft_choice) {
+        return match error {
+            cuteafd_core::KvFormatError::Unknown(_) | cuteafd_core::KvFormatError::Single(_) => {
+                Err(anyhow::Error::new(error)).with_context(|| format!("{family} {DRAFT_KV_CACHE}"))
+            }
+            _ => Err(error.into()),
         };
-        cuteafd_core::require_p3c_kv_serving(family,&set,draft_choice)?;
     }
     // Every refusal names the family and the values it was given (canonical spelling).
     let named = [(MLA_KV_CACHE, set.mla.map(|f| f.to_string())), (GQA_KV_CACHE, set.gqa.map(|f| f.to_string())),
@@ -540,12 +560,12 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             "step5" => {
                 let default = kv.step5.format().k;
                 kv.step5 = set.gqa_planes(kv.step5)?;
-                swa_follows(family, set.swa, default, GQA_KV_CACHE, kv.step5.format().k)?;
+                swa_follows_gqa(family, set.swa, default, kv.step5.format())?;
             }
             "muse_spark" => {
                 let default = kv.muse.format().k;
                 kv.muse = set.gqa_rows(kv.muse)?;
-                swa_follows(family, set.swa, default, GQA_KV_CACHE, kv.muse.format().k)?;
+                swa_follows_gqa(family, set.swa, default, kv.muse.format())?;
             }
             // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
@@ -2334,19 +2354,57 @@ mod tests {
 
     #[test]
     fn p3c_prepared_values_refuse_pending_records_and_keep_current_defaults() {
-        if cuteafd_core::K3_P3C_KV_SERVING { return; }
-        for (family,key,value) in [
-            ("mimo_v2","GQA_KV_CACHE","fp8"),("mimo_v2","GQA_KV_CACHE","i8:i4"),
-            ("mimo_v2","DRAFT_KV_CACHE","i8"),("step5","GQA_KV_CACHE","i8"),
-            ("step5","SWA_KV_CACHE","i8"),("muse_spark","GQA_KV_CACHE","i4"),
-            ("muse_spark","DRAFT_KV_CACHE","i4"),
-        ] {
-            let error = resolved_kv(family,&[(key,value)]).unwrap_err();
-            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"),"{family} {key} {value}: {error:#}");
+        if !cuteafd_core::K3_P3C_KV_SERVING {
+            for (family, key, value) in [
+                ("mimo_v2", "GQA_KV_CACHE", "fp8"),
+                ("mimo_v2", "GQA_KV_CACHE", "i8:i4"),
+                ("mimo_v2", "DRAFT_KV_CACHE", "i8"),
+                ("step5", "GQA_KV_CACHE", "i8"),
+                ("step5", "SWA_KV_CACHE", "i8"),
+                ("muse_spark", "GQA_KV_CACHE", "i4"),
+                ("muse_spark", "DRAFT_KV_CACHE", "i8"),
+            ] {
+                let error = resolved_kv(family, &[(key, value)]).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("needs K3/K4 integrated serving"),
+                    "{family} {key} {value}: {error:#}"
+                );
+            }
         }
-        assert_eq!(resolved_kv("mimo_v2",&[("GQA_KV_CACHE","i8")]).unwrap().mimo.full,cuteafd_core::MimoKvLayout::I8);
-        assert_eq!(resolved_kv("step5",&[]).unwrap().step5,cuteafd_core::GqaPlaneKvLayout::Fp8);
-        assert_eq!(resolved_kv("muse_spark",&[]).unwrap().muse,cuteafd_core::GqaRowKvLayout::Bf16);
+        for family in ["mimo_v2", "muse_spark"] {
+            let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
+            assert!(format!("{error:#}").contains("windowed"));
+        }
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8")]).unwrap().mimo.full,
+            cuteafd_core::MimoKvLayout::I8
+        );
+        assert_eq!(
+            resolved_kv("step5", &[]).unwrap().step5,
+            cuteafd_core::GqaPlaneKvLayout::Fp8
+        );
+        assert_eq!(
+            resolved_kv("muse_spark", &[]).unwrap().muse,
+            cuteafd_core::GqaRowKvLayout::Bf16
+        );
+    }
+
+    #[test]
+    fn p3c_coupled_swa_must_match_both_gqa_components() {
+        use cuteafd_core::{GqaKvFormat, KvPrecision};
+        let split = GqaKvFormat {
+            k: KvPrecision::I8,
+            v: KvPrecision::I4,
+        };
+        for family in ["step5", "muse_spark"] {
+            assert!(swa_follows_gqa(family, Some(KvPrecision::I8), KvPrecision::I8, split).is_err());
+            assert!(swa_follows_gqa(
+                family,
+                Some(KvPrecision::I8),
+                KvPrecision::I8,
+                GqaKvFormat::uniform(KvPrecision::I8),
+            ).is_ok());
+        }
     }
 
     #[test]

@@ -97,7 +97,6 @@ pub enum KvFormatError {
     NeedsK2Kernels { family: String, choice: String },
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-C); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String },
-
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -515,75 +514,59 @@ impl PhysicalKvLayout for MlaKvLayout {
 }
 parse_layout!(MlaKvLayout, MlaKvFormat);
 
-/// P3-C's prospective K1/K3 cache geometry. Keep it separate from the shipping
-/// float and legacy signed MiMo layouts until every reader/writer, owning arena,
-/// launch argument and admission path is qualified. A label alone cannot change bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum P3cGqaRecord {
-    Rows(super::GqaRowIntKvLayout),
-    Planes(super::GqaPlaneIntKvLayout),
-    MimoFp8,
-}
-impl P3cGqaRecord {
-    /// The curated K3 asymmetric record; Step-5 owns two independent planes.
-    pub fn integer(family:&str, format:GqaKvFormat)->Option<Self> {
-        use KvPrecision::*;
-        let (row,plane)=match (format.k,format.v) {
-            (I8,I8)=>(super::GqaRowIntKvLayout::I8,super::GqaPlaneIntKvLayout::I8),
-            (I8,I4)=>(super::GqaRowIntKvLayout::I8I4,super::GqaPlaneIntKvLayout::I8I4),
-            (I4,I4)=>(super::GqaRowIntKvLayout::I4,super::GqaPlaneIntKvLayout::I4),
-            _=>return None,
-        };
-        match family {
-            "step5"=>Some(Self::Planes(plane)),
-            "muse_spark"|"mimo_v2"=>Some(Self::Rows(row)),
-            _=>None,
-        }
-    }
-    pub const fn record_bytes(self,heads:usize,k:usize,v:usize)->usize {
-        match self {
-            Self::Rows(r)=>r.record_bytes(heads,k,v),
-            Self::Planes(p)=>p.k_plane(heads,k).record_bytes+p.v_plane(heads,v).record_bytes,
-            Self::MimoFp8=>MimoKvLayout::Fp8.record_bytes(heads,k,v),
-        }
-    }
-    pub const fn program_suffix(self)->&'static str {
-        match self{
-            Self::Rows(r)=>r.program_suffix(),
-            Self::Planes(r)=>r.program_suffix(),
-            Self::MimoFp8=>MimoKvLayout::Fp8.program_tag(),
-        }
-    }
-}
-/// This switch must not change on a kernel pin alone. Phase 3-C requires
-/// end-to-end native readers/writers, independently planned owners and serving
-/// flags, prefix identity and measured qualification before enabling new formats.
-/// The current preparatory selector intentionally never maps the new asymmetric
-/// i8 record onto MiMo's existing signed i8 representation.
+/// P3-C is a staging selector only. Do not enable new physical records until
+/// readers/writers, capacity/admission, prefix identity and qualification land.
+/// Legacy MiMo i8 keeps its signed per-32 record, not K1's asymmetric record.
 pub const K3_P3C_KV_SERVING: bool = false;
 
-/// Apply the P3-C serving gate before resolving the current concrete engine
-/// layouts, including when a launch's drafter is disabled.
-pub fn require_p3c_kv_serving(family:&str,set:&KvFormatSet,draft:Option<KvPrecision>)->Result<(),KvFormatError>{
+/// Reject prospective records before resolving the current concrete layouts,
+/// including when a launch's drafter is disabled.
+pub fn require_p3c_kv_serving(
+    family: &str,
+    set: &KvFormatSet,
+    draft: Option<&str>,
+) -> Result<(), KvFormatError> {
     use KvPrecision::*;
-    if !matches!(family,"mimo_v2"|"step5"|"muse_spark"){return Ok(())}
-    let reject=|key,choice:String|Err(KvFormatError::NeedsK3Serving{family:family.into(),key,choice});
+    let mimo = family == "mimo_v2";
+    let step = family == "step5";
+    let muse = family == "muse_spark";
+    if !(mimo || step || muse) {
+        return Ok(());
+    }
+    let reject = |key, choice: String| {
+        Err(KvFormatError::NeedsK3Serving {
+            family: family.into(),
+            key,
+            choice,
+        })
+    };
+    // Both selectable P3-C drafters have windowed rings; i4 is not a
+    // prospective record for either. Reject independently of the staging gate.
+    let draft = draft.map(str::parse::<KvPrecision>).transpose()?;
+    if (mimo || muse) && draft == Some(I4) {
+        return Err(KvFormatError::Unsupported {
+            cache: "DRAFT_KV_CACHE (windowed)",
+            choice: "i4".into(),
+            supported: "fp8, bf16, i8",
+        });
+    }
     if !K3_P3C_KV_SERVING {
-        if let Some(gqa)=set.gqa {
-            // Legacy MiMo full i8 remains its existing signed g32 format, not K1.
-            let legacy=family=="mimo_v2" && gqa==GqaKvFormat::uniform(I8);
-            if !legacy && (P3cGqaRecord::integer(family,gqa).is_some()
-                || (family=="mimo_v2" && gqa==GqaKvFormat::uniform(Fp8))) {
-                return reject("GQA_KV_CACHE",gqa.to_string())
+        if let Some(gqa) = set.gqa {
+            let candidate = match (gqa.k, gqa.v) {
+                (I8, I8) => !mimo,
+                (I8, I4) | (I4, I4) => true,
+                (Fp8, Fp8) => mimo,
+                _ => false,
+            };
+            if candidate {
+                return reject("GQA_KV_CACHE", gqa.to_string());
             }
         }
-        if let Some(swa)=set.swa {
-            if swa==I8 && family!="mimo_v2" {return reject("SWA_KV_CACHE",swa.to_string())}
+        if !mimo && set.swa == Some(I8) {
+            return reject("SWA_KV_CACHE", "i8".into());
         }
-        if let Some(draft)=draft {
-            if matches!(family,"mimo_v2"|"muse_spark") && matches!(draft,I8|I4) {
-                return reject("DRAFT_KV_CACHE",draft.to_string())
-            }
+        if (mimo || muse) && draft == Some(I8) {
+            return reject("DRAFT_KV_CACHE", "i8".into());
         }
     }
     Ok(())
@@ -592,22 +575,27 @@ pub fn require_p3c_kv_serving(family:&str,set:&KvFormatSet,draft:Option<KvPrecis
 #[cfg(test)]
 mod p3c_prep_tests {
     use super::*;
+
     #[test]
-    fn p3c_prospective_formats_use_native_record_geometry_and_keep_shipping_mimo() {
-        let i8=GqaKvFormat::uniform(KvPrecision::I8);
-        let split=GqaKvFormat{k:KvPrecision::I8,v:KvPrecision::I4};
-        let mimo=P3cGqaRecord::integer("mimo_v2",split).unwrap();
-        assert_eq!(mimo.record_bytes(8,192,128),super::super::GqaRowIntKvLayout::I8I4.record_bytes(8,192,128));
-        assert_eq!(mimo.program_suffix(),"_kv_i8_i4");
-        let step=P3cGqaRecord::integer("step5",i8).unwrap();
-        assert_eq!(step.record_bytes(8,192,192),2*super::super::GqaPlaneIntKvLayout::I8.k_plane(8,192).record_bytes);
-        let muse=P3cGqaRecord::integer("muse_spark",i8).unwrap();
-        assert_eq!(muse.record_bytes(8,64,64),1072);
-        let set=KvFormatSet{gqa:Some(i8),..Default::default()};
-        assert!(require_p3c_kv_serving("mimo_v2",&set,None).is_ok());
-        assert!(require_p3c_kv_serving("step5",&set,None).is_err());
-        assert!(require_p3c_kv_serving("muse_spark",&set,None).is_err());
-        assert!(require_p3c_kv_serving("muse_spark",&KvFormatSet::default(),Some(KvPrecision::I8)).is_err());
+    fn p3c_preparation_refuses_unintegrated_records_and_windowed_i4() {
+        let i8 = GqaKvFormat::uniform(KvPrecision::I8);
+        let set = KvFormatSet {
+            gqa: Some(i8),
+            ..Default::default()
+        };
+        assert!(require_p3c_kv_serving("mimo_v2", &set, None).is_ok());
+        assert!(require_p3c_kv_serving("step5", &set, None).is_err());
+        assert!(require_p3c_kv_serving("muse_spark", &set, None).is_err());
+        for family in ["mimo_v2", "muse_spark"] {
+            assert!(matches!(
+                require_p3c_kv_serving(family, &KvFormatSet::default(), Some("i4")),
+                Err(KvFormatError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                require_p3c_kv_serving(family, &KvFormatSet::default(), Some("i8")),
+                Err(KvFormatError::NeedsK3Serving { .. })
+            ));
+        }
     }
 }
 
