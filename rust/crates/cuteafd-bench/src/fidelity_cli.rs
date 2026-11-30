@@ -2077,6 +2077,411 @@ mod tests {
         }
     }
 
+    /// CONSTRUCTED TEST DATA only: saved files for the real argument parser and command. Never quality evidence.
+    struct Saved { dir: tempfile::TempDir, cache: PathBuf, full: Run }
+    impl Saved {
+        /// A Full run that passes every check, so a rule's first case can only be refused by that rule.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, full) = constructed_publication(dir.path());
+            Self { dir, cache, full }
+        }
+        /// Only for files that are refused before the dataset is loaded.
+        fn light() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("no-cache");
+            Self { dir, cache, full: synthetic_full_run("decode-shaped", "reference", Vec::new()) }
+        }
+        fn path(&self, name: &str) -> PathBuf { self.dir.path().join(name) }
+        fn command(&self, a: &[u8], b: &[u8], path: &str) -> Result<bool> {
+            std::fs::write(self.path("candidate.json"), a).unwrap();
+            std::fs::write(self.path("baseline.json"), b).unwrap();
+            let argv = ["fidelity".into(), "paired-evidence".into(), self.path("candidate.json"), self.path("baseline.json"),
+                "--score-path".into(), path.into(), "--dataset-cache".into(), self.cache.clone(),
+                "--out".into(), self.path("report.json")];
+            execute(Cli::try_parse_from(argv).unwrap().args)
+        }
+        /// An error (the daemon exits 1), with every text in `wanted` and no report. If the bad files get through,
+        /// the panic names the case and its result.
+        fn refuses(&self, case: &str, a: &[u8], b: &[u8], path: &str, wanted: &[&str]) {
+            match self.command(a, b, path) {
+                Ok(met) => {
+                    let report: Value = serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap()).unwrap();
+                    panic!("{case}: got through: outcome {}, report_checks_met {}, exit {}", report["outcome"],
+                        report["report_checks_met"], if met { 0 } else { 3 });
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    for text in wanted { assert!(message.contains(*text), "{case}: wrong message: {message}"); }
+                    assert!(message.len() < 1500 && !message.contains("\"records\""), "{case}: the error prints too much");
+                    assert!(!self.path("report.json").exists(), "{case}: a report was written");
+                }
+            }
+        }
+        fn accepts(&self, case: &str, a: &[u8], b: &[u8], path: &str) {
+            assert!(self.command(a, b, path).unwrap(), "{case}");
+            let report: Value = serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap()).unwrap();
+            assert_eq!((&report["outcome"], &report["report_checks_met"]), (&json!("comparison_passed"), &json!(true)), "{case}");
+            std::fs::remove_file(self.path("report.json")).unwrap();
+        }
+        /// The real `derive-standard` output for one Full run, used for both shapes.
+        fn derived(&self, decode: &Run) -> Value {
+            let mut prefill = decode.clone();
+            prefill.path_shape = "prefill-shaped".into();
+            write_json(&self.path("full-decode.json"), decode);
+            write_json(&self.path("full-prefill.json"), &prefill);
+            let out = self.path("derived.json");
+            derive_standard(&DeriveStandardArgs { full_decode: self.path("full-decode.json"),
+                full_prefill: self.path("full-prefill.json"), out: out.clone(), verify_direct: None,
+                dataset_cache: Some(self.cache.clone()) }).unwrap();
+            serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap()
+        }
+    }
+    fn bytes(value: &impl serde::Serialize) -> Vec<u8> { serde_json::to_vec(value).unwrap() }
+    /// The wrapped report that the normal commands write.
+    fn wrapped(run: &Run) -> Value { crate::panels::fidelity::record(run, None) }
+    fn edited(run: &Run, edit: impl Fn(&mut Value)) -> Vec<u8> {
+        let mut value = serde_json::to_value(run).unwrap();
+        edit(&mut value);
+        bytes(&value)
+    }
+    fn small(run: &Run, shape: &str) -> Run {
+        let mut run = run.clone();
+        run.score.records.truncate(2);
+        run.path_shape = format!("{shape}-shaped");
+        run
+    }
+    fn with_family(run: &Run, family: &str) -> Run {
+        let mut run = run.clone();
+        run.family = Some(family.into());
+        run.settings["family"] = json!(family);
+        run
+    }
+    fn remove(value: &mut Value, key: &str) { value.as_object_mut().unwrap().remove(key); }
+    /// The bad file in the candidate, then in the baseline, then in both.
+    fn each_arm<'a>(bad: &'a [u8], good: &'a [u8]) -> [(&'static str, &'static str, &'a [u8], &'a [u8]); 3] {
+        [("bad candidate", "candidate: ", bad, good), ("bad baseline", "baseline: ", good, bad),
+            ("both bad", "candidate: ", bad, bad)]
+    }
+
+    #[test]
+    fn paired_evidence_accepts_valid_plain_and_wrapped_files() {
+        let files = Saved::new();
+        let (plain, whole) = (bytes(&files.full), bytes(&wrapped(&files.full)));
+        files.accepts("plain Full pair", &plain, &plain, "decode");
+        files.accepts("wrapped Full decode against a plain run", &whole, &plain, "decode");
+        // A plain run can have its own valid verdict.
+        let own = edited(&files.full, |v| v["verdict"] = json!(crate::fidelity::verdict(&files.full)));
+        files.accepts("plain run with its own verdict", &own, &plain, "decode");
+        let mut prefill = files.full.clone();
+        prefill.path_shape = "prefill-shaped".into();
+        let whole = bytes(&wrapped(&prefill));
+        files.accepts("wrapped Full prefill", &whole, &whole, "prefill");
+    }
+
+    #[test]
+    fn paired_evidence_refuses_a_bad_saved_policy() {
+        let files = Saved::new();
+        let good = wrapped(&files.full);
+        let mut bad = good.clone();
+        bad["verdict"]["scoring_policy"] = json!("future_policy_v9");
+        files.refuses("unknown decode policy, bad candidate", &bytes(&bad), &bytes(&good), "decode",
+            &["candidate: ", "verdict.scoring_policy is \"future_policy_v9\""]);
+        let edits: [(&str, fn(&mut Value, &str)); 13] = [
+            (" is missing", |v, key| remove(v, key)),
+            (" is null", |v, key| v[key] = Value::Null),
+            (" is \"calibrated-generated\"", |v, key| v[key] = json!("calibrated-generated")),
+            (" is a number", |v, key| v[key] = json!(42)),
+            (" is an array", |v, key| v[key] = json!(["calibrated-generated"])),
+            (".scoring_policy is missing", |v, key| remove(&mut v[key], "scoring_policy")),
+            (".scoring_policy is null", |v, key| v[key]["scoring_policy"] = Value::Null),
+            (".scoring_policy is \"future_policy_v9\"", |v, key| v[key]["scoring_policy"] = json!("future_policy_v9")),
+            (".scoring_policy is \"Calibrated-Generated\"", |v, key| v[key]["scoring_policy"] = json!("Calibrated-Generated")),
+            (".scoring_policy is \" calibrated-generated\"", |v, key| v[key]["scoring_policy"] = json!(" calibrated-generated")),
+            (".scoring_policy is a number", |v, key| v[key]["scoring_policy"] = json!(42)),
+            (".scoring_policy is an object", |v, key| v[key]["scoring_policy"] = json!({"name": "calibrated-generated"})),
+            (".scoring_policy is \"minimax-generated-aggregate\"", |v, key| v[key]["scoring_policy"] = json!("minimax-generated-aggregate")),
+        ];
+        for (shape, key, other) in [("decode", "verdict", "prefill_verdict"), ("prefill", "prefill_verdict", "verdict")] {
+            let mut good = wrapped(&small(&files.full, shape));
+            // A valid verdict for the other shape must never be used instead.
+            good[other] = good[key].clone();
+            for (wanted, edit) in edits {
+                let mut bad = good.clone();
+                edit(&mut bad, key);
+                let wanted = format!("{key}{wanted}");
+                for (which, arm, a, b) in each_arm(&bytes(&bad), &bytes(&good)) {
+                    files.refuses(&format!("{shape} {wanted}, {which}"), a, b, shape, &[arm, &wanted, "Editing the file isn't a fix"]);
+                }
+            }
+            // A plain run can leave out its verdict, but a bad one is still refused.
+            let plain = small(&files.full, shape);
+            let bad = edited(&plain, |v| v[key] = json!({"scoring_policy": "future_policy_v9"}));
+            for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                files.refuses(&format!("plain {shape} policy, {which}"), a, b, shape, &[arm, "\"future_policy_v9\""]);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_an_unknown_family() {
+        let files = Saved::new();
+        let bad = bytes(&with_family(&files.full, "new_family_v9"));
+        files.refuses("unknown family, both arms", &bad, &bad, "decode", &["candidate: ", "run.family is \"new_family_v9\""]);
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            for family in [json!("Qwen4"), json!(" qwen4"), json!("qwen4 "), json!(""), json!("minimax"), json!("kimi_k31"),
+                json!("ernie55_flash"), json!("dflash2"), json!("dspark"), json!(42), json!(true), json!(["qwen4"]), json!({})] {
+                let bad = edited(&plain, |v| { v["family"] = family.clone(); v["settings"]["family"] = family.clone(); });
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("{shape} family {family}, {which}"), a, b, shape, &[arm, "run.family is "]);
+                }
+            }
+        }
+    }
+
+    /// Route 1 in #114: the server couldn't read its settings. These are constructed files, not a real failure.
+    #[test]
+    fn paired_evidence_refuses_a_run_from_unreadable_settings() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| { remove(v, "family"); v["settings"] = json!({}); });
+        files.refuses("unreadable settings, both arms", &bad, &bad, "decode", &["candidate: ", "run.family is missing"]);
+        let edits: [fn(&mut Value); 4] = [
+            |v| v["settings"] = json!({}),
+            |v| remove(v, "settings"),
+            |v| v["settings"] = Value::Null,
+            |v| v["settings"] = json!({"model": "constructed", "family": null, "executor": "", "snapshot": null,
+                "settings": [], "build": "constructed"}),
+        ];
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            for (i, edit) in edits.into_iter().enumerate() {
+                let bad = edited(&plain, |v| { remove(v, "family"); edit(v); });
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("unreadable settings {shape} {i}, {which}"), a, b, shape, &[arm, "run.family is missing"]);
+                }
+            }
+        }
+    }
+
+    /// Route 2 in #114: an older server saved normal settings but no family. These are constructed files.
+    #[test]
+    fn paired_evidence_refuses_an_older_server_without_a_family() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| { remove(v, "family"); v["settings"]["family"] = Value::Null; });
+        files.refuses("older server, both arms", &bad, &bad, "decode", &["candidate: ", "run.family is missing"]);
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            let edits: [(&str, fn(&mut Value)); 3] = [
+                ("run.family is missing", |v| { remove(v, "family"); v["settings"]["family"] = Value::Null; }),
+                ("run.family is missing", |v| { remove(v, "family"); remove(&mut v["settings"], "family"); }),
+                ("run.family is null", |v| { v["family"] = Value::Null; v["settings"]["family"] = Value::Null; }),
+            ];
+            for (i, (wanted, edit)) in edits.into_iter().enumerate() {
+                let bad = edited(&plain, edit);
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("older server {shape} {i}, {which}"), a, b, shape, &[arm, wanted]);
+                }
+            }
+        }
+        // derive-standard accepts two Full runs without a family (#114), but this report must refuse its output.
+        let mut missing = files.full.clone();
+        missing.family = None;
+        missing.settings["family"] = Value::Null;
+        let derived = bytes(&files.derived(&missing));
+        for shape in ["decode", "prefill"] {
+            files.refuses(&format!("derived Standard {shape} without a family"), &derived, &derived, shape,
+                &["candidate: ", "run.family is missing"]);
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_a_family_that_differs_from_its_settings() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| v["settings"]["family"] = json!("glm5"));
+        files.refuses("settings.family differs, both arms", &bad, &bad, "decode",
+            &["candidate: ", "settings.family is \"glm5\"", "run.family is \"qwen4\""]);
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            for family in [json!("glm5"), json!("Qwen4"), json!(""), Value::Null, json!(42), json!(["qwen4"])] {
+                let bad = edited(&plain, |v| v["settings"]["family"] = family.clone());
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("{shape} settings.family {family}, {which}"), a, b, shape, &[arm, "settings.family is "]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_empty_or_missing_settings() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| v["settings"] = json!({}));
+        files.refuses("empty settings, both arms", &bad, &bad, "decode",
+            &["candidate: ", "settings.family is missing (settings is an empty object)"]);
+        let edits: [(&str, fn(&mut Value)); 5] = [
+            ("(settings is an empty object)", |v| v["settings"] = json!({})),
+            ("(settings is missing)", |v| remove(v, "settings")),
+            ("(settings is null)", |v| v["settings"] = Value::Null),
+            ("(settings is an array)", |v| v["settings"] = json!([])),
+            ("settings.family is missing (settings is an object)", |v| remove(&mut v["settings"], "family")),
+        ];
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            for (wanted, edit) in edits {
+                let bad = edited(&plain, edit);
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("{shape} {wanted}, {which}"), a, b, shape, &[arm, wanted]);
+                }
+            }
+        }
+    }
+
+    /// compare_paired would also refuse this pair, because settings.family differs. This check runs first and names both arms.
+    #[test]
+    fn paired_evidence_refuses_different_families_in_each_arm() {
+        let files = Saved::light();
+        for shape in ["decode", "prefill"] {
+            let (a, b) = (small(&files.full, shape), with_family(&small(&files.full, shape), "glm5"));
+            files.refuses(&format!("different families, {shape}"), &bytes(&a), &bytes(&b), shape,
+                &["run.family differs", "candidate is Some(\"qwen4\")", "baseline is Some(\"glm5\")"]);
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_minimax_rules_on_another_dataset() {
+        let files = Saved::new();
+        let minimax = bytes(&wrapped(&with_family(&files.full, "minimax_m3")));
+        files.refuses("MiniMax on another dataset, both arms", &minimax, &minimax, "decode",
+            &["candidate: run.family is Some(\"minimax_m3\")", "isn't MiniMax's pinned dataset"]);
+        // With both arms MiniMax, either saved policy (or both) being calibrated is refused.
+        for (shape, key) in [("decode", "verdict"), ("prefill", "prefill_verdict")] {
+            let good = wrapped(&with_family(&small(&files.full, shape), "minimax_m3"));
+            assert_eq!(good[key]["scoring_policy"], "minimax-generated-aggregate");
+            let mut bad = good.clone();
+            bad[key]["scoring_policy"] = json!("calibrated-generated");
+            for (which, arm, a, b) in each_arm(&bytes(&bad), &bytes(&good)) {
+                files.refuses(&format!("MiniMax {shape} with a calibrated policy, {which}"), a, b, shape,
+                    &[arm, ".scoring_policy is \"calibrated-generated\""]);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_unwrapped_standard_and_minimax_runs() {
+        let files = Saved::new();
+        let standard = files.derived(&files.full);
+        let whole = bytes(&standard);
+        for shape in ["decode", "prefill"] {
+            let plain = bytes(&standard[shape]);
+            for (which, arm, a, b) in each_arm(&plain, &whole) {
+                files.refuses(&format!("plain Standard {shape}, {which}"), a, b, shape, &[arm, "must be in a wrapped report"]);
+            }
+            let minimax = with_family(&small(&files.full, shape), "minimax_m3");
+            for (which, arm, a, b) in each_arm(&bytes(&minimax), &bytes(&wrapped(&minimax))) {
+                files.refuses(&format!("plain MiniMax {shape}, {which}"), a, b, shape, &[arm, "must be in a wrapped report"]);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_a_plain_run_with_wrapped_fields() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| v["derivation"] = json!({}));
+        files.refuses("plain run with derivation, both arms", &bad, &bad, "decode", &["candidate: ", "also has derivation"]);
+        for shape in ["decode", "prefill"] {
+            let plain = small(&files.full, shape);
+            for key in ["decode", "prefill", "per_window", "prefill_per_window", "paired", "derivation", "derived_from_full"] {
+                let bad = edited(&plain, |v| v[key] = Value::Null);
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                    files.refuses(&format!("plain {shape} with {key}, {which}"), a, b, shape, &[arm, key]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_a_plain_run_with_the_other_shapes_verdict() {
+        let files = Saved::new();
+        let bad = edited(&files.full, |v| v["prefill_verdict"] = json!(crate::fidelity::verdict(&files.full)));
+        files.refuses("decode run with prefill_verdict, both arms", &bad, &bad, "decode", &["candidate: ", "also has prefill_verdict"]);
+        for (shape, other) in [("decode", "prefill_verdict"), ("prefill", "verdict")] {
+            let plain = small(&files.full, shape);
+            let bad = edited(&plain, |v| v[other] = json!(crate::fidelity::verdict(&plain)));
+            for (which, arm, a, b) in each_arm(&bad, &bytes(&plain)) {
+                files.refuses(&format!("{shape} run with {other}, {which}"), a, b, shape, &[arm, other]);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_an_unknown_file_schema() {
+        let files = Saved::new();
+        let mut bad = wrapped(&files.full);
+        bad["schema"] = json!("cuteafd.fidelity.other/1");
+        let bad = bytes(&bad);
+        files.refuses("wrapped report with another schema, both arms", &bad, &bad, "decode",
+            &["candidate: ", "top-level schema is \"cuteafd.fidelity.other/1\""]);
+        for shape in ["decode", "prefill"] {
+            let good = wrapped(&small(&files.full, shape));
+            for schema in [json!("cuteafd.fidelity.width-sweep/1"), json!("cuteafd.fidelity.run/1"), json!(2), Value::Null] {
+                let mut bad = good.clone();
+                bad["schema"] = schema.clone();
+                for (which, arm, a, b) in each_arm(&bytes(&bad), &bytes(&good)) {
+                    files.refuses(&format!("{shape} schema {schema}, {which}"), a, b, shape, &[arm, "top-level schema is "]);
+                }
+            }
+            // A wrapped report without the chosen run, and files that aren't objects, keep the existing error.
+            let mut bad = good.clone();
+            remove(&mut bad, shape);
+            for bad in [bytes(&bad), b"[]".to_vec(), b"null".to_vec()] {
+                for (which, arm, a, b) in each_arm(&bad, &bytes(&good)) {
+                    files.refuses(&format!("{shape} without a run, {which}"), a, b, shape, &[arm, "missing selected scoring path"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_evidence_refuses_repeated_json_keys() {
+        fn repeat(json: &str, old: &str, new: &str) -> Vec<u8> {
+            let changed = json.replacen(old, new, 1);
+            assert_ne!(changed, json, "{old} isn't in the file");
+            changed.into_bytes()
+        }
+        let files = Saved::new();
+        let good = serde_json::to_string(&wrapped(&files.full)).unwrap();
+        // The existing parser keeps the last policy, so this bad one is hidden.
+        let bad = repeat(&good, "\"verdict\":{", "\"verdict\":{\"scoring_policy\":\"future_policy_v9\",");
+        files.refuses("hidden policy, both arms", &bad, &bad, "decode", &["candidate: ", "repeated JSON key \"scoring_policy\""]);
+        for (shape, key, windows) in [("decode", "verdict", "per_window"), ("prefill", "prefill_verdict", "prefill_per_window")] {
+            let good = serde_json::to_string(&wrapped(&small(&files.full, shape))).unwrap();
+            let verdict = format!("\"{key}\":{{");
+            let cases = [
+                ("top level", "tier", repeat(&good, "{", "{\"tier\":\"other\",")),
+                ("verdict", "scoring_policy", repeat(&good, &verdict, &format!("{verdict}\"scoring_policy\":1,"))),
+                ("escaped", "scoring_policy", repeat(&good, &verdict, &format!("{verdict}\"scoring\\u005fpolicy\":1,"))),
+                ("settings", "family", repeat(&good, "\"settings\":{", "\"settings\":{\"family\":\"other\",")),
+                ("an object in an array", "name", repeat(&good, "\"settings\":[", "\"settings\":[{\"name\":1,\"name\":2},")),
+                ("a row", "nll", repeat(&good, "\"records\":[{", "\"records\":[{\"nll\":9,")),
+                ("an unused part", "unused", repeat(&good, &format!("\"{windows}\":{{"),
+                    &format!("\"{windows}\":{{\"x\":{{\"unused\":1,\"unused\":2}},"))),
+            ];
+            for (place, name, bad) in &cases {
+                let wanted = format!("repeated JSON key \"{name}\"");
+                for (which, arm, a, b) in each_arm(bad, good.as_bytes()) {
+                    files.refuses(&format!("{shape} repeated key in {place}, {which}"), a, b, shape, &[arm, &wanted]);
+                }
+            }
+            let deep = format!("{{\"deep\":{}{},", "[".repeat(200), "]".repeat(200));
+            for (wanted, bad) in [("trailing characters", format!("{good}{{}}").into_bytes()),
+                ("recursion limit exceeded", repeat(&good, "{", &deep))] {
+                for (which, arm, a, b) in each_arm(&bad, good.as_bytes()) {
+                    files.refuses(&format!("{shape} {wanted}, {which}"), a, b, shape, &[arm, "invalid JSON", wanted]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn paired_evidence_arguments_are_fixed() {
         let base = ["fidelity", "paired-evidence", "a", "b", "--out", "o"];

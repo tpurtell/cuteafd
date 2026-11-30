@@ -723,6 +723,36 @@ this report and its quality result stays unproven. GLM 5.3 Flash's manifest
 hash isn't pinned in code, so its report has `manifest_pinned_in_code: false`.
 A derived Standard file can't prove that its `nll` values match its parent full
 runs; that's a separate required check.
+Before reading a run, the report checks its saved JSON. It refuses each problem
+below, names the arm, and writes no file:
+- **File type:** a plain run has the run schema at the top, and none of the
+  fields that only wrapped reports have. A wrapped report has no top-level
+  schema, and needs the chosen shape's run and its own verdict. Mixed files, and
+  using the other shape's verdict, are refused. Standard-v2 and MiniMax runs
+  must be wrapped. A Full run copied out of another family's wrapped report
+  looks just like a plain run, so the report can't detect that.
+- **Policy:** a saved verdict must be an object with the exact `scoring_policy`
+  for `run.family`. A missing, null, unknown or different policy is refused, so
+  some older reports can't be used. A matching policy doesn't prove that the
+  saved verdict was correct, so the report recalculates it.
+- **Family:** `run.family` must be an exact name a server saves for a target.
+  It must match `settings.family` and the other arm. MiniMax's policy is allowed
+  only with its exact pinned dataset, and that dataset needs MiniMax's family. A
+  known family doesn't prove that another dataset is the right one, or catch a
+  new server that reuses a name. If a family's policy changes, this rule must be
+  reviewed. Ernie isn't on the list because it isn't served yet.
+- **Repeated keys:** a key can't appear twice in any JSON object, after its
+  escapes are decoded. Names are compared exactly, without Unicode
+  normalization. Too much nesting and trailing data are refused too. The normal
+  parser still reads every value.
+
+Current writers can still save a run without a family if a server can't read its
+settings, or if an older server doesn't save one (#114). Refusing those runs
+keeps a bad report from passing, but can't give back their GPU time. Make a new
+export, or a new run on a current server. A rescore needs separate approval and
+verified evidence of the server that made the run, including its family.
+Without that, the result is unproven. Editing the file isn't a fix.
+
 Diagnostic `--tap-layers 0,1,2,3` requires `--window` and unique layer IDs
 0..59. It writes F32 input/post-attention/final residuals and BF16 projected
 attention/local-MLP branches in `NEW_DIR/layer-taps/ID`, with zero-based input-row

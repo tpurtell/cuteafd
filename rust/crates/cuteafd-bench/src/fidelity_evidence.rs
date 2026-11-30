@@ -2,14 +2,16 @@
 //! the generated-row NLL limit and block C's numbers to the unchanged paired comparison
 //! and official verdicts. It is one input to a decision, never the decision.
 use crate::fidelity::{compare_paired, comparison_settings, pairs, verdict, BlockC, Comparison, Pairing,
-    PassConditions, Run, Verdict, BLOCK_C_NLL_LIMIT, BLOCK_C_TRIPWIRE};
-use crate::fidelity_dataset::{standard_ids, standard_windows, REPOSITORY, STANDARD_SPLIT_SHA256, STANDARD_TIER};
+    PassConditions, Run, ScoringPolicy, Verdict, BLOCK_C_NLL_LIMIT, BLOCK_C_TRIPWIRE};
+use crate::fidelity_dataset::{standard_ids, standard_windows, MINIMAX_M3_CONFIG, MINIMAX_M3_REVISION, REPOSITORY,
+    STANDARD_SPLIT_SHA256, STANDARD_TIER};
 use crate::reference::{Fidelity, Position, Reference};
 use anyhow::{bail, ensure, Context, Result};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,18 @@ pub const BOOTSTRAP: usize = 5000;
 pub const SEED: u64 = 20260829;
 /// Nats/token above the baseline, on the generated rows of each required panel.
 pub const NLL_LIMIT: f64 = 0.005;
+
+/// Every family name a server saves for a target run. Drafters aren't targets, and Ernie isn't served yet.
+/// A test compares this list with the planner's registry, but can't find a new server that reuses a name.
+/// Every family here except `minimax_m3` uses the calibrated policy. If that changes, review this rule.
+const FAMILIES: [&str; 16] = ["deepseek_v4", "deepseek_v41", "glm5", "glm5_flash", "hy4", "hy4_flash", "inkling2",
+    "inkling2_mini", "kimi_k3", "mimo_v2", "minimax_m3", "mistral_large4", "muse_spark", "qwen3_5", "qwen4", "step5"];
+const RUN_SCHEMA: &str = "cuteafd.fidelity.run/2";
+/// Top-level keys that a wrapped report can have, but a plain run can't.
+const WRAPPED_ONLY: [&str; 7] = ["decode", "prefill", "per_window", "prefill_per_window", "paired", "derivation",
+    "derived_from_full"];
+const FIX: &str = "Make a new export, or a new run on a current server that reports its family. A rescore needs separate \
+approval and verified evidence of the server that made the run, including its family. Editing the file isn't a fix";
 
 const SCOPE: &str = "This report covers one run pair: one tier and one scoring shape. A full result needs \
 a report for every required panel, and a missing report is not a pass. It is not proof that the record qualifies: \
@@ -39,6 +53,14 @@ agreed separately; otherwise the record is unproven",
 saved_derivation holds only what the file says",
     "the frozen manifest hash, when manifest_pinned_in_code is false",
     "whether this dataset is the required one for the checkpoint",
+    "whether a known family is the right one for its dataset (only MiniMax is tied to its exact pinned dataset), and \
+servers that reuse a known family name",
+    "whether a saved verdict was correct: a matching policy doesn't prove that, so the verdict is recalculated",
+    "whether a plain Full run was copied out of a wrapped report, except that Standard-v2 and MiniMax must be wrapped",
+    "why a run has no family (#114): the server couldn't read its settings, or it was an older server that didn't \
+save one. Current writers can still save these runs. This report refuses them, but can't give back their GPU time. A \
+rescore needs separate approval and verified evidence of the server that made the run, including its family; without \
+that, the result is unproven",
     "whether the baseline is a valid, frozen BF16 baseline",
     "pinned settings across formats: the pairing rules let only the settings in fidelity.rs PRECISION_SETTINGS \
 differ. Its KV record settings are kv-format, mla-kv-cache and gqa-kv-cache. It doesn't list swa-kv-cache or \
@@ -62,10 +84,108 @@ pub struct LoadedRun {
     pub run: Run,
 }
 
-/// Read `path` once, then hash and parse those same bytes.
+/// Finds a repeated key anywhere in one JSON value. Keys are compared as exact text after their escapes are
+/// decoded, without Unicode normalization. It keeps no values: the existing parser reads all of them.
+#[derive(Clone, Copy)]
+struct UniqueKeys;
+impl<'de> DeserializeSeed<'de> for UniqueKeys {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<(), D::Error> {
+        json.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("JSON") }
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> { Ok(()) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+        while items.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> std::result::Result<(), A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            if seen.contains(&key) {
+                let short: String = key.chars().take(40).collect();
+                return Err(serde::de::Error::custom(format!("repeated JSON key {short:?}")));
+            }
+            seen.insert(key);
+            entries.next_value_seed(self)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bad JSON, too much nesting and trailing data are errors too, so none of them can skip the check.
+fn unique_keys(bytes: &[u8]) -> serde_json::Result<()> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    UniqueKeys.deserialize(&mut json)?;
+    json.end()
+}
+
+/// A short value for an error. It never prints an object, an array or long text.
+fn shown(value: Option<&Value>) -> String {
+    match value {
+        None => "missing".into(),
+        Some(Value::Null) => "null".into(),
+        Some(Value::Bool(_)) => "a boolean".into(),
+        Some(Value::Number(_)) => "a number".into(),
+        Some(Value::String(text)) => format!("{:?}", text.chars().take(40).collect::<String>()),
+        Some(Value::Array(_)) => "an array".into(),
+        Some(Value::Object(fields)) if fields.is_empty() => "an empty object".into(),
+        Some(Value::Object(_)) => "an object".into(),
+    }
+}
+
+/// Check the saved JSON itself, before any of it becomes a `Run`. A plain run has the run schema at the top. A
+/// wrapped report has no top-level schema, and holds the run and its own verdict under their names for one shape.
+/// Nothing here uses the other shape, or `from_verdict_value`'s defaults for old reports.
+fn check_saved_file(file: &Value, score_path: &str) -> Result<()> {
+    let top = file.as_object().context("missing selected scoring path")?;
+    let plain = top.get("schema").is_some_and(|schema| schema == RUN_SCHEMA);
+    ensure!(plain || !top.contains_key("schema"),
+        "top-level schema is {}: this is neither a plain run nor a wrapped report. {FIX}", shown(top.get("schema")));
+    let (verdict_key, other_key) = if score_path == "prefill" { ("prefill_verdict", "verdict") }
+        else { ("verdict", "prefill_verdict") };
+    if plain {
+        let mixed: Vec<&str> = WRAPPED_ONLY.into_iter().filter(|key| top.contains_key(*key)).collect();
+        ensure!(mixed.is_empty(), "a plain run also has {}, which only a wrapped report can have. {FIX}", mixed.join(", "));
+        ensure!(!top.contains_key(other_key), "a plain {score_path} run also has {other_key}, for the other shape. {FIX}");
+    }
+    let run = if plain { file } else { &file[score_path] };
+    ensure!(run.is_object(), "missing selected scoring path");
+
+    let name = run["family"].as_str();
+    ensure!(name.is_some_and(|name| FAMILIES.contains(&name)),
+        "run.family is {}, which isn't a known family name. {FIX}", shown(run.get("family")));
+    ensure!(run["settings"]["family"].as_str() == name, "settings.family is {} (settings is {}), but run.family is {}. {FIX}",
+        shown(run["settings"].get("family")), shown(run.get("settings")), shown(run.get("family")));
+
+    let policy = ScoringPolicy::for_family(name);
+    let saved = top.get(verdict_key);
+    if !plain || saved.is_some() {
+        let expected = serde_json::to_value(policy)?;
+        let found = saved.and_then(|verdict| verdict.get("scoring_policy"));
+        ensure!(found == Some(&expected), "{verdict_key} is {} and {verdict_key}.scoring_policy is {}, but run.family \
+            needs {}. {FIX}", shown(saved), shown(found), shown(Some(&expected)));
+    }
+    ensure!(!plain || !(run["tier"] == STANDARD_TIER || policy.aggregate_only()),
+        "tier is {} and run.family is {}: {STANDARD_TIER} and MiniMax runs must be in a wrapped report with their verdict. {FIX}",
+        shown(run.get("tier")), shown(run.get("family")));
+    Ok(())
+}
+
+/// Read `path` once, then hash, check and parse those same bytes.
 pub fn load(path: &Path, score_path: &str) -> Result<LoadedRun> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let value: Value = serde_json::from_slice(&bytes).with_context(|| format!("invalid JSON in {}", path.display()))?;
+    unique_keys(&bytes).with_context(|| format!("repeated key or unreadable JSON in {}. {FIX}", path.display()))?;
+    check_saved_file(&value, score_path).with_context(|| path.display().to_string())?;
     let derivation = value.get("derivation").cloned();
     let run = crate::fidelity_cli::selected_run(value, score_path).with_context(|| path.display().to_string())?;
     ensure!(run.path_shape == format!("{score_path}-shaped"),
@@ -111,6 +231,13 @@ pub struct Source {
     pub rows: usize,
 }
 
+/// Whether this checked dataset identity is exactly MiniMax's pinned publication.
+fn is_minimax_dataset(identity: &Value) -> bool {
+    identity["repository"] == REPOSITORY && crate::fidelity_match::PUBLICATIONS.iter().any(|p|
+        p.revision == MINIMAX_M3_REVISION && p.config == MINIMAX_M3_CONFIG && identity["revision"] == p.revision
+            && identity["config"] == p.config && identity["root_checkpoint"]["id"] == p.root)
+}
+
 /// Compare every saved source field and row of both arms with the sealed dataset.
 fn check_source(candidate: &Run, baseline: &Run, sealed: &Sealed) -> Result<Source> {
     let reference = &sealed.reference;
@@ -149,6 +276,11 @@ fn check_source(candidate: &Run, baseline: &Run, sealed: &Sealed) -> Result<Sour
         ensure!(run.floor_top1 == reference.expect.top1_min && run.floor_kl == reference.expect.kl_max
             && run.tripwire_expect == reference.expect.tripwires,
             "{arm}: floors or tripwire limits differ from the sealed dataset");
+        // MiniMax's policy skips checks, so it's allowed only with its exact dataset, which needs that policy.
+        let minimax_dataset = is_minimax_dataset(&sealed.identity);
+        ensure!(ScoringPolicy::for_family(run.family.as_deref()).aggregate_only() == minimax_dataset,
+            "{arm}: run.family is {:?}, but the checked dataset {} MiniMax's pinned dataset. {FIX}", run.family,
+            if minimax_dataset { "is" } else { "isn't" });
         let saved = pairs(run)?;
         rows = 0;
         for window in &windows {
@@ -457,7 +589,11 @@ fn compare_pair(a: &Run, b: &Run) -> Result<Comparison> {
     compare_paired(a, b, MARGIN, MARGIN, BOOTSTRAP, SEED, Pairing::SameCheckpoint)
 }
 
+/// Both runs must come from [`load`], which checks each file's saved policy and family.
 pub fn evaluate(candidate: &LoadedRun, baseline: &LoadedRun, cache: Option<&Path>) -> Result<Evidence> {
+    // compare_paired also refuses a different settings.family, but its error doesn't name the field.
+    ensure!(candidate.run.family == baseline.run.family, "run.family differs: candidate is {:?}, baseline is {:?}. {FIX}",
+        candidate.run.family, baseline.run.family);
     let comparison = compare_pair(&candidate.run, &baseline.run)?;
     let source = check_source(&candidate.run, &baseline.run, &load_sealed(&candidate.run, cache)?)?;
     report(candidate, baseline, comparison, source)
@@ -510,7 +646,8 @@ impl Evidence {
 
 /// Write one new report and print its summary. The result is [`Evidence::report_checks_met`].
 pub fn execute(a: &Path, b: &Path, score_path: &str, cache: Option<&Path>, out: &Path) -> Result<bool> {
-    let evidence = evaluate(&load(a, score_path)?, &load(b, score_path)?, cache)?;
+    let (candidate, baseline) = (load(a, score_path).context("candidate")?, load(b, score_path).context("baseline")?);
+    let evidence = evaluate(&candidate, &baseline, cache)?;
     let (report, summary) = (serde_json::to_vec_pretty(&evidence)?, evidence.summary()?);
     std::fs::OpenOptions::new().write(true).create_new(true).open(out)
         .and_then(|mut file| file.write_all(&report))
@@ -563,14 +700,15 @@ mod tests {
             kl: 0.01, nll: 0.5, ref_nll: 3.0, argmax: 1, reference_argmax: 1,
         }).collect::<Vec<_>>()).collect();
         Run { schema: "cuteafd.fidelity.run/2".into(), arm: "constructed".into(), checkpoint: "checkpoint".into(),
-            family: None, set_sha256: "set".into(), reference_sha256: "manifest".into(), tier: "full".into(),
+            family: Some("glm5_flash".into()), set_sha256: "set".into(), reference_sha256: "manifest".into(), tier: "full".into(),
             path_shape: "decode-shaped".into(), kl_kind: "qualified-top1024-plus-tail".into(), verify_rows: Some(8),
             dataset: Some(sealed().identity),
             reference_selection: Some(crate::fidelity_match::Resolution { reference_match: "name".into(),
                 reference_root: ROOT.into(), text_checkpoint: Some(ROOT.into()), resolved_chain: vec![],
                 revision: GLMF_REVISION.into(), config: GLMF_CONFIG.into() }),
             standard_balance: None, engine: "constructed".into(),
-            settings: json!({"build": {"commit": "constructed"}, "settings": [{"name": "kv-format", "value": "bf16"}]}),
+            settings: json!({"build": {"commit": "constructed"}, "family": "glm5_flash",
+                "settings": [{"name": "kv-format", "value": "bf16"}]}),
             seconds: 0.0, score: Fidelity::from_records(records), floor_top1: 0.9, floor_kl: 0.06,
             precision: Some(Precision::new(2.0, "exl3", false, "constructed").unwrap()), tripwire_expect: None }
     }
@@ -903,6 +1041,122 @@ mod tests {
         let case = "source, the same row missing from both arms";
         let message = error(case, check_source(&a, &b, &sealed()));
         assert_eq!(message, "candidate: missing sealed dataset row (\"c01\", 1)", "{case}: wrong message");
+    }
+
+    /// If this fails, someone must decide whether the new or changed family belongs in `FAMILIES`. It can't find a
+    /// new server that reuses a name.
+    #[test]
+    fn known_families_match_the_planner_registry() {
+        use cuteafd_loader::plan::family::{registry, RuntimeStatus};
+        let mut planner: Vec<&str> = registry().iter().map(|family| family.id()).collect();
+        let mut expected = FAMILIES.to_vec();
+        expected.extend(["dflash2", "dspark", "ernie55_flash"]);
+        planner.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(planner, expected, "the planner's families changed: review FAMILIES");
+        let ernie = registry().iter().find(|family| family.id() == "ernie55_flash").unwrap();
+        assert_eq!(ernie.runtime(), RuntimeStatus::Planned, "Ernie's status changed: review FAMILIES");
+        for name in FAMILIES {
+            assert_eq!(ScoringPolicy::for_family(Some(name)).aggregate_only(), name == "minimax_m3",
+                "{name}'s policy changed: review the family rules");
+        }
+    }
+
+    #[test]
+    fn repeated_keys_are_found_anywhere_after_decoding() {
+        // Composed and decomposed letters are different keys: there's no Unicode normalization.
+        for json in [r#"{"a":1,"b":{"a":2},"c":[{"a":3},{"a":4.5},null,true,-1,"a"]}"#, "[]", "null",
+            r#"{"\u00e9":1,"e\u0301":2}"#] {
+            unique_keys(json.as_bytes()).unwrap();
+        }
+        for json in [r#"{"a":1,"a":1}"#, r#"{"policy":1,"\u0070olicy":2}"#, r#"[[{"x":{"a":1,"a":2}}]]"#,
+            r#"{"a":[{"b":1},{"c":1,"c":2}]}"#] {
+            let message = unique_keys(json.as_bytes()).unwrap_err().to_string();
+            assert!(message.contains("repeated JSON key"), "{json}: {message}");
+        }
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for (json, wanted) in [("{} {}", "trailing characters"), ("{\"a\":", "EOF"), (deep.as_str(), "recursion limit")] {
+            let message = unique_keys(json.as_bytes()).unwrap_err().to_string();
+            assert!(message.contains(wanted), "{wanted}: {message}");
+        }
+        let key = "k".repeat(500);
+        let message = unique_keys(format!("{{\"{key}\":1,\"{key}\":2}}").as_bytes()).unwrap_err().to_string();
+        assert!(message.len() < 150, "{message}");
+    }
+
+    #[test]
+    fn a_valid_file_parses_exactly_as_before() {
+        let mut saved = run();
+        for (row, nll) in saved.score.records.iter_mut().zip([0.1 + 0.2, f64::from_bits(1), -0.0, 1e300, f64::MAX]) { row.nll = nll; }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.json");
+        for bytes in [serde_json::to_vec(&saved).unwrap(), serde_json::to_vec_pretty(&saved).unwrap()] {
+            std::fs::write(&path, &bytes).unwrap();
+            let before = crate::fidelity_cli::selected_run(serde_json::from_slice(&bytes).unwrap(), "decode").unwrap();
+            let now = load(&path, "decode").unwrap().run;
+            assert_eq!(serde_json::to_vec(&now).unwrap(), serde_json::to_vec(&before).unwrap());
+            let bits = |r: &Run| r.score.records.iter().map(|p| p.nll.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&now), bits(&before));
+            assert_eq!(bits(&now), bits(&saved));
+        }
+    }
+
+    /// Checks the rule on a constructed identity. The real command can't load one, because MiniMax's manifest hash is
+    /// pinned and must stay that way.
+    #[test]
+    fn minimax_policy_and_dataset_need_each_other() {
+        let root = "MiniMaxAI/MiniMax-M3.1-Flash";
+        let mut sealed = sealed();
+        sealed.identity = json!({"repository": REPOSITORY, "revision": MINIMAX_M3_REVISION, "config": MINIMAX_M3_CONFIG,
+            "qualification": "reference", "root_checkpoint": {"id": root}, "text_checkpoint": root});
+        let mut minimax = run();
+        minimax.family = Some("minimax_m3".into());
+        minimax.settings["family"] = json!("minimax_m3");
+        minimax.kl_kind = "reference-top1024-plus-tail".into();
+        minimax.dataset = Some(sealed.identity.clone());
+        let selection = minimax.reference_selection.as_mut().unwrap();
+        (selection.reference_root, selection.revision, selection.config) =
+            (root.into(), MINIMAX_M3_REVISION.into(), MINIMAX_M3_CONFIG.into());
+        check_source(&minimax, &minimax, &sealed).unwrap();
+        // MiniMax's dataset needs MiniMax's family, in each arm.
+        let mut other = minimax.clone();
+        other.family = Some("glm5_flash".into());
+        for (arm, a, b) in [("candidate", &other, &minimax), ("baseline", &minimax, &other)] {
+            let case = format!("MiniMax dataset, bad {arm}");
+            let message = error(&case, check_source(a, b, &sealed));
+            for wanted in [arm, "run.family is Some(\"glm5_flash\")", "is MiniMax's pinned dataset"] { says(&case, &message, wanted); }
+        }
+        // MiniMax's family needs MiniMax's dataset, in each arm.
+        let mut relabelled = run();
+        relabelled.family = Some("minimax_m3".into());
+        for (arm, a, b) in [("candidate", &relabelled, &run()), ("baseline", &run(), &relabelled)] {
+            let case = format!("MiniMax family, bad {arm}");
+            let message = error(&case, check_source(a, b, &super::tests::sealed()));
+            for wanted in [arm, "run.family is Some(\"minimax_m3\")", "isn't MiniMax's pinned dataset"] { says(&case, &message, wanted); }
+        }
+        // Every part of the identity must match.
+        assert!(is_minimax_dataset(&sealed.identity));
+        for field in ["repository", "revision", "config"] {
+            let mut identity = sealed.identity.clone();
+            identity[field] = json!("other");
+            assert!(!is_minimax_dataset(&identity), "{field}");
+        }
+        let mut identity = sealed.identity.clone();
+        identity["root_checkpoint"]["id"] = json!("other");
+        assert!(!is_minimax_dataset(&identity), "root");
+    }
+
+    /// Tests only `load`. With MiniMax's pinned manifest, the real command can't go further on constructed data.
+    #[test]
+    fn a_plain_minimax_run_is_refused() {
+        let mut minimax = run();
+        minimax.family = Some("minimax_m3".into());
+        minimax.settings["family"] = json!("minimax_m3");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.json");
+        std::fs::write(&path, serde_json::to_vec(&minimax).unwrap()).unwrap();
+        let case = "plain MiniMax run";
+        says(case, &error(case, load(&path, "decode")), "must be in a wrapped report");
     }
 
     #[test]
