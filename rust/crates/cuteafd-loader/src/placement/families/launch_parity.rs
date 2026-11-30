@@ -5,8 +5,10 @@ use crate::families::glm5_flash::GlmNextConfig;
 use crate::placement::inventory::ProgramSet;
 use crate::serving_capacity::{glmf_core_step_scratch, glmf_manifest_scratch, GlmfCoreScratch, GlmfScratchOptions};
 use cuteafd_core::attention::{select_sparse_mla_manifest, sparse_mla_precision_stem, AttentionPrecision};
-use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
-use cuteafd_core::coordinator_programs::{select_card_plans, select_core_view_plans, AttentionReductionPlan, CoordinatorPrograms};
+use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, LaunchProgramsError, RawManifest, SelectedManifest};
+use cuteafd_core::coordinator_programs::mla_record::select_mla_record_manifest;
+use cuteafd_core::coordinator_programs::{fp8_base_record, select_card_plans, select_core_view_plans, AttentionReductionPlan,
+    CoordinatorPrograms};
 use cuteafd_core::MlaKvLayout::{self, Bf16, Fp8, I4, I8};
 use serde_json::{json, Value};
 
@@ -42,39 +44,91 @@ fn export(base: &str, record: MlaKvLayout) -> String {
     }
 }
 
-/// Constructed, not published: each published FP8 record program again for each other record, with
-/// the exporter's name and record geometry. Each record has its own scratch, so a mix-up shows.
+/// Constructed, not published: what the exporter writes for every record, except `entry` and
+/// `object_sha256`, which need a real build (`generate.py`, beside it, says how it is made).
+fn fixture() -> Vec<Value> {
+    let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/glmf_record_programs/programs.json")).unwrap();
+    fixture["programs"].as_array().unwrap().clone()
+}
+
+/// The fixture's non-FP8 programs, which no published set has.
+fn constructed() -> Vec<Value> {
+    fixture().into_iter().filter(|program| fp8_base_record(name(program)) != Fp8).collect()
+}
+
 fn with_constructed_records(published: &Value) -> Value {
     let mut out = published.clone();
-    for (index, record) in [Bf16, I8, I4].into_iter().enumerate() {
-        let (bytes, extra) = (record.nope_record_bytes() as u64, (index as u64 + 1) << 40);
-        for mut program in bases(published) {
-            let gather = name(&program).contains("gather_kv");
-            let edit = |value: &mut Value| {
-                let geometry = &mut value["geometry"];
-                if gather {
-                    geometry["row_bytes"] = bytes.into();
-                    geometry["page_rows"] = 64.into();
-                    geometry["page_bytes"] = (bytes * 64).into();
-                } else {
-                    geometry["kv_cache"] = record.program_tag().into();
-                    geometry["record_bytes"] = bytes.into();
-                }
-                // `get_mut`, because indexing a missing key would add it as null.
-                for recipe in geometry.get_mut("attention_plan_scratch").and_then(Value::as_array_mut).into_iter().flatten() {
-                    recipe["scratch"] = (recipe["scratch"].as_u64().unwrap() + extra).into();
-                }
-                for (_, scratch) in value.get_mut("scratch_bytes_at_capacity").and_then(Value::as_object_mut).into_iter().flatten() {
-                    *scratch = (scratch.as_u64().unwrap() + extra).into();
-                }
-            };
-            edit(&mut program);
-            for plan in program.get_mut("card_plans").and_then(Value::as_array_mut).into_iter().flatten() { edit(plan); }
-            program["name"] = export(name(&program), record).into();
-            out["programs"].as_array_mut().unwrap().push(program);
-        }
-    }
+    out["programs"].as_array_mut().unwrap().extend(constructed());
     out
+}
+
+#[test]
+fn the_constructed_records_come_from_the_exporter_and_change_nothing_else() {
+    let published = published();
+    let without_built = |program: &Value| {
+        let mut program = program.clone();
+        let strip = |value: &mut Value| for key in ["entry", "object_sha256"] { value.as_object_mut().unwrap().shift_remove(key); };
+        strip(&mut program);
+        for plan in program.get_mut("card_plans").and_then(Value::as_array_mut).into_iter().flatten() { strip(plan); }
+        (name(&program).to_owned(), program)
+    };
+    let fixture = fixture();
+    let fp8: std::collections::BTreeMap<_, _> = fixture.iter().filter(|p| fp8_base_record(name(p)) == Fp8).map(without_built).collect();
+    let expected: std::collections::BTreeMap<_, _> = bases(&published).iter().map(without_built).collect();
+    assert!(fp8 == expected, "the fixture no longer matches the published FP8 programs: run generate.py again");
+    let names: std::collections::BTreeSet<_> = constructed().iter().map(|p| name(p).to_owned()).collect();
+    let exports: std::collections::BTreeSet<_> = [Bf16, I8, I4].iter()
+        .flat_map(|record| expected.keys().map(|base| export(base, *record))).collect();
+    assert_eq!((names.len(), &names), (72, &exports));
+    // Only a decode reader has card plans, and adding the programs changes no key anywhere else.
+    for program in constructed() {
+        assert_eq!(program.get("card_plans").is_some(), name(&program).contains("_sparse_mla_decode_"), "{}", name(&program));
+    }
+    let combined = with_constructed_records(&published);
+    let mut rest = combined.clone();
+    let count = published["programs"].as_array().unwrap().len();
+    let added = rest["programs"].as_array_mut().unwrap().split_off(count);
+    assert!(rest == published && added == constructed());
+    assert_eq!(serde_json::to_string(&rest).unwrap(), serde_json::to_string(&published).unwrap());
+}
+
+type Planned = Result<Value, String>;
+
+/// The old calls: precision, then cards, then the attention plan.
+fn old_calls(manifest: &Value, precision: AttentionPrecision, sms: u32, plan: AttentionReductionPlan,
+    keep: impl Fn(&str) -> bool) -> Planned {
+    let mut old = manifest.clone();
+    select_sparse_mla_manifest(&mut old, precision);
+    cards_and_plan(old, sms, plan, keep)
+}
+
+fn cards_and_plan(mut manifest: Value, sms: u32, plan: AttentionReductionPlan, keep: impl Fn(&str) -> bool) -> Planned {
+    select_card_plans(&mut manifest, sms).map_err(|error| format!("{error:?}"))?;
+    select_core_view_plans(&mut manifest, plan, keep).map_err(|error| format!("{error:?}"))?;
+    Ok(manifest)
+}
+
+/// The entry point's result. An error keeps its type and fields, so it must match the old one exactly.
+fn new_calls(selected: &SelectedManifest, sms: u32, plan: AttentionReductionPlan, keep: impl Fn(&str) -> bool) -> Planned {
+    let error = |error| match error {
+        LaunchProgramsError::CardPlan(error) => format!("{error:?}"),
+        LaunchProgramsError::AttentionPlan(error) => format!("{error:?}"),
+        other => format!("{other:?}"),
+    };
+    Ok(selected.for_card(sms).map_err(error)?.with_attention_plan(plan, keep).map_err(error)?.manifest().clone())
+}
+
+/// Both must succeed with the same manifest, or fail with the same error, which it returns.
+fn assert_same_result(new: Planned, old: Planned, marker: Option<MlaKvLayout>, case: &str) -> Option<String> {
+    match (new, old) {
+        (Ok(new), Ok(old)) => {
+            let new = match marker { Some(record) => without_marker(&new, record), None => new };
+            assert_same(&new, &old, case);
+            None
+        }
+        (Err(new), Err(old)) => { assert_eq!(new, old, "{case}"); Some(new) }
+        (new, old) => panic!("{case}: new {:?}, old {:?}", new.map(|_| "accepted"), old.map(|_| "accepted")),
+    }
 }
 
 /// Removes the marker an FP8 launch of this family leaves in memory, checking it exactly.
@@ -149,13 +203,12 @@ fn flash_fp8_planning_matches_the_old_calls() {
                         for plan in plans {
                             let case = format!("{label}, {scope}, {precision}, {sms} SMs, {gpus} GPU, wide {wide}, {plan:?}");
                             let keep = |name: &str| recipe_program(name, wide, split);
-                            let mut old = old_selected.clone();
-                            select_card_plans(&mut old, sms).unwrap();
-                            select_core_view_plans(&mut old, plan, keep).unwrap();
-                            let new = selected.for_card(sms).unwrap().with_attention_plan(plan, keep).unwrap();
-                            assert_same(&without_marker(new.manifest(), Fp8), &old, &case);
+                            let old = old_calls(&manifest, precision, sms, plan, keep);
+                            let new = new_calls(&selected, sms, plan, keep);
+                            assert_eq!(assert_same_result(new.clone(), old.clone(), Some(Fp8), &case), None, "{case}");
                             if scope == "Flash programs" {
-                                assert_eq!(charges(new.manifest(), split, wide, sms as usize, plan),
+                                let (new, old) = (new.unwrap(), old.unwrap());
+                                assert_eq!(charges(&new, split, wide, sms as usize, plan),
                                     charges(&old, split, wide, sms as usize, plan), "{case}");
                                 assert_eq!(charges(selected.manifest(), split, wide, sms as usize, plan),
                                     charges(&old_selected, split, wide, sms as usize, plan), "{case}");
@@ -181,14 +234,13 @@ fn other_families_fp8_planning_matches_the_old_calls() {
             for precision in PRECISIONS {
                 let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision }).unwrap();
                 for sms in [170, 188] {
-                    let mut old = manifest.clone();
-                    select_sparse_mla_manifest(&mut old, precision);
-                    select_card_plans(&mut old, sms).unwrap();
-                    let card = selected.for_card(sms).unwrap();
-                    assert_same(card.manifest(), &old, &format!("{family} {precision} {sms}"));
-                    select_core_view_plans(&mut old, plan, keep).unwrap();
-                    assert_same(card.with_attention_plan(plan, keep).unwrap().manifest(), &old,
-                        &format!("{family} {precision} {sms}, attention plan"));
+                    let case = format!("{family} {precision} {sms}");
+                    // With no program kept, the attention plan changes nothing, so this compares the cards alone.
+                    for (step, keep) in [("cards", &(|_: &str| false) as &dyn Fn(&str) -> bool), ("attention plan", &keep as &dyn Fn(&str) -> bool)] {
+                        let result = assert_same_result(new_calls(&selected, sms, plan, keep),
+                            old_calls(&manifest, precision, sms, plan, keep), None, &case);
+                        assert_eq!(result, None, "{case}, {step}");
+                    }
                 }
             }
         }
@@ -196,7 +248,7 @@ fn other_families_fp8_planning_matches_the_old_calls() {
 }
 
 /// A real launch's non-FP8 selection, on constructed entries: exactly that record's programs under
-/// their normal names, each with its own scratch on each card.
+/// their normal names, on each card.
 #[test]
 fn a_selected_record_takes_exactly_its_constructed_programs() {
     let published = published();
@@ -226,13 +278,76 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
             for sms in [170, 188] {
                 for plan in attention_plans() {
                     let keep = |name: &str| recipe_program(name, true, true);
-                    let mut old = expected.clone();
-                    select_card_plans(&mut old, sms).unwrap();
-                    select_core_view_plans(&mut old, plan, keep).unwrap();
-                    let new = selected.for_card(sms).unwrap().with_attention_plan(plan, keep).unwrap();
-                    assert_same(&without_marker(new.manifest(), record), &old, &format!("{record} {sms} {plan:?}"));
+                    let case = format!("{record} {sms} {plan:?}");
+                    let result = assert_same_result(new_calls(&selected, sms, plan, keep),
+                        cards_and_plan(expected.clone(), sms, plan, keep), Some(record), &case);
+                    assert_eq!(result, None, "{case}");
                 }
             }
         }
     }
+}
+
+/// Card selection reads every entry that has `card_plans`, whatever its family or record. The entry
+/// point must accept and refuse the same manifests as the old calls, naming the same entry. This
+/// keeps the two alike; it doesn't say that one entry should stop another family.
+#[test]
+fn bad_card_plans_are_accepted_or_refused_exactly_as_before() {
+    let published = published();
+    let manifest = with_constructed_records(&published);
+    let plan = AttentionReductionPlan::new(64, Some(5), None).unwrap();
+    let keep = |name: &str| recipe_program(name, true, true);
+    let carded = |prefix: &str| published["programs"].as_array().unwrap().iter()
+        .find(|p| name(p).starts_with(prefix) && p.get("card_plans").is_some()).map(|p| name(p).to_owned()).unwrap();
+    let (reader, i8_reader, i8_producer) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_kvi8_m64", "glmf_mla_producer_kvi8_m64");
+    let bf16_reader = "glmf_sparse_mla_decode_m64_bf16";
+    let other = carded("ml4_");
+    let missing_plan = |entry: &Value| entry.get("card_plans").and_then(Value::as_array).map(|plans| json!([plans[0]]));
+    let mut refused = 0;
+    for entry in [reader, bf16_reader, i8_reader, i8_producer, other.as_str()] {
+        let at = manifest["programs"].as_array().unwrap().iter().position(|p| name(p) == entry).unwrap();
+        let mut bad = vec![Value::Null, json!("not a list"), json!({}), json!([])];
+        bad.extend(missing_plan(&manifest["programs"][at]));
+        for value in bad {
+            let mut broken = manifest.clone();
+            broken["programs"][at].as_object_mut().unwrap().insert("card_plans".into(), value.clone());
+            let raw = raw(&broken);
+            for sms in [170, 188] {
+                for family in ["glm5_flash", "glm5", "mistral_large4"] {
+                    for precision in PRECISIONS {
+                        let case = format!("{entry} = {value}, {family} FP8, {precision}, {sms} SMs");
+                        let selected = launch_manifest(&raw, LaunchPrograms { family, record: Fp8, precision }).unwrap();
+                        let error = assert_same_result(new_calls(&selected, sms, plan, keep),
+                            old_calls(&broken, precision, sms, plan, keep), (family == "glm5_flash").then_some(Fp8), &case);
+                        // Precision drops one reader before cards are chosen; the BF16 reader kept takes the normal name.
+                        let expected = match (entry, precision) {
+                            (e, AttentionPrecision::Fp8) if e == bf16_reader => None,
+                            (e, AttentionPrecision::Bf16) if e == reader => None,
+                            (e, AttentionPrecision::Bf16) if e == bf16_reader => Some(reader),
+                            (e, _) => Some(e),
+                        };
+                        assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
+                        refused += usize::from(expected.is_some());
+                    }
+                }
+                // An i8 launch. There is no old one, so the same steps called by hand are the expected result.
+                let case = format!("{entry} = {value}, i8, {sms} SMs");
+                let selected = launch_manifest(&raw, LaunchPrograms { family: "glm5_flash", record: I8,
+                    precision: AttentionPrecision::Fp8 }).unwrap();
+                let mut by_hand = broken.clone();
+                select_mla_record_manifest(&mut by_hand, "glm5_flash", I8).unwrap();
+                let error = assert_same_result(new_calls(&selected, sms, plan, keep),
+                    cards_and_plan(by_hand, sms, plan, keep), None, &case);
+                let expected = match entry {
+                    e if e == i8_reader => Some(reader),
+                    e if e == i8_producer => Some("glmf_mla_producer_m64"),
+                    // Record selection removed these two before cards were chosen.
+                    e if e == reader || e == bf16_reader => None,
+                    e => Some(e),
+                };
+                assert_eq!(error, expected.map(|name| format!("CardPlanError {{ name: {name:?} }}")), "{case}");
+            }
+        }
+    }
+    assert!(refused > 0);
 }
