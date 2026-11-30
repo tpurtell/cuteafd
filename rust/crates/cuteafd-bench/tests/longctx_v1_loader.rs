@@ -2,8 +2,8 @@
 //! `LONGCTX_PUBLICATIONS` opt-in registry, pre-scoring settings/identity check, and full-profile E2E.
 use cuteafd_bench::fidelity::{
     compare_full_longctx_v1, compare_full_longctx_v1_constructed_for_mock_test, compare_full_paired,
-    compare_paired, verify_longctx_v1_run_coverage, verify_prescoring_parity, Pairing,
-    PreScoringArm, Run, ScoringPolicy,
+    compare_paired, verify_longctx_v1_run_coverage, verify_prescoring_parity,
+    verify_prescoring_parity_for_profile, Pairing, PreScoringArm, Run, ScoringPolicy,
 };
 use cuteafd_bench::fidelity_cli::{self, Action, Args, RunArgs};
 use cuteafd_bench::fidelity_dataset::{
@@ -646,6 +646,7 @@ fn longctx_v1_prescoring_and_compare_paired_refuse_settings_and_identity_mismatc
         action: Action::PrecheckPair {
             candidate: cand_path.clone(),
             baseline: base_path.clone(),
+            profile: LONGCTX_PROFILE.into(),
             cross_checkpoint: false,
             code_ab: false,
             layout_ab: false,
@@ -656,6 +657,7 @@ fn longctx_v1_prescoring_and_compare_paired_refuse_settings_and_identity_mismatc
         action: Action::PrecheckPair {
             candidate: cand_path,
             baseline: base_path,
+            profile: LONGCTX_PROFILE.into(),
             cross_checkpoint: false,
             code_ab: false,
             layout_ab: false,
@@ -1004,4 +1006,336 @@ fn review_372_all_five_findings_fail_closed() {
     ).unwrap_err().to_string();
     assert_eq!(probe_calls, 0);
     assert!(err_ctx.contains("report max_context"), "got: {err_ctx}");
+}
+
+#[test]
+fn review_393_all_three_important_findings_fail_closed_and_run_discovers_real_v1_models() {
+    use clap::Parser;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = build_longctx_dataset_fixture(tmp.path(), 1025, false, |_| {}, |_| {}, |_| {});
+    let (reference, _manifest_sha, _identity) =
+        load_cached_with_pin(tmp.path(), REPOSITORY, &fx.commit, &fx.config, Some(&fx.manifest_sha256))
+            .unwrap()
+            .unwrap();
+    let dec_a = build_run_from_reference(&reference, &fx, "fp8", "decode-shaped", "fp8", false);
+    let dec_b = build_run_from_reference(&reference, &fx, "bf16", "decode-shaped", "bf16", false);
+
+    // -------------------------------------------------------------------------
+    // Finding #1: PrecheckPair fails CLOSED when --profile longctx-v1 is passed
+    // with arms missing `dataset`, or when arm/dataset/CLI profiles disagree.
+    // -------------------------------------------------------------------------
+    let mut no_ds_cand = PreScoringArm::from_run(&dec_a);
+    let mut no_ds_base = PreScoringArm::from_run(&dec_b);
+    no_ds_cand.profile = None;
+    no_ds_base.profile = None;
+    no_ds_cand.dataset = None;
+    no_ds_base.dataset = None;
+    no_ds_cand.tier = "quick".into();
+    no_ds_base.tier = "quick".into();
+    no_ds_cand.family = Some("unknown_family_xyz".into());
+    no_ds_base.family = Some("unknown_family_xyz".into());
+    no_ds_cand.tripwire_expect = None;
+    no_ds_base.tripwire_expect = None;
+    for arm in [&mut no_ds_cand, &mut no_ds_base] {
+        for e in arm.settings["settings"].as_array_mut().unwrap() {
+            if e["name"] == "max-context-tokens" {
+                e["value"] = json!("8192");
+            }
+        }
+    }
+
+    let cand_no_ds_path = tmp.path().join("cand_no_ds.json");
+    let base_no_ds_path = tmp.path().join("base_no_ds.json");
+    std::fs::write(&cand_no_ds_path, serde_json::to_vec(&no_ds_cand).unwrap()).unwrap();
+    std::fs::write(&base_no_ds_path, serde_json::to_vec(&no_ds_base).unwrap()).unwrap();
+
+    // Standalone CLI PrecheckPair with --profile longctx-v1 MUST refuse arms lacking dataset.
+    let err_no_ds = fidelity_cli::execute(Args {
+        action: Action::PrecheckPair {
+            candidate: cand_no_ds_path.clone(),
+            baseline: base_no_ds_path.clone(),
+            profile: LONGCTX_PROFILE.into(),
+            cross_checkpoint: false,
+            code_ab: false,
+            layout_ab: false,
+        },
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err_no_ds.contains("requires dataset metadata"), "got: {err_no_ds}");
+
+    // Even direct verify_prescoring_parity MUST fail closed when arm.profile == longctx-v1 lacks dataset.
+    let mut explicit_prof_cand = no_ds_cand.clone();
+    let mut explicit_prof_base = no_ds_base.clone();
+    explicit_prof_cand.profile = Some(LONGCTX_PROFILE.into());
+    explicit_prof_base.profile = Some(LONGCTX_PROFILE.into());
+    let err_prof_no_ds = verify_prescoring_parity(
+        &explicit_prof_cand,
+        &explicit_prof_base,
+        Pairing::SameCheckpoint,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_prof_no_ds.contains("requires dataset metadata"), "got: {err_prof_no_ds}");
+
+    // Valid longctx-v1 arms MUST fail under default --profile standard and PASS under --profile longctx-v1.
+    let valid_cand = PreScoringArm::from_run(&dec_a);
+    let valid_base = PreScoringArm::from_run(&dec_b);
+    let valid_cand_path = tmp.path().join("valid_cand.json");
+    let valid_base_path = tmp.path().join("valid_base.json");
+    std::fs::write(&valid_cand_path, serde_json::to_vec(&valid_cand).unwrap()).unwrap();
+    std::fs::write(&valid_base_path, serde_json::to_vec(&valid_base).unwrap()).unwrap();
+
+    let err_std = fidelity_cli::execute(Args {
+        action: Action::PrecheckPair {
+            candidate: valid_cand_path.clone(),
+            baseline: valid_base_path.clone(),
+            profile: "standard".into(),
+            cross_checkpoint: false,
+            code_ab: false,
+            layout_ab: false,
+        },
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err_std.contains("requires --profile longctx-v1"), "got: {err_std}");
+
+    assert!(fidelity_cli::execute(Args {
+        action: Action::PrecheckPair {
+            candidate: valid_cand_path,
+            baseline: valid_base_path,
+            profile: LONGCTX_PROFILE.into(),
+            cross_checkpoint: false,
+            code_ab: false,
+            layout_ab: false,
+        },
+    })
+    .unwrap());
+
+    // Arm profile disagreeing with dataset.profile MUST fail closed.
+    let mut mismatched_prof = valid_cand.clone();
+    mismatched_prof.profile = Some("standard".into());
+    let err_mismatch = verify_prescoring_parity_for_profile(
+        &mismatched_prof,
+        &valid_base,
+        Pairing::SameCheckpoint,
+        Some(LONGCTX_PROFILE),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_mismatch.contains("disagrees with dataset.profile"), "got: {err_mismatch}");
+
+    // -------------------------------------------------------------------------
+    // Finding #2: `--profile longctx-v1 --dataset <repo>` parses cleanly even when
+    // `--rows` / `CUTEAFD_FIDELITY_ROWS` is present, while Standard still rejects it.
+    // -------------------------------------------------------------------------
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+    let parsed_explicit = TestCli::try_parse_from([
+        "fidelity",
+        "run",
+        "--url",
+        "http://127.0.0.1:8000",
+        "--tier",
+        "full",
+        "--profile",
+        LONGCTX_PROFILE,
+        "--arm",
+        "bf16",
+        "--out",
+        "out.json",
+        "--dataset",
+        "custom/longctx-repo",
+        "--dataset-revision",
+        &fx.commit,
+        "--dataset-config",
+        &fx.config,
+        "--dataset-manifest-sha256",
+        &fx.manifest_sha256,
+        "--rows",
+        "/tmp/ambient-rows",
+    ])
+    .expect("clap must allow --profile longctx-v1 --dataset <repo> alongside ambient --rows");
+    match parsed_explicit.args.action {
+        Action::Run(run_args) => {
+            assert_eq!(run_args.dataset.as_deref(), Some("custom/longctx-repo"));
+            assert_eq!(run_args.rows.as_deref(), Some(Path::new("/tmp/ambient-rows")));
+        }
+        other => panic!("expected Action::Run, got {other:?}"),
+    }
+
+    // Standard --dataset + --rows fails closed immediately in run() before touching network.
+    let std_conflict = RunArgs {
+        url: "http://127.0.0.1:1".into(),
+        tier: "full".into(),
+        profile: "standard".into(),
+        arm: "bf16".into(),
+        out: tmp.path().join("std_conflict.json"),
+        reference: None,
+        media_root: None,
+        dataset: Some(REPOSITORY.into()),
+        dataset_revision: None,
+        dataset_config: None,
+        dataset_cache: Some(tmp.path().to_path_buf()),
+        dataset_manifest_sha256: None,
+        rows: Some(PathBuf::from("/tmp/local-rows")),
+        dump_dir: Some(tmp.path().join("dump-std-conflict")),
+        score_path: "decode".into(),
+        verify_rows: Vec::new(),
+        api_key: None,
+        api_key_file: None,
+    };
+    let err_std_rows = fidelity_cli::run(&std_conflict).unwrap_err().to_string();
+    assert!(err_std_rows.contains("--dataset conflicts with --rows"), "got: {err_std_rows}");
+
+    // -------------------------------------------------------------------------
+    // Finding #3: Real `fidelity_cli::run()` HTTP discovery matching exact
+    // `cuteafd-api/src/openai.rs::model_record` (`max_context_tokens`, NO `max_context`,
+    // NO `family`) + `/v1/bench/status` (`family`, `checkpoint`, `settings`, `prefill_scoring`),
+    // paired with `--dataset custom/longctx-repo` AND ambient `--rows` (Findings #2 + #3).
+    // -------------------------------------------------------------------------
+    // Copy the sealed dataset into the cache slot for `custom/longctx-repo`.
+    let custom_repo = "custom/longctx-repo";
+    let custom_dir = tmp.path().join(custom_repo.replace('/', "--")).join(&fx.commit).join(&fx.config);
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    for entry in std::fs::read_dir(&fx.dir).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), custom_dir.join(entry.file_name())).unwrap();
+    }
+
+    let spawn_mock_server = |max_context_tokens: Option<u64>, status_family: Option<&str>, expect_probe: bool| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&probe_hits);
+        let family_owned = status_family.map(str::to_owned);
+        let expected_requests = if expect_probe { 3 } else { 2 };
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut sink = vec![0u8; content_len];
+                    reader.read_exact(&mut sink).unwrap();
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status_line, body) = match path {
+                    "/v1/models" => {
+                        // Exact shape of `cuteafd-api/src/openai.rs::model_record`:
+                        // `max_context_tokens`, NO `max_context`, NO `family`.
+                        let mut rec = json!({
+                            "id": "Qwen/Qwen3.5-9B",
+                            "object": "model",
+                            "owned_by": "Qwen",
+                            "supports_thinking_off": true,
+                            "capabilities": {},
+                            "max_output_tokens": 8192,
+                        });
+                        if let Some(ctx) = max_context_tokens {
+                            rec["max_context_tokens"] = json!(ctx);
+                        }
+                        ("HTTP/1.1 200 OK", json!({"object": "list", "data": [rec]}).to_string())
+                    }
+                    "/v1/bench/status" => {
+                        let mut st = json!({
+                            "checkpoint": "Qwen/Qwen3.5-9B",
+                            "prefill_scoring": "streamed",
+                            "snapshot": null,
+                            "settings": realistic_server_settings("bf16")["settings"],
+                        });
+                        if let Some(fam) = family_owned.as_deref() {
+                            st["family"] = json!(fam);
+                        }
+                        ("HTTP/1.1 200 OK", st.to_string())
+                    }
+                    "/v1/bench/probe" => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        ("HTTP/1.1 418 I'm a teapot", "probe-reached-after-real-discovery".to_owned())
+                    }
+                    other => panic!("unexpected path: {other}"),
+                };
+                write!(
+                    stream,
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, probe_hits, handle)
+    };
+
+    let make_http_args = |url: String, tag: &str| RunArgs {
+        url,
+        tier: "full".into(),
+        profile: LONGCTX_PROFILE.into(),
+        arm: "bf16".into(),
+        out: tmp.path().join(format!("http-{tag}.json")),
+        reference: None,
+        media_root: None,
+        dataset: Some(custom_repo.into()),
+        dataset_revision: Some(fx.commit.clone()),
+        dataset_config: Some(fx.config.clone()),
+        dataset_cache: Some(tmp.path().to_path_buf()),
+        dataset_manifest_sha256: Some(fx.manifest_sha256.clone()),
+        rows: Some(PathBuf::from("/tmp/ambient-rows")),
+        dump_dir: Some(tmp.path().join(format!("dump-http-{tag}"))),
+        score_path: "decode".into(),
+        verify_rows: Vec::new(),
+        api_key: None,
+        api_key_file: None,
+    };
+
+    // (a) Real `/v1/models` (`max_context_tokens: 36864`) + `/v1/bench/status` (`family: "qwen3_5"`)
+    // passes discovery, loads the explicit `--dataset` repo despite ambient `--rows`, and reaches `/v1/bench/probe`!
+    let (url_ok, hits_ok, srv_ok) = spawn_mock_server(Some(36864), Some("qwen3_5"), true);
+    let err_ok = fidelity_cli::run(&make_http_args(url_ok, "ok")).unwrap_err().to_string();
+    srv_ok.join().unwrap();
+    assert_eq!(hits_ok.load(Ordering::SeqCst), 1, "expected discovery to pass and reach /v1/bench/probe; err={err_ok}");
+    assert!(err_ok.contains("probe-reached-after-real-discovery"), "got: {err_ok}");
+
+    // (b) Real `/v1/models` with `max_context_tokens: 32768` (no strict > 32K headroom) fails BEFORE probe!
+    let (url_tight, hits_tight, srv_tight) = spawn_mock_server(Some(32768), Some("qwen3_5"), false);
+    let err_tight = fidelity_cli::run(&make_http_args(url_tight, "tight")).unwrap_err().to_string();
+    srv_tight.join().unwrap();
+    assert_eq!(hits_tight.load(Ordering::SeqCst), 0);
+    assert!(err_tight.contains("strict max_context headroom"), "got: {err_tight}");
+
+    // (c) Real `/v1/bench/status` missing `family` fails CLOSED BEFORE probe!
+    let (url_nofam, hits_nofam, srv_nofam) = spawn_mock_server(Some(36864), None, false);
+    let err_nofam = fidelity_cli::run(&make_http_args(url_nofam, "nofam")).unwrap_err().to_string();
+    srv_nofam.join().unwrap();
+    assert_eq!(hits_nofam.load(Ordering::SeqCst), 0);
+    assert!(err_nofam.contains("missing family"), "got: {err_nofam}");
+
+    // (d) Real `/v1/models` missing `max_context_tokens` fails CLOSED BEFORE probe!
+    let (url_noctx, hits_noctx, srv_noctx) = spawn_mock_server(None, Some("qwen3_5"), false);
+    let err_noctx = fidelity_cli::run(&make_http_args(url_noctx, "noctx")).unwrap_err().to_string();
+    srv_noctx.join().unwrap();
+    assert_eq!(hits_noctx.load(Ordering::SeqCst), 0);
+    assert!(err_noctx.contains("report max_context"), "got: {err_noctx}");
 }

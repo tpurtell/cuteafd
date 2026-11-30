@@ -1,7 +1,8 @@
 //! Remote fidelity probes and local paired comparison, without a teacher service.
 use crate::fidelity::{
-    compare_full_longctx_v1, compare_full_paired, compare_paired, verify_prescoring_parity,
-    CrossCheckpoints, Pairing, PreScoringArm, Run, ScoringPolicy,
+    compare_full_longctx_v1, compare_full_paired, compare_paired,
+    verify_prescoring_parity_for_profile, CrossCheckpoints, Pairing, PreScoringArm, Run,
+    ScoringPolicy,
 };
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
@@ -64,6 +65,9 @@ pub enum Action {
         candidate: PathBuf,
         #[arg(long)]
         baseline: PathBuf,
+        /// Dataset profile: ordinary 0-16K (`standard`) or dedicated full-only 16K-32K (`longctx-v1`).
+        #[arg(long, value_parser = ["standard", "longctx-v1"], default_value = "standard")]
+        profile: String,
         #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
         cross_checkpoint: bool,
         #[arg(long, conflicts_with = "layout_ab")]
@@ -135,7 +139,7 @@ pub struct RunArgs {
     pub media_root: Option<PathBuf>,
     /// Public HF dataset repository; the verified publication is the full-tier default.
     #[arg(long, num_args = 0..=1, default_missing_value = crate::fidelity_dataset::REPOSITORY,
-        conflicts_with_all = ["reference", "rows"])]
+        conflicts_with = "reference")]
     pub dataset: Option<String>,
     /// Immutable dataset commit (defaults to the checksum-verified publication).
     #[arg(long, conflicts_with = "reference")]
@@ -174,9 +178,12 @@ fn dataset_source<'a>(args: &'a RunArgs, model: &str) -> Result<Option<(&'a str,
 
 fn dataset_source_with<'a>(args: &'a RunArgs, publication: Option<(&'a str, &'a str)>) -> Result<Option<(&'a str, &'a str, &'a str)>> {
     let is_longctx = args.profile == crate::fidelity_dataset::LONGCTX_PROFILE;
-    // Review #372 #2: ambient CUTEAFD_FIDELITY_ROWS must not disable default repository
-    // resolution or conflict with --dataset-revision / --dataset-manifest-sha256 under --profile longctx-v1.
+    // Review #372 #2 & #393 #2: ambient CUTEAFD_FIDELITY_ROWS must not disable default repository
+    // resolution or conflict with --dataset / --dataset-revision / --dataset-manifest-sha256
+    // under --profile longctx-v1.
     if !is_longctx {
+        ensure!(args.dataset.is_none() || args.rows.is_none(),
+            "--dataset conflicts with --rows");
         ensure!(args.dataset_revision.is_none() || args.rows.is_none(),
             "--dataset-revision conflicts with --rows");
     }
@@ -344,6 +351,17 @@ pub(crate) fn discovered_prefill_scoring(status: &Value) -> bool {
     status["prefill_scoring"].as_str() == Some("streamed")
 }
 
+/// Authoritative served context limit from discovery (`/v1/models` `max_context_tokens`
+/// and/or caller-supplied `max_context`, taking the stricter bound if both are present).
+fn discovered_max_context(model_record: &Value) -> Option<u64> {
+    let legacy = model_record.get("max_context").and_then(Value::as_u64);
+    let served = model_record.get("max_context_tokens").and_then(Value::as_u64);
+    match (legacy, served) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 pub fn run(args: &RunArgs) -> Result<Vec<Run>> {
     let key = api_key(args)?;
     // Validate the whole sweep before discovery or the first probe.
@@ -354,6 +372,9 @@ pub fn run(args: &RunArgs) -> Result<Vec<Run>> {
     if args.profile == crate::fidelity_dataset::LONGCTX_PROFILE {
         ensure!(args.tier == "full",
             "longctx-v1 profile supports --tier full only; quick and standard tiers are refused");
+    } else {
+        ensure!(args.dataset.is_none() || args.rows.is_none(), "--dataset conflicts with --rows");
+        ensure!(args.dataset_revision.is_none() || args.rows.is_none(), "--dataset-revision conflicts with --rows");
     }
     ensure!(args.tier == "full" || args.score_path == "decode", "Quick and automatic Standard start with decode");
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10))
@@ -364,6 +385,19 @@ pub fn run(args: &RunArgs) -> Result<Vec<Run>> {
     let status = get(&agent, &format!("{base}/v1/bench/status"), &key)?;
     let model = status["checkpoint"].as_str().unwrap_or(served);
     let mut model_record = models["data"][0].clone();
+    match (
+        model_record.get("family").and_then(Value::as_str),
+        status.get("family").and_then(Value::as_str),
+    ) {
+        (Some(a), Some(b)) if a != b => bail!("server discovery reports conflicting family ({a} vs {b})"),
+        (None, Some(b)) => model_record["family"] = json!(b),
+        _ => {}
+    }
+    if model_record.get("max_context").and_then(Value::as_u64).is_none() {
+        if let Some(limit) = discovered_max_context(&model_record) {
+            model_record["max_context"] = json!(limit);
+        }
+    }
     model_record["prefill_scoring"] = status["prefill_scoring"].clone();
     model_record["snapshot"] = status["snapshot"].clone();
     model_record["settings"] = status["settings"].clone();
@@ -477,14 +511,14 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
     }
     let standard_balance = standard.then(|| crate::fidelity_dataset::standard_balance(&reference));
     if is_longctx {
-        // Review #372 #1 & NIT #2: fail closed BEFORE firing any 32K probe if server discovery
-        // lacks a recognized family or lacks strict max_context headroom (> 32,768).
+        // Review #372 #1, NIT #2, & #393 #3: fail closed BEFORE firing any 32K probe if server
+        // discovery lacks a recognized family or lacks strict max_context headroom (> 32,768).
         ScoringPolicy::for_family_strict(model_record["family"].as_str())?;
-        let limit = model_record["max_context"].as_u64()
-            .context("longctx-v1 requires server discovery to report max_context")?;
+        let limit = discovered_max_context(model_record)
+            .context("longctx-v1 requires server discovery to report max_context_tokens or max_context")?;
         ensure!(windows.iter().all(|w| (w.tokens.len() as u64) < limit),
             "longctx-v1 requires strict max_context headroom (len < {limit})");
-    } else if let Some(limit) = model_record["max_context"].as_u64() {
+    } else if let Some(limit) = discovered_max_context(model_record) {
         ensure!(windows.iter().all(|w| w.tokens.len() as u64 <= limit), "fidelity windows exceed server context ({limit})");
     }
     let media_payloads: Vec<_> = windows.iter().map(|window| {
@@ -564,6 +598,8 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             engine = this_engine; settings = response["server"].clone(); shape = this_shape.into();
             if is_longctx {
                 ScoringPolicy::for_family_strict(settings["family"].as_str())?;
+                ensure!(settings["family"].as_str() == model_record["family"].as_str(),
+                    "server family changed between discovery and probe");
             }
         } else {
             ensure_server_identity(&engine, &settings, &this_engine, &response["server"])?;
@@ -711,11 +747,16 @@ pub fn execute(args: Args) -> Result<bool> {
             }
             Ok(comparison.pass)
         }
-        Action::PrecheckPair { candidate, baseline, cross_checkpoint, code_ab, layout_ab } => {
+        Action::PrecheckPair { candidate, baseline, profile, cross_checkpoint, code_ab, layout_ab } => {
             let cand: PreScoringArm = cuteafd_loader::read_json_file(&candidate)?;
             let base: PreScoringArm = cuteafd_loader::read_json_file(&baseline)?;
             let hub = crate::fidelity_match::hub();
-            verify_prescoring_parity(&cand, &base, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+            verify_prescoring_parity_for_profile(
+                &cand,
+                &base,
+                pairing(cross_checkpoint, code_ab, layout_ab, &hub),
+                Some(&profile),
+            )?;
             eprintln!("Pre-scoring server settings and full arm identity parity verified.");
             Ok(true)
         }
@@ -1666,10 +1707,10 @@ mod tests {
         let args = parse(&["--tier", "full", "--dataset-revision", "2222222222222222222222222222222222222222"]);
         assert_eq!(dataset_source(&args, "deepseek-ai/DeepSeek-V4.1-Flash").unwrap(), Some((crate::fidelity_dataset::REPOSITORY, "2222222222222222222222222222222222222222", crate::fidelity_dataset::CONFIG)));
         assert_eq!(dataset_source(&parse(&["--dataset-revision", "main"]), "deepseek-ai/DeepSeek-V4.1-Flash").unwrap().unwrap().1, "main");
-        for local_flag in ["--reference", "--rows"] {
-            assert!(Cli::try_parse_from(["fidelity", "run", "--arm", "baseline", "--out", "run.json",
-                "--tier", "full", "--dataset", crate::fidelity_dataset::REPOSITORY, local_flag, "local"]).is_err());
-        }
+        assert!(Cli::try_parse_from(["fidelity", "run", "--arm", "baseline", "--out", "run.json",
+            "--tier", "full", "--dataset", crate::fidelity_dataset::REPOSITORY, "--reference", "local"]).is_err());
+        let standard_rows = parse(&["--tier", "full", "--dataset", crate::fidelity_dataset::REPOSITORY, "--rows", "local"]);
+        assert!(dataset_source(&standard_rows, "deepseek-ai/DeepSeek-V4.1-Flash").unwrap_err().to_string().contains("--dataset conflicts with --rows"));
     }
 
     fn build_synthetic_safetensors() -> Vec<u8> {

@@ -34,6 +34,7 @@ pub fn score(client: &Client, info: &ServerInfo, tier: &str, path: &str, progres
         verify_rows: Vec::new(), api_key: None, api_key_file: None };
     let mut model_record = client.model_record()?;
     model_record["max_context"] = json!(max_context);
+    model_record["family"] = json!(info.family);
     model_record["prefill_scoring"] = json!(prefill_unavailable(info).is_none().then_some("streamed"));
     model_record["snapshot"] = json!(info.configuration.snapshot);
     model_record["settings"] = json!(info.configuration.settings);

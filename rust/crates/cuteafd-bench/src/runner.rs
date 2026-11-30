@@ -436,6 +436,7 @@ impl Bench {
             "readiness_s": crate::context::readiness_s(),
             "prefill_scoring": if crate::fidelity_dataset::prefill_admitted(&crate::context::get().settings) { Some("streamed") } else { None },
             "draft": crate::context::get().draft_mode(),
+            "family": crate::context::get().family.or_else(|| info.as_ref().and_then(|i| i.family.clone())),
             "snapshot": crate::context::get().snapshot,
             "settings": crate::context::get().settings,
             "drafter": crate::context::drafter(),

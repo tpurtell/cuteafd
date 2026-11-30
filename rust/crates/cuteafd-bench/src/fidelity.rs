@@ -641,6 +641,8 @@ pub struct PreScoringArm {
     pub checkpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub set_sha256: String,
     pub reference_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -662,6 +664,7 @@ impl PreScoringArm {
             engine: run.engine.clone(),
             checkpoint: run.checkpoint.clone(),
             family: run.family.clone(),
+            profile: run.dataset.as_ref().and_then(|d| d["profile"].as_str()).map(str::to_owned),
             set_sha256: run.set_sha256.clone(),
             reference_sha256: run.reference_sha256.clone(),
             dataset: run.dataset.clone(),
@@ -682,10 +685,48 @@ impl PreScoringArm {
 /// dataset/set/reference identity, tier/path/shape, estimator, verify width, precision,
 /// tripwire expectations, and family policy) BEFORE starting the first scoring run.
 pub fn verify_prescoring_parity(candidate: &PreScoringArm, baseline: &PreScoringArm, pairing: Pairing) -> Result<()> {
+    verify_prescoring_parity_for_profile(candidate, baseline, pairing, None)
+}
+
+/// Profile-aware pre-scoring parity check: fails closed when `--profile longctx-v1`
+/// (or an arm's `profile` field) is requested without sealed `longctx-v1` dataset
+/// metadata on both arms, or when explicit/arm/dataset profiles disagree.
+pub fn verify_prescoring_parity_for_profile(
+    candidate: &PreScoringArm,
+    baseline: &PreScoringArm,
+    pairing: Pairing,
+    expected_profile: Option<&str>,
+) -> Result<()> {
     let cross = matches!(pairing, Pairing::CrossCheckpoint { .. });
     let code_change = matches!(pairing, Pairing::CodeChange);
     let layout = matches!(pairing, Pairing::LayoutChange);
     let code = code_change || layout;
+
+    if let Some(p) = expected_profile {
+        ensure!(matches!(p, "standard" | crate::fidelity_dataset::LONGCTX_PROFILE),
+            "pre-scoring check: unknown profile {p:?}");
+    }
+    for (label, arm) in [("candidate", candidate), ("baseline", baseline)] {
+        if let Some(p) = arm.profile.as_deref() {
+            ensure!(matches!(p, "standard" | crate::fidelity_dataset::LONGCTX_PROFILE),
+                "pre-scoring check: {label} has unknown profile {p:?}");
+        }
+        if let Some(ds) = arm.dataset.as_ref() {
+            if let Some(dp_val) = ds.get("profile").filter(|v| !v.is_null()) {
+                let dp = dp_val.as_str().with_context(|| format!(
+                    "pre-scoring check: {label} dataset.profile must be a string"
+                ))?;
+                ensure!(matches!(dp, "standard" | crate::fidelity_dataset::LONGCTX_PROFILE),
+                    "pre-scoring check: {label} dataset has unknown profile {dp:?}");
+                if let Some(ap) = arm.profile.as_deref() {
+                    ensure!(ap == dp,
+                        "pre-scoring check: {label} profile ({ap}) disagrees with dataset.profile ({dp})");
+                }
+            }
+        }
+    }
+    ensure!(candidate.profile == baseline.profile,
+        "pre-scoring check: arms declare different profiles");
 
     ensure!(!candidate.checkpoint.is_empty() && !candidate.set_sha256.is_empty()
         && !candidate.reference_sha256.is_empty() && !candidate.engine.is_empty(),
@@ -699,9 +740,34 @@ pub fn verify_prescoring_parity(candidate: &PreScoringArm, baseline: &PreScoring
             && candidate.reference_sha256 == baseline.reference_sha256,
             "pre-scoring check: arms use different checkpoints, sets or references");
     }
-    let is_longctx = candidate.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE)
+    let arm_longctx = candidate.profile.as_deref() == Some(crate::fidelity_dataset::LONGCTX_PROFILE)
+        || baseline.profile.as_deref() == Some(crate::fidelity_dataset::LONGCTX_PROFILE)
+        || candidate.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE)
         || baseline.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE);
+    let is_longctx = match expected_profile {
+        Some(crate::fidelity_dataset::LONGCTX_PROFILE) => {
+            if let Some(ap) = candidate.profile.as_deref() {
+                ensure!(ap == crate::fidelity_dataset::LONGCTX_PROFILE,
+                    "pre-scoring check: expected profile longctx-v1, got arm profile {ap}");
+            }
+            true
+        }
+        Some("standard") => {
+            ensure!(!arm_longctx,
+                "pre-scoring check: longctx-v1 arm requires --profile longctx-v1");
+            false
+        }
+        Some(other) => anyhow::bail!("pre-scoring check: unknown profile {other:?}"),
+        None => arm_longctx,
+    };
     if is_longctx {
+        for (label, arm) in [("candidate", candidate), ("baseline", baseline)] {
+            let ds = arm.dataset.as_ref().with_context(|| format!(
+                "pre-scoring check: longctx-v1 requires dataset metadata on {label} arm"
+            ))?;
+            ensure!(ds["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE,
+                "pre-scoring check: longctx-v1 requires dataset.profile == \"longctx-v1\" on {label} arm");
+        }
         let ca = ScoringPolicy::for_family_strict(candidate.family.as_deref())?;
         let cb = ScoringPolicy::for_family_strict(baseline.family.as_deref())?;
         ensure!(ca == cb, "pre-scoring check: arms use different family scoring policies");
