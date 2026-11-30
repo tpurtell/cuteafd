@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
 
-def programs():
+def programs(records=()):
+    """``records``: (canonical K2 kv_cache, Rust MlaKvLayout::program_tag) integer MLA records
+    whose replicated rank-norm writers follow every existing program (``_{tag}`` stems)."""
     from b12x.integration.cuteafd._kda_contract import KDAGeometry
     from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry
     from b12x.integration.cuteafd.glmf import compile_glmf_kda_aot, compile_glmf_kda_commit_aot
@@ -74,6 +76,15 @@ def programs():
             for stride in (576, 640):
                 result.append((f"{prefix}mla_rank_norm_kv{stride}{suffix}_m4096",
                     partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=4096, kv_stride=stride), 4096))
+    # Geometries over the K2 records are built at compile time (listing needs no K2 kernels).
+    def rank_norm(cache, eps, stride):
+        return compile_kimi_mla_rank_norm_aot(KimiMlaGeometry(kv_cache=cache, norm_eps=eps), max_rows=4096,
+                                              kv_stride=stride)
+    for prefix, eps in (("", 1e-6), ("kimik31_", 1e-5)):
+        for cache, tag in records:
+            for stride in (576, 640):
+                result.append((f"{prefix}mla_rank_norm_kv{stride}_{tag}_m4096",
+                    partial(rank_norm, cache, eps, stride), 4096))
     return result
 
 

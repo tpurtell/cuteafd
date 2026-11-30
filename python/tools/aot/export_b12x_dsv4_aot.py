@@ -1733,8 +1733,138 @@ def mla_gather_kv_variants(stem: str, kv_caches, rope: bool):
                                  kv_cache=kv_cache, rope_dim=rope_dim, page_rows=PAGE_ROWS))], kv_caches, rope)
 
 
-def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
-    """Kimi KDA plus NoPE MLA at 48 heads/rank and 96 heads/context rank."""
+def mla_int_records(kv_caches):
+    """The K2 integer records of ``kv_caches`` as (canonical K2 ``kv_cache``, Rust
+    ``MlaKvLayout::program_tag``), for families whose BF16 and FP8 records already ship (Kimi
+    K3 / K3.1, Hy4, Hy4-flash): their integer stems take ``_{tag}`` (Kimi, the
+    ``program_suffix``) or ``{tag}`` (Hy4) where the FP8 stem has ``fp8``."""
+    return [MLA_KV_FORMATS[kv][0][::-1] for kv in kv_caches if kv not in ("fp8", "bf16")]
+
+
+def kimi_hy4_kv_kernels() -> bool:
+    """Whether the importable SparkInfer's Kimi and Hy4 MLA geometries take the K2 integer
+    records and carries K4's MLA record staging gather (their context partials and gathers)."""
+    from b12x.integration.cuteafd import context_split as split, hy4_mla, kimi_mla
+    try:
+        kimi_mla.KimiMlaGeometry(kv_cache="i8:bf16")
+        hy4_mla.Hy4MlaGeometry(kv_cache="i8:bf16")
+    except ValueError:
+        return False
+    return hasattr(split, "compile_mla_paged_staging_gather_aot")
+
+
+def check_kimi_hy4_kv_caches(kv_caches, geometries) -> None:
+    """``--mla-kv-caches`` integer records for Kimi / Hy4 geometries fail closed without the K2
+    kernels (BF16 and FP8 already ship for these families and add nothing)."""
+    records = mla_int_records(kv_caches)
+    if records and any(name.startswith(("kimi", "hy4")) for name in geometries) and not kimi_hy4_kv_kernels():
+        raise SystemExit(f"--mla-kv-caches {','.join(kv for kv in kv_caches if kv not in ('fp8', 'bf16'))} for "
+                         "Kimi / Hy4 needs the K2 kernels (#2942 Pin Bump #2): the importable SparkInfer's Kimi "
+                         "and Hy4 MLA geometries take no integer kv_cache or it lacks K4's MLA staging gather")
+
+
+def kimi_context_kv_variants(decode_rows: int, max_context: int, kv_caches, *, gather: bool = True):
+    """``kimi_context_programs``' h48 owned-page partials (and, with ``gather``, K4's record
+    staging gather) per K2 integer record of ``kv_caches``; the combine is format-independent.
+    Geometries are built at compile time (the listing needs no K2 kernels)."""
+    from b12x.integration.cuteafd import context_split, kimi_mla
+    routes = [kimi_mla.kimi_context_heads_per_tile(rows=rows) for rows in range(1, decode_rows + 1)]
+
+    def partial(kv_cache, begin, tile):
+        program = kimi_mla.compile_kimi_mla_partial_aot(
+            kimi_mla.KimiMlaGeometry(kv_cache=kv_cache), max_rows=decode_rows, max_context=max_context,
+            head_begin=begin, head_count=48, num_splits=16, device_splits=True, heads_per_tile=tile)
+        return dataclasses.replace(program, geometry={**program.geometry, "context_heads_per_tile": routes})
+
+    out = []
+    for kernel, tag in mla_int_records(kv_caches):
+        for begin in (0, 48):
+            for tile in (8, 16):
+                out.append((f"mla_partial_{tag}_h{begin}_t{tile}_m{decode_rows}", "mla_partial",
+                            {"max_rows": decode_rows, "max_context": max_context, "head_begin": begin,
+                             "head_count": 48, "num_splits": 16, "device_splits": True,
+                             "heads_per_tile": tile, "kv_cache": kernel},
+                            lambda k=kernel, b=begin, t=tile: partial(k, b, t)))
+        if gather:
+            out.append(kimi_gather_kv_variant(kernel, tag))
+    return out
+
+
+def kimi_gather_kv_variant(kv_cache: str, tag: str):
+    """Kimi's record staging gather over one K2 integer record (K4's whole-page byte copy)."""
+    from b12x.integration.cuteafd import context_split
+    return (f"paged_staging_gather_{tag}", "paged_staging_gather", {"page_rows": PAGE_ROWS, "kv_cache": kv_cache},
+            lambda: context_split.compile_mla_paged_staging_gather_aot(kv_cache=kv_cache, rope_dim=64,
+                                                                       page_rows=PAGE_ROWS))
+
+
+def kimi_draft_kv_variants(max_rows: int, max_context: int, kv_caches, *, causal: bool):
+    """The MLA DFlash2 drafters' ring programs (producers, attention and, noncausal, the context
+    partials) per K2 record of ``kv_caches`` a windowed ring stores (``i8``; every drafter has
+    windowed layers, so no ``i4``)."""
+    caches = tuple(kernel for kernel, _ in mla_int_records(kv for kv in kv_caches if kv in WINDOWED_DRAFT_KV_CACHES))
+    if not caches:
+        return []
+    lists = ((causal_mla_draft_programs(max_rows, max_context, caches)
+              + mla_draft_fp8_weight_programs(max_rows, causal=True, caches=caches)) if causal else
+             (mla_draft_programs(max_rows, max_context, caches) + mla_draft_fp8_weight_programs(max_rows, caches=caches)))
+    # The output stages and the combine read no record.
+    return [item for item in lists if "kv_cache" in item[2]]
+
+
+def kimi_kv_variants(decode_rows: int, prefill_rows: int, max_context: int, kv_caches):
+    """Kimi K3's record readers, context partials and gather, and MLA DFlash2 ring programs per
+    K2 integer record of ``kv_caches``, after every existing program: stems take Rust
+    ``MlaKvLayout::program_suffix`` (``_i8``, ``_i8_i8``, ``_i4``, ``_i4_i8``) where BF16's has
+    none and FP8's ``_fp8``; the geometry carries the canonical K2 ``kv_cache``. The extend
+    reader is K2's native integer prefill (``kimi_mla_prefill_int``)."""
+    from b12x.integration.cuteafd import kimi_mla
+    wide = [128] if decode_rows < 128 else []
+    out = []
+    for kernel, tag in mla_int_records(kv_caches):
+        for heads in (48, 96):
+            suffix = "" if heads == 48 else "_h96"
+            for mode, rows in ([("decode", decode_rows), ("verify", decode_rows), ("extend", prefill_rows)]
+                               + [(mode, w) for w in wide for mode in ("decode", "verify")]):
+                out.append((f"dense_mla_{mode}{suffix}_{tag}_m{rows}", "dense_mla",
+                            {"mode": mode, "max_rows": rows, "heads": heads, "kv_cache": kernel},
+                            lambda m=mode, r=rows, h=heads, k=kernel: kimi_mla.compile_kimi_dense_mla_aot(
+                                kimi_mla.KimiMlaGeometry(heads=h, kv_cache=k), max_rows=r,
+                                max_context=max_context, mode=m)))
+    for rows in [decode_rows] + wide:
+        out += kimi_context_kv_variants(rows, max_context, kv_caches, gather=rows == decode_rows)
+    return out + kimi_draft_kv_variants(decode_rows, max_context, kv_caches, causal=False)
+
+
+def kimi_k31_kv_variants(decode_rows: int, prefill_rows: int, max_context: int, kv_caches):
+    """Kimi K3.1's selected-token readers (``kimi_dsa`` sparse MLA and its h48 context partials),
+    record staging gather and causal MLA DFlash2 ring programs per K2 integer record of
+    ``kv_caches``, after every existing program (stem suffixes as ``kimi_kv_variants``)."""
+    from b12x.integration.cuteafd import kimi_dsa, kimi_mla
+    chunk = kimi_dsa.KimiDsaGeometry().sparse_mla_row_chunk_size
+    geometry = lambda heads, kv_cache: kimi_mla.KimiMlaGeometry(heads=heads, kv_cache=kv_cache, norm_eps=1e-5)
+    out = []
+    for kernel, tag in mla_int_records(kv_caches):
+        for rows in sorted({decode_rows, prefill_rows}) + ([128] if decode_rows < 128 else []):
+            for heads in (48, 96):
+                suffix = "" if heads == 48 else "_h96"
+                params = {"max_rows": rows, "heads": heads, "kv_cache": kernel}
+                out.append((f"sparse_mla{suffix}_{tag}_m{rows}", "sparse_mla", params,
+                            lambda r=rows, h=heads, k=kernel: kimi_dsa.compile_kimi_sparse_mla_aot(
+                                geometry(h, k), max_rows=r, row_chunk_size=chunk)))
+                if heads == 96:
+                    for begin in (0, 48):
+                        out.append((f"sparse_mla_partial_{tag}_h{begin}_m{rows}", "sparse_mla_partial",
+                                    {**params, "head_begin": begin, "head_count": 48},
+                                    lambda r=rows, k=kernel, b=begin: kimi_dsa.compile_kimi_sparse_mla_partial_aot(
+                                        geometry(96, k), max_rows=r, head_begin=b, row_chunk_size=chunk)))
+        out.append(kimi_gather_kv_variant(kernel, tag))
+    return out + kimi_draft_kv_variants(64, max_context, kv_caches, causal=True)
+
+
+def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
+    """Kimi KDA plus NoPE MLA at 48 heads/rank and 96 heads/context rank. ``kv_caches``: the
+    record readers, context programs and MLA DFlash2 rings again per K2 integer record, last."""
     from b12x.integration.cuteafd import glmf, kimi_mla
 
     out = [("kda_commit", "kda_commit", {}, lambda: glmf.compile_glmf_kda_commit_aot(g))]
@@ -1787,11 +1917,12 @@ def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                    if item[1] == "mla_partial")
     from export_b12x_kimi_split_aot import stock_producer_programs
     out.extend(stock_producer_programs(False, decode_rows, prefill_rows))
-    return out
+    return out + kimi_kv_variants(decode_rows, prefill_rows, max_context, kv_caches)
 
 
-def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
-    """K3.1 uses shared KDA/MLA, native index math and global DSA selection.
+def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int, kv_caches=("fp8",)):
+    """K3.1 uses shared KDA/MLA, native index math and global DSA selection. ``kv_caches``: the
+    selected-token readers, record gather and causal drafter rings per K2 integer record, last.
 
     Keep this inventory separate from K3's dense attention exports: K3's rank
     normalization remains 1e-6, while K3.1 requires 1e-5 in every core view.
@@ -1888,7 +2019,7 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                                         g, max_rows=r, head_begin=b, row_chunk_size=index.sparse_mla_row_chunk_size)))
     from export_b12x_kimi_split_aot import stock_producer_programs
     out.extend(stock_producer_programs(True, decode_rows, prefill_rows))
-    return out
+    return out + kimi_k31_kv_variants(decode_rows, prefill_rows, max_context, kv_caches)
 
 
 def kimi_shared_programs():
@@ -1930,7 +2061,7 @@ def kimi_context_programs(decode_rows: int, max_context: int):
     return out
 
 
-def mla_draft_programs(max_rows: int, max_context: int):
+def mla_draft_programs(max_rows: int, max_context: int, caches=("bf16", "fp8")):
     """Shared rotary MLA drafter; checkpoint scales are runtime ABI inputs."""
     from b12x.integration.cuteafd import context_split, kimi_mla
 
@@ -1944,8 +2075,9 @@ def mla_draft_programs(max_rows: int, max_context: int):
 
     out = [(f"mla_draft_output_m{max_rows}", "mla_draft_output", {"max_rows": max_rows},
             lambda: build("output"))]
-    for cache in ("bf16", "fp8"):
-        cache_suffix = "" if cache == "bf16" else "_fp8"
+    for cache in caches:
+        # Rust MlaKvLayout::program_suffix: BF16 the base, _fp8, _i8, _i8_i8, _i4, _i4_i8.
+        cache_suffix = "" if cache == "bf16" else "_fp8" if cache == "fp8" else "_" + cache.replace(":bf16", "").replace(":", "_")
         out.append((f"mla_draft_producer{cache_suffix}_m{max_rows}", "mla_draft_producer",
                     {"max_rows": max_rows, "kv_cache": cache}, lambda c=cache: build("producer", cache=c)))
         for window in (None, 4096):
@@ -1961,7 +2093,7 @@ def mla_draft_programs(max_rows: int, max_context: int):
     return out
 
 
-def causal_mla_draft_programs(max_rows: int, max_context: int):
+def causal_mla_draft_programs(max_rows: int, max_context: int, caches=("bf16", "fp8")):
     """Checkpoint-native h96 row-causal drafter; no changes to h64 exports."""
     from b12x.integration.cuteafd import kimi_mla
 
@@ -1974,8 +2106,8 @@ def causal_mla_draft_programs(max_rows: int, max_context: int):
 
     out = [(f"mla_draft_output_causal_h96_m{max_rows}", "mla_draft_output",
             {"max_rows": max_rows, "heads": 96}, lambda: build("output"))]
-    for cache in ("bf16", "fp8"):
-        suffix = "" if cache == "bf16" else "_fp8"
+    for cache in caches:
+        suffix = "" if cache == "bf16" else "_fp8" if cache == "fp8" else "_" + cache.replace(":bf16", "").replace(":", "_")
         out.append((f"mla_draft_producer_causal_h96{suffix}_m{max_rows}", "mla_draft_producer",
                     {"max_rows": max_rows, "heads": 96, "kv_cache": cache},
                     lambda c=cache: build("producer", c)))
@@ -1986,7 +2118,7 @@ def causal_mla_draft_programs(max_rows: int, max_context: int):
     return out
 
 
-def mla_draft_fp8_weight_programs(max_rows: int, causal: bool = False):
+def mla_draft_fp8_weight_programs(max_rows: int, causal: bool = False, caches=("bf16", "fp8")):
     """Additive #385 body-weight wrappers; attention and existing BF16 exports stay unchanged."""
     from b12x.integration.cuteafd import kimi_mla
 
@@ -1997,8 +2129,8 @@ def mla_draft_fp8_weight_programs(max_rows: int, causal: bool = False):
     tag = "_causal_h96" if causal else ""
     out = [(f"mla_draft_output_fp8_weights{tag}_m{max_rows}", "mla_draft_output_fp8_weights",
             {"max_rows": max_rows, "heads": 96 if causal else 64}, lambda: build("output"))]
-    for cache in ("bf16", "fp8"):
-        suffix = "" if cache == "bf16" else "_fp8"
+    for cache in caches:
+        suffix = "" if cache == "bf16" else "_fp8" if cache == "fp8" else "_" + cache.replace(":bf16", "").replace(":", "_")
         out.append((f"mla_draft_producer_fp8_weights{tag}{suffix}_m{max_rows}", "mla_draft_producer_fp8_weights",
                     {"max_rows": max_rows, "heads": 96 if causal else 64, "kv_cache": cache},
                     lambda c=cache: build("producer", c)))
@@ -2368,6 +2500,7 @@ def build_worklist(args, props):
         kimi_kda = KDAGeometry(hidden=7168, kda_heads=96).head_split(2)
     selected = set(args.only.split(",")) if args.only else None
     kv_caches = mla_kv_caches(args.mla_kv_caches, geometries, args.context_split != "off")
+    check_kimi_hy4_kv_caches(kv_caches, geometries)
     manifest = {
         "schema": 1,
         "families": {},
@@ -2423,7 +2556,7 @@ def build_worklist(args, props):
             from export_b12x_kimi_split_aot import programs as kimi_split_programs
             manifest["families"][name] = {"abi_version": 1}
             work += [(name, suffix, "kimi_split", {"max_rows": capacity}, thunk)
-                     for suffix, thunk, capacity in kimi_split_programs()]
+                     for suffix, thunk, capacity in kimi_split_programs(mla_int_records(kv_caches))]
             continue
         if name == "expert_reply":
             from b12x.moe._shared.kernels.w4a16.expert_reply import (compile_expert_reply_aot,
@@ -2557,6 +2690,8 @@ def build_worklist(args, props):
                 "qwen4": qwen4_programs, "kimik3": kimi_kda_programs, "kimik31": kimi_k31_programs}.get(name, programs)
         if name in ("glm", "glm2", "glmf", "glmf2"):
             make = functools.partial(make, kv_caches=kv_caches)  # the GLM-family lists take the K2 records
+        if name in ("kimik3", "kimik31"):
+            make = functools.partial(make, kv_caches=kv_caches)  # and Kimi's (integer records only)
         if name in ("qwen35", "qwen38"):
             # These exports target the named official checkpoints' native norm storage.
             norm_dtype = torch.float32 if name == "qwen35" else torch.bfloat16
@@ -2569,6 +2704,8 @@ def build_worklist(args, props):
             family_work = make(g, args.decode_rows, args.prefill_rows, extent)
         if args.context_split_only and name in ("glm", "glmf"):
             family_work += context_split_kv_variants(g, args.decode_rows, extent, kv_caches)
+        if args.context_split_only and name == "kimik3":
+            family_work += kimi_context_kv_variants(args.decode_rows, extent, kv_caches)
         work += [(family, *item) for item in family_work]
     if "kimik31" in geometries and not args.context_split_only and "kimik3" not in geometries:
         # Runtime intentionally shares these unchanged K3 kernels. A K3.1-only
@@ -2740,7 +2877,9 @@ def build_worklist(args, props):
         from export_b12x_hy4_aot import programs as hy4_programs
         draft_shared = {"rms_norm_3072", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
                         "mla_q_absorb_dsa", "mla_sink_gate_uv_dsa", "mla_rank_norm_pack_bf16", "mla_rank_norm_pack_fp8"}
-        work += [("hy4f", *item) for item in hy4_programs(1, args.decode_rows, args.prefill_rows, args.max_context)
+        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches)}
+        work += [("hy4f", *item) for item in hy4_programs(1, args.decode_rows, args.prefill_rows, args.max_context,
+                                                          mla_int_records(kv_caches))
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4f", "hy4f2"):
         if hy4_name in geometries:
@@ -2753,7 +2892,8 @@ def build_worklist(args, props):
                 "qk_nope_dim": 192, "qk_rope_dim": 64, "v_head_dim": 256,
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
-            work += [(hy4_name, *item) for item in hy4_programs(tp, args.decode_rows, args.prefill_rows, extent)]
+            work += [(hy4_name, *item) for item in hy4_programs(tp, args.decode_rows, args.prefill_rows, extent,
+                                                                mla_int_records(kv_caches))]
     if "hy4f" in geometries or "hy4f2" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4F_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -2772,7 +2912,9 @@ def build_worklist(args, props):
         from export_b12x_hy4_aot import hy4_programs as hy4_full_programs
         draft_shared = {"rms_norm_6144", "q_a", "kv_a", "q_b_dsa", "linear_gate_dsa", "o_proj_dsa",
                         "mla_q_absorb_dsa", "mla_sink_gate_uv_dsa", "mla_rank_norm_pack_bf16", "mla_rank_norm_pack_fp8"}
-        work += [("hy4", *item) for item in hy4_full_programs(1, args.decode_rows, args.prefill_rows, min(int(args.max_context), 1048576))
+        draft_shared |= {f"mla_rank_norm_pack_{tag}" for _, tag in mla_int_records(kv_caches)}
+        work += [("hy4", *item) for item in hy4_full_programs(1, args.decode_rows, args.prefill_rows, min(int(args.max_context), 1048576),
+                                                              mla_int_records(kv_caches))
                  if item[0].startswith("draft_") or item[0] in draft_shared]
     for hy4_name in ("hy4", "hy42"):
         if hy4_name in geometries:
@@ -2785,7 +2927,8 @@ def build_worklist(args, props):
                 "qk_nope_dim": 192, "qk_rope_dim": 64, "v_head_dim": 256,
             }
             manifest["family_capacities"][hy4_name] = {"max_context": extent}
-            work += [(hy4_name, *item) for item in hy4_full_programs(tp, args.decode_rows, args.prefill_rows, extent)]
+            work += [(hy4_name, *item) for item in hy4_full_programs(tp, args.decode_rows, args.prefill_rows, extent,
+                                                                     mla_int_records(kv_caches))]
     if "hy4" in geometries or "hy42" in geometries:
         from export_b12x_dense_trellis_k6_aot import HY4_SHAPES
         existing_fp8 = {suffix for family, suffix, *_ in work if family == "native_attention"}
@@ -3008,7 +3151,9 @@ def parse_args(argv=None):
                              "token-split programs: fp8 (the existing programs, always), bf16, i8, i8:i8, i4, i4:i8 "
                              "(i8:bf16 / i4:bf16 alias i8 / i4; GLM 5.3 Flash records are NoPE: no :i8). Each other "
                              "record adds its writers, readers and record gathers as *_kv{tag}[_m{rows}] stems "
-                             "after the FP8 ones (needs the K2 kernels)")
+                             "after the FP8 ones (needs the K2 kernels). kimik3/kimik31/kimi_split/hy4f/hy4f2/hy4/"
+                             "hy42 take the integer records (BF16 and FP8 ship already) as *_{tag} / *{tag} stems "
+                             "after every existing program; their MLA DFlash2 rings take i8 only")
     parser.add_argument("--capability", type=int, choices=(120, 121),
                         help="target CUDA compute capability (default: 121 for --exlr8-role spark, else 120)")
     args = parser.parse_args(argv)

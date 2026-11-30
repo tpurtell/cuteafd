@@ -1,0 +1,204 @@
+"""K2 integer MLA record exports (``--mla-kv-caches``) for Kimi K3 / K3.1 (and its split
+writers) and Hy4 / Hy4-flash in python/tools/aot/export_b12x_dsv4_aot.py and
+export_b12x_hy4_aot.py: listed against the pinned SparkInfer, never compiled (CPU dev container:
+scripts/build/cuteafd-dev.sh cpu -- python3 -m pytest <this file>)."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+AOT = ROOT / "python/tools/aot"
+DECODE, PREFILL, WIDE, CONTEXT = 64, 256, 128, 1 << 20
+ALL = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")
+# The Rust contract written out: MlaKvLayout::program_tag (Kimi's program_suffix is "_" + tag)
+# and kernel_kv_cache of each integer record. BF16 and FP8 ship already for these families.
+INT = {"i8": ("i8", "i8:bf16"), "i8:i8": ("i8_i8", "i8:i8"), "i4": ("i4", "i4:bf16"), "i4:i8": ("i4_i8", "i4:i8")}
+
+
+@pytest.fixture()
+def exporter(monkeypatch):
+    for name in ("B12X_COMPILE_DISK_CACHE", "B12X_COMPILE_MEMORY_CACHE"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec = importlib.util.spec_from_file_location("export_b12x_dsv4_aot_kimi_hy4_kv_under_test",
+                                                  AOT / "export_b12x_dsv4_aot.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def hy4(exporter):
+    import export_b12x_hy4_aot
+    return export_b12x_hy4_aot
+
+
+@pytest.fixture()
+def kimi_split(exporter):
+    import export_b12x_kimi_split_aot
+    return export_b12x_kimi_split_aot
+
+
+def rope_records(kv_caches):
+    return [INT[kv] for kv in kv_caches if kv in INT]
+
+
+def kimi_stems(kv_caches):
+    """K3: dense readers (decode/verify at 64 and 128 rows, extend at 256), owned-page context
+    partials at both decode capacities, the record gather, and the windowed DFlash2 i8 ring."""
+    out = set()
+    for tag, _ in rope_records(kv_caches):
+        for h in ("", "_h96"):
+            out |= {f"dense_mla_{m}{h}_{tag}_m{r}" for m in ("decode", "verify") for r in (DECODE, WIDE)}
+            out.add(f"dense_mla_extend{h}_{tag}_m{PREFILL}")
+        out |= {f"mla_partial_{tag}_h{b}_t{t}_m{r}" for b in (0, 48) for t in (8, 16) for r in (DECODE, WIDE)}
+        out.add(f"paged_staging_gather_{tag}")
+    if "i8" in kv_caches:
+        out |= {f"mla_draft_producer_i8_m{DECODE}", f"mla_draft_producer_fp8_weights_i8_m{DECODE}"}
+        out |= {f"mla_draft_{op}_{w}_i8_m{DECODE}" for op in ("attention", "partial") for w in ("full", "w4096")}
+    return out
+
+
+def k31_stems(kv_caches):
+    out = set()
+    for tag, _ in rope_records(kv_caches):
+        for r in (DECODE, PREFILL, WIDE):
+            out |= {f"sparse_mla{h}_{tag}_m{r}" for h in ("", "_h96")}
+            out |= {f"sparse_mla_partial_{tag}_h{b}_m{r}" for b in (0, 48)}
+        out.add(f"paged_staging_gather_{tag}")
+    if "i8" in kv_caches:
+        out |= {"mla_draft_producer_causal_h96_i8_m64", "mla_draft_attention_causal_w1024_i8_m64",
+                "mla_draft_producer_fp8_weights_causal_h96_i8_m64"}
+    return out
+
+
+def hy4_stems(family, tp, kv_caches):
+    half = 16 if family == "hy4f" else 32
+    out = set()
+    for tag, _ in rope_records(kv_caches):
+        out |= {f"mla_rank_norm_pack_{tag}", f"mla_dsa_decode_{tag}", f"draft_attention_{tag}"}
+        out |= {f"draft_gather_{tag}"} if tp == 1 else {
+            f"mla_dsa_partial_{tag}_h0", f"mla_dsa_partial_{tag}_h{half}", f"paged_staging_gather_kv_{tag}"}
+    if family == "hy4f":
+        # The SWA-512 ring: the i8 latent with each record's RoPE key.
+        for tag in dict.fromkeys("i8_i8" if kv.endswith(":i8") else "i8" for kv in kv_caches if kv in INT):
+            out |= {f"mla_swa_decode_{tag}", f"mla_swa_extend_{tag}"}
+    return out
+
+
+def listings(e, hy4, kimi_split):
+    """name -> (list of (stem, op, params, thunk) for kv_caches, expected integer stems)."""
+    from b12x.integration.cuteafd import KDAGeometry
+    g = KDAGeometry(hidden=7168, kda_heads=96).head_split(2)
+    records = e.mla_int_records
+    split = lambda kv: [(stem, "kimi_split", {"max_rows": cap}, thunk)
+                        for stem, thunk, cap in kimi_split.programs(records(kv))]
+    split_stems = lambda kv: {f"{p}mla_rank_norm_kv{s}_{tag}_m4096" for p in ("", "kimik31_") for s in (576, 640)
+                              for tag, _ in rope_records(kv)}
+    out = {"kimik3": (lambda kv: e.kimi_kda_programs(g, DECODE, PREFILL, CONTEXT, kv), kimi_stems),
+           "kimik31": (lambda kv: e.kimi_k31_programs(g, DECODE, PREFILL, CONTEXT, kv), k31_stems),
+           "kimi_split": (split, split_stems)}
+    for family, make in (("hy4f", hy4.programs), ("hy4", hy4.hy4_programs)):
+        for tp in (1, 2):
+            out[f"{family}{tp}"] = (lambda kv, make=make, tp=tp: make(tp, DECODE, 4096, CONTEXT, records(kv)),
+                                    lambda kv, family=family, tp=tp: hy4_stems(family, tp, kv))
+    return out
+
+
+def test_existing_entries_unchanged_and_records_appended_last(exporter, hy4, kimi_split):
+    for family, (programs, expected) in listings(exporter, hy4, kimi_split).items():
+        default, full = programs(("fp8",)), programs(ALL)
+        # Every existing program first, in order, with its params; the records follow.
+        assert [(s, op, p) for s, op, p, _ in full[:len(default)]] == [(s, op, p) for s, op, p, _ in default], family
+        added = full[len(default):]
+        assert len({stem for stem, *_ in full}) == len(full), family
+        assert {stem for stem, *_ in added} == expected(ALL), family
+        # BF16 alone adds nothing: it ships already.
+        assert [s for s, *_ in programs(("fp8", "bf16"))] == [s for s, *_ in default], family
+        if family != "kimi_split":
+            kernels = {kernel for _, kernel in INT.values()}
+            assert all(params["kv_cache"] in kernels for _, _, params, _ in added), family
+        # Windowed drafter rings and SWA rings take i8 only: i4 alone adds no ring programs.
+        i4 = {s for s, *_ in programs(("fp8", "i4"))} - {s for s, *_ in default}
+        assert i4 == expected(("fp8", "i4")), family
+        assert not [s for s in i4 if "mla_draft" in s or s.endswith("_i8_m64")], family
+
+
+def test_records_bind_the_canonical_kernel_kv_cache(exporter, hy4, kimi_split):
+    by_stem = lambda entries: {stem: (op, params, thunk) for stem, op, params, thunk in entries}
+    lists = listings(exporter, hy4, kimi_split)
+    k3 = by_stem(lists["kimik3"][0](ALL))
+    for tag, kernel in INT.values():
+        op, params, thunk = k3[f"dense_mla_extend_h96_{tag}_m{PREFILL}"]
+        assert (op, params) == ("dense_mla", {"mode": "extend", "max_rows": PREFILL, "heads": 96, "kv_cache": kernel})
+        assert thunk.__defaults__ == ("extend", PREFILL, 96, kernel)
+        op, params, thunk = k3[f"paged_staging_gather_{tag}"]
+        assert params == {"page_rows": 64, "kv_cache": kernel}
+        assert k3[f"mla_partial_{tag}_h48_t8_m{WIDE}"][2].__defaults__ == (kernel, 48, 8)
+    assert k3[f"mla_draft_partial_w4096_i8_m{DECODE}"][1]["kv_cache"] == "i8:bf16"
+    k31 = by_stem(lists["kimik31"][0](ALL))
+    assert k31[f"sparse_mla_partial_i4_i8_h0_m{PREFILL}"][2].__defaults__ == (PREFILL, "i4:i8", 0)
+    assert k31["mla_draft_attention_causal_w1024_i8_m64"][1]["window_size"] == 1024
+    split = {stem: thunk for stem, thunk, _ in kimi_split.programs(exporter.mla_int_records(ALL))}
+    assert split["kimik31_mla_rank_norm_kv640_i8_m4096"].args == ("i8:bf16", 1e-5, 640)
+    assert split["mla_rank_norm_kv576_i4_i8_m4096"].args == ("i4:i8", 1e-6, 576)
+    hy4f2 = by_stem(lists["hy4f2"][0](ALL))
+    assert hy4f2["mla_dsa_partial_i8_i8_h16"][2].args == ("i8:i8", 16)
+    assert hy4f2["mla_swa_extend_i8_i8"][1]["kv_cache"] == "i8:i8"
+    assert hy4f2["mla_swa_decode_i8"][1] == {"max_rows": DECODE, "kv_cache": "i8:bf16"}
+    hy42 = by_stem(lists["hy42"][0](ALL))
+    assert hy42["mla_dsa_partial_i4_h32"][2].args == ("i4:bf16", 32)
+    assert hy42["paged_staging_gather_kv_i4"][2].args == ("i4:bf16",)
+    assert hy42["draft_attention_i8"][1]["max_rows"] == 7 * 64
+
+
+def test_worklist_appends_kimi_and_hy4_records(exporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: True)
+    props = types.SimpleNamespace(major=12, minor=0)
+    argv = ["--output-dir", str(tmp_path), "--geometry", "kimik3,kimik31,kimi_split,hy4f,hy4f2,hy4,hy42"]
+    _, default = exporter.build_worklist(exporter.parse_args(argv), props)
+    _, work = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "i8,i4:i8"]), props)
+    names = lambda items: [(family, stem) for family, stem, *_ in items]
+    assert set(names(default)) <= set(names(work))
+    added = set(names(work)) - set(names(default))
+    assert {("kimik3", f"dense_mla_decode_i8_m{DECODE}"), ("kimik3", "paged_staging_gather_i4_i8"),
+            ("kimik3", f"mla_draft_producer_i8_m{DECODE}"), ("kimik31", "sparse_mla_h96_i4_i8_m4096"),
+            ("kimik31", "paged_staging_gather_i8"), ("kimi_split", "kimik31_mla_rank_norm_kv576_i8_m4096"),
+            ("hy4f", "mla_swa_extend_i8_i8"), ("hy4f2", "mla_dsa_partial_i4_i8_h16"),
+            ("hy4", "draft_gather_i8"), ("hy42", "paged_staging_gather_kv_i8")} <= added
+    assert not [stem for _, stem in added if "_i4" in stem and ("mla_draft" in stem or "swa" in stem)]
+
+
+def test_kimi_hy4_records_fail_closed_without_the_k2_kernels(exporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: False)
+    props = types.SimpleNamespace(major=12, minor=0)
+    for geometry in ("kimik3", "kimik31", "kimi_split", "hy4f", "hy42"):
+        argv = ["--output-dir", str(tmp_path), "--geometry", geometry]
+        with pytest.raises(SystemExit, match=r"Kimi / Hy4 needs the K2 kernels \(#2942 Pin Bump #2\)"):
+            exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "i8"]), props)
+        # BF16 and FP8 ship already: no K2 kernels needed for these families.
+        exporter.check_kimi_hy4_kv_caches(("fp8", "bf16"), [geometry])
+
+
+def test_k2_probe_reads_the_geometries_and_k4_gather(exporter, monkeypatch):
+    from b12x.integration.cuteafd import context_split, hy4_mla, kimi_mla
+
+    def refuses(**kwargs):
+        if kwargs.get("kv_cache", "bf16") not in ("bf16", "fp8"):
+            raise ValueError("pre-K2 geometry")
+
+    monkeypatch.setattr(kimi_mla, "KimiMlaGeometry", refuses)
+    monkeypatch.setattr(hy4_mla, "Hy4MlaGeometry", lambda **kwargs: None)
+    monkeypatch.setattr(context_split, "compile_mla_paged_staging_gather_aot", lambda **kwargs: None, raising=False)
+    assert exporter.kimi_hy4_kv_kernels() is False
+    monkeypatch.setattr(kimi_mla, "KimiMlaGeometry", lambda **kwargs: None)
+    assert exporter.kimi_hy4_kv_kernels() is True
+    monkeypatch.delattr(context_split, "compile_mla_paged_staging_gather_aot")
+    assert exporter.kimi_hy4_kv_kernels() is False

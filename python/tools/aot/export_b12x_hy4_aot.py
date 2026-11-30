@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -286,8 +287,73 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
     raise ValueError(f"unknown Hy4-flash export group: {group}")
 
 
-def programs(tp: int, decode_rows: int, max_rows: int, max_context: int):
-    """Entries for the shared Programs dispatcher in export_b12x_dsv4_aot.py."""
+def kv_builders(family: str, tp: int, records, *, decode_rows: int, max_rows: int, max_context: int):
+    """Hy4 (``hy4``) / Hy4-flash (``hy4f``) programs over K2 integer MLA records, after every
+    existing program: name -> (canonical kv_cache, compiler). ``records``: (canonical K2
+    kv_cache, Rust MlaKvLayout::program_tag) pairs; stems end in the tag where the FP8 stem ends
+    in ``fp8``. Per record: the rank-norm writer (shared with DFly2), DSA decode, the TP2 DSA
+    context partials and record staging gather (K4), and DFly2's attention and (TP1) gather.
+    Hy4-flash's SWA-512 rings are their own MLA record: the ``i8`` latent with each record's
+    RoPE key (``i8`` or ``i8:i8``; SWA takes no ``i4``). Geometries are built at compile time,
+    so listing needs no K2 kernels."""
+    flash = family == "hy4f"
+    dsa_heads = (32 if flash else 64) // tp
+    dims = {} if flash else {"q_lora_rank": 2048, "norm_eps": 1e-6}
+    draft_rows, draft_context = (6 * 64, 2048 + 6) if flash else (7 * 64, 2048 + 7)
+    half = 16 if flash else 32
+
+    def geometry(kv_cache, heads=dsa_heads, window=None):
+        from b12x.integration.cuteafd.hy4_mla import Hy4MlaGeometry
+        return Hy4MlaGeometry(heads=heads, window_size=window, kv_cache=kv_cache, **dims)
+
+    def attention(kv_cache, *, heads=dsa_heads, window=None, **kwargs):
+        from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_attention_aot
+        return compile_hy4_mla_attention_aot(geometry(kv_cache, heads, window), **kwargs)
+
+    def rank_norm_pack(kv_cache):
+        from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_rank_norm_pack_aot
+        return compile_hy4_mla_rank_norm_pack_aot(geometry(kv_cache))
+
+    def dsa_partial(kv_cache, begin):
+        from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_dsa_partial_aot
+        return compile_hy4_mla_dsa_partial_aot(geometry(kv_cache, heads=2 * half), max_rows=max_rows,
+                                               head_begin=begin, head_count=half, num_splits=16, row_chunk_size=64)
+
+    def record_gather(kv_cache):
+        from b12x.integration.cuteafd.context_split import compile_mla_paged_staging_gather_aot
+        return compile_mla_paged_staging_gather_aot(kv_cache=kv_cache, rope_dim=64, page_rows=64)
+
+    def draft_gather(kv_cache):
+        from b12x.integration.cuteafd.context_split import compile_paged_staging_gather_aot
+        return compile_paged_staging_gather_aot(row_bytes=geometry(kv_cache).record_bytes, page_rows=1)
+
+    entries = {}
+    for kv_cache, tag in records:
+        entries[f"mla_rank_norm_pack_{tag}"] = (kv_cache, partial(rank_norm_pack, kv_cache))
+        entries[f"mla_dsa_decode_{tag}"] = (kv_cache, partial(
+            attention, kv_cache, max_rows=max_rows, max_context=2048, mode="decode", page_size=1))
+        if tp == 2:
+            for begin in (0, half):
+                entries[f"mla_dsa_partial_{tag}_h{begin}"] = (kv_cache, partial(dsa_partial, kv_cache, begin))
+            entries[f"paged_staging_gather_kv_{tag}"] = (kv_cache, partial(record_gather, kv_cache))
+        entries[f"draft_attention_{tag}"] = (kv_cache, partial(
+            attention, kv_cache, max_rows=draft_rows, max_context=draft_context, mode="decode", page_size=1))
+        if tp == 1:
+            entries[f"draft_gather_{tag}"] = (kv_cache, partial(draft_gather, kv_cache))
+    if flash:
+        for kv_cache in dict.fromkeys("i8:i8" if kv.endswith(":i8") else "i8:bf16" for kv, _ in records):
+            tag = "i8_i8" if kv_cache == "i8:i8" else "i8"
+            ring = dict(heads=64 // tp, window=512)
+            entries[f"mla_swa_decode_{tag}"] = (kv_cache, partial(
+                attention, kv_cache, **ring, max_rows=decode_rows, max_context=512, mode="decode", page_size=64))
+            entries[f"mla_swa_extend_{tag}"] = (kv_cache, partial(
+                attention, kv_cache, **ring, max_rows=max_rows, max_context=max_context, mode="extend", page_size=64))
+    return entries
+
+
+def programs(tp: int, decode_rows: int, max_rows: int, max_context: int, records=()):
+    """Entries for the shared Programs dispatcher in export_b12x_dsv4_aot.py (``records``: the
+    K2 integer MLA records of ``kv_builders``, after every existing program)."""
     def capacity(name):
         if name.startswith("draft_"):
             return 6 * 64
@@ -299,7 +365,9 @@ def programs(tp: int, decode_rows: int, max_rows: int, max_context: int):
         for name, build in builders(
             tp, group, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context
         ).items()
-    ]
+    ] + [(name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
+         for name, (kv_cache, build) in kv_builders(
+             "hy4f", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
 
 
 def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096, max_context: int = 1048576):
@@ -490,8 +558,9 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
     raise ValueError(f"unknown Hy4 export group: {group}")
 
 
-def hy4_programs(tp: int, decode_rows: int, max_rows: int, max_context: int):
-    """Entries for the shared Programs dispatcher in export_b12x_dsv4_aot.py (Hy4)."""
+def hy4_programs(tp: int, decode_rows: int, max_rows: int, max_context: int, records=()):
+    """Entries for the shared Programs dispatcher in export_b12x_dsv4_aot.py (Hy4; ``records``
+    as ``programs``)."""
     def capacity(name):
         if name.startswith("draft_"):
             return 7 * 64
@@ -505,7 +574,9 @@ def hy4_programs(tp: int, decode_rows: int, max_rows: int, max_context: int):
         for name, build in hy4_builders(
             tp, group, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context
         ).items()
-    ]
+    ] + [(name, name, {"max_rows": capacity(name), "kv_cache": kv_cache}, build)
+         for name, (kv_cache, build) in kv_builders(
+             "hy4", tp, records, decode_rows=decode_rows, max_rows=max_rows, max_context=max_context).items()]
 
 
 def main():
