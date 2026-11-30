@@ -60,15 +60,16 @@ fn with_constructed_records(published: &Value) -> Value {
                     geometry["kv_cache"] = record.program_tag().into();
                     geometry["record_bytes"] = bytes.into();
                 }
-                for recipe in geometry["attention_plan_scratch"].as_array_mut().into_iter().flatten() {
+                // `get_mut`, because indexing a missing key would add it as null.
+                for recipe in geometry.get_mut("attention_plan_scratch").and_then(Value::as_array_mut).into_iter().flatten() {
                     recipe["scratch"] = (recipe["scratch"].as_u64().unwrap() + extra).into();
                 }
-                for (_, scratch) in value["scratch_bytes_at_capacity"].as_object_mut().into_iter().flatten() {
+                for (_, scratch) in value.get_mut("scratch_bytes_at_capacity").and_then(Value::as_object_mut).into_iter().flatten() {
                     *scratch = (scratch.as_u64().unwrap() + extra).into();
                 }
             };
             edit(&mut program);
-            for plan in program["card_plans"].as_array_mut().into_iter().flatten() { edit(plan); }
+            for plan in program.get_mut("card_plans").and_then(Value::as_array_mut).into_iter().flatten() { edit(plan); }
             program["name"] = export(name(&program), record).into();
             out["programs"].as_array_mut().unwrap().push(program);
         }
