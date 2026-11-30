@@ -41,8 +41,6 @@ use cuteafd_loader::placement::families::glm5_flash::{context_buffers, context_c
 
 /// Pool-key page bytes: 64 x 128 E4M3 keys, then 64 FP32 scales.
 pub(super) const POOL_PAGE_BYTES: usize = PAGE_ROWS * 132;
-/// Record bytes of one unit (four 64-row pages).
-pub(super) const UNIT_RECORD_BYTES: usize = UNIT_ROWS * RECORD_BYTES;
 
 /// One GPU's context buffers, in the order and sizes `glm5_flash::context_workspace` gives the
 /// solver (each with the engine's 256-byte floor), then staging.
@@ -64,7 +62,7 @@ pub(super) struct ContextRank<'a> {
     commit: Vec<Dev<'a>>,
     /// The staging view's pool-page map: page `j` is logical page `j` (`glmf_index_expand`).
     identity: Dev<'a>,
-    /// Two layer-parity views: `[units, 256 x RECORD_BYTES]` records, then `[units, 64 x 132]` pool keys.
+    /// Two layer-parity views: `[units, 256 x record_bytes]` records, then `[units, 64 x 132]` pool keys.
     staging: [Dev<'a>; 2],
 }
 
@@ -127,7 +125,7 @@ impl<'a> GlmfContextSplit<'a> {
                 engine.library.cuda_zero_bytes(topk_scratch.buffer, topk_scratch.buffer.bytes)?;
                 let map: Vec<i32> = (0..staging_units as i32).collect();
                 engine.library.copy_h2d(view(&identity, 0, map.len() * 4)?, bytes_of(&map))?;
-                let unit = UNIT_RECORD_BYTES + POOL_PAGE_BYTES;
+                let unit = UNIT_ROWS * cfg.record_bytes() + POOL_PAGE_BYTES;
                 let staging = [engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?,
                     engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?];
                 // The sink operand is never read (no sink): a 256-byte floor allocation, uncharged.
@@ -239,7 +237,7 @@ impl<'a> GlmfEngine<'a> {
             }
         }
         let limit = context_commit_units(self.prefill_rows as u64) as usize;
-        let (table, commits) = commit_tables(rank, start, rows, units, limit)?;
+        let (table, commits) = commit_tables(self.cfg.record_bytes(), rank, start, rows, units, limit)?;
         let commit = own.commit.get(lane).context("commit lane")?;
         self.put_at(rank, commit.buffer, bytes_of(&table))?;
         Ok(ContextUnit { history, shards, commits })
@@ -495,7 +493,7 @@ impl<'a> GlmfEngine<'a> {
         let own = &split.ranks[rank];
         let ordinal = self.caches_of(rank).mla_ordinal[index].context("MLA layer without an ordinal")?;
         let staging = &own.staging[ordinal % 2];
-        let records = view(staging, 0, split.staging_units * UNIT_RECORD_BYTES)?;
+        let records = view(staging, 0, split.staging_units * UNIT_ROWS * self.cfg.record_bytes())?;
         let pools = view(staging, records.bytes, split.staging_units * POOL_PAGE_BYTES)?;
         for (owner, &shard) in unit.shards.iter().enumerate().filter(|(_, &n)| n > 0 && !self.context_reuse.get()) {
             let caches = self.caches_of(owner);
@@ -617,10 +615,11 @@ fn shard_pools(pools: usize, rank: usize) -> usize {
 /// The commit blocks of rows `[start, start + rows)` on `rank`'s units, staging -> pool: records,
 /// pool keys, pool scales, each as `[src | dst | bytes]` lists of `limit` u64 (zero padded); and
 /// the block count per kind. Pool keys commit the pools the rows complete.
-fn commit_tables(rank: usize, start: usize, rows: usize, units: &[u32], limit: usize) -> Result<(Vec<u64>, [usize; 3])> {
+fn commit_tables(record_bytes: usize, rank: usize, start: usize, rows: usize, units: &[u32], limit: usize)
+    -> Result<(Vec<u64>, [usize; 3])> {
     let (first_pool, end_pool) = (start / KPOOL, (start + rows) / KPOOL);
-    let planes = [CommitPlane { first: start, rows, rows_per_unit: UNIT_ROWS, row_bytes: RECORD_BYTES, base: 0,
-            unit_bytes: UNIT_RECORD_BYTES },
+    let planes = [CommitPlane { first: start, rows, rows_per_unit: UNIT_ROWS, row_bytes: record_bytes, base: 0,
+            unit_bytes: UNIT_ROWS * record_bytes },
         CommitPlane { first: first_pool, rows: end_pool - first_pool, rows_per_unit: PAGE_ROWS, row_bytes: 128, base: 0,
             unit_bytes: POOL_PAGE_BYTES },
         CommitPlane { first: first_pool, rows: end_pool - first_pool, rows_per_unit: PAGE_ROWS, row_bytes: 4,
@@ -739,27 +738,31 @@ mod tests {
         assert_eq!(r.pool_table, (0..9).collect::<Vec<_>>());
         assert_eq!(r.page_table, (0..36).collect::<Vec<_>>());
         let limit = context_commit_units(1200) as usize;
-        let mut covered = vec![0u8; 1500];
-        let mut pools = vec![0u8; 375];
-        for rank in 0..2 {
-            let (table, commits) = commit_tables(rank, 300, 1200, &seq, limit).unwrap();
-            assert_eq!(table.len(), 9 * limit);
-            for i in 0..commits[0] {
-                let (src, dst, bytes) = (table[i] as usize, table[limit + i] as usize, table[2 * limit + i] as usize);
-                let (unit, first) = (src / UNIT_RECORD_BYTES, src % UNIT_RECORD_BYTES / RECORD_BYTES);
-                assert_eq!(page_owner(unit), rank);
-                assert_eq!(dst, (seq[unit] >> 1) as usize * UNIT_RECORD_BYTES + first * RECORD_BYTES);
-                for row in unit * UNIT_ROWS + first..unit * UNIT_ROWS + first + bytes / RECORD_BYTES { covered[row] += 1; }
+        // Every NoPE record: FP8, BF16, i8 and i4.
+        for record in [528, 1024, 544, 288] {
+            let unit_record = UNIT_ROWS * record;
+            let mut covered = vec![0u8; 1500];
+            let mut pools = vec![0u8; 375];
+            for rank in 0..2 {
+                let (table, commits) = commit_tables(record, rank, 300, 1200, &seq, limit).unwrap();
+                assert_eq!(table.len(), 9 * limit);
+                for i in 0..commits[0] {
+                    let (src, dst, bytes) = (table[i] as usize, table[limit + i] as usize, table[2 * limit + i] as usize);
+                    let (unit, first) = (src / unit_record, src % unit_record / record);
+                    assert_eq!(page_owner(unit), rank);
+                    assert_eq!(dst, (seq[unit] >> 1) as usize * unit_record + first * record);
+                    for row in unit * UNIT_ROWS + first..unit * UNIT_ROWS + first + bytes / record { covered[row] += 1; }
+                }
+                for i in 0..commits[1] {
+                    let (src, bytes) = (table[3 * limit + i] as usize, table[5 * limit + i] as usize);
+                    let (unit, first) = (src / POOL_PAGE_BYTES, src % POOL_PAGE_BYTES / 128);
+                    assert_eq!(page_owner(unit), rank);
+                    for pool in unit * 64 + first..unit * 64 + first + bytes / 128 { pools[pool] += 1; }
+                    assert_eq!(table[6 * limit + i] as usize, unit * POOL_PAGE_BYTES + 64 * 128 + first * 4);
+                }
             }
-            for i in 0..commits[1] {
-                let (src, bytes) = (table[3 * limit + i] as usize, table[5 * limit + i] as usize);
-                let (unit, first) = (src / POOL_PAGE_BYTES, src % POOL_PAGE_BYTES / 128);
-                assert_eq!(page_owner(unit), rank);
-                for pool in unit * 64 + first..unit * 64 + first + bytes / 128 { pools[pool] += 1; }
-                assert_eq!(table[6 * limit + i] as usize, unit * POOL_PAGE_BYTES + 64 * 128 + first * 4);
-            }
+            assert!(covered[..300].iter().all(|&c| c == 0) && covered[300..].iter().all(|&c| c == 1));
+            assert!(pools[..75].iter().all(|&c| c == 0) && pools[75..].iter().all(|&c| c == 1));
         }
-        assert!(covered[..300].iter().all(|&c| c == 0) && covered[300..].iter().all(|&c| c == 1));
-        assert!(pools[..75].iter().all(|&c| c == 0) && pools[75..].iter().all(|&c| c == 1));
     }
 }

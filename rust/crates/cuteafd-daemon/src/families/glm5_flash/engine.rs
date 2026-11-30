@@ -13,7 +13,7 @@
 //! launch). A speculative verify step (`verify_spec`) leaves that state alone
 //! and records each row's replay inputs; `commit` then applies the accepted
 //! rows with the recurrent step's own arithmetic. MLA layers
-//! keep FP8 528-byte latent records in 64-row pages, and their DSA indexer
+//! keep NoPE latent records (FP8: 528 bytes) in 64-row pages, and their DSA indexer
 //! keeps one FP8 key per completed 4-token pool in pool pages (64 pools per
 //! page). The pooled keys are computed from the pool's BF16 keys and gates:
 //! with `--index-cache keys` every token's key | gate row is kept beside its
@@ -121,12 +121,6 @@ pub(crate) const SPARSE_TOPK: usize = 2112;
 /// width. Rows past it take the TMA GEMM, whose K order differs -- for the `_m64`
 /// programs that is the prefill route, for the `_m128` programs rows 65 to 128.
 const FP8_DECODE_ROWS: i32 = 64;
-/// FP8 NoPE latent record bytes (512 E4M3 + 4 FP32 group scales, 528 B): the only records this
-/// engine stores. A launch naming any other `MLA_KV_CACHE` is refused before serving
-/// ([`cuteafd_core::MlaKvLayout::glm`] until this build serves the K2 records) and [`GlmfEngine::new`]
-/// refuses a configuration that names one.
-pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.nope_record_bytes();
-
 /// The decode program capacity a step of `rows` rows runs: `m64`, or the wide `m128` past
 /// [`DECODE_ROWS`] rows.
 pub(crate) fn decode_cap(rows: usize) -> &'static str {
@@ -1175,12 +1169,14 @@ struct IndexLayer<'a> {
     pools: Dev<'a>,
 }
 
-/// One MLA layer's paged buffers: latent records (528 B per row) and, with `--index-cache
+/// One MLA layer's paged buffers: NoPE latent records (`record_bytes` per row) and, with `--index-cache
 /// keys`, the indexer's token keys (512 B per row), both in 64-row MLA pages, then the
 /// pool-key cache (8448 B per pool page).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PagedLayer {
     pub records: cuteafd_ffi::CuteafdDeviceBuffer,
+    /// One row's record in `records` ([`GlmNextConfig::record_bytes`]).
+    pub record_bytes: usize,
     pub keys: Option<cuteafd_ffi::CuteafdDeviceBuffer>,
     pub pools: cuteafd_ffi::CuteafdDeviceBuffer,
 }
@@ -1278,7 +1274,7 @@ impl<'a> Caches<'a> {
                         index.push(None);
                         continue;
                     }
-                    kv.push(Some(zeroed(pages * PAGE_ROWS * RECORD_BYTES, Tag::kv("glmf/kv-records"))?));
+                    kv.push(Some(zeroed(pages * PAGE_ROWS * cfg.record_bytes(), Tag::kv("glmf/kv-records"))?));
                     index.push(Some(IndexLayer {
                         keys: if keys { Some(zeroed(pages * PAGE_ROWS * KEY_BYTES, Tag::kv("glmf/index-keys"))?) } else { None },
                         pools: zeroed(pool_pages * PAGE_ROWS * 132, Tag::kv("glmf/pool-keys"))?,
@@ -1296,7 +1292,7 @@ impl<'a> Caches<'a> {
             .map(|(tails, replay)| -> Result<_> { Ok((zeroed(tails, Tag::kv("glmf/index-tails"))?,
                 zeroed(replay, Tag::workspace("glmf/index-replay"))?)) }).transpose()?;
         let mark_geometry = cuteafd_loader::serving_capacity::RankCacheGeometry {
-            persistent_unit_bytes: (mla_layers * (UNIT_ROWS * (RECORD_BYTES + if keys { KEY_BYTES } else { 0 })
+            persistent_unit_bytes: (mla_layers * (UNIT_ROWS * (cfg.record_bytes() + if keys { KEY_BYTES } else { 0 })
                 + PAGE_ROWS * 132)) as u64,
             retained_mark_bytes: kda_layers.checked_mul(state + conv).context("KDA mark size overflow")? as u64,
             ..Default::default()
@@ -1654,7 +1650,7 @@ impl<'a> GlmfEngine<'a> {
         records: Option<PrefillScratch<'a>>, context_mode: Option<GlmfAttention>, pool_marks: bool,
         execution: &cuteafd_loader::placement::LayerExecutionPlan, step_experts: StepExperts) -> Result<Self> {
         let stream = stream_owner.raw;
-        // The engine's units, staging and programs are the FP8 record's ([`RECORD_BYTES`]).
+        // Sizes follow the configuration's record; programs and native prefill are the FP8 record's.
         ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
             "the GLM Flash engine stores fp8 latent records, not {} (#2942 K2 wiring)", cfg.kv_cache);
         let sms = library.sm_count()?;
@@ -2535,7 +2531,7 @@ impl<'a> GlmfEngine<'a> {
     fn warm_mla_prefill_width(&self, rank: usize, heads: usize) -> Result<()> {
         let tag = Tag::workspace("glmf/mla-warmup");
         let q = self.alloc(heads * self.cfg.kv_lora_rank * 2, tag)?;
-        let kv = self.alloc(PAGE_ROWS * RECORD_BYTES, tag)?;
+        let kv = self.alloc(PAGE_ROWS * self.cfg.record_bytes(), tag)?;
         let indices = self.alloc(SPARSE_TOPK * 4, tag)?;
         self.library.copy_h2d(indices.buffer, &vec![0xFFu8; SPARSE_TOPK * 4])?;
         let lengths = self.alloc(4, tag)?;
@@ -2545,7 +2541,7 @@ impl<'a> GlmfEngine<'a> {
         // stream drains before they drop.
         unsafe {
             self.library.glm_mla_prefill(q.buffer.ptr, kv.buffer.ptr, indices.buffer.ptr, lengths.buffer.ptr,
-                out.buffer.ptr, 1, heads, SPARSE_TOPK, RECORD_BYTES, 1.0, cuteafd_ffi::MlaPrefillKernel::Fp8, self.stream_of(rank))?;
+                out.buffer.ptr, 1, heads, SPARSE_TOPK, self.cfg.record_bytes(), 1.0, cuteafd_ffi::MlaPrefillKernel::Fp8, self.stream_of(rank))?;
             self.library.cuda_stream_synchronize(self.stream_of(rank))
         }
     }
@@ -2762,7 +2758,7 @@ impl<'a> GlmfEngine<'a> {
         (0..self.ranks()).filter_map(|rank| self.caches_of(rank).pool_mark_backing.as_ref().map(|b| b.buffer)).collect()
     }
 
-    /// Every MLA layer's paged buffers: latent records (528 B per row), indexer token keys
+    /// Every MLA layer's paged buffers: latent records ([`PagedLayer::record_bytes`] per row), indexer token keys
     /// (512 B per row; `--index-cache keys` only), both in 64-row MLA pages, and the pool-key
     /// cache (8448 B per pool page).
     pub(crate) fn paged_buffers(&self) -> Vec<PagedLayer> {
@@ -2773,7 +2769,7 @@ impl<'a> GlmfEngine<'a> {
     pub(crate) fn paged_buffers_on(&self, rank: usize) -> Vec<PagedLayer> {
         let caches = self.caches_of(rank);
         caches.kv.iter().zip(&caches.index).filter_map(|(kv, index)| match (kv, index) {
-            (Some(kv), Some(index)) => Some(PagedLayer { records: kv.buffer, keys: index.keys.as_ref().map(|k| k.buffer),
+            (Some(kv), Some(index)) => Some(PagedLayer { records: kv.buffer, record_bytes: self.cfg.record_bytes(), keys: index.keys.as_ref().map(|k| k.buffer),
                 pools: index.pools.buffer }),
             _ => None,
         }).collect()
@@ -4683,7 +4679,7 @@ impl<'a> GlmfEngine<'a> {
                 // are live buffers of the step's rows on this rank's stream.
                 unsafe {
                     self.library.glm_mla_prefill(w.query.buffer.ptr, cache, w.indices.buffer.ptr, w.lengths.buffer.ptr,
-                        w.latent.buffer.ptr, tables.positions.len(), heads, SPARSE_TOPK, RECORD_BYTES,
+                        w.latent.buffer.ptr, tables.positions.len(), heads, SPARSE_TOPK, self.cfg.record_bytes(),
                         scale * std::f32::consts::LOG2_E, cuteafd_ffi::MlaPrefillKernel::Fp8, stream)
                 }
             });
