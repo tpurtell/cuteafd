@@ -22,7 +22,8 @@
 //! An edited manifest is not a raw one:
 //! ```compile_fail
 //! use cuteafd_core::coordinator_programs::launch::RawManifest;
-//! let raw = RawManifest(serde_json::json!({"programs": []}));
+//! let manifest = std::sync::Arc::new(serde_json::json!({"programs": []}));
+//! let raw = RawManifest { manifest, sha256: String::new() };
 //! ```
 //! ```compile_fail
 //! use cuteafd_core::{attention::AttentionPrecision, MlaKvLayout};
