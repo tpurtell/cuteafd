@@ -118,13 +118,13 @@ def k3_kv_programs(heads, max_rows):
     out = []
     for code in ("i8", "i4"):
         name = f"pack_int_kv_plane_{code}"
-        out.append((name, name, {"max_rows":max_rows,"kv_format":code},
+        out.append((name, name, {"max_rows": max_rows, "kv_format": code},
                     partial(p.compile_pack_int_kv_plane_aot, kv_heads=groups, head_dim=192, kv_format=code)))
     for kind, choices in (("swa", ("i8",)), ("csa", ("i8", "i8:i4", "i4"))):
         for kv in choices:
-            name=f"{kind}_attention_kv_{kv.replace(':','_')}"
-            kwargs={"selection_width":512,"selection_groups":1} if kind=="swa" else {}
-            out.append((name, name, {"max_rows":max_rows,"kv_format":kv},
+            name = f"{kind}_attention_kv_{kv.replace(':','_')}"
+            kwargs = {"selection_width": 512, "selection_groups": 1} if kind == "swa" else {}
+            out.append((name, name, {"max_rows": max_rows, "kv_format": kv},
                         partial(a.compile_selected_gqa_aot, query_heads=heads, kv_heads=groups, kv_format=kv, **kwargs)))
     return out
 
@@ -136,7 +136,7 @@ def programs(heads, max_rows, max_context, *, p3c_k3_kv=False):
     out = [(name, name, {"max_rows": max_rows}, build)
             for group in ("pointwise", "projections", "attention", "metadata", "native")
             for name, build in builders(heads, group, capacity, maximum).items()]
-    return out + k3_kv_programs(heads,max_rows) if p3c_k3_kv else out
+    return out + k3_kv_programs(heads, max_rows) if p3c_k3_kv else out
 
 
 def main():
@@ -146,7 +146,11 @@ def main():
     parser.add_argument("--group", choices=("pointwise", "projections", "attention", "metadata", "region-scores", "native"), default="pointwise")
     parser.add_argument("--summary-capacity", type=int, default=131072)
     parser.add_argument("--max-staged-regions", type=int, default=513)
+    parser.add_argument("--p3c-k3-kv", action="store_true")
     args = parser.parse_args()
+    if args.p3c_k3_kv:
+        from export_b12x_dsv4_aot import require_p3c_k3_kv
+        require_p3c_k3_kv()
     if min(args.summary_capacity, args.max_staged_regions) <= 0:
         parser.error("summary and staged-region capacities must be positive")
     from b12x._lib.aot_target import describe_target
@@ -160,7 +164,11 @@ def main():
     manifest = destination / f"step5_h{args.heads}_{args.group}.json"
     manifest.unlink(missing_ok=True)
     records = []
-    for name, build in builders(args.heads, args.group, args.summary_capacity, args.max_staged_regions).items():
+    selected = builders(args.heads, args.group, args.summary_capacity, args.max_staged_regions)
+    if args.p3c_k3_kv:
+        selected.update((name, build) for name, _, _, build in k3_kv_programs(args.heads, 4096)
+                        if args.group == ("pointwise" if name.startswith("pack_") else "attention"))
+    for name, build in selected.items():
         label = f"step5_h{args.heads}_{name}"
         with exportable_compilation():
             program = build()

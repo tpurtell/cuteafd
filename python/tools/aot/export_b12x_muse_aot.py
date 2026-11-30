@@ -101,7 +101,7 @@ def k3_kv_programs(heads, max_rows):
                 out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
                     partial(a.compile_attention_aot, heads=heads, kind=kind, route=route,
                             max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv)))
-    out.append(("swa_commit_kv_i8", "swa_commit_kv_i8", {"max_rows":max_rows,"kv_cache":"i8"},
+    out.append(("swa_commit_kv_i8", "swa_commit_kv_i8", {"max_rows": max_rows, "kv_cache": "i8"},
                 partial(a.compile_swa_commit_aot, heads=heads, max_rows=max_rows, ring_rows=ring_rows, kv_cache="i8")))
     return out
 
@@ -113,7 +113,7 @@ def programs(heads=128, max_rows=4096, *, p3c_k3_kv=False):
     out = [(name, name, {"max_rows": max_rows}, build)
             for group in groups
             for name, build in builders(heads, group, max_rows).items()]
-    return out + k3_kv_programs(heads,max_rows) if p3c_k3_kv else out
+    return out + k3_kv_programs(heads, max_rows) if p3c_k3_kv else out
 
 
 def main():
@@ -121,12 +121,20 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--heads", type=int, choices=(64, 128), default=128)
     parser.add_argument("--group", choices=("pointwise", "projections", "attention", "tp-combine"), default="pointwise")
+    parser.add_argument("--p3c-k3-kv", action="store_true")
     args = parser.parse_args()
-    from export_b12x_dsv4_aot import main as export
+    from export_b12x_dsv4_aot import main as export, require_p3c_k3_kv
+    if args.p3c_k3_kv:
+        require_p3c_k3_kv()
     heads = 128 if args.group == "tp-combine" else args.heads
-    names = ",".join(builders(heads, args.group))
+    names = list(builders(heads, args.group))
+    if args.p3c_k3_kv:
+        names += [name for name, *_ in k3_kv_programs(heads, 4096)
+                  if args.group == ("pointwise" if name.startswith("qk_norm") else "attention")]
     sys.argv = [sys.argv[0], "--geometry", "muse" if heads == 128 else "muse2",
-                "--only", names, "--output-dir", str(args.output_dir)]
+                "--only", ",".join(names), "--output-dir", str(args.output_dir)]
+    if args.p3c_k3_kv:
+        sys.argv.append("--p3c-k3-kv")
     export()
 
 

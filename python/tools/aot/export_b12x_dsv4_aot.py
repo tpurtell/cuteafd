@@ -1189,7 +1189,7 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, p
 
 
 def mimo_k3_kv_programs(g, decode_rows, prefill_rows):
-    """K3-only cache variants; legacy signed int8 and FP8 SWA exports stay unchanged."""
+    """K3 cache variants and full FP8; legacy signed int8 and FP8 SWA stay unchanged."""
     from b12x.integration.cuteafd import mimo_attention as a
     formats = {
         "full": (("fp8", "_kvfp8"), ("i8", "_kv_i8"), ("i8:i4", "_kv_i8_i4"), ("i4", "_kv_i4")),
@@ -2229,8 +2229,24 @@ def program_identity(family: str, suffix: str, op: str, params: dict, label: str
     }
 
 
+def require_p3c_k3_kv():
+    """Reject older pins before publishing or compiling any candidate entries."""
+    try:
+        from b12x.attention._shared.gqa_int_cache import GQA_INT_FORMATS, SWA_INT_FORMATS
+        from b12x.integration.cuteafd.pointwise import compile_pack_int_kv_plane_aot
+        supported = (GQA_INT_FORMATS == ("i8", "i8:i4", "i4")
+                     and SWA_INT_FORMATS == ("i8",)
+                     and callable(compile_pack_int_kv_plane_aot))
+    except (ImportError, AttributeError):
+        supported = False
+    if not supported:
+        raise SystemExit("--p3c-k3-kv needs the K3 kernels in the verified sparkinfer pin")
+
+
 def build_worklist(args, props):
     """Build the deterministic manifest header and program worklist for args/props."""
+    if getattr(args, "p3c_k3_kv", False):
+        require_p3c_k3_kv()
     import torch
     from b12x.integration.cuteafd import (
         FLASH, GLM53, GLM53_FLASH, MIMO_V2_FLASH, MIMO_V26_FLASH, MIMO_V26_PRO, PRO, QWEN35_9B, QWEN38_27B, QWEN38_FLASH_NEXT,
