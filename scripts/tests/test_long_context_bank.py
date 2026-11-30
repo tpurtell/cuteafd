@@ -21,14 +21,18 @@ from scripts.corpus.long_context_bank import (
     scan_text_for_privacy_and_secrets,
     scan_text_for_secrets,
 )
+from scripts.corpus import long_context_harness
 from scripts.corpus.long_context_harness import (
+    SANDBOX_TOOLS_ROOT,
+    SandboxToolError,
     WorkspaceSandbox,
     _extract_sse_reasoning_delta,
     build_cli_bwrap_argv,
     check_trace_quality,
     cut_at_message_boundary,
     ephemeral_cli_cred_dir,
-    home_toolchain_binds,
+    sandbox_tool_argv,
+    select_host_tools,
 )
 from scripts.corpus.long_context_specs import (
     CASES,
@@ -407,88 +411,288 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
         assert not cred_dir.exists()
 
 
-def _fake_nvm_home(root: Path) -> tuple[Path, Path, Path]:
-    """A home with an nvm node prefix (node + an npm-global codex), shims in ~/.local/bin,
-    a global npmrc, secrets beside it, and a CLI installed outside any toolchain layout."""
-    home = root / "home" / "someone"
-    prefix = home / ".nvm/versions/node/v99.0.0"
-    (prefix / "bin").mkdir(parents=True)
-    node = prefix / "bin/node"
-    node.write_text("#!/bin/sh\necho fake-node\n")
-    node.chmod(0o755)
-    codex_js = prefix / "lib/node_modules/@openai/codex/bin/codex.js"
-    codex_js.parent.mkdir(parents=True)
-    codex_js.write_text("#!/bin/sh\necho fake-codex 1.0\n")
-    codex_js.chmod(0o755)
+FAKE_SECRET = "FAKE-PRIVATE-VALUE"
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bubblewrap")
+
+
+def _write(path: Path, text: str, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+    return path
+
+
+def _fake_native(path: Path, marker: str) -> Path:
+    """A native executable (sh) that can tell which copy it is: `node script` runs the script."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(Path(os.path.realpath("/bin/sh")).read_bytes() + f"\n{marker}".encode())
+    path.chmod(0o755)
+    return path
+
+
+CLI_SCRIPT = '#!/usr/bin/env node\necho "cli={marker} node=$(tail -n1 /proc/$$/exe)"\n'
+
+
+def _fake_nvm(home: Path, version: str) -> Path:
+    """An nvm prefix with node, codex, npm and another global package, all with private config."""
+    prefix = home / ".nvm/versions/node" / version
+    _fake_native(prefix / "bin/node", f"nvm-{version}")
+    modules = prefix / "lib/node_modules"
+    _write(modules / "@openai/codex/bin/codex.js", CLI_SCRIPT.format(marker=f"nvm-{version}"), 0o755)
     (prefix / "bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
-    (prefix / "etc").mkdir()
-    (prefix / "etc/npmrc").write_text("//registry.npmjs.org/:_authToken=npm_secret\n")
-    shims = home / ".local/bin"
-    shims.mkdir(parents=True)
-    for tool in ("node", "codex"):
-        (shims / tool).symlink_to(prefix / "bin" / tool)
-    for secret in (".ssh/id_ed25519", ".codex/auth.json", ".config/cuteafd/secrets/openrouter-key"):
-        (home / secret).parent.mkdir(parents=True, exist_ok=True)
-        (home / secret).write_text("secret\n")
-    stray = home / ".local/share/stray/bin/stray"
-    stray.parent.mkdir(parents=True)
-    stray.write_text("#!/bin/sh\necho stray\n")
-    stray.chmod(0o755)
-    (shims / "stray").symlink_to(stray)
-    return home, prefix, shims
+    for private in (prefix / "etc/npmrc", modules / "npm/.npmrc", modules / "other/.npmrc", home / ".npmrc"):
+        _write(private, FAKE_SECRET)
+    return prefix
 
 
-def test_home_toolchain_binds_expose_only_the_nvm_prefix(tmp_path):
-    home, prefix, shims = _fake_nvm_home(tmp_path)
-    system = tmp_path / "usr/bin"
-    system.mkdir(parents=True)
-    (system / "go").write_text("#!/bin/sh\n")
-    (system / "go").chmod(0o755)
-    host_path = f"{shims}:{system}"
+def _fake_rustup(home: Path, toolchain: str = "stable-fake") -> tuple[Path, Path]:
+    """rustup proxies in ~/.cargo/bin and the toolchain they stand for."""
+    root = home / ".rustup/toolchains" / toolchain
+    for tool in ("rustc", "rustdoc", "cargo-clippy"):
+        _write(root / "bin" / tool, f"#!/bin/sh\necho {tool}={toolchain}\n", 0o755)
+    _write(root / "bin/cargo", f"#!/bin/sh\necho cargo={toolchain}\nrustc\nrustdoc\ncargo-clippy\n", 0o755)
+    _write(root / "lib/librustc.so", "library\n")
+    for private in ("etc/config", "share/notes", "lib/rustlib/.cargo/credentials.toml", "lib/rustlib/a/b/.npmrc"):
+        _write(root / private, FAKE_SECRET)
+    proxies = home / ".cargo/bin"
+    _write(proxies / "rustup", f'#!/bin/sh\n[ "$1" = which ] && echo "{root}/bin/$2"\n', 0o755)
+    for tool in ("rustc", "cargo", "rustdoc"):
+        (proxies / tool).symlink_to("rustup")
+    return root, proxies
 
-    argv, path = home_toolchain_binds(("node", "codex", "go", "stray", "missing"), home=home, host_path=host_path)
 
-    # node and codex share one prefix, bound once, read-only, at a neutral path; the global
-    # npmrc is masked; go (outside $HOME) and stray (no toolchain layout) get nothing.
+def _run_in_tools_sandbox(tool_argv: list[str], command: str, system: Path | None = None) -> str:
+    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv"]
+    for root in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(root).exists():
+            argv += ["--ro-bind", root, root]
+    path = f"{SANDBOX_TOOLS_ROOT}/bin:/usr/bin:/bin"
+    if system is not None:
+        argv += ["--ro-bind", str(system), str(system)]
+        path = f"{SANDBOX_TOOLS_ROOT}/bin:{system}/bin:/usr/bin:/bin"
+    argv += ["--proc", "/proc", "--dev", "/dev", *tool_argv, "--setenv", "PATH", path]
+    proc = subprocess.run(
+        [*argv, "--", "/bin/bash", "-c", command],
+        env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout
+
+
+# Lists what is exposed, then fails if the fake secret can be read anywhere in it.
+SCAN = f"find {SANDBOX_TOOLS_ROOT} -type f; ! grep -rasq {FAKE_SECRET} {SANDBOX_TOOLS_ROOT}"
+
+
+@needs_bwrap
+def test_sandbox_tools_expose_only_node_and_the_cli_package(tmp_path):
+    home = tmp_path / "home/someone"
+    prefix = _fake_nvm(home, "v1.0.0")
+    selected = select_host_tools(("node", "codex", "missing"), home=home, host_path=f"{prefix}/bin")
+    argv = sandbox_tool_argv(selected, home=home)
+    package = f"{SANDBOX_TOOLS_ROOT}/lib/node_modules/@openai/codex"
     assert argv == [
-        "--ro-bind", str(prefix), "/opt/sandbox-tools/node",
-        "--tmpfs", "/opt/sandbox-tools/node/etc",
+        "--tmpfs", SANDBOX_TOOLS_ROOT,
+        "--ro-bind", str(prefix / "bin/node"), f"{SANDBOX_TOOLS_ROOT}/bin/node",
+        "--ro-bind", str(prefix / "lib/node_modules/@openai/codex"), package,
+        "--symlink", f"{package}/bin/codex.js", f"{SANDBOX_TOOLS_ROOT}/bin/codex",
+        "--remount-ro", SANDBOX_TOOLS_ROOT,
     ]
-    assert path == ["/opt/sandbox-tools/node/bin"]
-    assert "someone" not in " ".join(argv[2::3] + path)
+    # A package installed later stays out of view too.
+    _write(prefix / "lib/node_modules/later/.npmrc", FAKE_SECRET)
+    read_only = " && ".join(
+        f"! touch {d}/x 2>/dev/null" for d in (package, SANDBOX_TOOLS_ROOT, f"{SANDBOX_TOOLS_ROOT}/bin")
+    )
+    out = _run_in_tools_sandbox(argv, f"test ! -e {home} && {read_only} && {SCAN}")
+    assert sorted(out.split()) == [f"{SANDBOX_TOOLS_ROOT}/bin/node", f"{package}/bin/codex.js"]
 
 
-def test_home_toolchain_binds_take_a_cli_from_the_bound_prefix(tmp_path):
-    home, prefix, shims = _fake_nvm_home(tmp_path)
-    # A codex earlier on PATH from an unrecognised $HOME layout (e.g. ~/.bun) is not bound;
-    # the nvm prefix that supplies node has its own codex, so that one serves.
-    bun = home / ".bun/bin"
-    bun.mkdir(parents=True)
-    (bun / "codex").write_text("#!/bin/sh\n")
-    (bun / "codex").chmod(0o755)
-    argv, path = home_toolchain_binds(("node", "codex"), home=home, host_path=f"{bun}:{shims}")
-    assert argv[:3] == ["--ro-bind", str(prefix), "/opt/sandbox-tools/node"]
-    assert path == ["/opt/sandbox-tools/node/bin"]
-    assert str(bun) not in argv
+@needs_bwrap
+def test_sandbox_tools_hide_private_config_at_any_depth_and_through_links(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    toolchain, proxies = _fake_rustup(home)
+    package = prefix / "lib/node_modules/@openai/codex"
+    for private in (
+        ".npmrc", "node_modules/dep/.npmrc", "node_modules/dep/deep/er/.env.local",
+        "node_modules/dep/etc/npmrc", "node_modules/dep/.Codex/history.txt", "a/b/c/d/.npmrc",
+        "plain/linked.txt", "plain/linked-dir/inner/settings.txt",
+    ):
+        _write(package / private, FAKE_SECRET)
+    (package / ".netrc").symlink_to("plain/linked.txt")
+    (package / "a/.config").symlink_to("../plain/linked-dir")
+    (package / "harmless-name").symlink_to("a/b/c/d/.npmrc")
+    (package / "linkdir").symlink_to("a/b")
+    os.link(package / ".npmrc", package / "plain/hard-linked.txt")
+    (package / ".pypirc").symlink_to("does-not-exist")
+    # A private link in one tree to an ordinary file in another.
+    _write(toolchain / "lib/ordinary.txt", FAKE_SECRET)
+    (package / "npmrc").symlink_to(toolchain / "lib/ordinary.txt")
+    _write(package / "sdk/credentials/chain.js", "code\n")
+
+    selected = select_host_tools(
+        ("node", "codex", "rustc", "cargo"), home=home, host_path=f"{prefix}/bin:{proxies}:/usr/bin:/bin"
+    )
+    check = (
+        f"cat {SANDBOX_TOOLS_ROOT}/lib/node_modules/@openai/codex/sdk/credentials/chain.js && "
+        f"test -e {SANDBOX_TOOLS_ROOT}/rust/lib/librustc.so && "
+        f"test ! -e {SANDBOX_TOOLS_ROOT}/rust/etc && test ! -e {SANDBOX_TOOLS_ROOT}/rust/share && "
+        "codex >/dev/null && "
+    )
+    out = _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), check + SCAN)
+    assert out.startswith("code\n")
+    # Config added between launches, with the same selection, is hidden at the next launch.
+    _write(package / "node_modules/new-dep/.npmrc", FAKE_SECRET)
+    _write(toolchain / "lib/new/.npmrc", FAKE_SECRET)
+    _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), check + SCAN)
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bubblewrap")
-def test_cli_bwrap_runs_home_nvm_codex_with_home_hidden(tmp_path, monkeypatch):
-    home, prefix, shims = _fake_nvm_home(tmp_path)
-    monkeypatch.setenv("PATH", f"{shims}:/usr/bin:/bin")
+def test_sandbox_tools_refuse_what_cannot_be_hidden(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    package = prefix / "lib/node_modules/@openai/codex"
+    selected = select_host_tools(("node", "codex"), home=home, host_path=f"{prefix}/bin")
+
+    link = package / "deep/.npmrc"
+    link.parent.mkdir()
+    for target, reason in ((home / ".npmrc", "outside"), (package, "outside"), (link, "cannot check")):
+        link.symlink_to(target)
+        with pytest.raises(SandboxToolError, match=reason):
+            sandbox_tool_argv(selected, home=home)
+        link.unlink()
+
+    if os.getuid() != 0:
+        link.parent.chmod(0)
+        try:
+            with pytest.raises(SandboxToolError, match="cannot check"):
+                sandbox_tool_argv(selected, home=home)
+        finally:
+            link.parent.chmod(0o755)
+
+    # A bound tree that is itself a link would expose whatever it points to.
+    toolchain, proxies = _fake_rustup(home)
+    rust = select_host_tools(("rustc",), home=home, host_path=f"{proxies}:/usr/bin:/bin")
+    (toolchain / "lib").rename(toolchain / "moved")
+    (toolchain / "lib").symlink_to(home)
+    with pytest.raises(SandboxToolError, match="link to another directory"):
+        sandbox_tool_argv(rust, home=home)
+
+
+@pytest.mark.parametrize("error", [SandboxToolError("cannot hide it"), PermissionError("unreadable")])
+def test_run_shell_refusal_is_not_returned_as_tool_output(tmp_path, monkeypatch, error):
+    def refuse(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(long_context_harness, "sandbox_tool_argv", refuse)
+    with pytest.raises(SandboxToolError):
+        WorkspaceSandbox(tmp_path / "sb").execute_tool("run_shell", {"command": "true"})
+
+
+@needs_bwrap
+@pytest.mark.parametrize(
+    ("node_from", "cli_from"),
+    [("v1.0.0", "v1.0.0"), ("v1.0.0", "v2.0.0"), ("v2.0.0", "v1.0.0"), ("v1.0.0", "brew"), ("brew", "v1.0.0"), ("brew", "brew")],
+)
+def test_sandbox_runs_the_exact_node_and_cli_the_host_selects(tmp_path, monkeypatch, node_from, cli_from):
+    """Every install has both tools, so any wrong lookup order would run a different copy."""
+    home, brew = tmp_path / "home", tmp_path / "brew"
+    installs = {version: _fake_nvm(home, version) for version in ("v1.0.0", "v2.0.0")}
+    _fake_native(brew / "Cellar/node/bin/node", "brew")
+    _write(brew / "lib/node_modules/@openai/codex/bin/codex.js", CLI_SCRIPT.format(marker="brew"), 0o755)
+    (brew / "bin").mkdir()
+    (brew / "bin/node").symlink_to("../Cellar/node/bin/node")
+    (brew / "bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
+    installs["brew"] = brew
+    monkeypatch.setattr(
+        long_context_harness, "_SANDBOX_SYSTEM_ROOTS", ("/usr", "/bin", "/lib", "/lib64", str(brew))
+    )
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    (shims / "node").symlink_to(installs[node_from] / "bin/node")
+    (shims / "codex").symlink_to(installs[cli_from] / "bin/codex")
+    selected = select_host_tools(("node", "codex"), home=home, host_path=f"{shims}:{brew}/bin:/usr/bin:/bin")
+
+    label = {"v1.0.0": "nvm-v1.0.0", "v2.0.0": "nvm-v2.0.0", "brew": "brew"}
+    child = r"printf '#!/usr/bin/env node\ntail -n1 /proc/$$/exe; echo\n' > /dev/shm/c; chmod +x /dev/shm/c"
+    out = _run_in_tools_sandbox(
+        sandbox_tool_argv(selected, home=home),
+        f"{SANDBOX_TOOLS_ROOT}/bin/codex; codex; {child}; /dev/shm/c; bash -c /dev/shm/c; "
+        "node -c 'tail -n1 /proc/$$/exe; echo'",
+        system=brew,
+    )
+    cli = f"cli={label[cli_from]} node={label[node_from]}"
+    assert out.split("\n")[:-1] == [cli, cli, *[label[node_from]] * 3]
+
+
+@needs_bwrap
+def test_sandbox_rust_tools_and_their_children_use_the_rustup_toolchain(tmp_path, monkeypatch):
+    home, decoy = tmp_path / "home", tmp_path / "decoy"
+    _, proxies = _fake_rustup(home)
+    for tool in ("rustc", "cargo", "rustdoc", "cargo-clippy"):
+        _write(decoy / "bin" / tool, "#!/bin/sh\necho wrong\n", 0o755)
+    host_path = f"{proxies}:{decoy}/bin:/usr/bin:/bin"
+    selected = select_host_tools(("rustc", "cargo", "rustdoc"), home=home, host_path=host_path)
+    out = _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), "rustc; cargo", system=decoy)
+    tools = ("rustc", "cargo", "rustc", "rustdoc", "cargo-clippy")
+    assert out.split() == [f"{tool}=stable-fake" for tool in tools]
+
+    # cargo from rustup with rustc from elsewhere would mix toolchains in child processes.
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "rustc").symlink_to(decoy / "bin/rustc")
+    with pytest.raises(SandboxToolError, match="different installs"):
+        select_host_tools(("rustc", "cargo"), home=home, host_path=f"{mixed}:{host_path}")
+    # A proxy that cannot name its toolchain never falls back to another copy.
+    _write(proxies / "rustup", "#!/bin/sh\nexit 1\n", 0o755)
+    with pytest.raises(SandboxToolError, match="rustup cannot resolve"):
+        select_host_tools(("rustc",), home=home, host_path=host_path)
+
+
+def test_sandbox_tools_refuse_unsupported_installs(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    bin_dir = home / ".local/bin"
+
+    def offer(*tools):
+        selected = select_host_tools(tools, home=home, host_path=f"{bin_dir}:{prefix}/bin")
+        return sandbox_tool_argv(selected, home=home)
+
+    # A native CLI outside nvm (such as bun's claude) is the host's choice: that file only.
+    claude = _fake_native(home / ".bun/install/claude", "bun")
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "claude").symlink_to(claude)
+    assert offer("claude")[2:-2] == ["--ro-bind", str(claude), f"{SANDBOX_TOOLS_ROOT}/bin/claude"]
+
+    # A wrapper in $HOME is not swapped for the nvm codex behind it.
+    _write(bin_dir / "codex", "#!/bin/sh\nexec real-codex\n", 0o755)
+    with pytest.raises(SandboxToolError, match="unsupported install"):
+        offer("node", "codex")
+    (bin_dir / "codex").unlink()
+    with pytest.raises(SandboxToolError, match="runs on node"):
+        offer("codex")  # no node selected for its #! line
+    codex = prefix / "lib/node_modules/@openai/codex/bin/codex.js"
+    for line, reason in (
+        ("#!/usr/bin/env bun", "runs on bun"), (f"#!{prefix}/bin/node", "interpreter"), ("text", "neither"),
+    ):
+        _write(codex, line + "\n", 0o755)
+        with pytest.raises(SandboxToolError, match=reason):
+            offer("node", "codex")
+    _fake_native(bin_dir / "go", "go")  # needs its GOROOT, so one file is not enough
+    with pytest.raises(SandboxToolError, match="unsupported install"):
+        offer("go")
+
+
+@needs_bwrap
+def test_cli_sandbox_starts_the_selected_cli_by_full_path(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    monkeypatch.setenv("PATH", f"{prefix}/bin:/usr/bin:/bin")
     sb = WorkspaceSandbox(tmp_path / "sb")
-    cred_dir = sb.root / "cred"
+    cred_dir = tmp_path / "cred"
     cred_dir.mkdir()
-    probe = (
-        f"test ! -e {home} && test ! -e {tmp_path / 'home'} && "
-        "test ! -e /opt/sandbox-tools/node/etc/npmrc && "
-        "test ! -w /opt/sandbox-tools/node/bin && "
-        "command -v codex && codex"
-    )
-    cmd = build_cli_bwrap_argv(
-        sandbox_root=sb.root, cred_dir=cred_dir, cli_kind="codex",
-        inner_cmd=["/bin/sh", "-c", probe], host_home=home,
-    )
+    kwargs = {"sandbox_root": sb.root, "cred_dir": cred_dir, "host_home": home}
+    cmd = build_cli_bwrap_argv(cli_kind="codex", inner_cmd=["codex", "exec"], **kwargs)
+    assert cmd[cmd.index("--") + 1 :] == [f"{SANDBOX_TOOLS_ROOT}/bin/codex", "exec"]
     proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.split() == ["/opt/sandbox-tools/node/bin/codex", "fake-codex", "1.0"]
+    assert (proc.returncode, proc.stdout) == (0, "cli=nvm-v1.0.0 node=nvm-v1.0.0\n"), proc.stderr
+    with pytest.raises(SandboxToolError, match="claude is not on the host PATH"):
+        build_cli_bwrap_argv(cli_kind="claude", inner_cmd=["claude"], **kwargs)

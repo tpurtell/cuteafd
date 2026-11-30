@@ -30,6 +30,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import time
 import urllib.error
@@ -130,88 +131,230 @@ AGENTIC_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# Neutral mount root for host toolchains that live under the hidden $HOME.
+# Host tools appear under this neutral root; only <root>/bin goes in front of the system PATH.
 SANDBOX_TOOLS_ROOT = "/opt/sandbox-tools"
-# Base PATH inside every sandbox; home toolchain bin dirs go in front of it.
 SANDBOX_SYSTEM_PATH = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
-# The only $HOME layouts that are self-contained toolchain installs: an nvm node
-# prefix (node, npm and npm globals such as codex/claude) and a rustup toolchain.
-_HOME_TOOLCHAIN_LAYOUTS = ((".nvm", "versions", "node"), (".rustup", "toolchains"))
+SANDBOX_PATH = f"{SANDBOX_TOOLS_ROOT}/bin:{SANDBOX_SYSTEM_PATH}"
+# Host trees every sandbox already binds at the same path.
+_SANDBOX_SYSTEM_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/home/linuxbrew/.linuxbrew")
+# Tools whose native executable runs on its own, so only that one file is bound.
+_STANDALONE_TOOLS = frozenset({"node", "codex", "claude"})
+_RUST_TOOLS = ("rustc", "cargo", "rustdoc")
+# The parts of a rustup toolchain the compiler needs (not etc/ or share/).
+_RUST_SUBDIRS = ("bin", "lib", "libexec")
+# Names that hold private configuration, hidden at any depth of a bound tree.
+_PRIVATE_FILES = frozenset({
+    ".npmrc", "npmrc", ".yarnrc", ".yarnrc.yml", ".netrc", ".pypirc", ".git-credentials",
+    ".env", "auth.json", ".credentials.json", ".claude.json", "credentials", "credentials.toml",
+})
+_PRIVATE_DIRS = frozenset({"etc", ".ssh", ".aws", ".gnupg", ".docker", ".codex", ".claude", ".cargo", ".config"})
 
 
-def _home_toolchain_prefix(binary: Path, home: Path) -> Path | None:
-    """The allowed toolchain prefix under `home` that contains `binary`, else None."""
-    try:
-        rel = binary.relative_to(home).parts
-    except ValueError:
+class SandboxToolError(RuntimeError):
+    """A host tool cannot be offered exactly and privately, so the sandbox must not launch."""
+
+
+def _within(path: Path, root: Path | str) -> bool:
+    return path.is_relative_to(root)
+
+
+def _visible_in_sandbox(path: Path) -> bool:
+    return any(_within(path, root) for root in _SANDBOX_SYSTEM_ROOTS if Path(root).is_dir())
+
+
+def _rustup_toolchain(real: Path, home: Path) -> Path | None:
+    base = home / ".rustup" / "toolchains"
+    if not _within(real, base):
         return None
-    for layout in _HOME_TOOLCHAIN_LAYOUTS:
-        n = len(layout)
-        if len(rel) > n + 1 and rel[:n] == layout:
-            return home.joinpath(*rel[: n + 1])
-    return None
+    parts = real.relative_to(base).parts
+    return base / parts[0] if len(parts) == 3 and parts[1] == "bin" else None
 
 
-def _resolve_host_tool(name: str, host_path: str, home: Path) -> Path | None:
-    """Real path of `name` on the host PATH; a rustup proxy resolves to its active toolchain."""
-    found = shutil.which(name, path=host_path)
-    if not found:
+def _nvm_package(real: Path, home: Path) -> tuple[Path, str] | None:
+    """(directory, name) of the npm global in an nvm prefix that holds `real`; npm nests its dependencies."""
+    base = home / ".nvm" / "versions" / "node"
+    if not _within(real, base):
         return None
-    real = Path(os.path.realpath(found))
-    if real.name == "rustup":
-        # The proxy finds its toolchains under RUSTUP_HOME, which defaults from $HOME;
-        # pin it to the account's real home so a redirected HOME still resolves.
-        env = {**os.environ, "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(home / ".rustup")}
-        try:
-            sysroot = subprocess.run(
-                [found, "--print", "sysroot"], capture_output=True, text=True, timeout=30, check=True, env=env
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            return None
-        real = Path(os.path.realpath(Path(sysroot) / "bin" / name))
-    return real if real.exists() else None
+    parts = real.relative_to(base).parts
+    if parts[1:3] != ("lib", "node_modules"):
+        return None
+    size = 2 if parts[3].startswith("@") else 1
+    if len(parts) <= 3 + size:
+        return None
+    return base.joinpath(*parts[: 3 + size]), "/".join(parts[3 : 3 + size])
 
 
-def home_toolchain_binds(
+def select_host_tools(
     tools: tuple[str, ...], *, home: Path, host_path: str | None = None
-) -> tuple[list[str], list[str]]:
-    """Read-only bwrap binds and sandbox PATH entries for host tools installed under $HOME.
+) -> dict[str, Path]:
+    """The real file the host runs for each tool on its PATH; tools the host lacks are left out.
 
-    The sandbox never mounts $HOME. For each tool the host would run (resolved on
-    `host_path`, symlinks followed), only its whole toolchain prefix is bound read-only,
-    at /opt/sandbox-tools/<tool>, so the mount path carries no host username and nothing
-    else in $HOME (credentials, ssh keys, caches, other nvm versions) becomes visible.
-    Only the nvm node and rustup toolchain layouts qualify; a tool under any other $HOME
-    path gets no bind and is taken from an already-bound prefix (e.g. the nvm prefix that
-    supplies node) when that prefix has it. Tools outside $HOME (/usr, /home/linuxbrew)
-    are reached through the sandbox's system binds and need nothing here. A global npm
-    config under <prefix>/etc is masked with an empty tmpfs.
+    A rustup proxy stands for the toolchain file rustup picks. A tool the host has but
+    that cannot be resolved raises, so no other copy is used in its place.
     """
     host_path = os.environ.get("PATH", "") if host_path is None else host_path
     home = Path(os.path.realpath(home))
-    mounts: dict[Path, str] = {}
+    selected: dict[str, Path] = {}
     for name in tools:
-        real = _resolve_host_tool(name, host_path, home)
-        if real is None:
+        found = shutil.which(name, path=host_path)
+        if not found:
             continue
-        prefix = _home_toolchain_prefix(real, home)
-        if prefix is None:
+        real = Path(os.path.realpath(found))
+        if real.name == "rustup":
+            # RUSTUP_HOME defaults from $HOME; use the account's real home so that a
+            # redirected HOME still resolves, and never install a toolchain from here.
+            env = {
+                **os.environ,
+                "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(home / ".rustup"),
+                "RUSTUP_AUTO_INSTALL": "0",
+            }
             try:
-                real.relative_to(home)
-            except ValueError:
-                continue  # outside $HOME: visible through the system binds
-            prefix = next((p for p in mounts if (p / "bin" / name).exists()), None)
-            if prefix is None:
-                continue
-        mounts.setdefault(prefix, f"{SANDBOX_TOOLS_ROOT}/{name}")
+                out = subprocess.run(
+                    [str(real), "which", name], capture_output=True, text=True, timeout=30, check=True, env=env
+                ).stdout.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise SandboxToolError(f"rustup cannot resolve the host's {name}") from exc
+            real = Path(os.path.realpath(out))
+        if not real.is_file():
+            raise SandboxToolError(f"the host's {name} does not resolve to a file: {real}")
+        selected[name] = real
+
+    toolchains = {
+        name: _rustup_toolchain(selected[name], home) for name in _RUST_TOOLS if name in selected
+    }
+    if len(set(toolchains.values())) > 1:
+        raise SandboxToolError(f"the host's Rust tools come from different installs: {sorted(toolchains)}")
+    return selected
+
+
+def _check_interpreter(name: str, real: Path, selected: dict[str, Path]) -> bool:
+    """Whether `real` is a script; its interpreter must be one the sandbox runs too."""
+    with real.open("rb") as fh:
+        head = fh.readline(512)
+    if head.startswith(b"\x7fELF"):
+        return False
+    words = head[2:].decode("utf-8", "replace").split() if head.startswith(b"#!") else []
+    if not words:
+        raise SandboxToolError(f"the host's {name} is neither a native executable nor a #! script: {real}")
+    if Path(words[0]).name == "env":
+        command = next((w for w in words[1:] if not w.startswith("-") and "=" not in w), "")
+        if command not in selected and command not in ("sh", "bash"):
+            raise SandboxToolError(f"the host's {name} runs on {command or 'an unknown command'}, which was not selected")
+    if not _visible_in_sandbox(Path(os.path.realpath(words[0]))):
+        raise SandboxToolError(f"the host's {name} uses an interpreter the sandbox does not have: {words[0]}")
+    return True
+
+
+def _private_masks(trees: dict[Path, str]) -> list[str]:
+    """bwrap arguments that hide private configuration in the bound `trees`, or raise.
+
+    Files and directories are matched by name at any depth. What a private name links to
+    is hidden too, as is every other name (hard link) of a private file. Raises when a
+    tree cannot be read in full, or when a private link leads outside the bound trees.
+    """
+    entries: list[tuple[str, tuple[int, int], bool]] = []  # sandbox path, inode, is a directory
+    private: dict[tuple[int, int], str] = {}
+
+    def refuse(exc: OSError) -> None:
+        raise SandboxToolError(f"cannot check a sandbox tool tree for private files: {exc}") from exc
+
+    for root, dest in trees.items():
+        for current, dirs, files in os.walk(root, onerror=refuse):
+            for entry in (*dirs, *files):
+                path = Path(current) / entry
+                lowered = entry.lower()
+                named = lowered in _PRIVATE_FILES or lowered in _PRIVATE_DIRS or lowered.startswith(".env.")
+                try:
+                    link = path.is_symlink()
+                    if link and not named:
+                        continue  # what it points to is checked where it is bound, if it is
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue  # a dangling link shows nothing
+                except OSError as exc:
+                    refuse(exc)
+                inode, is_dir = (info.st_dev, info.st_ino), stat.S_ISDIR(info.st_mode)
+                if not link:
+                    entries.append((f"{dest}/{path.relative_to(root)}", inode, is_dir))
+                # A real entry must have the matching type (an SDK's credentials/ is code);
+                # whatever a private name links to is private.
+                if named and (link or is_dir == (lowered in _PRIVATE_DIRS)):
+                    private[inode] = str(path)
+
+    unreachable = set(private) - {inode for _, inode, _ in entries}
+    if unreachable:
+        raise SandboxToolError(
+            "cannot hide private links that lead outside the sandbox tool trees: "
+            + ", ".join(sorted(private[i] for i in unreachable))
+        )
     argv: list[str] = []
-    path_entries: list[str] = []
-    for prefix, dest in mounts.items():
-        argv.extend(["--ro-bind", str(prefix), dest])
-        if (prefix / "etc").is_dir():
-            argv.extend(["--tmpfs", f"{dest}/etc"])
-        path_entries.append(f"{dest}/bin")
-    return argv, path_entries
+    hidden_dirs: list[str] = []
+    for path, inode, is_dir in sorted(entries):
+        if inode not in private or any(_within(Path(path), d) for d in hidden_dirs):
+            continue
+        if is_dir:
+            hidden_dirs.append(path)
+            argv.extend(["--tmpfs", path, "--remount-ro", path])
+        else:
+            argv.extend(["--ro-bind", "/dev/null", path])
+    return argv
+
+
+def sandbox_tool_argv(selected: dict[str, Path], *, home: Path) -> list[str]:
+    """bwrap arguments that offer exactly the `selected` host tools, or raise SandboxToolError.
+
+    Each tool becomes <SANDBOX_TOOLS_ROOT>/bin/<name>, the first PATH entry, so a
+    `#!/usr/bin/env node` script and any other child process get the same copy:
+    - a tool under a system bind is linked at its real path;
+    - a native node, codex or claude is bound as that single file;
+    - a script CLI from an nvm prefix gets its own package, which includes its nested
+      dependencies, but no other global package and not the prefix's npm or etc/;
+    - Rust tools from rustup get that toolchain's bin, lib and libexec, with every tool in
+      its bin offered so that cargo's helpers match.
+    Anything else is refused. Binds are read-only, which protects integrity, not privacy,
+    so the bound trees are rescanned at every launch and private configuration in them is
+    hidden (see _private_masks). A file added to a bound tree while a sandbox runs is not.
+
+    The mount paths are neutral, but /proc/self/mountinfo still shows each bind's source
+    path, including the host username.
+    """
+    home = Path(os.path.realpath(home))
+    bin_dir = f"{SANDBOX_TOOLS_ROOT}/bin"
+    trees: dict[Path, str] = {}
+    links: dict[str, str] = {}
+    argv = ["--tmpfs", SANDBOX_TOOLS_ROOT]
+    for name, real in selected.items():
+        toolchain = _rustup_toolchain(real, home)
+        if toolchain is not None:
+            for sub in _RUST_SUBDIRS:
+                source = toolchain / sub
+                if source.is_dir():
+                    trees[source] = f"{SANDBOX_TOOLS_ROOT}/rust/{sub}"
+            for tool in sorted((toolchain / "bin").iterdir()):
+                links.setdefault(tool.name, f"{SANDBOX_TOOLS_ROOT}/rust/bin/{tool.name}")
+            continue
+        script = _check_interpreter(name, real, selected)
+        package = _nvm_package(real, home)
+        if _visible_in_sandbox(real):
+            links[name] = str(real)
+        elif not script and name in _STANDALONE_TOOLS:
+            argv.extend(["--ro-bind", str(real), f"{bin_dir}/{name}"])
+        elif script and package is not None:
+            source, package_name = package
+            trees[source] = f"{SANDBOX_TOOLS_ROOT}/lib/node_modules/{package_name}"
+            links[name] = f"{trees[source]}/{real.relative_to(source)}"
+        else:
+            raise SandboxToolError(f"unsupported install of the host's {name}: {real}")
+    for source, dest in trees.items():
+        if Path(os.path.realpath(source)) != source:
+            raise SandboxToolError(f"sandbox tool tree is a link to another directory: {source}")
+        argv.extend(["--ro-bind", str(source), dest])
+    argv.extend(_private_masks(trees))
+    for name, target in links.items():
+        argv.extend(["--symlink", target, f"{bin_dir}/{name}"])
+    # Nothing in the sandbox can replace a selected tool.
+    argv.extend(["--remount-ro", SANDBOX_TOOLS_ROOT])
+    return argv
 
 
 class TokenEstimator:
@@ -268,15 +411,15 @@ class TokenEstimator:
 class WorkspaceSandbox:
     """Strictly contained bwrap sandbox workspace for executing untrusted model tool calls."""
 
-    # Toolchains run_shell offers; any that live under $HOME are bound read-only by prefix.
-    SHELL_TOOLS = ("node", "rustc", "cargo", "go")
+    # Tools run_shell offers as the exact copies the host runs (see sandbox_tool_argv).
+    SHELL_TOOLS = ("node", *_RUST_TOOLS, "go")
 
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.work_dir = self.root / "work"
         self.home_dir = self.root / ".sandbox_home"
         self.tmp_dir = self.root / ".sandbox_tmp"
-        self._tool_binds_cache: tuple[list[str], list[str]] | None = None
+        self._host_tools: dict[str, Path] | None = None
         if self.root.exists():
             shutil.rmtree(self.root)
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -319,18 +462,19 @@ class WorkspaceSandbox:
         hostname.write_text("sandbox\n", encoding="utf-8")
         return passwd, group, hostname
 
-    def _tool_binds(self) -> tuple[list[str], list[str]]:
-        """Home toolchain binds for run_shell (resolved once per sandbox)."""
-        if self._tool_binds_cache is None:
-            self._tool_binds_cache = home_toolchain_binds(
-                self.SHELL_TOOLS, home=Path(pwd.getpwuid(os.getuid()).pw_dir)
-            )
-        return self._tool_binds_cache
+    def _tool_argv(self) -> list[str]:
+        """Tool binds for run_shell: tools are selected once per sandbox, private files checked every launch."""
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        try:
+            if self._host_tools is None:
+                self._host_tools = select_host_tools(self.SHELL_TOOLS, home=home)
+            return sandbox_tool_argv(self._host_tools, home=home)
+        except OSError as exc:
+            raise SandboxToolError(f"cannot prepare the sandbox tools: {exc}") from exc
 
-    def _clean_env(self, tool_path: list[str] | None = None) -> dict[str, str]:
-        safe_path = ":".join([*(tool_path or []), SANDBOX_SYSTEM_PATH])
+    def _clean_env(self) -> dict[str, str]:
         return {
-            "PATH": safe_path,
+            "PATH": SANDBOX_PATH,
             "HOME": "/sandbox/.sandbox_home",
             "USER": "user",
             "LOGNAME": "user",
@@ -384,8 +528,7 @@ class WorkspaceSandbox:
         )
         if Path("/home/linuxbrew/.linuxbrew").is_dir():
             argv.extend(["--ro-bind", "/home/linuxbrew/.linuxbrew", "/home/linuxbrew/.linuxbrew"])
-        tool_binds, tool_path = self._tool_binds()
-        argv.extend(tool_binds)
+        argv.extend(self._tool_argv())
         argv.extend(
             [
                 "--tmpfs", "/tmp",
@@ -395,7 +538,7 @@ class WorkspaceSandbox:
                 "--chdir", "/sandbox/work",
             ]
         )
-        for k, v in self._clean_env(tool_path).items():
+        for k, v in self._clean_env().items():
             argv.extend(["--setenv", k, v])
         argv.extend(["--", *inner_cmd])
         return argv
@@ -509,6 +652,8 @@ class WorkspaceSandbox:
                 return self._truncate(combined.strip())
 
             return f"Error: unknown tool '{name}'"
+        except SandboxToolError:
+            raise  # a refused launch must stop the case, not become model-visible output
         except Exception as exc:
             return f"Error executing {name}: {type(exc).__name__}: {exc}"
 
@@ -1296,11 +1441,14 @@ def build_cli_bwrap_argv(
         cli_env["CLAUDE_CONFIG_DIR"] = "/sandbox_cred/claude"
     else:
         raise ValueError(f"Unknown cli_kind: {cli_kind}")
-    # The CLI and the node that runs it, as the host resolves them (nvm prefix under $HOME
-    # bound read-only by itself, or the system/linuxbrew install already bound above).
-    tool_binds, tool_path = home_toolchain_binds(("node", cli_kind), home=real_home)
-    argv.extend(tool_binds)
-    cli_env["PATH"] = ":".join([*tool_path, SANDBOX_SYSTEM_PATH])
+    # Offer the exact CLI and node the host runs, and start the CLI by its full path.
+    host_tools = select_host_tools(("node", cli_kind), home=real_home)
+    if cli_kind not in host_tools:
+        raise SandboxToolError(f"{cli_kind} is not on the host PATH")
+    argv.extend(sandbox_tool_argv(host_tools, home=real_home))
+    cli_env["PATH"] = SANDBOX_PATH
+    if inner_cmd[0] == cli_kind:
+        inner_cmd = [f"{SANDBOX_TOOLS_ROOT}/bin/{cli_kind}", *inner_cmd[1:]]
 
     for k, v in cli_env.items():
         argv.extend(["--setenv", k, v])
