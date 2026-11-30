@@ -25,10 +25,11 @@ pub fn score(client: &Client, info: &ServerInfo, tier: &str, path: &str, progres
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity/rows"));
     std::fs::create_dir_all(&root)?;
     let scratch = tempfile::tempdir_in(root)?;
-    let args = RunArgs { url: client.base.clone(), tier: tier.into(), arm: "dashboard".into(),
+    let args = RunArgs { url: client.base.clone(), tier: tier.into(), profile: "standard".into(), arm: "dashboard".into(),
         out: scratch.path().join("run.json"), reference: None,
         media_root: std::env::var_os("CUTEAFD_FIDELITY_MEDIA_ROOT").map(PathBuf::from),
         dataset: None, dataset_revision: None, dataset_config: None, dataset_cache: None,
+        dataset_manifest_sha256: None,
         rows: None, dump_dir: Some(scratch.path().to_path_buf()), score_path: path.into(),
         verify_rows: Vec::new(), api_key: None, api_key_file: None };
     let mut model_record = client.model_record()?;

@@ -1,5 +1,8 @@
 //! Remote fidelity probes and local paired comparison, without a teacher service.
-use crate::fidelity::{compare_full_paired, compare_paired, CrossCheckpoints, Pairing, Run};
+use crate::fidelity::{
+    compare_full_longctx_v1, compare_full_paired, compare_paired, verify_prescoring_parity,
+    CrossCheckpoints, Pairing, PreScoringArm, Run, ScoringPolicy,
+};
 use crate::reference::{Fidelity, Reference};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -46,6 +49,25 @@ pub enum Action {
         #[arg(long, conflicts_with = "layout_ab")]
         code_ab: bool,
         /// Pair explicit layouts, preserving all differences; precision and speculation stay fixed.
+        #[arg(long)]
+        layout_ab: bool,
+        /// Optional local sealed-dataset cache directory (required for full sealed-row verification of longctx-v1).
+        #[arg(long)]
+        dataset_cache: Option<PathBuf>,
+        /// Optional separately-trusted manifest SHA-256 (required for unpinned longctx-v1 datasets).
+        #[arg(long)]
+        dataset_manifest_sha256: Option<String>,
+    },
+    /// Verify pre-scoring server settings and full arm identity parity before running long-context probes.
+    PrecheckPair {
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long, conflicts_with_all = ["code_ab", "layout_ab"])]
+        cross_checkpoint: bool,
+        #[arg(long, conflicts_with = "layout_ab")]
+        code_ab: bool,
         #[arg(long)]
         layout_ab: bool,
     },
@@ -99,6 +121,9 @@ pub struct RunArgs {
     pub url: String,
     #[arg(long, value_parser = ["quick", "standard", "full"], default_value = "quick")]
     pub tier: String,
+    /// Dataset profile: ordinary 0-16K (`standard`) or dedicated full-only 16K-32K (`longctx-v1`).
+    #[arg(long, value_parser = ["standard", "longctx-v1"], default_value = "standard")]
+    pub profile: String,
     #[arg(long)]
     pub arm: String,
     #[arg(long)]
@@ -120,6 +145,9 @@ pub struct RunArgs {
     pub dataset_config: Option<String>,
     #[arg(long)]
     pub dataset_cache: Option<PathBuf>,
+    /// Separately-trusted manifest SHA-256 for an explicitly pinned `longctx-v1` dataset.
+    #[arg(long, conflicts_with_all = ["reference", "rows"])]
+    pub dataset_manifest_sha256: Option<String>,
     /// Full-reference directory (rows.json and sealed f16 files), visible to this client.
     #[arg(long, env = "CUTEAFD_FIDELITY_ROWS")]
     pub rows: Option<PathBuf>,
@@ -315,6 +343,11 @@ pub fn run(args: &RunArgs) -> Result<Vec<Run>> {
     validate_widths(args)?;
     prepare_dump_dir(args)?;
     ensure!(matches!(args.tier.as_str(), "quick" | "standard" | "full"), "unknown tier");
+    ensure!(matches!(args.profile.as_str(), "standard" | crate::fidelity_dataset::LONGCTX_PROFILE), "unknown profile");
+    if args.profile == crate::fidelity_dataset::LONGCTX_PROFILE {
+        ensure!(args.tier == "full",
+            "longctx-v1 profile supports --tier full only; quick and standard tiers are refused");
+    }
     ensure!(args.tier == "full" || args.score_path == "decode", "Quick and automatic Standard start with decode");
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(900)).build();
@@ -344,29 +377,55 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
     ensure!(args.verify_rows.len() <= 1, "run_with scores one width; use run for a width sweep");
     prepare_dump_dir(args)?;
     ensure!(matches!(args.tier.as_str(), "quick" | "standard" | "full"), "unknown tier");
+    ensure!(matches!(args.profile.as_str(), "standard" | crate::fidelity_dataset::LONGCTX_PROFILE), "unknown profile");
+    let is_longctx = args.profile == crate::fidelity_dataset::LONGCTX_PROFILE;
+    if is_longctx {
+        ensure!(args.tier == "full",
+            "longctx-v1 profile supports --tier full only; quick and standard tiers are refused");
+    }
     ensure!(args.tier != "quick" || args.score_path == "decode", "Quick must be decode-shaped");
     let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(120)).build();
     let explicit = args.dataset_config.is_some() || args.dataset_revision.is_some() || args.reference.is_some();
     let snapshot = model_record["snapshot"].as_str().map(std::path::Path::new);
-    let resolved = crate::fidelity_match::resolve(model, snapshot);
+    let resolved = if is_longctx {
+        crate::fidelity_match::resolve_longctx(model, snapshot)
+    } else {
+        crate::fidelity_match::resolve(model, snapshot)
+    };
     // Explicit dataset choices override automatic ancestry, including a rejected card.
     let mut selection = if explicit { resolved.ok() } else { Some(resolved?) };
     let publication = selection.as_ref().map(|s| (s.revision.as_str(), s.config.as_str()))
-        .or_else(|| explicit.then(|| crate::fidelity_dataset::default_publication(model)).flatten());
+        .or_else(|| (!is_longctx && explicit).then(|| crate::fidelity_dataset::default_publication(model)).flatten());
     let (reference, digest, mut dataset_identity) = if let Some((repo, commit, config)) = dataset_source_with(args, publication)? {
         crate::fidelity_dataset::ensure_valid_publication(repo, commit, config)?;
         // CUTEAFD_FIDELITY_CACHE lets a serving container share the host's verified cache.
         let cache = args.dataset_cache.clone()
             .or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"));
-        let (reference, digest, identity) = crate::fidelity_dataset::download(&agent, &cache, repo, commit, config)?;
+        let (reference, digest, identity) = if is_longctx {
+            if let Some(cached) = crate::fidelity_dataset::load_cached_with_pin(
+                &cache, repo, commit, config, args.dataset_manifest_sha256.as_deref(),
+            )? {
+                cached
+            } else {
+                crate::fidelity_dataset::download_with_pin(
+                    &agent, &cache, repo, commit, config, args.dataset_manifest_sha256.as_deref(),
+                )?
+            }
+        } else {
+            crate::fidelity_dataset::download(&agent, &cache, repo, commit, config)?
+        };
         (reference, digest, Some(identity))
     } else if let Some(path) = &args.reference {
+        ensure!(!is_longctx, "longctx-v1 requires a sealed published dataset, not bare --reference");
         let bytes = std::fs::read(path)?;
         (serde_json::from_slice::<Reference>(&bytes)?, format!("{:x}", Sha256::digest(&bytes)), None)
     } else {
         bail!("no reference source; use a published dataset or --reference");
     };
+    ensure!(reference.is_longctx_v1() == is_longctx,
+        if is_longctx { "requested --profile longctx-v1 but loaded dataset is not longctx-v1" }
+        else { "longctx-v1 dataset requires explicit --profile longctx-v1" });
     let ancestry_match = selection.as_ref().is_some_and(|s|
         dataset_identity.as_ref().is_some_and(|d| d["repository"] == crate::fidelity_dataset::REPOSITORY
             && d["config"] == s.config && d["revision"] == s.revision));
@@ -411,7 +470,12 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
     }
     let standard_balance = standard.then(|| crate::fidelity_dataset::standard_balance(&reference));
     if let Some(limit) = model_record["max_context"].as_u64() {
-        ensure!(windows.iter().all(|w| w.tokens.len() as u64 <= limit), "fidelity windows exceed server context ({limit})");
+        if is_longctx {
+            ensure!(windows.iter().all(|w| (w.tokens.len() as u64) < limit),
+                "longctx-v1 requires strict max_context headroom (len < {limit})");
+        } else {
+            ensure!(windows.iter().all(|w| w.tokens.len() as u64 <= limit), "fidelity windows exceed server context ({limit})");
+        }
     }
     let media_payloads: Vec<_> = windows.iter().map(|window| {
         if window.media.is_empty() { return Ok(Vec::new()); }
@@ -488,6 +552,9 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             "active EXLR8 manifest changed since discovery");
         if i == 0 {
             engine = this_engine; settings = response["server"].clone(); shape = this_shape.into();
+            if is_longctx {
+                ScoringPolicy::for_family_strict(settings["family"].as_str())?;
+            }
         } else {
             ensure_server_identity(&engine, &settings, &this_engine, &response["server"])?;
             ensure!(shape == this_shape, "scoring shape changed during scoring: {shape} -> {this_shape}");
@@ -583,19 +650,64 @@ pub fn execute(args: Args) -> Result<bool> {
             }
             Ok(runs.iter().all(run_pass))
         }
-        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab } => {
-            let load = |path: PathBuf| -> Result<Run> {
-                Ok(cuteafd_loader::read_json_file(&path)?)
+        Action::CompareFull { a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab, dataset_cache, dataset_manifest_sha256 } => {
+            let load_arm = |path: PathBuf, shape: &str| -> Result<Run> {
+                let value: Value = cuteafd_loader::read_json_file(&path)?;
+                let run_val = if value["schema"] == "cuteafd.fidelity.run/2" {
+                    value
+                } else if value.get(shape).is_some_and(|v| v["schema"] == "cuteafd.fidelity.run/2") {
+                    value[shape].clone()
+                } else {
+                    bail!("{} is not a cuteafd.fidelity.run/2 artifact (or wrapped {shape} record)", path.display());
+                };
+                serde_json::from_value(run_val).context("invalid cuteafd.fidelity.run/2 artifact")
             };
+            let (ad, bd, ap, bp) = (
+                load_arm(a_decode, "decode")?,
+                load_arm(b_decode, "decode")?,
+                load_arm(a_prefill, "prefill")?,
+                load_arm(b_prefill, "prefill")?,
+            );
             let hub = crate::fidelity_match::hub();
-            let comparison = compare_full_paired(&load(a_decode)?, &load(b_decode)?,
-                &load(a_prefill)?, &load(b_prefill)?, bootstrap, seed, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+            let pair_mode = pairing(cross_checkpoint, code_ab, layout_ab, &hub);
+            let any_longctx = [&ad, &bd, &ap, &bp].iter().any(|r| {
+                r.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE)
+            });
+            let comparison = if any_longctx {
+                let ds = ad.dataset.as_ref().context("longctx-v1 compare-full requires official dataset metadata")?;
+                let repo = ds["repository"].as_str().context("longctx-v1 dataset missing repository")?;
+                let commit = ds["revision"].as_str().context("longctx-v1 dataset missing revision")?;
+                let config = ds["config"].as_str().context("longctx-v1 dataset missing config")?;
+                let cache = dataset_cache
+                    .or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"));
+                let (reference, manifest_sha, _) = crate::fidelity_dataset::load_cached_with_pin(
+                    &cache, repo, commit, config, dataset_manifest_sha256.as_deref(),
+                )?.with_context(|| format!(
+                    "longctx-v1 compare-full requires sealed dataset {repo}@{commit}/{config} in local cache {}", cache.display()
+                ))?;
+                compare_full_longctx_v1(&ad, &bd, &ap, &bp, &reference, &manifest_sha, bootstrap, seed, pair_mode)?
+            } else {
+                compare_full_paired(&ad, &bd, &ap, &bp, bootstrap, seed, pair_mode)?
+            };
             let text = serde_json::to_string_pretty(&comparison)?;
             if let Some(path) = out { std::fs::write(path, &text)?; }
             println!("{text}");
             if let Some(checkpoints) = &comparison.checkpoints { eprintln!("{}", cross_checkpoint_line(checkpoints)); }
-            eprintln!("Both full-tier statistical paths checked; separate agentic replay remains required.");
+            if any_longctx {
+                eprintln!("longctx-v1 full-tier comparison complete (scope: 16,384-32,768 tokens ONLY; never 64K+).");
+            } else {
+                eprintln!("Both full-tier statistical paths checked; separate agentic replay remains required.");
+            }
             Ok(comparison.pass)
+        }
+        Action::PrecheckPair { candidate, baseline, cross_checkpoint, code_ab, layout_ab } => {
+            let cand: PreScoringArm = cuteafd_loader::read_json_file(&candidate)?;
+            let base: PreScoringArm = cuteafd_loader::read_json_file(&baseline)?;
+            let hub = crate::fidelity_match::hub();
+            verify_prescoring_parity(&cand, &base, pairing(cross_checkpoint, code_ab, layout_ab, &hub))?;
+            eprintln!("Pre-scoring server settings and full arm identity parity verified.");
+            Ok(true)
         }
         Action::Compare { a, b, score_path, top1_margin, kl_margin, bootstrap, seed, out, cross_checkpoint, code_ab, layout_ab } => {
             let load = |path: PathBuf| -> Result<Run> {
@@ -698,6 +810,8 @@ fn ensure_full_pair_identity(decode: &Run, prefill: &Run) -> Result<()> {
         "full-decode and full-prefill tripwire expectations differ");
 
     let dataset = decode.dataset.as_ref().context("missing dataset identity")?;
+    ensure!(dataset.get("profile").and_then(Value::as_str) != Some(crate::fidelity_dataset::LONGCTX_PROFILE),
+        "DeriveStandard is not permitted on longctx-v1 datasets (full tier only)");
     let repo = dataset["repository"].as_str().context("dataset missing repository")?;
     let revision = dataset["revision"].as_str().context("dataset missing revision")?;
     let config = dataset["config"].as_str().context("dataset missing config")?;

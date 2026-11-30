@@ -155,6 +155,13 @@ pub fn compare_full_paired(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
     bootstrap: usize, seed: u64, pairing: Pairing,
 ) -> Result<FullComparison> {
+    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, false)
+}
+
+fn compare_full_paired_inner(
+    a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
+    bootstrap: usize, seed: u64, pairing: Pairing, allow_constructed_fixture: bool,
+) -> Result<FullComparison> {
     for (decode, prefill) in [(a_decode, a_prefill), (b_decode, b_prefill)] {
         ensure!(decode.tier == "full" && prefill.tier == "full", "both paths must use the full tier");
         ensure!(decode.path_shape == "decode-shaped" && prefill.path_shape == "prefill-shaped",
@@ -166,8 +173,8 @@ pub fn compare_full_paired(
         ensure!(decode.tripwire_expect == prefill.tripwire_expect,
             "scoring paths use different calibrated tripwire expectations");
     }
-    let decode = compare_paired(a_decode, b_decode, 0.005, 0.005, bootstrap, seed, pairing)?;
-    let prefill = compare_paired(a_prefill, b_prefill, 0.005, 0.005, bootstrap, seed, pairing)?;
+    let decode = compare_paired_inner(a_decode, b_decode, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture)?;
+    let prefill = compare_paired_inner(a_prefill, b_prefill, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture)?;
     ensure!(decode.checkpoints == prefill.checkpoints, "scoring paths resolve to different checkpoints");
     Ok(FullComparison { pass: decode.pass && prefill.pass, cross_checkpoint: decode.cross_checkpoint,
         checkpoints: decode.checkpoints.clone(), decode, prefill })
@@ -262,6 +269,24 @@ impl ScoringPolicy {
         match family {
             Some("minimax_m3") => Self::MiniMaxGeneratedAggregate,
             _ => Self::CalibratedGenerated,
+        }
+    }
+    /// Fail-closed policy lookup for new gating/decision paths (`longctx-v1`).
+    /// Refuses missing or unexpected family values instead of silently defaulting.
+    pub fn for_family_strict(family: Option<&str>) -> Result<Self> {
+        let fam = family.filter(|s| !s.is_empty()).context("missing family for scoring policy")?;
+        match fam {
+            "minimax_m3" => Ok(Self::MiniMaxGeneratedAggregate),
+            "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "kimi_k31"
+            | "hy4" | "hy4_flash" | "mimo_v2" | "mimo_v2_flash" | "mimo_v2_pro"
+            | "qwen4" | "qwen3_5" | "step5" | "muse_spark" | "inkling2" | "inkling2_mini"
+            | "deepseek_v4" | "deepseek_v41" | "ernie55_flash" => Ok(Self::CalibratedGenerated),
+            _ => {
+                let registered = cuteafd_loader::plan::family::registry().iter()
+                    .any(|f| !matches!(f.id(), "dflash2" | "dspark") && f.id() == fam);
+                ensure!(registered, "unknown or unsupported family for scoring policy: {fam}");
+                Ok(Self::CalibratedGenerated)
+            }
         }
     }
     /// Parse `scoring_policy` from a saved `verdict` JSON value.
@@ -608,9 +633,273 @@ pub fn compare(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootstrap: us
     compare_paired(a, b, top1_margin, kl_margin, bootstrap, seed, Pairing::SameCheckpoint)
 }
 
+/// Pre-scoring identity and server-settings snapshot for one arm.
+/// Verified via [`verify_prescoring_parity`] BEFORE launching the first scoring run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreScoringArm {
+    pub engine: String,
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    pub set_sha256: String,
+    pub reference_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<serde_json::Value>,
+    pub tier: String,
+    pub path_shape: String,
+    pub kl_kind: String,
+    pub verify_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<crate::fidelity_precision::Precision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tripwire_expect: Option<crate::reference::TripwireExpect>,
+    pub settings: serde_json::Value,
+}
+
+impl PreScoringArm {
+    pub fn from_run(run: &Run) -> Self {
+        Self {
+            engine: run.engine.clone(),
+            checkpoint: run.checkpoint.clone(),
+            family: run.family.clone(),
+            set_sha256: run.set_sha256.clone(),
+            reference_sha256: run.reference_sha256.clone(),
+            dataset: run.dataset.clone(),
+            tier: run.tier.clone(),
+            path_shape: run.path_shape.clone(),
+            kl_kind: run.kl_kind.clone(),
+            verify_rows: run.verify_rows,
+            precision: run.precision.clone(),
+            tripwire_expect: run.tripwire_expect.clone(),
+            settings: run.settings.clone(),
+        }
+    }
+}
+
+/// Mandatory pre-scoring parity check (RFC R3.1 §2 item 1): compares BOTH
+/// `comparison_settings()` (keeping `PRECISION_SETTINGS` strictly unchanged) AND all
+/// additional `compare_paired` identity fields (build, snapshot, checkpoint, engine,
+/// dataset/set/reference identity, tier/path/shape, estimator, verify width, precision,
+/// tripwire expectations, and family policy) BEFORE starting the first scoring run.
+pub fn verify_prescoring_parity(candidate: &PreScoringArm, baseline: &PreScoringArm, pairing: Pairing) -> Result<()> {
+    let cross = matches!(pairing, Pairing::CrossCheckpoint { .. });
+    let code_change = matches!(pairing, Pairing::CodeChange);
+    let layout = matches!(pairing, Pairing::LayoutChange);
+    let code = code_change || layout;
+
+    ensure!(!candidate.checkpoint.is_empty() && !candidate.set_sha256.is_empty()
+        && !candidate.reference_sha256.is_empty() && !candidate.engine.is_empty(),
+        "pre-scoring check: missing candidate provenance");
+    if cross {
+        ensure!(!baseline.checkpoint.is_empty() && candidate.set_sha256 == baseline.set_sha256
+            && candidate.reference_sha256 == baseline.reference_sha256,
+            "pre-scoring check: arms use different sets or references");
+    } else {
+        ensure!(candidate.checkpoint == baseline.checkpoint && candidate.set_sha256 == baseline.set_sha256
+            && candidate.reference_sha256 == baseline.reference_sha256,
+            "pre-scoring check: arms use different checkpoints, sets or references");
+    }
+    let is_longctx = candidate.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE)
+        || baseline.dataset.as_ref().is_some_and(|d| d["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE);
+    if is_longctx {
+        let ca = ScoringPolicy::for_family_strict(candidate.family.as_deref())?;
+        let cb = ScoringPolicy::for_family_strict(baseline.family.as_deref())?;
+        ensure!(ca == cb, "pre-scoring check: arms use different family scoring policies");
+        ensure!(candidate.tier == "full" && baseline.tier == "full",
+            "pre-scoring check: longctx-v1 requires tier=full");
+        ensure!(candidate.tripwire_expect.is_some() && baseline.tripwire_expect.is_some(),
+            "pre-scoring check: longctx-v1 requires explicit tripwire expectations");
+        // Verify max-context-tokens > 32,768 (strict headroom per serve.rs >= engine.max_context) when present.
+        for (label, arm) in [("candidate", candidate), ("baseline", baseline)] {
+            if let Some(arr) = arm.settings.get("settings").and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    if entry.get("name").and_then(serde_json::Value::as_str) == Some("max-context-tokens") {
+                        let parsed = entry.get("value").and_then(|v| v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())));
+                        ensure!(parsed.is_some_and(|n| n > crate::fidelity_dataset::LONGCTX_MAX_TOKENS as u64),
+                            "pre-scoring check: {label} max-context-tokens lacks strict headroom (> 32768)");
+                    }
+                }
+            }
+        }
+    } else {
+        ensure!(ScoringPolicy::for_family(candidate.family.as_deref()) == ScoringPolicy::for_family(baseline.family.as_deref()),
+            "pre-scoring check: arms use different family scoring policies");
+    }
+    ensure!(candidate.tier == baseline.tier && candidate.path_shape == baseline.path_shape
+        && candidate.kl_kind == baseline.kl_kind && candidate.verify_rows == baseline.verify_rows
+        && candidate.dataset == baseline.dataset,
+        "pre-scoring check: arms use different tiers, scoring shapes, KL estimators, verify widths or datasets");
+    ensure!(cross || candidate.precision == baseline.precision,
+        "pre-scoring check: same-checkpoint arms use different routed-expert precision/tier");
+    ensure!(candidate.tripwire_expect == baseline.tripwire_expect,
+        "pre-scoring check: arms use different calibrated tripwire expectations");
+    ensure!(candidate.engine == baseline.engine
+        && (code || candidate.settings.get("build") == baseline.settings.get("build"))
+        && (cross || candidate.settings.get("snapshot") == baseline.settings.get("snapshot")),
+        "pre-scoring check: arms use different engines, builds or snapshots");
+    if !layout {
+        let mut a_norm = comparison_settings(&candidate.settings, cross)?;
+        let mut b_norm = comparison_settings(&baseline.settings, cross)?;
+        if code {
+            a_norm.as_object_mut().unwrap().remove("build");
+            b_norm.as_object_mut().unwrap().remove("build");
+        }
+        ensure!(a_norm == b_norm, "{}",
+            if cross { "pre-scoring check: arms use different server settings outside the precision and quant-selection lists" }
+            else { "pre-scoring check: arms use different nonprecision server settings" });
+    }
+    Ok(())
+}
+
+/// Verify exact sealed `(window, position, gen, block, bucket)` full-profile coverage for a `longctx-v1` run.
+pub fn verify_longctx_v1_run_coverage(
+    run: &Run,
+    reference: &crate::reference::Reference,
+    expected_manifest_sha256: &str,
+    allow_constructed_fixture: bool,
+) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    ensure!(reference.is_longctx_v1(), "reference is not a longctx-v1 dataset");
+    ensure!(reference.windows.len() == crate::fidelity_dataset::LONGCTX_WINDOWS,
+        "longctx-v1 reference must contain exactly 32 windows");
+    ensure!(run.schema == "cuteafd.fidelity.run/2", "unknown run schema");
+    ensure!(run.tier == "full", "longctx-v1 requires tier=full");
+    ScoringPolicy::for_family_strict(run.family.as_deref())?;
+    ensure!(run.set_sha256 == reference.set_sha256, "run set_sha256 differs from sealed longctx-v1 reference");
+    ensure!(run.reference_sha256 == expected_manifest_sha256,
+        "run reference_sha256 differs from expected longctx-v1 manifest hash");
+    ensure!(run.kl_kind == "reference-top1024-plus-tail",
+        "longctx-v1 requires kl_kind=reference-top1024-plus-tail");
+    ensure!(run.tripwire_expect.is_some(), "longctx-v1 run missing explicit tripwire_expect");
+    let dataset = run.dataset.as_ref().context("longctx-v1 run missing dataset metadata")?;
+    ensure!(dataset["profile"] == crate::fidelity_dataset::LONGCTX_PROFILE
+        && dataset["qualification"] == "reference"
+        && dataset["scope_tokens"] == serde_json::json!([
+            crate::fidelity_dataset::LONGCTX_MIN_SCORE_FROM,
+            crate::fidelity_dataset::LONGCTX_MAX_TOKENS
+        ])
+        && dataset["repository"].as_str().is_some_and(|s| !s.is_empty())
+        && dataset["config"].as_str().is_some_and(|s| !s.is_empty())
+        && dataset["revision"].as_str().is_some_and(|r| r.len() == 40 && r.bytes().all(|c| c.is_ascii_hexdigit()))
+        && dataset["root_checkpoint"]["id"].as_str().is_some_and(|s| !s.is_empty()),
+        "incomplete or mismatched longctx-v1 official dataset metadata");
+    let is_constructed = dataset.get("non_quality_constructed_fixture") == Some(&serde_json::json!(true));
+    if dataset.get("non_quality_constructed_fixture").is_some() {
+        ensure!(is_constructed, "non_quality_constructed_fixture must be literal true when present");
+        ensure!(allow_constructed_fixture,
+            "non_quality_constructed_fixture run is refused in real longctx-v1 qualification");
+    }
+    if !allow_constructed_fixture {
+        ensure!(dataset.get("publication_status").and_then(serde_json::Value::as_str) != Some("CONSTRUCTED_MOCK_ONLY"),
+            "CONSTRUCTED_MOCK_ONLY dataset is refused in real longctx-v1 qualification");
+    }
+
+    let expected_total = crate::fidelity_dataset::LONGCTX_WINDOWS * crate::fidelity_dataset::LONGCTX_SCORED_ROWS;
+    ensure!(run.score.missing == 0 && run.score.non_finite == 0, "longctx-v1 run has missing or non-finite rows");
+    ensure!(run.score.positions == expected_total && run.score.records.len() == expected_total,
+        "longctx-v1 run must contain exactly {expected_total} scored rows (got {})", run.score.records.len());
+
+    // Build exact sealed (window, position) -> (block, bucket, reference_argmax) map from reference.
+    let mut expected: BTreeMap<(String, usize), (&str, &str, u32)> = BTreeMap::new();
+    for w in &reference.windows {
+        ensure!(w.positions.len() == crate::fidelity_dataset::LONGCTX_SCORED_ROWS,
+            "sealed longctx-v1 window {} does not have 512 positions", w.id);
+        ensure!(matches!(w.block.as_str(), "A" | "B"), "sealed longctx-v1 window {} has invalid block {}", w.id, w.block);
+        for (i, p) in w.positions.iter().enumerate() {
+            ensure!(p.pos == w.score_from + i && w.roles[p.pos] == "gen",
+                "sealed longctx-v1 window {} positions not 512 contiguous gen rows", w.id);
+            let ref_argmax = p.top.first().context("empty top-k")?.id;
+            expected.insert((w.id.clone(), p.pos), (w.block.as_str(), w.bucket.as_str(), ref_argmax));
+        }
+    }
+    ensure!(expected.len() == expected_total, "sealed longctx-v1 expected row count mismatch");
+
+    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+    for rec in &run.score.records {
+        ensure!(rec.finite && rec.kl.is_finite() && rec.nll.is_finite() && rec.nll >= 0.0 && rec.ref_nll.is_finite(),
+            "longctx-v1 row {}:{} has non-finite or negative NLL", rec.window, rec.position);
+        ensure!(rec.role == "gen", "longctx-v1 forbids non-gen row at {}:{} (role={})", rec.window, rec.position, rec.role);
+        ensure!(matches!(rec.block.as_str(), "A" | "B"),
+            "longctx-v1 forbids block {:?} at {}:{}", rec.block, rec.window, rec.position);
+        let key = (rec.window.clone(), rec.position);
+        ensure!(seen.insert(key.clone()), "duplicate longctx-v1 row at {}:{}", rec.window, rec.position);
+        let &(exp_block, exp_bucket, exp_argmax) = expected.get(&key)
+            .with_context(|| format!("unexpected or shifted longctx-v1 position {}:{} not in sealed panel", rec.window, rec.position))?;
+        ensure!(rec.block == exp_block && rec.bucket == exp_bucket && rec.reference_argmax == exp_argmax,
+            "longctx-v1 row {}:{} metadata differs from sealed dataset (block/bucket/reference_argmax)", rec.window, rec.position);
+    }
+    ensure!(seen.len() == expected.len(), "longctx-v1 run is missing sealed rows");
+    Ok(())
+}
+
+/// Real production full-profile `longctx-v1` comparison (ALWAYS refuses `non_quality_constructed_fixture: true`).
+pub fn compare_full_longctx_v1(
+    a_decode: &Run,
+    b_decode: &Run,
+    a_prefill: &Run,
+    b_prefill: &Run,
+    reference: &crate::reference::Reference,
+    expected_manifest_sha256: &str,
+    bootstrap: usize,
+    seed: u64,
+    pairing: Pairing,
+) -> Result<FullComparison> {
+    compare_full_longctx_v1_inner(
+        a_decode, b_decode, a_prefill, b_prefill, reference, expected_manifest_sha256, bootstrap, seed, pairing, false,
+    )
+}
+
+/// Explicit mock-test-only full-profile `longctx-v1` comparison for `non_quality_constructed_fixture: true`.
+pub fn compare_full_longctx_v1_constructed_for_mock_test(
+    a_decode: &Run,
+    b_decode: &Run,
+    a_prefill: &Run,
+    b_prefill: &Run,
+    reference: &crate::reference::Reference,
+    expected_manifest_sha256: &str,
+    bootstrap: usize,
+    seed: u64,
+    pairing: Pairing,
+) -> Result<FullComparison> {
+    for run in [a_decode, b_decode, a_prefill, b_prefill] {
+        ensure!(run.dataset.as_ref().is_some_and(|d| d.get("non_quality_constructed_fixture") == Some(&serde_json::json!(true))),
+            "mock-test comparison requires non_quality_constructed_fixture=true on every arm");
+    }
+    compare_full_longctx_v1_inner(
+        a_decode, b_decode, a_prefill, b_prefill, reference, expected_manifest_sha256, bootstrap, seed, pairing, true,
+    )
+}
+
+fn compare_full_longctx_v1_inner(
+    a_decode: &Run,
+    b_decode: &Run,
+    a_prefill: &Run,
+    b_prefill: &Run,
+    reference: &crate::reference::Reference,
+    expected_manifest_sha256: &str,
+    bootstrap: usize,
+    seed: u64,
+    pairing: Pairing,
+    allow_constructed_fixture: bool,
+) -> Result<FullComparison> {
+    for run in [a_decode, b_decode, a_prefill, b_prefill] {
+        verify_longctx_v1_run_coverage(run, reference, expected_manifest_sha256, allow_constructed_fixture)?;
+    }
+    verify_prescoring_parity(&PreScoringArm::from_run(a_decode), &PreScoringArm::from_run(b_decode), pairing)?;
+    verify_prescoring_parity(&PreScoringArm::from_run(a_prefill), &PreScoringArm::from_run(b_prefill), pairing)?;
+    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, allow_constructed_fixture)
+}
+
 /// [`compare`] under an explicit pairing. Statistics and bars are the same for both.
 pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootstrap: usize, seed: u64,
     pairing: Pairing) -> Result<Comparison> {
+    compare_paired_inner(a, b, top1_margin, kl_margin, bootstrap, seed, pairing, false)
+}
+
+fn compare_paired_inner(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootstrap: usize, seed: u64,
+    pairing: Pairing, allow_constructed_fixture: bool) -> Result<Comparison> {
     ensure!(top1_margin.is_finite() && top1_margin > 0.0 && kl_margin.is_finite() && kl_margin > 0.0,
         "margins must be positive and finite");
     ensure!(bootstrap >= 100, "at least 100 bootstrap replicates required");
@@ -618,6 +907,21 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
     // a reference-only set's uncalibrated estimator error cancels in the paired difference.
     let code_change = matches!(pairing, Pairing::CodeChange);
     for run in [a, b] {
+        if let Some(dataset) = &run.dataset {
+            if dataset.get("non_quality_constructed_fixture").is_some() {
+                ensure!(allow_constructed_fixture
+                    && dataset.get("non_quality_constructed_fixture") == Some(&serde_json::json!(true)),
+                    "non_quality_constructed_fixture is refused in real paired comparison");
+            }
+            if !allow_constructed_fixture {
+                ensure!(dataset.get("publication_status").and_then(serde_json::Value::as_str) != Some("CONSTRUCTED_MOCK_ONLY"),
+                    "CONSTRUCTED_MOCK_ONLY dataset is refused in real paired comparison");
+            }
+            if dataset.get("profile").and_then(serde_json::Value::as_str) == Some(crate::fidelity_dataset::LONGCTX_PROFILE) {
+                ensure!(run.tier == "full", "longctx-v1 paired comparison requires tier=full");
+                ScoringPolicy::for_family_strict(run.family.as_deref())?;
+            }
+        }
         ensure!(code_change || (run.kl_kind != "reference-only-top1024-plus-tail"
             && !run.dataset.as_ref().is_some_and(|d| d["qualification"] == "reference-only qualified")),
             "reference-only qualified datasets lack paired engine calibration");

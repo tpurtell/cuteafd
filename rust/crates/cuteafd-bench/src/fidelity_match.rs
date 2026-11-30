@@ -43,6 +43,11 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "XiaomiMiMo/MiMo-V2.6-Pro-MOPD", siblings: &["XiaomiMiMo/MiMo-V2.6-Pro-MOPD"], revision: dataset::MIMO_PRO_REVISION, config: dataset::MIMO_PRO_CONFIG },
 ];
 
+/// Dedicated opt-in registry for `longctx-v1` (16K-32K only) sealed publications.
+/// Never auto-selected by ordinary 0-16K matching (`PUBLICATIONS` / `resolve_in`);
+/// remains empty until real long-context references are separately approved and published.
+pub const LONGCTX_PUBLICATIONS: &[Publication] = &[];
+
 /// Official precision identities can exist before their datasets are published
 /// (unpublished roots deliberately have no PUBLICATIONS row).
 /// An instruct root's pretraining ancestry is not a precision upgrade.
@@ -68,6 +73,97 @@ pub fn official_root(model: &str) -> Option<&'static str> {
 
 pub fn official(model: &str) -> Option<&'static Publication> {
     PUBLICATIONS.iter().find(|p| p.siblings.contains(&model))
+}
+
+pub fn official_longctx(model: &str) -> Option<&'static Publication> {
+    LONGCTX_PUBLICATIONS.iter().find(|p| p.siblings.contains(&model))
+}
+
+pub fn resolve_longctx(model: &str, snapshot: Option<&Path>) -> Result<Resolution> {
+    resolve_longctx_in(model, snapshot, &hub())
+}
+
+/// Opt-in `longctx-v1` resolution applying the exact same published-root ancestry check
+/// as `resolve_in`, restricted strictly to `LONGCTX_PUBLICATIONS`.
+pub fn resolve_longctx_in(model: &str, snapshot: Option<&Path>, hub: &Path) -> Result<Resolution> {
+    resolve_longctx_in_with(model, snapshot, hub, LONGCTX_PUBLICATIONS)
+}
+
+pub fn resolve_longctx_in_with(
+    model: &str,
+    snapshot: Option<&Path>,
+    hub: &Path,
+    publications: &[Publication],
+) -> Result<Resolution> {
+    let find_pub = |id: &str| publications.iter().find(|p| p.siblings.contains(&id));
+    let local = served_snapshot(hub, model, snapshot);
+    if let Some(path) = &local {
+        ensure!(path.is_dir(), "base_model unknown for {model}: served snapshot {} is not available locally", path.display());
+        check_kind(path)?;
+    }
+    let card_opt = local.as_deref().map(card).transpose()?.flatten();
+    if official_root(model) == Some(model) {
+        let publication = find_pub(model)
+            .with_context(|| format!("no published longctx-v1 fidelity dataset for official root {model}"))?;
+        return Ok(Resolution::new("name", publication, vec![vec![model.into()]]));
+    }
+    if let Some(root) = official_root(model) {
+        ensure!(find_pub(root).is_some(), "no published longctx-v1 fidelity dataset for official root {root}");
+    }
+    if card_opt.as_ref().is_some_and(|c| c.base_model.is_some() || c.base_model_relation.is_some()) {
+        let (p, chains) = walk_in_publications(model, local.as_deref(), hub, 0, &mut BTreeSet::new(), publications)?;
+        return Ok(Resolution::new("base_model", p, chains));
+    }
+    let publication = find_pub(model)
+        .with_context(|| format!("no verified published longctx-v1 fidelity config for {model}; missing base_model card"))?;
+    let chain = if model == publication.root { vec![model.into()] } else { vec![model.into(), publication.root.into()] };
+    Ok(Resolution::new("name", publication, vec![chain]))
+}
+
+fn walk_in_publications<'a>(
+    model: &str,
+    snapshot: Option<&Path>,
+    hub: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<String>,
+    publications: &'a [Publication],
+) -> Result<(&'a Publication, Vec<Vec<String>>)> {
+    let find_pub = |id: &str| publications.iter().find(|p| p.siblings.contains(&id));
+    ensure!(depth <= 4, "base_model depth cap of 4 exceeded at {model}");
+    ensure!(visited.insert(model.into()), "base_model cycle at {model}");
+    let local = served_snapshot(hub, model, snapshot);
+    let card_opt = if let Some(path) = &local { check_kind(path)?; card(path)? } else { None };
+    if let Some(relation) = card_opt.as_ref().and_then(|c| c.base_model_relation.as_deref()) {
+        ensure!(!matches!(relation, "adapter" | "finetune"), "{relation} relation for {model}");
+        ensure!(matches!(relation, "quantized" | "merge"), "unsupported base_model relation {relation} for {model}");
+    }
+    if let Some(root) = official_root(model) {
+        if find_pub(root).is_none() {
+            bail!("no published longctx-v1 fidelity dataset for official root {root}");
+        }
+    }
+    if let Some(p) = find_pub(model).filter(|p| model == p.root || card_opt.as_ref().is_none_or(|c| c.base_model.is_none())) {
+        visited.remove(model);
+        let mut chain = vec![model.into()];
+        if model != p.root { chain.push(p.root.into()); }
+        return Ok((p, vec![chain]));
+    }
+    let Some(parents) = card_opt.and_then(|c| c.base_model) else {
+        bail!("base_model {model} has no pinned longctx-v1 publication or local parent card");
+    };
+    let parents = match parents { Parents::One(p) => vec![p], Parents::Many(p) => p };
+    ensure!(!parents.is_empty(), "empty base_model list for {model}");
+    let mut publication: Option<&Publication> = None;
+    let mut chains = Vec::new();
+    for parent in parents {
+        ensure!(repo_parts(&parent).is_some(), "invalid base_model repo id {parent}");
+        let (p, ancestry) = walk_in_publications(&parent, None, hub, depth + 1, visited, publications)?;
+        ensure!(publication.is_none_or(|previous| previous.root == p.root), "disagreeing base_model parents for {model}");
+        publication = Some(p);
+        for mut chain in ancestry { chain.insert(0, model.into()); chains.push(chain); }
+    }
+    visited.remove(model);
+    Ok((publication.unwrap(), chains))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

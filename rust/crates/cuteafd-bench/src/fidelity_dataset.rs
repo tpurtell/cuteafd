@@ -6,6 +6,24 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
 pub const REPOSITORY: &str = "wrldsuksgo2mars/cuteafd-fidelity";
+pub const LONGCTX_PROFILE: &str = "longctx-v1";
+pub const LONGCTX_DATASET_SCHEMA: &str = "cuteafd.fidelity.dataset/2";
+pub const LONGCTX_QUALIFICATION_SCHEMA: &str = "cuteafd.fidelity.qualification/2";
+pub const LONGCTX_PREFIX_SCHEMA: &str = "cuteafd.fidelity.prefix/2";
+pub const LONGCTX_WINDOWS: usize = 32;
+pub const LONGCTX_CELL_WINDOWS: usize = 8;
+pub const LONGCTX_SCORED_ROWS: usize = 512;
+pub const LONGCTX_MIN_SCORE_FROM: usize = 16_384;
+pub const LONGCTX_BAND_SPLIT: usize = 24_576;
+pub const LONGCTX_MAX_SCORE_FROM: usize = 32_256;
+pub const LONGCTX_MAX_TOKENS: usize = 32_768;
+pub const LONGCTX_PROOF_SHIFT: usize = 64;
+pub const LONGCTX_BAND1_PROOF_MIN_CANONICAL_SCORE_FROM: usize = 16_448;
+pub const LONGCTX_BAND2_PROOF_MIN_CANONICAL_SCORE_FROM: usize = 24_640;
+pub const LONGCTX_UPPER_EDGE_SCORE_FROM: usize = 30_720;
+pub const LONGCTX_UPPER_EDGE_PER_DOMAIN: usize = 2;
+pub const LONGCTX_CEILING_MIN_SCORE_FROM: usize = 32_000;
+pub const LONGCTX_MIN_VOCAB: usize = 1_025;
 pub const REVISION: &str = "01a0948a62a478a0a9355dd5b57fe4a49bc6cca0";
 pub const CONFIG: &str = "deepseek_v41-v2_20261005";
 pub const FLASH_REVISION: &str = "a8af5c3fecfa31bfbf4d0558362d9ab79451842f";
@@ -79,6 +97,7 @@ pub const QUICK_WINDOWS: [&str; 8] = ["legacy", "a00", "a04", "a08", "a20", "c00
 
 pub fn quick_windows(reference: &Reference) -> Result<Vec<Window>> {
     reference.validate()?;
+    ensure!(!reference.is_longctx_v1(), "longctx-v1 datasets support full tier only; quick subset is refused");
     let selected: Vec<_> = reference.windows.iter().filter(|w| QUICK_WINDOWS.contains(&w.id.as_str())).cloned().collect();
     ensure!(selected.len() == 8, "dataset lacks the sealed 8-window quick subset v1");
     ensure!(selected.iter().all(|w| w.positions.len() == 512), "quick subset row coverage differs");
@@ -196,6 +215,7 @@ pub fn prefill_admitted(settings: &[crate::report::Setting]) -> bool {
 pub fn standard_windows(reference: &Reference, path: &str, admitted: bool) -> Result<Vec<Window>> {
     use std::collections::BTreeMap;
     reference.validate()?;
+    ensure!(!reference.is_longctx_v1(), "longctx-v1 datasets support full tier only; standard-v2 subset is refused");
     standard_layout(reference)?;
     ensure!(reference.windows.iter().all(|w| w.positions.len() == 512), "dataset differs from 512-row standard windows");
     let halves: Vec<Vec<&Window>> = ["decode", "prefill"].iter().map(|half| {
@@ -373,9 +393,51 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
     }
 }
 
+fn sha256_hex(v: &Value, len: usize) -> bool {
+    v.as_str().is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn sha256_str(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn canonical_tokens_sha256(tokens: &[u32]) -> Result<String> {
+    Ok(digest(&serde_json::to_vec(tokens)?))
+}
+
+fn dataset_identity_json(repo: &str, commit: &str, config: &str, label: &str, manifest: &Value) -> Value {
+    let mut dataset = json!({
+        "repository": repo,
+        "revision": commit,
+        "config": config,
+        "qualification": label,
+        "root_checkpoint": manifest["root_checkpoint"],
+        "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
+    });
+    if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
+        dataset["profile"] = manifest["profile"].clone();
+        dataset["scope_tokens"] = manifest["scope_tokens"].clone();
+        if manifest.get("non_quality_constructed_fixture") == Some(&json!(true)) {
+            dataset["non_quality_constructed_fixture"] = json!(true);
+        }
+    }
+    dataset
+}
+
 /// Offline-only loader for an already-cached sealed dataset publication.
 /// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
 pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+    load_cached_with_pin(cache, repo, commit, config, None)
+}
+
+/// Offline-only loader accepting an explicit separately-trusted manifest SHA-256 (required for unpinned `longctx-v1` sets).
+pub fn load_cached_with_pin(
+    cache: &Path,
+    repo: &str,
+    commit: &str,
+    config: &str,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<Option<(Reference, String, Value)>> {
     ensure_valid_publication(repo, commit, config)?;
     ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
     let parts: Vec<_> = repo.split('/').collect();
@@ -386,13 +448,25 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
         return Ok(None);
     }
     let bytes = std::fs::read(&manifest_path)?;
-    if let Some(expected) = pinned_manifest_sha256(repo, commit, config) {
-        ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
+    let actual_sha = digest(&bytes);
+    let compiled_pin = pinned_manifest_sha256(repo, commit, config);
+    if let Some(expected) = compiled_pin {
+        ensure!(actual_sha == expected, "pinned manifest checksum differs");
+    }
+    if let Some(explicit) = expected_manifest_sha256 {
+        ensure!(sha256_str(explicit, 64), "invalid explicit manifest sha256");
+        ensure!(actual_sha == explicit, "explicit trusted manifest checksum differs");
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
     ensure!(manifest["config"] == config, "dataset config identity differs");
+    if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
+        ensure!(compiled_pin.is_some() || expected_manifest_sha256.is_some(),
+            "longctx-v1 requires a compiled pin or explicit --dataset-manifest-sha256; refusing self-trust");
+    }
     if repo == REPOSITORY {
-        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
+        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter()
+            .chain(crate::fidelity_match::LONGCTX_PUBLICATIONS.iter())
+            .find(|p| p.revision == commit && p.config == config) {
             ensure!(manifest["root_checkpoint"]["id"] == p.root,
                 "pinned publication logit root differs from highest official root {}", p.root);
         }
@@ -400,20 +474,27 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
     let reference = load(&base, &manifest)?;
     let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
         manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let label = qualification_label(&qualification, &manifest)?;
-    let dataset = json!({
-        "repository": repo,
-        "revision": commit,
-        "config": config,
-        "qualification": label,
-        "root_checkpoint": manifest["root_checkpoint"],
-        "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
-    });
-    Ok(Some((reference, digest(&bytes), dataset)))
+    let label = if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
+        "reference"
+    } else {
+        qualification_label(&qualification, &manifest)?
+    };
+    Ok(Some((reference, actual_sha, dataset_identity_json(repo, commit, config, label, &manifest))))
 }
 
 pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, config: &str)
     -> Result<(Reference, String, Value)> {
+    download_with_pin(agent, cache, repo, commit, config, None)
+}
+
+pub fn download_with_pin(
+    agent: &ureq::Agent,
+    cache: &Path,
+    repo: &str,
+    commit: &str,
+    config: &str,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<(Reference, String, Value)> {
     ensure_valid_publication(repo, commit, config)?;
     ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
     let parts: Vec<_> = repo.split('/').collect();
@@ -427,13 +508,25 @@ pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, con
     let path = matches[0]["path"].as_str().context("config path")?;
     ensure!(path == format!("{config}/manifest.json"), "unexpected config manifest path");
     let bytes = fetch(agent, &root, repo, commit, path, Some(matches[0]["sha256"].as_str().context("manifest checksum")?))?;
-    if let Some(expected) = pinned_manifest_sha256(repo, commit, config) {
-        ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
+    let actual_sha = digest(&bytes);
+    let compiled_pin = pinned_manifest_sha256(repo, commit, config);
+    if let Some(expected) = compiled_pin {
+        ensure!(actual_sha == expected, "pinned manifest checksum differs");
+    }
+    if let Some(explicit) = expected_manifest_sha256 {
+        ensure!(sha256_str(explicit, 64), "invalid explicit manifest sha256");
+        ensure!(actual_sha == explicit, "explicit trusted manifest checksum differs");
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
     ensure!(manifest["config"] == config, "dataset config identity differs");
+    if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
+        ensure!(compiled_pin.is_some() || expected_manifest_sha256.is_some(),
+            "longctx-v1 requires a compiled pin or explicit --dataset-manifest-sha256; refusing self-trust");
+    }
     if repo == REPOSITORY {
-        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
+        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter()
+            .chain(crate::fidelity_match::LONGCTX_PUBLICATIONS.iter())
+            .find(|p| p.revision == commit && p.config == config) {
             ensure!(manifest["root_checkpoint"]["id"] == p.root,
                 "pinned publication logit root differs from highest official root {}", p.root);
         }
@@ -450,10 +543,12 @@ pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, con
     let reference = load(&base, &manifest)?;
     let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
         manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let label = qualification_label(&qualification, &manifest)?;
-    Ok((reference, digest(&bytes), json!({"repository":repo,"revision":commit,"config":config,
-        "qualification":label,"root_checkpoint":manifest["root_checkpoint"],
-        "text_checkpoint":manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"])})))
+    let label = if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
+        "reference"
+    } else {
+        qualification_label(&qualification, &manifest)?
+    };
+    Ok((reference, actual_sha, dataset_identity_json(repo, commit, config, label, &manifest)))
 }
 
 fn tensor<'a>(bytes: &'a [u8], name: &str, dtype: &str, shape: &[usize]) -> Result<&'a [u8]> {
@@ -481,22 +576,59 @@ fn floats(bytes: &[u8]) -> Vec<f64> {
 }
 
 pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
-    ensure!(manifest["schema"] == "cuteafd.fidelity.dataset/1" && manifest["top_k"] == 1024
-        && manifest["kind"] == "reference-top1024-plus-tail", "unsupported dataset format");
+    load_inner(root, manifest, false)
+}
+
+/// Explicit mock-test-only loader for `non_quality_constructed_fixture: true` `longctx-v1` datasets.
+/// Real loaders (`load`, `load_cached`, `download`) always refuse constructed fixtures fail-closed.
+pub fn load_constructed_fixture_for_mock_test(root: &Path, manifest: &Value) -> Result<Reference> {
+    ensure!(manifest["schema"] == LONGCTX_DATASET_SCHEMA
+        && manifest.get("non_quality_constructed_fixture").and_then(Value::as_bool) == Some(true)
+        && manifest.get("publication_status").and_then(Value::as_str) == Some("CONSTRUCTED_MOCK_ONLY"),
+        "mock-test loader requires a schema/2 longctx-v1 manifest with non_quality_constructed_fixture=true and publication_status=CONSTRUCTED_MOCK_ONLY");
+    load_inner(root, manifest, true)
+}
+
+fn load_inner(root: &Path, manifest: &Value, allow_constructed_fixture: bool) -> Result<Reference> {
+    let schema = manifest["schema"].as_str().unwrap_or("");
+    let is_longctx = match schema {
+        "cuteafd.fidelity.dataset/1" => {
+            ensure!(manifest.get("profile").is_none(), "schema/1 dataset must not carry a profile override");
+            ensure!(manifest.get("non_quality_constructed_fixture").is_none(),
+                "non_quality_constructed_fixture is refused on schema/1 datasets");
+            false
+        }
+        LONGCTX_DATASET_SCHEMA => true,
+        _ => anyhow::bail!("unsupported dataset format"),
+    };
+    ensure!(manifest["top_k"] == 1024 && manifest["kind"] == "reference-top1024-plus-tail",
+        "unsupported dataset format");
     let panel: Value = serde_json::from_slice(&checked(root, "windows.json", manifest["windows_sha256"].as_str().context("windows hash")?)?)?;
     let qualification: Value = serde_json::from_slice(&checked(root, "qualification.json", manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"]
-        && qualification["qualifies"] == true, "unqualified or mismatched dataset set");
-    qualification_label(&qualification, manifest)?;
-    if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
-        ensure!(panel["checkpoint"] == manifest["checkpoint"]
-            && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
-            "reference-only panel identity differs");
+    ensure!(panel["set_sha256"] == manifest["set_sha256"] && qualification["set_sha256"] == manifest["set_sha256"],
+        "mismatched dataset set");
+    if is_longctx {
+        validate_longctx_dataset(manifest, &panel, &qualification, allow_constructed_fixture)?;
+    } else {
+        ensure!(qualification["qualifies"] == true, "unqualified or mismatched dataset set");
+        qualification_label(&qualification, manifest)?;
+        if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
+            ensure!(panel["checkpoint"] == manifest["checkpoint"]
+                && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
+                "reference-only panel identity differs");
+        }
     }
-    let mut reference: Reference = serde_json::from_value(json!({"name":manifest["config"],
-        "models":[manifest["checkpoint"]],"vocab":manifest["vocab"],"expect":manifest["expect"],
-        "schema":"cuteafd.fidelity.reference/2","checkpoint":manifest["checkpoint"],
-        "set_sha256":manifest["set_sha256"],"quick_windows":panel["quick_windows"]}))?;
+    let mut reference: Reference = serde_json::from_value(json!({
+        "name": manifest["config"],
+        "models": [manifest["checkpoint"]],
+        "vocab": manifest["vocab"],
+        "expect": manifest["expect"],
+        "schema": "cuteafd.fidelity.reference/2",
+        "profile": if is_longctx { json!(LONGCTX_PROFILE) } else { Value::Null },
+        "checkpoint": manifest["checkpoint"],
+        "set_sha256": manifest["set_sha256"],
+        "quick_windows": panel["quick_windows"],
+    }))?;
     let files = manifest["files"].as_array().context("tensor files")?;
     let windows = panel["windows"].as_array().context("panel windows")?;
     ensure!(files.len() == windows.len(), "dataset window coverage differs");
@@ -523,6 +655,10 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
             let pos = positions[i] as usize;
             ensure!(pos == window.score_from + i && next[i] == window.tokens[pos]
                 && roles[i] <= 1 && (roles[i] == 1) == (window.roles[pos] == "gen"), "tensor token/position/role differs");
+            if is_longctx {
+                ensure!(roles[i] == 1 && window.roles[pos] == "gen",
+                    "longctx-v1 scored tensor row must have role == gen");
+            }
             let mut mass = lps[i*1024..(i+1)*1024].to_vec(); mass.push(tails[i]);
             crate::fidelity_rows::normalize(&mut mass)?;
             let top = ids[i*1024..(i+1)*1024].iter().zip(&mass).map(|(&id,&lp)| Top {id,lp}).collect();
@@ -531,11 +667,287 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
         reference.windows.push(window);
     }
     reference.validate()?;
-    if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
+    if !is_longctx && matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         // Coverage is exactly the set's own block counts under the sealed split rule.
         standard_layout(&reference)?;
     }
     Ok(reference)
+}
+
+fn longctx_band_for_score_from(score_from: usize) -> Result<&'static str> {
+    if (LONGCTX_MIN_SCORE_FROM..LONGCTX_BAND_SPLIT).contains(&score_from) {
+        Ok("16-24K")
+    } else if (LONGCTX_BAND_SPLIT..=LONGCTX_MAX_SCORE_FROM).contains(&score_from) {
+        Ok("24-32K")
+    } else {
+        anyhow::bail!("longctx-v1 score_from {score_from} outside 16384..=32256")
+    }
+}
+
+fn longctx_domain_for_block(block: &str) -> Result<&'static str> {
+    match block {
+        "A" => Ok("long_reasoning_retrieval"),
+        "B" => Ok("long_code"),
+        _ => anyhow::bail!("longctx-v1 forbids block {block:?}; only blocks A and B are permitted"),
+    }
+}
+
+fn validate_longctx_dataset(
+    manifest: &Value,
+    panel: &Value,
+    qualification: &Value,
+    allow_constructed_fixture: bool,
+) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    ensure!(manifest["profile"] == LONGCTX_PROFILE, "schema/2 dataset requires profile=longctx-v1");
+    ensure!(manifest["scope_tokens"] == json!([LONGCTX_MIN_SCORE_FROM, LONGCTX_MAX_TOKENS]),
+        "longctx-v1 manifest must declare scope_tokens=[16384, 32768]");
+    let vocab = manifest["vocab"].as_u64().context("manifest vocab")? as usize;
+    ensure!(vocab >= LONGCTX_MIN_VOCAB, "longctx-v1 requires vocab > 1024");
+    ensure!(panel["family"] == manifest["family"]
+        && panel["checkpoint"] == manifest["checkpoint"]
+        && manifest["checkpoint"] == manifest["root_checkpoint"]["id"],
+        "longctx-v1 panel family/checkpoint identity differs from manifest/root_checkpoint");
+    // Fail-closed: strict family policy must recognize the declared family.
+    crate::fidelity::ScoringPolicy::for_family_strict(manifest["family"].as_str())?;
+
+    // Constructed-fixture stamp must be absent (real) or literal true across all 4 objects (mock opt-in only).
+    let proof = &qualification["prefix_qualification"];
+    let flags = [
+        manifest.get("non_quality_constructed_fixture"),
+        panel.get("non_quality_constructed_fixture"),
+        qualification.get("non_quality_constructed_fixture"),
+        proof.get("non_quality_constructed_fixture"),
+    ];
+    for flag in flags.iter().flatten() {
+        ensure!(flag.as_bool() == Some(true), "non_quality_constructed_fixture must be literal true when present");
+    }
+    let any_constructed = flags.iter().any(|f| f.is_some());
+    if any_constructed {
+        ensure!(allow_constructed_fixture,
+            "non_quality_constructed_fixture is refused in real dataset loading and qualification paths");
+        ensure!(flags.iter().all(|f| f.and_then(Value::as_bool) == Some(true)),
+            "constructed fixture requires non_quality_constructed_fixture=true across manifest, windows, qualification and prefix/2");
+        ensure!(qualification.get("qualifies").and_then(Value::as_bool) == Some(false)
+            && manifest.get("publication_status").and_then(Value::as_str) == Some("CONSTRUCTED_MOCK_ONLY"),
+            "constructed fixture must declare qualifies=false and publication_status=CONSTRUCTED_MOCK_ONLY");
+    } else {
+        ensure!(qualification.get("qualifies").and_then(Value::as_bool) == Some(true)
+            && manifest.get("publication_status").and_then(Value::as_str) == Some("REFERENCE"),
+            "real longctx-v1 dataset requires qualifies=true and publication_status=REFERENCE");
+    }
+
+    // Explicit POLICY_EXPECT tripwires mandatory (never allow silent None -> 0.98/0.99 fallback).
+    let expect: crate::reference::Expect = serde_json::from_value(manifest["expect"].clone())
+        .context("invalid longctx-v1 manifest expect")?;
+    let tw = expect.tripwires.as_ref().context("longctx-v1 manifest requires explicit expect.tripwires")?;
+    ensure!([expect.top1_min, expect.kl_max, tw.confident_top1_min, tw.top3_min].iter().all(|x| x.is_finite())
+        && (0.0..=1.0).contains(&tw.confident_top1_min) && (0.0..=1.0).contains(&tw.top3_min)
+        && tw.confident_drop_margin == 0.01 && tw.top3_drop_margin == 0.005,
+        "invalid longctx-v1 POLICY_EXPECT tripwire bounds");
+
+    // Validate windows.json longctx-v1 panel geometry (W=32, 8 per cell, 100% gen, 0 block C, distinct prompts).
+    ensure!(panel["schema"] == "cuteafd.fidelity.set/1" && panel["profile"] == LONGCTX_PROFILE,
+        "longctx-v1 windows.json schema or profile mismatch");
+    ensure!(panel["quick_windows"] == json!([]), "longctx-v1 windows.json must have empty quick_windows");
+    let windows = panel["windows"].as_array().context("longctx-v1 windows")?;
+    ensure!(windows.len() == LONGCTX_WINDOWS, "longctx-v1 requires exactly {LONGCTX_WINDOWS} windows");
+    let files = manifest["files"].as_array().context("longctx-v1 manifest files")?;
+    ensure!(files.len() == LONGCTX_WINDOWS, "longctx-v1 manifest must contain exactly {LONGCTX_WINDOWS} tensor files");
+
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_prompt_ids = BTreeSet::new();
+    let mut seen_prompt_hashes = BTreeSet::new();
+    let mut seen_window_hashes = BTreeSet::new();
+    let mut cell_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut upper_edge_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut has_ceiling_window = false;
+    let mut parsed_windows: BTreeMap<String, (Vec<u32>, usize, &'static str)> = BTreeMap::new();
+
+    for w in windows {
+        let id = w["id"].as_str().context("window id")?;
+        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'),
+            "unsafe longctx-v1 window id: {id}");
+        ensure!(seen_ids.insert(id.to_owned()), "duplicate longctx-v1 window id: {id}");
+        ensure!(w.get("media").is_none_or(|m| m.as_array().is_some_and(Vec::is_empty)),
+            "longctx-v1 is text-only and forbids media spans");
+        let block = w["block"].as_str().context("window block")?;
+        let domain = longctx_domain_for_block(block)?;
+        ensure!(w["domain"].as_str() == Some(domain), "longctx-v1 window {id} domain mismatches block {block}");
+        let start = w["score_from"].as_u64().context("window score_from")? as usize;
+        let band = longctx_band_for_score_from(start)?;
+        ensure!(w["bucket"].as_str() == Some(band) && w["length_band"].as_str() == Some(band),
+            "longctx-v1 window {id} bucket/length_band mismatch");
+        if let Some(prompt_len) = w.get("prompt_len") {
+            ensure!(prompt_len.as_u64() == Some(start as u64), "longctx-v1 window {id} prompt_len != score_from");
+        }
+        let tokens: Vec<u32> = serde_json::from_value(w["tokens"].clone()).context("window tokens")?;
+        ensure!(tokens.len() == start + LONGCTX_SCORED_ROWS && tokens.len() <= LONGCTX_MAX_TOKENS,
+            "longctx-v1 window {id} violates len(tokens) == score_from + 512 <= 32768");
+        ensure!(tokens.iter().all(|&t| (t as usize) < vocab), "longctx-v1 token outside vocabulary");
+        let roles = w["roles"].as_array().context("window roles")?;
+        ensure!(roles.len() == tokens.len(), "longctx-v1 window {id} roles length mismatch");
+        ensure!(roles[..start].iter().all(|r| r.as_str() == Some("ctx")),
+            "longctx-v1 window {id} prompt roles must all be ctx");
+        ensure!(roles[start..].iter().all(|r| r.as_str() == Some("gen")),
+            "longctx-v1 window {id} requires 100% role == gen across all 512 scored rows");
+        let prompt_id = w["source_prompt_id"].as_str().filter(|s| !s.trim().is_empty())
+            .with_context(|| format!("longctx-v1 window {id} missing source_prompt_id"))?;
+        ensure!(seen_prompt_ids.insert(prompt_id.to_owned()), "duplicate longctx-v1 source_prompt_id: {prompt_id}");
+        let prompt_sha = canonical_tokens_sha256(&tokens[..start])?;
+        if let Some(recorded) = w.get("source_prompt_sha256").and_then(Value::as_str) {
+            ensure!(recorded == prompt_sha, "longctx-v1 window {id} source_prompt_sha256 mismatch");
+        }
+        ensure!(seen_prompt_hashes.insert(prompt_sha), "duplicate longctx-v1 prompt token sequence");
+        let win_sha = canonical_tokens_sha256(&tokens)?;
+        ensure!(seen_window_hashes.insert(win_sha), "duplicate longctx-v1 window token sequence");
+        *cell_counts.entry((block, band)).or_insert(0) += 1;
+        if start >= LONGCTX_UPPER_EDGE_SCORE_FROM {
+            *upper_edge_counts.entry(block).or_insert(0) += 1;
+        }
+        if start >= LONGCTX_CEILING_MIN_SCORE_FROM {
+            has_ceiling_window = true;
+        }
+        parsed_windows.insert(id.to_owned(), (tokens, start, band));
+    }
+    for block in ["A", "B"] {
+        for band in ["16-24K", "24-32K"] {
+            ensure!(cell_counts.get(&(block, band)).copied().unwrap_or(0) == LONGCTX_CELL_WINDOWS,
+                "longctx-v1 requires exactly {LONGCTX_CELL_WINDOWS} windows in cell ({block}, {band})");
+        }
+        ensure!(upper_edge_counts.get(block).copied().unwrap_or(0) >= LONGCTX_UPPER_EDGE_PER_DOMAIN,
+            "longctx-v1 requires at least {LONGCTX_UPPER_EDGE_PER_DOMAIN} upper-edge windows (>=30720) in block {block}");
+    }
+    ensure!(has_ceiling_window, "longctx-v1 requires at least 1 ceiling window (score_from >= 32000)");
+
+    // Validate qualification.json (strictly distinct qualification kind == "reference") and prefix/2 proof.
+    ensure!(qualification["schema"] == LONGCTX_QUALIFICATION_SCHEMA
+        && qualification["profile"] == LONGCTX_PROFILE
+        && qualification["kind"] == "reference"
+        && qualification["engine_parity"] == false
+        && qualification["reference_validation"]["passed"] == true
+        && qualification["reference_validation"]["engine_parity"] == false
+        && qualification["reference_validation"]["set_sha256"] == manifest["set_sha256"]
+        && sha256_hex(&qualification["reference_validation"]["golden_seal_sha256"], 64)
+        && sha256_hex(&qualification["reference_validation"]["full_seal_sha256"], 64),
+        "invalid longctx-v1 qualification.json");
+    let expected_scored = (LONGCTX_WINDOWS * LONGCTX_SCORED_ROWS) as u64;
+    ensure!(qualification["scored_tokens"].as_u64() == Some(expected_scored)
+        && qualification["reference_validation"]["scored_tokens"].as_u64() == Some(expected_scored)
+        && qualification["scored_tokens_gen"].as_u64() == Some(expected_scored)
+        && qualification["scored_tokens_ctx"].as_u64() == Some(0)
+        && qualification["nll_ctx"].is_null(),
+        "longctx-v1 qualification requires 16,384 generated rows and 0 context rows");
+    ensure!(qualification["nll"].as_f64().zip(qualification["reference_validation"]["nll"].as_f64())
+        .is_some_and(|(a, b)| a.is_finite() && a >= 0.0 && b.is_finite() && (a - b).abs() <= 1e-8),
+        "invalid longctx-v1 qualification NLL");
+
+    let provenance = &qualification["reference_provenance"];
+    ensure!(provenance["tokenizers"].as_str().is_some_and(|s| !s.is_empty())
+        && provenance["platform"]["gpu"].as_str().is_some_and(|s| !s.is_empty())
+        && provenance["mtp"] == false && provenance["use_cache"] == false
+        && provenance["attention"] == "eager"
+        && sha256_hex(&provenance["snapshot_identity"]["snapshot_revision"], 40)
+        && provenance["snapshot_identity"]["snapshot_revision"] == manifest["root_checkpoint"]["revision"]
+        && provenance["snapshot_identity"]["checkpoint"] == manifest["root_checkpoint"]["id"]
+        && sha256_hex(&provenance["snapshot_identity"]["config_sha256"], 64)
+        && sha256_hex(&provenance["snapshot_identity"]["tokenizer_sha256"], 64)
+        && provenance["source_pin"].as_object().is_some_and(|m| !m.is_empty()),
+        "incomplete longctx-v1 reference provenance");
+    if let Some(panel_snap) = panel.get("reference_snapshot") {
+        ensure!(panel_snap == &provenance["snapshot_identity"],
+            "longctx-v1 reference_provenance.snapshot_identity differs from panel reference_snapshot");
+    }
+    if !any_constructed {
+        let rv = &qualification["reference_validation"];
+        ensure!(rv["schema"] == "cuteafd.fidelity.reference-validation/2"
+            && rv["profile"] == LONGCTX_PROFILE
+            && rv.get("prefix2_raw_verified").and_then(Value::as_bool) == Some(true)
+            && sha256_hex(&rv["prefix2_proof_sha256"], 64),
+            "real longctx-v1 qualification requires raw-verified reference-validation/2 prefix/2 metadata");
+    }
+
+    validate_longctx_prefix2(proof, manifest, provenance, &parsed_windows, vocab)?;
+    Ok(())
+}
+
+fn validate_longctx_prefix2(
+    proof: &Value,
+    manifest: &Value,
+    provenance: &Value,
+    parsed_windows: &std::collections::BTreeMap<String, (Vec<u32>, usize, &'static str)>,
+    vocab: usize,
+) -> Result<()> {
+    ensure!(proof["schema"] == LONGCTX_PREFIX_SCHEMA
+        && proof["profile"] == LONGCTX_PROFILE
+        && proof["passed"] == true
+        && proof["finite"] == true
+        && proof["fixed_rows"] == 128
+        && proof["vocab"].as_u64() == Some(vocab as u64)
+        && proof["family"] == manifest["family"]
+        && proof["set_sha256"] == manifest["set_sha256"]
+        && proof["snapshot_identity"] == provenance["snapshot_identity"]
+        && proof["source_pin"] == provenance["source_pin"],
+        "invalid cuteafd.fidelity.prefix/2 top-level provenance");
+    let bands = proof["bands"].as_object().context("prefix/2 missing bands object")?;
+    ensure!(bands.len() == 2 && bands.contains_key("16-24K") && bands.contains_key("24-32K"),
+        "prefix/2 must cover exact bands 16-24K and 24-32K");
+    for (band, min_canonical) in [
+        ("16-24K", LONGCTX_BAND1_PROOF_MIN_CANONICAL_SCORE_FROM),
+        ("24-32K", LONGCTX_BAND2_PROOF_MIN_CANONICAL_SCORE_FROM),
+    ] {
+        let entry = &bands[band];
+        let src_id = entry["source_window"].as_str().context("prefix/2 band source_window")?;
+        let (tokens, canonical_score_from, src_band) = parsed_windows.get(src_id)
+            .with_context(|| format!("prefix/2 {band} references unknown window {src_id}"))?;
+        ensure!(*src_band == band, "prefix/2 {band} source_window {src_id} is in band {src_band}");
+        ensure!(*canonical_score_from >= min_canonical,
+            "prefix/2 {band} canonical_score_from {canonical_score_from} below band-contained floor {min_canonical}");
+        let l_ext = tokens.len();
+        let l_short = l_ext.checked_sub(LONGCTX_PROOF_SHIFT).context("prefix/2 l_short underflow")?;
+        let proof_score_from = l_short.checked_sub(LONGCTX_SCORED_ROWS).context("prefix/2 proof_score_from underflow")?;
+        ensure!(l_ext <= LONGCTX_MAX_TOKENS && longctx_band_for_score_from(proof_score_from)? == band,
+            "prefix/2 {band} proof_score_from escapes band");
+        let full_sha = canonical_tokens_sha256(tokens)?;
+        let short_sha = canonical_tokens_sha256(&tokens[..l_short])?;
+        let ext_sha = canonical_tokens_sha256(&tokens[..l_ext])?;
+        ensure!(entry["length_band"] == band
+            && entry["source_window_tokens_sha256"] == full_sha
+            && entry["canonical_score_from"].as_u64() == Some(*canonical_score_from as u64)
+            && entry["proof_score_from"].as_u64() == Some(proof_score_from as u64)
+            && entry["lengths"] == json!([l_short, l_ext])
+            && entry["slice_tokens_sha256"] == json!([short_sha, ext_sha])
+            && entry["rows"].as_u64() == Some(LONGCTX_SCORED_ROWS as u64)
+            && entry["vocab"].as_u64() == Some(vocab as u64)
+            && entry["fixed_rows"] == 128
+            && entry["passed"] == true
+            && entry["finite"] == true
+            && entry["different_rows"] == json!([])
+            && entry["argmax_disagreements"] == 0
+            && entry["logits_sha256"].as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|h| sha256_hex(h, 64))),
+            "prefix/2 {band} proof failed or mismatched literal prefix slice evidence");
+    }
+    let lb = &proof["longest_boundary"];
+    let max_len = parsed_windows.values().map(|(t, _, _)| t.len()).max().unwrap_or(0);
+    let lb_id = lb["source_window"].as_str().context("prefix/2 longest_boundary source_window")?;
+    let (lb_tokens, lb_start, _) = parsed_windows.get(lb_id)
+        .with_context(|| format!("prefix/2 longest_boundary unknown window {lb_id}"))?;
+    ensure!(lb_tokens.len() == max_len && max_len <= LONGCTX_MAX_TOKENS,
+        "prefix/2 longest_boundary must reference a longest canonical window (<= 32768)");
+    ensure!(lb["source_window_tokens_sha256"] == canonical_tokens_sha256(lb_tokens)?
+        && lb["canonical_score_from"].as_u64() == Some(*lb_start as u64)
+        && lb["length"].as_u64() == Some(max_len as u64)
+        && lb["rows"].as_u64() == Some(LONGCTX_SCORED_ROWS as u64)
+        && lb["vocab"].as_u64() == Some(vocab as u64)
+        && lb["passed"] == true
+        && lb["finite"] == true
+        && lb["bit_exact"] == true
+        && lb["different_rows"] == json!([])
+        && lb["argmax_disagreements"] == 0
+        && sha256_hex(&lb["logits_sha256"], 64),
+        "prefix/2 longest_boundary proof failed or mismatched provenance");
+    Ok(())
 }
 
 // Independent MiniMax decoder/harness and upstream arithmetic source pins.
