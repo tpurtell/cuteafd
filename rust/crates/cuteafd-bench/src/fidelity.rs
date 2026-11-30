@@ -72,6 +72,57 @@ pub struct Comparison {
     pub layout_ab: Option<LayoutComparison>,
 }
 
+/// Every condition of a passing [`Comparison`]. `compare_paired` sets `pass` from these, and
+/// users destructure them, so a new condition doesn't compile until each user handles it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PassConditions {
+    pub enough_windows: bool,
+    pub absolute: bool,
+    pub no_tripwires: bool,
+    pub top1: bool,
+    pub kl: bool,
+}
+impl PassConditions {
+    pub(crate) fn all(self) -> bool {
+        let Self { enough_windows, absolute, no_tripwires, top1, kl } = self;
+        enough_windows && absolute && no_tripwires && top1 && kl
+    }
+}
+impl Comparison {
+    pub(crate) fn conditions(&self) -> PassConditions {
+        PassConditions {
+            // One cluster cannot estimate window uncertainty. Never certify by silently treating it as zero.
+            enough_windows: self.windows >= 2,
+            absolute: self.absolute_pass,
+            no_tripwires: self.tripwires.is_empty(),
+            top1: self.top1_upper95 < self.top1_margin,
+            kl: self.kl_upper95 < self.kl_margin,
+        }
+    }
+}
+
+/// The tripwire [`compare_paired`] records when [`BlockC::tripped`].
+pub(crate) const BLOCK_C_TRIPWIRE: &str = "human code NLL increases >0.01 nat";
+pub(crate) const BLOCK_C_NLL_LIMIT: f64 = 0.01;
+
+/// The human-code check of [`compare_paired`]: every block C row, whatever its role.
+#[derive(Clone)]
+pub(crate) struct BlockC {
+    pub candidate: Fidelity,
+    pub baseline: Fidelity,
+    pub skipped_by_policy: bool,
+}
+impl BlockC {
+    pub(crate) fn new(a: &Run, b: &Run) -> Self {
+        let rows = |r: &Run| Fidelity::from_records(r.score.records.iter().filter(|p| p.block == "C").cloned().collect());
+        Self { candidate: rows(a), baseline: rows(b),
+            skipped_by_policy: ScoringPolicy::for_family(a.family.as_deref()).aggregate_only() }
+    }
+    pub(crate) fn ran(&self) -> bool { !self.skipped_by_policy && self.candidate.positions > 0 }
+    pub(crate) fn nll_difference(&self) -> f64 { self.candidate.nll - self.baseline.nll }
+    pub(crate) fn tripped(&self) -> bool { self.ran() && self.nll_difference() > BLOCK_C_NLL_LIMIT }
+}
+
 /// The original evidence is retained, including every permitted changed key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutComparison {
@@ -232,7 +283,7 @@ fn erfc(x: f64) -> f64 {
     if x < 0.0 { 2.0 - value } else { value.min(1.0) }
 }
 
-fn pairs(run: &Run) -> Result<BTreeMap<(String, usize), &Position>> {
+pub(crate) fn pairs(run: &Run) -> Result<BTreeMap<(String, usize), &Position>> {
     ensure!(run.schema == "cuteafd.fidelity.run/2", "unknown run schema");
     ensure!(run.score.missing == 0 && run.score.non_finite == 0, "run has missing or nonfinite rows");
     ensure!(run.score.positions == run.score.records.len(), "run position count differs from records");
@@ -532,7 +583,7 @@ fn layout_comparison(a: &Run, b: &Run) -> Result<LayoutComparison> {
     Ok(LayoutComparison { candidate: serde_json::to_value(a)?, baseline: serde_json::to_value(b)?, differences })
 }
 
-fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Result<serde_json::Value> {
+pub(crate) fn comparison_settings(server: &serde_json::Value, cross_checkpoint: bool) -> Result<serde_json::Value> {
     let mut normalized = server.clone();
     ensure!(normalized.is_object(), "missing server settings");
     if let Some(settings) = normalized.get_mut("settings") {
@@ -760,20 +811,20 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         }
         None
     };
-    let code = |r: &Run| Fidelity::from_records(r.score.records.iter().filter(|p| p.block == "C").cloned().collect());
-    let (ac, bc) = (code(a), code(b));
-    if !aggregate_only && ac.positions > 0 && ac.nll - bc.nll > 0.01 { tripwires.push("human code NLL increases >0.01 nat".into()); }
-    // One cluster cannot estimate window uncertainty. Never certify by silently treating it as zero.
-    let enough_windows = by_window.len() >= 2;
-    if !enough_windows { tripwires.push("insufficient windows for clustered uncertainty".into()); }
-    Ok(Comparison { pass: enough_windows && absolute_pass && tripwires.is_empty() && top_upper < top1_margin && kl_upper < kl_margin,
+    if BlockC::new(a, b).tripped() { tripwires.push(BLOCK_C_TRIPWIRE.into()); }
+    let mut comparison = Comparison { pass: false,
         positions: n, windows: by_window.len(), baseline_only: b_only, candidate_only: a_only,
         discordance: discordant as f64 / n as f64, top1_loss: loss, top1_upper95: top_upper,
         top1_se_bootstrap: se, kl_delta, kl_upper95: kl_upper,
         kl_se_clustered: clustered_se(&stats.iter().map(|s| s[1]).collect::<Vec<_>>(), &counts),
         mcnemar_p: if discordant == 0 { 1.0 } else { erfc((chi2 / 2.0).sqrt()) },
         top1_margin, kl_margin, bootstrap, seed, absolute_pass, tripwires, calibrated_tripwires,
-        cross_checkpoint: cross, checkpoints, layout_ab })
+        cross_checkpoint: cross, checkpoints, layout_ab };
+    if !comparison.conditions().enough_windows {
+        comparison.tripwires.push("insufficient windows for clustered uncertainty".into());
+    }
+    comparison.pass = comparison.conditions().all();
+    Ok(comparison)
 }
 
 #[cfg(test)]
