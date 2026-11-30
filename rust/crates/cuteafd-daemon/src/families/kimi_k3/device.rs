@@ -1365,12 +1365,13 @@ impl<'a> LocalLane<'a> {
         let bank = self.lane.metadata_bank;
         Ok(cuteafd_ffi::KimiMlaBatch { rows, requests: rows, page_table_width: owner.compact_width(),
             cache_pages: self.mla.local_pages(), active_splits: self.mla_program(layer, rows, speculative)?.splits(),
-            x: owner.buffer("decode input")?, slots: owner.metadata("context slots", bank)?,
+            x: if self.programs.dsa.is_some() { self.plane("normalized", rows, 7168)? }
+                else { owner.buffer("decode input")? }, slots: owner.metadata("context slots", bank)?,
             cache: self.mla.layer(layer)?, page_table: owner.metadata("compact page tables", bank)?,
             lengths: owner.metadata("shard lengths", bank)?, query_offsets: owner.metadata("context offsets", bank)?,
             query: self.lane.buffer("MLA query")?, q_resid: self.lane.buffer("MLA q residual")?,
             attention: self.lane.buffer("MLA attention")?, lse: self.lane.buffer("MLA LSE")?,
-            output: if self.native_f32_attention(layer)? { self.attention_result(layer, rows)? }
+            output: if self.programs.dsa.is_some() || self.native_f32_attention(layer)? { self.attention_result(layer, rows)? }
                 else { owner.buffer("decode output")? }, producer_scratch: self.lane.buffer("MLA producer scratch")?,
             attention_scratch: self.lane.buffer("MLA attention scratch")?, output_scratch: self.lane.buffer("MLA output scratch")? })
     }
@@ -1612,10 +1613,14 @@ impl<'a> LocalLane<'a> {
         ensure!(self.lane.window.is_none() && self.lane.metadata_bank == 0,
             "Kimi context decode needs its fixed metadata bank");
         ensure!(self.graphs.is_some(), "Kimi context decode requires the graph cache");
+        if self.programs.dsa.is_some() {
+            // Every DSA row is live. Startup and replay bind the same persistent
+            // lane input and output. Selected partials use fixed native splits.
+            return self.graph_step(rows, super::graphs::Op::Context { layer, speculative },
+                |lane| lane.context_step(layer, rows, speculative));
+        }
         let context = self.context.as_ref().context("Kimi context not bound")?.0.clone();
-        // DSA metadata describes live rows only: padding could append to slot zero.
-        let bucket = if self.programs.dsa.is_some() { rows }
-            else { context.ranks[self.rank].decode().dispatch_rows(rows, speculative)? };
+        let bucket = context.ranks[self.rank].decode().dispatch_rows(rows, speculative)?;
         let input = context.ranks[self.rank].buffer("decode input")?;
         let source = self.plane("normalized", rows, 7168)?;
         let stream = self.stream().clone();

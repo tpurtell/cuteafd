@@ -121,7 +121,7 @@ impl TilePolicy {
 
 const ROWS: usize = 64;
 const HEADS: usize = 48;
-const METADATA: [&str; 7] = ["context slots", "compact page tables", "shard lengths", "context offsets", "gather tables", "commit blocks", "active splits"];
+const METADATA: [&str; 6] = ["context slots", "compact page tables", "shard lengths", "context offsets", "gather tables", "commit blocks"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextLayout {
@@ -260,8 +260,7 @@ impl ContextLayout {
         }
         let half_pages = max_context.div_ceil(ROWS).div_ceil(2);
         let partial = decode_rows * HEADS * (512 * 2 + 4);
-        let mut workspace = vec![("own-head partial", partial), ("peer-head partial", partial), ("partial scratch", scratch),
-            ("decode input", decode_rows * 7168 * 2), ("decode output", decode_rows * 7168 * 2)];
+        let mut workspace = vec![("own-head partial", partial), ("peer-head partial", partial), ("partial scratch", scratch)];
         if dsa {
             for name in ["DSA global scores", "DSA global indices", "DSA merged scores", "DSA merged indices"] {
                 workspace.push((name, unit_rows.max(decode_rows) * 2048 * 4));
@@ -270,11 +269,14 @@ impl ContextLayout {
             workspace.push(("DSA local lengths", decode_rows * 4));
             let stride = (unit_rows.max(decode_rows) * 4).next_multiple_of(256);
             workspace.push(("DSA merged lengths", stride * metadata_banks));
+        } else {
+            workspace.extend([("decode input", decode_rows * 7168 * 2), ("decode output", decode_rows * 7168 * 2),
+                ("active splits", 256 * metadata_banks)]);
         }
         let metadata_rows = if dsa { unit_rows.max(decode_rows) } else { decode_rows };
         for (name, bytes) in METADATA.into_iter().zip([unit_rows * 8,
             metadata_rows * half_pages * 4, metadata_rows * 4, (metadata_rows + 1) * 4, 2 * half_pages * 4,
-            3 * (unit_rows.div_ceil(ROWS) + 1) * 8, 4]) {
+            3 * (unit_rows.div_ceil(ROWS) + 1) * 8]) {
             let stride = bytes.max(256).next_multiple_of(256);
             workspace.push((name, stride.checked_mul(metadata_banks).context("Kimi context metadata banks overflow")?));
         }
@@ -317,9 +319,13 @@ impl ContextLayout {
         Ok(layout)
     }
 
+    pub fn metadata_names(&self) -> impl Iterator<Item = &'static str> {
+        METADATA.into_iter().chain([if self.dsa { "DSA merged lengths" } else { "active splits" }])
+    }
+
     /// Each unit keeps its compact/gather/commit metadata until the wave drains.
     pub fn metadata_extent(&self, name: &str, bank: usize) -> Result<(usize, usize)> {
-        ensure!((METADATA.contains(&name) || (self.dsa && name == "DSA merged lengths"))
+        ensure!(self.metadata_names().any(|key| key == name)
             && bank < self.metadata_banks, "Kimi context metadata bank outside admission");
         let bytes = self.workspace.iter().find(|(key, _)| *key == name).context("Kimi context metadata absent")?.1;
         let stride = bytes / self.metadata_banks;
@@ -469,7 +475,7 @@ mod tests {
                     assert_eq!(charge("context staging"), 2 * extent as u64 * format.record_bytes() as u64);
                     assert_eq!(charge("context exchange"), crate::placement::ContextExchangeLayout::new(&buffers).bytes().unwrap());
                 }
-                for name in METADATA {
+                for name in layout.metadata_names() {
                     let bytes = layout.workspace().into_iter().find(|(key, _)| *key == name).unwrap().1;
                     for bank in 0..3 {
                         let (offset, stride) = layout.metadata_extent(name, bank).unwrap();
@@ -532,6 +538,9 @@ mod tests {
             for unit in [64, 2752, 4096] {
                 let layout = ContextLayout::from_variant(&manifest, format, 8192, unit, 3, true, ROWS)?;
                 let owners = layout.workspace();
+                for name in ["decode input", "decode output", "active splits"] {
+                    assert!(!owners.iter().any(|(key, _)| *key == name));
+                }
                 for name in ["DSA global scores", "DSA global indices", "DSA merged scores", "DSA merged indices"] {
                     assert_eq!(owners.iter().filter(|(key, _)| *key == name).count(), 1);
                     assert_eq!(owners.iter().find(|(key, _)| *key == name).unwrap().1, unit * 2048 * 4);

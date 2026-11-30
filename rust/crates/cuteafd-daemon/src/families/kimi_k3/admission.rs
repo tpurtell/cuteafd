@@ -1157,7 +1157,7 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
             && expected.staging_unit_bytes == (MLA_PAGE_ROWS * i.cache_format.record_bytes()) as u64
             && expected.lanes == i.lanes as u64,
             "Kimi context layout differs from admitted cache extent/format/lanes");
-        for name in ["context slots", "gather tables", "commit blocks", "active splits"] {
+        for name in layout.metadata_names() {
             let (_, bytes) = layout.metadata_extent(name, i.lane_layouts[0][0].metadata_banks() - 1)?;
             ensure!(bytes > 0, "Kimi context metadata bank is empty");
         }
@@ -3263,6 +3263,85 @@ pub(super) mod tests {
         i.requested_pool = Some(2 << 20);
         i.gpus[1].baseline = Baseline::Measured { free_bytes: 2 << 30 };
         assert!(admit(i).is_err());
+    }
+
+    #[test]
+    fn packed_mla_admission_matches_rank_backings_across_pool_sizes_and_placements() -> Result<()> {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+        fn check<const RANKS: usize>(cfg: &KimiK3Config, format: cuteafd_core::MlaKvLayout,
+            mode: Option<AttentionPlacement>, pool: usize, library: &cuteafd_ffi::NativeLibrary) -> Result<()> {
+            let mut input = inputs_for_ranks::<RANKS>(cfg);
+            input.attention = mode;
+            input.cache_format = format;
+            input.requested_pool = Some(pool as u64);
+            input.serving_context = cuteafd_loader::placement::planner::Context::pinned(262_144);
+            let context = cuteafd_loader::families::kimi_k3::resolve_attention(mode, RANKS) == AttentionPlacement::Context;
+            if context {
+                input.lanes = 1;
+                input.lane_layouts.truncate(1);
+                input.context = Some(context_layout(format)?);
+                let graph = super::super::graphs::owned_inventory(cfg, 1, 2048, input.state_slots, 0)?;
+                input.startup = (0..RANKS).map(|rank| super::super::graphs::demand(&graph.inventory, rank)).collect();
+            }
+            let admitted = admit(input).with_context(|| format!("{RANKS} ranks, {mode:?}, {format:?}, pool {pool}"))?;
+            assert_eq!(admitted.placement.pool_tokens, pool as u64);
+            for rank in 0..RANKS {
+                let device = Device { id: rank as i32, library };
+                let layout = admitted.check_mla(rank, device.id)?;
+                let bank = layout.allocate(device, vec![Rc::new(Stream::new(device)?)])?;
+                let layers = cfg.attention.iter().zip(&admitted.placement.layers).enumerate().filter_map(
+                    |(i, (kind, assigned))| (*kind == KimiAttention::Mla && !matches!(assigned.mode,
+                        LayerMode::Whole { gpu, .. } if usize::from(gpu) != rank)).then_some(i)
+                ).collect::<Vec<_>>();
+                let token_count = if context { pool / 2 } else { pool };
+                let record_stride = token_count * if format == Bf16 { 1152 } else { 656 };
+                let index_stride = token_count * 132;
+                let raw = [record_stride * layers.len(), index_stride * layers.len()];
+                let owners = bank.owners();
+                let kinds = if cfg.dsa.is_some() { 2 } else { 1 };
+                assert_eq!(owners.iter().map(|owner| owner.buffer.bytes).collect::<Vec<_>>(),
+                    if layers.is_empty() { &[] } else { &raw[..kinds] });
+                for (index, &layer) in layers.iter().enumerate() {
+                    assert_eq!(bank.layer(layer)?.ptr as usize - owners[0].buffer.ptr as usize, index * record_stride);
+                    if cfg.dsa.is_some() {
+                        assert_eq!(bank.index(layer)?.ptr as usize - owners[1].buffer.ptr as usize, index * index_stride);
+                    }
+                }
+                // At 256K, each full index layer is 16.5 slabs and each parity
+                // half is 8.25. Round the packed allocation once for this GPU.
+                let index_charge = match (cfg.dsa.is_some(), pool, context) {
+                    (false, ..) => 0,
+                    (true, 262_144, true) => [0, 9, 17, 25][layers.len()] * (2 << 20),
+                    (true, 262_144, false) => [0, 17, 33, 50][layers.len()] * (2 << 20),
+                    _ => raw[1],
+                };
+                assert_eq!(layout.mla_reserved_bytes(), raw[0] as u64);
+                assert_eq!(layout.index_reserved_bytes(), index_charge as u64);
+            }
+            Ok(())
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let mut cfg = cfg();
+        cfg.attention[2] = KimiAttention::Mla; // three layers exercise uneven TP2 profiles
+        for dsa in [None, Some(cuteafd_loader::families::kimi_k3::config::KimiDsaConfig {
+            heads: 32, head_dim: 128, topk: 2048 })] {
+            cfg.dsa = dsa;
+            for format in [Bf16, Fp8] {
+                for pool in [262_144, 1_048_576, 2_097_152] {
+                    check::<1>(&cfg, format, None, pool, &library)?;
+                    for mode in [None, Some(AttentionPlacement::Layers), Some(AttentionPlacement::Heads),
+                        Some(AttentionPlacement::Context)] {
+                        check::<2>(&cfg, format, mode, pool, &library)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

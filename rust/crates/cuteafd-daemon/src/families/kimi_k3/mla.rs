@@ -174,18 +174,14 @@ impl CacheLayout {
     }
 
     pub(crate) fn mla_reserved_bytes(&self) -> u64 {
-        Self::backing_bytes(self.layer_bytes).saturating_mul(self.layers.iter().flatten().count() as u64)
+        Self::backing_bytes(self.layer_bytes * self.layers.iter().flatten().count())
     }
 
     pub(crate) fn index_reserved_bytes(&self) -> u64 {
-        if self.index_layer_bytes == 0 { return 0; }
-        Self::backing_bytes(self.index_layer_bytes).saturating_mul(self.layers.iter().flatten().count() as u64)
+        Self::backing_bytes(self.index_layer_bytes * self.layers.iter().flatten().count())
     }
 
-    /// Physical residency of the cache: every present layer is one cudaMalloc
-    /// of `layer_bytes` (plus one `index_layer_bytes` backing on DSA layers),
-    /// rounded up to the SM120 allocation granularity (a request at or below
-    /// the shared-block threshold costs its own bytes).
+    /// MLA and DSA records each own one independently rounded backing per rank.
     pub(crate) fn reserved_bytes(&self) -> u64 {
         self.mla_reserved_bytes().saturating_add(self.index_reserved_bytes())
     }
@@ -206,19 +202,38 @@ impl CacheLayout {
         ensure!(readers.iter().enumerate().all(|(i, stream)| readers[..i].iter()
             .all(|previous| !Rc::ptr_eq(previous, stream))), "Kimi MLA lanes share a stream owner");
         let stream = Stream::new(device)?;
+        let count = self.layers.iter().flatten().count();
+        let allocate = |stride, name| -> Result<_> {
+            let bytes = count * stride; // bounded by the checked total in for_ranks
+            if bytes == 0 { return Ok(None); }
+            let allocation = Allocation::new(device, bytes, Tag::kv(name))?;
+            ensure!(allocation.buffer.bytes == bytes && allocation.buffer.device_id == device.id,
+                "Kimi {name} allocation differs from admitted extent/device");
+            Ok(Some(Rc::new(allocation)))
+        };
+        let records = allocate(self.layer_bytes, "kimi/mla-pages")?;
+        let indices = allocate(self.index_layer_bytes, "kimi/index-pages")?;
+        // A layer contains whole native pages. Their record and index extents
+        // are already aligned, including when each rank owns alternate pages.
+        let mut next = 0;
         let layers = self.layers.iter().map(|share| -> Result<_> {
             if share.is_none() { return Ok(None); }
-            let allocation = Rc::new(Allocation::new(device, self.layer_bytes, Tag::kv("kimi/mla-pages"))?);
-            ensure!(allocation.buffer.bytes == self.layer_bytes && allocation.buffer.device_id == device.id,
-                "Kimi MLA cache allocation differs from admitted extent/device");
-            Ok(Some(allocation))
+            let records = records.as_ref().context("Kimi resident MLA layer has no record backing")?;
+            let layer = CacheLayer {
+                records: view(records.buffer, next * self.layer_bytes, self.layer_bytes)?,
+                index: indices.as_ref().map(|index| view(index.buffer,
+                    next * self.index_layer_bytes, self.index_layer_bytes)).transpose()?,
+            };
+            next += 1;
+            Ok(Some(layer))
         }).collect::<Result<Vec<_>>>()?;
-        let indices = self.layers.iter().map(|share| -> Result<_> {
-            if share.is_none() || self.index_layer_bytes == 0 { return Ok(None); }
-            Ok(Some(Rc::new(Allocation::new(device, self.index_layer_bytes, Tag::kv("kimi/index-pages"))?)))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(CacheBank { stream, readers, layers, indices, layout: self.clone() })
+        Ok(CacheBank { stream, readers, layers, owners: [records, indices], layout: self.clone() })
     }
+}
+
+struct CacheLayer {
+    records: CuteafdDeviceBuffer,
+    index: Option<CuteafdDeviceBuffer>,
 }
 
 /// Allocation owners are retained by prefix copies and graph owners as needed;
@@ -226,8 +241,8 @@ impl CacheLayout {
 pub(crate) struct CacheBank<'a> {
     pub stream: Stream<'a>,
     readers: Vec<Rc<Stream<'a>>>,
-    layers: Vec<Option<Rc<Allocation<'a>>>>,
-    indices: Vec<Option<Rc<Allocation<'a>>>>,
+    layers: Vec<Option<CacheLayer>>,
+    owners: [Option<Rc<Allocation<'a>>>; 2],
     layout: CacheLayout,
 }
 
@@ -248,7 +263,7 @@ impl<'a> CacheBank<'a> {
     }
 
     pub(crate) fn layer(&self, layer: usize) -> Result<CuteafdDeviceBuffer> {
-        self.layers.get(layer).and_then(Option::as_ref).map(|owner| owner.buffer)
+        self.layers.get(layer).and_then(Option::as_ref).map(|layer| layer.records)
             .context("Kimi MLA cache absent on nonowner or non-MLA layer")
     }
 
@@ -258,7 +273,7 @@ impl<'a> CacheBank<'a> {
     }
 
     pub(crate) fn index(&self, layer: usize) -> Result<CuteafdDeviceBuffer> {
-        self.indices.get(layer).and_then(Option::as_ref).map(|owner| owner.buffer)
+        self.layers.get(layer).and_then(Option::as_ref).and_then(|layer| layer.index)
             .context("Kimi index cache absent on nonowner or non-DSA layer")
     }
 
@@ -293,7 +308,7 @@ impl<'a> CacheBank<'a> {
     }
 
     pub(crate) fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
-        self.layers.iter().chain(&self.indices).flatten().cloned().collect()
+        self.owners.iter().flatten().cloned().collect()
     }
 }
 
@@ -302,22 +317,31 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR; CPU-only fake DSO"]
     fn cache_destruction_drains_all_lane_readers_before_page_storage() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        let fixture = Fixture::build()?;
+        let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 1 };
-        let readers = (0..2).map(|_| Rc::new(Stream { device, raw: std::ptr::null_mut() })).collect::<Vec<_>>();
+        let readers = (0..2).map(|_| Stream::new(device).map(Rc::new)).collect::<Result<Vec<_>>>()?;
         let bytes = MLA_PAGE_ROWS * MLA_RECORD_BYTES;
-        let bank = CacheBank { stream: Stream { device, raw: std::ptr::null_mut() }, readers: readers.clone(),
-            layers: vec![None, Some(Rc::new(Allocation::new(device, bytes, crate::shared::memory::TEST)?))],
-            indices: vec![None, None],
-            layout: CacheLayout { format: MlaKvLayout::Bf16, layers: vec![None, Some(AttentionShare::Whole)], pages: 1, rank: 0, parity: false, layer_bytes: bytes, index_layer_bytes: 0, bytes } };
+        let index_bytes = 8448;
+        let layout = CacheLayout { format: MlaKvLayout::Bf16,
+            layers: vec![None, Some(AttentionShare::Whole), None, Some(AttentionShare::Whole)],
+            pages: 1, rank: 0, parity: false, layer_bytes: bytes, index_layer_bytes: index_bytes,
+            bytes: 2 * (bytes + index_bytes) };
+        let bank = layout.allocate(device, readers.clone())?;
         assert!(bank.layer(0).is_err());
         assert!(bank.layer(2).is_err());
+        assert!(bank.layer(4).is_err());
         assert_eq!(bank.pages(), 1);
-        assert_eq!(bank.owners().len(), 1);
+        assert_eq!(bank.owners().iter().map(|o| o.buffer.bytes).collect::<Vec<_>>(), [2 * bytes, 2 * index_bytes]);
+        assert_eq!(bank.layer(3)?.ptr as usize, bank.layer(1)?.ptr as usize + bytes);
+        assert_eq!(bank.index(3)?.ptr as usize, bank.index(1)?.ptr as usize + index_bytes);
+        let segments = bank.page_segments(3, 0, 17)?;
+        assert_eq!(segments.iter().map(|s| s.bytes).collect::<Vec<_>>(), [17 * MLA_RECORD_BYTES, 17 * 128, 17 * 4]);
+        assert_eq!(segments[0].ptr, bank.layer(3)?.ptr);
+        assert_eq!(segments[1].ptr, bank.index(3)?.ptr);
+        assert_eq!(segments[2].ptr as usize, bank.index(3)?.ptr as usize + 8192);
         let page = bank.page(1, 0, MLA_PAGE_ROWS)?;
         assert_eq!(page.ptr, bank.layer(1)?.ptr);
         assert_eq!(page.bytes, bytes);
@@ -327,7 +351,7 @@ mod tests {
             assert!(bank.check_reader(1 - lane, stream).is_err());
         }
         assert!(bank.check_reader(2, &readers[0]).is_err());
-        let impostor = Rc::new(Stream { device, raw: std::ptr::null_mut() });
+        let impostor = Rc::new(Stream::new(device)?);
         assert!(bank.check_reader(0, &impostor).is_err());
         drop(impostor);
         let bank = Rc::new(bank);
@@ -344,7 +368,7 @@ mod tests {
         let first_free = events.find('d').context("Kimi MLA fixture released no storage")?;
         assert_eq!(events[before.len()..first_free].matches('S').count(), 6,
             "both compute readers and copy stream drain before the first page free: {events}");
-        assert_eq!(events.matches('d').count(), 1);
+        assert_eq!(events.matches('d').count(), 2);
         Ok(())
     }
 
@@ -401,7 +425,7 @@ mod tests {
                     assert_eq!(layout.layer_bytes, placement.pool_tokens as usize / 2 * format.record_bytes());
                     assert_eq!(layout.bytes(), (layout.layer_bytes + layout.index_layer_bytes) * cfg.mla_layers());
                     assert_eq!(layout.index_reserved_bytes(),
-                        CacheLayout::backing_bytes(layout.index_layer_bytes) * cfg.mla_layers() as u64);
+                        CacheLayout::backing_bytes(layout.index_layer_bytes * cfg.mla_layers()));
                     assert!(layout.reserved_bytes() >= layout.bytes() as u64);
                 }
             }

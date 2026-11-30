@@ -706,6 +706,7 @@ mod tests {
         assert!(step.contains("crate::shared::peer_split::attention::context_decode("));
         let decode = source.split("    pub(crate) fn context_decode(").nth(1).unwrap()
             .split("    pub(crate) fn context_attention(").next().unwrap();
+        assert!(decode.contains("self.graph_step(rows, super::graphs::Op::Context { layer, speculative },\n                |lane| lane.context_step(layer, rows, speculative))"));
         assert!(decode.contains("self.graph_step(bucket, super::graphs::Op::Context { layer, speculative },\n            |lane| lane.context_step(layer, bucket, speculative))?;"));
         assert!(!decode.contains("cuda_graph_begin_capture"));
     }

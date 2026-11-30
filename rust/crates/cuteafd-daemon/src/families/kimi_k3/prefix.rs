@@ -205,6 +205,18 @@ impl<'a> KimiPrefix<'a> {
     }
 
     #[cfg(test)]
+    pub(super) fn poison_mla_and_index_pages(&self) -> Result<()> {
+        self.drain().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        for bank in &self.0.mla {
+            let device = bank.stream.device;
+            for owner in bank.owners() {
+                device.run(|| device.library.copy_h2d(owner.buffer, &vec![0xa5; owner.buffer.bytes]))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn page_images(&self, placement: &Placement) -> Result<Vec<Vec<Vec<u8>>>> {
         self.drain().map_err(|error| anyhow::anyhow!(error.to_string()))?;
         (0..self.0.kda.len()).map(|rank| {
@@ -546,7 +558,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR; CPU-only fake DSO"]
     fn host_spill_restores_exact_prompt_turn_and_resident_page_frontiers() -> Result<()> {
         host_spill_roundtrip(false)
     }
@@ -566,13 +577,13 @@ mod tests {
             (2, AttentionPlacement::Heads, 524_288), (2, AttentionPlacement::Context, 1_048_576)].into_iter()
             .flat_map(|(ranks, attention, context)| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
                 .map(|format| (ranks, attention, context, format))) {
-            let fixture = if indexer { Fixture::build_for_tests()? } else { Fixture::build()? };
+            let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.immediate_copies(&library)?;
             let mut cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
-            cfg.layers = 3;
-            cfg.attention = vec![KimiAttention::Kda, KimiAttention::Mla, KimiAttention::Mla];
-            cfg.dense.truncate(3);
+            cfg.layers = 4;
+            cfg.attention = vec![KimiAttention::Kda, KimiAttention::Mla, KimiAttention::Mla, KimiAttention::Mla];
+            cfg.dense.truncate(4);
             let mut inputs = super::super::admission::tests::inputs(&cfg);
             inputs.attention = Some(if attention == AttentionPlacement::Heads {
                 AttentionPlacement::Heads
@@ -659,6 +670,7 @@ mod tests {
             let tokens = (100..230).collect::<Vec<u32>>();
             let mut original = cache.admit(&family, &tokens[..65], 131, false, build(0))?.placement;
             let mut expected = Vec::new();
+            let mut written = std::collections::BTreeMap::<(usize, usize, usize), Vec<u8>>::new();
             for (end, kind) in [(65, SnapshotKind::Prompt), (130, SnapshotKind::Turn)] {
                 let start = original.len;
                 for rank in 0..ranks {
@@ -668,7 +680,7 @@ mod tests {
                     // Do not rewrite shared full pages while the prompt snapshot
                     // is retained: only the newly appended rows change at turn end.
                     for (index, &page) in original.units.iter().enumerate() {
-                        for buffer in family.page_buffers(rank, page, 64)? {
+                        for (segment, buffer) in family.page_buffers(rank, page, 64)?.into_iter().enumerate() {
                             let first = start.saturating_sub(index * 64).min(64);
                             let last = end.saturating_sub(index * 64).min(64);
                             if first < last {
@@ -676,13 +688,20 @@ mod tests {
                                 let offset = first * row_bytes;
                                 let bytes = (last - first) * row_bytes;
                                 let view = crate::shared::prefix::view(buffer, offset, bytes)?;
-                                fill(view, end + rank * 71 + index * 17)?;
+                                let bytes = fill(view, end + rank * 71 + index * 17 + segment * 13)?;
+                                let image = written.entry((rank, index, segment)).or_default();
+                                assert_eq!(image.len(), offset);
+                                image.extend(bytes);
                             }
                         }
                     }
                 }
                 family.commit(&mut original, start, end - start)?;
-                expected.push((end, state(0)?, pages(&original)?));
+                // Keep the independent write images. Reading the source after all writes
+                // would silently bless overlapping layers that overwrote each other.
+                let expected_pages = written.values().cloned().collect::<Vec<_>>();
+                assert_eq!(pages(&original)?, expected_pages, "independent page segment writes at {end}");
+                expected.push((end, state(0)?, expected_pages));
                 assert!(cache.capture(&family, kind, &tokens[..end], &original,
                     After::from_logits(&[1.0, 2.0], true))?);
                 finish_store(&mut cache)?;

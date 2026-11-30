@@ -149,7 +149,7 @@ impl<'a> Rank<'a> {
         let (_, stride) = owner.layout.metadata_extent("context slots", 0)?;
         let banks = owner.buffer("context slots")?.bytes / stride;
         for bank in 0..banks {
-            for name in ["context slots", "compact page tables", "shard lengths", "context offsets", "gather tables", "commit blocks", "active splits"] {
+            for name in layout.metadata_names() {
                 let buffer = owner.metadata(name, bank)?;
                 for stream in &owner.streams {
                     stream.device.run(|| {
@@ -161,16 +161,6 @@ impl<'a> Rank<'a> {
             }
         }
         if layout.dsa() {
-            for bank in 0..banks {
-                let buffer = owner.metadata("DSA merged lengths", bank)?;
-                for stream in &owner.streams {
-                    stream.device.run(|| {
-                        // SAFETY: reserve each fixed per-unit destination before
-                        // request-time enqueue-only metadata uploads use it.
-                        unsafe { stream.device.library.reserve_h2d_ordered(buffer, stream.raw) }
-                    })?;
-                }
-            }
             // Mask candidate tails before the first live selection.
             for (name, bits) in [("DSA global scores", f32::NEG_INFINITY.to_bits()),
                 ("DSA global indices", u32::MAX)] {
@@ -647,7 +637,8 @@ mod tests {
         let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)?;
         let full = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
         ensure!(full.dsa.is_some(), "K3.1 checkpoint required");
-        let cfg = super::super::admission::prefix(&full, 4)?;
+        let cfg = super::super::admission::prefix(&full, 8)?;
+        assert_eq!(cfg.mla_layers(), 2);
         let manifest = PathBuf::from(std::env::var("CUTEAFD_PROGRAM_MANIFEST")?);
         let native = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
         // SAFETY: all native owners retain this sealed library through teardown.
@@ -680,13 +671,17 @@ mod tests {
             engine.prefill_packed(&mut [(&mut placement, &tokens)], cache.pool(), &mut |_, _| Ok(Ok(())))?;
             let scratch = family.page_images(&placement)?;
             let digest = family.live_digest(&placement)?;
-            assert!(scratch.iter().all(|rank| !rank.is_empty()));
+            // Three parity pages have two layers with one MLA, key and scale segment each.
+            assert_eq!(scratch.iter().map(Vec::len).collect::<Vec<_>>(), [12, 6]);
             assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &placement, After::from_logits(&[1., 2.], true))?);
             cache.host_engine_mut().context("host prefix copy engine")?.synchronize(CopyStream::Store)?;
             cache.tick();
             cache.release(&family, &placement.units)?;
             cache.clear(&family)?;
             engine.reset_cold_state()?;
+            family.poison_mla_and_index_pages()?;
+            let poisoned = family.page_images(&placement)?;
+            assert!(poisoned.iter().flatten().flatten().all(|&byte| byte == 0xa5));
             let hit = cache.admit(&family, &tokens, 132, false, build)?;
             assert_eq!(hit.resume, tokens.len());
             assert!(hit.source.as_ref().is_some_and(|source| source.host));
