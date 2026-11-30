@@ -91,8 +91,14 @@ fn listed(name: &str) -> Listed {
             if listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record }; }
         }
     }
-    // Any other `_kv…` after a listed stem, wherever it is, is a record or form this code does not know.
-    if name.match_indices("_kv").any(|(at, _)| listed_base(&name[..at], true) || listed_base(&name[..at], false)) {
+    // Any other `_kv…` after a listed name, with or without its capacity or `_bf16`, is a record or
+    // form this code does not know.
+    let known = |name: &str| {
+        let name = name.strip_suffix("_bf16").unwrap_or(name);
+        let stem = name.rsplit_once("_m").filter(|(_, rows)| digits(rows)).map_or(name, |(stem, _)| stem);
+        listed_base(stem, true) || listed_base(stem, false)
+    };
+    if name.match_indices("_kv").any(|(at, _)| known(&name[..at])) {
         return Listed::UnknownTag;
     }
     Listed::No
@@ -504,6 +510,42 @@ mod tests {
         for broken in [json!({}), json!({"programs": 1}), json!({"programs": [{"name": 1}]})] {
             assert_eq!(refused(&broken, "glm5_flash", MlaKvLayout::I8), MlaRecordError::Manifest);
         }
+    }
+
+    /// A tag belongs before the capacity. After it, or beside `_bf16`, it's a form this code does not
+    /// know. Every case runs before the test fails.
+    #[test]
+    fn a_record_tag_in_the_wrong_place_is_refused() {
+        let wrong = ["glmf_mla_producer_m64_kvi2", "glmf_mla_producer_m64_kvi8", "glmf_sparse_mla_partial_h0_s4_m64_kvi8",
+            "glmf_stage_rank_norm_m128_kvi2", "glmf2_sparse_mla_decode_m64_kvi4", "glmf_sparse_mla_decode_m64_kvi2_bf16",
+            "glmf_sparse_mla_decode_m64_bf16_kvi8", "glmf_sparse_mla_decode_bf16_kvi8_m64", "glmf_mla_producer_m64_kvi8_m64",
+            "glmf_paged_staging_gather_kv_m64_kvi8"];
+        // These programs aren't listed, so their names are left alone.
+        let unrelated = ["glmf_kda_m64_kvi8", "glm_mla_producer_m64_kvi8", "glmf_mla_producers_m64_kvi8"];
+        let exports = names(&manifest(mixed()));
+        let select = |record: MlaKvLayout, name: &'static str|
+            select_mla_record("glm5_flash", record, exports.iter().map(String::as_str).chain([name]));
+        let mut failures = Vec::new();
+        for record in NOPE_RECORDS {
+            for name in wrong {
+                let result = select(record, name);
+                if result != Err(MlaRecordError::UnknownTag(name.into())) {
+                    failures.push(format!("{record} {name}: {:?}", result.map(|_| "accepted")));
+                }
+            }
+            for name in unrelated {
+                let left_alone = |plan: &MlaRecordSelection| !plan.remove.contains(name) && !plan.rename.contains_key(name);
+                let result = select(record, name);
+                if !matches!(&result, Ok(Some(plan)) if left_alone(plan)) {
+                    failures.push(format!("{record} {name}: {:?}", result.map(|_| "accepted, but changed")));
+                }
+            }
+        }
+        // FP8 still returns before it checks any name.
+        for name in wrong.into_iter().chain(unrelated) {
+            assert_eq!(select(MlaKvLayout::Fp8, name), Ok(None), "{name}");
+        }
+        assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
     }
 
     #[test]
