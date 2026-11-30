@@ -503,6 +503,10 @@ def _stage_raw_real_longctx_source(
             "family": panel["family"],
             "checkpoint": panel["checkpoint"],
             "snapshot_identity": identity,
+            "source_pin": source_pin,
+            "attention": "eager",
+            "mtp": False,
+            "use_cache": False,
             "windows": probe_meta_windows,
         }
         (probe_dir / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
@@ -703,7 +707,10 @@ def test_longctx_v1_packager_positive_e2e_constructed_and_real(tmp_path):
     cfg_real = "qwen35-9b-longctx-v1_20261201_real"
     idx_real = packager.package(src_real, out_real, cfg_real, tok_real, lic_real, profile=LONGCTX_PROFILE)
     assert "non_quality_constructed_fixture" not in idx_real
-    assert (out_real / "config-entry.json").is_file()
+    assert idx_real["staged_only"] is True
+    assert idx_real["publishable"] is False
+    assert (out_real / "staged-entry.json").is_file()
+    assert not (out_real / "config-entry.json").exists()
     assert not (out_real / "mock-fixture-receipt.json").exists()
     m_real = json.loads((out_real / cfg_real / "manifest.json").read_text())
     q_real = json.loads((out_real / cfg_real / "qualification.json").read_text())
@@ -1217,7 +1224,8 @@ def test_review_301_finding_8_9_10_12_snapshot_binding_raw_seal_and_source_pins(
         src_desc, tmp_path / "out_desc_ok", "cfg-do", tok_d, lic_d,
         expected_source_pins=descriptive_pin, profile=LONGCTX_PROFILE,
     )
-    assert (tmp_path / "out_desc_ok/config-entry.json").is_file()
+    assert (tmp_path / "out_desc_ok/staged-entry.json").is_file()
+    assert not (tmp_path / "out_desc_ok/config-entry.json").exists()
     assert idx_desc["name"] == "cfg-do"
 
 
@@ -1226,6 +1234,7 @@ def test_review_301_finding_12_finalize_cli_forwards_longctx_profile_and_expecte
     source = tmp_path / "source"
     (source / "golden").mkdir(parents=True)
     (source / "golden/meta.json").write_text(json.dumps({"source_pin": {}}))
+    (source / "golden/windows.json").write_text(json.dumps({"profile": LONGCTX_PROFILE}))
     calls = []
 
     class Packaged(Exception):
@@ -1256,3 +1265,263 @@ def test_review_301_finding_12_finalize_cli_forwards_longctx_profile_and_expecte
     assert len(calls) == 1
     assert calls[0][1]["profile"] == LONGCTX_PROFILE
     assert calls[0][1]["expected_source_pins"] == {"expected": "longctx-pins"}
+
+
+def test_review_321_findings_1_2_7_12_13_validator_and_sealer_hardening(tmp_path):
+    # Finding #1: geometry="official-full" or official_full key refused by BOTH sealer and packager
+    src1, tok1, lic1, _ = _stage_raw_real_longctx_source(tmp_path / "f1_geom")
+    meta_path = src1 / "golden/meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["geometry"] = "official-full"
+    meta_path.write_bytes(canonical(meta) + b"\n")
+    with pytest.raises(ValueError, match="official-full"):
+        validator.validate_reference_only(src1, seal=True)
+    assert not (src1 / "golden-seal.json").exists()
+
+    src1b, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "f1_key")
+    m1b = json.loads((src1b / "golden/meta.json").read_text())
+    m1b["official_full"] = {"schema": "cuteafd.reference.official-full/1"}
+    (src1b / "golden/meta.json").write_bytes(canonical(m1b) + b"\n")
+    with pytest.raises(ValueError, match="official-full"):
+        validator.validate_reference_only(src1b, seal=True)
+
+    # Finding #2: probe meta missing/mismatched source_pin or bad execution policy refused
+    src2, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "f2_pin")
+    pmeta_path = src2 / "golden/prefix-gate-16-24K/meta.json"
+    pmeta = json.loads(pmeta_path.read_text())
+    pmeta["source_pin"] = {"checkpoint": "Other/Model", "revision": "9" * 40}
+    pmeta_path.write_bytes(canonical(pmeta) + b"\n")
+    with pytest.raises(ValueError, match="source_pin"):
+        validator.validate_reference_only(src2, seal=True)
+
+    src2b, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "f2_cache")
+    pmeta_b = json.loads((src2b / "golden/prefix-gate-16-24K/meta.json").read_text())
+    pmeta_b["use_cache"] = True
+    (src2b / "golden/prefix-gate-16-24K/meta.json").write_bytes(canonical(pmeta_b) + b"\n")
+    with pytest.raises(ValueError, match="execution policy"):
+        validator.validate_reference_only(src2b, seal=True)
+
+    # Finding #7: canonical longest_boundary F32 array differing from 24-32K extended probe tail refused
+    src7, _, _, panel7 = _stage_raw_real_longctx_source(tmp_path / "f7_lb")
+    longest = max(panel7["windows"], key=lambda w: len(w["tokens"]))
+    lb_logits_path = src7 / "golden/windows" / longest["id"] / "logits.bin"
+    arr = np.frombuffer(lb_logits_path.read_bytes(), dtype="<f4").copy().reshape(LONGCTX_SCORED_ROWS, 1025)
+    arr[0, 5] += np.float32(1e-3)
+    new_bytes = arr.tobytes()
+    lb_logits_path.write_bytes(new_bytes)
+    # Update proof's longest_boundary hash to match the altered canonical file so ONLY the cross-run F32 check catches it!
+    m7 = json.loads((src7 / "golden/meta.json").read_text())
+    m7["prefix_qualification"]["longest_boundary"]["logits_sha256"] = _sha256_bytes(new_bytes)
+    (src7 / "golden/meta.json").write_bytes(canonical(m7) + b"\n")
+    c7 = json.loads((src7 / "reference.json").read_text())
+    c7["source"]["prefix_qualification"]["longest_boundary"]["logits_sha256"] = _sha256_bytes(new_bytes)
+    (src7 / "reference.json").write_bytes(canonical(c7) + b"\n")
+    with pytest.raises(ValueError, match="independent 24-32K extended probe"):
+        validator.validate_reference_only(src7, seal=True)
+
+    # Finding #12: symlinked prefix-gate-* directory pointing outside golden refused before sealing
+    src12, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "f12_sym")
+    probe_dir = src12 / "golden/prefix-gate-16-24K"
+    external = tmp_path / "external_probe"
+    probe_dir.rename(external)
+    probe_dir.symlink_to(external)
+    with pytest.raises(ValueError, match="symlinked"):
+        validator.validate_reference_only(src12, seal=True)
+    assert not (src12 / "golden-seal.json").exists()
+
+    # Finding #13: vocab mismatch across proof (1025) vs rows/reference (1026) refused BEFORE sealing
+    src13, _, _, _ = _stage_raw_real_longctx_source(tmp_path / "f13_vocab", vocab_size=1025)
+    r13 = json.loads((src13 / "full/rows.json").read_text())
+    r13["vocab"] = 1026
+    (src13 / "full/rows.json").write_bytes(canonical(r13) + b"\n")
+    with pytest.raises(ValueError, match="vocabulary mismatch"):
+        validator.validate_reference_only(src13, seal=True)
+    assert not (src13 / "golden-seal.json").exists()
+    assert not (src13 / "full.sha256.json").exists()
+
+
+def test_review_321_findings_3_4_8_9_10_packager_and_finalizer_hardening(tmp_path, monkeypatch):
+    # Finding #3: missing license fails atomically without populating --out; retry after fix succeeds!
+    src3, tok3, lic3, _ = _stage_longctx_source(tmp_path / "f3_atomic", constructed=True)
+    out3 = tmp_path / "out_atomic"
+    missing_lic = tmp_path / "does_not_exist_LICENSE"
+    with pytest.raises(ValueError, match="missing license"):
+        packager.package(
+            src3, out3, "cfg-atomic", tok3, missing_lic,
+            profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+        )
+    assert not out3.exists()
+    # Also test mid-staging failure (e.g., validate_public_text failure on README) leaves --out untouched
+    monkeypatch.setattr(packager, "validate_public_text", lambda *a, **k: (_ for _ in ()).throw(ValueError("simulated README failure")))
+    with pytest.raises(ValueError, match="simulated README failure"):
+        packager.package(
+            src3, out3, "cfg-atomic", tok3, lic3,
+            profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+        )
+    assert not out3.exists()
+    monkeypatch.undo()
+    # Retry with valid inputs now succeeds cleanly!
+    receipt = packager.package(
+        src3, out3, "cfg-atomic", tok3, lic3,
+        profile=LONGCTX_PROFILE, allow_constructed_fixture=True,
+    )
+    assert receipt["publication_status"] == "CONSTRUCTED_MOCK_ONLY"
+    assert out3.is_dir()
+
+    # Finding #4: finalize-fidelity-dataset.py checks --profile against panel BEFORE sealing writes anything!
+    src4, tok4, lic4, _ = _stage_raw_real_longctx_source(tmp_path / "f4_profile")
+    # Point --profile standard --seal at a longctx-v1 panel -> fails before any seal or validation file is created
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "finalize-fidelity-dataset.py",
+            "--source", str(src4),
+            "--out", str(tmp_path / "out_f4"),
+            "--tokenizer", str(tok4),
+            "--license", str(lic4),
+            "--config", "cfg-f4",
+            "--profile", "standard",
+            "--seal",
+        ],
+    )
+    with pytest.raises(ValueError, match="non-standard panel profile"):
+        finalizer.main()
+    assert not (src4 / "golden-seal.json").exists()
+    assert not (src4 / "full.sha256.json").exists()
+    assert not (src4 / "reference-validation.json").exists()
+
+    # Finding #8: deleting or altering a raw probe logits.bin on disk AFTER sealing is caught by package()
+    src8, tok8, lic8, _ = _stage_raw_real_longctx_source(tmp_path / "f8_disk")
+    val8 = validator.validate_reference_only(src8, seal=True)
+    (src8 / "reference-validation.json").write_bytes(canonical(val8) + b"\n")
+    probe_bin = next((src8 / "golden/prefix-gate-16-24K").glob("*/logits.bin"))
+    probe_bin.unlink()
+    out8 = tmp_path / "out_f8"
+    with pytest.raises(ValueError, match="missing, altered, or unsealed"):
+        packager.package(src8, out8, "cfg-f8", tok8, lic8, profile=LONGCTX_PROFILE)
+    assert not out8.exists()
+
+    # Finding #10: standard panel without reference_snapshot or snapshot_revision is NOT rejected by validate_snapshot_binding
+    from fidelity_windows import validate_snapshot_binding
+    std_panel = {"schema": SET_SCHEMA, "family": "qwen3_5", "checkpoint": "Qwen/Qwen3.5-9B", "generation_arm": {"checkpoint": "Qwen/Qwen3.5-9B"}}
+    with pytest.raises(ValueError, match="longctx-v1"):
+        validate_snapshot_binding(std_panel, {"snapshot_revision": "1" * 40})
+
+
+def test_review_321_findings_5_6_11_qualify_prefix_snapshot_pins_and_converter(tmp_path, monkeypatch):
+    from types import ModuleType, SimpleNamespace
+    from fidelity_windows import load_set, validate_snapshot_binding
+    if "torch" not in sys.modules:
+        fake_torch = ModuleType("torch")
+        fake_torch.einsum = lambda *a, **k: None
+        fake_torch.get_default_dtype = lambda: "float32"
+        fake_torch.set_default_dtype = lambda d: None
+        fake_nn = ModuleType("torch.nn")
+        fake_f = ModuleType("torch.nn.functional")
+        fake_f.linear = lambda *a, **k: None
+        fake_nn.functional = fake_f
+        fake_torch.nn = fake_nn
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+        monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_f)
+    si_spec = importlib.util.spec_from_file_location(
+        "shape_invariant_longctx_test", ROOT / "python/reference/shape_invariant.py"
+    )
+    shape_invariant = importlib.util.module_from_spec(si_spec)
+    si_spec.loader.exec_module(shape_invariant)
+
+    # Finding #6: longctx-v1 panel pinning only snapshot_revision (missing checkpoint/config/tokenizer) refused
+    base = _make_longctx_panel(constructed=False)
+    for drop_key in ("checkpoint", "snapshot_revision", "config_sha256", "tokenizer_sha256"):
+        bad = copy.deepcopy(base)
+        del bad["reference_snapshot"][drop_key]
+        bad["set_sha256"] = set_hash(bad)
+        with pytest.raises(ValueError, match="reference_snapshot"):
+            validate_set(bad)
+
+    # Finding #11: validate_qualification refuses missing source_pin on longctx-v1 unconditionally
+    identity = copy.deepcopy(base["reference_snapshot"])
+    pin = {"checkpoint": base["checkpoint"], "revision": "1" * 40, "modeling_sha256": "3" * 64, "source_tree_sha256": "4" * 64}
+    proof = _make_prefix2_proof(base, identity, pin)
+    with pytest.raises(ValueError, match="source_pin"):
+        validate_qualification(proof, base, identity)
+
+    # Finding #11: make-fidelity-reference.py::convert_windows refuses mismatched source_pin BEFORE creating rows_dir
+    conv_spec = importlib.util.spec_from_file_location("make_fidelity_ref_test", ROOT / "scripts/bench/make-fidelity-reference.py")
+    converter = importlib.util.module_from_spec(conv_spec)
+    conv_spec.loader.exec_module(converter)
+    conv_dir = tmp_path / "conv"
+    (conv_dir / "golden").mkdir(parents=True)
+    win_file = conv_dir / "windows.json"
+    win_file.write_bytes(canonical(base) + b"\n")
+    bad_meta = {
+        "schema": "cuteafd.fidelity.golden/2",
+        "set_sha256": base["set_sha256"],
+        "family": base["family"],
+        "checkpoint": base["checkpoint"],
+        "snapshot_identity": identity,
+        "source_pin": {"checkpoint": base["checkpoint"], "revision": "9" * 40},
+        "prefix_qualification": proof,
+        "windows": [],
+    }
+    (conv_dir / "golden/meta.json").write_bytes(canonical(bad_meta) + b"\n")
+    rows_dir = conv_dir / "rows_out"
+    conv_args = SimpleNamespace(
+        windows=win_file, golden=conv_dir / "golden", rows_dir=rows_dir,
+        top_k=32, out=conv_dir / "ref.json", model=base["checkpoint"],
+    )
+    with pytest.raises(ValueError, match="source_pin"):
+        converter.convert_windows(conv_args)
+    assert not rows_dir.exists()
+
+    # Finding #5: exercise the REAL shape_invariant.qualify() -> qualify_prefix() path on a valid longctx-v1 panel!
+    vocab_size = 1025
+    base_f32 = np.full(vocab_size, -9.0, dtype="<f4")
+    base_f32[0] = -1.0
+    qual_out = tmp_path / "qual_out"
+    qual_out.mkdir()
+    panel_path = tmp_path / "panel.json"
+    panel_path.write_bytes(canonical(base) + b"\n")
+
+    executed_bands = []
+
+    def fake_golden_execute(probe_args):
+        # Calls the exact load_set(probe_args.windows, family) path that real family golden runners call!
+        probe_manifest = load_set(probe_args.windows, base["family"])
+        assert probe_manifest["schema"] == LONGCTX_PREFIX_PROBE_SCHEMA
+        assert len(probe_manifest["windows"]) == 2
+        executed_bands.append(probe_manifest["length_band"])
+        meta_windows = []
+        for pw in probe_manifest["windows"]:
+            sub = probe_args.out / pw["id"]
+            sub.mkdir(parents=True)
+            np.asarray(pw["tokens"], dtype="<i4").tofile(sub / "tokens.bin")
+            positions = list(range(pw["score_from"], len(pw["tokens"])))
+            block = np.broadcast_to(base_f32, (len(positions), vocab_size)).copy()
+            (sub / "logits.bin").write_bytes(block.tobytes())
+            meta_windows.append({
+                "id": pw["id"], "path": pw["id"],
+                "positions": positions, "vocab": vocab_size,
+            })
+        probe_meta = {
+            "set_sha256": probe_manifest["set_sha256"],
+            "family": probe_manifest["family"],
+            "checkpoint": probe_manifest["checkpoint"],
+            "snapshot_identity": identity,
+            "source_pin": pin,
+            "attention": "eager",
+            "mtp": False,
+            "use_cache": False,
+            "windows": meta_windows,
+        }
+        (probe_args.out / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
+
+    runner_args = SimpleNamespace(windows=panel_path, out=qual_out, layers=None)
+    qual_proof = shape_invariant.qualify(runner_args, base, fake_golden_execute)
+    assert executed_bands == ["16-24K", "24-32K"]
+    assert qual_proof["schema"] == LONGCTX_PREFIX_SCHEMA
+    assert (qual_out / "prefix-qualification.json").is_file()
+    validate_longctx_prefix_qualification(qual_proof, base, identity, pin)
+    # Direct load_set() on the written probe outside qualify_prefix STILL fails closed!
+    with pytest.raises(ValueError, match="unsupported fidelity set schema"):
+        load_set(qual_out / "prefix-gate-16-24K/windows.json")

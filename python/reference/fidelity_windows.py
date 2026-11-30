@@ -1,6 +1,7 @@
 """Host-only contracts shared by the set builder, goldens and converter."""
 from __future__ import annotations
 
+import contextvars
 import copy
 import ctypes
 import gc
@@ -386,6 +387,15 @@ def _is_sha256_hex(value) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+def _is_revision_hex(value) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
+
+
+_ACTIVE_LONGCTX_PROBE_CTX: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "_ACTIVE_LONGCTX_PROBE_CTX", default=None
+)
+
+
 def is_constructed_fixture_flag(doc: dict, label: str = "document") -> bool:
     """Return True iff `non_quality_constructed_fixture` is present and literal True.
 
@@ -399,20 +409,35 @@ def is_constructed_fixture_flag(doc: dict, label: str = "document") -> bool:
     return True
 
 
+def _validate_longctx_pinned_snapshot(manifest: dict) -> dict:
+    """Require complete pinned reference_snapshot identity on longctx-v1 panels (Finding #6)."""
+    pinned = manifest.get("reference_snapshot")
+    if not isinstance(pinned, dict):
+        raise ValueError("longctx-v1 panel requires explicit reference_snapshot mapping")
+    ckpt = pinned.get("checkpoint")
+    rev = pinned.get("snapshot_revision")
+    cfg_sha = pinned.get("config_sha256")
+    tok_sha = pinned.get("tokenizer_sha256")
+    if (not isinstance(ckpt, str) or not ckpt.strip()
+            or not _is_revision_hex(rev)
+            or not _is_sha256_hex(cfg_sha)
+            or not _is_sha256_hex(tok_sha)):
+        raise ValueError(
+            "longctx-v1 reference_snapshot must pin checkpoint, 40-hex snapshot_revision, "
+            "64-hex config_sha256, and 64-hex tokenizer_sha256"
+        )
+    if manifest.get("tokenizer_sha256") not in (None, tok_sha):
+        raise ValueError("longctx-v1 panel tokenizer_sha256 differs from reference_snapshot.tokenizer_sha256")
+    return pinned
+
+
 def validate_snapshot_binding(manifest: dict, identity: dict) -> None:
-    """Verify golden snapshot_identity matches the panel's pinned reference_snapshot."""
+    """Verify golden snapshot_identity matches the longctx-v1 panel's pinned reference_snapshot."""
+    if manifest.get("profile") != LONGCTX_PROFILE:
+        raise ValueError("validate_snapshot_binding applies only to longctx-v1 panels")
     if not isinstance(identity, dict) or not identity.get("snapshot_revision"):
         raise ValueError("reference prefix/2 qualification lacks snapshot identity")
-    pinned = manifest.get("reference_snapshot")
-    if pinned is None:
-        arm = manifest.get("generation_arm", {})
-        pinned = {
-            k: arm[k]
-            for k in ("checkpoint", "snapshot_revision", "config_sha256", "tokenizer_sha256")
-            if k in arm
-        }
-    if not isinstance(pinned, dict) or not pinned.get("snapshot_revision"):
-        raise ValueError("longctx-v1 panel lacks pinned reference_snapshot identity")
+    pinned = _validate_longctx_pinned_snapshot(manifest)
     for key, expected in pinned.items():
         if identity.get(key) != expected:
             raise ValueError(f"golden snapshot_identity.{key} differs from panel pinned snapshot")
@@ -435,6 +460,7 @@ def _validate_longctx_v1_set(manifest: dict, *, allow_constructed_fixture: bool 
         raise ValueError("fidelity set hash mismatch")
     if is_constructed_fixture_flag(manifest, "longctx-v1 manifest") and not allow_constructed_fixture:
         raise ValueError("non_quality_constructed_fixture is refused outside explicit mock-test mode")
+    _validate_longctx_pinned_snapshot(manifest)
     if manifest.get("quick_windows") != []:
         raise ValueError("longctx-v1 sets must have empty quick_windows")
     windows = manifest.get("windows")
@@ -560,8 +586,17 @@ def validate_set(manifest: dict, *, allow_constructed_fixture: bool = False) -> 
 
 def load_set(path: Path, family: str | None = None, *, allow_constructed_fixture: bool = False) -> dict:
     payload = json.loads(path.read_text())
-    manifest = (validate_set(payload, allow_constructed_fixture=True)
-                if allow_constructed_fixture else validate_set(payload))
+    active_probe = _ACTIVE_LONGCTX_PROBE_CTX.get()
+    if (active_probe is not None
+            and payload.get("schema") == LONGCTX_PREFIX_PROBE_SCHEMA
+            and path.resolve() == active_probe[0]
+            and payload.get("set_sha256") == active_probe[2]):
+        manifest = validate_longctx_prefix_probe(
+            payload, active_probe[1], allow_constructed_fixture=active_probe[3]
+        )
+    else:
+        manifest = (validate_set(payload, allow_constructed_fixture=True)
+                    if allow_constructed_fixture else validate_set(payload))
     if family is not None and manifest["family"] != family:
         raise ValueError(f"set family {manifest['family']} does not match {family}")
     from fidelity_media import has_media_adapter
@@ -628,8 +663,151 @@ def prefix_comparison(short: np.ndarray, extended: np.ndarray) -> dict:
             "argmax_disagreements": int(np.count_nonzero(left.argmax(1) != right.argmax(1)))}
 
 
+def _qualify_longctx_prefix2(a, manifest: dict, execute) -> dict:
+    """Execute both band-contained longctx-v1 prefix/2 probes through the family golden runner."""
+    allow_constructed = is_constructed_fixture_flag(manifest, "longctx-v1 manifest")
+    validate_set(manifest, allow_constructed_fixture=allow_constructed)
+    bands_proof: dict[str, dict] = {}
+    shared_identity = None
+    shared_pin = None
+    shared_vocab = None
+    longest_window = max(manifest["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    longest_ext_array = None
+
+    for band in ("16-24K", "24-32K"):
+        source_wid = longest_window["id"] if band == "24-32K" else None
+        probe_panel = build_longctx_prefix_probe(
+            manifest, band, source_wid, allow_constructed_fixture=allow_constructed
+        )
+        root = a.out / f"prefix-gate-{band}"
+        if root.exists():
+            raise ValueError(f"longctx-v1 prefix probe output directory already exists: {root}")
+        root.mkdir(parents=True)
+        windows_path = root / "input.json"
+        windows_path.write_bytes(canonical(probe_panel) + b"\n")
+        probe = copy.copy(a)
+        probe.windows, probe.out, probe.layers, probe._prefix_probe = windows_path, root, None, True
+        ctx_token = _ACTIVE_LONGCTX_PROBE_CTX.set(
+            (windows_path.resolve(), manifest, probe_panel["set_sha256"], allow_constructed)
+        )
+        try:
+            execute(probe)
+        finally:
+            _ACTIVE_LONGCTX_PROBE_CTX.reset(ctx_token)
+        # Ensure the sealed probe panel is preserved verbatim at root/windows.json for downstream validation.
+        (root / "windows.json").write_bytes(canonical(probe_panel) + b"\n")
+        meta = json.loads((root / "meta.json").read_text())
+        if (meta.get("set_sha256") != probe_panel["set_sha256"]
+                or meta.get("family") != manifest["family"]
+                or meta.get("checkpoint") != manifest["checkpoint"]):
+            raise ValueError(f"longctx-v1 {band} prefix probe provenance mismatch")
+        if (meta.get("mtp") is not False or meta.get("use_cache") is not False
+                or meta.get("attention") != "eager"
+                or meta.get("geometry", "tiled") != "tiled"
+                or "official_full" in meta):
+            raise ValueError(f"longctx-v1 {band} prefix probe execution policy differs")
+        snap = meta.get("snapshot_identity")
+        validate_snapshot_binding(manifest, snap)
+        pin = meta.get("source_pin")
+        if not isinstance(pin, dict) or not pin:
+            raise ValueError(f"longctx-v1 {band} prefix probe missing source_pin")
+        if shared_identity is None:
+            shared_identity, shared_pin = snap, pin
+        else:
+            if snap != shared_identity or pin != shared_pin:
+                raise ValueError("longctx-v1 prefix/2 probes disagree on snapshot_identity or source_pin")
+        entries = {w["id"]: w for w in meta["windows"]}
+        if len(entries) != 2 or set(entries) != {"prefix_short", "prefix_extended"}:
+            raise ValueError(f"longctx-v1 {band} prefix probe window coverage mismatch")
+        arrays, hashes = [], []
+        for window in probe_panel["windows"]:
+            entry = entries[window["id"]]
+            if entry.get("media", []) != []:
+                raise ValueError("longctx-v1 prefix probe forbids media")
+            positions = list(range(window["score_from"], len(window["tokens"])))
+            if entry["positions"] != positions:
+                raise ValueError(f"longctx-v1 {band} prefix probe positions mismatch")
+            vocab = entry.get("vocab")
+            if type(vocab) is not int or vocab < LONGCTX_MIN_VOCAB:
+                raise ValueError(f"longctx-v1 {band} prefix probe requires vocab > 1024")
+            if shared_vocab is None:
+                shared_vocab = vocab
+            elif vocab != shared_vocab:
+                raise ValueError("longctx-v1 prefix/2 probes disagree on vocabulary size")
+            folder = (root / entry["path"]).resolve()
+            if not folder.is_relative_to(root.resolve()) or folder.is_symlink():
+                raise ValueError("longctx-v1 prefix probe path escapes output")
+            if not np.array_equal(np.fromfile(folder / "tokens.bin", dtype="<i4"), window["tokens"]):
+                raise ValueError(f"longctx-v1 {band} prefix probe tokens mismatch")
+            path = folder / "logits.bin"
+            if path.is_symlink() or path.stat().st_size != len(positions) * vocab * 4:
+                raise ValueError(f"longctx-v1 {band} prefix probe logits extent mismatch")
+            arr = np.memmap(path, dtype="<f4", mode="r", shape=(len(positions), vocab))
+            arrays.append(arr)
+            hashes.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        result = prefix_comparison(*arrays)
+        if not result["passed"]:
+            raise ValueError(f"longctx-v1 {band} prefix/2 invariance failed; see {root}")
+        bands_proof[band] = {
+            "length_band": band,
+            "source_window": probe_panel["source_window"],
+            "source_window_tokens_sha256": probe_panel["source_window_tokens_sha256"],
+            "canonical_score_from": probe_panel["canonical_score_from"],
+            "proof_score_from": probe_panel["proof_score_from"],
+            "lengths": probe_panel["lengths"],
+            "slice_tokens_sha256": probe_panel["slice_tokens_sha256"],
+            "proof_range_note": probe_panel["proof_range_note"],
+            "fixed_rows": 128,
+            "logits_sha256": hashes,
+            **result,
+        }
+        if band == "24-32K":
+            longest_ext_array = np.array(arrays[1][LONGCTX_PROOF_SHIFT:], dtype="<f4", copy=True)
+
+    assert longest_ext_array is not None and shared_vocab is not None
+    if (longest_ext_array.shape != (LONGCTX_SCORED_ROWS, shared_vocab)
+            or not bool(np.isfinite(longest_ext_array).all())):
+        raise ValueError("longctx-v1 longest_boundary tail logits invalid or non-finite")
+    longest_boundary = {
+        "source_window": longest_window["id"],
+        "source_window_tokens_sha256": tokens_sha256(longest_window["tokens"]),
+        "canonical_score_from": longest_window["score_from"],
+        "length": len(longest_window["tokens"]),
+        "rows": LONGCTX_SCORED_ROWS,
+        "vocab": shared_vocab,
+        "passed": True,
+        "finite": True,
+        "bit_exact": True,
+        "different_rows": [],
+        "argmax_disagreements": 0,
+        "logits_sha256": hashlib.sha256(longest_ext_array.tobytes()).hexdigest(),
+    }
+    proof = {
+        "schema": LONGCTX_PREFIX_SCHEMA,
+        "profile": LONGCTX_PROFILE,
+        "family": manifest["family"],
+        "set_sha256": manifest["set_sha256"],
+        "snapshot_identity": shared_identity,
+        "source_pin": shared_pin,
+        "fixed_rows": 128,
+        "vocab": shared_vocab,
+        "passed": True,
+        "finite": True,
+        "bands": bands_proof,
+        "longest_boundary": longest_boundary,
+    }
+    if allow_constructed:
+        proof["non_quality_constructed_fixture"] = True
+    validate_longctx_prefix_qualification(
+        proof, manifest, shared_identity, shared_pin, allow_constructed_fixture=allow_constructed
+    )
+    return proof
+
+
 def qualify_prefix(a, manifest: dict, execute) -> dict:
     """Fail closed before the full panel; execute the family's actual golden loop."""
+    if manifest.get("profile") == LONGCTX_PROFILE:
+        return _qualify_longctx_prefix2(a, manifest, execute)
     def gate_start(w):
         return max([64] + [s["start"] + s["len"] for s in w.get("media", [])])
     media_panel = any(w.get("media") for w in manifest["windows"])
@@ -758,6 +936,9 @@ def build_longctx_prefix_probe(
         "proof_only": True,
         "family": full_panel["family"],
         "checkpoint": full_panel["checkpoint"],
+        "reference_snapshot": copy.deepcopy(full_panel["reference_snapshot"]),
+        **({"tokenizer_sha256": full_panel["tokenizer_sha256"]} if "tokenizer_sha256" in full_panel else {}),
+        **({"generation_arm": copy.deepcopy(full_panel["generation_arm"])} if "generation_arm" in full_panel else {}),
         "parent_set_sha256": full_panel["set_sha256"],
         "length_band": band,
         "source_window": source["id"],
@@ -800,7 +981,8 @@ def validate_longctx_prefix_probe(
         raise ValueError("non_quality_constructed_fixture prefix probe refused outside mock-test mode")
     if (probe_panel.get("parent_set_sha256") != full_panel["set_sha256"]
             or probe_panel.get("family") != full_panel["family"]
-            or probe_panel.get("checkpoint") != full_panel["checkpoint"]):
+            or probe_panel.get("checkpoint") != full_panel["checkpoint"]
+            or probe_panel.get("reference_snapshot") != full_panel["reference_snapshot"]):
         raise ValueError("longctx-v1 prefix probe parent identity mismatch")
     band = probe_panel.get("length_band")
     if band not in LONGCTX_BAND_PROOF_MIN_CANONICAL_SCORE_FROM:
@@ -893,9 +1075,8 @@ def validate_longctx_prefix_qualification(
     proof_pin = proof.get("source_pin")
     if not isinstance(proof_pin, dict) or not proof_pin:
         raise ValueError("prefix/2 qualification requires non-empty source_pin")
-    if source_pin is not None:
-        if not isinstance(source_pin, dict) or not source_pin or proof_pin != source_pin:
-            raise ValueError("prefix/2 qualification source_pin mismatches golden metadata")
+    if not isinstance(source_pin, dict) or not source_pin or proof_pin != source_pin:
+        raise ValueError("prefix/2 qualification source_pin mismatches golden metadata")
     windows_by_id = {w["id"]: w for w in manifest["windows"]}
     bands = proof.get("bands")
     if not isinstance(bands, dict) or set(bands.keys()) != {"16-24K", "24-32K"}:
@@ -948,6 +1129,8 @@ def validate_longctx_prefix_qualification(
     lb_src = windows_by_id.get(lb.get("source_window"))
     if lb_src is None or len(lb_src["tokens"]) != max_len or max_len > LONGCTX_MAX_TOKENS:
         raise ValueError("prefix/2 longest_boundary must reference a longest canonical window (<= 32768)")
+    if bands["24-32K"]["source_window"] != lb_src["id"]:
+        raise ValueError("prefix/2 24-32K band probe must target the same longest canonical window as longest_boundary")
     if (lb.get("source_window_tokens_sha256") != tokens_sha256(lb_src["tokens"])
             or type(lb.get("canonical_score_from")) is not int
             or lb.get("canonical_score_from") != lb_src["score_from"]

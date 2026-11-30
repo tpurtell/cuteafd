@@ -20,7 +20,7 @@ import numpy as np
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python/reference"))
-from fidelity_windows import canonical, load_set, validate_qualification
+from fidelity_windows import LONGCTX_PROFILE, canonical, load_set, validate_qualification, validate_reference
 
 
 def tail_log_mass(logp, order):
@@ -36,7 +36,10 @@ def convert_windows(args) -> None:
     if (meta.get("set_sha256") != manifest["set_sha256"] or meta.get("checkpoint") != manifest["checkpoint"]
             or meta.get("family") != manifest["family"]):
         raise ValueError("golden/set checkpoint or set hash mismatch")
-    validate_qualification(meta.get("prefix_qualification"), manifest, meta.get("snapshot_identity"))
+    if manifest.get("profile") == LONGCTX_PROFILE:
+        validate_reference(meta, manifest)
+    else:
+        validate_qualification(meta.get("prefix_qualification"), manifest, meta.get("snapshot_identity"))
     entries = {entry["id"]: entry for entry in meta["windows"]}
     if len(entries) != len(meta["windows"]) or set(entries) != {w["id"] for w in manifest["windows"]}:
         raise ValueError("golden must contain exactly the set's windows")
@@ -163,6 +166,8 @@ def main() -> None:
         if (meta.get("set_sha256") != manifest["set_sha256"] or meta.get("checkpoint") != manifest["checkpoint"]
                 or meta.get("family") != manifest["family"]):
             raise ValueError("golden/set checkpoint or set hash mismatch")
+        if manifest.get("profile") == LONGCTX_PROFILE:
+            raise ValueError("legacy single-window conversion is not supported for longctx-v1")
         validate_qualification(meta.get("prefix_qualification"), manifest, meta.get("snapshot_identity"))
         windows = [w for w in manifest["windows"] if w["id"] == args.legacy_window]
         entries = [w for w in meta["windows"] if w["id"] == args.legacy_window]

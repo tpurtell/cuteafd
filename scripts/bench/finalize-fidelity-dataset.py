@@ -105,6 +105,17 @@ def main():
     parser.add_argument('--identity-proof', type=Path, help='audited token-identity proof to a later manifest')
     parser.add_argument('--text-source-description', help='public hosted-text provenance, forwarded to the reference packager')
     args = parser.parse_args()
+    # Finding #4: verify requested --profile against the input panel BEFORE validation/sealing writes anything.
+    windows_path = args.source / 'golden/windows.json'
+    if windows_path.is_file():
+        panel = json.loads(windows_path.read_bytes())
+        panel_profile = panel.get('profile')
+        if args.profile == 'longctx-v1':
+            if panel_profile != 'longctx-v1':
+                raise ValueError('finalize --profile longctx-v1 requires a panel with profile="longctx-v1"')
+        else:
+            if panel_profile is not None:
+                raise ValueError('finalize --profile standard refuses a non-standard panel profile')
     validator = load_tool('validate-fidelity-dataset')
     result = validator.validate_reference_only(args.source, seal=args.seal)
     (args.source / 'reference-validation.json').write_text(json.dumps(result, indent=2) + '\n')

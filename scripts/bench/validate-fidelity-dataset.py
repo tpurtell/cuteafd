@@ -28,17 +28,33 @@ def validate_reference_only(root, *, seal=False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/reference'))
     from fidelity_windows import (
         LONGCTX_PROFILE,
+        LONGCTX_PROOF_SHIFT,
+        LONGCTX_SCORED_ROWS,
         canonical,
         is_constructed_fixture_flag,
         load_set,
         prefix_comparison,
         validate_longctx_prefix_probe,
         validate_qualification,
+        validate_reference,
         validate_snapshot_binding,
         validate_text_source,
     )
     root = root.resolve()
     golden = root / 'golden'
+
+    def no_symlink_under(base, path):
+        rel = path.relative_to(base)
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f'symlinked dataset path refused: {cur.relative_to(base)}')
+        resolved = path.resolve()
+        if not resolved.is_relative_to(base.resolve()):
+            raise ValueError(f'dataset path escapes root: {path}')
+        return resolved
+
     manifest = load_set(golden / 'windows.json')
     is_longctx = manifest.get('profile') == LONGCTX_PROFILE
     validate_text_source(manifest)
@@ -59,19 +75,28 @@ def validate_reference_only(root, *, seal=False):
         if any(identity.get(key) != value for key, value in snapshot.items()):
             raise ValueError('golden snapshot identity mismatch')
     proof = meta.get('prefix_qualification')
+    band2_ext_logits = None
+    required_probe_relpaths = set()
+    proof_vocab = None
     if is_longctx:
-        source_pin = meta.get('source_pin')
-        if not isinstance(source_pin, dict) or not source_pin:
-            raise ValueError('longctx-v1 reference validation requires non-empty golden source_pin')
-        validate_qualification(proof, manifest, identity, source_pin=source_pin)
+        # Finding #1: enforce full tiled-only reference admission (rejects official-full & official_full key).
+        proof_vocab = validate_reference(meta, manifest)
+        source_pin = meta['source_pin']
         probes = sorted(golden.glob('prefix-gate-*/meta.json'))
         if len(probes) != 2:
             raise ValueError('longctx-v1 reference requires two raw band prefix/2 probes (16-24K and 24-32K)')
         seen_bands = set()
         for probe_meta_path in probes:
+            # Finding #12: reject symlinked probe directories or files before reading.
             probe_root = probe_meta_path.parent
+            no_symlink_under(golden, probe_root)
+            no_symlink_under(golden, probe_meta_path)
+            probe_win_path = probe_root / 'windows.json'
+            no_symlink_under(golden, probe_win_path)
+            required_probe_relpaths.add(str(probe_meta_path.relative_to(root)))
+            required_probe_relpaths.add(str(probe_win_path.relative_to(root)))
             probe_meta = json.loads(probe_meta_path.read_text())
-            probe_set = json.loads((probe_root / 'windows.json').read_text())
+            probe_set = json.loads(probe_win_path.read_text())
             validate_longctx_prefix_probe(probe_set, manifest)
             band = probe_set['length_band']
             if band in seen_bands:
@@ -79,12 +104,19 @@ def validate_reference_only(root, *, seal=False):
             seen_bands.add(band)
             band_proof = proof['bands'][band]
             source = next((w for w in manifest['windows'] if w['id'] == band_proof['source_window']), None)
+            # Finding #2: require raw probe source_pin & tiled execution policy to match golden.
             if (source is None or probe_set['source_window'] != band_proof['source_window']
                     or probe_meta.get('set_sha256') != probe_set['set_sha256']
                     or probe_meta.get('family') != manifest['family']
                     or probe_meta.get('checkpoint') != manifest['checkpoint']
-                    or probe_meta.get('snapshot_identity') != identity):
-                raise ValueError(f'prefix/2 {band} probe provenance mismatch')
+                    or probe_meta.get('snapshot_identity') != identity
+                    or probe_meta.get('source_pin') != source_pin
+                    or probe_meta.get('mtp') is not False
+                    or probe_meta.get('use_cache') is not False
+                    or probe_meta.get('attention') != 'eager'
+                    or probe_meta.get('geometry', 'tiled') != 'tiled'
+                    or 'official_full' in probe_meta):
+                raise ValueError(f'prefix/2 {band} probe provenance, source_pin, or tiled execution policy mismatch')
             if len(probe_set['windows']) != 2 or len(probe_meta['windows']) != 2:
                 raise ValueError(f'prefix/2 {band} probe coverage mismatch')
             arrays = []
@@ -92,22 +124,33 @@ def validate_reference_only(root, *, seal=False):
                 size = band_proof['lengths'][i]
                 proof_start = band_proof['proof_score_from']
                 if (window['tokens'] != source['tokens'][:size]
-                        or entry['positions'] != list(range(proof_start, size))):
-                    raise ValueError(f'prefix/2 {band} probe pinning mismatch')
-                folder = (probe_root / entry['path']).resolve()
-                if not folder.is_relative_to(probe_root.resolve()):
-                    raise ValueError(f'prefix/2 {band} probe path escapes root')
-                if np.fromfile(folder / 'tokens.bin', dtype='<i4').tolist() != window['tokens']:
+                        or entry['positions'] != list(range(proof_start, size))
+                        or entry.get('vocab') != proof_vocab):
+                    raise ValueError(f'prefix/2 {band} probe pinning or vocab mismatch')
+                rel_entry = Path(entry['path'])
+                if rel_entry.is_absolute() or not rel_entry.parts or any(p in ('.', '..') for p in rel_entry.parts):
+                    raise ValueError(f'prefix/2 {band} probe path unsafe')
+                folder_raw = probe_root / rel_entry
+                folder = no_symlink_under(probe_root, folder_raw)
+                no_symlink_under(golden, folder_raw)
+                tok_file = folder_raw / 'tokens.bin'
+                no_symlink_under(golden, tok_file)
+                if np.fromfile(tok_file, dtype='<i4').tolist() != window['tokens']:
                     raise ValueError(f'prefix/2 {band} probe tokens mismatch')
-                path = folder / 'logits.bin'
+                path = folder_raw / 'logits.bin'
+                no_symlink_under(golden, path)
+                required_probe_relpaths.add(str(tok_file.relative_to(root)))
+                required_probe_relpaths.add(str(path.relative_to(root)))
                 if (digest(path) != band_proof['logits_sha256'][i]
-                        or path.stat().st_size != (size - proof_start) * proof['vocab'] * 4):
+                        or path.stat().st_size != (size - proof_start) * proof_vocab * 4):
                     raise ValueError(f'prefix/2 {band} probe hash/extent mismatch')
-                arrays.append(np.memmap(path, dtype='<f4', mode='r', shape=(size - proof_start, proof['vocab'])))
+                arrays.append(np.memmap(path, dtype='<f4', mode='r', shape=(size - proof_start, proof_vocab)))
             observed = prefix_comparison(*arrays)
             if not observed['passed'] or any(observed[k] != band_proof[k] for k in observed):
                 raise ValueError(f'raw prefix/2 {band} qualification failed')
-        if seen_bands != {'16-24K', '24-32K'}:
+            if band == '24-32K':
+                band2_ext_logits = arrays[1]
+        if seen_bands != {'16-24K', '24-32K'} or band2_ext_logits is None:
             raise ValueError('longctx-v1 raw prefix/2 probes must cover both 16-24K and 24-32K')
     else:
         validate_qualification(proof, manifest, identity)
@@ -160,6 +203,9 @@ def validate_reference_only(root, *, seal=False):
             or compact.get('source', {}).get('snapshot_identity') != identity
             or compact.get('source', {}).get('prefix_qualification') != proof):
         raise ValueError('compact reference provenance mismatch')
+    if is_longctx and (rows.get('vocab') != proof_vocab or compact.get('vocab') != proof_vocab
+                       or any(w.get('vocab') != proof_vocab for w in meta['windows'])):
+        raise ValueError('longctx-v1 vocabulary mismatch across proof, golden entries, rows.json, and reference.json')
     row_entries = {w['id']: w for w in rows['windows']}
     compact_entries = {w['id']: w for w in compact['windows']}
     if (len(row_entries) != len(rows['windows']) or len(compact_entries) != len(compact['windows'])
@@ -181,6 +227,8 @@ def validate_reference_only(root, *, seal=False):
         vocab = entry['vocab']
         if entry['positions'] != positions or vocab != rows['vocab'] or vocab != compact['vocab']:
             raise ValueError('window geometry mismatch')
+        if is_longctx and vocab != proof_vocab:
+            raise ValueError('longctx-v1 canonical window vocab differs from prefix/2 proof vocab')
         if np.fromfile(folder / 'tokens.bin', dtype='<i4').tolist() != window['tokens']:
             raise ValueError('golden tokens differ from pinned windows')
         if json.loads((folder / 'meta.json').read_text()) != entry:
@@ -192,10 +240,18 @@ def validate_reference_only(root, *, seal=False):
             raise ValueError('full row file hash/extent mismatch')
         if (folder / 'logits.bin').stat().st_size != len(positions) * vocab * 4:
             raise ValueError('golden logits extent mismatch')
+        logits = np.memmap(folder / 'logits.bin', dtype='<f4', mode='r', shape=(len(positions), vocab))
         if is_longctx and window['id'] == proof['longest_boundary']['source_window']:
             if digest(folder / 'logits.bin') != proof['longest_boundary']['logits_sha256']:
                 raise ValueError('prefix/2 longest_boundary raw logits checksum mismatch')
-        logits = np.memmap(folder / 'logits.bin', dtype='<f4', mode='r', shape=(len(positions), vocab))
+            # Finding #7: compare canonical longest-boundary F32 rows bit-exact against the
+            # independent 24-32K extended probe's tail 512 F32 rows covering the same positions.
+            lb_cmp = prefix_comparison(logits, band2_ext_logits[LONGCTX_PROOF_SHIFT:])
+            if (not lb_cmp['passed'] or not lb_cmp['finite']
+                    or lb_cmp['rows'] != LONGCTX_SCORED_ROWS
+                    or lb_cmp['different_rows'] != []
+                    or lb_cmp['argmax_disagreements'] != 0):
+                raise ValueError('prefix/2 longest_boundary F32 rows disagree with independent 24-32K extended probe')
         stored = np.memmap(full_path, dtype='<f2', mode='r', shape=logits.shape)
         if any(summary.get(k) != window[k] for k in ('tokens', 'roles', 'score_from', 'block', 'bucket')):
             raise ValueError('compact window pinning mismatch')
@@ -248,6 +304,11 @@ def validate_reference_only(root, *, seal=False):
         if any(not p.resolve().is_relative_to(base.resolve()) for p in paths):
             raise ValueError('sealed file escapes dataset root')
         return [{'path': str(p.relative_to(base)), 'bytes': p.stat().st_size, 'sha256': digest(p)} for p in paths]
+    if is_longctx:
+        root_inventory = inventory(root)
+        inv_paths = {entry['path'] for entry in root_inventory}
+        if not required_probe_relpaths <= inv_paths:
+            raise ValueError('longctx-v1 raw prefix/2 probe files missing from dataset inventory')
     if seal:
         for name in ('full.sha256.json', 'golden-seal.json'):
             if (root / name).exists():
