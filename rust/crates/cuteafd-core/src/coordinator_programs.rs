@@ -1,4 +1,5 @@
 //! Programs belonging to one coordinator, including unsplit draft/target work.
+pub mod launch;
 pub mod mla_record;
 pub mod scored_decode;
 
