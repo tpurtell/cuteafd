@@ -40,7 +40,9 @@ saved_derivation holds only what the file says",
     "the frozen manifest hash, when manifest_pinned_in_code is false",
     "whether this dataset is the required one for the checkpoint",
     "whether the baseline is a valid, frozen BF16 baseline",
-    "pinned settings across formats (the pairing rules let precision settings, including kv-format, differ)",
+    "pinned settings across formats: the pairing rules let only the settings in fidelity.rs PRECISION_SETTINGS \
+differ. Its KV record settings are kv-format, mla-kv-cache and gqa-kv-cache. It doesn't list swa-kv-cache or \
+draft-kv-cache, so a pair that differs in either is refused (#108)",
     "record size and kv-format",
     "lossless decoding",
     "prefix restore",

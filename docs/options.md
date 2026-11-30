@@ -712,7 +712,17 @@ a pass. With the NLL over its limit, it's `failed`. Exit 0 means only
 that this report's checks were met. It isn't proof that the record qualifies.
 Qualification also needs separate producer proof, every other required panel
 and everything in the report's `not_checked` list. Without producer proof, the
-record is unproven.
+record is unproven. The source check compares only saved fields. Neither that
+nor consistent code history proves which program wrote a run.
+Not every pair can be reported. Between its two runs, only the settings in
+`PRECISION_SETTINGS` (`fidelity.rs`) can differ. Its KV record settings are
+`kv-format`, `mla-kv-cache` and `gqa-kv-cache`. A pair that differs in
+`swa-kv-cache` or `draft-kv-cache` is refused (#108). Step-5's pinned dataset
+is `reference_only`, which the paired comparison refuses, so Step-5 can't get
+this report and its quality result stays unproven. GLM 5.3 Flash's manifest
+hash isn't pinned in code, so its report has `manifest_pinned_in_code: false`.
+A derived Standard file can't prove that its `nll` values match its parent full
+runs; that's a separate required check.
 Diagnostic `--tap-layers 0,1,2,3` requires `--window` and unique layer IDs
 0..59. It writes F32 input/post-attention/final residuals and BF16 projected
 attention/local-MLP branches in `NEW_DIR/layer-taps/ID`, with zero-based input-row
