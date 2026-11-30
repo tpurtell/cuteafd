@@ -641,6 +641,67 @@ mod device_tests {
         Ok(())
     }
 
+    /// A launch's graphs never outlive its banks: the same signature reuses a live bank's cold
+    /// graph, but never a dropped bank's, even while another bank keeps the device cache alive.
+    #[test]
+    fn a_dropped_bank_leaves_no_donor_for_the_same_signature() -> anyhow::Result<()> {
+        use super::super::GraphOwner;
+        use std::mem::ManuallyDrop;
+        // The fixture frees a graph when its owner drops and, unlike the native side, never
+        // rejects a stale handle. This test never frees its few graphs (the process leaks them, and each
+        // test loads its own fixture), so a donor left behind by a bug fails an assertion instead
+        // of reading freed memory.
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory_usage(&library, 0, 128 << 20, 0)?;
+        // Only whether the donor bank is dropped differs between the two runs.
+        for (device, dropped) in [(-164_431, false), (-164_432, true)] {
+            let mut donor = GraphBank::new();
+            let mut receiver = GraphBank::new();
+            for bank in [&mut donor, &mut receiver] { bank.attach_device_for_test(device, 100, site())?; }
+            donor.cache_lane_owner(1);
+            receiver.cache_lane_owner(0);
+            let mut ticket = donor.cache_ticket(&1, false, None).unwrap();
+            // SAFETY: no fixture device work or captured allocations.
+            let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+            assert!(!source.signature.is_empty(), "an empty signature can never transfer");
+            let signature = source.signature.clone();
+            let (raw, nodes, width, spans, _) = ticket.complete_source(&library, source, std::ptr::null_mut())?;
+            // SAFETY: fixture graph never uses device allocations.
+            let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, raw, ())? });
+            donor.cache_commit(1, owner, ticket, nodes as u64, width, spans);
+            donor.cache_measured(10);
+            let cache = receiver.device.as_ref().unwrap().cache.clone();
+            cache.lock().unwrap().advance_for_update_fixture(1, 2);
+            // Dropping a bank never lowers the charge, so both runs are at the limit and look for a donor.
+            cache.lock().unwrap().set_soft_limit_for_fixture(10);
+            let donor = if dropped { drop(donor); None } else { Some(donor) };
+            let mut updated = false;
+            if let Some(mut ticket) = receiver.cache_ticket(&2, false, None) {
+                // SAFETY: source-only fixture records no work.
+                let source = unsafe { library.cuda_graph_capture_source(std::ptr::null_mut())? };
+                assert_eq!(source.signature, signature, "both runs must offer the same signature");
+                if let Ok((new, nodes, width, spans, _)) = ticket.complete_source(&library, source, std::ptr::null_mut()) {
+                    updated = ticket.updated;
+                    // SAFETY: the receiver owns this new or transferred graph.
+                    let owner = ManuallyDrop::new(unsafe { GraphOwner::new(&library, 0, new, ())? });
+                    receiver.cache_commit(2, owner, ticket, nodes as u64, width, spans);
+                }
+            }
+            assert_eq!(updated, !dropped, "donor bank dropped: {dropped}");
+            let snapshot = super::super::device::snapshots().into_iter().find(|row| row.device == device).unwrap();
+            assert!(snapshot.charged >= 10, "below the soft limit, no donor is looked for");
+            let (updates, failures, none_found) = snapshot.cycles.get(&Cycle::Decode).map_or((0, 0, 0),
+                |counters| (counters.updates_soft, counters.update_failures, counters.no_cold_donor_soft));
+            assert_eq!(updates, u64::from(!dropped), "donor bank dropped: {dropped}");
+            assert_eq!(none_found, u64::from(dropped), "the receiver must look, and find a donor only in a live bank");
+            // The native side may reject a stale handle, so even offering one counts as a failure here.
+            assert_eq!(failures, 0, "a dropped bank's graph was offered as a donor");
+            drop((donor, receiver));
+        }
+        Ok(())
+    }
+
     #[test]
     fn source_capture_and_donor_update_upload_on_stream_before_launch() -> anyhow::Result<()> {
         use super::super::GraphOwner;

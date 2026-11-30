@@ -634,6 +634,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// The planner's real sequence on a selected record: the lead card's plans, then each card's
+    /// again on a clone. Every record, split and card has its own scratch, so any mix-up shows.
+    #[test]
+    fn a_selected_record_keeps_its_own_scratch_through_repeated_card_selection() {
+        use cuteafd_core::coordinator_programs::{mla_record::select_mla_record_manifest, select_card_plans,
+            select_core_view_plans, AttentionReductionPlan};
+        use cuteafd_core::MlaKvLayout::{self, Bf16, Fp8, I4, I8};
+        use serde_json::json;
+        let plan = AttentionReductionPlan::new(64, None, None).unwrap();
+        let records = [Fp8, Bf16, I8, I4];
+        // Partials: s4 serves 170 SMs and s9 serves 188, and the h32 half needs one byte more.
+        let partial = |record: usize, splits: usize, begin: usize| (100_000 * (record + 1) + 1_000 * splits + begin) as u64;
+        let reader = |record: usize, sms: u32| 10_000_000 * (record as u64 + 1) + u64::from(sms);
+        let mut programs: Vec<_> = CONTEXT_PROGRAMS.iter().filter(|name| !name.ends_with("gather_kv"))
+            .chain(&["glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096"])
+            .map(|name| json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 70}})).collect();
+        for (index, record) in records.into_iter().enumerate() {
+            let tag = record.fp8_base_program_suffix(false);
+            let bytes = record.nope_record_bytes();
+            let geometry = if record == Fp8 { json!({"record_bytes": bytes}) }
+                else { json!({"kv_cache": record.program_tag(), "record_bytes": bytes}) };
+            programs.push(json!({"name": format!("glmf_paged_staging_gather_kv{tag}"),
+                "geometry": {"row_bytes": bytes, "page_rows": 64, "page_bytes": bytes * 64}}));
+            for (splits, sms) in [(4, "170"), (9, "188")] {
+                for begin in [0, 32] {
+                    programs.push(json!({"name": format!("glmf_sparse_mla_partial_h{begin}_s{splits}{tag}_m64"),
+                        "params": {"row_caps": {sms: [64]}}, "geometry": geometry,
+                        "scratch_bytes_at_capacity": {"scratch": partial(index, splits, begin)}}));
+                }
+            }
+            let cards: Vec<_> = [170, 188].into_iter().map(|sms| {
+                let mut geometry = geometry.clone();
+                geometry["attention_plan_capacity_rows"] = 64.into();
+                geometry["attention_plan_scratch"] = json!([{"rows_cap": 64, "scratch": reader(index, sms)}]);
+                json!({"sm_count": sms, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": 1}})
+            }).collect();
+            programs.push(json!({"name": format!("glmf_sparse_mla_decode{tag}_m64"), "geometry": geometry,
+                "card_plans": cards, "scratch_bytes_at_capacity": {"scratch": 1}}));
+        }
+        let raw = json!({"programs": programs});
+        for (index, record) in records.into_iter().enumerate() {
+            let mut selected = raw.clone();
+            select_mla_record_manifest(&mut selected, "glm5_flash", record).unwrap();
+            for lead in [170u32, 188] {
+                // As plan/layout/glm5_flash.rs does, on its own copy.
+                let mut planned = selected.clone();
+                select_card_plans(&mut planned, lead).unwrap();
+                select_core_view_plans(&mut planned, plan, |name| recipe_program(name, false, true)).unwrap();
+                assert_eq!(crate::serving_capacity::glmf_manifest_scratch(&planned)("glmf_sparse_mla_decode_m64"),
+                    Some(reader(index, lead)), "{record} lead {lead}");
+                for (cards, splits) in [(&[170][..], 4), (&[188], 9), (&[170, 188], 9), (&[188, 170], 9)] {
+                    let context = manifest_context_for_cards(&planned, 64, cards, plan).unwrap().unwrap();
+                    assert_eq!(context.partial_scratch, partial(index, splits, 32), "{record} lead {lead} cards {cards:?}");
+                }
+                // What each repeated card selection leaves for the reader on that card.
+                for sms in [170u32, 188] {
+                    let mut card = planned.clone();
+                    select_card_plans(&mut card, sms).unwrap();
+                    select_core_view_plans(&mut card, plan, |name| recipe_program(name, false, true)).unwrap();
+                    let entry = card["programs"].as_array().unwrap().iter()
+                        .find(|p| p["name"] == "glmf_sparse_mla_decode_m64").unwrap();
+                    assert_eq!(entry["scratch_bytes_at_capacity"]["scratch"], reader(index, sms), "{record} lead {lead} card {sms}");
+                    if record != Fp8 { assert_eq!(entry["geometry"]["kv_cache"], record.program_tag()); }
+                }
+            }
+            if record != Fp8 {
+                // With one of its partials missing, the launch fails; it never borrows another record's.
+                let missing = format!("glmf_sparse_mla_partial_h32_s9{}_m64", MlaKvLayout::fp8_base_program_suffix(record, false));
+                let mut broken = raw.clone();
+                broken["programs"].as_array_mut().unwrap().retain(|p| p["name"] != missing.as_str());
+                let error = select_mla_record_manifest(&mut broken, "glm5_flash", record).unwrap_err();
+                assert!(error.to_string().contains(&missing), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn mismatched_card_recipes_resolve_auto_to_layers_but_keep_heads_explicit() {
         let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
