@@ -200,10 +200,14 @@ pub fn card_svg(report: &Report) -> String {
             (quality.badge(), quality.status)
         },
     };
-    if let Some(precision) = baseline.and_then(|b| b.quality.check("fidelity"))
-        .and_then(|c| c.metrics.get("precision"))
-        .and_then(|v| serde_json::from_value::<crate::fidelity_precision::Precision>(v.clone()).ok()) {
-        doc.text(pad, 205.0, Font::new(12.0, t.ink2), &fit(&precision.label(), 12.0, WIDTH - 2.0 * pad));
+    if let Some(check) = baseline.and_then(|b| b.quality.check("fidelity")) {
+        if let Some(precision) = check.metrics.get("precision")
+            .and_then(|v| serde_json::from_value::<crate::fidelity_precision::Precision>(v.clone()).ok()) {
+            let policy = check.metrics.get("verdict")
+                .map(crate::fidelity::ScoringPolicy::from_verdict_value)
+                .unwrap_or_default();
+            doc.text(pad, 205.0, Font::new(12.0, t.ink2), &fit(&policy.precision_label(&precision), 12.0, WIDTH - 2.0 * pad));
+        }
     }
     let color = t.status(status);
     // Include the MC core prefix in the measured width; long badges still fit the cap.

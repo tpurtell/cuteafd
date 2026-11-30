@@ -264,14 +264,39 @@ impl ScoringPolicy {
             _ => Self::CalibratedGenerated,
         }
     }
+    pub fn from_verdict_value(verdict: &serde_json::Value) -> Self {
+        serde_json::from_value(verdict["scoring_policy"].clone()).unwrap_or_default()
+    }
     pub fn aggregate_only(self) -> bool { self == Self::MiniMaxGeneratedAggregate }
-    fn precision(self, p: &crate::fidelity_precision::Precision) -> Result<crate::fidelity_precision::Precision> {
+    pub(crate) fn precision(self, p: &crate::fidelity_precision::Precision) -> Result<crate::fidelity_precision::Precision> {
         p.validate()?;
         // MiniMax's official checkpoint is NVFP4: TJ chose its bpw tier rather
         // than the otherwise-strict reference-root override. Keep that provenance.
         Ok(if self.aggregate_only() {
             crate::fidelity_precision::Precision::new(p.expert_bpw, &p.format, false, &p.source)?
         } else { p.clone() })
+    }
+    /// Render the active precision/tier label for cards, baseline bodies, and fidelity panels.
+    /// For MiniMax, displays the active bpw-tier bars rather than the unused reference-root strict bar.
+    pub fn precision_label(self, p: &crate::fidelity_precision::Precision) -> String {
+        if self.aggregate_only() {
+            let bpw = p.bpw_text();
+            match self.precision(p) {
+                Ok(effective) => {
+                    let (top1, kl) = effective.tier.bars();
+                    let tier = effective.tier.name();
+                    format!(
+                        "{bpw} bpw experts · active bars: {tier} (top-1 ≥ {:.0}%, KL ≤ {kl:.2}) via MiniMax generated-aggregate policy",
+                        top1 * 100.0
+                    )
+                }
+                Err(_) => format!(
+                    "{bpw} bpw experts · active bars: unresolved (invalid precision metadata) via MiniMax generated-aggregate policy"
+                ),
+            }
+        } else {
+            p.label()
+        }
     }
 }
 
@@ -293,6 +318,12 @@ pub struct Verdict {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Active gating tier name applied by `scoring_policy` (e.g. "3 to <6 bpw" for MiniMax).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tier: Option<String>,
+    /// Explicit disambiguation when `scoring_policy` uses different bars from the raw checkpoint `precision` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision_bar_note: Option<String>,
 }
 
 /// One calibrated absolute verdict shared by the card, CLI and dashboard.
@@ -342,10 +373,19 @@ pub fn verdict(run: &Run) -> Verdict {
             run.dataset.as_ref().and_then(|d| d["standard_subset"]["mode"].as_str())
                 .unwrap_or("standard-v2").to_string())
     };
+    let active_tier = Some(tier.to_owned());
+    let precision_bar_note = match (run.precision.as_ref(), precision.as_ref().ok()) {
+        (Some(raw), Some(eff)) if raw.tier != eff.tier => Some(format!(
+            "active verdict bars: {} tier (top-1 >= {:.2}, KL <= {:.2}) under minimax-generated-aggregate; \
+             checkpoint precision block {} ({:.2} / {:.2}) is reference-root metadata only, not gated",
+            eff.tier.name(), top1_bar, kl_bar, raw.tier.name(), raw.tier_top1_min, raw.tier_kl_max
+        )),
+        _ => None,
+    };
     Verdict { pass: reasons.is_empty(), scoring_policy, informational: if scoring_policy.aggregate_only() {
         vec!["context rows".into(), "per-window metrics (including sensitivity-floor windows)".into(),
             "confident top-1 and top-3".into()]
-    } else { vec!["context rows".into()] }, generated, context, top1_min, kl_max, confident_top1_min, top3_min, reasons, label }
+    } else { vec!["context rows".into()] }, generated, context, top1_min, kl_max, confident_top1_min, top3_min, reasons, label, active_tier, precision_bar_note }
 }
 
 /// Shared native-golden report and CPU-only re-verdict of retained MiniMax rows.
@@ -754,6 +794,8 @@ mod tests {
             assert_eq!(v.scoring_policy, ScoringPolicy::CalibratedGenerated);
             assert!(!v.pass); assert!(!absolute(&r));
             assert_eq!((v.top1_min, v.kl_max), (0.95, 0.03));
+            assert_eq!(v.active_tier.as_deref(), Some("strict"));
+            assert_eq!(v.precision_bar_note, None);
             assert!(v.reasons.iter().any(|s| s.contains("80% floor")));
             assert!(v.reasons.iter().any(|s| s.contains("top-3")));
         }
@@ -761,6 +803,15 @@ mod tests {
         let v = verdict(&r);
         assert!(v.pass, "{:?}", v.reasons); assert!(absolute(&r));
         assert_eq!((v.top1_min, v.kl_max), (0.93, 0.05));
+        assert_eq!(v.active_tier.as_deref(), Some("3 to <6 bpw"));
+        let note = v.precision_bar_note.as_deref().expect("MiniMax verdict must disambiguate active vs precision-block bars");
+        assert!(note.contains("3 to <6 bpw") && note.contains("0.93") && note.contains("0.05")
+            && note.contains("strict") && note.contains("0.95") && note.contains("0.03") && note.contains("not gated"), "{note}");
+        let p = r.precision.as_ref().unwrap();
+        let mm_label = ScoringPolicy::MiniMaxGeneratedAggregate.precision_label(p);
+        assert!(mm_label.contains("3 to <6 bpw") && mm_label.contains("93%") && mm_label.contains("0.05")
+            && !mm_label.contains("strict tier") && !mm_label.contains("reference-root format"), "{mm_label}");
+        assert_eq!(ScoringPolicy::CalibratedGenerated.precision_label(p), p.label());
         assert_eq!(v.context.positions, 1);
         assert_eq!(v.context.kl, 100.0);
         assert_eq!(serde_json::to_value(&v).unwrap()["scoring_policy"], "minimax-generated-aggregate");
@@ -779,6 +830,26 @@ mod tests {
                 _ => bad.score = Fidelity::default(),
             }
             assert!(!verdict(&bad).pass, "{error}");
+        }
+    }
+
+    #[test]
+    fn minimax_invalid_precision_fails_verdict_and_labels_bars_unresolved() {
+        let mut r = run(10, 100);
+        r.family = Some("minimax_m3".into());
+        let mut bad_precision = crate::fidelity_precision::Precision::new(4.0, "nvfp4", true, "test").unwrap();
+        // Mismatched tier vs reference-root / bpw identity: must fail validation.
+        bad_precision.tier = crate::fidelity_precision::Tier::Low;
+        r.precision = Some(bad_precision.clone());
+        let v = verdict(&r);
+        assert!(!v.pass);
+        assert_eq!(v.active_tier.as_deref(), Some("unresolved"));
+        assert_eq!(v.precision_bar_note, None);
+        assert!(v.reasons.iter().any(|s| s.contains("tier disagrees")), "{:?}", v.reasons);
+        let label = ScoringPolicy::MiniMaxGeneratedAggregate.precision_label(&bad_precision);
+        assert!(label.contains("unresolved"), "{label}");
+        for forbidden in ["93%", "0.05", "95%", "0.03", "90%", "0.08", "3 to <6 bpw", "strict tier"] {
+            assert!(!label.contains(forbidden), "{forbidden} must not appear in unresolved label: {label}");
         }
     }
 

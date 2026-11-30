@@ -163,11 +163,12 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
     let mut notes = Vec::new();
     if let Some(precision) = v["decode"]["precision"].as_object().or_else(|| v["prefill"]["precision"].as_object())
         .and_then(|p| serde_json::from_value::<crate::fidelity_precision::Precision>(Value::Object(p.clone())).ok()) {
-        let aggregate_only = v["verdict"]["scoring_policy"] == "minimax-generated-aggregate"
-            || v["prefill_verdict"]["scoring_policy"] == "minimax-generated-aggregate";
-        notes.push(if aggregate_only {
-            format!("{} bpw experts; MiniMax generated-aggregate policy", precision.expert_bpw)
-        } else { precision.label() });
+        let policy = [&v["verdict"], &v["prefill_verdict"]]
+            .into_iter()
+            .map(crate::fidelity::ScoringPolicy::from_verdict_value)
+            .find(|p| p.aggregate_only())
+            .unwrap_or_default();
+        notes.push(policy.precision_label(&precision));
     }
     if dataset["qualification"] == "reference" {
         notes.push("reference".to_string());
@@ -935,11 +936,13 @@ mod context_load_tests {
             super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, width);
             let svg = doc.finish();
             for label in ["generated aggregate only", "Context rows (informational)", "confident top-1 (info)",
-                "top-3 (info)", "Per-window numbers: informational only", "aggregate bar 0.050"] {
-                assert!(svg.contains(label), "{label}");
+                "top-3 (info)", "Per-window numbers: informational only", "aggregate bar 0.050",
+                "active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"] {
+                assert!(svg.contains(label), "{label} not found in SVG");
             }
             assert!(!svg.contains("red: past its floor"));
             assert!(!svg.contains("reference-root format"));
+            assert!(!svg.contains("strict tier"));
             if let Some(directory) = std::env::var_os("CUTEAFD_MINIMAX_PANEL_TEST_OUTPUT") {
                 let directory = std::path::PathBuf::from(directory);
                 std::fs::create_dir_all(&directory).unwrap();

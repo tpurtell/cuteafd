@@ -90,14 +90,17 @@ impl Precision {
         }
         Ok(())
     }
-    pub fn label(&self) -> String {
-        let bpw = if self.expert_bpw.fract() == 0.0 {
+    pub fn bpw_text(&self) -> String {
+        if self.expert_bpw.fract() == 0.0 {
             format!("{:.1}", self.expert_bpw)
         } else {
             format!("{:.4}", self.expert_bpw)
                 .trim_end_matches('0')
                 .to_owned()
-        };
+        }
+    }
+    pub fn label(&self) -> String {
+        let bpw = self.bpw_text();
         if self.reference_root_format {
             format!("{bpw} bpw, reference-root format -> strict tier")
         } else {

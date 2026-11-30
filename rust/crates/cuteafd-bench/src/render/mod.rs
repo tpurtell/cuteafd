@@ -229,4 +229,41 @@ mod tests {
         assert!(report.contains("Fabric during this run") && report.contains("retransmits 0.025%"));
     }
 
+    #[test]
+    fn minimax_card_and_baseline_body_label_active_bars_not_strict_tier() {
+        let precision = crate::fidelity_precision::Precision::new(4.0, "nvfp4", true, "test").unwrap();
+        let mut report = crate::sample::full_report();
+        {
+            let fidelity = report.baseline.as_mut().unwrap().quality.checks.iter_mut()
+                .find(|c| c.id == "fidelity").unwrap();
+            fidelity.metrics.insert("precision".into(), serde_json::to_value(&precision).unwrap());
+            fidelity.metrics.insert("verdict".into(), serde_json::json!({
+                "scoring_policy": "minimax-generated-aggregate",
+                "pass": true
+            }));
+        }
+        let card = super::card::card_svg(&report);
+        assert!(card.contains("active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{card}");
+        assert!(!card.contains("strict tier"), "{card}");
+        assert!(!card.contains("reference-root format"), "{card}");
+        let body = super::report::report_svg(&report);
+        assert!(body.contains("active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{body}");
+        assert!(!body.contains("strict tier"), "{body}");
+        assert!(!body.contains("reference-root format"), "{body}");
+
+        // Non-MiniMax calibrated policy with the same reference-root precision keeps its strict-tier label.
+        {
+            let fidelity = report.baseline.as_mut().unwrap().quality.checks.iter_mut()
+                .find(|c| c.id == "fidelity").unwrap();
+            fidelity.metrics.insert("verdict".into(), serde_json::json!({
+                "scoring_policy": "calibrated-generated",
+                "pass": true
+            }));
+        }
+        let card = super::card::card_svg(&report);
+        assert!(card.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{card}");
+        let body = super::report::report_svg(&report);
+        assert!(body.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{body}");
+    }
+
 }
