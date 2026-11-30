@@ -719,6 +719,43 @@ fn write_mistral_large4_matrix_manifest(root: &Path) -> std::path::PathBuf {
     manifest
 }
 
+/// The most CPU time one plan, or opening one checkpoint, may use. On a Threadripper 9970X, the
+/// heaviest plan used 5.2 s with one matrix worker and 8.0 s in a busier run with four. Slower CPUs
+/// need more. This catches only very large slowdowns. A plan that becomes twice as slow still passes.
+const PLAN_CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `work` and checks how much CPU time this thread used. Time spent waiting (for a CPU, a lock,
+/// the disk or another thread) doesn't count. Planning and opening a checkpoint run entirely on the
+/// calling thread. If either ever starts threads, their CPU time must be counted too.
+fn within_cpu_limit<T>(limit: std::time::Duration, what: &str, work: impl FnOnce() -> T) -> T {
+    let cpu = || std::time::Duration::from_secs_f64(cuteafd_ffi::thread_cpu_seconds().unwrap());
+    let (start, before) = (std::time::Instant::now(), cpu());
+    let result = work();
+    let (used, real) = (cpu() - before, start.elapsed());
+    eprintln!("{what}: {used:?} CPU, {real:?} real");
+    assert!(used < limit, "{what}: used {used:?} of CPU time (limit {limit:?}) in {real:?}");
+    result
+}
+
+#[test]
+fn cpu_limit_ignores_waiting_and_catches_real_work() {
+    use std::time::Duration;
+    let spin = |time: Duration| {
+        let cpu = || cuteafd_ffi::thread_cpu_seconds().unwrap();
+        let end = cpu() + time.as_secs_f64();
+        while cpu() < end { std::hint::spin_loop(); }
+    };
+    let (limit, work) = (Duration::from_millis(200), Duration::from_millis(400));
+    // This thread only waits, first asleep and then for work on another thread.
+    let real = std::time::Instant::now();
+    within_cpu_limit(limit, "asleep", || std::thread::sleep(work));
+    within_cpu_limit(limit, "waiting for another thread", || std::thread::spawn(move || spin(work)).join().unwrap());
+    assert!(real.elapsed() > limit * 2, "both waits must take longer than the limit");
+    // The same work on this thread is over the limit.
+    let error = std::panic::catch_unwind(|| within_cpu_limit(limit, "working", || spin(work))).unwrap_err();
+    assert!(error.downcast_ref::<String>().unwrap().starts_with("working: used "));
+}
+
 fn check_concurrency_plan_cell(
     input: &PlanInput,
     family: &str,
@@ -733,10 +770,8 @@ fn check_concurrency_plan_cell(
         let manifest = input.checkpoint().snapshot.join("share/PROGRAMS.json");
         if layout.workspace_manifest.is_none() && manifest.is_file() { layout.workspace_manifest = Some(manifest); }
     }
-    let (report, phases) = input.plan_with_timings(&options);
-    assert!(phases.total() < std::time::Duration::from_secs(10),
-        "{label} C{c} GPUs={gpus} Sparks={ranks}: {phases:?}");
-    let report = report.unwrap();
+    let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{label} C{c} GPUs={gpus} Sparks={ranks}"),
+        || input.plan(&options)).unwrap();
     assert_eq!(report.family.as_deref(), Some(family));
     if let Err(error) = cuteafd_core::concurrency::validate(family, c) {
         assert!(!report.fits && !report.placement_supported && !report.executable(),
@@ -901,7 +936,8 @@ fn boot_concurrency_full_plan_matrix() {
                     let case = build();
                     let family = case.family;
                     seen.lock().unwrap().insert(family);
-                    let input = PlanInput::open(case.dir.path()).unwrap();
+                    let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
+                        || PlanInput::open(case.dir.path())).unwrap();
                     if family != "qwen3_5" {
                         input.expert_catalog().unwrap();
                     }
@@ -1105,7 +1141,7 @@ fn boot_concurrency_full_plan_matrix_muse_spark() {
     let dir = tempfile::tempdir().unwrap();
     write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
     let manifest = write_muse_exl3_capacities(dir.path());
-    let input = PlanInput::open(dir.path()).unwrap();
+    let input = within_cpu_limit(PLAN_CPU_LIMIT, "muse_spark open", || PlanInput::open(dir.path())).unwrap();
     input.expert_catalog().unwrap();
     for (gpus, ranks) in [(1, 4), (2, 4)] {
         for c in [1, 17, 64, 128] {
@@ -1135,9 +1171,8 @@ fn v41_full_concurrency_launcher_admission_at_the_native_draft_block() {
             layout.pool_tokens = Some(0);
             layout.workspace_manifest = v41_workspace(dir.path());
             layout.native_mtp_layers = 3;
-            let start = std::time::Instant::now();
-            let report = input.plan_spark_count(&options, 6, Some(ranks)).unwrap();
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("deepseek_v41 C{concurrency} GPUs={gpus} Sparks={ranks}"),
+                || input.plan_spark_count(&options, 6, Some(ranks))).unwrap();
             assert!(report.fits && report.placement_supported && report.executable(),
                 "C{concurrency} GPUs={gpus}: {}", render(&report));
             assert_eq!(usize::from(report.decode_lanes), gpus);
