@@ -570,13 +570,20 @@ fn longctx_v1_prescoring_and_compare_paired_refuse_settings_and_identity_mismatc
     let base_run = build_run_from_reference(&reference, &fx, "bf16", "decode-shaped", "bf16", false);
     let base_arm = PreScoringArm::from_run(&base_run);
 
-    // Allowed precision switch (`gqa-kv-cache`) passes both pre-scoring and compare_paired.
+    // Allowed precision switch (`gqa-kv-cache`) passes pre-scoring and compare_full_longctx_v1
+    // (while bare compare_paired refuses longctx-v1 runs per Review #372 #3).
     let cand_ok = build_run_from_reference(&reference, &fx, "fp8", "decode-shaped", "fp8", false);
+    let base_pre = build_run_from_reference(&reference, &fx, "bf16", "prefill-shaped", "bf16", false);
+    let cand_pre = build_run_from_reference(&reference, &fx, "fp8", "prefill-shaped", "fp8", false);
     verify_prescoring_parity(&PreScoringArm::from_run(&cand_ok), &base_arm, Pairing::SameCheckpoint).unwrap();
-    assert!(compare_paired(&cand_ok, &base_run, 0.005, 0.005, 500, 20260829, Pairing::SameCheckpoint).unwrap().pass);
+    assert!(compare_full_longctx_v1(
+        &cand_ok, &base_run, &cand_pre, &base_pre,
+        &reference, &fx.manifest_sha256, 500, 20260829, Pairing::SameCheckpoint,
+    ).unwrap().pass);
+    assert!(compare_paired(&cand_ok, &base_run, 0.005, 0.005, 500, 20260829, Pairing::SameCheckpoint).is_err());
 
     // Every non-precision setting mismatch (`pool-tokens`, `max-context-tokens`, `swa-kv-cache`, `draft-kv-cache`)
-    // MUST be refused early by verify_prescoring_parity AND refused by compare_paired.
+    // MUST be refused early by verify_prescoring_parity AND refused by compare_full_longctx_v1.
     for (setting_name, bad_val) in [
         ("pool-tokens", "262144"),
         ("max-context-tokens", "65536"),
@@ -584,15 +591,20 @@ fn longctx_v1_prescoring_and_compare_paired_refuse_settings_and_identity_mismatc
         ("draft-kv-cache", "fp8"),
     ] {
         let mut bad_run = cand_ok.clone();
-        for entry in bad_run.settings["settings"].as_array_mut().unwrap() {
-            if entry["name"] == setting_name {
-                entry["value"] = json!(bad_val);
+        let mut bad_pre = cand_pre.clone();
+        for run in [&mut bad_run, &mut bad_pre] {
+            for entry in run.settings["settings"].as_array_mut().unwrap() {
+                if entry["name"] == setting_name {
+                    entry["value"] = json!(bad_val);
+                }
             }
         }
         assert!(verify_prescoring_parity(&PreScoringArm::from_run(&bad_run), &base_arm, Pairing::SameCheckpoint).is_err(),
             "verify_prescoring_parity should reject {setting_name}");
-        assert!(compare_paired(&bad_run, &base_run, 0.005, 0.005, 500, 20260829, Pairing::SameCheckpoint).is_err(),
-            "compare_paired should reject {setting_name}");
+        assert!(compare_full_longctx_v1(
+            &bad_run, &base_run, &bad_pre, &base_pre,
+            &reference, &fx.manifest_sha256, 500, 20260829, Pairing::SameCheckpoint,
+        ).is_err(), "compare_full_longctx_v1 should reject {setting_name}");
     }
 
     // Strict max-context-tokens headroom (> 32768) rejected at exact 32768 even when both arms match.
@@ -854,4 +866,142 @@ fn longctx_v1_loader_refuses_bad_prefix2_block_c_non_gen_and_schema1_smuggling()
         }, |_| {});
         assert!(load(&fx.dir, &fx.manifest).unwrap_err().to_string().contains("raw-verified reference-validation/2"));
     }
+}
+
+#[test]
+fn review_372_all_five_findings_fail_closed() {
+    use clap::Parser;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = build_longctx_dataset_fixture(tmp.path(), 1025, false, |_| {}, |_| {}, |_| {});
+    let reference = load(&fx.dir, &fx.manifest).unwrap();
+
+    // NIT #1: load_cached_with_pin populates dataset["publication_status"] == "REFERENCE" on real longctx-v1
+    let (_, _, cached_identity) = load_cached_with_pin(
+        tmp.path(), REPOSITORY, &fx.commit, &fx.config, Some(&fx.manifest_sha256),
+    ).unwrap().expect("cached dataset");
+    assert_eq!(cached_identity["publication_status"], json!("REFERENCE"));
+
+    let dec_a = build_run_from_reference(&reference, &fx, "fp8", "decode-shaped", "fp8", false);
+    let dec_b = build_run_from_reference(&reference, &fx, "bf16", "decode-shaped", "bf16", false);
+    let pre_a = build_run_from_reference(&reference, &fx, "fp8", "prefill-shaped", "fp8", false);
+    let pre_b = build_run_from_reference(&reference, &fx, "bf16", "prefill-shaped", "bf16", false);
+
+    // NIT #1 live guard: CONSTRUCTED_MOCK_ONLY publication_status refused in verify_longctx_v1_run_coverage
+    let mut bad_pub = dec_a.clone();
+    bad_pub.dataset.as_mut().unwrap()["publication_status"] = json!("CONSTRUCTED_MOCK_ONLY");
+    assert!(verify_longctx_v1_run_coverage(&bad_pub, &reference, &fx.manifest_sha256, false)
+        .unwrap_err().to_string().contains("CONSTRUCTED_MOCK_ONLY"));
+
+    // IMPORTANT #3: direct compare_paired and compare_full_paired refuse longctx-v1 runs (must use compare_full_longctx_v1)
+    let err_pair = compare_paired(&dec_a, &dec_b, 0.005, 0.005, 200, 42, Pairing::SameCheckpoint)
+        .unwrap_err().to_string();
+    assert!(err_pair.contains("compare_full_longctx_v1"), "got: {err_pair}");
+    let err_full = compare_full_paired(&dec_a, &dec_b, &pre_a, &pre_b, 200, 42, Pairing::SameCheckpoint)
+        .unwrap_err().to_string();
+    assert!(err_full.contains("compare_full_longctx_v1"), "got: {err_full}");
+
+    // IMPORTANT #1: verify_prescoring_parity fails CLOSED when max-context-tokens/max-context is missing or duplicated,
+    // and accepts alternate spelling "max-context" > 32768 while refusing <= 32768.
+    let base_arm = PreScoringArm::from_run(&dec_b);
+    let mut cand_missing_ctx = PreScoringArm::from_run(&dec_a);
+    cand_missing_ctx.settings["settings"].as_array_mut().unwrap()
+        .retain(|e| e["name"] != "max-context-tokens");
+    assert!(verify_prescoring_parity(&cand_missing_ctx, &base_arm, Pairing::SameCheckpoint)
+        .unwrap_err().to_string().contains("exactly one max-context-tokens/max-context"));
+
+    let mut cand_dup_ctx = PreScoringArm::from_run(&dec_a);
+    cand_dup_ctx.settings["settings"].as_array_mut().unwrap()
+        .push(json!({"name": "max-context", "source": "resolved", "value": "36864"}));
+    assert!(verify_prescoring_parity(&cand_dup_ctx, &base_arm, Pairing::SameCheckpoint)
+        .unwrap_err().to_string().contains("exactly one max-context-tokens/max-context"));
+
+    let mut cand_alt = PreScoringArm::from_run(&dec_a);
+    let mut base_alt = PreScoringArm::from_run(&dec_b);
+    for arm in [&mut cand_alt, &mut base_alt] {
+        for e in arm.settings["settings"].as_array_mut().unwrap() {
+            if e["name"] == "max-context-tokens" {
+                e["name"] = json!("max-context");
+            }
+        }
+    }
+    verify_prescoring_parity(&cand_alt, &base_alt, Pairing::SameCheckpoint).unwrap();
+    for e in cand_alt.settings["settings"].as_array_mut().unwrap() {
+        if e["name"] == "max-context" {
+            e["value"] = json!("32768");
+        }
+    }
+    assert!(verify_prescoring_parity(&cand_alt, &base_alt, Pairing::SameCheckpoint)
+        .unwrap_err().to_string().contains("strict headroom"));
+
+    // IMPORTANT #2: --dataset-manifest-sha256 does NOT conflict with --rows / CUTEAFD_FIDELITY_ROWS in clap
+    #[derive(clap::Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+    let parsed = TestCli::try_parse_from([
+        "fidelity", "run",
+        "--url", "http://127.0.0.1:8000",
+        "--tier", "full",
+        "--profile", LONGCTX_PROFILE,
+        "--arm", "bf16",
+        "--out", "out.json",
+        "--dataset-revision", &fx.commit,
+        "--dataset-config", &fx.config,
+        "--dataset-manifest-sha256", &fx.manifest_sha256,
+        "--rows", "/tmp/ambient-rows",
+    ]).expect("clap should not reject --dataset-manifest-sha256 alongside ambient --rows");
+    assert!(matches!(parsed.args.action, Action::Run(_)));
+
+    // IMPORTANT #1 + #2 + NIT #2 in run_with:
+    // (a) ambient rows: Some(...) still resolves default REPOSITORY under longctx-v1,
+    // (b) missing/unknown model_record["family"] fails BEFORE any probe fires (probe_calls == 0),
+    // (c) missing model_record["max_context"] fails CLOSED before any probe fires!
+    let make_args = |tag: &str| RunArgs {
+        url: "http://127.0.0.1:8000".into(),
+        tier: "full".into(),
+        profile: LONGCTX_PROFILE.into(),
+        arm: "bf16".into(),
+        out: tmp.path().join(format!("{tag}.json")),
+        reference: None,
+        media_root: None,
+        dataset: None,
+        dataset_revision: Some(fx.commit.clone()),
+        dataset_config: Some(fx.config.clone()),
+        dataset_cache: Some(tmp.path().to_path_buf()),
+        dataset_manifest_sha256: Some(fx.manifest_sha256.clone()),
+        rows: Some(PathBuf::from("/tmp/ambient-rows-should-not-disable-default-repo")),
+        dump_dir: Some(tmp.path().join(format!("dump-{tag}"))),
+        score_path: "decode".into(),
+        verify_rows: Vec::new(),
+        api_key: None,
+        api_key_file: None,
+    };
+
+    let mut probe_calls = 0usize;
+    let record_bad_family = json!({
+        "family": "unknown_family_xyz",
+        "max_context": 36864,
+        "settings": realistic_server_settings("bf16")["settings"],
+    });
+    let err_fam = fidelity_cli::run_with(
+        &make_args("bad_fam"), "Qwen/Qwen3.5-9B", &record_bad_family,
+        |_| { probe_calls += 1; unreachable!("probe must not fire before family validation") },
+        |_, _, _| {},
+    ).unwrap_err().to_string();
+    assert_eq!(probe_calls, 0);
+    assert!(err_fam.contains("unknown or unsupported family"), "got: {err_fam}");
+
+    let record_missing_ctx = json!({
+        "family": "qwen3_5",
+        "settings": realistic_server_settings("bf16")["settings"],
+    });
+    let err_ctx = fidelity_cli::run_with(
+        &make_args("no_ctx"), "Qwen/Qwen3.5-9B", &record_missing_ctx,
+        |_| { probe_calls += 1; unreachable!("probe must not fire without max_context") },
+        |_, _, _| {},
+    ).unwrap_err().to_string();
+    assert_eq!(probe_calls, 0);
+    assert!(err_ctx.contains("report max_context"), "got: {err_ctx}");
 }

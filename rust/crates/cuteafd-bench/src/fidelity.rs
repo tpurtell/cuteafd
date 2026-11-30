@@ -155,12 +155,12 @@ pub fn compare_full_paired(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
     bootstrap: usize, seed: u64, pairing: Pairing,
 ) -> Result<FullComparison> {
-    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, false)
+    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, false, false)
 }
 
 fn compare_full_paired_inner(
     a_decode: &Run, b_decode: &Run, a_prefill: &Run, b_prefill: &Run,
-    bootstrap: usize, seed: u64, pairing: Pairing, allow_constructed_fixture: bool,
+    bootstrap: usize, seed: u64, pairing: Pairing, allow_constructed_fixture: bool, longctx_verified: bool,
 ) -> Result<FullComparison> {
     for (decode, prefill) in [(a_decode, a_prefill), (b_decode, b_prefill)] {
         ensure!(decode.tier == "full" && prefill.tier == "full", "both paths must use the full tier");
@@ -173,8 +173,8 @@ fn compare_full_paired_inner(
         ensure!(decode.tripwire_expect == prefill.tripwire_expect,
             "scoring paths use different calibrated tripwire expectations");
     }
-    let decode = compare_paired_inner(a_decode, b_decode, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture)?;
-    let prefill = compare_paired_inner(a_prefill, b_prefill, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture)?;
+    let decode = compare_paired_inner(a_decode, b_decode, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture, longctx_verified)?;
+    let prefill = compare_paired_inner(a_prefill, b_prefill, 0.005, 0.005, bootstrap, seed, pairing, allow_constructed_fixture, longctx_verified)?;
     ensure!(decode.checkpoints == prefill.checkpoints, "scoring paths resolve to different checkpoints");
     Ok(FullComparison { pass: decode.pass && prefill.pass, cross_checkpoint: decode.cross_checkpoint,
         checkpoints: decode.checkpoints.clone(), decode, prefill })
@@ -709,18 +709,24 @@ pub fn verify_prescoring_parity(candidate: &PreScoringArm, baseline: &PreScoring
             "pre-scoring check: longctx-v1 requires tier=full");
         ensure!(candidate.tripwire_expect.is_some() && baseline.tripwire_expect.is_some(),
             "pre-scoring check: longctx-v1 requires explicit tripwire expectations");
-        // Verify max-context-tokens > 32,768 (strict headroom per serve.rs >= engine.max_context) when present.
+        // Review #372 #1: fail closed on longctx headroom — require exactly one context setting
+        // ("max-context-tokens" or "max-context") strictly > 32,768 on BOTH arms.
         for (label, arm) in [("candidate", candidate), ("baseline", baseline)] {
-            if let Some(arr) = arm.settings.get("settings").and_then(serde_json::Value::as_array) {
-                for entry in arr {
-                    if entry.get("name").and_then(serde_json::Value::as_str) == Some("max-context-tokens") {
-                        let parsed = entry.get("value").and_then(|v| v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())));
-                        ensure!(parsed.is_some_and(|n| n > crate::fidelity_dataset::LONGCTX_MAX_TOKENS as u64),
-                            "pre-scoring check: {label} max-context-tokens lacks strict headroom (> 32768)");
-                    }
-                }
-            }
+            let arr = arm.settings.get("settings").and_then(serde_json::Value::as_array)
+                .with_context(|| format!("pre-scoring check: {label} missing server settings"))?;
+            let matches: Vec<_> = arr.iter()
+                .filter(|e| matches!(
+                    e.get("name").and_then(serde_json::Value::as_str),
+                    Some("max-context-tokens" | "max-context")
+                ))
+                .collect();
+            ensure!(matches.len() == 1,
+                "pre-scoring check: {label} requires exactly one max-context-tokens/max-context setting (found {})",
+                matches.len());
+            let parsed = matches[0].get("value").and_then(|v| v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())));
+            ensure!(parsed.is_some_and(|n| n > crate::fidelity_dataset::LONGCTX_MAX_TOKENS as u64),
+                "pre-scoring check: {label} max-context-tokens missing or lacks strict headroom (> 32768)");
         }
     } else {
         ensure!(ScoringPolicy::for_family(candidate.family.as_deref()) == ScoringPolicy::for_family(baseline.family.as_deref()),
@@ -889,17 +895,17 @@ fn compare_full_longctx_v1_inner(
     }
     verify_prescoring_parity(&PreScoringArm::from_run(a_decode), &PreScoringArm::from_run(b_decode), pairing)?;
     verify_prescoring_parity(&PreScoringArm::from_run(a_prefill), &PreScoringArm::from_run(b_prefill), pairing)?;
-    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, allow_constructed_fixture)
+    compare_full_paired_inner(a_decode, b_decode, a_prefill, b_prefill, bootstrap, seed, pairing, allow_constructed_fixture, true)
 }
 
 /// [`compare`] under an explicit pairing. Statistics and bars are the same for both.
 pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootstrap: usize, seed: u64,
     pairing: Pairing) -> Result<Comparison> {
-    compare_paired_inner(a, b, top1_margin, kl_margin, bootstrap, seed, pairing, false)
+    compare_paired_inner(a, b, top1_margin, kl_margin, bootstrap, seed, pairing, false, false)
 }
 
 fn compare_paired_inner(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootstrap: usize, seed: u64,
-    pairing: Pairing, allow_constructed_fixture: bool) -> Result<Comparison> {
+    pairing: Pairing, allow_constructed_fixture: bool, longctx_verified: bool) -> Result<Comparison> {
     ensure!(top1_margin.is_finite() && top1_margin > 0.0 && kl_margin.is_finite() && kl_margin > 0.0,
         "margins must be positive and finite");
     ensure!(bootstrap >= 100, "at least 100 bootstrap replicates required");
@@ -918,6 +924,8 @@ fn compare_paired_inner(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, boot
                     "CONSTRUCTED_MOCK_ONLY dataset is refused in real paired comparison");
             }
             if dataset.get("profile").and_then(serde_json::Value::as_str) == Some(crate::fidelity_dataset::LONGCTX_PROFILE) {
+                ensure!(longctx_verified,
+                    "longctx-v1 runs must be judged via compare_full_longctx_v1 (sealed coverage + pre-scoring parity)");
                 ensure!(run.tier == "full", "longctx-v1 paired comparison requires tier=full");
                 ScoringPolicy::for_family_strict(run.family.as_deref())?;
             }

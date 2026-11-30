@@ -417,6 +417,9 @@ fn dataset_identity_json(repo: &str, commit: &str, config: &str, label: &str, ma
     if manifest["schema"] == LONGCTX_DATASET_SCHEMA {
         dataset["profile"] = manifest["profile"].clone();
         dataset["scope_tokens"] = manifest["scope_tokens"].clone();
+        if let Some(status) = manifest.get("publication_status") {
+            dataset["publication_status"] = status.clone();
+        }
         if manifest.get("non_quality_constructed_fixture") == Some(&json!(true)) {
             dataset["non_quality_constructed_fixture"] = json!(true);
         }

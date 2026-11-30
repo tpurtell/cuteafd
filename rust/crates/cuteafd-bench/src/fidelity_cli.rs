@@ -138,7 +138,7 @@ pub struct RunArgs {
         conflicts_with_all = ["reference", "rows"])]
     pub dataset: Option<String>,
     /// Immutable dataset commit (defaults to the checksum-verified publication).
-    #[arg(long, conflicts_with_all = ["reference", "rows"])]
+    #[arg(long, conflicts_with = "reference")]
     pub dataset_revision: Option<String>,
     /// Published config (otherwise select the served checkpoint's verified default).
     #[arg(long)]
@@ -146,7 +146,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub dataset_cache: Option<PathBuf>,
     /// Separately-trusted manifest SHA-256 for an explicitly pinned `longctx-v1` dataset.
-    #[arg(long, conflicts_with_all = ["reference", "rows"])]
+    #[arg(long, conflicts_with = "reference")]
     pub dataset_manifest_sha256: Option<String>,
     /// Full-reference directory (rows.json and sealed f16 files), visible to this client.
     #[arg(long, env = "CUTEAFD_FIDELITY_ROWS")]
@@ -173,7 +173,14 @@ fn dataset_source<'a>(args: &'a RunArgs, model: &str) -> Result<Option<(&'a str,
 }
 
 fn dataset_source_with<'a>(args: &'a RunArgs, publication: Option<(&'a str, &'a str)>) -> Result<Option<(&'a str, &'a str, &'a str)>> {
-    let default_full = args.reference.is_none() && args.rows.is_none();
+    let is_longctx = args.profile == crate::fidelity_dataset::LONGCTX_PROFILE;
+    // Review #372 #2: ambient CUTEAFD_FIDELITY_ROWS must not disable default repository
+    // resolution or conflict with --dataset-revision / --dataset-manifest-sha256 under --profile longctx-v1.
+    if !is_longctx {
+        ensure!(args.dataset_revision.is_none() || args.rows.is_none(),
+            "--dataset-revision conflicts with --rows");
+    }
+    let default_full = args.reference.is_none() && (is_longctx || args.rows.is_none());
     let repo = args.dataset.as_deref().or(default_full.then_some(crate::fidelity_dataset::REPOSITORY));
     ensure!(args.dataset_revision.is_none() || repo.is_some(),
         "--dataset-revision needs --dataset or the dataset default");
@@ -469,13 +476,16 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
         });
     }
     let standard_balance = standard.then(|| crate::fidelity_dataset::standard_balance(&reference));
-    if let Some(limit) = model_record["max_context"].as_u64() {
-        if is_longctx {
-            ensure!(windows.iter().all(|w| (w.tokens.len() as u64) < limit),
-                "longctx-v1 requires strict max_context headroom (len < {limit})");
-        } else {
-            ensure!(windows.iter().all(|w| w.tokens.len() as u64 <= limit), "fidelity windows exceed server context ({limit})");
-        }
+    if is_longctx {
+        // Review #372 #1 & NIT #2: fail closed BEFORE firing any 32K probe if server discovery
+        // lacks a recognized family or lacks strict max_context headroom (> 32,768).
+        ScoringPolicy::for_family_strict(model_record["family"].as_str())?;
+        let limit = model_record["max_context"].as_u64()
+            .context("longctx-v1 requires server discovery to report max_context")?;
+        ensure!(windows.iter().all(|w| (w.tokens.len() as u64) < limit),
+            "longctx-v1 requires strict max_context headroom (len < {limit})");
+    } else if let Some(limit) = model_record["max_context"].as_u64() {
+        ensure!(windows.iter().all(|w| w.tokens.len() as u64 <= limit), "fidelity windows exceed server context ({limit})");
     }
     let media_payloads: Vec<_> = windows.iter().map(|window| {
         if window.media.is_empty() { return Ok(Vec::new()); }
