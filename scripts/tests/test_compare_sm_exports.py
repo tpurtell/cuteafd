@@ -536,6 +536,53 @@ def test_cubin_difference_classified_separately(tmp_path):
     assert "test.scratch_bytes_at_capacity" in record["metadata_changed_fields"]
 
 
+def test_metadata_lookup_does_not_alias_prefix_siblings(tmp_path):
+    left, right = exports(tmp_path)
+    for i, directory in enumerate((left, right)):
+        for stem in ("mla_kv_i8", "mla_kv_i8_i8", "table_extra", "plain", "plain_quant"):
+            (directory / f"{stem}.o").write_bytes(b"host" + cuda_elf(b"kernel"))
+            (directory / f"{stem}.h").write_text("unchanged ABI\n")
+        (directory / "table.json").write_text(json.dumps({
+            "physical_sms": (188, 170)[i],
+            "device": "offline",
+            "programs": [
+                {"name": "test", "scratch_bytes_at_capacity": 64},
+                {"name": "mla_kv_i8", "scratch_bytes_at_capacity": (64, 128)[i]},
+                {"name": "plain", "scratch_bytes_at_capacity": (64, 256)[i]},
+            ],
+        }))
+    report = compare_sm.compare(left, right)
+    by_program = {row["program"]: row["metadata_changed_fields"] for row in report["programs"]}
+    assert by_program["mla_kv_i8"] == ["mla_kv_i8.scratch_bytes_at_capacity"]
+    assert by_program["mla_kv_i8_i8"] == []
+    assert by_program["table_extra"] == []
+    assert by_program["plain"] == ["plain.scratch_bytes_at_capacity"]
+    assert by_program["plain_quant"] == []
+
+
+def test_metadata_lookup_preserves_v41_fp8_variant_objects(tmp_path):
+    left, right = exports(tmp_path)
+    for i, directory in enumerate((left, right)):
+        for suffix in ("_quant", "_quant_rope", "_gemm"):
+            stem = f"v41_o_a_fp8_m64{suffix}"
+            (directory / f"{stem}.o").write_bytes(b"host" + cuda_elf(b"kernel"))
+            (directory / f"{stem}.h").write_text("unchanged ABI\n")
+        (directory / "v41_fp8.json").write_text(json.dumps({
+            "schema": 2,
+            "variants": [{
+                "label": "v41_o_a_fp8_m64",
+                "scratch_bytes": (1024, 2048)[i],
+                "quant_abi": {"symbol": "cuteafd_quant"},
+                "quant_rope_abi": {"symbol": "cuteafd_quant_rope"},
+                "gemm_abi": {"symbol": "cuteafd_gemm"},
+            }],
+        }))
+    report = compare_sm.compare(left, right)
+    by_program = {row["program"]: row["metadata_changed_fields"] for row in report["programs"]}
+    for suffix in ("_quant", "_quant_rope", "_gemm"):
+        assert by_program[f"v41_o_a_fp8_m64{suffix}"] == ["v41_o_a_fp8_m64.scratch_bytes"]
+
+
 def test_missing_objects_fail_closed(tmp_path):
     left, right = exports(tmp_path)
     (right / "test.o").unlink()

@@ -1108,6 +1108,23 @@ def metadata(directory, excluded=()):
     return records
 
 
+def metadata_key_for_program(stem, metas):
+    keys = metas[0].keys() | metas[1].keys()
+    if stem in keys:
+        return stem
+    # export_b12x_v41_fp8_aot.py stores one variant record per projection label
+    # and emits <label>_{quant,quant_rope,gemm}.o with matching *_abi fields.
+    for suffix, abi_field in (("_quant_rope", "quant_rope_abi"),
+                              ("_quant", "quant_abi"),
+                              ("_gemm", "gemm_abi")):
+        if stem.endswith(suffix):
+            base = stem.removesuffix(suffix)
+            if any(isinstance(meta.get(base), dict) and abi_field in meta[base]
+                   for meta in metas):
+                return base
+    return None
+
+
 def differing_fields(left, right, prefix=""):
     if isinstance(left, dict) and isinstance(right, dict):
         return [field for key in sorted(left.keys() | right.keys())
@@ -1195,11 +1212,9 @@ def compare(left, right, *, source_comparison=False, expected_removals=None):
         text_hashes = [sorted(section["sha256"] for image in target for section in image
                               if section["section"].startswith(".text.")) for target in sections]
         stem = str(Path(name).with_suffix(""))
-        meta_keys = [key for key in metas[0].keys() | metas[1].keys()
-                     if stem == key or stem.startswith(key + "_")]
-        meta_keys = [max(meta_keys, key=len)] if meta_keys else []
-        fields = sorted({field for key in meta_keys
-                         for field in differing_fields(metas[0].get(key), metas[1].get(key), key)})
+        meta_key = metadata_key_for_program(stem, metas)
+        fields = (sorted(set(differing_fields(metas[0].get(meta_key), metas[1].get(meta_key), meta_key)))
+                  if meta_key is not None else [])
         headers = [path.read_bytes() if path.exists() else None
                    for directory in (left, right) for path in [(directory / name).with_suffix(".h")]]
         if name.endswith(".o") and any(header is None for header in headers):
