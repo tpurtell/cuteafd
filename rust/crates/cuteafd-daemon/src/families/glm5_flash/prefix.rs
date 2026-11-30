@@ -984,6 +984,33 @@ mod tests {
         })).collect::<Vec<_>>();
         let left = super::unit_ranges(&paged, 0, 1).unwrap();
         let right = super::unit_ranges(&paged, 1, 1).unwrap();
+        // Written by hand, not read from `unit_ranges`: the lengths of one unit's records, keys and pools,
+        // then each GPU's addresses for unit 1 and for unit 0.
+        let (lengths, unit_one, unit_zero): ([usize; 3], [[usize; 3]; 2], [[usize; 3]; 2]) = match record_bytes {
+            528 => ([135_168, 131_072, 8_448], [[135_168, 401_408, 540_928], [684_608, 950_848, 1_090_368]],
+                [[0, 270_336, 532_480], [549_440, 819_776, 1_081_920]]),
+            1024 => ([262_144, 131_072, 8_448], [[262_144, 655_360, 794_880], [1_065_536, 1_458_752, 1_598_272]],
+                [[0, 524_288, 786_432], [803_392, 1_327_680, 1_589_824]]),
+            544 => ([139_264, 131_072, 8_448], [[139_264, 409_600, 549_120], [696_896, 967_232, 1_106_752]],
+                [[0, 278_528, 540_672], [557_632, 836_160, 1_098_304]]),
+            288 => ([73_728, 131_072, 8_448], [[73_728, 278_528, 418_048], [500_288, 705_088, 844_608]],
+                [[0, 147_456, 409_600], [426_560, 574_016, 836_160]]),
+            other => panic!("no hand-written addresses for {other}-byte records"),
+        };
+        let mut failures = Vec::new();
+        for (rank, ranges) in [&left, &right].into_iter().enumerate() {
+            let found: Vec<_> = ranges.iter().map(|range| (range.ptr as usize, range.bytes)).collect();
+            let expected: Vec<_> = unit_one[rank].into_iter().zip(lengths).collect();
+            if found != expected { failures.push(format!("record {record_bytes}, rank {rank}, unit 1: {found:?}, not {expected:?}")); }
+        }
+        // Unit 0 has its own data in every range, and nothing below may change it. This layout has two
+        // units, so unit 0 is the only other one.
+        let other_unit: Vec<_> = unit_zero.iter().enumerate().flat_map(|(rank, addresses)| {
+            addresses.iter().zip(lengths).enumerate().map(move |(segment, (&addr, bytes))| {
+                (rank, segment, DeviceRange { addr: addr as u64, bytes }, 100 + (rank * 3 + segment) as u8)
+            })
+        }).collect();
+        for &(_, _, range, value) in &other_unit { memory.write_device(range, &vec![value; range.bytes]); }
         let replicas = super::replica_ranges(&left, &right);
         let page = left.iter().map(|b| DeviceRange { addr: b.ptr as u64, bytes: b.bytes }).collect::<Vec<_>>();
         assert_eq!(page.iter().map(|r| r.bytes).sum::<usize>(), unit);
@@ -1030,7 +1057,13 @@ mod tests {
             for (gpu, mark) in marks.iter().enumerate() {
                 assert_eq!(host.engine_mut().read_device(*mark), vec![11 + gpu as u8; mark.bytes]);
             }
+            for &(rank, segment, range, value) in &other_unit {
+                if host.engine_mut().read_device(range) != vec![value; range.bytes] {
+                    failures.push(format!("record {record_bytes}, rank {rank}, unit 0 range {segment}: changed by {kind:?}"));
+                }
+            }
         }
+        assert!(failures.is_empty(), "{} wrong results:\n{}", failures.len(), failures.join("\n"));
     }
 
     /// GLM-5.3-Flash's text config: 34 KDA layers (64 heads of 128) and 11 MLA layers.
