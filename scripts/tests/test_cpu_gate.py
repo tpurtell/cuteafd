@@ -1256,6 +1256,25 @@ def test_hold_surfaces_stderr_when_helper_exits_early_post_grant(tmp_path, monke
     assert 'exited early (exit 9)' in err
     assert 'lost lease diagnostic: parent fence expired' in err
 
+    # Case C: expected shutdown via max-run overrun, KeyboardInterrupt, or SystemExit emits no false warning.
+    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-overrun') as grant:
+        wait_until_exited(grant['pid'])
+        gate.HWLOCK.OVERRAN[0] = True
+    assert capsys.readouterr().err == ''
+    gate.HWLOCK.OVERRAN[0] = False
+
+    with pytest.raises(KeyboardInterrupt):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-kbint') as grant:
+            wait_until_exited(grant['pid'])
+            raise KeyboardInterrupt('signal 15')
+    assert capsys.readouterr().err == ''
+
+    with pytest.raises(SystemExit):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-sysexit') as grant:
+            wait_until_exited(grant['pid'])
+            raise SystemExit(143)
+    assert capsys.readouterr().err == ''
+
 
 def test_term_ignoring_suite_has_bounded_unwind_and_terminated_receipt(tmp_path, monkeypatch):
     import threading

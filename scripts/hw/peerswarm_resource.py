@@ -273,6 +273,7 @@ def hold(
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
         granted = False
+        body_interrupted = False
         try:
             with stderr_path.open('wb') as stderr_file, _defer_signals():
                 proc = subprocess.Popen(
@@ -319,6 +320,9 @@ def hold(
             os.environ['PEERSWARM_LOCKS_HELD'] = merged
             try:
                 yield grant_data
+            except (KeyboardInterrupt, SystemExit):
+                body_interrupted = True
+                raise
             finally:
                 if prev_held is None:
                     os.environ.pop('CUTEAFD_HW_LOCKS_HELD', None)
@@ -332,7 +336,7 @@ def hold(
             if watchdog is not None:
                 watchdog.cancel()
             if proc is not None:
-                early_exit = proc.poll() if granted else None
+                early_exit = proc.poll() if (granted and not OVERRAN[0] and not body_interrupted) else None
                 if early_exit is not None:
                     detail = stderr_path.read_text(errors='replace').strip() if stderr_path.is_file() else ''
                     suffix = f': {detail[-500:]}' if detail else ''
