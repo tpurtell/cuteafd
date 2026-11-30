@@ -516,10 +516,17 @@ mod tests {
     /// know. Every case runs before the test fails.
     #[test]
     fn a_record_tag_in_the_wrong_place_is_refused() {
-        let wrong = ["glmf_mla_producer_m64_kvi2", "glmf_mla_producer_m64_kvi8", "glmf_sparse_mla_partial_h0_s4_m64_kvi8",
-            "glmf_stage_rank_norm_m128_kvi2", "glmf2_sparse_mla_decode_m64_kvi4", "glmf_sparse_mla_decode_m64_kvi2_bf16",
-            "glmf_sparse_mla_decode_m64_bf16_kvi8", "glmf_sparse_mla_decode_bf16_kvi8_m64", "glmf_mla_producer_m64_kvi8_m64",
-            "glmf_paged_staging_gather_kv_m64_kvi8"];
+        let wrong = [
+            // An unknown tag, a known one, and a known one after `_bf16`: for a producer, a partial and `rank_norm`.
+            "glmf_mla_producer_m64_kvi2", "glmf_mla_producer_m64_kvi8", "glmf_mla_producer_m64_bf16_kvi8",
+            "glmf_sparse_mla_partial_h0_s4_m64_kvi2", "glmf_sparse_mla_partial_h0_s4_m64_kvi8",
+            "glmf_sparse_mla_partial_h0_s4_m64_bf16_kvi8",
+            "glmf_stage_rank_norm_m128_kvi2", "glmf_stage_rank_norm_m128_kvi8", "glmf_stage_rank_norm_m128_bf16_kvi8",
+            // Readers, with `_bf16` after the tag, before it, or before the tag and the capacity.
+            "glmf2_sparse_mla_decode_m64_kvi4", "glmf_sparse_mla_decode_m64_kvi2_bf16", "glmf_sparse_mla_decode_m64_bf16_kvi8",
+            "glmf_sparse_mla_decode_bf16_kvi8_m64",
+            // A second capacity, and the gather, which has none.
+            "glmf_mla_producer_m64_kvi8_m64", "glmf_paged_staging_gather_kv_m64_kvi8"];
         // These programs aren't listed, so their names are left alone.
         let unrelated = ["glmf_kda_m64_kvi8", "glm_mla_producer_m64_kvi8", "glmf_mla_producers_m64_kvi8"];
         let exports = names(&manifest(mixed()));
