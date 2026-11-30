@@ -23,7 +23,7 @@ pub const SELECTING_FAMILY: &str = "glm5_flash";
 pub const EXPORT_NAME: &str = "export_name";
 /// Manifest key naming the family and record already selected ([`SELECTING_FAMILY`] only, FP8
 /// included). It exists only in memory, and nothing there hashes or saves that copy.
-const SELECTED: &str = "selected_mla_record";
+pub(super) const SELECTED: &str = "selected_mla_record";
 /// Records per GLM Flash KV page.
 const PAGE_ROWS: u64 = 64;
 /// The records GLM Flash's NoPE layers can have besides FP8. Every one has its own tag and size.

@@ -220,6 +220,9 @@ pub struct Programs<'a> {
     mla_record: Option<cuteafd_core::MlaKvLayout>,
     /// Set by [`Programs::with_sparse_mla_precision`], which must come after the record.
     precision_selected: bool,
+    /// Straight from the native table: no manifest attached and nothing selected. It is the only
+    /// state [`Programs::for_launch`] accepts, since attaching a manifest already chooses cards.
+    fresh: bool,
 }
 
 impl NativeLibrary {
@@ -252,7 +255,7 @@ impl NativeLibrary {
         }
         Ok(Programs { library: self, load, launch, programs, card_specs: HashMap::new(),
             raw_geometry: HashMap::new(), capacities: ProgramCapacities::default(),
-            families: serde_json::Value::Null, mla_record: None, precision_selected: false })
+            families: serde_json::Value::Null, mla_record: None, precision_selected: false, fresh: true })
     }
 }
 
@@ -274,7 +277,7 @@ impl<'a> Programs<'a> {
 
     /// Card plans resolve for `sms`, or for the current device's SM count (queried only
     /// when the manifest carries card plans).
-    fn with_manifest_resolving(mut self, path: &Path, sms: Option<usize>) -> Result<Self> {
+    fn with_manifest_resolving(self, path: &Path, sms: Option<usize>) -> Result<Self> {
         let fallback = path.with_file_name("DSV4_PROGRAMS.json");
         let path = if !path.exists() && path.file_name() == Some("PROGRAMS.json".as_ref()) && fallback.exists() {
             fallback.as_path()
@@ -282,7 +285,12 @@ impl<'a> Programs<'a> {
             path
         };
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut manifest: serde_json::Value = serde_json::from_str(&text)?;
+        self.attach(serde_json::from_str(&text)?, sms)
+    }
+
+    /// Attaches a raw `manifest`, resolving its card plans as [`Self::with_manifest_resolving`] does.
+    fn attach(mut self, mut manifest: serde_json::Value, sms: Option<usize>) -> Result<Self> {
+        self.fresh = false;
         self.raw_geometry = manifest["programs"].as_array().into_iter().flatten()
             .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry["geometry"].clone()))).collect();
         if manifest["programs"].as_array().is_some_and(|programs| programs.iter().any(|p| p.get("card_plans").is_some())) {
@@ -356,6 +364,32 @@ impl<'a> Programs<'a> {
         Ok(self)
     }
 
+    /// Sets a newly loaded set up for the launch that planning selected, on the current device's
+    /// card: attaches the raw manifest `selected` came from (never read again), then selects the
+    /// same record, precision (FP8 only), and `attention`'s scratch if the family has a plan.
+    ///
+    /// Core checked the raw geometry and every card's when it made `selected`, before any card was
+    /// chosen; the record selection here checks them again. Each card keeps its own plan.
+    ///
+    /// A set with a manifest attached or anything selected is refused before anything changes; a
+    /// later error drops the set. `keep` chooses programs by normal name for precision and the
+    /// attention plan.
+    pub fn for_launch(self, selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest,
+        attention: Option<cuteafd_core::coordinator_programs::AttentionReductionPlan>, keep: impl Fn(&str) -> bool)
+        -> Result<Self> {
+        use cuteafd_core::coordinator_programs::launch::LaunchProgramsError;
+        if !self.fresh { return Err(LaunchProgramsError::NotFresh.into()); }
+        let (launch, programs) = (selected.launch(), self.attach(selected.raw().clone(), None)?);
+        let mut programs = programs.with_mla_record(launch.family, launch.record)?;
+        if launch.record == cuteafd_core::MlaKvLayout::Fp8 {
+            programs = programs.with_sparse_mla_precision(launch.precision, &keep)?;
+        }
+        match attention {
+            Some(plan) => programs.with_attention_plan(plan, keep),
+            None => Ok(programs),
+        }
+    }
+
     /// Choose the launch's MLA record, once, after the manifest is attached and before precision
     /// selection, admission, loading and graph capture; the wrong order or a second selection is
     /// an error. FP8 changes no program. Another record
@@ -364,7 +398,9 @@ impl<'a> Programs<'a> {
     ///
     /// Each selected program is then found under its normal name. Its native index, geometry,
     /// scratch and card specs stay its own, and [`ProgramSpec::name`] stays its export name.
-    pub fn with_mla_record(mut self, family: &str, record: cuteafd_core::MlaKvLayout) -> Result<Self> {
+    /// Private: production code uses [`Self::for_launch`].
+    fn with_mla_record(mut self, family: &str, record: cuteafd_core::MlaKvLayout) -> Result<Self> {
+        self.fresh = false;
         use cuteafd_core::coordinator_programs::mla_record::{check_mla_record_geometry, select_mla_record,
             MlaRecordError, SELECTING_FAMILY};
         if self.mla_record.is_some() { return Err(MlaRecordError::AlreadySelected.into()); }
@@ -407,6 +443,7 @@ impl<'a> Programs<'a> {
             bail!("{record} MLA records have one reader per route: precision selection does not apply to them");
         }
         self.precision_selected = true;
+        self.fresh = false;
         let logical = self.programs.keys().filter_map(|name| {
             let (stem, mode) = sparse_mla_precision_stem(name)?;
             (mode == AttentionPrecision::Fp8 && keep(stem)).then(|| stem.to_owned())
@@ -437,6 +474,7 @@ impl<'a> Programs<'a> {
     /// Retained per-card specs are narrowed independently; native ABI is unchanged.
     pub fn with_attention_plan(mut self, plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
         keep: impl Fn(&str) -> bool) -> Result<Self> {
+        self.fresh = false;
         let select = |spec: &mut ProgramSpec| -> Result<()> {
             cuteafd_core::coordinator_programs::select_core_view_scratch(&spec.geometry, &mut spec.scratch, plan)?;
             Ok(())
