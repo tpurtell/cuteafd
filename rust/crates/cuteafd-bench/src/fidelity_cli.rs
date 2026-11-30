@@ -88,10 +88,7 @@ pub enum Action {
         /// Optional saved direct Standard-v2 JSON to cross-check derived generated rows and verdict.
         #[arg(long)]
         verify_direct: Option<PathBuf>,
-        /// Optional local Reference JSON for extra window/position/hash verification.
-        #[arg(long, conflicts_with = "dataset_cache")]
-        reference: Option<PathBuf>,
-        /// Optional local sealed-dataset cache directory for offline reference verification.
+        /// Optional local sealed-dataset cache directory for offline manifest verification.
         #[arg(long)]
         dataset_cache: Option<PathBuf>,
     },
@@ -590,13 +587,12 @@ pub fn execute(args: Args) -> Result<bool> {
             eprintln!("This is a {}-only gate. Precision defaults require both decode and prefill full-tier results.", a.path_shape);
             Ok(comparison.pass)
         }
-        Action::DeriveStandard { full_decode, full_prefill, out, verify_direct, reference, dataset_cache } => {
+        Action::DeriveStandard { full_decode, full_prefill, out, verify_direct, dataset_cache } => {
             derive_standard(&DeriveStandardArgs {
                 full_decode,
                 full_prefill,
                 out,
                 verify_direct,
-                reference,
                 dataset_cache,
             })
         }
@@ -609,7 +605,6 @@ pub struct DeriveStandardArgs {
     pub full_prefill: PathBuf,
     pub out: PathBuf,
     pub verify_direct: Option<PathBuf>,
-    pub reference: Option<PathBuf>,
     pub dataset_cache: Option<PathBuf>,
 }
 
@@ -699,29 +694,20 @@ fn load_and_verify_reference(
     full_decode: &Run,
     decode_keys: &std::collections::BTreeSet<RowKey>,
 ) -> Result<(Vec<String>, Vec<String>, Value)> {
-    let (reference, digest) = if let Some(ref_path) = &args.reference {
-        let bytes = std::fs::read(ref_path)
-            .with_context(|| format!("cannot read --reference {}", ref_path.display()))?;
-        let digest = format!("{:x}", Sha256::digest(&bytes));
-        let reference: Reference = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid Reference JSON in {}", ref_path.display()))?;
-        (reference, digest)
-    } else {
-        let dataset = full_decode.dataset.as_ref().context("missing dataset identity")?;
-        let repo = dataset["repository"].as_str().context("dataset missing repository")?;
-        let revision = dataset["revision"].as_str().context("dataset missing revision")?;
-        let config = dataset["config"].as_str().context("dataset missing config")?;
-        let cache = args.dataset_cache.clone()
-            .or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"));
-        match crate::fidelity_dataset::load_cached(&cache, repo, revision, config)? {
-            Some(loaded) => loaded,
-            None => bail!(
-                "authentic sealed offline reference for {repo}@{revision}/{config} not found in {} \
-                 (pass --reference or --dataset-cache; refusing unverified derivation)",
-                cache.display()
-            ),
-        }
+    let dataset = full_decode.dataset.as_ref().context("missing dataset identity")?;
+    let repo = dataset["repository"].as_str().context("dataset missing repository")?;
+    let revision = dataset["revision"].as_str().context("dataset missing revision")?;
+    let config = dataset["config"].as_str().context("dataset missing config")?;
+    let cache = args.dataset_cache.clone()
+        .or_else(|| std::env::var_os("CUTEAFD_FIDELITY_CACHE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/cuteafd/fidelity"));
+    let (reference, digest, manifest_dataset) = match crate::fidelity_dataset::load_cached(&cache, repo, revision, config)? {
+        Some(loaded) => loaded,
+        None => bail!(
+            "authentic sealed offline manifest for {repo}@{revision}/{config} not found in {} \
+             (pass --dataset-cache or populate $CUTEAFD_FIDELITY_CACHE; refusing unverified derivation)",
+            cache.display()
+        ),
     };
 
     ensure!(digest == full_decode.reference_sha256,
@@ -733,6 +719,18 @@ fn load_and_verify_reference(
     };
     ensure!(full_decode.set_sha256 == expected_set_sha256,
         "full runs set_sha256 ({}) differs from reference ({expected_set_sha256})", full_decode.set_sha256);
+
+    // Bind every claimed publication metadata field in the Full runs' dataset to the manifest-derived identity.
+    for field in ["repository", "revision", "config", "qualification", "root_checkpoint", "text_checkpoint"] {
+        ensure!(
+            dataset.get(field) == manifest_dataset.get(field),
+            "full runs claimed dataset.{field} differs from authentic sealed manifest"
+        );
+    }
+    ensure!(
+        dataset == &manifest_dataset,
+        "full runs claimed dataset publication metadata differs from authentic sealed manifest"
+    );
 
     let ref_decode_windows = crate::fidelity_dataset::standard_windows(&reference, "decode", true)?;
     let ref_prefill_windows = crate::fidelity_dataset::standard_windows(&reference, "prefill", true)?;
@@ -754,6 +752,32 @@ fn load_and_verify_reference(
         "full runs row coverage ({} rows) differs from authentic reference ({} rows)",
         decode_keys.len(), ref_keys.len());
     Ok((decode_ids, prefill_ids, balance))
+}
+
+fn parse_baked_code_provenance(commit: Option<&str>, dirty: Option<&str>, version: &str) -> Result<(String, bool, String)> {
+    let commit = commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .context("missing or unknown baked CUTEAFD_BUILD_COMMIT; refusing derivation without binary provenance")?;
+    let dirty = match dirty.map(str::trim) {
+        Some("true") => true,
+        Some("false") => false,
+        other => bail!(
+            "missing or invalid baked CUTEAFD_BUILD_DIRTY ({other:?}); refusing derivation without binary provenance"
+        ),
+    };
+    let version = version.trim();
+    ensure!(!version.is_empty(), "missing baked CARGO_PKG_VERSION");
+    Ok((commit.to_string(), dirty, version.to_string()))
+}
+
+fn baked_code_provenance() -> Result<(String, bool, String)> {
+    // Strictly compile-time baked binary identity — immune to runtime CUTEAFD_ENGINE_COMMIT overrides.
+    parse_baked_code_provenance(
+        option_env!("CUTEAFD_BUILD_COMMIT"),
+        option_env!("CUTEAFD_BUILD_DIRTY"),
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 fn extract_subset_records(records: &[crate::reference::Position], selected_ids: &[String]) -> Result<Vec<crate::reference::Position>> {
@@ -975,7 +999,7 @@ pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
         });
     }
 
-    let build = crate::server::build_info();
+    let (code_commit, code_dirty, code_version) = baked_code_provenance()?;
     let mut output = crate::panels::fidelity::record(&std_decode, None);
     for (key, value) in crate::panels::fidelity::record(&std_prefill, None).as_object().unwrap() {
         if key.starts_with("prefill") {
@@ -991,10 +1015,9 @@ pub fn derive_standard(args: &DeriveStandardArgs) -> Result<bool> {
         "full_prefill_sha256": full_prefill_sha256,
         "dataset": std_dataset,
         "standard_subset": std_dataset["standard_subset"],
-        "build": build,
-        "code_commit": build.commit,
-        "code_dirty": build.dirty,
-        "code_version": build.version,
+        "code_commit": code_commit,
+        "code_dirty": code_dirty,
+        "code_version": code_version,
         "reference_verified": true,
     });
     if !verified_direct.is_null() {
@@ -1496,13 +1519,69 @@ mod tests {
         }
     }
 
-    fn build_authentic_reference_and_records(
+    fn build_synthetic_safetensors() -> Vec<u8> {
+        let n = 512usize;
+        let k = 1024usize;
+        let mut data = Vec::with_capacity(n * (4 + 4 + 1 + k * 4 + k * 2 + 4 + 4));
+        let mut header = serde_json::Map::new();
+        let mut push = |name: &str, dtype: &str, shape: Value, bytes: &[u8]| {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header.insert(name.into(), json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}));
+        };
+        let positions: Vec<u8> = (1u32..=n as u32).flat_map(u32::to_le_bytes).collect();
+        push("positions", "U32", json!([n]), &positions);
+        let next_ids: Vec<u8> = std::iter::repeat(42u32).take(n).flat_map(u32::to_le_bytes).collect();
+        push("next_token_ids", "U32", json!([n]), &next_ids);
+        let roles: Vec<u8> = (1..=n).map(|pos| u8::from(pos > 256)).collect();
+        push("roles", "U8", json!([n]), &roles);
+        let mut top_ids = Vec::with_capacity(n * k * 4);
+        for _ in 0..n {
+            for id in 0u32..k as u32 {
+                top_ids.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        push("top_ids", "U32", json!([n, k]), &top_ids);
+        // IEEE-754 binary16 for -8.0: sign=1, exp=18 (18-15=3 => 2^3=8), mantissa=0 => 0xc800.
+        let lp_bytes = 0xc800u16.to_le_bytes();
+        let mut top_lps = Vec::with_capacity(n * k * 2);
+        for _ in 0..(n * k) {
+            top_lps.extend_from_slice(&lp_bytes);
+        }
+        push("top_log_probs", "F16", json!([n, k]), &top_lps);
+        let tails: Vec<u8> = std::iter::repeat(-1.0f32).take(n).flat_map(f32::to_le_bytes).collect();
+        push("tail_log_mass", "F32", json!([n]), &tails);
+        let next_lps: Vec<u8> = std::iter::repeat(-0.4f32).take(n).flat_map(f32::to_le_bytes).collect();
+        push("next_token_log_prob", "F32", json!([n]), &next_lps);
+
+        let header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn build_sealed_cache_fixture(
         dir: &std::path::Path,
     ) -> (PathBuf, String, Reference, Vec<crate::reference::Position>) {
-        use crate::reference::{CompactPosition, Expect, Top, Window};
         let split = crate::fidelity_dataset::split();
         let all_ids: Vec<&str> = split.decode.iter().chain(&split.prefill).map(String::as_str).collect();
-        let mut windows = Vec::with_capacity(all_ids.len());
+        let set_sha256 = "a".repeat(64);
+        let revision = "1".repeat(40);
+        let config = "qwen4-v2_synthetic_test";
+        let repo_dir = crate::fidelity_dataset::REPOSITORY.replace('/', "--");
+        let cache_root = dir.join("sealed-cache");
+        let base = cache_root.join(repo_dir).join(&revision).join(config);
+        std::fs::create_dir_all(base.join("tensors")).unwrap();
+
+        let tensor_bytes = build_synthetic_safetensors();
+        let tensor_sha256 = format!("{:x}", Sha256::digest(&tensor_bytes));
+        std::fs::write(base.join("tensors/shared.safetensors"), &tensor_bytes).unwrap();
+
+        let mut panel_windows = Vec::with_capacity(all_ids.len());
+        let mut manifest_files = Vec::with_capacity(all_ids.len());
         let mut records = Vec::with_capacity(all_ids.len() * 512);
         for (wi, &id) in all_ids.iter().enumerate() {
             let block = if id == "legacy" {
@@ -1523,18 +1602,10 @@ mod tests {
                 _ => "8-16K",
             };
             let mut roles = vec!["ctx".to_owned(); 513];
-            let mut positions = Vec::with_capacity(512);
             for pos in 1..=512 {
                 // 256 ctx + 256 gen per window => 8192 gen rows per 32-window half (>= 6500).
                 let role = if pos <= 256 { "ctx" } else { "gen" };
                 roles[pos] = role.to_owned();
-                positions.push(CompactPosition {
-                    pos,
-                    next: 42,
-                    next_lp: -0.4,
-                    top: vec![Top { id: 42, lp: -0.4 }],
-                    tail_lp: -1.2,
-                });
                 records.push(crate::reference::Position {
                     window: id.into(),
                     block: block.into(),
@@ -1553,52 +1624,90 @@ mod tests {
                     reference_argmax: 42,
                 });
             }
-            windows.push(Window {
-                id: id.into(),
-                block: block.into(),
-                bucket: bucket.into(),
-                roles,
-                tokens: vec![42; 513],
-                score_from: 1,
-                positions,
-                top_k: 1,
-                media: Vec::new(),
-            });
+            panel_windows.push(json!({
+                "id": id,
+                "block": block,
+                "bucket": bucket,
+                "tokens": vec![42u32; 513],
+                "roles": roles,
+                "score_from": 1,
+            }));
+            manifest_files.push(json!({
+                "window": id,
+                "path": "tensors/shared.safetensors",
+                "sha256": tensor_sha256,
+                "bytes": tensor_bytes.len(),
+                "shape": [512, 1024],
+            }));
         }
-        let reference = Reference {
-            name: "synthetic-standard-v2".into(),
-            models: vec!["wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1".into()],
-            tokenizer_sha256: None,
-            vocab: 100,
-            tokens: Vec::new(),
-            score_from: 0,
-            top_k: 1,
-            ids: Vec::new(),
-            lps: Vec::new(),
-            tail_lp: Vec::new(),
-            next_lp: Vec::new(),
-            nll: 0.0,
-            expect: Expect {
-                kl_max: 0.04,
-                top1_min: 0.94,
-                tripwires: Some(crate::reference::TripwireExpect {
-                    confident_top1_min: 0.96,
-                    top3_min: 0.97,
-                    confident_drop_margin: 0.01,
-                    top3_drop_margin: 0.005,
-                }),
+
+        let windows_val = json!({
+            "set_sha256": set_sha256,
+            "quick_windows": crate::fidelity_dataset::QUICK_WINDOWS,
+            "windows": panel_windows,
+        });
+        let windows_bytes = serde_json::to_vec(&windows_val).unwrap();
+        let windows_sha256 = format!("{:x}", Sha256::digest(&windows_bytes));
+        std::fs::write(base.join("windows.json"), &windows_bytes).unwrap();
+
+        let qualification_val = json!({
+            "kind": "paired",
+            "set_sha256": set_sha256,
+            "qualifies": true,
+            "shapes": {
+                "decode": {
+                    "qualifies": true,
+                    "pass_verdict": true,
+                    "original_pass": true,
+                    "delta_difference": 0.0,
+                    "bound_difference": 0.0,
+                },
+                "prefill": {
+                    "qualifies": true,
+                    "pass_verdict": true,
+                    "original_pass": true,
+                    "delta_difference": 0.0,
+                    "bound_difference": 0.0,
+                },
             },
-            schema: Some("cuteafd.fidelity.reference/2".into()),
-            checkpoint: "Qwen/Qwen3.8-Flash-Next-FP8".into(),
-            set_sha256: "a".repeat(64),
-            quick_windows: Vec::new(),
-            windows,
-        };
-        let ref_path = dir.join("reference.json");
-        let ref_bytes = serde_json::to_vec(&reference).unwrap();
-        let ref_sha256 = format!("{:x}", Sha256::digest(&ref_bytes));
-        std::fs::write(&ref_path, &ref_bytes).unwrap();
-        (ref_path, ref_sha256, reference, records)
+        });
+        let qualification_bytes = serde_json::to_vec(&qualification_val).unwrap();
+        let qualification_sha256 = format!("{:x}", Sha256::digest(&qualification_bytes));
+        std::fs::write(base.join("qualification.json"), &qualification_bytes).unwrap();
+
+        let manifest_val = json!({
+            "schema": "cuteafd.fidelity.dataset/1",
+            "top_k": 1024,
+            "kind": "reference-top1024-plus-tail",
+            "config": config,
+            "checkpoint": "Qwen/Qwen3.8-Flash-Next-FP8",
+            "text_checkpoint": "Qwen/Qwen3.8-Flash-Next-FP8",
+            "root_checkpoint": {"id": "Qwen/Qwen3.8-Flash-Next"},
+            "vocab": 2048,
+            "expect": {
+                "kl_max": 0.04,
+                "top1_min": 0.94,
+                "tripwires": {
+                    "confident_top1_min": 0.96,
+                    "top3_min": 0.97,
+                    "confident_drop_margin": 0.01,
+                    "top3_drop_margin": 0.005,
+                },
+            },
+            "set_sha256": set_sha256,
+            "windows_sha256": windows_sha256,
+            "qualification_sha256": qualification_sha256,
+            "files": manifest_files,
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
+        let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+        std::fs::write(base.join("manifest.json"), &manifest_bytes).unwrap();
+
+        let (reference, loaded_sha, _) = crate::fidelity_dataset::load_cached(
+            &cache_root, crate::fidelity_dataset::REPOSITORY, &revision, config,
+        ).unwrap().expect("sealed cache fixture must load");
+        assert_eq!(loaded_sha, manifest_sha256);
+        (cache_root, manifest_sha256, reference, records)
     }
 
     fn synthetic_full_run(path_shape: &str, ref_sha256: &str, records: Vec<crate::reference::Position>) -> Run {
@@ -1718,10 +1827,10 @@ mod tests {
     #[test]
     fn derive_standard_happy_path_writes_provenance_and_verifies_independent_direct() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, reference, records) = build_authentic_reference_and_records(dir.path());
-        let full_decode = synthetic_full_run("decode-shaped", &ref_sha256, records.clone());
-        let full_prefill = synthetic_full_run("prefill-shaped", &ref_sha256, records.clone());
-        let direct_report = build_independent_direct_standard(&reference, &ref_sha256, &records);
+        let (cache_root, manifest_sha256, reference, records) = build_sealed_cache_fixture(dir.path());
+        let full_decode = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
+        let full_prefill = synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone());
+        let direct_report = build_independent_direct_standard(&reference, &manifest_sha256, &records);
         let fd_path = dir.path().join("full-decode.json");
         let fp_path = dir.path().join("full-prefill.json");
         let direct_path = dir.path().join("direct-standard.json");
@@ -1730,24 +1839,52 @@ mod tests {
         write_json(&fp_path, &full_prefill);
         write_json(&direct_path, &direct_report);
 
-        // Verify CLI parsing accepts derive-standard flags.
+        // Verify CLI parsing accepts --dataset-cache and rejects raw --reference override.
         let parsed = Cli::try_parse_from([
             "fidelity", "derive-standard",
             "--full-decode", fd_path.to_str().unwrap(),
             "--full-prefill", fp_path.to_str().unwrap(),
-            "--reference", ref_path.to_str().unwrap(),
+            "--dataset-cache", cache_root.to_str().unwrap(),
             "--verify-direct", direct_path.to_str().unwrap(),
             "--out", out_path.to_str().unwrap(),
         ]).unwrap();
         assert!(matches!(parsed.args.action, Action::DeriveStandard { .. }));
+        assert!(Cli::try_parse_from([
+            "fidelity", "derive-standard",
+            "--full-decode", fd_path.to_str().unwrap(),
+            "--full-prefill", fp_path.to_str().unwrap(),
+            "--reference", "raw.json",
+            "--out", out_path.to_str().unwrap(),
+        ]).is_err());
+
+        // Proving runtime CUTEAFD_ENGINE_COMMIT override cannot alter baked derivation provenance.
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("CUTEAFD_ENGINE_COMMIT", prev),
+                    None => std::env::remove_var("CUTEAFD_ENGINE_COMMIT"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("CUTEAFD_ENGINE_COMMIT"));
+        let bogus_override = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef-dirty";
+        std::env::set_var("CUTEAFD_ENGINE_COMMIT", bogus_override);
+        assert_eq!(
+            crate::server::build_info().commit.as_deref(),
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            "sanity check: build_info() honors runtime override"
+        );
+
+        let (expected_commit, expected_dirty, expected_version) = baked_code_provenance().unwrap();
+        assert_ne!(expected_commit, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
         let args = DeriveStandardArgs {
             full_decode: fd_path,
             full_prefill: fp_path,
             out: out_path.clone(),
             verify_direct: Some(direct_path),
-            reference: Some(ref_path),
-            dataset_cache: None,
+            dataset_cache: Some(cache_root),
         };
         assert!(derive_standard(&args).unwrap());
 
@@ -1758,11 +1895,9 @@ mod tests {
         assert_eq!(derived["prefill_verdict"]["pass"], true);
         assert_eq!(derived["derivation"]["derived_from_full"], true);
         assert_eq!(derived["derivation"]["reference_verified"], true);
-        assert_eq!(derived["derivation"]["code_version"], env!("CARGO_PKG_VERSION"));
-        let code_commit = derived["derivation"]["code_commit"].as_str().unwrap_or("");
-        assert!(!code_commit.is_empty(), "expected non-empty baked code_commit provenance");
-        assert!(derived["derivation"]["code_dirty"].is_boolean(), "expected baked code_dirty bool");
-        assert_eq!(derived["derivation"]["build"]["commit"], code_commit);
+        assert_eq!(derived["derivation"]["code_commit"], expected_commit);
+        assert_eq!(derived["derivation"]["code_dirty"], expected_dirty);
+        assert_eq!(derived["derivation"]["code_version"], expected_version);
         assert_eq!(derived["derivation"]["standard_subset"]["sha256"], crate::fidelity_dataset::STANDARD_SPLIT_SHA256);
         assert_eq!(derived["derivation"]["full_decode_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(derived["derivation"]["full_prefill_sha256"].as_str().unwrap().len(), 64);
@@ -1772,26 +1907,42 @@ mod tests {
     }
 
     #[test]
-    fn derive_standard_refuses_missing_or_mismatched_reference() {
+    fn derive_standard_baked_provenance_rejects_missing_or_unknown_identity() {
+        assert!(parse_baked_code_provenance(None, Some("false"), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some(""), Some("false"), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("   "), Some("false"), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("unknown"), Some("false"), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("abc123"), None, "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("abc123"), Some(""), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("abc123"), Some("maybe"), "0.1.0").is_err());
+        assert!(parse_baked_code_provenance(Some("abc123"), Some("false"), "").is_err());
+        assert_eq!(
+            parse_baked_code_provenance(Some("abc123"), Some("true"), "0.1.0").unwrap(),
+            ("abc123".to_string(), true, "0.1.0".to_string())
+        );
+    }
+
+    #[test]
+    fn derive_standard_refuses_missing_mismatched_or_fabricated_manifest_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, _, records) = build_authentic_reference_and_records(dir.path());
+        let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
         let fd = dir.path().join("fd.json");
         let fp = dir.path().join("fp.json");
         let out = dir.path().join("out.json");
         let empty_cache = dir.path().join("empty-cache");
         std::fs::create_dir_all(&empty_cache).unwrap();
 
-        // 1. Missing authentic offline reference fails closed (never emits reference_verified=false).
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, records.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, records.clone()));
+        // 1. Missing authentic offline manifest fails closed (never emits reference_verified=false).
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, records.clone()));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone()));
         let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd.clone(), full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, reference: None, dataset_cache: Some(empty_cache),
+            full_decode: fd, full_prefill: fp, out: out.clone(),
+            verify_direct: None, dataset_cache: Some(empty_cache),
         }).unwrap_err().to_string();
         assert!(err.contains("refusing unverified derivation"), "{err}");
         assert!(!out.exists());
 
-        // 2. Reference SHA mismatch fails closed.
+        // 2. Reference (manifest) SHA mismatch fails closed.
         let mut bad_sha_d = synthetic_full_run("decode-shaped", &"f".repeat(64), records.clone());
         let mut bad_sha_p = synthetic_full_run("prefill-shaped", &"f".repeat(64), records.clone());
         let (fd2, fp2) = (dir.path().join("fd2.json"), dir.path().join("fp2.json"));
@@ -1799,72 +1950,94 @@ mod tests {
         write_json(&fp2, &bad_sha_p);
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd2, full_prefill: fp2, out: out.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("reference sha256"), "{err}");
 
-        // 3. set_sha256 mismatch against authentic reference fails closed.
-        bad_sha_d.reference_sha256 = ref_sha256.clone();
-        bad_sha_p.reference_sha256 = ref_sha256;
+        // 3. set_sha256 mismatch against authentic manifest fails closed.
+        bad_sha_d.reference_sha256 = manifest_sha256.clone();
+        bad_sha_p.reference_sha256 = manifest_sha256.clone();
         bad_sha_d.set_sha256 = "e".repeat(64);
         bad_sha_p.set_sha256 = "e".repeat(64);
         let (fd3, fp3) = (dir.path().join("fd3.json"), dir.path().join("fp3.json"));
         write_json(&fd3, &bad_sha_d);
         write_json(&fp3, &bad_sha_p);
         let err = derive_standard(&DeriveStandardArgs {
-            full_decode: fd3, full_prefill: fp3, out,
-            verify_direct: None, reference: Some(ref_path), dataset_cache: None,
+            full_decode: fd3, full_prefill: fp3, out: out.clone(),
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("set_sha256"), "{err}");
+
+        // 4. Claimed publication metadata in Full runs' dataset MUST match the sealed manifest.
+        let pub_cases: Vec<(&str, Box<dyn Fn(&mut Value)>, &str)> = vec![
+            ("qualification", Box::new(|ds| { ds["qualification"] = json!("reference"); }), "dataset.qualification"),
+            ("root_checkpoint", Box::new(|ds| { ds["root_checkpoint"]["id"] = json!("Fabricated/Root"); }), "dataset.root_checkpoint"),
+            ("text_checkpoint", Box::new(|ds| { ds["text_checkpoint"] = json!("Fabricated/Text"); }), "dataset.text_checkpoint"),
+            ("extra_field", Box::new(|ds| { ds["spoofed"] = json!(true); }), "dataset publication metadata"),
+        ];
+        for (name, mutate, expected) in pub_cases {
+            let mut d = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
+            let mut p = synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone());
+            mutate(d.dataset.as_mut().unwrap());
+            mutate(p.dataset.as_mut().unwrap());
+            let (fd_c, fp_c) = (dir.path().join(format!("fd-pub-{name}.json")), dir.path().join(format!("fp-pub-{name}.json")));
+            write_json(&fd_c, &d);
+            write_json(&fp_c, &p);
+            let err = derive_standard(&DeriveStandardArgs {
+                full_decode: fd_c, full_prefill: fp_c, out: out.clone(),
+                verify_direct: None, dataset_cache: Some(cache_root.clone()),
+            }).unwrap_err().to_string();
+            assert!(err.contains(expected), "pub case {name}: {err}");
+        }
     }
 
     #[test]
     fn derive_standard_refuses_missing_window_block_or_row() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, _, base_records) = build_authentic_reference_and_records(dir.path());
+        let (cache_root, manifest_sha256, _, base_records) = build_sealed_cache_fixture(dir.path());
         let out_path = dir.path().join("out.json");
 
         // 1. Missing a single window (e08) from both runs.
         let missing_win: Vec<_> = base_records.iter().filter(|p| p.window != "e08").cloned().collect();
         assert!(missing_win.len() < base_records.len());
         let (fd, fp) = (dir.path().join("mw-d.json"), dir.path().join("mw-p.json"));
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, missing_win.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, missing_win));
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, missing_win.clone()));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, missing_win));
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out: out_path.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("differs from authentic reference"), "{err}");
 
         // 2. Missing an entire block (block D).
         let missing_block: Vec<_> = base_records.iter().filter(|p| p.block != "D").cloned().collect();
         let (fd, fp) = (dir.path().join("mb-d.json"), dir.path().join("mb-p.json"));
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, missing_block.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, missing_block));
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, missing_block.clone()));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, missing_block));
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out: out_path.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("differs from authentic reference"), "{err}");
 
         // 3. Missing a single row in one window (511 rows instead of 512).
         let missing_row: Vec<_> = base_records.iter().filter(|p| !(p.window == "a00" && p.position == 512)).cloned().collect();
         let (fd, fp) = (dir.path().join("mr-d.json"), dir.path().join("mr-p.json"));
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, missing_row.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, missing_row.clone()));
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, missing_row.clone()));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, missing_row.clone()));
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out: out_path.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("differs from authentic reference"), "{err}");
 
         // 4. Row present in decode but missing in prefill.
         let (fd, fp) = (dir.path().join("asym-d.json"), dir.path().join("asym-p.json"));
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, base_records));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, missing_row));
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, base_records));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, missing_row));
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out: out_path,
-            verify_direct: None, reference: Some(ref_path), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root),
         }).unwrap_err().to_string();
         assert!(err.contains("do not cover the exact same"), "{err}");
     }
@@ -1872,57 +2045,57 @@ mod tests {
     #[test]
     fn derive_standard_refuses_incomplete_or_wrong_tier_or_shape() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, _, records) = build_authentic_reference_and_records(dir.path());
-        let clean_prefill = synthetic_full_run("prefill-shaped", &ref_sha256, records.clone());
+        let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
+        let clean_prefill = synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone());
         let fp = dir.path().join("fp.json");
         write_json(&fp, &clean_prefill);
         let out = dir.path().join("out.json");
 
         // 1. missing > 0
-        let mut r = synthetic_full_run("decode-shaped", &ref_sha256, records.clone());
+        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
         r.score.missing = 1;
         let fd = dir.path().join("missing.json");
         write_json(&fd, &r);
         assert!(derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string().contains("incomplete full run"));
 
         // 2. non_finite > 0
-        let mut r = synthetic_full_run("decode-shaped", &ref_sha256, records.clone());
+        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
         r.score.non_finite = 1;
         let fd = dir.path().join("nonfinite.json");
         write_json(&fd, &r);
         assert!(derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string().contains("non-finite"));
 
         // 3. wrong tier
-        let mut r = synthetic_full_run("decode-shaped", &ref_sha256, records.clone());
+        let mut r = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
         r.tier = crate::fidelity_dataset::STANDARD_TIER.into();
         let fd = dir.path().join("tier.json");
         write_json(&fd, &r);
         assert!(derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp.clone(), out: out.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string().contains("expected tier \"full\""));
 
         // 4. wrong path_shape
         let fd = dir.path().join("shape.json");
-        write_json(&fd, &synthetic_full_run("prefill-shaped", &ref_sha256, records));
+        write_json(&fd, &synthetic_full_run("prefill-shaped", &manifest_sha256, records));
         assert!(derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out,
-            verify_direct: None, reference: Some(ref_path), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root),
         }).unwrap_err().to_string().contains("expected path_shape \"decode-shaped\""));
     }
 
     #[test]
     fn derive_standard_refuses_metadata_mismatches() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, _, records) = build_authentic_reference_and_records(dir.path());
-        let base_decode = synthetic_full_run("decode-shaped", &ref_sha256, records.clone());
-        let base_prefill = synthetic_full_run("prefill-shaped", &ref_sha256, records);
+        let (cache_root, manifest_sha256, _, records) = build_sealed_cache_fixture(dir.path());
+        let base_decode = synthetic_full_run("decode-shaped", &manifest_sha256, records.clone());
+        let base_prefill = synthetic_full_run("prefill-shaped", &manifest_sha256, records);
         let fd = dir.path().join("fd.json");
         write_json(&fd, &base_decode);
         let out = dir.path().join("out.json");
@@ -1942,7 +2115,7 @@ mod tests {
             write_json(&fp, &bad);
             let err = derive_standard(&DeriveStandardArgs {
                 full_decode: fd.clone(), full_prefill: fp, out: out.clone(),
-                verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+                verify_direct: None, dataset_cache: Some(cache_root.clone()),
             }).unwrap_err().to_string();
             assert!(err.contains(expected_err), "case {name}: {err}");
         }
@@ -1951,25 +2124,25 @@ mod tests {
     #[test]
     fn derive_standard_verify_direct_refuses_derived_metadata_coverage_row_and_verdict_mismatches() {
         let dir = tempfile::tempdir().unwrap();
-        let (ref_path, ref_sha256, reference, records) = build_authentic_reference_and_records(dir.path());
+        let (cache_root, manifest_sha256, reference, records) = build_sealed_cache_fixture(dir.path());
         let fd = dir.path().join("fd.json");
         let fp = dir.path().join("fp.json");
         let derived_out = dir.path().join("derived-out.json");
         let direct_ok = dir.path().join("direct-ok.json");
-        write_json(&fd, &synthetic_full_run("decode-shaped", &ref_sha256, records.clone()));
-        write_json(&fp, &synthetic_full_run("prefill-shaped", &ref_sha256, records.clone()));
-        let direct_base = build_independent_direct_standard(&reference, &ref_sha256, &records);
+        write_json(&fd, &synthetic_full_run("decode-shaped", &manifest_sha256, records.clone()));
+        write_json(&fp, &synthetic_full_run("prefill-shaped", &manifest_sha256, records.clone()));
+        let direct_base = build_independent_direct_standard(&reference, &manifest_sha256, &records);
         write_json(&direct_ok, &direct_base);
 
         // Produce a derived artifact, then prove passing it as --verify-direct is REFUSED (no circular proof!).
         assert!(derive_standard(&DeriveStandardArgs {
             full_decode: fd.clone(), full_prefill: fp.clone(), out: derived_out.clone(),
-            verify_direct: None, reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: None, dataset_cache: Some(cache_root.clone()),
         }).unwrap());
         let out_circ = dir.path().join("should-not-exist-circ.json");
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd.clone(), full_prefill: fp.clone(), out: out_circ.clone(),
-            verify_direct: Some(derived_out), reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: Some(derived_out), dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("is a derived artifact"), "{err}");
         assert!(!out_circ.exists());
@@ -1988,7 +2161,7 @@ mod tests {
             write_json(&bad_path, &bad);
             let err = derive_standard(&DeriveStandardArgs {
                 full_decode: fd.clone(), full_prefill: fp.clone(), out: dir.path().join(format!("no-{name}.json")),
-                verify_direct: Some(bad_path), reference: Some(ref_path.clone()), dataset_cache: None,
+                verify_direct: Some(bad_path), dataset_cache: Some(cache_root.clone()),
             }).unwrap_err().to_string();
             assert!(err.contains(expected), "direct meta case {name}: {err}");
         }
@@ -2002,7 +2175,7 @@ mod tests {
         write_json(&bad_cov_path, &bad_cov);
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd.clone(), full_prefill: fp.clone(), out: dir.path().join("no-cov.json"),
-            verify_direct: Some(bad_cov_path), reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: Some(bad_cov_path), dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("row coverage"), "{err}");
 
@@ -2017,7 +2190,7 @@ mod tests {
         let out_not_written = dir.path().join("should-not-exist-row.json");
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd.clone(), full_prefill: fp.clone(), out: out_not_written.clone(),
-            verify_direct: Some(direct_bad_row), reference: Some(ref_path.clone()), dataset_cache: None,
+            verify_direct: Some(direct_bad_row), dataset_cache: Some(cache_root.clone()),
         }).unwrap_err().to_string();
         assert!(err.contains("differs from direct") || err.contains("differ from direct"), "{err}");
         assert!(!out_not_written.exists());
@@ -2032,7 +2205,7 @@ mod tests {
         let out_not_written2 = dir.path().join("should-not-exist-verdict.json");
         let err = derive_standard(&DeriveStandardArgs {
             full_decode: fd, full_prefill: fp, out: out_not_written2.clone(),
-            verify_direct: Some(direct_bad_verdict), reference: Some(ref_path), dataset_cache: None,
+            verify_direct: Some(direct_bad_verdict), dataset_cache: Some(cache_root),
         }).unwrap_err().to_string();
         assert!(err.contains("verdict.pass"), "{err}");
         assert!(!out_not_written2.exists());

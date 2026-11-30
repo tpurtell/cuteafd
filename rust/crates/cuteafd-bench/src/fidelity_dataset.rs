@@ -374,7 +374,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
 
 /// Offline-only loader for an already-cached sealed dataset publication.
 /// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
-pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String)>> {
+pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
     ensure_valid_publication(repo, commit, config)?;
     ensure!(revision(commit), "dataset revision must be an immutable lowercase 40-hex HF commit");
     let parts: Vec<_> = repo.split('/').collect();
@@ -390,8 +390,25 @@ pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
     ensure!(manifest["config"] == config, "dataset config identity differs");
+    if repo == REPOSITORY {
+        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
+            ensure!(manifest["root_checkpoint"]["id"] == p.root,
+                "pinned publication logit root differs from highest official root {}", p.root);
+        }
+    }
     let reference = load(&base, &manifest)?;
-    Ok(Some((reference, digest(&bytes))))
+    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
+        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let label = qualification_label(&qualification, &manifest)?;
+    let dataset = json!({
+        "repository": repo,
+        "revision": commit,
+        "config": config,
+        "qualification": label,
+        "root_checkpoint": manifest["root_checkpoint"],
+        "text_checkpoint": manifest.get("text_checkpoint").unwrap_or(&manifest["checkpoint"]),
+    });
+    Ok(Some((reference, digest(&bytes), dataset)))
 }
 
 pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, config: &str)
