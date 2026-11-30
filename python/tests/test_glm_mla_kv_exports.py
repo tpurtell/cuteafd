@@ -218,7 +218,8 @@ def test_each_geometry_exports_its_own_records_by_default(exporter, monkeypatch,
     glm, flash = ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"), ("fp8", "bf16", "i8", "i4")
     expected = {**dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), glm),
                 **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), flash),
-                "flash": ("fp8",), "hy4": ("fp8",), "kimik3": ("fp8",), "qwen4": ("fp8",)}
+                **dict.fromkeys(("kimik3", "kimik31", "kimi_split"), ("fp8", "i8", "i8:i8", "i4", "i4:i8")),
+                "flash": ("fp8",), "hy4": ("fp8",), "qwen4": ("fp8",)}
     assert exporter.geometry_kv_caches("families", list(expected), True) == expected
     assert exporter.geometry_kv_caches("i8", ["glm", "qwen4"], False) == dict.fromkeys(("glm", "qwen4"), ("fp8", "i8"))
     props = types.SimpleNamespace(major=12, minor=0)

@@ -410,6 +410,8 @@ MLA_KV_ALIASES = {"i8:bf16": "i8", "i4:bf16": "i4"}
 MLA_KV_FAMILY_CACHES = {
     **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8")),
     **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), ("bf16", "i8", "i4")),
+    # BF16 and FP8 already ship for Kimi. Its drafter rings take only i8 (WINDOWED_DRAFT_KV_CACHES).
+    **dict.fromkeys(("kimik3", "kimik31", "kimi_split"), ("i8", "i8:i8", "i4", "i4:i8")),
 }
 # Windowed drafter rings (ML4 mtp_dspark) take only these (Rust DraftIntKvLayout: no windowed i4).
 WINDOWED_DRAFT_KV_CACHES = ("bf16", "i8")

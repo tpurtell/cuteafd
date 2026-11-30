@@ -172,7 +172,7 @@ def test_worklist_appends_kimi_and_hy4_records(exporter, monkeypatch, tmp_path):
     monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: True)
     props = types.SimpleNamespace(major=12, minor=0)
     argv = ["--output-dir", str(tmp_path), "--geometry", "kimik3,kimik31,kimi_split,hy4f,hy4f2,hy4,hy42"]
-    _, default = exporter.build_worklist(exporter.parse_args(argv), props)
+    _, default = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "fp8"]), props)
     _, work = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "i8,i4:i8"]), props)
     names = lambda items: [(family, stem) for family, stem, *_ in items]
     assert set(names(default)) <= set(names(work))
