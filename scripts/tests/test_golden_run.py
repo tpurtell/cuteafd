@@ -946,16 +946,24 @@ def test_sigterm_tears_down_workers_and_releases_locks(spark_env, monkeypatch):
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
     # Signal once the coordinator container exists (under load a fixed delay can
     # fire before the workers start, which tests nothing).
+    # Never signal after main returned: a stray SIGTERM kills whatever test this xdist worker runs next.
+    returned = threading.Event()
+
     def signal_when_running():
         deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not returned.is_set():
             if spark_env['state'].exists() and any(
                     n.get('name') == 'golden-gr-a' for n in json.loads(spark_env['state'].read_text() or '{}').values()):
                 break
             time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGTERM)
+        if not returned.is_set():
+            os.kill(os.getpid(), signal.SIGTERM)
     threading.Thread(target=signal_when_running, daemon=True).start()
-    assert golden.main(spark_argv(spark_env)) == 130
+    try:
+        code = golden.main(spark_argv(spark_env))
+    finally:
+        returned.set()
+    assert code == 130
     assert json.loads(spark_env['state'].read_text()) == {}
     for name in ('sparks', 'gpu1', 'rhea', 'moa'):
         with open(spark_env['locks'] / f'{name}.lock', 'a') as handle:
@@ -1744,16 +1752,24 @@ def test_sm121_sigterm_removes_container_and_releases_locks(sm121_env, monkeypat
     env = sm121_env
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
 
+    # Never signal after main returned: a stray SIGTERM kills whatever test this xdist worker runs next.
+    returned = threading.Event()
+
     def signal_when_running():
         deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not returned.is_set():
             if env['state'].exists() and any(n.get('name') == 'golden-gr-a'
                                              for n in json.loads(env['state'].read_text() or '{}').values()):
                 break
             time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGTERM)
+        if not returned.is_set():
+            os.kill(os.getpid(), signal.SIGTERM)
     threading.Thread(target=signal_when_running, daemon=True).start()
-    assert golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--', 'true']) == 130
+    try:
+        code = golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--', 'true'])
+    finally:
+        returned.set()
+    assert code == 130
     assert json.loads(env['state'].read_text()) == {}
     assert not (env['home'] / SPARK_BUILDS / 'gr/golden-sm121').exists()
     for name in ('kakapo',):
