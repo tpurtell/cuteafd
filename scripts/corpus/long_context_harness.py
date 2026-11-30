@@ -369,6 +369,7 @@ class WorkspaceSandbox:
                 # Secondary defense-in-depth blocklist (primary isolation is bwrap --unshare-all)
                 forbidden = (
                     "openrouter-key",
+                    "open-router-",
                     ".config/cuteafd",
                     "huggingface/token",
                     "pkill ",

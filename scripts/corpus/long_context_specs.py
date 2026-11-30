@@ -12,6 +12,7 @@ tokenizers for length targeting and metadata reporting only.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ V2_PANEL_SNAPSHOT = Path(
     "/snapshots/54683731eb01c7c2fa5b801a0888e029a0e1b1c7"
 )
 FIDELITY_CACHE_ROOT = Path.home() / ".cache/cuteafd/fidelity/wrldsuksgo2mars--cuteafd-fidelity"
-OPENROUTER_KEY_PATH = Path.home() / ".config/cuteafd/secrets/openrouter-key"
+OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE", str(Path.home() / ".ssh/open-router-general.apikey"))).expanduser()
 
 REFERENCE_TOKENIZERS: dict[str, str] = {
     "deepseek_v41": (

@@ -64,15 +64,23 @@ idle_util_threshold_pct = 10.0
 idle_alert_cooldown_mins = 60
 
 [summarizer]
-# Background fast-LLM condenser (DeepSeek v4 Flash, thinking disabled) for crisp mobile/dashboard
+# Background fast-LLM condenser (DeepSeek V4.1 Flash, thinking disabled) for crisp mobile/dashboard
 # titles, subagent labels, comms summaries, and live Swarm Pulse (cached by content hash in SQLite).
 enabled = true
 api_base = "https://api.deepseek.com"
-model = "deepseek-v4-flash"
+model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
 api_key_env = "DEEPSEEK_API_KEY"
 api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 batch_per_tick = 4
 pulse_interval_secs = 90
+
+# Direct paid DeepSeek first. OpenRouter is a separate PeerSwarm-only credential;
+# general project clients use ~/.ssh/open-router-general.apikey instead.
+# Higher-quality opt-in OpenRouter model IDs: openai/gpt-6.2-sol, anthropic/claude-opus-5.5.
+[summarizer.fallback]
+api_base = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4.1-flash-1017"
+api_key_file = "~/.ssh/open-router-peerswarm.apikey"
 
 [github]
 enabled = true

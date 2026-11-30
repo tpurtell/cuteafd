@@ -90,6 +90,8 @@ def test_sandbox_containment(tmp_path):
     assert "escapes sandbox" in sb.execute_tool("read_file", {"path": "../outside.txt"})
     assert "absolute paths" in sb.execute_tool("write_file", {"path": "/tmp/evil.txt", "content": "x"})
     assert "rejected by sandbox policy" in sb.execute_tool("run_shell", {"command": "cat ~/.config/cuteafd/secrets/openrouter-key"})
+    for keyfile in ("open-router-general.apikey", "open-router-peerswarm.apikey"):
+        assert "rejected by sandbox policy" in sb.execute_tool("run_shell", {"command": f"cat ~/.ssh/{keyfile}"})
 
 
 def test_sse_reasoning_delta_no_duplication():

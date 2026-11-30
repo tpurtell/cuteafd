@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Dev/test harness only. Provider choices are not shipped engine configuration.
 # Usage: upstreams.sh deepseek|deepseek-anthropic|openrouter-mimo|litellm MODEL [gateway flags]
-# Set CUTEAFD_BIN to a CPU build; credentials and private endpoints stay in env.
+# Set CUTEAFD_BIN to a CPU build. OpenRouter uses the project key file; other
+# providers load their existing local secret environment.
 set -euo pipefail
-. "$HOME/.cache/cuteafd/builds/api-gateway/secrets.sh"
 provider=${1:?provider required}; shift
+if [[ $provider != openrouter-mimo ]]; then
+    . "$HOME/.cache/cuteafd/builds/api-gateway/secrets.sh"
+fi
 model=${1:-}; [[ $# -eq 0 ]] || shift
 export CUTEAFD_TEST_PROVIDER=$provider
 case "$provider" in
@@ -20,7 +23,11 @@ case "$provider" in
         ;;
     openrouter-mimo)
         export CUTEAFD_TEST_URL=https://openrouter.ai/api/v1
-        key_env=OPENROUTER_API_KEY; model=${model:-xiaomi/mimo-v2.6-pro}
+        key_env=OPENROUTER_API_KEY
+        OPENROUTER_API_KEY=$(<"${OPENROUTER_KEY_FILE:-$HOME/.ssh/open-router-general.apikey}")
+        : "${OPENROUTER_API_KEY:?OpenRouter general key file is empty}"
+        export OPENROUTER_API_KEY
+        model=${model:-xiaomi/mimo-v2.6-pro}
         # Guardrail-allowed MiMo endpoints reject forced tool choice.
         flags=(--upstream-capabilities vision,audio_in,reasoning --upstream-no-forced-tool-choice)
         ;;
