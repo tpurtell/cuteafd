@@ -86,7 +86,7 @@ impl HcaBatch {
     pub fn for_decode(sequences: &[(&mut Placement, &[u32])],
         pool: &cuteafd_engine::prefix::RefPagePool, state_slots: usize, table_stride: usize) -> Result<Self> {
         let spans = sequences.iter().map(|(p, tokens)| {
-            ensure!(p.len == p.state_len && !tokens.is_empty(), "ERNIE ordinary append frontier");
+            ensure!(!p.pending && p.len == p.state_len && !tokens.is_empty(), "ERNIE ordinary append frontier");
             Self::check_pages(&p.units, p.len, tokens.len(), pool)?;
             Ok(Span { slot: p.slot, start: p.len, rows: tokens.len(), pages: &p.units })
         }).collect::<Result<Vec<_>>>()?;
@@ -250,7 +250,7 @@ mod tests {
             PrefixConfig { entries: 2, mark_slots: 2, keep_logits: true, min_tokens: 1 }, None)?;
         let tokens: Vec<u32> = (1..=129).collect();
         let mut source = cache.admit(&family, &tokens, 256, false, |units| Placement {
-            units, slot: 0, len: 0, state_len: 0,
+            units, slot: 0, len: 0, state_len: 0, pending: false,
         })?.placement;
         rank.copies.drain()?;
         // Ordinary initialized F32 pending values for a single current token.
@@ -282,12 +282,16 @@ mod tests {
         library.copy_h2d(slice_buf(index, token_slot * 132, 132)?, &index_record)?;
         source.len = tokens.len();
         source.state_len = tokens.len();
+        source.pending = true;
+        assert_eq!(family.commit_point(&source), 0);
+        source.pending = false;
+        assert_eq!(family.commit_point(&source), tokens.len());
         assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &source,
             After::from_logits(&[1.0, 0.0], true))?);
         let mut continuation = tokens.clone();
         continuation.push(130);
         let restored = cache.admit(&family, &continuation, 256, false, |units| Placement {
-            units, slot: 1, len: 0, state_len: 0,
+            units, slot: 1, len: 0, state_len: 0, pending: false,
         })?;
         assert_eq!(restored.resume, 129);
         assert_eq!(restored.placement.state_len, 129);
@@ -320,8 +324,8 @@ mod tests {
         use crate::shared::prefill_pipeline::{Unit, UnitSegment};
         let mut pool = cuteafd_engine::prefix::RefPagePool::new(16, HCA_SOURCE_PAGE);
         let placements = [
-            Placement { units: pool.alloc(2)?, slot: 0, len: 128, state_len: 128 },
-            Placement { units: pool.alloc(1)?, slot: 1, len: 10, state_len: 10 },
+            Placement { units: pool.alloc(2)?, slot: 0, len: 128, state_len: 128, pending: false },
+            Placement { units: pool.alloc(1)?, slot: 1, len: 10, state_len: 10, pending: false },
         ];
         let unit = Unit { index: 0, sequence: 0, rows: 0..4, layers: 0..43,
             slot: 0, barrier: false, segments: vec![
@@ -564,6 +568,8 @@ pub(crate) struct Placement {
     pub slot: usize,
     pub len: usize,
     pub state_len: usize,
+    /// Live SWA/compressor planes have uncommitted writes for a submission.
+    pub pending: bool,
 }
 
 impl crate::shared::qwen::scheduler::Placement for Placement {
@@ -611,11 +617,13 @@ impl PrefixFamily for TargetPrefix<'_> {
         self.validate(p, p.len)?;
         for rank in &self.ranks { rank.reset(p.slot)?; }
         p.state_len = 0;
+        p.pending = false;
         Ok(())
     }
     fn discard(&self, p: &mut Placement) -> std::result::Result<(), BoxError> {
         for rank in &self.ranks { rank.reset(p.slot)?; }
         p.state_len = 0;
+        p.pending = false;
         Ok(())
     }
     fn extend_pages(&self, p: &mut Placement, pages: &[u32]) -> std::result::Result<(), BoxError> {
@@ -625,10 +633,12 @@ impl PrefixFamily for TargetPrefix<'_> {
         p.units = next.units;
         Ok(())
     }
-    fn commit_point(&self, p: &Placement) -> usize { p.len.min(p.state_len) }
+    fn commit_point(&self, p: &Placement) -> usize {
+        if p.pending { 0 } else { p.len.min(p.state_len) }
+    }
     fn capture(&self, mark: MarkSlot, p: &Placement, len: usize) -> std::result::Result<(), BoxError> {
         self.validate(p, len)?;
-        if len != p.len || len != p.state_len { return Err("ERNIE mark is not a committed frontier".into()); }
+        if p.pending || len != p.len || len != p.state_len { return Err("ERNIE mark is not a committed frontier".into()); }
         for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, true)?; }
         Ok(())
     }
@@ -638,6 +648,7 @@ impl PrefixFamily for TargetPrefix<'_> {
         for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, false)?; }
         p.len = len;
         p.state_len = len;
+        p.pending = false;
         Ok(())
     }
     fn copy_rows(&self, copy: TailCopy) -> std::result::Result<(), BoxError> {
@@ -682,8 +693,8 @@ fn ordinary_mla_metadata_uses_prefix_pages_and_valid_padding() -> Result<()> {
 #[test]
 fn ordinary_decode_metadata_from_shared_prefix_pool() -> Result<()> {
     let mut pool = cuteafd_engine::prefix::RefPagePool::new(32, HCA_SOURCE_PAGE);
-    let mut a = Placement { units: pool.alloc(10)?, slot: 4, len: 2176, state_len: 2176 };
-    let mut b = Placement { units: pool.alloc(2)?, slot: 1, len: 255, state_len: 255 };
+    let mut a = Placement { units: pool.alloc(10)?, slot: 4, len: 2176, state_len: 2176, pending: false };
+    let mut b = Placement { units: pool.alloc(2)?, slot: 1, len: 255, state_len: 255, pending: false };
     let slots = [a.units[8] as i32 * 256 + 128, b.units[0] as i32 * 256 + 255, b.units[1] as i32 * 256];
     let batch = HcaBatch::for_decode(&[(&mut a, &[11]), (&mut b, &[12,13])], &pool, 8, 16)?;
     let mla = MlaBatch::from_hca(&batch, 32, 4096)?;

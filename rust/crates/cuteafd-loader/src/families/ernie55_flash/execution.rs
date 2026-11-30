@@ -100,7 +100,7 @@ pub fn ordinary_unit_layout(rows: usize, ranks: usize) -> Result<crate::serving_
     let local_groups=8/ranks;
     let partial=if ranks==2 {4} else {2};
     let planes=[
-        ("residual",bf(4*4096)),("residual_next",bf(4*4096)),("normalized",bf(4096)),
+        ("tokens",fp(1)),("residual",bf(4*4096)),("residual_next",bf(4*4096)),("normalized",bf(4096)),
         ("post",fp(4)),("comb",fp(16)),("mhc_scratch",fp(64*25)),
         ("q_down",bf(1024)),("q_latent",bf(1024)),("q_raw",bf(local_heads*512)),
         ("query",bf(local_heads*512)),("kv",bf(512)),("compress_kv",bf(512)),("compress_gate",bf(512)),
@@ -112,7 +112,7 @@ pub fn ordinary_unit_layout(rows: usize, ranks: usize) -> Result<crate::serving_
         ("partial",rows*4096*partial),("sum",fp(4096)),("delta",bf(4096)),
         ("route_ids",fp(10)),("route_weights",fp(10)),("router_scratch",rows*4096),
         ("latent",bf(2048)),("latent_partial",fp(2048)),("latent_sum",fp(2048)),
-        ("latent_norm",bf(2048)),("latent_output",bf(4096)),
+        ("latent_norm",bf(2048)),("latent_output",bf(4096)),("shared_output",bf(4096)),
     ];
     crate::serving_capacity::WeightArenaLayout::new("ernie55_flash.ordinary_unit",planes.into_iter().map(|(n,b)|(n.into(),b)))
 }
@@ -190,5 +190,35 @@ fn mla_unit_has_fixed_selector_scratch() -> Result<()> {
         assert_eq!(layout.view("kv_a").unwrap().bytes(), rows * 640 * 2);
         assert_eq!(layout.view("selected").unwrap().bytes(), rows * 2176 * 4);
     }
+    Ok(())
+}
+
+/// Head rows are selected by the scheduler, independently of the forward-unit
+/// row capacity. Only the entry rank owns full vocabulary/multimax storage.
+pub fn target_head_layout(rows: usize, rank: usize, ranks: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!((1..=4096).contains(&rows) && matches!(ranks, 1 | 2) && rank < ranks,
+        "ERNIE head workspace geometry");
+    let mut planes = vec![("features", rows * 4096 * 2), ("logits", rows * (201216 / ranks) * 4)];
+    if rank == 0 {
+        planes.extend([("residual", rows * 4 * 4096 * 2), ("collapsed", rows * 4096 * 2),
+            ("transformed", rows * 201216 * 4)]);
+        if ranks == 2 { planes.push(("full", rows * 201216 * 4)); }
+    }
+    crate::serving_capacity::WeightArenaLayout::new("ernie55_flash.head_unit",
+        planes.into_iter().map(|(name, bytes)| (name.into(), bytes)))
+}
+
+#[test]
+fn target_head_workspace_tracks_selected_rows_and_rank_ownership() -> Result<()> {
+    let one = target_head_layout(3, 0, 1)?;
+    let lead = target_head_layout(3, 0, 2)?;
+    let peer = target_head_layout(3, 1, 2)?;
+    assert_eq!(one.view("logits").unwrap().bytes(), 3 * 201216 * 4);
+    assert_eq!(lead.view("logits").unwrap().bytes(), 3 * 100608 * 4);
+    assert_eq!(peer.view("logits").unwrap().bytes(), 3 * 100608 * 4);
+    assert_eq!(lead.view("full").unwrap().bytes(), 3 * 201216 * 4);
+    assert!(one.view("full").is_none());
+    assert!(peer.view("transformed").is_none());
+    assert!(peer.view("residual").is_none());
     Ok(())
 }

@@ -325,6 +325,12 @@ impl<'a> TargetProjections<'a> {
             .with_context(|| format!("ERNIE target rank lacks {stem}"))?
             .layout)
     }
+    pub fn scratch_bytes(&self) -> Result<usize> {
+        if self.scratch_layout.extents.is_empty() { return Ok(0); }
+        cuteafd_loader::formats::trellis_core::ProjectionScratchLayout {
+            extents: self.scratch_layout.extents.clone(), rows: self.scratch_layout.rows,
+        }.packed_bytes()
+    }
     pub fn scratch(&self) -> Result<Option<ProjectionScratch<'a>>> {
         if self.scratch_layout.extents.is_empty() {
             return Ok(None);

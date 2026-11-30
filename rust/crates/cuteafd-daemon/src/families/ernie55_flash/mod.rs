@@ -16,3 +16,7 @@ pub(crate) mod native;
 pub(crate) mod graphs;
 #[allow(dead_code)]
 pub(crate) mod mla;
+#[allow(dead_code)]
+pub(crate) mod executor;
+#[allow(dead_code)]
+pub(crate) mod request;

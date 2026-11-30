@@ -1197,6 +1197,7 @@ impl<'a> OrdinaryUnit<'a> {
         device: Device<'a>,
         layout: cuteafd_loader::serving_capacity::WeightArenaLayout,
         admitted: usize,
+        owner: &'static str,
     ) -> Result<Self> {
         ensure!(
             layout.bytes() == admitted,
@@ -1206,7 +1207,7 @@ impl<'a> OrdinaryUnit<'a> {
             crate::shared::memory::weight_arena::workspace_arena(
                 device.library,
                 layout,
-                cuteafd_core::memory_layout::ArenaTag::workspace("ernie55_flash/ordinary-unit"),
+                cuteafd_core::memory_layout::ArenaTag::workspace(owner),
             )
         })?;
         Ok(Self { arena })
