@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -185,27 +186,46 @@ def _stop_proc(proc: subprocess.Popen, timeout: float = 15.0) -> None:
 @contextlib.contextmanager
 def _defer_signals():
     """Temporarily defer callable main-thread termination handlers across child spawn
-    without modifying the kernel signal mask (so the child never inherits blocked signals)."""
+    without modifying the kernel signal mask (so the child never inherits blocked signals).
+
+    Installs inside `try:` and restores every swapped handler in `finally:` even if
+    an asynchronous signal interrupts installation or restoration, then replays all
+    deferred signals in arrival order after every handler has been restored.
+    """
     deferred: list[tuple[int, object, object]] = []
-    saved: list[tuple[int, object]] = []
-    if threading.current_thread() is threading.main_thread():
+    saved: dict[int, object] = {}
+    if threading.current_thread() is not threading.main_thread():
+        yield deferred
+        return
+    try:
         for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
             sig = getattr(signal, name, None)
             if sig is None:
                 continue
             orig = signal.getsignal(sig)
             if callable(orig):
-                saved.append((sig, orig))
+                saved[sig] = orig
 
                 def _defer(signum, frame, _orig=orig):
                     deferred.append((signum, frame, _orig))
 
                 signal.signal(sig, _defer)
-    try:
         yield deferred
     finally:
-        for sig, orig in saved:
-            signal.signal(sig, orig)
+        pending_exc: BaseException | None = None
+        for sig, orig in list(saved.items()):
+            for _ in range(8):
+                try:
+                    signal.signal(sig, orig)
+                    break
+                except BaseException as exc:
+                    if pending_exc is None:
+                        pending_exc = exc
+        if pending_exc is not None:
+            raise pending_exc
+        for signum, frame, handler in list(deferred):
+            if callable(handler):
+                handler(signum, frame)
 
 
 @contextlib.contextmanager
@@ -252,8 +272,9 @@ def hold(
         proc: subprocess.Popen | None = None
         watchdog: threading.Timer | None = None
         grant_data: dict | None = None
+        granted = False
         try:
-            with stderr_path.open('wb') as stderr_file, _defer_signals() as deferred:
+            with stderr_path.open('wb') as stderr_file, _defer_signals():
                 proc = subprocess.Popen(
                     argv,
                     env=_base_env(),
@@ -261,9 +282,6 @@ def hold(
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_file,
                 )
-            if deferred:
-                sig, frame, handler = deferred[0]
-                handler(sig, frame)
             while not ready.is_file():
                 if cancelled is not None and cancelled():
                     _stop_proc(proc, timeout=10.0)
@@ -280,6 +298,7 @@ def hold(
                 time.sleep(0.1)
 
             grant_data = json.loads(ready.read_text())
+            granted = True
 
             if preflight:
                 check_preflight(preflight, preflight_timeout)
@@ -313,4 +332,13 @@ def hold(
             if watchdog is not None:
                 watchdog.cancel()
             if proc is not None:
+                early_exit = proc.poll() if granted else None
+                if early_exit is not None:
+                    detail = stderr_path.read_text(errors='replace').strip() if stderr_path.is_file() else ''
+                    suffix = f': {detail[-500:]}' if detail else ''
+                    sys.stderr.write(
+                        f'peerswarm_resource: hold helper for {",".join(ordered)} exited early '
+                        f'(exit {early_exit}) while lease was held{suffix}\n'
+                    )
+                    sys.stderr.flush()
                 _stop_proc(proc, timeout=15.0)

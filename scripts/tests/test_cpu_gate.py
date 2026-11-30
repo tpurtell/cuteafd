@@ -1103,6 +1103,160 @@ def test_hold_reaps_child_when_sigterm_arrives_during_popen(tmp_path, monkeypatc
     assert spawned[0].poll() is not None, 'peerswarm resource hold child was orphaned alive'
 
 
+def test_defer_signals_restores_all_handlers_on_install_and_restore_interrupt(monkeypatch):
+    """Signals firing midway through install or restore must never leave any handler stuck on _defer."""
+    import signal as sig_mod
+
+    orig_term = lambda s, f: None
+    orig_int = lambda s, f: None
+    orig_hup = lambda s, f: None
+    prev_term = sig_mod.signal(sig_mod.SIGTERM, orig_term)
+    prev_int = sig_mod.signal(sig_mod.SIGINT, orig_int)
+    prev_hup = sig_mod.signal(sig_mod.SIGHUP, orig_hup)
+    real_signal = sig_mod.signal
+    try:
+        # Case A: KeyboardInterrupt arrives halfway through installing deferrers (on SIGINT).
+        def interrupt_on_second_install(signum, handler):
+            if signum == sig_mod.SIGINT and handler is not orig_int:
+                raise KeyboardInterrupt('mid-install')
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(gate.HWLOCK.signal, 'signal', interrupt_on_second_install)
+        with pytest.raises(KeyboardInterrupt, match='mid-install'):
+            with gate.HWLOCK._defer_signals():
+                raise AssertionError('should have unwound during install')
+        assert sig_mod.getsignal(sig_mod.SIGTERM) is orig_term
+        assert sig_mod.getsignal(sig_mod.SIGINT) is orig_int
+        assert sig_mod.getsignal(sig_mod.SIGHUP) is orig_hup
+
+        # Case B: KeyboardInterrupt arrives during the restore loop; every handler must still be restored.
+        tripped = [False]
+
+        def interrupt_once_on_restore(signum, handler):
+            if signum == sig_mod.SIGINT and handler is orig_int and not tripped[0]:
+                tripped[0] = True
+                raise KeyboardInterrupt('mid-restore')
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(gate.HWLOCK.signal, 'signal', interrupt_once_on_restore)
+        with pytest.raises(KeyboardInterrupt, match='mid-restore'):
+            with gate.HWLOCK._defer_signals():
+                pass
+        assert tripped[0]
+        assert sig_mod.getsignal(sig_mod.SIGTERM) is orig_term
+        assert sig_mod.getsignal(sig_mod.SIGINT) is orig_int
+        assert sig_mod.getsignal(sig_mod.SIGHUP) is orig_hup
+    finally:
+        real_signal(sig_mod.SIGTERM, prev_term)
+        real_signal(sig_mod.SIGINT, prev_int)
+        real_signal(sig_mod.SIGHUP, prev_hup)
+
+
+def test_defer_signals_replays_all_in_order_and_on_popen_error(tmp_path, monkeypatch):
+    """Deferred signals replay in arrival order (even if earlier handlers return normally) and even if Popen raises."""
+    import signal as sig_mod
+
+    state_dir = tmp_path / 'ps-state'
+    state_dir.mkdir(parents=True)
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ROOT))
+
+    events: list[int] = []
+
+    def non_raising_hup(signum, frame):
+        events.append(signum)
+
+    def raising_term(signum, frame):
+        events.append(signum)
+        raise KeyboardInterrupt(f'signal {signum}')
+
+    prev_hup = sig_mod.signal(sig_mod.SIGHUP, non_raising_hup)
+    prev_term = sig_mod.signal(sig_mod.SIGTERM, raising_term)
+    real_popen = gate.HWLOCK.subprocess.Popen
+    try:
+        # Case A: two signals arrive during spawn (non-raising SIGHUP then raising SIGTERM).
+        spawned: list[subprocess.Popen] = []
+
+        def popen_with_two_signals(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            os.kill(os.getpid(), sig_mod.SIGHUP)
+            os.kill(os.getpid(), sig_mod.SIGTERM)
+            return proc
+
+        monkeypatch.setattr(gate.HWLOCK.subprocess, 'Popen', popen_with_two_signals)
+        with pytest.raises(KeyboardInterrupt, match='signal 15'):
+            with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-two-signals'):
+                raise AssertionError('hold must unwind')
+        assert events == [sig_mod.SIGHUP, sig_mod.SIGTERM]
+        assert len(spawned) == 1 and spawned[0].poll() is not None
+
+        # Case B: Popen raises OSError after SIGHUP was queued; SIGHUP still replays and OSError propagates.
+        events.clear()
+
+        def popen_raises_after_hup(*args, **kwargs):
+            os.kill(os.getpid(), sig_mod.SIGHUP)
+            raise OSError('spawn failed')
+
+        monkeypatch.setattr(gate.HWLOCK.subprocess, 'Popen', popen_raises_after_hup)
+        with pytest.raises(OSError, match='spawn failed'):
+            with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-popen-error'):
+                raise AssertionError('hold must fail on Popen OSError')
+        assert events == [sig_mod.SIGHUP]
+        assert sig_mod.getsignal(sig_mod.SIGHUP) is non_raising_hup
+        assert sig_mod.getsignal(sig_mod.SIGTERM) is raising_term
+    finally:
+        sig_mod.signal(sig_mod.SIGHUP, prev_hup)
+        sig_mod.signal(sig_mod.SIGTERM, prev_term)
+
+
+def test_hold_surfaces_stderr_when_helper_exits_early_post_grant(tmp_path, monkeypatch, capsys):
+    """Post-grant early exit of the hold helper surfaces hold.stderr without masking body exceptions."""
+    fake_bin = tmp_path / 'fake-peerswarm'
+    fake_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, pathlib, sys\n'
+        'ready = pathlib.Path(sys.argv[sys.argv.index("--ready-file") + 1])\n'
+        'sys.stderr.write("lost lease diagnostic: parent fence expired\\n")\n'
+        'sys.stderr.flush()\n'
+        'tmp = ready.with_suffix(".tmp")\n'
+        'tmp.write_text(json.dumps({"ticket_seq": 1, "pid": os.getpid(), "slots": {"cpu-gate": [0]}}))\n'
+        'os.replace(tmp, ready)\n'
+        'sys.exit(9)\n'
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: str(fake_bin))
+
+    def wait_until_exited(pid: int) -> None:
+        deadline = time.monotonic() + 5.0
+        stat = Path(f'/proc/{pid}/stat')
+        while time.monotonic() < deadline:
+            try:
+                state = stat.read_text().rsplit(')', 1)[1].split()[0]
+                if state == 'Z':
+                    return
+            except FileNotFoundError:
+                return
+            time.sleep(0.01)
+        raise AssertionError(f'fake helper pid {pid} did not exit within 5s')
+
+    # Case A: normal body exit still surfaces the early-exit stderr diagnostic.
+    with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-normal') as grant:
+        wait_until_exited(grant['pid'])
+    err = capsys.readouterr().err
+    assert 'exited early (exit 9)' in err
+    assert 'lost lease diagnostic: parent fence expired' in err
+
+    # Case B: body exception is never masked while early-exit stderr diagnostic is still surfaced.
+    with pytest.raises(RuntimeError, match='body boom'):
+        with gate.HWLOCK.hold(['cpu-gate'], wait=10, owner='test-early-exit-exc') as grant:
+            wait_until_exited(grant['pid'])
+            raise RuntimeError('body boom')
+    err = capsys.readouterr().err
+    assert 'exited early (exit 9)' in err
+    assert 'lost lease diagnostic: parent fence expired' in err
+
+
 def test_term_ignoring_suite_has_bounded_unwind_and_terminated_receipt(tmp_path, monkeypatch):
     import threading
     (tmp_path / 'logs').mkdir()
