@@ -100,7 +100,8 @@ fn listed(name: &str) -> Listed {
 
 /// The plan for a launch of `family` (its model family id) with `record`, from the export names
 /// it has. `None` for FP8: that launch is unchanged and keeps its precision selection.
-/// Every program that has any record's export must have the selected record's one too.
+/// Every program that has any record's export must have the selected record's one too. A `_bf16`
+/// alternate reads FP8 records, so it counts as one, even without its FP8 base.
 pub fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if record == MlaKvLayout::Fp8 { return Ok(None); }
@@ -117,11 +118,11 @@ pub fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl Into
         };
         match listed(stem) {
             Listed::UnknownTag => return Err(MlaRecordError::UnknownTag(name.into())),
-            Listed::Program { base, record: own } if !alternate => {
-                if own == record {
-                    if found.insert(base.clone(), name).is_some() { return Err(MlaRecordError::Duplicate(base)); }
-                } else {
+            Listed::Program { base, record: own } => {
+                if alternate || own != record {
                     selection.remove.insert(name.into());
+                } else if found.insert(base.clone(), name).is_some() {
+                    return Err(MlaRecordError::Duplicate(base));
                 }
                 bases.insert(base);
             }
@@ -347,6 +348,24 @@ mod tests {
         let mut selected = manifest(exports);
         select_mla_record_manifest(&mut selected, "glm5_flash", MlaKvLayout::I8).unwrap();
         assert_eq!(names(&selected), BASES);
+    }
+
+    /// An alternate reads FP8 records, so its route exists even with no FP8 base. The expected
+    /// export names are written here, not made by the code under test.
+    #[test]
+    fn a_route_with_only_its_bf16_alternate_still_needs_the_selected_record() {
+        for (record, tag) in [(MlaKvLayout::Bf16, "_kvbf16"), (MlaKvLayout::I8, "_kvi8"), (MlaKvLayout::I4, "_kvi4")] {
+            for stem in ["glmf_sparse_mla_decode", "glmf2_sparse_mla_decode", "glmf_sparse_mla_partial_h0_s4"] {
+                let (base, export) = (format!("{stem}_m64"), format!("{stem}{tag}_m64"));
+                let mut programs = vec![entry(&format!("glmf_mla_producer{tag}_m64"), record), json!({"name": format!("{base}_bf16")})];
+                assert_eq!(refused(&manifest(programs.clone()), "glm5_flash", record),
+                    MlaRecordError::Missing { record, export: export.clone() });
+                programs.push(entry(&export, record));
+                let mut selected = manifest(programs);
+                select_mla_record_manifest(&mut selected, "glm5_flash", record).unwrap();
+                assert_eq!(names(&selected), ["glmf_mla_producer_m64".to_owned(), base]);
+            }
+        }
     }
 
     #[test]
