@@ -1773,11 +1773,33 @@ if [[ ( "$family" == inkling2 || "$family" == inkling2_mini ) && "$coordinator_g
   coordinator_gpu_count=1
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
+# Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
+# (the settings-only plan, the records in --config, --speculator off) now, before --restart
+# stops any service; a refusal names the kernels and stops nothing.
+release_kv_record_check() {
+  local dir config rc=0
+  dir="$(cuteafd_cache_root)/run-config"
+  mkdir -p "$dir"
+  config="$(mktemp "$dir/kv-check-XXXXXX.config")"
+  printf '%s\n' "$@" >"$config"
+  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
+    -v "$config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-kv-check.config \
+    >/dev/null || rc=$?
+  rm -f "$config"
+  ((rc == 0)) || release_die "$*: refused by the plan above; nothing was stopped"
+}
 if [[ "$family" == kimi_k3 ]]; then
   kimi_rtx="${#RELEASE_COORDINATOR_GPU_INDICES[@]}"
   [[ "$split" != off ]] || kimi_rtx=1
   release_kv_cache kv_cache MLA_KV_CACHE
   release_kv_cache kimi_draft_kv DRAFT_KV_CACHE
+  # Kimi serves BF16/FP8 records: an integer target record or MLA DFlash2 ring is checked by
+  # the plan's resolver (refused until cuteafd_core::KIMI_K2_MLA_KV_SERVING), so the plan and
+  # serve flags below, which parse BF16/FP8 only, only ever see served values.
+  if [[ "$kv_cache" != fp8 && "$kv_cache" != bf16 ]] || [[ "$kimi_draft_kv" != fp8 && "$kimi_draft_kv" != bf16 ]]; then
+    release_kv_record_check "MLA_KV_CACHE=$kv_cache" "DRAFT_KV_CACHE=$kimi_draft_kv"
+  fi
   kimi_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
     "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
     --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" || exit 2
@@ -2137,15 +2159,23 @@ if [[ $family == inkling2_mini ]]; then
     family_args+=(--dspark=false)
   fi
 fi
+# Hy4 / Hy4-flash serve one BF16/FP8 record: an integer record, or a Hy4-flash SWA-512 ring
+# naming a latent other than the MLA layers' (its own record), is checked by the plan's
+# resolver (refused until cuteafd_core::HY4_K2_MLA_KV_SERVING), so serve's --mla-kv-cache only
+# ever sees a served value.
 if [[ $family == hy4_flash ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
-  release_kv_swa_follows hy4_swa_kv "$hy4_kv"
+  release_kv_cache hy4_swa_kv SWA_KV_CACHE
+  if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]] || [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
+    release_kv_record_check "MLA_KV_CACHE=$hy4_kv" "SWA_KV_CACHE=$hy4_swa_kv"
+  fi
   family_args+=(--mla-kv-cache "$hy4_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
 fi
 if [[ $family == hy4 ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
+  [[ "$hy4_kv" == fp8 || "$hy4_kv" == bf16 ]] || release_kv_record_check "MLA_KV_CACHE=$hy4_kv"
   family_args+=(--mla-kv-cache "$hy4_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
@@ -2205,22 +2235,14 @@ if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; t
   release_kv_cache draft_kv_cache DRAFT_KV_CACHE
   family_args+=(--draft-kv-cache "$draft_kv_cache")
 fi
-# A non-default GLM-family record is checked by the launch plan's own Rust resolver (the
-# settings-only plan) now, before --restart stops any service; refusals name the kernels.
+# A non-default GLM-family record is checked by the launch plan's own Rust resolver now.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
   [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$draft_kv_cache" != fp8 ) ]]; then
-  kv_check_dir="$(cuteafd_cache_root)/run-config"
-  mkdir -p "$kv_check_dir"
-  kv_check_config="$(mktemp "$kv_check_dir/kv-check-XXXXXX.config")"
-  { printf 'MLA_KV_CACHE=%s\n' "$glm_mla_kv"
-    [[ "$checkpoint_family" != mistral_large4 ]] || printf 'DRAFT_KV_CACHE=%s\n' "$draft_kv_cache"; } >"$kv_check_config"
-  kv_check_rc=0
-  docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
-    -v "$kv_check_config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-kv-check.config \
-    >/dev/null || kv_check_rc=$?
-  rm -f "$kv_check_config"
-  ((kv_check_rc == 0)) || release_die "MLA_KV_CACHE=$glm_mla_kv${draft_kv_cache:+ DRAFT_KV_CACHE=$draft_kv_cache}: refused by the plan above; nothing was stopped"
+  if [[ "$checkpoint_family" == mistral_large4 ]]; then
+    release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv" "DRAFT_KV_CACHE=$draft_kv_cache"
+  else
+    release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv"
+  fi
 fi
 # GLM, GLM Flash, Hy4, Hy4-flash, MiMo, Qwen: L2_PREFETCH (off, auto = 3/4 of
 # the L2, or MiB; unset: auto for GLM 5.3, GLM 5.3 Flash, Hy4 and Hy4-flash,

@@ -1119,13 +1119,24 @@ if "--resolve-settings-only" in args:
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
-        # The launcher's early GLM-family record check: like Rust MlaKvLayout::glm, refuse every
-        # record but fp8 unless the fixture says this build serves them.
+        # The launcher's early record check, like the Rust resolver: GLM families serve fp8
+        # (MlaKvLayout::glm), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
+        # record is refused unless the fixture says this build serves its K2 lane. Until then
+        # Hy4-flash's SWA-512 ring stores the MLA record, so the two latents must match.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
-        refused = [f"{k}={v}" for k, v in named.items() if v != "fp8"]
+        family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
+                  "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
+                  "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
+        served = ("fp8",) if family in ("glm5", "glm5_flash", "mistral_large4") else ("fp8", "bf16")
+        refused = [f"{k}={v}" for k, v in named.items() if v not in served]
         if refused and not os.environ.get("STUB_K2_KERNELS"):
-            print(f"Error: glm5 {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
+            print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
+            sys.exit(2)
+        mla, swa = named.get("MLA_KV_CACHE", ""), named.get("SWA_KV_CACHE")
+        if family == "hy4_flash" and swa is not None and swa != mla.split(":")[0] and not os.environ.get("STUB_K2_KERNELS"):
+            print(f"Error: hy4_flash sliding-window layers store the MLA_KV_CACHE format today: "
+                  f"SWA_KV_CACHE={swa} and MLA_KV_CACHE={mla} must match", file=sys.stderr)
             sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
@@ -3781,6 +3792,69 @@ def test_p3c_windowed_draft_i4_refused_before_restart(tmp_path, family):
     assert "DRAFT_KV_CACHE=i4 is not a" in result.stderr
     assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
                    for line in result.stderr.splitlines())
+
+
+_KV_SPARKS = "".join(f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(6))
+_KV_LANES = {
+    "kimi_k3": ({"model_type": "kimi_k3", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
+                 "first_k_dense_replace": 1, "moe_layer_freq": 1}}, "wrldsuksgo2mars/Kimi-K3-EXL3-K2",
+                "SPARK_COUNT=6\nRTX_GPUS=2\nSPECULATOR=off\n" + _KV_SPARKS),
+    "hy4": ({"model_type": "hy_v4_vl", "text_config": {"model_type": "hy_v4_vl_text", "num_hidden_layers": 78,
+             "mlp_layer_types": ["dense"] + ["sparse"] * 77}}, "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
+            "SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCORE_VIEW=original\n"),
+    "hy4_flash": ({"model_type": "hy_v4_flash", "num_hidden_layers": 42, "mlp_layer_types": ["dense"] + ["sparse"] * 41},
+                  "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                  "SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCORE_VIEW=original\n"),
+}
+
+
+def _kv_lane_launch(tmp_path, family, keys, **kwargs):
+    config, model, base = _KV_LANES[family]
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, **({"spark_ranks": 0} if family != "kimi_k3" else {})}
+    return _family_launch_result(tmp_path, config, model, base + keys, physical_gpus=(0, 1),
+                                 extra_args=("--wip", "kv"), encoder_plan=planned,
+                                 deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1}, **kwargs)
+
+
+@pytest.mark.parametrize("family, keys, refusal", [
+    ("kimi_k3", "MLA_KV_CACHE=i8\n", "needs the K2 kernels"), ("kimi_k3", "MLA_KV_CACHE=i4:i8\n", "needs the K2 kernels"),
+    ("kimi_k3", "DRAFT_KV_CACHE=i8\n", "needs the K2 kernels"), ("hy4", "MLA_KV_CACHE=i4\n", "needs the K2 kernels"),
+    ("hy4", "MLA_KV_CACHE=i8:i8\n", "needs the K2 kernels"),
+    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "needs the K2 kernels"),
+    ("hy4_flash", "SWA_KV_CACHE=i8\n", "needs the K2 kernels"),
+    ("hy4_flash", "MLA_KV_CACHE=bf16\n", "must match")])
+def test_refused_kimi_and_hy4_record_stops_nothing_under_restart(tmp_path, family, keys, refusal):
+    """A Kimi / Hy4 integer record (or a Hy4-flash SWA ring the engine cannot store apart) is
+    refused by the Rust resolver (the settings-only plan) before --restart tears anything down."""
+    result = _kv_lane_launch(tmp_path, family, keys, restart=True)
+    assert result.returncode == 2, result.stderr
+    assert refusal in result.stderr and "nothing was stopped" in result.stderr
+    lines = result.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line for line in lines)
+    for line in lines:
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert not any(f"{serve} --snapshot" in line for serve in ("serve-kimi", "serve-hy4", "serve-hy4f")), line
+
+
+@pytest.mark.parametrize("family, keys, served, checked", [
+    ("kimi_k3", "", "fp8", False), ("kimi_k3", "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=bf16\n", "bf16", False),
+    ("hy4", "MLA_KV_CACHE=bf16:bf16\n", "bf16", False), ("hy4_flash", "", "fp8", False),
+    ("hy4_flash", "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", "bf16", False),
+    # A build that serves the lane (stubbed) passes the early check.
+    ("kimi_k3", "MLA_KV_CACHE=i8:bf16\n", "i8", True), ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
+    ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", True)])
+def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys, served, checked):
+    """bf16/fp8 serve today: no early check; MLA_KV_CACHE reaches serve in canonical spelling."""
+    result = _kv_lane_launch(tmp_path, family, keys, extra_env={"STUB_K2_KERNELS": "1"})
+    assert result.returncode == 0, result.stderr
+    early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
+    assert len(early) == (1 if checked else 0), early
+    serve = shlex.split(next(line for line in result.stderr.splitlines()
+                             if any(f"{name} --snapshot" in line for name in ("serve-kimi", "serve-hy4", "serve-hy4f"))))
+    assert serve[serve.index("--mla-kv-cache") + 1] == served
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

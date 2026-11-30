@@ -28,10 +28,11 @@ release_reject_unused_keys() {
 # it out, never change it. A key for a kind the family does not store is refused by
 # name (release_reject_kv_kinds). The planner reads the same keys and values
 # (rust/crates/cuteafd-daemon/src/commands/plan.rs `kv_cache_keys`). The GLM
-# families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring) are
-# accepted here; run-family.sh then checks them with the plan's Rust resolver before
-# stopping any service, which refuses them until the build serves them
-# (cuteafd_core::K2_MLA_KV_SERVING, one switch).
+# families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring), and the
+# Kimi / Hy4 integer records (MLA, Kimi's MLA DFlash2 ring, Hy4-flash's SWA-512 ring),
+# are accepted here; run-family.sh then checks them with the plan's Rust resolver before
+# stopping any service, which refuses them until the build serves that lane
+# (cuteafd_core::K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in
@@ -42,9 +43,13 @@ family_kv_caches() {
       ;;
     # NoPE records: no RoPE storage to name.
     glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4' 'DRAFT_KV_CACHE fp8 bf16' ;;
-    kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
-    hy4) echo 'MLA_KV_CACHE fp8 bf16' ;;
-    hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
+    # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA
+    # DFlash2 drafters' windowed MLA records (also i8; no i4).
+    kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
+    # The SWA-512 ring is an MLA record of its own: SWA_KV_CACHE names its latent (bf16,
+    # i8; fp8 only as the MLA layers' FP8 record), the RoPE key follows MLA_KV_CACHE.
+    hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8' 'DRAFT_KV_CACHE bf16' ;;
@@ -55,11 +60,9 @@ family_kv_caches() {
   esac
 }
 # Sliding-window layers that store the full-attention cache's format today: SWA_KV_CACHE
-# must name the same value as this key (hy4_flash: the MLA latent; its RoPE key follows
-# MLA_KV_CACHE's RoPE component).
+# must name the same value as this key.
 family_kv_swa_follows() {
   case "$1" in
-    hy4_flash) echo MLA_KV_CACHE ;;
     step5|muse_spark) echo GQA_KV_CACHE ;;
   esac
 }
