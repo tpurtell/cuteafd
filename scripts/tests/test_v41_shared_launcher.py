@@ -689,3 +689,36 @@ def test_v41_serve_admits_weights_against_the_planned_budget(tmp_root) -> None:
                for plan in result["plans"] if "--gpu-memory-cap" in plan}
     assert len(budgets) == 1
     assert command[command.index("--coordinator-weight-budget-gib") + 1] == budgets.pop()
+
+
+def test_captured_launcher_tree_skips_untracked_state_and_caches(tmp_path):
+    """A main checkout's peerswarm.state, quant .venv and agent dot-dirs never reach the capture
+    template: copying them per xdist worker built 30-42 GB trees on maxq (#661)."""
+    import shutil
+    import subprocess
+    import v41_launch_capture as capture_module
+
+    checkout = tmp_path / 'checkout'
+    for relative in ('scripts/lib/release-common.sh', 'scripts/launch/run-family.sh', 'examples/x.config',
+                     '.gitmodules', 'rust/Cargo.toml', 'peerswarm.toml'):
+        (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / relative).write_text('tracked\n')
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    subprocess.run(['git', '-C', str(checkout), 'add', '-A'], check=True)
+    for relative in ('peerswarm.state/caches/kache/blob', 'peerswarm.state/caches/builds/t/tmp/x', '.venv/lib/torch.so',
+                     '.aws/credentials', '.codex/config', 'quant-notes.md', 'scripts/__pycache__/m.pyc',
+                     'scripts/.pytest_cache/v', 'examples/.venv/bin/python', 'scripts/lib/peerswarm.state/x'):
+        (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / relative).write_text('untracked\n')
+    copy = tmp_path / 'copy'
+    shutil.copytree(checkout, copy, symlinks=True, ignore=capture_module.launcher_tree_ignore(checkout))
+    copied = {str(path.relative_to(copy)) for path in copy.rglob('*') if path.is_file()}
+    assert copied == {'scripts/lib/release-common.sh', 'scripts/launch/run-family.sh', 'examples/x.config',
+                      '.gitmodules', 'peerswarm.toml'}
+
+    # Without git metadata the name patterns alone still keep state and caches out.
+    shutil.rmtree(checkout / '.git')
+    plain = tmp_path / 'plain'
+    shutil.copytree(checkout, plain, symlinks=True, ignore=capture_module.launcher_tree_ignore(checkout))
+    names = {part for path in plain.rglob('*') for part in path.relative_to(plain).parts}
+    assert not names & {'peerswarm.state', '.venv', '__pycache__', '.pytest_cache', 'rust'}

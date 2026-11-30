@@ -663,6 +663,8 @@ def test_gate_keeps_cargo_cache_and_scrubs_only_script_fixtures(tmp_path, monkey
     }
     for key, value in inherited.items():
         monkeypatch.setenv(key, value)
+    for key in gate.scrub_lease_env(os.environ)[1]:
+        monkeypatch.delenv(key)
     monkeypatch.setenv('KEEP_PLAIN_VAR', 'kept')
     seen_envs = []
 
@@ -698,6 +700,59 @@ def test_gate_keeps_cargo_cache_and_scrubs_only_script_fixtures(tmp_path, monkey
                 assert env[key] == inherited[key]
             else:
                 assert key not in env
+
+
+WORKER_LEASE_ENV = {
+    'PEERSWARM_HOST_ROLE': 'worker',
+    'PEERSWARM_LOCKS_HELD': 'cpu-gate,maxq',
+    'CUTEAFD_HW_LOCKS_HELD': 'cpu-gate,maxq',
+    'PEERSWARM_REMOTE_FENCE_ID': '661:793',
+    'PEERSWARM_REMOTE_HOST': 'maxq',
+    'PEERSWARM_REMOTE_CLAIM_DIR': '/tmp/claim',
+    'PEERSWARM_PARENT_ALLOC_SLOTS': '{"maxq": [0]}',
+    'PEERSWARM_PARENT_EXCLUSIVE': '0',
+    'PEERSWARM_PARENT_RELEASE_BY_EPOCH': '1.0',
+}
+
+
+def test_tests_never_inherit_the_gate_or_parent_lease(tmp_path, monkeypatch):
+    """A worker gate borrows its parent's fenced lease for its build-slot turns only: fixtures that
+    run peerswarm/hwlock on their own roots must not be refused as nested worker turns (#661)."""
+    (tmp_path / 'logs').mkdir()
+    for key, value in WORKER_LEASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('PEERSWARM_ROOT', '/kept/root')
+    monkeypatch.setenv('PEERSWARM_JOB_ID', '661')
+    seen = []
+
+    def run_logged(cmd, log_path, env, cwd, timeout):
+        seen.append((cmd, dict(env)))
+        if 'pytest' in cmd:
+            Path(log_path).write_text('=== 5 passed in 0.10s ===\n')
+        elif '--no-run' in cmd:
+            Path(log_path).write_text(BUILD_OK)
+        else:
+            Path(log_path).write_text('test result: ok. 3 passed; 0 failed; 0 ignored\n')
+        return 0, 1.0
+
+    monkeypatch.setattr(gate, 'prepare', lambda source, root, owned=False: None)
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: 'deadbeef' if 'rev-parse' in cmd else '')
+    monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env: dict(env))
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/usr/bin/python3'))
+    monkeypatch.setattr(gate, 'run_logged', run_logged)
+    monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
+    record = gate.gate(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), cargo=True, scripts=True, benches=False, jobs=1))
+    assert record['status'] == 'pass'
+    builds = [env for cmd, env in seen if '--no-run' in cmd]
+    tests = [env for cmd, env in seen if '--no-run' not in cmd]
+    assert len(builds) == 1 and len(tests) == 2
+    assert all(builds[0][key] == value for key, value in WORKER_LEASE_ENV.items())
+    for env in tests:
+        assert not set(WORKER_LEASE_ENV) & set(env)
+        assert env['PEERSWARM_ROOT'] == '/kept/root' and env['PEERSWARM_JOB_ID'] == '661'
+    for suite in record['suites']:
+        assert set(WORKER_LEASE_ENV) <= set(suite['scrubbed_env'])
 
 
 def test_v4_live_planners_are_explicit_full_tier_requirements():
@@ -1189,3 +1244,30 @@ def test_merge_installed_planners_are_unique_in_input_tests_and_match_programs_e
         'required installed PROGRAMS.json: /tmp/PROGRAMS.json',
     ):
         assert gate.PLACEMENT_INPUT_ERROR.search(sample) is not None
+
+
+@pytest.mark.parametrize('cpus,mem_gib,cap', [(64, 183, 21), (24, 94, 8), (24, 30, 5), (2, 4, 1)])
+def test_host_test_capacity_derives_from_cores_and_memory(monkeypatch, cpus, mem_gib, cap):
+    monkeypatch.delenv('CUTEAFD_TEST_THREAD_CAP', raising=False)
+    monkeypatch.setattr(gate.os, 'cpu_count', lambda: cpus)
+    pages = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': mem_gib * (1 << 30) // 4096}
+    monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages[name])
+    assert gate.host_test_capacity() == cap
+    monkeypatch.setenv('CUTEAFD_TEST_THREAD_CAP', '3')
+    assert gate.host_test_capacity() == 3
+
+
+def test_default_budget_and_suite_split_respect_the_host_cap(monkeypatch):
+    monkeypatch.delenv('CUTEAFD_TEST_JOBS', raising=False)
+    monkeypatch.delenv('CUTEAFD_TEST_THREAD_CAP', raising=False)
+    monkeypatch.setattr(gate.os, 'cpu_count', lambda: 24)
+    pages = {'SC_PAGE_SIZE': 4096, 'SC_PHYS_PAGES': 94 * (1 << 30) // 4096}
+    monkeypatch.setattr(gate.os, 'sysconf', lambda name: pages[name])
+    assert gate.default_test_jobs() == 12  # min(24 // 2, 2 * 8)
+    # The #581 shape: cargo alone at --jobs 20 on maxq runs 8 test threads, not 20.
+    assert gate.suite_jobs(20, False, gate.host_test_capacity()) == (8, 8)
+    assert gate.suite_jobs(16, True, gate.host_test_capacity()) == (8, 8)
+    assert gate.suite_jobs(16, True, 21) == (8, 8)  # raptor's usual --jobs 16 is unchanged
+    assert gate.suite_jobs(5, True, 21) == (2, 3)
+    monkeypatch.setenv('CUTEAFD_TEST_JOBS', '6')
+    assert gate.default_test_jobs() == 6

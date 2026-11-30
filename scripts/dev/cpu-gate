@@ -4,7 +4,14 @@
   scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--benches] [--skip-live-planners] [--base REV] [--keep]
 
 --jobs is the total worker budget: split evenly between Cargo and pytest when
-both run, otherwise given entirely to the requested suite. Default excludes
+both run, otherwise given entirely to the requested suite. No suite gets more
+workers than the host's per-suite cap (a third of the logical CPUs, at most one
+per 6 GiB of RAM; CUTEAFD_TEST_THREAD_CAP overrides): wall-clock-budget tests
+miss their budgets on a saturated smaller host. The default budget is
+CUTEAFD_TEST_JOBS, else the smaller of half the logical CPUs and twice the cap.
+Lease and fence variables (the gate's own lease, and on a PeerSwarm worker the
+parent job's borrowed lease) reach only the gate's build-slot turns, never the
+tests. Default excludes
 measured full-plan/cache and live V4 tests and is the merge gate; --full
 restores them for release cuts. This includes the installed-example deployment-to-
 release_prefill_shape sweep: HF_HOME (or ~/.cache/huggingface) is the default
@@ -193,6 +200,12 @@ BENCH_VALUE = re.compile(r'(\w+) ([\d.]+) us')
 CMAKE_LAUNCHER_ENV = re.compile(r'CMAKE_.*_COMPILER_LAUNCHER\Z')
 SCRUBBED_ENV_PREFIXES = ('CUTEAFD_KACHE', 'KACHE_', 'CUTEAFD_SCCACHE', 'SCCACHE_')
 SCRUBBED_ENV_NAMES = ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')
+# The gate's own lease and, on a PeerSwarm worker host, the parent job's fenced lease it
+# borrows. They belong to the gate's process tree (its build-slot turns), never to the tests:
+# a fixture that runs peerswarm or hwlock on its own scratch root must see an unleased host.
+LEASE_ENV_NAMES = ('PEERSWARM_HOST_ROLE',)
+LEASE_ENV_PREFIXES = ('PEERSWARM_REMOTE_', 'PEERSWARM_PARENT_')
+LEASE_ENV_SUFFIX = '_LOCKS_HELD'  # PEERSWARM_LOCKS_HELD and every compat *_LOCKS_HELD
 # Per-run scratch under head/ and base/, deleted on exit unless --keep.
 SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-release')
 SCRATCH_TOP = 10
@@ -448,6 +461,35 @@ def nextest_for(env):
     return str(persistent) if persistent.is_file() and os.access(persistent, os.X_OK) else None
 
 
+def host_test_capacity(env=None):
+    """Per-suite worker cap: a third of the logical CPUs and one worker per 6 GiB of RAM.
+    Cargo at 20 test threads on maxq's 24 vCPUs missed 9 wall-clock budgets (fixture-template
+    lock 60 s, full plan 30 s; #581); the same commit passed at 8 (#647)."""
+    env = os.environ if env is None else env
+    if env.get('CUTEAFD_TEST_THREAD_CAP'):
+        return max(1, int(env['CUTEAFD_TEST_THREAD_CAP']))
+    cap = (os.cpu_count() or 2) // 3
+    try:
+        cap = min(cap, int(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // (6 << 30)))
+    except (ValueError, OSError):
+        pass
+    return max(1, cap)
+
+
+def default_test_jobs(env=None):
+    env = os.environ if env is None else env
+    if env.get('CUTEAFD_TEST_JOBS'):
+        return int(env['CUTEAFD_TEST_JOBS'])
+    return max(1, min((os.cpu_count() or 2) // 2, 2 * host_test_capacity(env)))
+
+
+def suite_jobs(jobs, concurrent, cap):
+    """(cargo, pytest) workers from the total budget, each within the host cap."""
+    cargo = max(1, jobs // 2) if concurrent else jobs
+    pytest = max(1, jobs - cargo) if concurrent else jobs
+    return min(cap, cargo), min(cap, pytest)
+
+
 def toolchain_path(env):
     """PATH that finds cargo and rustc for this process and every child.
 
@@ -558,6 +600,16 @@ def scrub_compiler_cache_env(env):
                       or CMAKE_LAUNCHER_ENV.fullmatch(key))
     for key in scrubbed:
         cleaned.pop(key, None)
+    return cleaned, scrubbed
+
+
+def scrub_lease_env(env):
+    """Test-suite env without lease or fence state (see LEASE_ENV_NAMES)."""
+    cleaned = dict(env)
+    scrubbed = sorted(key for key in cleaned if key in LEASE_ENV_NAMES or key.startswith(LEASE_ENV_PREFIXES)
+                      or key.endswith(LEASE_ENV_SUFFIX))
+    for key in scrubbed:
+        cleaned.pop(key)
     return cleaned, scrubbed
 
 
@@ -820,6 +872,8 @@ def cargo(source, root, args, env):
         result.update(validate_full_test_ids(source, root, args, env))
     if 'error' in result:
         return {**result, 'status': 'failed'}
+    # Compiling took its build-slot turn under the lease; the tests run without it.
+    env, result['scrubbed_env'] = scrub_lease_env(env)
     full = getattr(args, 'full', False)
     test_filter = getattr(args, 'cargo_filter', None)
     if not args.skip_live_planners:
@@ -966,8 +1020,9 @@ def benches(source, root, args, env):
             result.setdefault('errors', []).append(f'{test}: compile exit {code}')
             continue
         test_log = root / f'logs/bench-{test}.log'
+        test_env, result['scrubbed_env'] = scrub_lease_env({**env, **bounds})
         code, seconds = run_logged(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
-                                    '--ignored', '--nocapture', '--test-threads', '1'], test_log, {**env, **bounds},
+                                    '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env,
                                    source / 'rust', args.cargo_timeout)
         test_s += seconds
         text = test_log.read_text(errors='replace')
@@ -994,6 +1049,8 @@ def benches(source, root, args, env):
 
 def scripts(source, root, args, env):
     env, scrubbed_env = scrub_compiler_cache_env(env)
+    env, scrubbed_lease = scrub_lease_env(env)
+    scrubbed_env = sorted(scrubbed_env + scrubbed_lease)
     python = python_for(source)
     test_log = root / 'logs/pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
@@ -1107,8 +1164,9 @@ def render(record):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--jobs', type=int, default=os.environ.get('CUTEAFD_TEST_JOBS', max(1, (os.cpu_count() or 2) // 2)),
-                        help='total CPU worker budget (default: CUTEAFD_TEST_JOBS or half logical CPUs)')
+    parser.add_argument('--jobs', type=int, default=default_test_jobs(),
+                        help='total CPU worker budget, each suite within the host cap (default: CUTEAFD_TEST_JOBS, '
+                             'else min(half logical CPUs, twice the cap))')
     parser.add_argument('--full', action='store_true', help='include full-plan/cache and installed-checkpoint tests (required for releases)')
     parser.add_argument('--slow', action='store_true', help='also run explicit ignored CPU soaks (required at release cuts; never enables GPU tests)')
     parser.add_argument('--task', required=True, help='build directory name under ~/.cache/cuteafd/builds')
@@ -1146,8 +1204,10 @@ def main():
     os.environ['PATH'], args.resolved_tools = resolved_child_tools(os.environ)
     log(f"resolved child tools: {json.dumps(args.resolved_tools, sort_keys=True)}")
     concurrent =args.scripts and (args.cargo or args.benches)
-    args.cargo_jobs = max(1, args.jobs // 2) if concurrent else args.jobs
-    args.pytest_jobs = max(1, args.jobs - args.cargo_jobs) if concurrent else args.jobs
+    cap = host_test_capacity()
+    args.cargo_jobs, args.pytest_jobs = suite_jobs(args.jobs, concurrent, cap)
+    if (args.cargo_jobs, args.pytest_jobs) != suite_jobs(args.jobs, concurrent, args.jobs):
+        log(f'--jobs {args.jobs}: each suite capped at {cap} workers on this host (CUTEAFD_TEST_THREAD_CAP overrides)')
     root = BUILDS / args.task
     root.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, interrupt)

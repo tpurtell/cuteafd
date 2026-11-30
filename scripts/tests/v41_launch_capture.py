@@ -351,6 +351,38 @@ def normalize(value: str, root: Path) -> str:
     return value.replace(str(root / "namespace"), "/mnt/sparknest").replace(str(root), "<root>")
 
 
+# Sources the launchers never read from the captured tree.
+LAUNCHER_TREE_SKIP = ("rust", "native", "third_party", "python", "docs", "benchmarks", "assets", "quantization",
+                      "set", "target")
+# Caches and state that must never be copied at any depth.
+LAUNCHER_TREE_NEVER = (".git", "peerswarm.state", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+                       ".ruff_cache", "node_modules")
+
+
+def launcher_tree_ignore(launcher_root: Path):
+    """copytree ignore for the captured launcher tree: tracked top-level entries only.
+
+    A host's main checkout carries untracked state beside the source (peerswarm.state with
+    kache and every build, a quant .venv, agent dot-dirs, notes). Copying it per xdist worker
+    built 30-42 GB templates on maxq (#661). When git cannot list the checkout, the name
+    patterns alone still keep caches and state out.
+    """
+    root = Path(launcher_root).resolve()
+    try:
+        listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
+        tracked = {entry.split(b"/", 1)[0].decode() for entry in listed.split(b"\0") if entry}
+    except (OSError, subprocess.CalledProcessError):
+        tracked = None
+    names_ignored = shutil.ignore_patterns(*LAUNCHER_TREE_SKIP, *LAUNCHER_TREE_NEVER)
+
+    def ignore(directory, names):
+        ignored = set(names_ignored(directory, names))
+        if tracked and Path(directory).resolve() == root:
+            ignored.update(name for name in names if name not in tracked)
+        return ignored
+    return ignore
+
+
 def capture(launcher_root: Path, case: str, *, release_entry: dict | None = None,
             launcher_source: Path | None = None, dry_run: bool = False, site_hub: bool = False) -> dict:
     """Run LAUNCHER_ROOT/run.sh for one case; return the recorded serving containers.
@@ -406,9 +438,7 @@ def capture(launcher_root: Path, case: str, *, release_entry: dict | None = None
             (cache / "hub").symlink_to(hub)
         # The same launcher tree at a fixed path inside the root, so paths compare.
         repo = root / "repo"
-        copy_tree(launcher_root, repo, symlinks=True,
-                        ignore=shutil.ignore_patterns(".git", "rust", "native", "third_party", "python", "docs",
-                                                      "benchmarks", "assets", "quantization", "set", "target"))
+        copy_tree(launcher_root, repo, symlinks=True, ignore=launcher_tree_ignore(launcher_root))
         (repo / "rust/crates/cuteafd-core/src").mkdir(parents=True)
         shutil.copy(launcher_root / "rust/crates/cuteafd-core/src/coordinator_programs.rs",
                     repo / "rust/crates/cuteafd-core/src/coordinator_programs.rs")
