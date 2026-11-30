@@ -5684,7 +5684,12 @@ def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line)
-    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line)
+    plans = [line for line in result.stderr.splitlines() if "cuteafd plan " in line]
+    preflights = [line for line in plans if "--resolve-settings-only" in line]
+    assert len(preflights) == (1 if kv == "bf16" else 0)
+    if preflights:
+        assert "/run/cuteafd-p3d-kv-check.config" in preflights[0]
+    plan = next(line for line in plans if "--resolve-settings-only" not in line)
     assert "--full-prefill-logits" not in launch
     assert "--full-prefill-logits" not in plan
     expected_kv = kv or "fp8"
