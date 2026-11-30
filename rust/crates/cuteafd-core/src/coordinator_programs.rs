@@ -1,4 +1,5 @@
 //! Programs belonging to one coordinator, including unsplit draft/target work.
+pub mod mla_record;
 pub mod scored_decode;
 
 /// An immutable numerical reduction recipe hint, not an execution row limit.
