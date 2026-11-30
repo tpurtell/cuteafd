@@ -115,21 +115,36 @@ def stock_producer_programs(k31, decode_rows, prefill_rows):
     return out
 
 
+def _require_packed_integer_cache_operand(g, operand):
+    import torch
+    if (operand is None or operand.name != "cache" or operand.dtype != torch.uint8
+            or operand.role != "inout" or operand.shape != f"[pages,64,{g.record_bytes}]"):
+        raise RuntimeError("Kimi packed integer rank-norm needs the format-aware cache ABI (Pin Bump #2b)")
+
+
+def check_stock_integer_rank_norm_abi(records):
+    """Check the static operand used by the compiler, without compiling a kernel."""
+    from b12x.integration.cuteafd import kimi_mla
+    describe = getattr(kimi_mla, "kimi_mla_packed_rank_norm_cache_operand", None)
+    if not callable(describe):
+        raise RuntimeError("Kimi packed integer rank-norm needs the format-aware cache ABI (Pin Bump #2b)")
+    for cache, _ in records:
+        g = kimi_mla.KimiMlaGeometry(kv_cache=cache)
+        _require_packed_integer_cache_operand(g, describe(g))
+
+
 def stock_integer_rank_norm_programs(k31, records):
     """Append F4 packed writers for explicitly requested K2 integer records.
 
-    Check the compiled cache operand before export: earlier K2 revisions accept
-    the geometry but expose the old BF16 shape/dtype for integer records.
+    Recheck the compiled cache operand before export as well as the upfront
+    static ABI check used to build the catalog.
     """
     def build(cache, eps):
-        import torch
         from b12x.integration.cuteafd.kimi_mla import KimiMlaGeometry, compile_kimi_mla_packed_rank_norm_aot
         g = KimiMlaGeometry(norm_eps=eps, kv_cache=cache)
         program = compile_kimi_mla_packed_rank_norm_aot(g, max_rows=4096)
         operand = next((o for o in program.operands if o.name == "cache"), None)
-        if (operand is None or operand.dtype != torch.uint8 or operand.role != "inout"
-                or operand.shape != f"[pages,64,{g.record_bytes}]"):
-            raise RuntimeError("Kimi packed integer rank-norm needs the format-aware cache ABI (Pin Bump #2b)")
+        _require_packed_integer_cache_operand(g, operand)
         return program
 
     eps = 1e-5 if k31 else 1e-6

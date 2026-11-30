@@ -223,9 +223,38 @@ def test_packed_integer_rank_norm_fails_closed_on_old_cache_abi(exporter, kimi_s
     assert len(entries) == 1
     build = entries[0][-1]
     old = types.SimpleNamespace(operands=(Operand("cache", torch.bfloat16, "[pages,64,576]", "inout"),))
-    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, max_rows: old)
+    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, *, max_rows=4096: old)
     with pytest.raises(RuntimeError, match="format-aware cache ABI"):
         build()
     good = types.SimpleNamespace(operands=(Operand("cache", torch.uint8, "[pages,64,672]", "inout"),))
-    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, max_rows: good)
+    monkeypatch.setattr(kimi_mla, "compile_kimi_mla_packed_rank_norm_aot", lambda g, *, max_rows=4096: good)
     assert build() is good
+
+
+def test_packed_integer_rank_norm_pre_catalog_guard_is_scoped(exporter, monkeypatch, tmp_path):
+    import torch
+    from b12x.integration.cuteafd import kimi_mla
+    from b12x.integration.cuteafd._common import Operand
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: True)
+    props = types.SimpleNamespace(major=12, minor=0)
+    argv = ["--output-dir", str(tmp_path), "--mla-kv-caches", "i8,i4:i8"]
+    # Pre-#2b source has valid K2 geometry and K4 gather but no static packed ABI.
+    describe = kimi_mla.kimi_mla_packed_rank_norm_cache_operand
+    monkeypatch.delattr(kimi_mla, "kimi_mla_packed_rank_norm_cache_operand")
+    for family in ("kimik3", "kimik31"):
+        with pytest.raises(SystemExit, match="format-aware cache ABI"):
+            exporter.build_worklist(exporter.parse_args(argv + ["--geometry", family]), props)
+    assert not (tmp_path / "program-catalog.json").exists()
+    for family in ("kimi_split", "hy4f", "hy42"):
+        exporter.build_worklist(exporter.parse_args(argv + ["--geometry", family]), props)
+    exporter.build_worklist(exporter.parse_args(argv + ["--geometry", "kimik3", "--only", "dense_mla_decode_i8_m64"]), props)
+    # Even if a static descriptor exists, it must match the actual requested width.
+    monkeypatch.setattr(kimi_mla, "kimi_mla_packed_rank_norm_cache_operand",
+                        lambda g: Operand("cache", torch.bfloat16, "[pages,64,576]", "inout"), raising=False)
+    with pytest.raises(SystemExit, match="format-aware cache ABI"):
+        exporter.build_worklist(exporter.parse_args(argv + ["--geometry", "kimik3"]), props)
+    monkeypatch.setattr(kimi_mla, "kimi_mla_packed_rank_norm_cache_operand", describe)
+    _, work = exporter.build_worklist(exporter.parse_args(argv + ["--geometry", "kimik3,kimik31"]), props)
+    assert ("kimik3", "mla_packed_rank_norm_i8_m4096") in {(family, stem) for family, stem, *_ in work}
+    assert ("kimik31", "mla_packed_rank_norm_i4_i8_m4096") in {(family, stem) for family, stem, *_ in work}

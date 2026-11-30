@@ -2505,6 +2505,18 @@ def build_worklist(args, props):
     selected = set(args.only.split(",")) if args.only else None
     kv_caches = mla_kv_caches(args.mla_kv_caches, geometries, args.context_split != "off")
     check_kimi_hy4_kv_caches(kv_caches, geometries)
+    # Only a K3/K3.1 stock packed writer needs the #2b ABI. Context-only,
+    # Kimi split and Hy4-only exports remain independent, as do --only lists
+    # that cannot emit a packed integer writer.
+    if not args.context_split_only and any(name in ("kimik3", "kimik31") for name in geometries):
+        packed_records = [(cache, tag) for cache, tag in mla_int_records(kv_caches)
+                          if selected is None or f"mla_packed_rank_norm_{tag}_m4096" in selected]
+        if packed_records:
+            from export_b12x_kimi_split_aot import check_stock_integer_rank_norm_abi
+            try:
+                check_stock_integer_rank_norm_abi(packed_records)
+            except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
+                raise SystemExit(str(exc)) from exc
     manifest = {
         "schema": 1,
         "families": {},
