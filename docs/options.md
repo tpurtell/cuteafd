@@ -707,7 +707,8 @@ reports the generated-row NLL difference (at most +0.005, inclusive), the block
 C numbers by row role, and both input SHA256s. Both runs must match the sealed
 dataset in the local cache (`--dataset-cache`), row by row. Every `nll` must be
 finite and at least 0. A failure only in the block C check, with only `ctx`
-rows, is `block_c_only_not_settled`, which is never a pass. Exit 0 means only
+rows and the NLL within its limit, is `block_c_only_not_settled`, which is never
+a pass. With the NLL over its limit, it's `failed`. Exit 0 means only
 that this report's checks were met. It isn't proof that the record qualifies.
 Qualification also needs separate producer proof, every other required panel
 and everything in the report's `not_checked` list. Without producer proof, the

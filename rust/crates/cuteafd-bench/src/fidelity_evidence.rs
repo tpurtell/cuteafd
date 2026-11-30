@@ -169,13 +169,15 @@ fn check_source(candidate: &Run, baseline: &Run, sealed: &Sealed) -> Result<Sour
         manifest_sha256: sealed.manifest_sha256.clone(), rows })
 }
 
-/// How the paired comparison and both official verdicts came out. The NLL result is separate.
+/// How the paired comparison and both official verdicts came out. `nll_within_limit` is also
+/// saved separately. Only `classify` decides this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// The comparison and both official verdicts pass.
+    /// The comparison and both official verdicts pass. The NLL can still be over its limit.
     ComparisonPassed,
-    /// Block C, on `ctx` rows only, is the sole failure. Never a pass: TJ decides.
+    /// Block C, on `ctx` rows only, is the sole failure, and the NLL is within its limit.
+    /// Never a pass: TJ decides.
     BlockCOnlyNotSettled,
     Failed,
     /// A value the result depends on is non-finite or inconsistent.
@@ -367,8 +369,10 @@ fn roles(rows: &Fidelity) -> BTreeMap<String, usize> {
     rows.groups("role").into_iter().map(|(role, rows)| (role, rows.positions)).collect()
 }
 
-/// Any doubt is `Unproven`, before anything else. The reasons list every doubt, then every failure.
-fn classify(comparison: &Comparison, block_c: &BlockC, candidate: &Verdict, baseline: &Verdict) -> (Outcome, Vec<String>) {
+/// Any doubt is `Unproven`, before anything else. The reasons list every doubt, then every failure,
+/// including an NLL over its limit, whatever the outcome.
+fn classify(comparison: &Comparison, block_c: &BlockC, nll: &GeneratedNll, candidate: &Verdict, baseline: &Verdict)
+    -> (Outcome, Vec<String>) {
     let c = comparison;
     let conditions = c.conditions();
     let verdicts = [("candidate", candidate), ("baseline", baseline)];
@@ -411,10 +415,20 @@ fn classify(comparison: &Comparison, block_c: &BlockC, candidate: &Verdict, base
         (false, _, _) => Outcome::Unproven,
         (true, false, _) => Outcome::Failed,
         (true, true, true) => Outcome::ComparisonPassed,
-        // Every other tripwire is a failure, so this is exactly the block C one.
-        (true, true, false) => Outcome::BlockCOnlyNotSettled,
+        // Every other tripwire is a failure, so this is exactly the block C one. The NLL limit has no
+        // exceptions, so block C is the sole failure only when the NLL is within it.
+        (true, true, false) if nll.nll_within_limit => Outcome::BlockCOnlyNotSettled,
+        (true, true, false) => Outcome::Failed,
     };
-    if c.tripwires.iter().any(|t| t == BLOCK_C_TRIPWIRE) { failures.push(format!("tripwire: {BLOCK_C_TRIPWIRE}")); }
+    let block_c_tripwire = c.tripwires.iter().any(|t| t == BLOCK_C_TRIPWIRE);
+    if block_c_tripwire { failures.push(format!("tripwire: {BLOCK_C_TRIPWIRE}")); }
+    if !nll.nll_within_limit {
+        let mut reason = format!("generated-row NLL difference {} is over its limit {}", nll.difference, nll.limit);
+        if block_c_tripwire {
+            reason.push_str(&format!(", so block C is not the only failure (tripwire: {BLOCK_C_TRIPWIRE})"));
+        }
+        failures.push(reason);
+    }
     doubts.extend(failures);
     (outcome, doubts)
 }
@@ -424,10 +438,9 @@ fn headline(outcome: Outcome, nll_within_limit: bool) -> &'static str {
         (Outcome::ComparisonPassed, true) => "This report's checks are met, for this pair only.",
         (Outcome::ComparisonPassed, false) =>
             "CHECKS NOT MET: generated-row NLL is over its limit, although the comparison and both official verdicts pass.",
-        (Outcome::BlockCOnlyNotSettled, true) =>
+        // `classify` gives this only when the NLL is within its limit.
+        (Outcome::BlockCOnlyNotSettled, _) =>
             "CHECKS NOT MET, not settled: generated rows passed; block C check failed. TJ must see the numbers and decide.",
-        (Outcome::BlockCOnlyNotSettled, false) =>
-            "CHECKS NOT MET: generated-row NLL is over its limit. The comparison also fails, only on block C.",
         (Outcome::Failed, true) => "CHECKS NOT MET: the comparison or an official verdict fails.",
         (Outcome::Failed, false) =>
             "CHECKS NOT MET: the comparison or an official verdict fails, and generated-row NLL is over its limit.",
@@ -454,7 +467,7 @@ fn report(candidate: &LoadedRun, baseline: &LoadedRun, comparison: Comparison, s
     let block_c = BlockC::new(a, b);
     let panel = json!({"tier": a.tier, "path_shape": a.path_shape, "set_sha256": a.set_sha256});
     let (candidate, baseline) = (Arm::new(candidate)?, Arm::new(baseline)?);
-    let (outcome, outcome_reasons) = classify(&comparison, &block_c, &candidate.verdict, &baseline.verdict);
+    let (outcome, outcome_reasons) = classify(&comparison, &block_c, &generated_nll, &candidate.verdict, &baseline.verdict);
     let (commit, dirty, version) = crate::fidelity_cli::baked_code_provenance()?;
     Ok(Evidence {
         schema: "cuteafd.fidelity.paired-evidence/1", scope: SCOPE, not_checked: NOT_CHECKED,
@@ -605,6 +618,8 @@ mod tests {
             assert_eq!(e.outcome, Outcome::ComparisonPassed);
             assert_eq!(e.report_checks_met, within);
             assert_eq!(e.headline.starts_with("CHECKS NOT MET: generated-row NLL is over"), !within);
+            let over = format!("generated-row NLL difference {candidate} is over its limit 0.005");
+            assert_eq!(e.outcome_reasons, if within { vec![] } else { vec![over] });
         }
         assert!(!within_limit(f64::NAN));
     }
@@ -875,11 +890,50 @@ mod tests {
     }
 
     #[test]
+    fn block_c_is_the_only_failure_only_when_the_nll_is_within_its_limit() {
+        let pair = |nll: f64| {
+            let (mut a, mut b) = block_c_pair();
+            gen_rows(&mut a).for_each(|p| p.nll = nll);
+            gen_rows(&mut b).for_each(|p| p.nll = 0.0);
+            (a, b)
+        };
+        let tripwire = format!("tripwire: {BLOCK_C_TEXT}");
+        for nll in [0.005f64.next_down(), 0.005] {
+            let (a, b) = pair(nll);
+            let e = evidence(&a, &b).unwrap();
+            assert_eq!((e.outcome, e.generated_nll.difference), (Outcome::BlockCOnlyNotSettled, nll));
+            assert_eq!(e.outcome_reasons, [tripwire.clone()]);
+            assert!(!e.report_checks_met && e.headline.contains("not settled"));
+        }
+        let over = 0.005f64.next_up();
+        let reason = format!("generated-row NLL difference {over} is over its limit 0.005, \
+            so block C is not the only failure ({tripwire})");
+        let (a, b) = pair(over);
+        let e = evidence(&a, &b).unwrap();
+        assert_eq!((e.outcome, e.generated_nll.difference), (Outcome::Failed, over));
+        assert_eq!(e.comparison.tripwires, [BLOCK_C_TEXT]);
+        assert_eq!(e.outcome_reasons, [tripwire.clone(), reason.clone()]);
+        assert!(!e.report_checks_met && e.headline.starts_with("CHECKS NOT MET: ") && !e.headline.contains("not settled"));
+        // Unclear evidence still comes first, and still lists both failures.
+        let (mut a, b) = pair(over);
+        gen_rows(&mut a).for_each(|p| p.kl = f64::MAX);
+        let e = evidence(&a, &b).unwrap();
+        assert!(!e.comparison.kl_delta.is_finite());
+        assert_eq!(e.outcome, Outcome::Unproven);
+        assert!(e.outcome_reasons.contains(&tripwire) && e.outcome_reasons.contains(&reason), "{:?}", e.outcome_reasons);
+        assert!(!e.report_checks_met && e.headline.contains("unproven") && e.headline.contains("over its limit"));
+    }
+
+    #[test]
     fn each_block_c_condition_is_needed() {
-        type Parts = (Comparison, BlockC, Verdict, Verdict);
+        type Parts = (Comparison, BlockC, Verdict, Verdict, GeneratedNll);
         let (a, b) = block_c_pair();
-        let parts = || -> Parts { (compare_pair(&a, &b).unwrap(), BlockC::new(&a, &b), verdict(&a), verdict(&b)) };
-        let outcome = |p: &Parts| classify(&p.0, &p.1, &p.2, &p.3);
+        let parts = || -> Parts {
+            let comparison = compare_pair(&a, &b).unwrap();
+            let nll = generated_nll(&a, &b, &comparison).unwrap();
+            (comparison, BlockC::new(&a, &b), verdict(&a), verdict(&b), nll)
+        };
+        let outcome = |p: &Parts| classify(&p.0, &p.1, &p.4, &p.2, &p.3);
         assert_eq!(outcome(&parts()).0, Outcome::BlockCOnlyNotSettled);
 
         let failed: [fn(&mut Parts); 8] = [
@@ -1014,7 +1068,8 @@ mod tests {
         let clean = || (run(), run());
         let high_nll = || { let (mut a, b) = clean(); gen_rows(&mut a).for_each(|p| p.nll = 0.75); (a, b) };
         let kl = || { let (mut a, b) = block_c_pair(); gen_rows(&mut a).for_each(|p| p.kl = 0.03); (a, b) };
-        for (mut a, b) in [clean(), high_nll(), block_c_pair(), kl()] {
+        let block_c_and_nll = || { let (mut a, b) = block_c_pair(); gen_rows(&mut a).for_each(|p| p.nll = 0.75); (a, b) };
+        for (mut a, b) in [clean(), high_nll(), block_c_pair(), kl(), block_c_and_nll()] {
             a.arm = "approved, safe and qualified".into();
             let e = evidence(&a, &b).unwrap();
             let json = serde_json::to_value(&e).unwrap();

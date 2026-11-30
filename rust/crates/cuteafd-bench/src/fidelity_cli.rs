@@ -2028,6 +2028,16 @@ mod tests {
         assert_eq!(one["generated_nll"]["nll_within_limit"], true);
         assert_eq!(one["candidate"]["saved_derivation"], Value::Null);
 
+        // A comparison that passes with the NLL over its limit never exits 0.
+        let mut high = full.clone();
+        high.score.records.iter_mut().filter(|p| p.block != "C").for_each(|p| p.nll = 0.5);
+        write_json(&file("high.json"), &high);
+        assert!(!cli("high.json", "b.json", "decode", "over.json").unwrap());
+        let over: Value = serde_json::from_slice(&std::fs::read(file("over.json")).unwrap()).unwrap();
+        assert_eq!((&over["outcome"], &over["report_checks_met"], &over["generated_nll"]["nll_within_limit"]),
+            (&json!("comparison_passed"), &json!(false), &json!(false)));
+        assert!(over["headline"].as_str().unwrap().starts_with("CHECKS NOT MET: generated-row NLL is over"));
+
         // A derived Standard report keeps its derivation, as saved, and each half is its own panel.
         let mut prefill = full.clone();
         prefill.path_shape = "prefill-shaped".into();
