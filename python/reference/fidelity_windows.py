@@ -765,13 +765,16 @@ def _qualify_longctx_prefix2(a, manifest: dict, execute) -> dict:
                 shared_vocab = vocab
             elif vocab != shared_vocab:
                 raise ValueError("longctx-v1 prefix/2 probes disagree on vocabulary size")
-            folder = (root / entry["path"]).resolve()
-            if not folder.is_relative_to(root.resolve()) or folder.is_symlink():
+            rel_entry = Path(entry["path"])
+            if rel_entry.is_absolute() or not rel_entry.parts or any(p in (".", "..") for p in rel_entry.parts):
                 raise ValueError("longctx-v1 prefix probe path escapes output")
-            if not np.array_equal(np.fromfile(folder / "tokens.bin", dtype="<i4"), window["tokens"]):
+            folder_raw = root / rel_entry
+            _no_symlink_under(root, folder_raw)
+            tokens_path = _no_symlink_under(root, folder_raw / "tokens.bin")
+            if not np.array_equal(np.fromfile(tokens_path, dtype="<i4"), window["tokens"]):
                 raise ValueError(f"longctx-v1 {band} prefix probe tokens mismatch")
-            path = folder / "logits.bin"
-            if path.is_symlink() or path.stat().st_size != len(positions) * vocab * 4:
+            path = _no_symlink_under(root, folder_raw / "logits.bin")
+            if path.stat().st_size != len(positions) * vocab * 4:
                 raise ValueError(f"longctx-v1 {band} prefix probe logits extent mismatch")
             arr = np.memmap(path, dtype="<f4", mode="r", shape=(len(positions), vocab))
             arrays.append(arr)
@@ -855,6 +858,7 @@ def verify_longctx_longest_boundary_raw(
     meta: dict,
     *,
     require_proof_match: bool = True,
+    allow_constructed_fixture: bool = False,
 ) -> dict:
     """Compare on-disk canonical longest-window F32 logits against the 24-32K extended probe tail."""
     golden_dir = golden_dir.resolve()
@@ -897,7 +901,9 @@ def verify_longctx_longest_boundary_raw(
         probe_set = load_json_strict(pw_path.read_bytes(), str(pw_path.name))
         if probe_set.get("length_band") != "24-32K":
             continue
-        validate_longctx_prefix_probe(probe_set, manifest)
+        validate_longctx_prefix_probe(
+            probe_set, manifest, allow_constructed_fixture=allow_constructed_fixture
+        )
         probe_meta = load_json_strict(pm_path.read_bytes(), str(pm_path.name))
         if (probe_set.get("source_window") != source_wid
                 or probe_meta.get("set_sha256") != probe_set.get("set_sha256")
@@ -910,8 +916,16 @@ def verify_longctx_longest_boundary_raw(
                 or "official_full" in probe_meta
                 or len(probe_meta.get("windows", [])) != 2):
             raise ValueError("longctx-v1 24-32K probe provenance or execution policy mismatch")
-        ext_entry = probe_meta["windows"][1]
-        ext_path = probe_root / ext_entry["path"] / "logits.bin"
+        probe_entries = {w.get("id"): w for w in probe_meta["windows"] if isinstance(w, dict)}
+        if set(probe_entries) != {"prefix_short", "prefix_extended"}:
+            raise ValueError("longctx-v1 24-32K probe window coverage mismatch")
+        ext_entry = probe_entries["prefix_extended"]
+        if not isinstance(ext_entry.get("path"), str):
+            raise ValueError("longctx-v1 24-32K extended probe missing path")
+        ext_rel = Path(ext_entry["path"])
+        if ext_rel.is_absolute() or not ext_rel.parts or any(p in (".", "..") for p in ext_rel.parts):
+            raise ValueError("longctx-v1 24-32K extended probe path unsafe")
+        ext_path = probe_root / ext_rel / "logits.bin"
         _no_symlink_under(golden_dir, ext_path)
         ext_rows = band2["lengths"][1] - band2["proof_score_from"]
         if not ext_path.is_file() or ext_path.stat().st_size != ext_rows * vocab * 4:
@@ -963,8 +977,13 @@ def finalize_longctx_longest_boundary(
         "prefix_qualification": proof,
         **meta_fields,
     }
+    allow_constructed = is_constructed_fixture_flag(manifest, "manifest")
     observed = verify_longctx_longest_boundary_raw(
-        golden_dir, manifest, probe_meta_view, require_proof_match=False
+        golden_dir,
+        manifest,
+        probe_meta_view,
+        require_proof_match=False,
+        allow_constructed_fixture=allow_constructed,
     )
     updated = copy.deepcopy(proof)
     lb = updated["longest_boundary"]

@@ -2140,3 +2140,174 @@ def test_review_384_single_inventory_hash_pass_and_shared_source_pins(tmp_path, 
     # Review #384 [NIT 2]: finalize and packager share the exact single expected_source_pins helper.
     assert finalizer.expected_source_pins is fidelity_windows.expected_source_pins
     assert packager.expected_source_pins_from_meta is fidelity_windows.expected_source_pins
+
+
+def test_review_394_probe_id_selection_constructed_finish_golden_and_symlink_guard(tmp_path):
+    """Cover all 3 Review #394 findings:
+    1. [IMPORTANT 1] verify_longctx_longest_boundary_raw selects prefix_extended by id (works when
+       probe_meta['windows'] is reversed and rejects wrong/missing ids).
+    2. [IMPORTANT 2] finish_golden -> finalize_longctx_longest_boundary -> verify_longctx_longest_boundary_raw
+       threads allow_constructed_fixture cleanly for constructed-fixture longctx manifests.
+    3. [NIT 1] _qualify_longctx_prefix2 checks unresolved folder and tokens.bin paths for symlinks.
+    """
+    from types import SimpleNamespace
+    from fidelity_windows import (
+        LONGCTX_PREFIX_PROBE_SCHEMA,
+        finish_golden,
+        load_set,
+        qualify_prefix,
+        verify_longctx_longest_boundary_raw,
+    )
+
+    # 1 + 2: Constructed-fixture longctx manifest with REVERSED probe_meta['windows'] order.
+    panel = _make_longctx_panel(constructed=True)
+    identity = panel["reference_snapshot"]
+    pin = {"checkpoint": panel["checkpoint"], "revision": "1" * 40}
+    vocab_size = 1025
+    qual_out = tmp_path / "constructed_qual_out"
+    qual_out.mkdir()
+    panel_path = tmp_path / "constructed_panel.json"
+    panel_path.write_bytes(canonical(panel) + b"\n")
+
+    def fake_execute_reversed(probe_args):
+        probe_manifest = load_set(probe_args.windows, panel["family"])
+        assert probe_manifest["schema"] == LONGCTX_PREFIX_PROBE_SCHEMA
+        meta_windows = []
+        for pw in probe_manifest["windows"]:
+            sub = probe_args.out / pw["id"]
+            sub.mkdir(parents=True)
+            np.asarray(pw["tokens"], dtype="<i4").tofile(sub / "tokens.bin")
+            positions = list(range(pw["score_from"], len(pw["tokens"])))
+            block = _position_logits_f32(positions, vocab_size)
+            (sub / "logits.bin").write_bytes(block.tobytes())
+            meta_windows.append({
+                "id": pw["id"],
+                "path": pw["id"],
+                "positions": positions,
+                "vocab": vocab_size,
+            })
+        # Deliberately write windows in REVERSED order ([prefix_extended, prefix_short]).
+        meta_windows.reverse()
+        assert [w["id"] for w in meta_windows] == ["prefix_extended", "prefix_short"]
+        probe_meta = {
+            "set_sha256": probe_manifest["set_sha256"],
+            "family": probe_manifest["family"],
+            "checkpoint": probe_manifest["checkpoint"],
+            "snapshot_identity": identity,
+            "source_pin": pin,
+            "attention": "eager",
+            "mtp": False,
+            "use_cache": False,
+            "windows": meta_windows,
+        }
+        (probe_args.out / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
+
+    runner_args = SimpleNamespace(windows=panel_path, out=qual_out, layers=None)
+    pending_proof = qualify_prefix(runner_args, panel, fake_execute_reversed)
+    assert pending_proof["non_quality_constructed_fixture"] is True
+    assert pending_proof["passed"] is False
+
+    longest_w = max(panel["windows"], key=lambda w: (len(w["tokens"]), w["id"]))
+    expected_positions = list(range(longest_w["score_from"], len(longest_w["tokens"])))
+    expected_canonical_bytes = _position_logits_f32(expected_positions, vocab_size).tobytes()
+    expected_canonical_sha = _sha256_bytes(expected_canonical_bytes)
+    lb_dir = qual_out / "windows" / longest_w["id"]
+    lb_dir.mkdir(parents=True)
+    (lb_dir / "logits.bin").write_bytes(expected_canonical_bytes)
+    lb_row_meta = [{
+        "id": longest_w["id"],
+        "path": f"windows/{longest_w['id']}",
+        "positions": expected_positions,
+        "vocab": vocab_size,
+    }]
+
+    # End-to-end finish_golden succeeds on constructed-fixture manifest + reversed probe_meta['windows']!
+    finish_golden(
+        qual_out,
+        panel,
+        lb_row_meta,
+        snapshot_identity=identity,
+        source_pin=pin,
+        prefix_qualification=pending_proof,
+        non_quality_constructed_fixture=True,
+        attention="eager",
+        mtp=False,
+        use_cache=False,
+    )
+    final_meta = json.loads((qual_out / "meta.json").read_text())
+    final_proof = final_meta["prefix_qualification"]
+    assert final_proof["passed"] is True
+    assert final_proof["longest_boundary"]["bit_exact"] is True
+    assert final_proof["longest_boundary"]["logits_sha256"] == expected_canonical_sha
+    validate_longctx_prefix_qualification(
+        final_proof, panel, identity, pin, allow_constructed_fixture=True
+    )
+
+    # verify_longctx_longest_boundary_raw refuses constructed fixture when allow_constructed_fixture=False,
+    # and accepts it when allow_constructed_fixture=True.
+    with pytest.raises(ValueError, match="non_quality_constructed_fixture"):
+        verify_longctx_longest_boundary_raw(qual_out, panel, final_meta, allow_constructed_fixture=False)
+    verified = verify_longctx_longest_boundary_raw(
+        qual_out, panel, final_meta, allow_constructed_fixture=True
+    )
+    assert verified["bit_exact"] is True
+
+    # Missing/wrong window id in 24-32K probe_meta['windows'] is refused explicitly.
+    p24_meta_path = qual_out / "prefix-gate-24-32K/meta.json"
+    orig_p24 = p24_meta_path.read_bytes()
+    bad_p24 = json.loads(orig_p24)
+    bad_p24["windows"][0]["id"] = "unexpected_id"
+    p24_meta_path.write_bytes(canonical(bad_p24) + b"\n")
+    with pytest.raises(ValueError, match="24-32K probe window coverage mismatch"):
+        verify_longctx_longest_boundary_raw(qual_out, panel, final_meta, allow_constructed_fixture=True)
+    p24_meta_path.write_bytes(orig_p24)
+
+    # 3. [NIT 1]: _qualify_longctx_prefix2 rejects symlinked probe folder AND symlinked tokens.bin
+    # even when the symlink target stays inside the probe output directory!
+    for symlink_mode in ("folder", "tokens"):
+        sym_out = tmp_path / f"sym_qual_{symlink_mode}"
+        sym_out.mkdir()
+
+        def fake_execute_symlink(probe_args, mode=symlink_mode):
+            probe_manifest = load_set(probe_args.windows, panel["family"])
+            meta_windows = []
+            for pw in probe_manifest["windows"]:
+                real_sub = probe_args.out / f"real_{pw['id']}"
+                real_sub.mkdir(parents=True)
+                np.asarray(pw["tokens"], dtype="<i4").tofile(real_sub / "tokens.bin")
+                positions = list(range(pw["score_from"], len(pw["tokens"])))
+                (real_sub / "logits.bin").write_bytes(_position_logits_f32(positions, vocab_size).tobytes())
+                sub = probe_args.out / pw["id"]
+                if mode == "folder" and pw["id"] == "prefix_short":
+                    sub.symlink_to(real_sub)
+                elif mode == "tokens" and pw["id"] == "prefix_short":
+                    sub.mkdir(parents=True)
+                    (sub / "tokens.bin").symlink_to(real_sub / "tokens.bin")
+                    (sub / "logits.bin").write_bytes((real_sub / "logits.bin").read_bytes())
+                else:
+                    real_sub.rename(sub)
+                meta_windows.append({
+                    "id": pw["id"],
+                    "path": pw["id"],
+                    "positions": positions,
+                    "vocab": vocab_size,
+                })
+            probe_meta = {
+                "set_sha256": probe_manifest["set_sha256"],
+                "family": probe_manifest["family"],
+                "checkpoint": probe_manifest["checkpoint"],
+                "snapshot_identity": identity,
+                "source_pin": pin,
+                "attention": "eager",
+                "mtp": False,
+                "use_cache": False,
+                "windows": meta_windows,
+            }
+            (probe_args.out / "meta.json").write_bytes(canonical(probe_meta) + b"\n")
+
+        with pytest.raises(ValueError, match="symlinked"):
+            qualify_prefix(
+                SimpleNamespace(windows=panel_path, out=sym_out, layers=None),
+                panel,
+                fake_execute_symlink,
+            )
