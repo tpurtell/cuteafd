@@ -1,7 +1,7 @@
 //! GLM 5.3 Flash as a prefix-cache family (`cuteafd_engine::prefix`).
 //!
 //! Paged state, one 256-row allocation unit per page index: on each of the 11 MLA layers the
-//! unit's four 64-row MLA pages of FP8 latent records (528 B per row) and, with `--index-cache
+//! unit's four 64-row MLA pages of NoPE latent records (FP8: 528 B per row) and, with `--index-cache
 //! keys`, DSA token keys (512 B per row), and the pool-key page of the same index (64 pools of
 //! 4 tokens: 64 x 128 E4M3 then 64 FP32 scales) = 3.02 MB per unit (11.8 KB per token), or
 //! 1.58 MB (6.17 KB per token) with the compact index cache. Units are refcounted: full units
@@ -42,7 +42,7 @@
 //! copies run on each GPU's stream, a mark holds both GPUs' halves (an arena per GPU, or each
 //! GPU's copy of the mark's units), and the host tier routes each range through its owning GPU.
 use super::engine::{GlmfEngine, GlmfPlacement, IndexCache, KdaState, PagedLayer, KEY_BYTES, KPOOL, PAGE_ROWS,
-    RECORD_BYTES, UNIT_PAGES, UNIT_ROWS};
+    UNIT_PAGES, UNIT_ROWS};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use std::rc::Rc;
@@ -166,7 +166,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .flat_map(|rank| engine.paged_buffers_on(rank).into_iter().map(move |buffers| (rank, buffers))).collect();
         let units = engine.local_units();
         for (_, layer) in &paged {
-            ensure!(layer.records.bytes >= units * UNIT_ROWS * RECORD_BYTES
+            ensure!(layer.records.bytes >= units * UNIT_ROWS * layer.record_bytes
                 && layer.keys.is_none_or(|keys| keys.bytes >= units * UNIT_ROWS * KEY_BYTES)
                 && layer.pools.bytes >= units * POOL_PAGE_BYTES, "MLA cache buffers smaller than the units");
         }
@@ -174,7 +174,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             .map(|rank| engine.slot_regions_on(rank, 0).iter().map(|r| r.bytes).sum()).collect();
         let mark_bytes = parts.iter().sum();
         let page_bytes = paged.iter().filter(|(rank, _)| !(engine.context_kv() || engine.replicated_kv()) || *rank == 0)
-            .map(|(_, layer)| UNIT_ROWS * (RECORD_BYTES + layer.keys.map_or(0, |_| KEY_BYTES)) + POOL_PAGE_BYTES).sum::<usize>()
+            .map(|(_, layer)| UNIT_ROWS * (layer.record_bytes + layer.keys.map_or(0, |_| KEY_BYTES)) + POOL_PAGE_BYTES).sum::<usize>()
             + (0..engine.ranks()).filter(|&rank| !(engine.context_kv() || engine.replicated_kv()) || rank == 0)
                 .map(|rank| engine.pool_mark_unit(rank, 0).map(|b| b.map_or(0, |b| b.bytes)))
                 .collect::<Result<Vec<_>>>()?.into_iter().sum::<usize>();
@@ -347,9 +347,9 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
     fn fill_stand_in(&self, byte: u8) -> Result<()> {
         ensure!(self.mark_units > 0, "the stand-in poison needs pool marks (unit 0 reserved)");
         self.engine.synchronize()?;
-        let bytes = vec![byte; RECORD_BYTES];
         for &(rank, layer) in &self.paged {
-            let slot0 = view(layer.records, 0, RECORD_BYTES)?;
+            let bytes = vec![byte; layer.record_bytes];
+            let slot0 = view(layer.records, 0, layer.record_bytes)?;
             self.engine.on(rank, || self.engine.library.copy_h2d(slot0, &bytes))?;
         }
         Ok(())
@@ -486,7 +486,7 @@ impl PrefixFamily for GlmfPrefix<'_, '_> {
         let mut copies = Copies::new();
         for &(rank, layer) in self.paged.iter().filter(|(rank, _)| !self.parity() || *rank == from_rank) {
             let pool_keys = layer.pools;
-            for (buffer, row) in std::iter::once((layer.records, RECORD_BYTES)).chain(layer.keys.map(|k| (k, KEY_BYTES))) {
+            for (buffer, row) in std::iter::once((layer.records, layer.record_bytes)).chain(layer.keys.map(|k| (k, KEY_BYTES))) {
                 copies.push((rank, view(buffer, copy.to as usize * rows * row, copy.rows * row)?,
                     view(buffer, copy.from as usize * rows * row, copy.rows * row)?));
             }
@@ -577,7 +577,8 @@ fn unit_layers(paged: &[(usize, PagedLayer)], rank: usize, unit: u32) -> Result<
     let unit = unit as usize;
     let rows = UNIT_PAGES * PAGE_ROWS;
     paged.iter().filter(|(r, _)| *r == rank).map(|(_, layer)| Ok(PagedLayer {
-        records: view(layer.records, unit * rows * RECORD_BYTES, rows * RECORD_BYTES)?,
+        records: view(layer.records, unit * rows * layer.record_bytes, rows * layer.record_bytes)?,
+        record_bytes: layer.record_bytes,
         keys: layer.keys.map(|keys| view(keys, unit * rows * KEY_BYTES, rows * KEY_BYTES)).transpose()?,
         pools: view(layer.pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?,
     })).collect()
@@ -737,7 +738,7 @@ pub(super) fn paged_rows(family: &GlmfPrefix<'_, '_>, placement: &GlmfPlacement,
         for rank in (0..family.engine.ranks()).filter(|&rank| !family.parity() || rank == owner) {
             let unit = if family.parity() { local } else { unit };
             for layer in family.unit_layers_on(rank, unit)? {
-                out.extend_from_slice(&download(family.engine, rank, layer.records)?[..rows * RECORD_BYTES]);
+                out.extend_from_slice(&download(family.engine, rank, layer.records)?[..rows * layer.record_bytes]);
                 if let Some(keys) = layer.keys {
                     out.extend_from_slice(&download(family.engine, rank, keys)?[..rows * KEY_BYTES]);
                 }
@@ -958,13 +959,18 @@ mod tests {
 
     #[test]
     fn heads_host_round_trip_keeps_one_page_copy_and_both_rank_marks_exact() {
+        // Every NoPE record: FP8, BF16, i8 and i4.
+        for record_bytes in [528, 1024, 544, 288] { heads_host_round_trip(record_bytes); }
+    }
+
+    fn heads_host_round_trip(record_bytes: usize) {
         use cuteafd_hostcache::{cache::{DevicePage, DeviceSnapshot, HostCache, RestoreOutcome, RestoreTarget},
             config::Config, copy::{CopyModel, DeviceRange, StubCopyEngine}, pool::Layout,
             snapshot::{DevicePageId, SnapshotMeta}};
         use cuteafd_core::prefix::{ReuseRule, SnapshotKind};
         use cuteafd_ffi::CuteafdDeviceBuffer;
         let rows = super::UNIT_ROWS;
-        let sizes = [rows * super::RECORD_BYTES, rows * super::KEY_BYTES, super::POOL_PAGE_BYTES];
+        let sizes = [rows * record_bytes, rows * super::KEY_BYTES, super::POOL_PAGE_BYTES];
         let unit: usize = sizes.iter().sum();
         let gpu_bytes = unit * 2 + 64;
         let mut memory = StubCopyEngine::new(CopyModel::default(), gpu_bytes * 2, 1 << 26);
@@ -972,6 +978,7 @@ mod tests {
             ptr: (gpu * gpu_bytes + offset) as *mut std::ffi::c_void, bytes, device_id: gpu as i32, flags: 0 };
         let paged = (0..2).map(|rank| (rank, super::PagedLayer {
             records: buffer(rank, 0, sizes[0] * 2),
+            record_bytes,
             keys: Some(buffer(rank, sizes[0] * 2, sizes[1] * 2)),
             pools: buffer(rank, (sizes[0] + sizes[1]) * 2, sizes[2] * 2),
         })).collect::<Vec<_>>();
