@@ -193,8 +193,9 @@ impl Scalar {
 
 #[derive(Debug, Clone)]
 pub struct ProgramSpec {
-    /// The export name in errors and inventories. [`Programs`] looks programs up by their normal
-    /// name; the two differ after [`Programs::with_mla_record`] selects another record.
+    /// The native export this spec describes, always: the one its index loads and launches.
+    /// [`Programs`] looks programs up by their normal name, its own key. The two differ after
+    /// [`Programs::with_mla_record`] or [`Programs::with_sparse_mla_precision`] selects another export.
     pub name: String,
     pub pointers: Vec<String>,
     pub scalar_kinds: Vec<u8>,
@@ -210,6 +211,9 @@ pub struct Programs<'a> {
     launch: LaunchFn,
     programs: HashMap<String, (u32, ProgramSpec)>,
     card_specs: HashMap<String, [ProgramSpec; 2]>,
+    /// The manifest's own geometry for each export, from before card plans replace it. Only
+    /// checks read it; launches use the specs. The key is always the export name.
+    raw_geometry: HashMap<String, serde_json::Value>,
     capacities: ProgramCapacities,
     families: serde_json::Value,
     /// Set by a launch's one [`Programs::with_mla_record`], FP8 included, in the family core tracks.
@@ -246,7 +250,8 @@ impl NativeLibrary {
             };
             programs.insert(name, (index, spec));
         }
-        Ok(Programs { library: self, load, launch, programs, card_specs: HashMap::new(), capacities: ProgramCapacities::default(),
+        Ok(Programs { library: self, load, launch, programs, card_specs: HashMap::new(),
+            raw_geometry: HashMap::new(), capacities: ProgramCapacities::default(),
             families: serde_json::Value::Null, mla_record: None, precision_selected: false })
     }
 }
@@ -278,6 +283,8 @@ impl<'a> Programs<'a> {
         };
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut manifest: serde_json::Value = serde_json::from_str(&text)?;
+        self.raw_geometry = manifest["programs"].as_array().into_iter().flatten()
+            .filter_map(|entry| Some((entry["name"].as_str()?.to_owned(), entry["geometry"].clone()))).collect();
         if manifest["programs"].as_array().is_some_and(|programs| programs.iter().any(|p| p.get("card_plans").is_some())) {
             let sms = match sms { Some(sms) => sms, None => self.library.sm_count()? };
             cuteafd_core::coordinator_programs::select_card_plans(&mut manifest,
@@ -366,8 +373,10 @@ impl<'a> Programs<'a> {
         self.mla_record = (family == SELECTING_FAMILY).then_some(record);
         let Some(selection) = selection else { return Ok(self) };
         for export in selection.rename.keys() {
-            let (_, spec) = self.programs.get(export).with_context(|| format!("no DeepSeek V4 program {export}"))?;
-            for spec in std::iter::once(spec).chain(self.card_specs.get(export).into_iter().flatten()) {
+            // As core does: the manifest's own geometry, then every card plan (a program without
+            // card plans launches with the first). Card selection has replaced `spec.geometry`.
+            check_mla_record_geometry(export, record, self.raw_geometry.get(export).unwrap_or(&serde_json::Value::Null))?;
+            for spec in self.card_specs.get(export).into_iter().flatten() {
                 check_mla_record_geometry(export, record, &spec.geometry)?;
             }
         }
@@ -390,6 +399,7 @@ impl<'a> Programs<'a> {
 
     /// Bind the chosen arithmetic to logical program names once, before
     /// admission and graph capture. Do not load both implementations.
+    /// Only the keys change: each spec keeps its export name.
     pub fn with_sparse_mla_precision(mut self, precision: cuteafd_core::attention::AttentionPrecision,
         keep: impl Fn(&str) -> bool) -> Result<Self> {
         use cuteafd_core::attention::{AttentionPrecision, sparse_mla_precision_stem};
@@ -406,17 +416,13 @@ impl<'a> Programs<'a> {
             let program = self.programs.remove(&alternate);
             let card_specs = self.card_specs.remove(&alternate);
             if precision == AttentionPrecision::Bf16 {
-                let (index, mut spec) = program.with_context(|| format!(
+                let (index, spec) = program.with_context(|| format!(
                     "ATTENTION_PRECISION=bf16 requires missing coordinator export {alternate}"))?;
                 ensure!(spec.geometry["attention_precision"] == "bf16",
                     "{alternate}: missing BF16 arithmetic metadata");
-                spec.name.clone_from(&stem);
                 self.programs.insert(stem.clone(), (index, spec));
                 self.card_specs.remove(&stem);
-                if let Some(mut specs) = card_specs {
-                    for spec in &mut specs { spec.name.clone_from(&stem); }
-                    self.card_specs.insert(stem, specs);
-                }
+                if let Some(specs) = card_specs { self.card_specs.insert(stem, specs); }
             }
         }
         // Alternate programs of unrelated namespaces are never loaded by a
@@ -865,7 +871,7 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
 #include <string.h>
 struct Info {{ char name[64]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{list}}};
-static int loaded = -1, launched = -1, fail = 0;
+static int loaded = -1, launched = -1, fail = 0, sms = 170;
 int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
 int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
 unsigned cuteafd_dsv4_program_count(void) {{ return {count}; }}
@@ -873,11 +879,12 @@ int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
   memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]); p->pointers = 1; return 0;
 }}
 int cuteafd_dsv4_program_load(unsigned i) {{ loaded = (int)i; return fail; }}
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ launched = (int)i; return 0; }}
-int32_t cuteafd_sm_count(void) {{ return 170; }} /* the card these tests load the manifest for */
+int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ launched = (int)i; return fail; }}
+int32_t cuteafd_sm_count(void) {{ return sms; }} /* the current card, 170 SMs unless a test changes it */
 int mock_loaded(void) {{ return loaded; }}
 int mock_launched(void) {{ return launched; }}
 void mock_fail(int status) {{ fail = status; }}
+void mock_sms(int count) {{ sms = count; }}
 "#, count = names.len())).unwrap();
             let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
                 .arg(&source).arg("-o").arg(&shared).output().unwrap();
@@ -895,6 +902,11 @@ void mock_fail(int status) {{ fail = status; }}
             // SAFETY: a no-argument function of the mock above.
             let index = unsafe { (*library.lib.get::<unsafe extern "C" fn() -> i32>(which).unwrap())() };
             self.names[usize::try_from(index).unwrap()].clone()
+        }
+
+        fn set(&self, library: &NativeLibrary, which: &[u8], value: i32) {
+            // SAFETY: a setter of the mock above.
+            unsafe { (*library.lib.get::<unsafe extern "C" fn(i32)>(which).unwrap())(value) };
         }
     }
 
@@ -1022,8 +1034,7 @@ void mock_fail(int status) {{ fail = status; }}
             let error = format!("{:#}", programs.program(normal, pointers).err().unwrap());
             assert!(error.contains(export), "{error}");
         }
-        // SAFETY: a setter of the mock's own status.
-        unsafe { (*library.lib.get::<unsafe extern "C" fn(i32)>(b"mock_fail").unwrap())(-7) };
+        mock.set(&library, b"mock_fail", -7);
         for error in [programs.program(normal, &["p"]).err().unwrap(),
             programs.load_matching(|name| name == normal).unwrap_err()] {
             assert!(format!("{error:#}").contains(export), "{error:#}");
@@ -1108,7 +1119,7 @@ void mock_fail(int status) {{ fail = status; }}
                 let geometry = &mut wrong.iter_mut().find(|e| e["name"] == export.as_str()).unwrap()["geometry"];
                 geometry[if base.contains("gather_kv") { "row_bytes" } else { "kv_cache" }] = serde_json::Value::Null;
                 if base.contains("decode") {
-                    // select_card_plans copies the chosen card's geometry, so break the other card too.
+                    // The raw geometry and one card plan are wrong here; the next test breaks each by itself.
                     let entry = wrong.iter_mut().find(|e| e["name"] == export.as_str()).unwrap();
                     entry["card_plans"][1]["geometry"]["kv_cache"] = "fp8".into();
                 }
@@ -1123,6 +1134,182 @@ void mock_fail(int status) {{ fail = status; }}
         let library = mock.library();
         let error = library.programs().unwrap().with_mla_record("glm5_flash", I8).err().unwrap();
         assert!(error.to_string().contains("found null"), "{error}");
+    }
+
+    /// Core checks an entry's raw geometry and every card plan. So must the FFI, whose card
+    /// selection has replaced the raw geometry: a fault in only one of them is refused, with
+    /// core's error, on either card and however the manifest is attached.
+    #[test]
+    fn core_and_the_ffi_check_raw_and_card_geometry_alike() {
+        use cuteafd_core::coordinator_programs::mla_record::select_mla_record_manifest;
+        use cuteafd_core::MlaKvLayout::{Bf16, I4, I8};
+        use serde_json::{json, Value};
+        let entries = record_entries();
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let legacy = mock._directory.path().join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        let attach = |sms: usize| {
+            mock.set(&library, b"mock_sms", sms as i32);
+            let programs = || library.programs().unwrap();
+            [("with_manifest", programs().with_manifest(&mock.manifest)),
+                ("with_manifest_for_sms", programs().with_manifest_for_sms(&mock.manifest, sms)),
+                ("DSV4_PROGRAMS.json", programs().with_manifest(&legacy.join("PROGRAMS.json")))]
+                .map(|(way, programs)| (way, programs.unwrap()))
+        };
+        let write = |entries: &[Value]| {
+            let manifest = json!({"programs": entries});
+            let text = serde_json::to_vec(&manifest).unwrap();
+            std::fs::write(&mock.manifest, &text).unwrap();
+            std::fs::write(legacy.join("DSV4_PROGRAMS.json"), &text).unwrap();
+            manifest
+        };
+        let outcome = |entries: &[Value], record, case: &str| {
+            let manifest = write(entries);
+            let mut planned = manifest.clone();
+            let core = select_mla_record_manifest(&mut planned, "glm5_flash", record).err().map(|e| e.to_string());
+            if core.is_some() { assert_eq!(planned, manifest, "{case}: core changed a refused manifest"); }
+            for sms in [170, 188] {
+                for (way, programs) in attach(sms) {
+                    let loaded = programs.with_mla_record("glm5_flash", record).err().map(|e| e.to_string());
+                    assert_eq!(loaded, core, "core and the FFI differ: {case} ({way}, {sms} SMs)");
+                }
+            }
+            core
+        };
+        for record in [Bf16, I8, I4] {
+            for base in RECORD_BASES {
+                let export = record_export(base, record);
+                let at = entries.iter().position(|e| e["name"] == export.as_str()).unwrap();
+                let wrong = if base.contains("gather_kv") {
+                    vec![("row_bytes", json!(528)), ("page_rows", json!(32)), ("page_bytes", json!(528 * 64))]
+                } else {
+                    vec![("kv_cache", json!("fp8")), ("record_bytes", json!(528))]
+                };
+                for carded in [true, false] {
+                    let mut right = entries.clone();
+                    right[at].as_object_mut().unwrap().remove("card_plans");
+                    let geometry = right[at]["geometry"].clone();
+                    if carded {
+                        right[at]["card_plans"] = [170, 188].iter().map(|sms| {
+                            let mut geometry = geometry.clone();
+                            geometry["plan"] = json!(sms);
+                            json!({"sm_count": sms, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": sms}})
+                        }).collect();
+                    }
+                    assert_eq!(outcome(&right, record, &format!("{export} unchanged")), None);
+                    // Launches still take their geometry and scratch from the card's own plan.
+                    for sms in [170, 188] {
+                        for (way, programs) in attach(sms) {
+                            let programs = programs.with_mla_record("glm5_flash", record).unwrap();
+                            let program = programs.program(base, &["p"]).unwrap();
+                            for spec in [program.spec(), &program.bind().spec, &programs.programs[base].1] {
+                                let (plan, scratch) = if carded { (json!(sms), sms as u64) }
+                                    else { (Value::Null, right[at]["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap()) };
+                                assert_eq!((&spec.geometry["plan"], spec.scratch["scratch"]), (&plan, scratch),
+                                    "{export}: {way}, {sms} SMs");
+                            }
+                        }
+                    }
+                    let places: &[(&str, Option<usize>)] = if carded {
+                        &[("raw geometry only, card plans right", None), ("170-SM card plan only", Some(0)),
+                            ("188-SM card plan only", Some(1))]
+                    } else { &[("raw geometry, no card plans", None)] };
+                    for (place, plan) in places {
+                        for (field, value) in &wrong {
+                            let mut broken = right.clone();
+                            let geometry = match plan {
+                                None => &mut broken[at]["geometry"],
+                                Some(plan) => &mut broken[at]["card_plans"][*plan]["geometry"],
+                            };
+                            assert_ne!(geometry[*field], *value);
+                            geometry[*field] = value.clone();
+                            let case = format!("{place}: {field} of {export}");
+                            let error = outcome(&broken, record, &case).unwrap_or_else(|| panic!("accepted: {case}"));
+                            assert!(error.starts_with(&format!("{export}: expected {record} records ({field} "))
+                                && error.ends_with(&format!("found {value}")), "{case}: {error}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// BF16 arithmetic runs another export under the normal name. The specs, and every error,
+    /// must name the export at the index that is loaded and launched.
+    #[test]
+    fn a_precision_choice_keeps_each_real_export_name() {
+        use cuteafd_core::attention::{select_sparse_mla_manifest, sparse_mla_precision_stem, AttentionPrecision};
+        use cuteafd_core::coordinator_programs::{select_card_plans, AttentionReductionPlan};
+        let entries = record_entries();
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        for sms in [170, 188] {
+            for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
+                mock.set(&library, b"mock_sms", sms);
+                let programs = library.programs().unwrap().with_manifest(&mock.manifest).unwrap()
+                    .with_sparse_mla_precision(precision, |name| RECORD_BASES.contains(&name)).unwrap();
+                let mut planned = serde_json::json!({"programs": entries});
+                select_sparse_mla_manifest(&mut planned, precision);
+                select_card_plans(&mut planned, sms as u32).unwrap();
+                let mut alternates = 0;
+                for base in RECORD_BASES {
+                    let case = format!("{base}, {precision}, {sms} SMs");
+                    let alternate = precision == AttentionPrecision::Bf16 && sparse_mla_precision_stem(base).is_some();
+                    alternates += usize::from(alternate);
+                    let export = if alternate { format!("{base}_bf16") } else { base.to_owned() };
+                    assert_eq!(programs.programs[base].1.name, export, "main spec name: {case}");
+                    assert_eq!(programs.export_name(base), Some(export.as_str()), "export_name: {case}");
+                    assert_eq!(programs.card_specs.contains_key(base), base.contains("sparse_mla_decode"), "{case}");
+                    for spec in programs.card_specs.get(base).into_iter().flatten() {
+                        assert_eq!(spec.name, export, "card spec name: {case}");
+                    }
+                    // The scratch is still found, and planned, under the normal name.
+                    let entry = planned["programs"].as_array().unwrap().iter().find(|e| e["name"] == base).unwrap();
+                    assert_eq!(programs.spec(base).unwrap().scratch["scratch"],
+                        entry["scratch_bytes_at_capacity"]["scratch"], "{case}");
+                    assert!(!programs.contains(&format!("{base}_bf16")), "{case}");
+
+                    mock.set(&library, b"mock_fail", 0);
+                    let program = programs.program(base, &["p"]).unwrap();
+                    assert_eq!((program.spec().name.as_str(), mock.last(&library, b"mock_loaded")),
+                        (export.as_str(), export.clone()), "{case}");
+                    let bound = programs.bound(base, &["p"]).unwrap();
+                    assert_eq!(bound.spec.name, export, "{case}");
+                    let mut errors = vec![programs.program(base, &["wrong"]).err().unwrap(),
+                        programs.program(base, &["p", "p"]).err().unwrap()];
+                    let null: [*mut c_void; 1] = [std::ptr::null_mut()];
+                    for status in [0, -7] {
+                        mock.set(&library, b"mock_fail", status);
+                        // SAFETY: the mock ignores its pointers.
+                        let launches = unsafe { [program.launch(&null, &[], std::ptr::null_mut()),
+                            bound.launch(&null, &[], std::ptr::null_mut())] };
+                        assert_eq!(mock.last(&library, b"mock_launched"), export, "{case}");
+                        for launched in launches {
+                            if status == 0 { launched.unwrap() } else { errors.push(launched.unwrap_err()) }
+                        }
+                    }
+                    errors.push(programs.program(base, &["p"]).err().unwrap());
+                    errors.push(programs.load_matching(|name| name == base).unwrap_err());
+                    // SAFETY: these fail before the mock is called.
+                    errors.extend(unsafe { [program.launch(&[], &[], std::ptr::null_mut()).unwrap_err(),
+                        bound.launch(&[], &[], std::ptr::null_mut()).unwrap_err()] });
+                    assert_eq!(errors.len(), 8, "{case}");
+                    for error in errors {
+                        let text = format!("{error:#}");
+                        assert!(text.contains(&export) && text.contains("_bf16") == alternate, "error name: {case}: {text}");
+                    }
+                }
+                assert_eq!(alternates, if precision == AttentionPrecision::Bf16 { 4 } else { 0 });
+                // The attention plan also finds a program and both its card specs by the normal name.
+                let name = "glmf_sparse_mla_decode_m64";
+                let plan = AttentionReductionPlan::new(64, None, Some(8)).unwrap();
+                let expected = programs.card_specs[name].clone().map(|spec|
+                    spec.geometry["attention_plan_scratch"][0]["scratch"].as_u64().unwrap());
+                let programs = programs.with_attention_plan(plan, |key| key == name).unwrap();
+                assert_eq!(programs.card_specs[name].clone().map(|spec| spec.scratch["scratch"]), expected);
+            }
+        }
     }
 
     #[test]
