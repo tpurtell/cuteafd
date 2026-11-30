@@ -610,6 +610,28 @@ done
             assert canonical == [expected], (family, line)
 
 
+def test_kv_lookup_drains_registry_under_pipefail():
+    # A registry producer that writes separate rows may still be running after
+    # the first matching row. The lookup must consume it rather than exit early.
+    script = r"""
+set -o pipefail
+family=step5
+checkpoint_family=step5
+family_kv_caches() {
+  printf '%s\n' 'GQA_KV_CACHE fp8 bf16'
+  sleep 0.1
+  printf '%s\n' 'SWA_KV_CACHE fp8 bf16'
+}
+get() { printf '%s' "${2:-}"; }
+release_kv_cache selected GQA_KV_CACHE
+printf '%s' "$selected"
+"""
+    result = subprocess.run(["bash", "-c", BASH_PRELUDE + script], cwd=ROOT,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "fp8"
+
+
 @pytest.mark.parametrize("family,key", [("glm5", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"),
     ("hy4", "SWA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE")])
 def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(family: str, key: str):

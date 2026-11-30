@@ -89,7 +89,9 @@ release_reject_kv_kinds() {
 release_kv_cache() {
   local -n _release_kv_value="$1"
   local key="$2" line default values value
-  line="$(family_kv_caches "$family" "${checkpoint_family:-$family}" | grep -m1 "^$key ")" ||
+  # Consume the registry output fully: grep -m1 can close the pipe while
+  # the producer is writing later keys, making pipefail reject a valid key.
+  line="$(family_kv_caches "$family" "${checkpoint_family:-$family}" | grep "^$key ")" ||
     release_die "$key does not apply to $family: it has no $(_kv_cache_kind "$key") cache this key selects"
   read -r _ default values <<<"$line"
   value="$(get "$key" "$default")"
