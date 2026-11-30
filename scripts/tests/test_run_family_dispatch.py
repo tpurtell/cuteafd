@@ -1110,6 +1110,12 @@ if "--resolve-settings-only" in args:
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3d-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         model_type = checkpoint.get("model_type","")
+        if named.get("GQA_KV_CACHE") in ("i8","i8:i4","i4") and model_type in ("qwen3_5","qwen3_8"):
+            print("Error: needs native dense-Qwen integer KV writer and reader kernels",file=sys.stderr)
+            sys.exit(2)
+        if named.get("GQA_KV_CACHE") == "bf16" and "minimax" in model_type.lower():
+            print("Error: needs native MiniMax BF16 target KV writer and reader kernels",file=sys.stderr)
+            sys.exit(2)
         refused = any((k == "GQA_KV_CACHE" and v in ("i8","i8:i4","i4")) or
                       (k == "GQA_KV_CACHE" and v == "bf16" and "minimax" in model_type.lower()) or
                       (k == "SWA_KV_CACHE" and v == "i8") or
@@ -3812,7 +3818,13 @@ def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
     result = _family_launch_result(tmp_path, config, model,
                                    "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + topology + keys, restart=True)
     assert result.returncode == 2, result.stderr
-    assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    if family == "qwen3_5" and keys.startswith("GQA_KV_CACHE"):
+        diagnostic = "needs native dense-Qwen integer KV writer and reader kernels"
+    elif family == "minimax_m3" and keys.startswith("GQA_KV_CACHE"):
+        diagnostic = "needs native MiniMax BF16 target KV writer and reader kernels"
+    else:
+        diagnostic = "needs K3/K4 integrated serving"
+    assert diagnostic in result.stderr and "nothing was stopped" in result.stderr
     assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
                    for line in result.stderr.splitlines())
 

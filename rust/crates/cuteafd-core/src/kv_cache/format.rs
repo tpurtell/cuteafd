@@ -95,10 +95,10 @@ pub enum KvFormatError {
     #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2) and \
         the GLM-family serving path for them, which this build does not serve; {family} stores fp8 until then")]
     NeedsK2Kernels { family: String, choice: String },
-    #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-C); this build keeps its qualified records")]
-    NeedsK3Serving { family: String, key: &'static str, choice: String },
-    #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 P3-D); this build keeps its qualified records")]
-    NeedsK3P3dServing { family: String, key: &'static str, choice: String },
+    #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 {phase}); this build keeps its qualified records")]
+    NeedsK3Serving { family: String, key: &'static str, choice: String, phase: &'static str },
+    #[error("{family} {key}={choice} needs native {missing} kernels (not included in K3 Pin Bump #2); this build keeps its qualified records")]
+    NeedsNativeKvKernels { family: String, key: &'static str, choice: String, missing: &'static str },
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -540,6 +540,7 @@ pub fn require_p3c_kv_serving(
             family: family.into(),
             key,
             choice,
+            phase: "P3-C",
         })
     };
     // Both selectable P3-C drafters have windowed rings; i4 is not a
@@ -618,8 +619,8 @@ pub fn require_p3d_kv_serving(
         return Ok(());
     }
     let reject = |key, choice: String| {
-        Err(KvFormatError::NeedsK3P3dServing {
-            family: family.into(), key, choice,
+        Err(KvFormatError::NeedsK3Serving {
+            family: family.into(), key, choice, phase: "P3-D",
         })
     };
     let draft = draft.map(str::parse::<KvPrecision>).transpose()?;
@@ -631,14 +632,27 @@ pub fn require_p3d_kv_serving(
             supported: if minimax { "bf16" } else { "fp8, bf16" },
         });
     }
-    if !K3_P3D_KV_SERVING {
-        if let Some(gqa) = set.gqa {
-            if matches!((gqa.k, gqa.v), (I8, I8) | (I8, I4) | (I4, I4))
-                || (minimax && gqa == GqaKvFormat::uniform(Bf16))
-            {
-                return reject("GQA_KV_CACHE", gqa.to_string());
-            }
+    if let Some(gqa) = set.gqa {
+        let integer = matches!((gqa.k, gqa.v), (I8, I8) | (I8, I4) | (I4, I4));
+        // These cases lack native writer/reader implementations even on the
+        // frozen K3 pin. Flipping the serving gate is not sufficient.
+        let missing = if dense && integer {
+            Some("dense-Qwen integer KV writer and reader")
+        } else if minimax && gqa == GqaKvFormat::uniform(Bf16) {
+            Some("MiniMax BF16 target KV writer and reader")
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            return Err(KvFormatError::NeedsNativeKvKernels {
+                family: family.into(), key: "GQA_KV_CACHE", choice: gqa.to_string(), missing,
+            });
         }
+        if integer && !K3_P3D_KV_SERVING {
+            return reject("GQA_KV_CACHE", gqa.to_string());
+        }
+    }
+    if !K3_P3D_KV_SERVING {
         if inkling && set.swa == Some(I8) {
             return reject("SWA_KV_CACHE", "i8".into());
         }

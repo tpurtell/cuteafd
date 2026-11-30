@@ -2360,12 +2360,16 @@ mod tests {
         for family in ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
             for value in ["i8", "i8:i4", "i4"] {
                 let error = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap_err();
-                assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+                let diagnostic = if family == "qwen3_5" {
+                    "needs native dense-Qwen integer KV writer and reader kernels"
+                } else {
+                    "needs K3/K4 integrated serving"
+                };
+                assert!(format!("{error:#}").contains(diagnostic));
             }
             assert!(resolved_kv(family, &[]).is_ok());
         }
         for (family, key, value) in [
-            ("minimax_m3", "GQA_KV_CACHE", "bf16"),
             ("minimax_m3", "DRAFT_KV_CACHE", "fp8"),
             ("qwen3_5", "DRAFT_KV_CACHE", "i4"),
             ("inkling2", "SWA_KV_CACHE", "i8"),
@@ -2374,6 +2378,8 @@ mod tests {
             let error = resolved_kv(family, &[(key, value)]).unwrap_err();
             assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
         }
+        let error = resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).unwrap_err();
+        assert!(format!("{error:#}").contains("needs native MiniMax BF16 target KV writer and reader kernels"));
         for family in ["minimax_m3", "inkling2", "inkling2_mini"] {
             let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
             assert!(format!("{error:#}").contains("windowed or mixed"));
@@ -2503,7 +2509,9 @@ mod tests {
             ("inkling2_mini", "GQA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("hy4_flash", "MLA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
-            let diagnostic = if matches!(family, "step5" | "muse_spark" | "qwen4" | "qwen3_5" | "inkling2" | "inkling2_mini") {
+            let diagnostic = if family == "qwen3_5" {
+                "needs native dense-Qwen integer KV writer and reader kernels"
+            } else if matches!(family, "step5" | "muse_spark" | "qwen4" | "inkling2" | "inkling2_mini") {
                 "needs K3/K4 integrated serving"
             } else {
                 "has no i8 layout"
@@ -2516,15 +2524,16 @@ mod tests {
         std::fs::write(dir.path().join("config.json"),
             serde_json::to_vec(&cuteafd_loader::plan::testing::qwen4_config(4)).unwrap()).unwrap();
         let config = dir.path().join("launch.config");
-        for (value, refused) in [("i8", true), ("bf16", false)] {
+        for (value, refused) in [("i8", true), ("i8:i4", true), ("i4", true), ("bf16", false), ("fp8", false)] {
             std::fs::write(&config, format!("GQA_KV_CACHE={value}\n")).unwrap();
             for settings_only in [true, false] {
                 let mut request = args(dir.path(), 0, false);
                 request.config = Some(config.clone());
                 request.layout = false;
                 request.resolve_settings_only = settings_only;
+                request.speculator = "off".into();
                 let result = run_plan(request).map_err(|error| format!("{error:#}"));
-                let kv_refusal = result.as_ref().err().is_some_and(|error| error.contains("GQA_KV_CACHE=i8"));
+                let kv_refusal = result.as_ref().err().is_some_and(|error| error.contains(&format!("GQA_KV_CACHE={value} needs K3/K4 integrated serving")));
                 assert_eq!(kv_refusal, refused, "GQA_KV_CACHE={value} settings_only={settings_only}: {result:?}");
             }
         }
