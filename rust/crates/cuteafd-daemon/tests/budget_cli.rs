@@ -1519,12 +1519,17 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
         std::fs::create_dir_all(&share).unwrap();
         for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
             for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
-                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json" {
+                // INPUTS.json records the published PROGRAMS.json's hash, so it never goes beside a changed one.
+                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json"
+                    && entry.file_name() != "INPUTS.json" {
                     std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
                 }
             }
         }
         std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
+        for folder in [&copy, &share] {
+            assert!(folder.join("INPUTS.json").symlink_metadata().is_err(), "the {label} copy has INPUTS.json");
+        }
         copy
     });
     let matrix: serde_json::Value = serde_json::from_str(
@@ -1562,7 +1567,11 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
                 let output = command.output().unwrap();
                 // The copies' own paths are the only expected difference.
                 let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
-                (output.status.code(), text(&output.stdout), text(&output.stderr))
+                let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+                // Two plans that both fail without it would match, so a plan that asks for it fails here.
+                assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
+                    "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
+                (output.status.code(), stdout, stderr)
             };
             let [before, after] = [0, 1].map(|index| run(&copies[index]));
             let same = before == after;
