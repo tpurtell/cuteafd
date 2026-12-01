@@ -36,7 +36,11 @@ checks the merge commit's parents are exactly (old dev, SHA). In --branch mode
 it attempts a best-effort GitHub PR (unless --no-pr; any gh failure/offline
 error logs a warning and never blocks landing), then atomically pushes
 HEAD:refs/heads/dev using --force-with-lease against the verified origin/dev
-base and re-verifies origin/dev == HEAD.
+base and re-verifies origin/dev == HEAD. If this run created the PR, it then
+prints one `landing-record-file: PATH` line for PeerSwarm's
+`merge set-status --landing-record PATH` (the PR then counts as already seen).
+The create request is sent once and never retried, and a missing record never
+changes the landing or its exit code.
 
 Finally it flips `current` on this host and every --host (a temporary link
 renamed over it, as ln -sfn + mv -T), reads every link back, and exits 0 only
@@ -49,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -72,6 +77,8 @@ BUILDS = cuteafd_paths.builds_root(REPO)
 STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
+CREATE_TIMEOUT = 30  # seconds for the one PR create request
+RECORD_TIME = '%Y-%m-%dT%H:%M:%SZ'
 FINGERPRINT = ('sparkinfer_revision', 'source_tree_sha256', 'engine_sources_sha256', 'selection_sources_sha256')
 
 # Executed with python3 on every host (locally too), reading arguments from argv
@@ -232,6 +239,7 @@ class Plan:
     targets: list = field(default_factory=list)
     branch: str | None = None
     resume_promotion: bool = False
+    landing_record: dict | None = None  # set only when this run created the PR
 
 
 def pr_view(number):
@@ -283,6 +291,97 @@ def fetch_branch(branch, cleanup_refs):
     if not SHA.fullmatch(head):
         raise Refused(f'branch {branch} did not resolve to a 40-hex commit SHA: {head!r}')
     return base, head
+
+
+def landing_record(plan_, reply, title, body):
+    """The record of a PR this run created, or None unless the reply matches what was sent.
+
+    PeerSwarm's `merge set-status --landing-record` reads it, so its poll can tell our own PR from
+    the operator's activity. The hashes cover the exact title and body sent."""
+    number = reply.get('number')
+    if type(number) is not int or number <= 0:
+        return None
+    url, created = reply.get('html_url'), reply.get('created_at')
+    if not isinstance(url, str) or url.lower() != f'https://github.com/{REPOSITORY}/pull/{number}'.lower():
+        return None
+    if reply['state'] != 'open' or reply['draft'] is not False:
+        return None
+    if reply['base']['repo']['full_name'].lower() != REPOSITORY.lower() or reply['base']['ref'] != BASE:
+        return None
+    if reply['head']['repo']['full_name'].lower() != REPOSITORY.lower() or reply['head']['ref'] != plan_.branch:
+        return None
+    if reply['head']['sha'] != plan_.head:
+        return None
+    if datetime.strptime(created, RECORD_TIME).strftime(RECORD_TIME) != created:
+        return None
+    # PeerSwarm accepts only these fields, in this order, as compact JSON.
+    return {'v': 1, 'repo': REPOSITORY, 'pr': number, 'head_sha': plan_.head, 'created_at': created,
+            'title_sha256': hashlib.sha256(title.encode()).hexdigest(),
+            'body_sha256': hashlib.sha256(body.encode()).hexdigest()}
+
+
+def write_landing_record(plan_):
+    """Write the record to a new private file and print its path. Never affects the landing."""
+    if plan_.landing_record is None:
+        return
+    path = None
+    try:
+        handle, path = tempfile.mkstemp(prefix='land-pr-record-', suffix='.json')  # new file, mode 0600
+        with os.fdopen(handle, 'w', encoding='ascii') as out:
+            json.dump(plan_.landing_record, out, separators=(',', ':'))
+        print(f'landing-record-file: {path}', flush=True)
+    except Exception as error:
+        try:
+            if path is not None:
+                os.unlink(path)
+        except OSError:
+            pass
+        try:
+            log(f'warning: no landing record ({type(error).__name__}); the PR stays new in Inbound')
+        except Exception:
+            pass
+
+
+def create_pr_once(plan_, title, body):
+    """Send one create request and return the PR's URL, or None. Never sends it again: after a
+    timeout or an unclear reply the PR may exist, so the landing just continues without a record.
+
+    These are the settings `gh pr create` sends for the same title, body, base and head."""
+    request = {'title': title, 'body': body, 'head': plan_.branch, 'base': BASE,
+               'draft': False, 'maintainer_can_modify': True}
+    unclear = 'the result is unclear, so a PR may exist; not retrying'
+    try:
+        result = subprocess.run(
+            ['gh', 'api', '--include', '--method', 'POST', f'repos/{REPOSITORY}/pulls', '--input', '-'],
+            input=json.dumps(request).encode(), capture_output=True, timeout=CREATE_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'warning: best-effort GitHub PR creation failed ({type(error).__name__}): {unclear}; '
+            'continuing with direct local push')
+        return None
+    # Never print the reply: it repeats the title and body.
+    head, _, payload = result.stdout.replace(b'\r\n', b'\n').partition(b'\n\n')
+    status = re.match(rb'HTTP/[0-9.]+ ([0-9]{3})\b', head)
+    code = status[1].decode() if status else 'no status'
+    if result.returncode or code != '201':
+        detail = 'GitHub refused it' if code.startswith('4') and code != '408' else unclear
+        log(f'warning: best-effort GitHub PR skipped (create request: HTTP {code}, exit {result.returncode}): '
+            f'{detail}; continuing with direct local push')
+        return None
+    # GitHub created the PR. A bad reply can only cost the record or the URL in the output.
+    url = None
+    try:
+        reply = json.loads(payload)
+        if isinstance(reply.get('html_url'), str) and re.fullmatch(r'https://[!-~]+', reply['html_url']):
+            url = reply['html_url']
+        plan_.landing_record = landing_record(plan_, reply, title, body)
+    except Exception:
+        plan_.landing_record = None
+    url = url or '(created)'
+    log(f'opened best-effort PR {url}')
+    if plan_.landing_record is None:
+        log('warning: no landing record (the reply did not match the request); the PR stays new in Inbound')
+    return url
 
 
 def ensure_best_effort_pr(plan_, title=None, body=None):
@@ -362,20 +461,7 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
         else:
             pr_body = body
 
-        created = subprocess.run(
-            ['gh', 'pr', 'create', '--repo', REPOSITORY, '--base', BASE, '--head', branch,
-             '--title', pr_title, '--body', pr_body],
-            capture_output=True, text=True, timeout=30,
-        )
-        if created.returncode:
-            detail = (created.stderr or created.stdout).strip()[-200:]
-            log(f'warning: best-effort GitHub PR skipped (gh pr create failed: {detail}); '
-                'continuing with direct local push')
-            return None
-        lines = [line.strip() for line in created.stdout.splitlines() if line.strip()]
-        url = lines[-1] if lines else '(created)'
-        log(f'opened best-effort PR {url}')
-        return url
+        return create_pr_once(plan_, pr_title, pr_body)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         log(f'warning: best-effort GitHub PR skipped ({error}); continuing with direct local push')
         return None
@@ -722,6 +808,8 @@ def land(args, hosts, fingerprints, view, merge_pr,
                     pr_url = create_pr(planned, title=getattr(args, 'pr_title', None),
                                        body=getattr(args, 'pr_body', None))
                 dev = push_dev(planned)
+                # dev is confirmed. Print this before promotion, whose failure must not lose it.
+                write_landing_record(planned)
         else:
             dev = merge(planned, merge_pr)
     except PostPushError as error:

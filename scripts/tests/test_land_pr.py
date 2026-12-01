@@ -275,6 +275,62 @@ def make_fake_gh(tmp_path, monkeypatch, body):
     return log_file
 
 
+def reply(world, **changes):
+    """GitHub's made-up reply to the create request. A change is keyed by its dotted path."""
+    value = {'number': 999, 'state': 'open', 'draft': False, 'created_at': '2026-12-01T03:00:00Z',
+             'html_url': 'https://github.com/tpurtell/cuteafd/pull/999', 'title': 'PRIVATE-REPLY-TEXT',
+             'base': {'ref': 'dev', 'repo': {'full_name': 'tpurtell/cuteafd'}},
+             'head': {'ref': 'work/agy/demo', 'sha': world.head, 'repo': {'full_name': 'tpurtell/cuteafd'}}}
+    for path, new in changes.items():
+        *parents, last = path.split('.')
+        target = value
+        for key in parents:
+            target = target[key]
+        if new is MISSING:
+            del target[last]
+        else:
+            target[last] = new
+    return value
+
+
+MISSING = object()
+
+
+def fake_create(tmp_path, monkeypatch, body, status='201 Created', exit_code=0, listed='[]', sleep=0):
+    """Fake gh: `pr list` prints `listed`; the create request is saved and gets this reply."""
+    raw = body if isinstance(body, str) else json.dumps(body)
+    (tmp_path / 'reply').write_text((f'HTTP/2.0 {status}\r\nX-Test: a\r\n\r\n' if status else '') + raw, newline='')
+    (tmp_path / 'listed').write_text(listed)
+    (tmp_path / 'sent').mkdir(exist_ok=True)
+    monkeypatch.setattr(land.tempfile, 'tempdir', str(tmp_path))
+    return make_fake_gh(tmp_path, monkeypatch, f'''
+if [ "$1 $2" = "pr list" ]; then cat "{tmp_path}/listed"; exit 0; fi
+if [ "$1" = "api" ]; then
+    cat > "{tmp_path}/sent/$$.json"
+    [ {sleep} = 0 ] || exec sleep {sleep}
+    cat "{tmp_path}/reply"
+    echo "PRIVATE-ERROR-TEXT" >&2
+    exit {exit_code}
+fi
+exit 1
+''')
+
+
+def sent(tmp_path):
+    return [json.loads(path.read_bytes()) for path in sorted((tmp_path / 'sent').iterdir())]
+
+
+def record_paths(out):
+    lines = [line for line in out.splitlines() if line.startswith('landing-record-file: ')]
+    return [Path(line.split(': ', 1)[1]) for line in lines]
+
+
+def landed(world, rc):
+    """Everything a landing does, whatever happened to the PR or its record."""
+    assert rc == 0 and git(world.origin, 'rev-parse', 'dev') == world.head
+    assert link(world.local) == link(world.remote) == world.head
+
+
 def branch_args(world, branch='work/agy/demo', **overrides):
     values = dict(
         pr=None, branch=branch, sha=world.head, match_head_commit=None,
@@ -303,17 +359,7 @@ def seed_local_branch(world, branch='work/agy/demo', commit_sha=None):
 def test_branch_mode_happy_path_creates_best_effort_pr_pushes_dev_and_flips_both_hosts(
         world, tmp_path, monkeypatch, capsys):
     seed_local_branch(world, 'work/agy/demo')
-    gh_log = make_fake_gh(tmp_path, monkeypatch, '''
-if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-    echo "[]"
-    exit 0
-fi
-if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
-    echo "https://github.com/tpurtell/cuteafd/pull/999"
-    exit 0
-fi
-exit 1
-''')
+    gh_log = fake_create(tmp_path, monkeypatch, reply(world))
     rc = run_branch(world, branch='work/agy/demo', pr_title='Demo landing', pr_body='Automated test body')
     out = capsys.readouterr()
     assert rc == 0, out.err
@@ -326,7 +372,10 @@ exit 1
         assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
     calls = gh_log.read_text()
     assert 'pr list --repo tpurtell/cuteafd --head work/agy/demo --base dev --state open' in calls
-    assert 'pr create --repo tpurtell/cuteafd --base dev --head work/agy/demo --title Demo landing --body Automated test body' in calls
+    assert calls.count('api --include --method POST repos/tpurtell/cuteafd/pulls --input -\n') == 1
+    assert 'Demo landing' not in calls and 'Automated test body' not in calls
+    assert sent(tmp_path) == [{'title': 'Demo landing', 'body': 'Automated test body', 'head': 'work/agy/demo',
+                               'base': 'dev', 'draft': False, 'maintainer_can_modify': True}]
 
 
 def test_branch_mode_remote_only_branch_reuses_open_pr_and_cleans_temp_ref(world, tmp_path, monkeypatch, capsys):
@@ -344,7 +393,8 @@ exit 1
     assert rc == 0, out.err
     assert git(world.origin, 'rev-parse', 'dev') == world.head
     assert 'https://github.com/tpurtell/cuteafd/pull/42' in out.out
-    assert 'pr create' not in gh_log.read_text()
+    assert 'POST' not in gh_log.read_text()
+    assert 'landing-record-file' not in out.out  # a reused PR gets no record
     for builds in (world.local, world.remote):
         assert link(builds) == world.head
     temp_refs = git(world.clone, 'for-each-ref', 'refs/land-pr-branch/')
@@ -598,3 +648,182 @@ def test_parse_args_validates_pr_and_branch_modes():
     ):
         with pytest.raises(SystemExit):
             land.parse_args(bad_argv)
+
+
+@pytest.mark.parametrize('body', [
+    'Line one\nLine two\n', 'Line one \r\nLine two\r\n\r\n', '  spaces  ', 'caf\u00e9 "quotes" $(x) `y` \\', '', None,
+])
+def test_record_matches_exactly_what_was_sent(world, tmp_path, monkeypatch, capsys, body):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+    landed(world, run_branch(world, pr_title=' Example landing ', pr_body=body))
+    out = capsys.readouterr()
+    [request] = sent(tmp_path)
+    [path] = record_paths(out.out)
+    assert path.parent == tmp_path and path.stat().st_mode & 0o777 == 0o600
+    assert request['title'] == ' Example landing '
+    if body is None:
+        assert request['body'].endswith('\n') and world.head in request['body']
+    else:
+        assert request['body'] == body
+    expected = {'v': 1, 'repo': 'tpurtell/cuteafd', 'pr': 999, 'head_sha': world.head,
+                'created_at': '2026-12-01T03:00:00Z',
+                'title_sha256': hashlib.sha256(request['title'].encode()).hexdigest(),
+                'body_sha256': hashlib.sha256(request['body'].encode()).hexdigest()}
+    # The exact bytes PeerSwarm's strict parser accepts (it also has this order in its own test).
+    assert path.read_text() == json.dumps(expected, separators=(',', ':'))
+    assert path.stat().st_size <= 1024
+    assert out.out.index('landing-record-file: ') < out.out.index('landed branch')
+    assert 'PRIVATE' not in out.out + out.err
+
+
+def test_record_example_matches_peerswarm(world):
+    plan = land.Plan(None, '0123456789abcdef0123456789abcdef01234567', 'b' * 40, branch='work/agy/demo')
+    made = land.landing_record(plan, reply(world, **{'head.sha': plan.head}), 'Example landing', 'Line one\nLine two\n')
+    assert made['title_sha256'] == '9e16c7a3f7e01f34c151d25a81668569b7418d785118c2d174e1437a3421812d'
+    assert made['body_sha256'] == 'ac98c501f944c7948e6d3b004c195429c1c560027d9f96284ec2d6028d72381b'
+
+
+@pytest.mark.parametrize('path,value', [
+    ('number', MISSING), ('number', '999'), ('number', True), ('number', 0), ('number', 998),
+    ('html_url', MISSING), ('html_url', 'https://github.com/tpurtell/other/pull/999'),
+    ('html_url', 'https://github.com/tpurtell/cuteafd/pull/999/files'),
+    ('state', MISSING), ('state', 'closed'), ('draft', MISSING), ('draft', True),
+    ('base.ref', MISSING), ('base.ref', 'main'),
+    ('base.repo.full_name', MISSING), ('base.repo.full_name', 'tpurtell/other'), ('base.repo', None),
+    ('head.ref', MISSING), ('head.ref', 'work/agy/other'),
+    ('head.sha', MISSING), ('head.sha', 'c' * 40),
+    ('head.repo.full_name', 'someone/cuteafd'), ('head.repo', None),
+    ('created_at', MISSING), ('created_at', None), ('created_at', 'soon'),
+    ('created_at', '2026-12-01T03:00:00.000Z'), ('created_at', '2026-12-1T03:00:00Z'),
+])
+def test_bad_reply_field_gets_no_record_but_the_same_landing(world, tmp_path, monkeypatch, capsys, path, value):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world, **{path: value}))
+    landed(world, run_branch(world, pr_title='t', pr_body='b'))
+    out = capsys.readouterr()
+    assert record_paths(out.out) == [], f'BAD REPLY MADE A RECORD: {path}={value!r}'
+    assert 'no landing record' in out.err and len(sent(tmp_path)) == 1
+    url = reply(world, **{path: value}).get('html_url', '(created)')
+    assert f'landed branch work/agy/demo ({url}): dev {world.head}' in out.out
+    assert 'PRIVATE' not in out.out + out.err
+
+
+@pytest.mark.parametrize('body', ['', 'not json', '[]', 'null', '{}', '\udcff'.encode('utf-8', 'surrogatepass').decode('latin-1')])
+def test_created_pr_with_an_unreadable_reply_lands_without_a_record(world, tmp_path, monkeypatch, capsys, body):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, body)
+    landed(world, run_branch(world))
+    out = capsys.readouterr()
+    assert record_paths(out.out) == [] and 'no landing record' in out.err
+    assert f'landed branch work/agy/demo ((created)): dev {world.head}' in out.out
+    assert len(sent(tmp_path)) == 1
+
+
+@pytest.mark.parametrize('status,exit_code,message', [
+    ('422 Unprocessable Entity', 1, 'GitHub refused it'),
+    ('403 Forbidden', 1, 'GitHub refused it'),
+    ('408 Request Timeout', 1, 'a PR may exist; not retrying'),
+    ('500 Internal Server Error', 1, 'a PR may exist; not retrying'),
+    ('502 Bad Gateway', 1, 'a PR may exist; not retrying'),
+    ('201 Created', 1, 'a PR may exist; not retrying'),
+    ('200 OK', 0, 'a PR may exist; not retrying'),
+    ('202 Accepted', 0, 'a PR may exist; not retrying'),
+    ('', 0, 'a PR may exist; not retrying'),
+    ('', 1, 'a PR may exist; not retrying'),
+])
+def test_unclear_or_refused_create_is_sent_once_and_lands(
+        world, tmp_path, monkeypatch, capsys, status, exit_code, message):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world), status=status, exit_code=exit_code)
+    landed(world, run_branch(world))
+    out = capsys.readouterr()
+    assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
+    assert record_paths(out.out) == [], 'BAD REPLY MADE A RECORD'
+    assert message in out.err and 'continuing with direct local push' in out.err
+    assert f'landed branch work/agy/demo: dev {world.head}' in out.out
+    assert 'PRIVATE' not in out.out + out.err
+
+
+def test_create_timeout_is_sent_once_and_lands(world, tmp_path, monkeypatch, capsys):
+    assert land.CREATE_TIMEOUT == 30
+    monkeypatch.setattr(land, 'CREATE_TIMEOUT', 2)
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world), sleep=20)
+    landed(world, run_branch(world, pr_title='PRIVATE-TITLE', pr_body='PRIVATE-BODY'))
+    out = capsys.readouterr()
+    assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
+    assert record_paths(out.out) == [] and 'TimeoutExpired' in out.err and 'not retrying' in out.err
+    assert 'PRIVATE' not in out.out + out.err
+
+
+def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, monkeypatch, capsys):
+    """The first run may have made a PR, then stopped before dev moved. The next run reuses it."""
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world), status='502 Bad Gateway', exit_code=1)
+
+    def refused(plan_):
+        raise land.Refused('made-up push refusal')
+
+    stopped = land.run(branch_args(world), world.hosts, fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT},
+                       push_dev=refused)
+    assert stopped == 2 and len(sent(tmp_path)) == 1
+    (tmp_path / 'listed').write_text('[{"number": 999, "url": "https://github.com/tpurtell/cuteafd/pull/999"}]')
+    landed(world, run_branch(world))
+    out = capsys.readouterr()
+    assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
+    assert 'reusing existing open PR' in out.err and record_paths(out.out) == []
+    # Once dev has the commit, another run stops before any PR step, and a resume skips that step.
+    assert run_branch(world) == 2
+    assert run_branch(world, resume_promotion=True) == 0
+    assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
+    assert record_paths(capsys.readouterr().out) == []
+
+
+@pytest.mark.parametrize('failure', ['mkstemp', 'write', 'print'])
+def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, monkeypatch, capsys, failure):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+
+    def broken(*args, **kwargs):
+        raise OSError('made-up failure')
+
+    if failure == 'mkstemp':
+        monkeypatch.setattr(land.tempfile, 'mkstemp', broken)
+    elif failure == 'write':
+        monkeypatch.setattr(land.json, 'dump', broken)
+    else:
+        real = print
+        monkeypatch.setattr(land, 'print', lambda *a, **k: broken() if str(a[0]).startswith('landing-record-file')
+                            else real(*a, **k), raising=False)
+    landed(world, run_branch(world))
+    out = capsys.readouterr()
+    assert record_paths(out.out) == [] and 'no landing record (OSError)' in out.err
+    assert not list(tmp_path.glob('land-pr-record-*'))
+    assert f'landed branch work/agy/demo (https://github.com/tpurtell/cuteafd/pull/999): dev {world.head}' in out.out
+
+
+def test_promotion_failure_keeps_the_record_and_todays_exit_code(world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+
+    def failed(hosts, targets):
+        raise land.Refused('made-up promotion failure')
+
+    monkeypatch.setattr(land, 'promote', failed)
+    assert run_branch(world) == 3
+    out = capsys.readouterr()
+    assert len(record_paths(out.out)) == 1 and 'promotion FAILED' in out.err
+
+
+def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+
+    def unclear(plan_):
+        raise land.PostPushError('made-up unclear push')
+
+    rc = land.run(branch_args(world), world.hosts,
+                  fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT}, push_dev=unclear)
+    assert rc == 1 and record_paths(capsys.readouterr().out) == []
+    assert not list(tmp_path.glob('land-pr-record-*'))
