@@ -1124,16 +1124,19 @@ with per-rank packed arenas, local rings and exact local prefix marks. FC and
 norms are replicated; only the head GPU owns Markov/confidence and borrows the
 target vocabulary head. The shared GQA TP2 reduction uses drafter-private
 exchange flags, never target exchange slots. Unset/`auto` `SPECULATOR` selects DSpark
-for `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC`, `CORE_VIEW=original|k6-compact`,
-on one or two coordinators with target FP8 KV. The independent defaults are
+for K3.1 targets, whatever the core view, GPU count or KV format. Other Kimi
+targets default to `off` and refuse `dspark`. Planning checks the drafter's
+`config.json` against the target's metadata: architecture, hidden and vocabulary
+sizes, the target layers it reads, and mask token. Speculators-format drafters
+must also name the same model (ignoring organization). Native-format drafters
+must match its layer count and BOS, EOS and PAD IDs. A missing drafter or
+mismatch refuses the launch; it never falls back to `off`. Revisions, digests,
+core views and Spark counts aren't compared. This default doesn't mean every
+setup works: view, KV, placement and memory checks still apply.
+The independent defaults are
 `SPECULATOR_FP8=auto` (FP8 projection weights) and `DRAFT_KV_CACHE=fp8`;
 explicit `SPECULATOR=off`, weight precision or draft KV overrides win.
-The max example uses this automatic selection, not an off pin. Qualification
-uses the measured config and MC-manifest SHA-256 digests plus selected view and physical TP,
-never a repository/path string or Spark count; identical local/renamed copies qualify.
-The Inferact drafter config digest is checked independently;
-normal memory admission still decides fit. K8/whole-core FP8 target views,
-other checkpoints and target BF16 KV remain default-off.
+The max example uses this automatic selection, not an off pin.
 Cold and full-prompt warm strict sets passed 10/10 on the qualified TP2 views;
 TP1 K6 is separately gated. FP8 weights save 1.227 GB net per coordinator versus
 BF16 after scratch, independently of draft KV. Closed-batch C16 has a substantial
@@ -1367,11 +1370,17 @@ Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ | ✓ (default) | ✓ | ✓ |
-| `dflash2` | ✗ | ✗ | ✓ (default) | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ |
-| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only) | ✓ | ✗ | ✗ | ✓ (default unless hidden is 5120) | ✓ (content-paired K3.1 default in every view/layout; otherwise opt-in) | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ (default) |
-| `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ (local EXL3/NVFP4 default, depth 3) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✗ |
+| `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ (default unless the target is K3.1) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (default with a bundled or configured drafter) | ✗ | ✗ | ✓ | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ |
+| `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) |
+| `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ |
+
+Defaults that use the checkpoint's own drafter become `off` when it has none:
+V4, Qwen4, Hy4 and Hy4-flash (DFly2 needs `dfly_num_hidden_layers` set to 5).
+MiMo also uses `off` when no drafter is bundled or configured. If an external
+default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
+dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini.
 
 Drafter tensor parallelism (`TP2_DFLASH`) on active two-RTX DFlash2 / Hy4 / Hy4-flash DFly2 layouts:
 

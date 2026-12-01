@@ -40,13 +40,17 @@ K3 DFlash2 hidden-state compatibility remains independently unqualified.
 Inferact block dSpark integration is tracked in #2261: native BF16 weights,
 checkpoint-derived 2,048-token GQA window, rank-512 Markov confidence, shared
 policy/executor and target embedding/head. Unset/`auto` `SPECULATOR` selects DSpark
-for K3.1 targets with a content-paired native drafter, across supported MC views,
-KV formats and layouts, subject to structural and memory admission. `SPECULATOR_FP8=auto` selects FP8 projection weights and
+for K3.1 targets, whatever the core view, GPU count or KV format. Other Kimi
+targets default to `off` and refuse `dspark`. This default doesn't mean every setup works: view,
+KV, placement and memory checks still apply. `SPECULATOR_FP8=auto` selects FP8 projection weights and
 `DRAFT_KV_CACHE=fp8` stores the independent drafter rings. Explicit
 `SPECULATOR=off` wins; weight and ring precision overrides remain independent.
-Drafter pairing checks its declared verifier architecture and geometry against
-the target metadata, not frozen measured snapshot SHA-256 digests, repository
-names, paths, view names or Spark counts. Unsupported whole-core FP8 target roles
+Planning checks the drafter's architecture, hidden and vocabulary sizes, the target
+layers it reads, and mask token against the target's metadata. Speculators-format drafters must also
+name the same model (ignoring organization). Native-format drafters must match its
+layer count and BOS, EOS and PAD IDs. A missing drafter or mismatch refuses the
+launch; it never falls back to `off`. Revisions, digests, core views and Spark
+counts aren't compared. Unsupported whole-core FP8 target roles
 still refuse before loading with the missing kernel/tensor contract. Cold and
 full-prompt warm strict sets passed 10/10 on both TP2 core views; TP1 K6 has its
 own gate. FP8 weights save 1.227 GB net per GPU after scratch. Sustained C8/C16
