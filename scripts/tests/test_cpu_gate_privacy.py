@@ -597,12 +597,10 @@ def test_a_changed_or_mismatched_build_folder_stops_the_gate(tmp_path, monkeypat
     monkeypatch.setattr(gate, 'assert_build_filesystem', lambda path: None)
     builds = gate.build_folder(link / 't')
     assert builds == tmp_path / 'one' and gate.build_folder(link / 't', {'CUTEAFD_BUILD_ROOT': str(builds)}) == builds
-    command = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'], gate.checked_identity())
+    identity = privacy.folder_identity(builds)  # what build_folder() recorded: checked at the end
+    command = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'], identity)
     env = {'CUTEAFD_BUILD_ROOT': str(builds), 'PATH': os.environ['PATH']}
     assert subprocess.run(command, env=env).returncode == 0
-    # Without the identity that passed the check, Cargo never starts.
-    unchecked = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'])
-    assert subprocess.run(unchecked, env=env, capture_output=True).returncode == privacy.CHANGED_FOLDER_EXIT
 
     def refused(reason, *args):
         with pytest.raises(SystemExit, match=reason) as error:
@@ -619,6 +617,13 @@ def test_a_changed_or_mismatched_build_folder_stops_the_gate(tmp_path, monkeypat
     (tmp_path / 'one').mkdir()
     done = subprocess.run(command, env=env, capture_output=True)
     assert done.returncode == privacy.CHANGED_FOLDER_EXIT and str(tmp_path).encode() not in done.stderr
+    # Without the identity that passed the check, Cargo never starts, in an unchanged folder either.
+    assert gate.checked_identity() == identity
+    env['CUTEAFD_BUILD_ROOT'] = str(tmp_path / 'two')
+    unchecked = privacy.keep_only(sys.executable, env, ['true'])
+    assert subprocess.run(unchecked, env=env, capture_output=True).returncode == privacy.CHANGED_FOLDER_EXIT
+    assert subprocess.run(privacy.keep_only(sys.executable, env, ['true'], privacy.folder_identity(tmp_path / 'two')),
+                          env=env).returncode == 0
 
 
 def test_folder_settings_accept_only_tilde_home_and_unused_names(tmp_path):
@@ -1333,9 +1338,9 @@ def test_a_custom_peerswarm_never_falls_back_to_the_checkouts_scheduler(tmp_path
         _write(sandbox.root / 'bin/peerswarm-custom', FAKE_PEERSWARM.replace('LIMIT', 'None'), 0o755)
         if changes:  # the old check: a name found on PATH is enough
             library = sandbox.repo / 'scripts/lib/gate_privacy.py'
-            text = library.read_text()
-            assert text.count("'PEERSWARM_BIN': (GATE, _program,") == 1
-            library.write_text(text.replace("'PEERSWARM_BIN': (GATE, _program,", "'PEERSWARM_BIN': (GATE, _executable,"))
+            text = library.read_text().replace("'PEERSWARM_BIN': (GATE, _program,", "'PEERSWARM_BIN': (GATE, _executable,")
+            assert text.count("'PEERSWARM_BIN': (GATE, _executable,") == 1
+            library.write_text(text)
         env = sandbox.settings({})
         env.update(PEERSWARM_BIN='peerswarm-custom', PATH=os.pathsep.join((str(sandbox.root / 'bin'), env['PATH'])))
         done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
@@ -1603,3 +1608,43 @@ def test_subtest_counts_are_never_test_counts_and_unknown_words_fail(tmp_path, m
     assert result.get('subtests', {}) == {word.split()[1]: count for word, count in by_word.items() if word.startswith('subtests')}
     _, text = gate.publish(dict(task='t', verdict=status, status=status, head='a' * 40, dirty=False, suites=[result]), tmp_path)
     assert not found_in({'md': text.encode(), 'json': (tmp_path / 'cpu-gate.json').read_bytes()})
+
+
+# ---- Launch scripts started by Rust tests (settings only; this is not a launcher sandbox) ----
+LIVE_ROOT_SETTINGS = ('CUTEAFD_BUILD_ROOT', 'CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES', 'PEERSWARM_ROOT',
+                      'PEERSWARM_STATE_DIR', 'PEERSWARM_BIN')
+PROCESS_HELPERS = 'rust/crates/cuteafd-loader/src/plan/testing/process.rs'
+
+
+def test_a_process_started_by_a_rust_test_inherits_no_live_root(tmp_path):
+    """The real helper file, built alone. Its own test holds all six made-up settings, starts `sh` through the
+    helpers, and checks that process, a process it starts, and a marker file in each outside folder."""
+    sandbox = Sandbox(tmp_path, rust=True)
+    shutil.copy2(ROOT / PROCESS_HELPERS, sandbox.repo / 'rust/probe/src/process.rs')
+    _write(sandbox.repo / 'rust/probe/src/lib.rs', 'pub mod process;\n')
+    sandbox.run('--cargo', 'live_root', extra={})
+    reached = [name for name in LIVE_ROOT_SETTINGS
+               if found_in(sandbox.raw, (f'inherited {name}', f'the outside folder of {name} changed'))]
+    assert not reached, f'a started process was given: {reached}'
+    assert not found_in(sandbox.raw, ('is not the private folder', 'is not 0700', 'so this proves nothing'))
+    suite = sandbox.record['suites'][0]
+    assert (sandbox.code, suite['passed'], suite['failed'], suite['ignored']) == (0, 1, 0, 1)
+
+
+def test_rust_tests_start_launchers_only_through_the_helpers():
+    names = (ROOT / PROCESS_HELPERS).read_text().split('LIVE_ROOT_SETTINGS: [&str; 6] = [', 1)[1].split('];', 1)[0]
+    assert tuple(name.strip().strip('"') for name in names.replace('\n', ' ').split(',')) == LIVE_ROOT_SETTINGS
+    budget = (ROOT / 'rust/crates/cuteafd-daemon/tests/budget_cli.rs').read_text()
+    topology = (ROOT / 'rust/crates/cuteafd-daemon/src/shared/spark_topology.rs').read_text()
+    testing = (ROOT / 'rust/crates/cuteafd-loader/src/plan/testing.rs').read_text()
+    # Every process of these tests starts through test_process(); every one that imports the launch helper
+    # also gets a private HOME and TMPDIR.
+    for name, source in (('budget_cli.rs', budget), ('spark_topology.rs', topology), ('testing.rs', testing)):
+        assert 'Command::new' not in source, f'{name} starts a process outside the helpers'
+    assert 'let mut command = process::test_process(binary);' in testing.split('pub fn plan_command', 1)[1].split('}', 1)[0]
+    assert 'SimulatedHost::raptor().launcher_command(binary, private.path())' in budget
+    assert 'process::launcher_process(binary, private)' in testing.split('pub fn launcher_command', 1)[1].split('}', 1)[0]
+    for name, source in (('budget_cli.rs', budget), ('spark_topology.rs', topology)):
+        starts = source.count("sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))")
+        private = source.count('launcher_command(interpreter, &private)') + source.count('launcher_process(&python, private.path())')
+        assert starts == private and starts, f'{name}: {starts} launcher starts, {private} with a private HOME and TMPDIR'
