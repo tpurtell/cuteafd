@@ -349,6 +349,41 @@ def test_exlr8_prefill_activations_reject_invalid_launch_config(tmp_path, keys, 
     assert not any("docker run" in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
 
 
+def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run the checkout's run-family.sh with options that it refuses. Before it reads them, it removes stale
+    container markers from its HOME, and checks their containers with docker or ssh. So this has its own
+    HOME with no markers, and its PATH has only fake docker and ssh and the tools it needs. It must not
+    use either fake or change any file."""
+    own, outside, tools, calls = (tmp_path / name for name in ("own-home", "outside-home", "own-tools", "docker-or-ssh-calls"))
+    for folder in (own, outside, tools):
+        folder.mkdir()
+    (own / "kept").write_text("in its own HOME")
+    # With this HOME, the launcher would remove this marker. Its container is made up, and it has no remote host.
+    marker = outside / ".cache/cuteafd/instances/made-up/unconfirmed-containers.json"
+    assert marker.resolve().is_relative_to(tmp_path.resolve()), "refusing to run: this marker isn't in the test's own folder"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps([{"host": "raptor", "container": "made-up-container"}]))
+    for name in ("cat", "dirname", "python3", "readlink", "rm", "timeout"):
+        (tools / name).symlink_to(shutil.which(name))
+    for name in ("docker", "ssh"):
+        # It records the call and prints nothing, so the container would look like it's gone.
+        (tools / name).write_text(f'#!{shutil.which("bash")}\necho "{name} $*" >> {shlex.quote(str(calls))}\n')
+        (tools / name).chmod(0o755)
+    env = {"HOME": str(own), "HF_HOME": str(hf), "LANG": "C.UTF-8", "PATH": str(tools)}
+    for name in ("docker", "ssh"):
+        assert shutil.which(name, path=env["PATH"]) == str(tools / name), f"this could use the real {name}"
+    scripts = [ROOT / "scripts" / name for name in ("launch/run-family.sh", "lib/release-common.sh", "lib/peerswarm.sh", "lib/cdi-gpus.sh")]
+    full_path = re.compile(r"(?<![\w.~])/(?:[\w.-]+/)*(?:docker|ssh)(?![\w./-])")
+    for script in scripts:
+        assert not full_path.search(script.read_text()), f"{script.name} doesn't find docker or ssh through PATH"
+    before = _files(own), _files(outside)
+    result = subprocess.run([shutil.which("bash"), str(scripts[0]), *args], env=env, capture_output=True, text=True, timeout=60)
+    assert _files(outside) == before[1], "the launcher changed a HOME that isn't its own"
+    assert _files(own) == before[0], "the launcher changed its own HOME"
+    assert not calls.exists(), "the launcher used docker or ssh"
+    return result
+
+
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
@@ -362,9 +397,8 @@ def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"run-family --config {repo / 'glmf.config'} --family glm5_flash --restart --all\n"
     # run-family.sh owns the option rules (--all needs --restart).
-    real = subprocess.run(["bash", str(ROOT / "scripts/launch/run-family.sh"), "--config", str(repo / "glmf.config"), "--all"],
-                          capture_output=True, text=True, env={**os.environ, "HF_HOME": str(hf)})
-    assert real.returncode != 0 and "--all requires --restart" in real.stderr
+    real = _refused_by_the_real_launcher(tmp_path, hf, "--config", str(repo / "glmf.config"), "--all")
+    assert real.returncode == 2 and real.stderr == "cuteafd release: --all requires --restart\n"
     # The former DeepSeek V4.1 options are configuration keys now, for every family.
     result = _run(repo, hf, "--config", str(repo / "glmf.config"), "--concurrency", "4")
     assert result.returncode != 0 and "use --set CONCURRENCY=VALUE" in result.stderr
