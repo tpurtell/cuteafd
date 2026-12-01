@@ -80,6 +80,13 @@ real for Rust tests). They can also read /proc for the processes above the gate 
 for a running lock command, which holds the lease settings. The gate limits what
 tests inherit and what it shares.
 
+Script tests also need ldconfig, node, cmake, bwrap, cc, c++, nm, tmux, curl, jq and
+findmnt on PATH, and a peerswarm that the gate can find and whose --version works.
+The gate stops with missing-tool or unusable-tool before any test, because tests
+are skipped without some of them. /usr/bin, /bin, /usr/sbin and /sbin are added
+after the caller's folders. Script tests get a private folder that holds only a link
+to that peerswarm, and no PEERSWARM_* setting.
+
 What each listed setting accepts. An unset setting uses its default, and an empty
 one keeps its usual meaning. A bad value stops the gate with exit 78 and
 `invalid-setting: NAME (value withheld)`. A plain path is absolute, has no `..`,
@@ -262,6 +269,9 @@ SLOW_TESTS = (('cuteafd-hostcache', 'stability_hc_5::soak_has_no_leak_and_balanc
               ('cuteafd-loader', 'mounted_mimo_audio_inventory_is_independently_admitted'))
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 TOOLCHAIN = ('cargo', 'rustc')
+# Script tests need these, besides a checked peerswarm (script_tools). Without one, they
+# fail while pytest collects (ldconfig) or are skipped (node, cmake, bwrap, cc, c++, nm).
+SCRIPT_TOOLS = ('ldconfig', 'node', 'cmake', 'bwrap', 'cc', 'c++', 'nm', 'tmux', 'curl', 'jq', 'findmnt')
 HOMEBREW_BIN = Path('/home/linuxbrew/.linuxbrew/bin')
 RUSTUP_HOME = Path('/opt/rustup')
 CARGO_RESULT = re.compile(r'^test result: (?:ok|FAILED)\. (\d{1,6}) passed; (\d{1,6}) failed; (\d{1,6}) ignored', re.M)
@@ -1270,6 +1280,27 @@ def benches(source, root, args, env):
     return result
 
 
+def script_tools(path):
+    """The gate's own peerswarm binary, checked. Stops when a tool the script tests need is missing.
+
+    A missing tool must stop the gate, never turn into failed or skipped tests."""
+    missing = [tool for tool in SCRIPT_TOOLS if not shutil.which(tool, path=path)]
+    try:
+        binary = Path(HWLOCK.peerswarm_bin()).resolve()
+    except FileNotFoundError:
+        missing.append('peerswarm')
+    if missing:
+        raise SystemExit(f'cpu-gate: missing-tool: {", ".join(missing)} (script tests need it; stopped before any test)')
+    try:  # needs no workspace, so it opens no state
+        result = subprocess.run([str(binary), '--version'], env=child_env(), capture_output=True, timeout=10)
+        usable = result.returncode == 0 and result.stdout.startswith(b'peerswarm')
+    except (OSError, subprocess.SubprocessError):
+        usable = False
+    if not usable:
+        raise SystemExit('cpu-gate: unusable-tool: peerswarm --version failed (output withheld; stopped before any test)')
+    return binary
+
+
 def pytest_ids(source, root, args, env, python, lines):
     """(full ids, cases, whether every id is certain) for pytest's `FAILED`/`ERROR` lines.
 
@@ -1307,6 +1338,14 @@ def scripts(source, root, args, env):
     env = {name: value for name, value in env.items() if name not in extra}
     scrubbed_env = listed([*scrubbed_env, *scrubbed_lease, *extra])
     python = python_for(source)
+    # Tests of the real scheduler find peerswarm on PATH: conftest.py removes PEERSWARM_ROOT,
+    # and a new worktree has no build. They get only this binary, in its own folder, with
+    # no PEERSWARM_* setting. conftest.py gives them a private state folder.
+    tools = root / 'tmp' / f'gate-bin-{RUN_ID}'
+    tools.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not (tools / 'peerswarm').is_symlink():
+        (tools / 'peerswarm').symlink_to(script_tools(env.get('PATH', '')))
+    env['PATH'] = os.pathsep.join([str(tools), env['PATH']]) if env.get('PATH') else str(tools)
     # Launch helpers that look for a Python try this one first.
     env['CUTEAFD_TEST_PYTHON'] = str(python)
     test_log = private_logs(root) / 'pytest.log'
@@ -1569,6 +1608,8 @@ def main():
     args.cargo_jobs, args.pytest_jobs = suite_jobs(args.jobs, concurrent, cap)
     if (args.cargo_jobs, args.pytest_jobs) != suite_jobs(args.jobs, concurrent, args.jobs):
         log(f'--jobs {args.jobs}: each suite capped at {cap} workers on this host (CUTEAFD_TEST_THREAD_CAP overrides)')
+    if args.scripts:
+        script_tools(child_env()['PATH'])
     root = BUILDS / args.task
     assert_build_filesystem(BUILDS.resolve())  # before creating anything in it
     root.mkdir(parents=True, exist_ok=True)
