@@ -3120,6 +3120,8 @@ mod tests {
             (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i8\n", true),
             (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i4:i8\n", true),
             (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=fp8\n", false),
+            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=fp8\n", true),
+            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=bf16\n", true),
             (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", true),
             (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n", false),
         ] {
@@ -3837,7 +3839,7 @@ mod tests {
     }
 
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
-    /// record in --config.
+    /// record in --config. ML4's drafter has its own refusal (`MlaKvLayout::ml4_draft`).
     fn settings_only_kv_check(dir: &std::path::Path, config: serde_json::Value, launch: &str, refused: bool) {
         std::fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         let path = dir.join("kv-check.config");
@@ -3850,7 +3852,9 @@ mod tests {
         let result = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"));
         if refused {
             let error = result.unwrap_err();
-            assert!(error.contains("needs the K2 kernels"), "{launch:?}: {error}");
+            let drafter = config["model_type"] == "mistral_large4" && launch.starts_with("MLA_KV_CACHE=fp8\n");
+            let expected = if drafter { "isn't available yet" } else { "needs the K2 kernels" };
+            assert!(error.contains(expected), "{launch:?}: {error}");
         } else {
             result.unwrap_or_else(|error| panic!("{launch:?}: {error}"));
         }

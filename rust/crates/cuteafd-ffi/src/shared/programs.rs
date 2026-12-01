@@ -1887,8 +1887,12 @@ void mock_sms(int count) {{ sms = count; }}
                 }
                 assert!(refused(&wrong, "glm5_flash", record).contains(&export));
             }
-            for family in ["glm5", "mistral_large4", "deepseek_v4", "kimi_k3"] {
+            for family in ["deepseek_v4", "kimi_k3"] {
                 assert!(refused(&entries, family, record).contains(family));
+            }
+            // GLM 5.3 and ML4 can select other records, but never GLM Flash's programs.
+            for (family, reader) in [("glm5", "glm_sparse_mla_decode_m64"), ("mistral_large4", "ml4_sparse_mla_decode_m64")] {
+                assert!(refused(&entries, family, record).contains(&record_export(reader, record)), "{family} {record}");
             }
         }
         // A record other than FP8 needs an attached manifest, even when the selection and the raw manifest
