@@ -3228,7 +3228,7 @@ def test_fixed_mla_cache_accepts_its_format_spelled_out(tmp_path, family, value)
     model = {"glm5": "zai-org/GLM-5.3"}.get(family, "test/model")
     result = _family_launch_result(tmp_path, _kv_kind_config(family), model, f"SPECULATOR=off\nMLA_KV_CACHE={value}\n")
     assert result.returncode == 0, result.stderr
-    # fp8 spelled out reaches the plan canonically; the fp8-only serve engine takes no MLA flag.
+    # fp8 spelled out reaches the plan canonically; an fp8 serve takes no MLA flag.
     plan = shlex.split(next(line for line in result.stderr.splitlines()
                             if "cuteafd plan " in line and "--resolve-settings-only" not in line))
     assert plan[plan.index("--mla-kv-cache") + 1] == "fp8"
