@@ -1263,25 +1263,66 @@ release_hf_home() {
   printf '%s\n' "${HF_HOME:-$HOME/.cache/huggingface}"
 }
 
+# Make a helper's error text safe to show: no tokens, URLs, proxy or Hub hosts, or
+# values of the environment variables that carry them, and no terminal controls.
+# Pure Bash, sed and tr, because the failure may be Python itself.
+release_redact_error() {
+  local text name value netloc
+  text="$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E \
+    -e 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"'\''<>]+#<url>#g' \
+    -e 's#((proxy-)?authorization["'\'']?[[:space:]]*[:=]).*#\1 <redacted>#Ig' \
+    -e 's#(bearer)[[:space:]]+[^[:space:]"'\'']+#\1 <token>#Ig' \
+    -e 's#(hf|api_org)_[A-Za-z0-9]{16,}#<token>#g' \
+    -e 's#(host=)["'\''][^"'\'']*["'\'']#\1<host>#g' \
+    -e 's#\?[^[:space:]"'\'']*=[^[:space:]"'\'']*#?<query>#g')" || text=""
+  while IFS= read -r name; do
+    case "${name^^}" in
+      *TOKEN*|*SECRET*|*PASSW*|*CREDENTIAL*|*_KEY|*_PROXY|HF_ENDPOINT|HF_HOME|HF_*CACHE|HOME|CUTEAFD_NAMESPACE_ROOT) ;;
+      *) continue ;;
+    esac
+    value="${!name-}"
+    ((${#value} >= 4)) || continue
+    text="${text//"$value"/<$name>}"
+    # An error can name an endpoint's or proxy's host without its URL.
+    [[ "${name^^}" == *_PROXY || "$value" == *://* ]] || continue
+    netloc="${value#*://}"; netloc="${netloc%%/*}"
+    [[ -z "$netloc" ]] || text="${text//"$netloc"/<host>}"
+    netloc="${netloc##*@}"; netloc="${netloc%:*}"
+    [[ -z "$netloc" ]] || text="${text//"$netloc"/<host>}"
+  done < <(compgen -e)
+  # Redact first, then keep the end: a traceback names its cause last.
+  ((${#text} <= 4000)) || text="...${text: -4000}"
+  printf '%s' "${text:-no error output}"
+}
+
+# Print MODEL's revision. A failure prints the helper's own error (redacted) and
+# returns its status, so callers must not discard stderr: only the helper knows
+# whether there is no local refs/main or it could not run. Success prints no warnings.
+#
+# An explicit revision or local refs/main needs only the standard library. Asking the
+# Hub for main needs huggingface_hub: wip_aot_scopes.py uses python3's own, else a
+# venv's (_hub_helper_python: CUTEAFD_TEST_PYTHON, then the checkout and gate venvs).
 release_resolve_model_revision() {
-  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper
+  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error status=0
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
   if [[ -f "$helper" ]]; then
     local -a cmd=(python3 "$helper" --resolve-revision --model "$model")
     [[ -z "$explicit" ]] || cmd+=(--revision "$explicit")
     [[ -z "$hf_home" ]] || cmd+=(--hf-home "$hf_home")
-    "${cmd[@]}"
-    return
+    { error="$("${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
+    ((status != 0)) || return 0
+    printf 'cuteafd release: cannot resolve the revision of %s (exit %s): %s\n' \
+      "$model" "$status" "$(release_redact_error "$error")" >&2
+    return "$status"
   fi
   if [[ -n "$explicit" ]]; then
     printf '%s\n' "$explicit"
     return
   fi
   local root="${hf_home:-${HF_HOME:-$HOME/.cache/huggingface}}/hub/models--${model//\//--}"
-  [[ -s "$root/refs/main" ]] || return 1
-  local rev
-  rev="$(release_trim "$(<"$root/refs/main")")"
-  [[ -n "$rev" ]] || return 1
+  local rev=""
+  [[ ! -s "$root/refs/main" ]] || rev="$(release_trim "$(<"$root/refs/main")")"
+  [[ -n "$rev" ]] || { echo "cuteafd release: local refs/main is missing or empty for $model" >&2; return 1; }
   printf '%s\n' "$rev"
 }
 
@@ -1304,7 +1345,7 @@ release_config_family() {
   hf_home="$(release_hf_home)"
   hub="$hf_home/hub"
   dir="$hub/models--${model//\//--}"
-  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home" 2>/dev/null)" || revision=""
+  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
   [[ -z "${2:-}" ]] || attention="$2"
   local selected_config=config.json
   case "$attention" in
@@ -1383,7 +1424,7 @@ release_onboard() {
   local value="$1" model="$2" revision="${3:-}" hf_home hub snapshot
   hf_home="$(release_hf_home)"
   hub="$hf_home/hub/models--${model//\//--}"
-  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home" 2>/dev/null)" || revision=""
+  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
   snapshot="$hub/snapshots/$revision/config.json"
   local -a args=(--onboard "$value")
   [[ ! -f "$snapshot" ]] || args+=("$snapshot")
@@ -1762,8 +1803,8 @@ release_resolve_local_model_revision() {
   local hf_home="$1"
   local model_root="$hf_home/hub/models--${RELEASE_MODEL_ID//\//--}"
   if [[ -z "$RELEASE_MODEL_REVISION" ]]; then
-    RELEASE_MODEL_REVISION="$(release_resolve_model_revision "$RELEASE_MODEL_ID" "" "$hf_home" 2>/dev/null)" ||
-      release_die "MODEL_REVISION is empty and $RELEASE_MODEL_ID has no local refs/main"
+    RELEASE_MODEL_REVISION="$(release_resolve_model_revision "$RELEASE_MODEL_ID" "" "$hf_home")" ||
+      release_die "MODEL_REVISION is empty and the revision of $RELEASE_MODEL_ID could not be resolved (error above); fix that, or set MODEL_REVISION"
   fi
   [[ "$RELEASE_MODEL_REVISION" =~ ^[0-9a-f]{40,64}$ ]] ||
     release_die "resolved model revision is not 40..64 lowercase hex: $RELEASE_MODEL_REVISION"
