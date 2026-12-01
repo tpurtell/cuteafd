@@ -13,10 +13,12 @@ itself, every file and directory, symlinks not followed):
 - staged WIP run layouts in wip-run/ (a directory holding bin/, lib/ or
   share/, or a *.tmp staging directory), then empty wip-run directories.
 
-Symlinks on builds/, wip-run/, builds/*, builds/*/{head,base}, cpu-gate scratch
-entries, or wip-run/ staging directories are never traversed or deleted. Every
-candidate's full path from ROOT is re-verified with lstat and realpath
-containment before scanning and immediately before removal.
+Symlinks at builds/, wip-run/, builds/*, builds/*/{head,base}, cpu-gate scratch
+entries, or wip-run/ staging directories are never followed or selected as
+deletion targets (symlinks inside an eligible real directory are unlinked
+without following their targets when that real parent directory is removed).
+Removal and empty-directory pruning traverse exclusively via O_NOFOLLOW
+directory descriptors rooted at ROOT.
 
 A candidate idle for at least --days is deleted unless any of these holds:
 
@@ -92,6 +94,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import datetime as dt
+import errno
 import fcntl
 import functools
 import json
@@ -663,29 +666,6 @@ def _containment_error(path: Path, root: Path) -> str:
     return ''
 
 
-def _no_symlink_dir_under(path: Path, base: Path, real_base: Path) -> bool:
-    """True when path is a real directory strictly inside base with no symlink components."""
-    try:
-        rel = path.relative_to(base)
-    except ValueError:
-        return False
-    parts = rel.parts
-    if not parts or any(part in ('', '.', '..') for part in parts):
-        return False
-    cur = real_base
-    for part in parts:
-        cur = cur / part
-        mode = _lstat_mode(cur)
-        if mode is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            return False
-    try:
-        resolved = Path(os.path.realpath(path))
-    except OSError:
-        return False
-    expected = real_base.joinpath(*parts)
-    return resolved == expected and inside(resolved, real_base) and resolved != real_base
-
-
 def candidates(root):
     root = Path(root)
     real_root = Path(os.path.realpath(root))
@@ -905,58 +885,265 @@ def held_lock_inodes():
     return inodes
 
 
-def remove(path, *, root=None):
-    """Delete path; our own read-only directories (Go module caches, tests) get u+rwx first.
+_ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 
-    When root is provided, refuses any symlink target, symlink ancestor, or path resolving
-    outside root/{builds,wip-run}.
+
+def _open_dir_nofollow(parent_fd: int, name: str, *, context: str) -> int:
+    """Open child directory `name` in `parent_fd` with O_DIRECTORY | O_NOFOLLOW."""
+    try:
+        return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            is_link = error.errno == errno.ELOOP
+            if not is_link:
+                try:
+                    is_link = stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode)
+                except OSError:
+                    is_link = False
+            if is_link:
+                raise PermissionError(f'refusing symlink {context} at {name!r}') from error
+        raise
+
+
+def _open_rel_dir_fd(base_fd: int, parts) -> int:
+    """Walk directory components from base_fd using O_DIRECTORY | O_NOFOLLOW; caller closes fd."""
+    cur_fd = os.dup(base_fd)
+    try:
+        for part in parts:
+            if part in ('', '.', '..') or '/' in part:
+                raise PermissionError(f'invalid path component: {part!r}')
+            next_fd = _open_dir_nofollow(cur_fd, part, context='traversal')
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _relative_candidate_parts(path: Path, root: Path):
+    """Validate lexical candidate path under root/{builds,wip-run} and return relative parts."""
+    path = Path(path)
+    root = Path(root)
+    real_root = Path(os.path.realpath(root))
+    rel = None
+    for base in (root, real_root):
+        try:
+            rel = path.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        raise PermissionError(f'path escapes cache root: {path}')
+    parts = rel.parts
+    if len(parts) < 2 or any(part in ('', '.', '..') for part in parts):
+        raise PermissionError(f'invalid candidate path under cache root: {path}')
+    if parts[0] not in PIN_TOP_DIRS:
+        raise PermissionError(f'path is outside builds/ and wip-run/: {path}')
+    if parts[0] == 'builds' and parts[1] in PROTECTED_BUILDS:
+        raise PermissionError(f'protected builds entry: {path}')
+    return parts
+
+
+def _clear_dir_fd(dir_fd: int, me: int):
+    """Recursively empty dir_fd using only descriptor-relative O_NOFOLLOW operations."""
+    info = os.fstat(dir_fd)
+    if info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
+        os.fchmod(dir_fd, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+    for name in os.listdir(dir_fd):
+        child_info = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISDIR(child_info.st_mode):
+            child_fd = _open_dir_nofollow(dir_fd, name, context='traversal')
+            try:
+                _clear_dir_fd(child_fd, me)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def _remove_entry_at(parent_fd: int, name: str, *, allow_symlink: bool):
+    """Delete entry `name` inside already-verified `parent_fd` without following symlinks."""
+    if name in ('', '.', '..') or '/' in name:
+        raise PermissionError(f'invalid entry name: {name!r}')
+    info = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(info.st_mode):
+        if not allow_symlink:
+            raise PermissionError(f'refusing symlink target: {name!r}')
+        os.unlink(name, dir_fd=parent_fd)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(name, dir_fd=parent_fd)
+        return
+    target_fd = _open_dir_nofollow(parent_fd, name, context='target')
+    try:
+        _clear_dir_fd(target_fd, os.getuid())
+    finally:
+        os.close(target_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def remove(path, *, root=None, root_fd=None):
+    """Delete path using descriptor-relative O_NOFOLLOW operations; own read-only dirs get u+rwx.
+
+    When root (or root_fd with root) is provided, walks every component from the trusted root
+    directory descriptor with O_DIRECTORY | O_NOFOLLOW so a symlink swap at any ancestor or the
+    target itself is refused atomically without touching external targets.
     """
     path = Path(path)
     if root is not None:
-        reason = _containment_error(path, root)
-        if reason:
-            raise PermissionError(reason)
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        path.unlink()
+        parts = _relative_candidate_parts(path, root)
+        owns_root_fd = root_fd is None
+        if owns_root_fd:
+            root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+        try:
+            parent_fd = _open_rel_dir_fd(root_fd, parts[:-1])
+            try:
+                _remove_entry_at(parent_fd, parts[-1], allow_symlink=False)
+            finally:
+                os.close(parent_fd)
+        finally:
+            if owns_root_fd:
+                os.close(root_fd)
         return
-    me = os.getuid()
-    if info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
-        os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
-    for current, dirs, _ in os.walk(path, followlinks=False):
-        for name in dirs:
-            child = os.path.join(current, name)
-            child_info = os.lstat(child)
-            if (stat.S_ISDIR(child_info.st_mode) and child_info.st_uid == me
-                    and stat.S_IMODE(child_info.st_mode) & stat.S_IRWXU != stat.S_IRWXU):
-                os.chmod(child, stat.S_IMODE(child_info.st_mode) | stat.S_IRWXU)
-    shutil.rmtree(path)
+    if root_fd is not None:
+        raise ValueError('root_fd requires root')
+    parent_fd = os.open(path.parent, _ROOT_OPEN_FLAGS)
+    try:
+        _remove_entry_at(parent_fd, path.name, allow_symlink=True)
+    finally:
+        os.close(parent_fd)
 
 
-def prune_empty(directory, cutoff, emptied=(), pins=()):
+_DEFAULT_REMOVE = remove
+
+
+def _invoke_remove(path: Path, *, root: Path, root_fd: int):
+    """Bind remove() to the verified root_fd in production while keeping 1-arg test monkeypatches working."""
+    if remove is _DEFAULT_REMOVE:
+        remove(path, root=root, root_fd=root_fd)
+    else:
+        remove(path)
+
+
+def _prune_empty_fd(dir_fd: int, logical_path: Path, canonical_path: Path, cutoff, emptied, pins) -> int:
+    removed = 0
+    try:
+        names = sorted(os.listdir(dir_fd))
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        child_logical = logical_path / name
+        child_canonical = canonical_path / name
+        try:
+            child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        except OSError:
+            continue  # symlink (ELOOP), vanished, or unreadable
+        try:
+            initial_mtime = os.fstat(child_fd).st_mtime
+            removed += _prune_empty_fd(child_fd, child_logical, child_canonical, cutoff, emptied, pins)
+            if pins and any(
+                related(child_canonical, protected) or related(child_logical, protected)
+                for pin in pins
+                for protected in pin.protected_paths
+            ):
+                continue
+            child_entries = os.listdir(child_fd)
+        except OSError:
+            continue
+        finally:
+            os.close(child_fd)
+        if not child_entries and (initial_mtime < cutoff or child_logical in emptied or child_canonical in emptied):
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=None, dir_fd=None):
     """Remove empty directories under wip-run, never wip-run itself: idle ones anywhere, and the
     parents of what this run deleted (their mtime just changed). A fresh empty directory elsewhere
-    may be a launcher's staging parent between its mkdir and its first file."""
+    may be a launcher's staging parent between its mkdir and its first file.
+
+    Traverses and removes exclusively via O_NOFOLLOW directory descriptors; never follows symlinks.
+    """
     directory = Path(directory)
-    if not _is_real_dir(directory):
-        return 0
-    real_dir = Path(os.path.realpath(directory))
-    removed = 0
-    for current, dirs, files in os.walk(directory, topdown=False, followlinks=False):
-        path = Path(current)
-        if path == directory or files:
-            continue
-        if not _no_symlink_dir_under(path, directory, real_dir):
-            continue
-        if pins and any(pin_matches(path, pin) for pin in pins):
-            continue
+    emptied_set = set(emptied)
+    if dir_fd is not None:
+        canonical_base = None
+        if root is not None:
+            root = Path(root)
+            real_root = Path(os.path.realpath(root))
+            for base in (root, real_root):
+                try:
+                    canonical_base = real_root.joinpath(*directory.relative_to(base).parts)
+                    break
+                except ValueError:
+                    continue
+        if canonical_base is None:
+            canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
+        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, emptied_set, pins)
+    if root is not None:
+        root = Path(root)
+        real_root = Path(os.path.realpath(root))
+        rel = None
+        for base in (root, real_root):
+            try:
+                rel = directory.relative_to(base)
+                break
+            except ValueError:
+                continue
+        if rel is None or not rel.parts or any(part in ('', '.', '..') for part in rel.parts):
+            return 0
+        canonical_base = real_root.joinpath(*rel.parts)
+        owns_root_fd = root_fd is None
+        if owns_root_fd:
+            try:
+                root_fd = os.open(real_root, _ROOT_OPEN_FLAGS)
+            except OSError:
+                return 0
         try:
-            if not any(path.iterdir()) and (path.lstat().st_mtime < cutoff or path in emptied):
-                path.rmdir()
-                removed += 1
+            try:
+                base_fd = _open_rel_dir_fd(root_fd, rel.parts)
+            except OSError:
+                return 0
+            try:
+                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, emptied_set, pins)
+            finally:
+                os.close(base_fd)
+        finally:
+            if owns_root_fd:
+                os.close(root_fd)
+    if root_fd is not None:
+        raise ValueError('root_fd requires root')
+    if directory.name in ('', '.', '..'):
+        return 0
+    canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
+    try:
+        parent_fd = os.open(directory.parent, _ROOT_OPEN_FLAGS)
+    except OSError:
+        return 0
+    try:
+        try:
+            base_fd = os.open(directory.name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
         except OSError:
-            pass
-    return removed
+            return 0
+        try:
+            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, emptied_set, pins)
+        finally:
+            os.close(base_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def free_bytes(path):
@@ -1062,74 +1249,87 @@ def collect(root, args, *, now_utc=None):
     chosen, kept = plan(root, args.days, now, env)
     before = free_bytes(root)
     deleted, deleted_allocated, errors, emptied = 0, 0, [], set()
-    for candidate in chosen:
-        age = (now - candidate.newest) / 86400
-        line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
-        if args.dry_run:
-            print('would delete ' + line)
-            continue
-        # Reread the pin manifest immediately before each deletion (cheap and fail-closed);
-        # refresh Docker/proc scans every 60s.
-        real.cache_clear()
-        reread_dt = start_dt if now_utc is not None else utc_now()
-        try:
-            if time.time() - gathered > 60:
-                env, _, manifest = gather(root, now_utc=reread_dt)
-                gathered = time.time()
-            else:
-                manifest = load_pin_manifest(root, now_utc=reread_dt)
-                if env is not None:
-                    env.pins = manifest.active
-            active_pins = manifest.active
-        except (PinError, OSError) as error:
-            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-            kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
-            return abort_run(
-                root, reason, log_suffix='aborting remaining deletions',
-                dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
-                kept_lines=kept_lines, now_utc=reread_dt,
-            )
-        fresh = Candidate(candidate.path, candidate.kind)
-        containment = _containment_error(candidate.path, root)
-        if not containment:
-            scan(fresh, cutoff)
-        reason = containment or ('docker query failed' if env is None else fresh.reason or (
-            'used again' if fresh.newest >= cutoff else protection(fresh, env)))
-        if reason:
-            kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
-            continue
-        containment = _containment_error(candidate.path, root)
-        if containment:
-            kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
-            continue
-        try:
-            remove(candidate.path)
-            deleted += 1
-            deleted_allocated += candidate.allocated
-            emptied.update(candidate.path.parents)
-            print('deleted ' + line)
-        except OSError as error:
-            errors.append(f'{candidate.path}: {error}')
-            log(f'could not delete {candidate.path}: {error}')
-    for candidate in kept:
-        print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
-    wip_run = root / 'wip-run'
-    if (not args.dry_run and _is_real_dir(wip_run)
-            and Path(os.path.realpath(wip_run)) == Path(os.path.realpath(root)) / 'wip-run'):
-        real.cache_clear()
-        reread_dt = start_dt if now_utc is not None else utc_now()
-        try:
-            manifest = load_pin_manifest(root, now_utc=reread_dt)
-            active_pins = manifest.active
-        except (PinError, OSError) as error:
-            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-            return abort_run(
-                root, reason, log_suffix='aborting empty-directory cleanup',
-                dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
-            )
-        prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins)
+    root_fd = None if args.dry_run else os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+    try:
+        for candidate in chosen:
+            age = (now - candidate.newest) / 86400
+            line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
+            if args.dry_run:
+                print('would delete ' + line)
+                continue
+            # Reread the pin manifest immediately before each deletion (cheap and fail-closed);
+            # refresh Docker/proc scans every 60s.
+            real.cache_clear()
+            reread_dt = start_dt if now_utc is not None else utc_now()
+            try:
+                if time.time() - gathered > 60:
+                    env, _, manifest = gather(root, now_utc=reread_dt)
+                    gathered = time.time()
+                else:
+                    manifest = load_pin_manifest(root, now_utc=reread_dt)
+                    if env is not None:
+                        env.pins = manifest.active
+                active_pins = manifest.active
+            except (PinError, OSError) as error:
+                reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
+                return abort_run(
+                    root, reason, log_suffix='aborting remaining deletions',
+                    dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                    deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
+                    kept_lines=kept_lines, now_utc=reread_dt,
+                )
+            fresh = Candidate(candidate.path, candidate.kind)
+            containment = _containment_error(candidate.path, root)
+            if not containment:
+                scan(fresh, cutoff)
+            reason = containment or ('docker query failed' if env is None else fresh.reason or (
+                'used again' if fresh.newest >= cutoff else protection(fresh, env)))
+            if reason:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
+                continue
+            containment = _containment_error(candidate.path, root)
+            if containment:
+                kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
+                continue
+            try:
+                _invoke_remove(candidate.path, root=root, root_fd=root_fd)
+                deleted += 1
+                deleted_allocated += candidate.allocated
+                emptied.update(candidate.path.parents)
+                print('deleted ' + line)
+            except OSError as error:
+                errors.append(f'{candidate.path}: {error}')
+                log(f'could not delete {candidate.path}: {error}')
+        for candidate in kept:
+            print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
+        if not args.dry_run:
+            wip_fd = None
+            try:
+                wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',))
+            except OSError:
+                wip_fd = None
+            if wip_fd is not None:
+                try:
+                    real.cache_clear()
+                    reread_dt = start_dt if now_utc is not None else utc_now()
+                    try:
+                        manifest = load_pin_manifest(root, now_utc=reread_dt)
+                        active_pins = manifest.active
+                    except (PinError, OSError) as error:
+                        reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                        return abort_run(
+                            root, reason, log_suffix='aborting empty-directory cleanup',
+                            dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                            deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
+                        )
+                    prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins,
+                                root=root, root_fd=root_fd, dir_fd=wip_fd)
+                finally:
+                    os.close(wip_fd)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
     docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)

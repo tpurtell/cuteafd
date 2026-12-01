@@ -1382,3 +1382,148 @@ def test_mid_run_toctou_symlink_swap_and_remove_containment_refuse_escape(tmp_pa
     assert (outside / 'tmp/precious').is_file()
     assert (outside / 'target-cpu-gate/precious').is_file()
     assert (root / 'builds/compiler-cache/keep').is_file()
+
+
+def test_post_validation_toctou_swap_inside_remove_blocked_by_dir_fd(tmp_path, monkeypatch, capsys):
+    # Review #494 I1: symlink replacement AFTER _containment_error() validation passes
+    # (on ancestor head, on target-cpu-gate itself, and on a nested subdir during removal)
+    # is rejected atomically by O_NOFOLLOW + dir_fd without touching external targets or leaking fds.
+    import shutil
+
+    root = tmp_path / 'cache'
+    outside = tmp_path / 'outside_post_val'
+    make(outside / 'tmp/precious')
+    make(outside / 'target-cpu-gate/precious')
+    make(outside / 'sub/precious')
+    backdate(outside)
+
+    make(root / 'builds/task_head_swap/STATUS.md', age=NOW)
+    make(root / 'builds/task_head_swap/head/tmp/old')
+    backdate(root / 'builds/task_head_swap/head')
+
+    make(root / 'builds/task_target_swap/STATUS.md', age=NOW)
+    make(root / 'builds/task_target_swap/base/target-cpu-gate/old')
+    backdate(root / 'builds/task_target_swap/base')
+
+    make(root / 'builds/task_subdir_swap/STATUS.md', age=NOW)
+    make(root / 'builds/task_subdir_swap/head/target-cpu-gate-release/sub/old')
+    backdate(root / 'builds/task_subdir_swap/head')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    real_open = os.open
+    swapped = {'head': False, 'target': False, 'sub': False}
+
+    def swap_on_dir_fd_open(path, flags, *args, **kwargs):
+        dir_fd = kwargs.get('dir_fd')
+        if dir_fd is not None and (flags & os.O_NOFOLLOW):
+            if path == 'head' and not swapped['head']:
+                parent_path = Path(os.readlink(f'/proc/self/fd/{dir_fd}'))
+                if parent_path == gc.real(root / 'builds/task_head_swap'):
+                    swapped['head'] = True
+                    shutil.rmtree(root / 'builds/task_head_swap/head')
+                    (root / 'builds/task_head_swap/head').symlink_to(outside)
+            elif path == 'target-cpu-gate' and not swapped['target']:
+                parent_path = Path(os.readlink(f'/proc/self/fd/{dir_fd}'))
+                if parent_path == gc.real(root / 'builds/task_target_swap/base'):
+                    swapped['target'] = True
+                    shutil.rmtree(root / 'builds/task_target_swap/base/target-cpu-gate')
+                    (root / 'builds/task_target_swap/base/target-cpu-gate').symlink_to(outside / 'target-cpu-gate')
+            elif path == 'sub' and not swapped['sub']:
+                parent_path = Path(os.readlink(f'/proc/self/fd/{dir_fd}'))
+                if parent_path == gc.real(root / 'builds/task_subdir_swap/head/target-cpu-gate-release'):
+                    swapped['sub'] = True
+                    shutil.rmtree(root / 'builds/task_subdir_swap/head/target-cpu-gate-release/sub')
+                    (root / 'builds/task_subdir_swap/head/target-cpu-gate-release/sub').symlink_to(outside / 'sub')
+        return real_open(path, flags, *args, **kwargs)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(os, 'open', swap_on_dir_fd_open)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    monkeypatch.setattr(os, 'open', real_open)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    err = capsys.readouterr().err
+    assert swapped == {'head': True, 'target': True, 'sub': True}
+    assert rc == 1
+    assert 'refusing symlink' in err
+    assert (outside / 'tmp/precious').is_file()
+    assert (outside / 'target-cpu-gate/precious').is_file()
+    assert (outside / 'sub/precious').is_file()
+    assert fds_after == fds_before
+
+
+def test_prune_empty_toctou_symlink_swap_on_wip_run_and_child_blocked_by_dir_fd(tmp_path, monkeypatch):
+    # Review #494 I2: replacing wip-run or a child dir with a symlink right before opening
+    # is rejected atomically by O_NOFOLLOW + dir_fd; outside empty dirs stay untouched.
+    import shutil
+
+    # (a) wip-run itself replaced by symlink right before O_NOFOLLOW open in both collect() and prune_empty().
+    root_a = tmp_path / 'cache_a'
+    outside_wip = tmp_path / 'outside_wip_empty'
+    (outside_wip / 'old_parent/old_child').mkdir(parents=True)
+    backdate(outside_wip)
+    (root_a / 'wip-run').mkdir(parents=True)
+    backdate(root_a / 'wip-run')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    real_open = os.open
+    swapped_top = {'done': False}
+
+    def swap_wip_run_on_open(path, flags, *args, **kwargs):
+        dir_fd = kwargs.get('dir_fd')
+        if dir_fd is not None and (flags & os.O_NOFOLLOW) and path == 'wip-run' and not swapped_top['done']:
+            swapped_top['done'] = True
+            shutil.rmtree(root_a / 'wip-run')
+            (root_a / 'wip-run').symlink_to(outside_wip)
+        return real_open(path, flags, *args, **kwargs)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(os, 'open', swap_wip_run_on_open)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    assert gc.collect(root_a, args) == 0
+    monkeypatch.setattr(os, 'open', real_open)
+    assert swapped_top['done']
+    assert (outside_wip / 'old_parent/old_child').is_dir()
+    assert (root_a / 'wip-run').is_symlink()
+
+    # Direct prune_empty() with root= also refuses the symlinked wip-run without adopting its target.
+    assert gc.prune_empty(root_a / 'wip-run', NOW, root=root_a) == 0
+    assert (outside_wip / 'old_parent/old_child').is_dir()
+
+    # (b) Child directory under wip-run swapped to symlink between lstat() and O_NOFOLLOW open().
+    root_b = tmp_path / 'cache_b'
+    outside_child = tmp_path / 'outside_child_empty'
+    (outside_child / 'empty_nested').mkdir(parents=True)
+    backdate(outside_child)
+    (root_b / 'wip-run/slot_swap/nested').mkdir(parents=True)
+    (root_b / 'wip-run/slot_real/empty_real').mkdir(parents=True)
+    backdate(root_b / 'wip-run')
+
+    swapped_child = {'done': False}
+
+    def swap_child_on_open(path, flags, *args, **kwargs):
+        dir_fd = kwargs.get('dir_fd')
+        if dir_fd is not None and (flags & os.O_NOFOLLOW) and path == 'slot_swap' and not swapped_child['done']:
+            swapped_child['done'] = True
+            shutil.rmtree(root_b / 'wip-run/slot_swap')
+            (root_b / 'wip-run/slot_swap').symlink_to(outside_child)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', swap_child_on_open)
+    removed = gc.prune_empty(root_b / 'wip-run', NOW, root=root_b)
+    monkeypatch.setattr(os, 'open', real_open)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    assert swapped_child['done']
+    assert removed == 2  # empty_real and slot_real
+    assert not (root_b / 'wip-run/slot_real').exists()
+    assert (root_b / 'wip-run/slot_swap').is_symlink()
+    assert (outside_child / 'empty_nested').is_dir()
+    assert fds_after == fds_before
