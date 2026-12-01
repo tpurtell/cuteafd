@@ -2263,16 +2263,28 @@ if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
 fi
 if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
   release_kv_cache draft_kv_cache DRAFT_KV_CACHE
-  family_args+=(--draft-kv-cache "$draft_kv_cache")
+  # The drafter record this launch serves. As for Muse, ML4's value is always validated, but with
+  # SPECULATOR=off there is no ring: the plan names no record and serve isn't sent bf16 or i8.
+  served_draft_kv="$draft_kv_cache"
+  if [[ "$checkpoint_family" == mistral_large4 && "$speculator" == off ]]; then served_draft_kv=fp8; fi
+  if [[ "$served_draft_kv" == "$draft_kv_cache" ]]; then
+    family_args+=(--draft-kv-cache "$draft_kv_cache")
+  else
+    echo "note: DRAFT_KV_CACHE=$draft_kv_cache is ignored with SPECULATOR=off" >&2
+  fi
 fi
 # A non-default GLM-family record is checked by the launch plan's own Rust resolver now.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
-  [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$draft_kv_cache" != fp8 ) ]]; then
+  [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$served_draft_kv" != fp8 ) ]]; then
   glm_kv_check=("MLA_KV_CACHE=$glm_mla_kv")
+  glm_kv_speculator=off
   # GLM 5.3's record writer depends on the core view, so the check needs the launch's own.
   [[ "$family" != glm5 ]] || glm_kv_check+=("CORE_VIEW=$core_view")
-  [[ "$checkpoint_family" != mistral_large4 ]] || glm_kv_check+=("DRAFT_KV_CACHE=$draft_kv_cache")
-  release_kv_record_check "${glm_kv_check[@]}"
+  if [[ "$checkpoint_family" == mistral_large4 ]]; then
+    glm_kv_check+=("DRAFT_KV_CACHE=$draft_kv_cache")
+    glm_kv_speculator="$speculator"  # final by now: the drafter record counts only if it drafts
+  fi
+  RELEASE_KV_CHECK_SPECULATOR="$glm_kv_speculator" release_kv_record_check "${glm_kv_check[@]}"
 fi
 # GLM, GLM Flash, Hy4, Hy4-flash, MiMo, Qwen: L2_PREFETCH (off, auto = 3/4 of
 # the L2, or MiB; unset: auto for GLM 5.3, GLM 5.3 Flash, Hy4 and Hy4-flash,
@@ -2976,8 +2988,8 @@ audio_encoder_hash=""
   fi
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"
-    [[ "$planned_draft_kv" == "$draft_kv_cache" ]] ||
-      release_die "the deployment plan sizes $planned_draft_kv drafter records, not DRAFT_KV_CACHE=$draft_kv_cache"
+    [[ "$planned_draft_kv" == "$served_draft_kv" ]] ||
+      release_die "the deployment plan sizes $planned_draft_kv drafter records, not DRAFT_KV_CACHE=$served_draft_kv"
   fi
   if ((spark_expert_world == 0)); then
     case "$family" in

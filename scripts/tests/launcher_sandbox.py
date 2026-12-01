@@ -155,8 +155,8 @@ def fake_resolved_settings(args, family, sparks):
     if family in ("glm5", "mistral_large4"):
         if value("--mla-kv-cache", "fp8") != "fp8":
             result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
-        # Only ML4's drafter record reaches the plan's config.
-        if config.get("DRAFT_KV_CACHE", "fp8") != "fp8":
+        # Only ML4's drafter record reaches the plan's config, and a plan with no drafter names none.
+        if config.get("DRAFT_KV_CACHE", "fp8") != "fp8" and value("--speculator", "off") != "off":
             result["draft_kv_cache"] = {"value": config["DRAFT_KV_CACHE"], "provenance": "explicit"}
     return result
 

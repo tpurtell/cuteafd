@@ -4649,7 +4649,7 @@ def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, r
 
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
               "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
-ML4_KEYS = "SPECULATOR=off\nAUDIO=off\nVISION=off\n"
+ML4_KEYS = "SPECULATOR=dspark\nAUDIO=off\nVISION=off\n"
 
 
 @pytest.mark.parametrize("family", ["glm5", "mistral_large4"])
@@ -4695,7 +4695,7 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
               "mistral_large4": {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
                                  "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4,
                                                  "first_k_dense_replace": 1}}}[family]
-    keys = ("SPECULATOR=off\nAUDIO=off\nVISION=off\n" if family == "mistral_large4" else "") + keys
+    keys = (ML4_KEYS if family == "mistral_large4" else "") + keys
     result = _family_launch_result(tmp_path, config, "test/model", keys, restart=True,
                                    extra_env={"STUB_NO_RECORD_PROGRAMS": "1"})
     assert result.returncode == 2, result.stderr
@@ -4706,6 +4706,54 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
         assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
+
+
+def _nothing_stopped(result):
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+
+
+@pytest.mark.parametrize("value", ["fp8", "bf16", "i8"])
+@pytest.mark.parametrize("speculator", ["off", ""])
+def test_ml4_ignores_its_drafter_record_without_a_drafter(tmp_path, value, speculator):
+    """The plan names no drafter record, the early check isn't needed, and serve isn't sent bf16
+    or i8. FP8 is sent as before. An empty SPECULATOR also serves without a drafter."""
+    keys = ML4_KEYS.replace("SPECULATOR=dspark", f"SPECULATOR={speculator}")
+    result = _family_launch_result(tmp_path, ML4_CONFIG, "test/model", f"{keys}DRAFT_KV_CACHE={value}\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    assert not any("/run/cuteafd-kv-check.config" in line for line in lines)
+    serve = next(line for line in lines if "cuteafd serve-" in line)
+    assert "--dspark" not in serve, serve
+    if value == "fp8":
+        assert serve.count("--draft-kv-cache") == 1 and "--draft-kv-cache fp8" in serve, serve
+    else:
+        assert "--draft-kv-cache" not in serve, serve
+        assert f"note: DRAFT_KV_CACHE={value} is ignored with SPECULATOR=off" in lines
+
+
+@pytest.mark.parametrize("value", ["i4", "int8"])
+def test_ml4_still_refuses_records_its_drafter_never_takes_without_a_drafter(tmp_path, value):
+    keys = ML4_KEYS.replace("SPECULATOR=dspark", "SPECULATOR=off")
+    result = _family_launch_result(tmp_path, ML4_CONFIG, "test/model", f"{keys}DRAFT_KV_CACHE={value}\n", restart=True)
+    assert result.returncode == 2, result.stderr
+    assert f"DRAFT_KV_CACHE={value} is not a glm5 KV cache format (supported: fp8, bf16, i8)" in result.stderr
+    _nothing_stopped(result)
+
+
+@pytest.mark.parametrize("value", ["i8", "i4"])
+@pytest.mark.parametrize("override", ["", "SPECULATOR_MODEL_ID=test/other-drafter\n"])
+@pytest.mark.parametrize("speculator", ["dflash2", "off"])
+def test_glm_refuses_integer_drafter_records_before_restart_stops_anything(tmp_path, value, override, speculator):
+    """GLM 5.3's DFlash2 never takes one, whatever target or drafter model the launch names."""
+    config = {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
+    default = "" if override or speculator == "off" else "SPECULATOR_MODEL_ID=incoai/GLM-5.3-DFlash2\n"
+    result = _family_launch_result(tmp_path, config, "test/override-model",
+                                   f"SPECULATOR={speculator}\n{default}{override}DRAFT_KV_CACHE={value}\n", restart=True)
+    assert result.returncode == 2, result.stderr
+    assert f"DRAFT_KV_CACHE={value} is not a glm5 KV cache format (supported: fp8, bf16)" in result.stderr
+    _nothing_stopped(result)
 
 
 @pytest.mark.parametrize("value", ["bf16", "i8", "i8:i8", "i4", "i4:i8"])

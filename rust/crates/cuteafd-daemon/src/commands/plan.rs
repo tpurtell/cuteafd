@@ -493,6 +493,15 @@ fn check_hy4_record(
     Ok(())
 }
 
+/// ML4's drafter record, if this launch drafts. `resolve_speculator` must have settled the
+/// choice, `auto` included. Like every MLA drafter, it has no ring when it is off.
+fn active_ml4_draft(args: &PlanArgs, family: &str) -> Result<Option<cuteafd_core::MlaKvLayout>> {
+    use cuteafd_core::{resolve_active_mla_draft_kv, ResolvedMlaDrafter};
+    if family != "mistral_large4" { return Ok(None); }
+    let drafter = if args.speculator == "off" { ResolvedMlaDrafter::Absent } else { ResolvedMlaDrafter::Mla };
+    Ok(resolve_active_mla_draft_kv("Mistral Large 4", args.kv.ml4_draft, drafter)?)
+}
+
 fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<ResolvedSettings> {
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
@@ -514,8 +523,9 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     if matches!(family, "glm5" | "mistral_large4") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
-    if family == "mistral_large4" && args.kv.ml4_draft != cuteafd_core::MlaKvLayout::Fp8 {
-        resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ml4_draft.label()), None, "", "")));
+    // Without a drafter there is no ring, so its record is checked but not named.
+    if let Some(record) = active_ml4_draft(args, family)?.filter(|&record| record != cuteafd_core::MlaKvLayout::Fp8) {
+        resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(record.label()), None, "", "")));
     }
     if family == "glm5_flash" {
         let configured = |key: &str| cfg.get(key).map(String::as_str);
@@ -1287,8 +1297,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
-            check_record_programs(family, args.kv.mla, (family == "mistral_large4").then_some(args.kv.ml4_draft),
-                &snapshot, args.workspace_manifest.as_deref())?;
+            check_record_programs(family, args.kv.mla, active_ml4_draft(&args, family)?, &snapshot,
+                args.workspace_manifest.as_deref())?;
             if family == "glm5" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
                 // The launcher's early check passes the launch's core view.
                 let view = args.attention.select(&snapshot)?;
@@ -3120,9 +3130,9 @@ mod tests {
     }
 
     /// run-family.sh checks a non-default GLM 5.3 / ML4 record with this exact call (settings
-    /// only, --speculator off, the record in --config) before --restart stops anything. Served
-    /// records pass only with their programs, and GLM 5.3's FP8 attention weights take only FP8.
-    /// The program names and geometry are constructed.
+    /// only, the record in --config, and ML4's final speculator) before --restart stops anything.
+    /// Served records pass only with their programs, and GLM 5.3's FP8 attention weights take only
+    /// FP8. The program names and geometry are constructed.
     #[test]
     fn settings_only_plan_checks_glm_and_ml4_records_for_the_launcher() {
         use cuteafd_loader::plan::testing;
@@ -3150,14 +3160,31 @@ mod tests {
         let ml4 = dir.path().join("ml4");
         std::fs::create_dir(&ml4).unwrap();
         std::fs::write(ml4.join("config.json"), testing::mistral_large4_config().to_string()).unwrap();
-        let check = |snapshot: &std::path::Path, launch: &str, manifest: &std::path::Path| {
+        std::fs::write(ml4.join("params.json"), ml4_params("2048,2048,2048")).unwrap();
+        let check_as = |speculator: &str, snapshot: &std::path::Path, launch: &str, manifest: &std::path::Path| {
             let config = dir.path().join("kv-check.config");
             std::fs::write(&config, launch).unwrap();
             let mut request = args(snapshot, 0, false);
             (request.config, request.workspace_manifest) = (Some(config), Some(manifest.into()));
-            (request.layout, request.resolve_settings_only, request.speculator) = (false, true, "off".into());
+            (request.layout, request.resolve_settings_only, request.speculator) = (false, true, speculator.into());
             run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"))
         };
+        let check = |snapshot: &std::path::Path, launch: &str, manifest: &std::path::Path|
+            check_as(if snapshot == ml4 { "dspark" } else { "off" }, snapshot, launch, manifest);
+        // With no drafter, FP8, BF16 and i8 are ignored, so no drafter programs are needed. Values
+        // the ring never takes are still refused. `auto` follows the final choice.
+        let absent = dir.path().join("absent");
+        for speculator in ["off", "auto"] {
+            for draft in ["fp8", "bf16", "i8"] {
+                let launch = format!("MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE={draft}\n");
+                assert_eq!(check_as(speculator, &ml4, &launch, &absent), Ok(()), "{speculator} {draft}");
+            }
+            for draft in ["i4", "int8"] {
+                let launch = format!("MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE={draft}\n");
+                assert!(check_as(speculator, &ml4, &launch, &absent).unwrap_err().contains("DRAFT_KV_CACHE"), "{speculator} {draft}");
+            }
+        }
+        assert!(check_as("auto", &ml4, "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nSPECULATOR=dspark\n", &empty).is_err());
         for (snapshot, launch) in [(&bf16, "MLA_KV_CACHE=i8\n"), (&ml4, "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=fp8\n"),
             (&ml4, "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n"), (&ml4, "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=i8\n")] {
             assert_eq!(check(snapshot, launch, &programs), Ok(()), "{launch:?}");
@@ -3170,6 +3197,13 @@ mod tests {
         }
         let error = check(&fp8, "MLA_KV_CACHE=i8\n", &programs).unwrap_err();
         assert!(error.contains("GLM 5.3 checkpoint zai-org/GLM-5.3 has FP8 attention weights, and i8 KV isn't available"), "{error}");
+    }
+
+    /// ML4's `params.json` drafter block, as released except for the rings' windows.
+    fn ml4_params(windows: &str) -> String {
+        serde_json::json!({"mtp": {"n_layers": 3, "depth": 3, "ragged_attention": windows,
+            "target_activation_layers": "1,18,36,54,71", "norm_strategy": "eagle",
+            "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}}).to_string()
     }
 
     /// A record other than FP8 is refused before the launcher stops anything if the checkpoint is
@@ -3250,20 +3284,22 @@ mod tests {
         assert_eq!(check("glm5", I8, None), Err("EXLR8 GLM 5.3 stores fp8 latent records, not i8".into()));
     }
 
-    /// The launcher compares both with what it was asked for. FP8 plans name neither.
+    /// The launcher compares both with what it serves. FP8 plans name neither, and a plan with no
+    /// drafter names no drafter record.
     #[test]
     fn glm_and_ml4_plans_name_each_record_unless_it_is_fp8() {
         use cuteafd_core::MlaKvLayout::{self as Mla, Bf16, Fp8, I4RopeI8, I8};
         for family in ["glm5", "mistral_large4"] {
             for &target in <Mla as cuteafd_core::PhysicalKvLayout>::ALL {
-                for draft in [Fp8, Bf16, I8] {
+                for (draft, speculator) in [Fp8, Bf16, I8].into_iter().flat_map(|draft| ["off", "dspark"].map(|s| (draft, s))) {
                     let mut request = args(std::path::Path::new("/model"), 0, false);
-                    (request.kv.mla, request.kv.ml4_draft) = (target, draft);
+                    (request.kv.mla, request.kv.ml4_draft, request.speculator) = (target, draft, speculator.into());
                     let mut settings = resolve_settings(&mut request, family, &Default::default()).unwrap();
                     let mut named = |key: &str| settings.remove(key).map(|setting| setting.value);
                     assert_eq!(named("mla_kv_cache"), (target != Fp8).then(|| target.label().into()), "{family} {target}");
                     assert_eq!(named("draft_kv_cache"),
-                        (family == "mistral_large4" && draft != Fp8).then(|| draft.label().into()), "{family} {draft}");
+                        (family == "mistral_large4" && speculator != "off" && draft != Fp8).then(|| draft.label().into()),
+                        "{family} {draft} {speculator}");
                     let layout = options(&request).unwrap().layout.unwrap();
                     assert_eq!((layout.mla_kv, layout.ml4_draft_kv), (target, draft));
                 }
