@@ -170,6 +170,9 @@ def _stubs(tmp_path: Path) -> Path:
         body = log
         if tool == "docker":
             body += 'case "$*" in *"PROGRAMS.json"*) exit 1 ;; esac\n'
+            # The launcher makes this file for one check, then deletes it.
+            body += ('for arg in "$@"; do case "$arg" in *:/run/cuteafd-*-kv-check.config:ro) file="${arg%%:*}"; '
+                     '[[ ! -f "$file" ]] || echo "kv check file: $file" >&2 ;; esac; done\n')
         if tool == "ssh":
             body += 'case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n'
             body += 'case "$*" in *"docker logs"*) echo "worker ready" ;; esac\n'
@@ -194,7 +197,9 @@ def _with_real_hosts(config: Path, tmp_path: Path) -> Path:
 
 
 def _family_launch(tmp_path: Path, config: Path) -> subprocess.CompletedProcess[str]:
-    """run.sh --config CONFIG for a non-V4.1 family: dispatch to the real run-family.sh."""
+    """run.sh --config CONFIG for a non-V4.1 family: dispatch to the real run-family.sh. Its settings, folders
+    and fake programs follow the same rules as test_run_family_dispatch.py's launches."""
+    from test_run_family_dispatch import _check_launch, _launch_environment
     config = _with_real_hosts(config, tmp_path)
     hf = _hub(tmp_path)
     _pin_snapshots(hf, keys(config))
@@ -248,10 +253,35 @@ print(json.dumps(dict(report, resolved_settings=fake_resolved_settings(args, fam
             .replace("FIRST", first).replace("LAST", "None" if last == "-1" else last))
         docker.write_text(docker.read_text() + f'case "$*" in *"cuteafd plan"*) exec python3 "{stub}" "$@" ;; esac\n')
     from launcher_sandbox import fake_gpus
-    env = {**os.environ, "HF_HOME": str(hf), "HOME": str(tmp_path / "home"), "FAKE_GPUS": json.dumps(fake_gpus(2)),
-           "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env = _launch_environment(tmp_path, {"HF_HOME": str(hf), "FAKE_GPUS": json.dumps(fake_gpus(2)),
+                                         "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    _check_launch(env, tmp_path)
     return subprocess.run(["bash", str(ROOT / "run.sh"), "--config", str(config)], cwd=ROOT, env=env,
                           capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("name", ["CUTEAFD_CACHE_ROOT", "PEERSWARM_CACHES"])
+def test_a_launch_makes_and_deletes_files_only_in_its_own_cache(tmp_path: Path, monkeypatch, name: str) -> None:
+    from test_run_family_dispatch import LAUNCH_CACHE, _files
+    launch, outside = tmp_path / "launch", tmp_path / "outside-cache"
+    own = launch / "home" / LAUNCH_CACHE / "run-config"
+    # Even with the wrong cache, this can only change files in this test's own folder.
+    for folder in (own, outside / "run-config"):
+        assert folder.resolve().is_relative_to(tmp_path.resolve()), "refusing to launch: this could change files outside the test"
+    (outside / "run-config").mkdir(parents=True)
+    (outside / "run-config/old-file").write_text("a made-up file")
+    launch.mkdir()
+    # With a non-default KV format, the launcher makes a file for the planner's check, then deletes it.
+    config = launch / "kv-check.config"
+    config.write_text((EXAMPLES / "qwen38-nvfp4-min.config").read_text() + "GQA_KV_CACHE=bf16\n")
+    monkeypatch.setenv(name, str(outside))
+    before = _files(outside, folders=True)
+    result = _family_launch(launch, config)
+    assert _files(outside, folders=True) == before, f"the launch changed the outside {name} folder"
+    assert result.returncode == 0, result.stderr
+    made = [Path(line.removeprefix("kv check file: ")) for line in result.stderr.splitlines() if line.startswith("kv check file: ")]
+    assert len(made) == 1 and made[0].parent.resolve() == own.resolve(), f"it didn't make one file in its own cache: {made}"
+    assert own.is_dir() and not made[0].exists(), "it didn't delete its file"
 
 
 def _strip(config: Path, tmp_path: Path, drop: tuple[str, ...]) -> Path:
