@@ -446,11 +446,15 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
                 assert kv_caches("muse_spark")[key][:2] == ["bf16", "fp8"]
             elif key == "MLA_KV_CACHE":
-                # GLM Flash is the only family whose opt-in MLA records serve today.
-                assert lever["families"] == ["GLM Flash"]
+                # GLM Flash, and GLM 5.3 / ML4, serve their opt-in MLA records.
                 assert default == "family default"
-                assert "`MLA_KV_CACHE=bf16`, `i8` or `i4`" in lever["enable"]
-                assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4"]
+                family, enable, values = {
+                    ("GLM Flash",): ("glm5_flash", "`MLA_KV_CACHE=bf16`, `i8` or `i4`", ["fp8", "bf16", "i8", "i4"]),
+                    ("GLM 5.3 / ML4",): ("glm5", "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`",
+                                         ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]),
+                }[tuple(lever["families"])]
+                assert enable in lever["enable"]
+                assert kv_caches(family)[key] == values
             elif key == "ATTENTION_PRECISION":
                 assert default == "bf16"
                 assert "`ATTENTION_PRECISION=fp8`" in lever["enable"]
