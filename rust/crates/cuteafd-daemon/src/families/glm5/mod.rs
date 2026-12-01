@@ -31,6 +31,32 @@ pub(crate) fn draft_mask_row(embedding: &crate::shared::token_io::TokenEmbedding
 /// One enum for the engine flag and `cuteafd plan`, so the planner charges what admission charges.
 pub(crate) use cuteafd_loader::plan::exlr8::PrefillActivations as Exlr8PrefillActivations;
 
+/// A windowed drafter ring's value: no `i4`, and no K:V pair.
+fn parse_draft_kv(value: &str) -> Result<cuteafd_core::KvPrecision, cuteafd_core::KvFormatError> {
+    value.parse::<cuteafd_core::WindowedPlaneKvLayout>()?;
+    value.parse()
+}
+
+/// Checks this launch's records. Serve and golden call it before they load any weights.
+fn check_records(args: &EngineArgs, cfg: &GlmDsaConfig) -> Result<()> {
+    check_records_with(args, cfg, cuteafd_core::K2_MLA_KV_SERVING)
+}
+
+/// [`check_records`] with the switch given.
+fn check_records_with(args: &EngineArgs, cfg: &GlmDsaConfig, k2_kernels: bool) -> Result<()> {
+    if cfg.variant.ml4().is_some() {
+        cuteafd_core::MlaKvLayout::ml4_draft_with(Some(args.draft_kv_cache), k2_kernels)?;
+    } else { args.dflash_kv()?; }
+    Ok(())
+}
+
+impl EngineArgs {
+    /// GLM 5.3's DFlash2 ring planes.
+    fn dflash_kv(&self) -> Result<cuteafd_core::GqaPlaneKvLayout> {
+        Ok(cuteafd_core::parse_single_kv(self.draft_kv_cache.label())?)
+    }
+}
+
 /// What every GLM command needs to stand up the engine.
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct EngineArgs {
@@ -45,9 +71,11 @@ pub(crate) struct EngineArgs {
     pub expert_usage: bool,
     #[arg(skip)]
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
-    /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `DRAFT_KV_CACHE`: drafter-ring storage (independent of weight precision and the target's
+    /// records): GLM 5.3's GQA DFlash2 rings take `bf16` or `fp8`, ML4's MLA `mtp_dspark` rings
+    /// what [`cuteafd_core::MlaKvLayout::ml4_draft`] serves. [`check_records`] checks it.
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: cuteafd_core::KvPrecision,
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -516,6 +544,51 @@ mod draft_cli_tests {
         }
     }
 
+    /// The check serve and golden share, with the switch on and off.
+    #[test]
+    fn serve_and_golden_check_the_drafter_record_with_the_shared_rule() {
+        #[derive(Parser)]
+        struct Golden { #[command(flatten)] args: GoldenArgs }
+        #[derive(Parser)]
+        struct Serve { #[command(flatten)] args: serve::ServeArgs }
+        let parse = |command: &str, draft: Option<&str>| {
+            let mut argv = vec!["test", "--snapshot", "/model", "--native-lib", "/native.so"];
+            if let Some(draft) = draft { argv.extend(["--draft-kv-cache", draft]); }
+            if command == "golden" {
+                argv.extend(["--golden", "/golden"]);
+                Golden::try_parse_from(argv).map(|p| p.args.engine)
+            } else {
+                Serve::try_parse_from(argv).map(|p| p.args.engine)
+            }
+        };
+        let glm = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).unwrap();
+        let ml4 = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config()).unwrap();
+        for command in ["serve", "golden"] {
+            for (value, on_ml4, off_ml4, on_glm) in [(None, true, true, true), (Some("fp8"), true, true, true),
+                (Some("bf16"), true, false, true), (Some("i8"), true, false, false)] {
+                let args = parse(command, value).unwrap();
+                for (switch, served) in [(true, on_ml4), (false, off_ml4)] {
+                    let result = check_records_with(&args, &ml4, switch);
+                    assert_eq!(result.is_ok(), served, "{command} {value:?} {switch}");
+                    if let Err(error) = result {
+                        assert_eq!(error.to_string(), format!("Mistral Large 4 mtp_dspark drafter {} KV isn't available yet: \
+                            this build serves only fp8", value.unwrap()));
+                    }
+                    // GLM 5.3's DFlash2 takes BF16 and FP8, whatever the switch says.
+                    assert_eq!(check_records_with(&args, &glm, switch).is_ok(), on_glm, "{command} {value:?} {switch}");
+                }
+            }
+            for bad in ["i4", "fp8:fp8", "int8"] { assert!(parse(command, Some(bad)).is_err(), "{command} {bad}"); }
+        }
+        // Both commands run the check before the native library, and so any weights, are loaded.
+        let (open, serve) = (include_str!("mod.rs"), include_str!("serve.rs"));
+        let open = open.split(concat!("pub(crate) fn ", "open(")).nth(1).unwrap();
+        assert!(open.find("check_records(args, &cfg)?").unwrap() < open.find("NativeLibrary::load").unwrap());
+        let serve = serve.split(concat!("async fn ", "run_serve(")).nth(1).unwrap();
+        assert!(serve.find("super::check_records(&args.engine, &cfg)?").unwrap()
+            < serve.find("serving_concurrency(").unwrap());
+    }
+
     #[test]
     fn native_prefill_activation_cli_defaults_to_a16() {
         let parse = |extra: &[&str]| {
@@ -875,6 +948,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     cuteafd_core::set_expert_geometry(catalog.routed_experts().geometry()?)
         .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
     let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
+    check_records(args, &cfg)?;
     validate_selected_attention(&view, &cfg)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(cfg.family_id());
@@ -976,10 +1050,7 @@ impl Opened {
         let ml4_draft = if args.dspark {
             let slots = args.draft_context_slots.unwrap_or(20.max(args.draft_sequences));
             let sms = self.library.sm_count()? as usize;
-            let cache_format = match args.draft_kv_cache {
-                cuteafd_core::GqaPlaneKvLayout::Bf16 => cuteafd_core::MlaKvLayout::Bf16,
-                cuteafd_core::GqaPlaneKvLayout::Fp8 => cuteafd_core::MlaKvLayout::Fp8,
-            };
+            let cache_format = cuteafd_core::MlaKvLayout::ml4_draft(Some(args.draft_kv_cache))?;
             Some(if args.tp2_dflash {
                 Ml4DraftLayout::Tp2(Box::new(cuteafd_loader::placement::families::glm5::ml4_tp2_draft_layouts(
                     &args.snapshot, slots, args.draft_sequences, args.max_context, sms, cache_format)?))
@@ -1158,10 +1229,10 @@ impl Opened {
                     args.draft_context_slots.unwrap_or(20.max(args.draft_sequences)), args.draft_sequences, draft.block)?;
                 if args.tp2_dflash {
                     DraftFacts::gqa_tp2(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.draft_kv_cache)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
                 } else {
                     DraftFacts::gqa(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.draft_kv_cache)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
                 }
             }
             _ => DraftFacts::default(),
@@ -2033,7 +2104,7 @@ impl Opened {
             let drafter = dflash::DflashDrafter::load_tp2_with(&self.library, programs, target_projection,
                 snapshot, file, args.draft_context_slots.unwrap_or(20.max(args.draft_sequences)),
                 args.draft_sequences, mask, false, representation, args.fp8_scales,
-                crate::shared::fp8_linear::Fp8Rows::W8a16, args.draft_kv_cache, exchange.clone(),
+                crate::shared::fp8_linear::Fp8Rows::W8a16, args.dflash_kv()?, exchange.clone(),
                 |id, name, bytes| {
                     arenas.get(&id).context("GLM TP2 draft arena absent for device")?.view(name, bytes)
                 })?;
@@ -2104,7 +2175,7 @@ impl Opened {
                 cuteafd_core::memory_layout::ArenaTag::drafter_weights("glm/draft"))?;
             let drafter = dflash::DflashDrafter::load_with(&self.library, programs, target_projection, snapshot, file, stream,
                 args.draft_context_slots.unwrap_or(20.max(args.draft_sequences)), args.draft_sequences,
-                mask, false, representation, args.fp8_scales, crate::shared::fp8_linear::Fp8Rows::W8a16, args.draft_kv_cache,
+                mask, false, representation, args.fp8_scales, crate::shared::fp8_linear::Fp8Rows::W8a16, args.dflash_kv()?,
                 |id, name, bytes| {
                     ensure!(id == device.id, "GLM draft arena device differs from load binder");
                     arena.view(name, bytes)

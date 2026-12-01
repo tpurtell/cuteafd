@@ -134,6 +134,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
         .unwrap_or_else(|| args.engine.attention.select(&args.engine.snapshot))?;
     args.engine.attention.validate_view(&view)?;
     let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
+    super::check_records(&args.engine, &cfg)?;
     super::validate_selected_attention(&view, &cfg)?;
     args.engine.attention.selected_view = Some(view);
     let max_sequences = crate::shared::memory::budget::serving_concurrency(
@@ -201,10 +202,7 @@ fn size_draft_window_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &Pr
     let args = &mut resolved.args;
     // Marks and engine admission consume the same concrete context, never the auto sentinel.
     if args.dspark && prefix.prefix_cache_entries > 0 {
-        let cache_format = match args.draft_kv_cache {
-            cuteafd_core::GqaPlaneKvLayout::Bf16 => cuteafd_core::MlaKvLayout::Bf16,
-            cuteafd_core::GqaPlaneKvLayout::Fp8 => cuteafd_core::MlaKvLayout::Fp8,
-        };
+        let cache_format = cuteafd_core::MlaKvLayout::ml4_draft(Some(args.draft_kv_cache))?;
         let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&args.snapshot,
             args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1, cache_format)?;
         let mut rule = prefix.mark_rule(max_sequences);
