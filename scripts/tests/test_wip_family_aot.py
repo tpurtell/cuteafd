@@ -1172,7 +1172,7 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
         tmp_path, 'RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$2"',
         repo, hf_home, HF_HUB_OFFLINE='1')
     assert offline_launcher.returncode == 2
-    assert f'no local refs/main for {repo} and HF_HUB_OFFLINE is enabled' in offline_launcher.stderr
+    assert f'{repo} (exit 2): there is no local refs/main and HF_HUB_OFFLINE is enabled' in offline_launcher.stderr
 
     # 2. Online with no refs/main: both scope and launcher resolve the exact same remote main SHA.
     (model_root / 'snapshots' / remote_mul1_sha).mkdir(parents=True)
@@ -1218,43 +1218,77 @@ def _run_revision_launcher(tmp_path, python3, command=RESOLVE_LOCAL, args=(), **
                                  python3=python3, lib=lib, **settings)
 
 
-@pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
-@pytest.mark.parametrize('configured', ['nothing', 'missing paths', 'gate venv'])
-def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, configured):
-    """A private repository whose main checkout has a .venv that records any use."""
-    main = tmp_path / 'main'
+def _fake_python(path, script, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('#!/bin/sh\n' + script)
+    path.chmod(mode)
+    return path
+
+
+def _repo_with_recording_venvs(tmp_path):
+    """A private main checkout and linked worktree. Each has a .venv that records any use."""
+    main, linked, used = tmp_path / 'main', tmp_path / 'linked', tmp_path / 'venv-used'
     shutil.copytree(ROOT / 'scripts/lib', main / 'scripts/lib', ignore=shutil.ignore_patterns('__pycache__'))
     git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-C', str(main)]
     git_env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp_path), 'GIT_CONFIG_NOSYSTEM': '1'}
     for command in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture'],
-                    ['worktree', 'add', '-q', '--detach', str(tmp_path / 'linked')]):
+                    ['worktree', 'add', '-q', '--detach', str(linked)]):
         subprocess.run([*git, *command], check=True, env=git_env, capture_output=True, timeout=60)
-    used = tmp_path / 'venv-used'
-    venv_python = main / '.venv/bin/python'
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_text(f'#!/bin/sh\n: > {shlex.quote(str(used))}\necho {"d" * 40}\n')
-    venv_python.chmod(0o755)
-    gate_python = tmp_path / 'gate-venv/bin/python'
-    gate_python.parent.mkdir(parents=True)
-    gate_python.write_text('#!/bin/sh\n' + TEST_PYTHON)
-    gate_python.chmod(0o755)
-    settings = {'nothing': {},
-                'missing paths': {'CUTEAFD_TEST_PYTHON': str(tmp_path / 'absent'), 'CUTEAFD_GATE_VENV': str(tmp_path / 'absent')},
-                'gate venv': {'CUTEAFD_GATE_VENV': str(gate_python.parent.parent)}}[configured]
-    checkout = tmp_path / 'linked' if layout == 'linked worktree' else main
+    for checkout in (main, linked):
+        _fake_python(checkout / '.venv/bin/python', f': > {shlex.quote(str(used))}\necho {"d" * 40}\n')
+    return {'main checkout': main, 'linked worktree': linked}, used
+
+
+@pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
+@pytest.mark.parametrize('setting', ['CUTEAFD_TEST_PYTHON', 'CUTEAFD_GATE_VENV', None])
+@pytest.mark.parametrize('python', ['working', 'missing', 'not executable', 'a directory', 'failing', 'without the package'])
+def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, setting, python):
+    """SETTING (None: the default gate venv) names PYTHON; python3 has no huggingface_hub."""
+    checkouts, used = _repo_with_recording_venvs(tmp_path)
+    venv = tmp_path / ('named-venv' if setting else 'Developer/cuteafd/peerswarm.state/caches/gate-venv')
+    path = venv / 'bin/python'
+    if python == 'a directory':
+        path.mkdir(parents=True)
+    elif python != 'missing':
+        _fake_python(path, {'failing': 'echo private-detail >&2\nexit 7\n', 'without the package': NO_HUB_PYTHON}.get(
+            python, TEST_PYTHON), 0o644 if python == 'not executable' else 0o755)
+    settings = {} if setting is None else {setting: str(path if setting == 'CUTEAFD_TEST_PYTHON' else venv)}
     sha = 'c' * 40
     routes = {f'/api/models/{REVISION_REPO}/revision/main': (
         200, {'Content-Type': 'application/json'}, json.dumps({'id': REVISION_REPO, 'sha': sha}).encode())}
-    with _serve_mock_hub(monkeypatch, routes):
+    with _serve_mock_hub(monkeypatch, routes) as requests:
         result = run_launcher_function(
             tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
-            python3=NO_HUB_PYTHON, lib=checkout / 'scripts/lib', HF_ENDPOINT=os.environ['HF_ENDPOINT'], **settings)
+            python3=NO_HUB_PYTHON, lib=checkouts[layout] / 'scripts/lib', HF_ENDPOINT=os.environ['HF_ENDPOINT'], **settings)
     assert not used.exists()
-    if configured == 'gate venv':
-        assert (result.returncode, result.stdout) == (0, sha + '\n'), result.stderr
+    if python == 'working':
+        assert (result.returncode, result.stdout, result.stderr) == (0, sha + '\n', '')
+        return
+    assert (result.returncode, result.stdout, requests) == (2, '', [])
+    if python == 'failing':
+        assert result.stderr.startswith(_revision_failure(2, LOOKUP_FAILED))
+    elif python == 'without the package' or setting is None:  # an unusable default gate venv: python3 itself
+        assert result.stderr.startswith(_revision_failure(2, MISSING_PACKAGE) + '\n')
     else:
-        assert (result.returncode, result.stdout) == (2, '')
-        assert "No module named 'huggingface_hub'" in result.stderr
+        assert result.stderr == f'cuteafd release: {setting} is set, but its Python is not a file that can be run\n'
+    assert str(venv) not in result.stderr and 'private-detail' not in result.stderr
+
+
+def test_revision_check_hint_is_fixed_and_never_runs_a_checkout_venv(tmp_path):
+    checkouts, used = _repo_with_recording_venvs(tmp_path)
+    failed = run_launcher_function(
+        tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
+        python3=_fails_lookup('unknown error'), lib=checkouts['main checkout'] / 'scripts/lib')
+    hint = failed.stderr.splitlines()[-1].strip()
+    assert hint.startswith("bash -c '") and hint.endswith(' check MODEL_ID')
+    assert REVISION_REPO not in hint and str(tmp_path) not in hint
+    # A valid name: the helper refuses MODEL_ID itself before it chooses a Python.
+    command = hint.removesuffix('MODEL_ID') + REVISION_REPO
+    for checkout in checkouts.values():
+        for settings in ({}, {'CUTEAFD_TEST_PYTHON': str(tmp_path / 'absent')}):
+            result = run_launcher_function(tmp_path, f'cd {shlex.quote(str(checkout))}; {command}',
+                                           python3=NO_HUB_PYTHON, lib=checkout / 'scripts/lib', **settings)
+            assert result.returncode == 2 and not used.exists()
 
 
 def _revision_snapshot(tmp_path, sha, ref=False):
@@ -1265,29 +1299,61 @@ def _revision_snapshot(tmp_path, sha, ref=False):
         (root / 'refs/main').write_text(sha + '\n')
 
 
+def _revision_failure(status, reason):
+    return f'cuteafd release: cannot resolve the revision of {REVISION_REPO} (exit {status}): {reason}'
+
+
+MISSING_PACKAGE = ('huggingface_hub is not installed in python3 or in the Python for Hub lookups; '
+                   'set CUTEAFD_TEST_PYTHON to a Python that has it')
+LOOKUP_FAILED = 'the lookup failed. Its output can hold private values, so it is not shown. '
+
+
+def _fails_lookup(error, status=2):
+    """A python3 that works, except that the revision lookup prints ERROR and fails."""
+    return (f'case " $* " in *" --resolve-revision "*) printf "%s\\n" {shlex.quote(error)} >&2; exit {status};; esac\n'
+            + TEST_PYTHON)
+
+
 def test_launcher_reports_missing_hub_package_not_missing_ref(tmp_path):
     result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON)
     assert result.returncode == 2
-    assert (f"cannot resolve the revision of {REVISION_REPO} (exit 2): WIP AOT: ModuleNotFoundError: "
-            "No module named 'huggingface_hub'") in result.stderr
-    assert 'a Hub lookup needs huggingface_hub in python3 or in ' in result.stderr
-    assert 'set MODEL_REVISION' in result.stderr
+    assert result.stderr.startswith(_revision_failure(2, MISSING_PACKAGE) + '\n')
     assert 'refs/main' not in result.stderr
 
 
-@pytest.mark.parametrize('status,message', [(1, 'ImportError: broken module'), (127, 'python3: not found')])
-def test_launcher_reports_any_revision_helper_failure(tmp_path, status, message):
-    result = _run_revision_launcher(tmp_path, f'echo {shlex.quote(message)} >&2\nexit {status}\n')
+@pytest.mark.parametrize('error', [
+    "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub.errors'",
+    "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub_extra'",
+    "ModuleNotFoundError: No module named 'huggingface_hub'",
+    "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'\nWIP AOT: another error",
+    'WIP AOT: no local refs/main for another/model and HF_HUB_OFFLINE is enabled',
+])
+def test_launcher_names_a_reason_only_on_an_exact_match(tmp_path, error):
+    result = _run_revision_launcher(tmp_path, _fails_lookup(error))
     assert result.returncode == 2
-    assert f'(exit {status}): {message}' in result.stderr
-    assert 'refs/main' not in result.stderr
+    assert result.stderr.startswith(_revision_failure(2, LOOKUP_FAILED))
+    assert 'not installed' not in result.stderr and 'refs/main' not in result.stderr
+
+
+@pytest.mark.parametrize('status', [1, 3, 126, 127])
+def test_launcher_reports_other_lookup_failures_by_status_only(tmp_path, status):
+    result = _run_revision_launcher(tmp_path, _fails_lookup('ImportError: broken module', status))
+    assert result.returncode == 2
+    assert result.stderr.startswith(_revision_failure(status, LOOKUP_FAILED))
+    assert 'broken module' not in result.stderr and 'local refs/main' not in result.stderr
+
+
+def test_launcher_reports_a_python_that_cannot_start(tmp_path):
+    result = _run_revision_launcher(tmp_path, 'echo "loader error" >&2\nexit 127\n')
+    assert result.returncode == 2
+    assert result.stderr.startswith(_revision_failure(127, 'python3 cannot start') + '\n')
+    assert 'loader error' not in result.stderr
 
 
 def test_launcher_says_no_local_ref_only_when_the_helper_found_none(tmp_path):
     result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, HF_HUB_OFFLINE='1')
     assert result.returncode == 2
-    assert f'WIP AOT: no local refs/main for {REVISION_REPO} and HF_HUB_OFFLINE is enabled' in result.stderr
-    assert 'ModuleNotFoundError' not in result.stderr
+    assert result.stderr.startswith(_revision_failure(2, 'there is no local refs/main and HF_HUB_OFFLINE is enabled') + '\n')
 
 
 def test_launcher_resolves_pinned_and_local_refs_without_the_hub_package(tmp_path):
@@ -1319,10 +1385,10 @@ def test_launcher_resolves_remote_main_through_the_named_helper_python(tmp_path,
     ('release_onboard all "$1"', 'all\n'),
 ])
 def test_fallback_callers_keep_their_answer_and_show_the_helper_error(tmp_path, command, stdout):
-    python3 = ('case " $* " in *" --resolve-revision "*) echo "helper broke" >&2; exit 3;; esac\n' + NO_HUB_PYTHON)
-    result = _run_revision_launcher(tmp_path, python3, command)
+    result = _run_revision_launcher(tmp_path, _fails_lookup('private-detail', 3), command)
     assert (result.returncode, result.stdout) == (0, stdout)
-    assert '(exit 3): helper broke' in result.stderr
+    assert _revision_failure(3, LOOKUP_FAILED) in result.stderr
+    assert 'private-detail' not in result.stderr
 
 
 def test_no_launcher_discards_the_revision_helper_error():
@@ -1331,29 +1397,33 @@ def test_no_launcher_discards_the_revision_helper_error():
         assert calls and not [line for line in calls if '/dev/null' in line], name
 
 
-@pytest.mark.parametrize('gate_venv', [True, False])
-def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, gate_venv):
+@pytest.mark.parametrize('setting,usable', [
+    ('CUTEAFD_GATE_VENV', True), (None, False), ('CUTEAFD_GATE_VENV', False), ('CUTEAFD_TEST_PYTHON', False)])
+def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, setting, usable):
     # Unnamed, the helper could pick a checkout's .venv; see test_launcher_never_runs_a_checkout_venv.
     named = tmp_path / 'named-python'
-    gate_python = tmp_path / 'gate-venv/bin/python'
-    if gate_venv:
-        gate_python.parent.mkdir(parents=True)
-        gate_python.write_text('#!/bin/sh\nexit 1\n')
+    venv = tmp_path / 'named-venv'
+    path = _fake_python(venv / 'bin/python', 'exit 1\n', 0o755 if usable else 0o644)
     python3 = (f'case "$*" in *"wip_aot_scopes.py --config"*) printf %s "${{CUTEAFD_TEST_PYTHON-unset}}" > '
                f'{shlex.quote(str(named))}; exit 3;; esac\n' + TEST_PYTHON)
     config = config_file(tmp_path, 'deepseek_v4', 'DeepSeek-V4-Flash', 2)
+    settings = {} if setting is None else {setting: str(path if setting == 'CUTEAFD_TEST_PYTHON' else venv)}
     result = run_launcher_function(
         tmp_path, 'exec "$1" --config "$2" --role coordinator --dry-run', ROOT / 'wip.sh', config,
-        python3=python3, HF_HUB_OFFLINE='1', CUTEAFD_GATE_VENV=str(gate_python.parent.parent))
+        python3=python3, HF_HUB_OFFLINE='1', **settings)
     assert result.returncode == 2
-    assert 'could not derive WIP AOT scopes' in result.stderr
-    assert named.read_text() == str(gate_python if gate_venv else tmp_path / 'launcher-bin/python3')
+    if setting is not None and not usable:
+        assert f'{setting} is set, but its Python is not a file that can be run' in result.stderr
+        assert not named.exists()
+    else:
+        assert 'could not derive WIP AOT scopes' in result.stderr
+        assert named.read_text() == str(path if usable else tmp_path / 'launcher-bin/python3')
 
 
 def test_launcher_probes_never_see_or_report_this_process_environment(tmp_path, monkeypatch):
     monkeypatch.setenv('FAKE_API_KEY', 'fake')
-    inherited = _run_revision_launcher(tmp_path, '[ -z "${FAKE_API_KEY+x}" ] || echo inherited >&2\nexit 1\n')
-    assert '(exit 1): no error output' in inherited.stderr
+    inherited = _run_revision_launcher(tmp_path, '[ -z "${FAKE_API_KEY+x}" ] || exit 9\nexit 1\n')
+    assert _revision_failure(1, 'python3 cannot start') in inherited.stderr
     with pytest.raises(pytest.fail.Exception) as failed:
         _run_revision_launcher(tmp_path, 'exec sleep 30\n', timeout=1)
     assert failed.value.pytrace is False and 'TimeoutExpired' in str(failed.value)
@@ -1361,33 +1431,30 @@ def test_launcher_probes_never_see_or_report_this_process_environment(tmp_path, 
     assert failed.value.__context__ is None and failed.value.__cause__ is None
 
 
-def test_revision_errors_redact_secrets_and_private_addresses(tmp_path):
-    token = 'hf_' + 'Z' * 34
-    secrets = {
-        'HF_TOKEN': 'custom-token-value',
-        'HF_ENDPOINT': 'https://user:pass-word@hub.private.example:8443/mirror',
-        'HTTPS_PROXY': 'proxyuser:proxypass@proxy.private.example:3128',
-    }
-    lines = [
-        "Illegal header value b'Bearer opaque-bearer-value'",
-        'Authorization: Basic opaque-basic-value',
-        f'saved {token} and custom-token-value',
-        'Not found for url: https://cdn.private.example/file?X-Sig=url-signature.',
-        "HTTPSConnectionPool(host='other.private.example', port=443): url: /file?X-Sig=path-signature",
-        "certificate is not valid for 'hub.private.example' via proxy.private.example:3128",
-        f'cache {tmp_path}/hf/hub is unreadable \x1b[31m',
-        'ConnectionError: connection refused',
-    ]
-    (tmp_path / 'message').write_text('\n'.join(lines))
-    python3 = f'cat {shlex.quote(str(tmp_path / "message"))} >&2\nexit 1\n'
-    result = _run_revision_launcher(tmp_path, python3, **secrets)
-    leaks = (token, *secrets.values(), 'opaque-', 'custom-token', 'pass-word', 'proxypass', 'private.example',
-             '-signature', str(tmp_path), '\x1b')
-    leaked = [index for index, leak in enumerate(leaks) if leak in result.stderr]
+@pytest.mark.parametrize('command', [
+    RESOLVE_LOCAL,
+    'release_resolve_model_revision "$1" "" "$2"',
+    'printf "MODEL_ID=%s\\n" "$1" > "$2.config"; release_config_family "$2.config"',
+    'release_onboard all "$1"',
+])
+@pytest.mark.parametrize('last_line', [
+    "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'",
+    f'WIP AOT: no local refs/main for {REVISION_REPO} and HF_HUB_OFFLINE is enabled',
+    'ValueError: last-line-fake',
+])
+def test_launcher_never_prints_the_helper_error(tmp_path, command, last_line):
+    settings = {'HF_ENDPOINT': 'http://q7z:8080', 'HTTPS_PROXY': 'http://[fd00::fa4e]', 'TEAM_LABEL': 'plain-label-fake'}
+    private = ['q7z', 'fd00::fa4e', 'login-fake', 'plain-label-fake', 'multi-line-fake', 'last-line-fake']
+    error = '\n'.join([
+        'cannot reach q7z', 'proxy [fd00::fa4e] refused', 'via ftp:login-fake@host', 'label plain-label-fake',
+        'Traceback:', '  first', '  multi-line-fake', last_line,
+    ])
+    result = _run_revision_launcher(tmp_path, _fails_lookup(error), command, **settings)
+    shown = result.stdout + result.stderr
+    leaked = [index for index, value in enumerate(private) if value in shown]
     assert not leaked  # checked first and by index, so a failure never prints the text it should have hidden
-    assert result.returncode == 2
-    assert 'ConnectionError: connection refused' in result.stderr
-    assert 'cache <HF_HOME>/hub is unreadable' in result.stderr
+    reported = f'cannot resolve the revision of {REVISION_REPO} (exit 2): ' in shown
+    assert reported
 
 
 def _write_single_file_safetensors(path: Path, tensor_names: list[str], payload_poison: bytes = b'\xff\xfe\xfd\xfc' * 16) -> int:

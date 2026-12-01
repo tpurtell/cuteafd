@@ -1263,52 +1263,41 @@ release_hf_home() {
   printf '%s\n' "${HF_HOME:-$HOME/.cache/huggingface}"
 }
 
-# Make a helper's error text safe to show: no tokens, URLs, proxy or Hub hosts, or
-# values of the environment variables that carry them, and no terminal controls.
-# Pure Bash, sed and tr, because the failure may be Python itself.
-release_redact_error() {
-  local text name value netloc
-  text="$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E \
-    -e 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"'\''<>]+#<url>#g' \
-    -e 's#((proxy-)?authorization["'\'']?[[:space:]]*[:=]).*#\1 <redacted>#Ig' \
-    -e 's#(bearer)[[:space:]]+[^[:space:]"'\'']+#\1 <token>#Ig' \
-    -e 's#(hf|api_org)_[A-Za-z0-9]{16,}#<token>#g' \
-    -e 's#(host=)["'\''][^"'\'']*["'\'']#\1<host>#g' \
-    -e 's#\?[^[:space:]"'\'']*=[^[:space:]"'\'']*#?<query>#g')" || text=""
-  while IFS= read -r name; do
-    case "${name^^}" in
-      *TOKEN*|*SECRET*|*PASSW*|*CREDENTIAL*|*_KEY|*_PROXY|HF_ENDPOINT|HF_HOME|HF_*CACHE|HOME|CUTEAFD_NAMESPACE_ROOT) ;;
-      *) continue ;;
-    esac
-    value="${!name-}"
-    ((${#value} >= 4)) || continue
-    text="${text//"$value"/<$name>}"
-    # An error can name an endpoint's or proxy's host without its URL.
-    [[ "${name^^}" == *_PROXY || "$value" == *://* ]] || continue
-    netloc="${value#*://}"; netloc="${netloc%%/*}"
-    [[ -z "$netloc" ]] || text="${text//"$netloc"/<host>}"
-    netloc="${netloc##*@}"; netloc="${netloc%:*}"
-    [[ -z "$netloc" ]] || text="${text//"$netloc"/<host>}"
-  done < <(compgen -e)
-  # Redact first, then keep the end: a traceback names its cause last.
-  ((${#text} <= 4000)) || text="...${text: -4000}"
-  printf '%s' "${text:-no error output}"
-}
-
-# The Python for Hub lookups when python3 lacks huggingface_hub: CUTEAFD_TEST_PYTHON,
-# else the gate venv (CUTEAFD_GATE_VENV or <cache root>/gate-venv), else python3 itself,
-# whose import error is then the answer. Never a checkout's .venv.
+# The Python for Hub lookups when python3 lacks huggingface_hub. CUTEAFD_TEST_PYTHON or
+# CUTEAFD_GATE_VENV is used if set, and one that cannot be run is an error, never
+# replaced. Otherwise it is the gate venv, else python3 itself. Never a checkout's .venv.
+# Callers must stop if this fails: with CUTEAFD_TEST_PYTHON empty, the helper can pick one.
 release_hub_python() {
-  local python
-  for python in "${CUTEAFD_TEST_PYTHON:-}" "${CUTEAFD_GATE_VENV:-$(cuteafd_cache_root)/gate-venv}/bin/python"; do
-    [[ -z "$python" || ! -f "$python" ]] || { printf '%s\n' "$python"; return 0; }
-  done
-  type -P python3
+  local python setting=""
+  if [[ -n "${CUTEAFD_TEST_PYTHON:-}" ]]; then
+    setting=CUTEAFD_TEST_PYTHON python="$CUTEAFD_TEST_PYTHON"
+  elif [[ -n "${CUTEAFD_GATE_VENV:-}" ]]; then
+    setting=CUTEAFD_GATE_VENV python="$CUTEAFD_GATE_VENV/bin/python"
+  else
+    python="$(cuteafd_cache_root)/gate-venv/bin/python"
+  fi
+  if [[ -f "$python" && -x "$python" ]]; then
+    printf '%s\n' "$python"
+  elif [[ -n "$setting" ]]; then
+    echo "cuteafd release: $setting is set, but its Python is not a file that can be run" >&2
+    return 2
+  else
+    type -P python3 || { echo "cuteafd release: python3 is missing" >&2; return 127; }
+  fi
 }
 
-# Print MODEL's revision. A failure prints the helper's own error (redacted) and
-# returns its status, so callers must not discard stderr: only the helper knows
-# whether there is no local refs/main or it could not run. Success prints no warnings.
+# A fixed command: it takes no value from this launch, and names the Python as launches do.
+release_revision_check_hint() {
+  cat <<'TXT'
+To see it, replace MODEL_ID and run this read-only check from the checkout; do not save or share its output:
+  bash -c '. scripts/lib/release-common.sh && python="$(release_hub_python)" && CUTEAFD_TEST_PYTHON="$python" python3 scripts/lib/wip_aot_scopes.py --resolve-revision --model "$1"' check MODEL_ID
+TXT
+}
+
+# Print MODEL's revision. On failure, print one fixed reason and return the helper's
+# status; callers must not discard it. The helper's own text is never shown: it can hold
+# tokens, private addresses or settings, and launcher output is often saved. A reason is
+# named only when the last line matches exactly. Success prints no warnings.
 #
 # An explicit revision or local refs/main needs only the standard library. Asking the
 # Hub for main needs huggingface_hub: the helper uses python3's own, else
@@ -1316,22 +1305,28 @@ release_hub_python() {
 # CUTEAFD_TEST_PYTHON first, so it never reaches its checkout and main-checkout .venv
 # candidates (maxq's main .venv is the quant venv).
 release_resolve_model_revision() {
-  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error status=0 hub_python
+  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error reason status=0 hub_python
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
   if [[ -f "$helper" ]]; then
-    hub_python="$(release_hub_python)" || {
-      echo "cuteafd release: cannot resolve the revision of $model: python3 is missing" >&2
-      return 127
-    }
+    hub_python="$(release_hub_python)" || return
     local -a cmd=(env "CUTEAFD_TEST_PYTHON=$hub_python" python3 "$helper" --resolve-revision --model "$model")
     [[ -z "$explicit" ]] || cmd+=(--revision "$explicit")
     [[ -z "$hf_home" ]] || cmd+=(--hf-home "$hf_home")
     { error="$("${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
     ((status != 0)) || return 0
-    printf 'cuteafd release: cannot resolve the revision of %s (exit %s): %s\n' \
-      "$model" "$status" "$(release_redact_error "$error")" >&2
-    printf 'cuteafd release: a Hub lookup needs huggingface_hub in python3 or in %s\n' \
-      "$(release_redact_error "$hub_python")" >&2
+    case "${error##*$'\n'}" in
+      "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'")
+        reason="huggingface_hub is not installed in python3 or in the Python for Hub lookups; set CUTEAFD_TEST_PYTHON to a Python that has it" ;;
+      "WIP AOT: no local refs/main for $model and HF_HUB_OFFLINE is enabled")
+        reason="there is no local refs/main and HF_HUB_OFFLINE is enabled" ;;
+      *)
+        if python3 -I -c pass >/dev/null 2>&1; then
+          reason="the lookup failed. Its output can hold private values, so it is not shown. $(release_revision_check_hint)"
+        else
+          reason="python3 cannot start"
+        fi ;;
+    esac
+    printf 'cuteafd release: cannot resolve the revision of %s (exit %s): %s\n' "$model" "$status" "$reason" >&2
     return "$status"
   fi
   if [[ -n "$explicit" ]]; then
