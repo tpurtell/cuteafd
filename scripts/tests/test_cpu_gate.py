@@ -28,6 +28,13 @@ def matched_placement_inputs(monkeypatch):
     """Suites under test here are not about placement inputs; test_placement_* use the real resolver."""
     monkeypatch.setattr(gate, 'placement_inputs', lambda source, env, args: ({'stub': True}, None))
 
+
+@pytest.fixture(autouse=True)
+def no_dependency_fetch(monkeypatch):
+    """The fetch step has its own tests (test_cpu_gate_privacy.py)."""
+    monkeypatch.setattr(gate, 'fetch_dependencies', lambda source, root, args, env: None)
+
+
 ARGS = SimpleNamespace(cargo_build_timeout=60, cargo_timeout=60, scripts_timeout=60, skip_live_planners=False, cargo_jobs=4, pytest_jobs=4)
 
 
@@ -289,10 +296,11 @@ def test_failed_live_v4_provenance_is_not_reported_as_skipped(tmp_path, monkeypa
     assert result['status'] == 'failed' and result['failed'] == 4
     assert set(result['failing']) == set(gate.LIVE_PLANNERS)
     assert result['skipped_full_tests'] == result['skipped_live_planners'] == []
-    assert result['error'] == '4 failed; ' + reason
+    assert result['error'] == '4 failed; placement inputs: stale-v4-placement-inputs'
     record = {'task': 't', 'verdict': 'failed', 'head': 'a' * 40, 'dirty': False, 'suites': [result]}
     receipt = gate.render(record)
-    assert '| cargo | failed |' in receipt and reason in receipt
+    assert '| cargo | failed |' in receipt and 'stale-v4-placement-inputs' in receipt
+    assert reason not in receipt and '125a8882' not in receipt
     assert 'live planner tests skipped' not in receipt
     assert 'default tier' not in receipt and 'full tier' in receipt
     assert 'installed-checkpoint planner tests skipped' not in receipt
@@ -544,7 +552,7 @@ def test_missing_nextest_report_cannot_be_masked_by_passing_doctests(tmp_path, m
     result = gate.cargo(ROOT, tmp_path, ARGS, {})
     assert calls[1][4:6] == ['nextest', 'run']
     config = tmp_path / 'nextest.toml'
-    assert str(tmp_path / 'logs/nextest') in config.read_text()
+    assert str(gate.private_logs(tmp_path) / 'nextest') in config.read_text()
     assert calls[1][calls[1].index('--config-file') + 1] == str(config)
     assert result['status'] == 'failed' and result['exit'] != 0
 
@@ -642,40 +650,41 @@ def test_interrupt_stops_running_suites(tmp_path):
             gate.interrupt(15, None)
         worker.join(10)
         assert not worker.is_alive() and result['code'][0] != 0
-        assert gate.run_logged(['true'], log_path, dict(os.environ), tmp_path, 10)[0] == 130
+        assert gate.run_logged(['true'], tmp_path / 'log2', dict(os.environ), tmp_path, 10)[0] == 130
     finally:
         gate.STOPPING.clear()
 
 
-def test_gate_keeps_cargo_cache_and_scrubs_only_script_fixtures(tmp_path, monkeypatch):
+def test_gate_keeps_cargo_cache_and_only_listed_settings(tmp_path, monkeypatch):
     (tmp_path / 'logs').mkdir()
-    inherited = {
-        'CMAKE_C_COMPILER_LAUNCHER': '/tmp/kache',
-        'CMAKE_CXX_COMPILER_LAUNCHER': '/tmp/kache',
-        'CMAKE_CUDA_COMPILER_LAUNCHER': '/tmp/sccache',
-        'CUTEAFD_KACHE': '/tmp/kache',
-        'CUTEAFD_KACHE_MODE': 'enabled',
-        'KACHE_DIR': '/tmp/kache-dir',
-        'CUTEAFD_SCCACHE_DIR': '/tmp/sccache-dir',
-        'SCCACHE_DIR': '/tmp/sccache',
-        'RUSTC_WRAPPER': '/tmp/kache',
-        'RUSTC_WORKSPACE_WRAPPER': '/tmp/kache',
+    tool = tmp_path / 'launcher'
+    tool.write_text('#!/bin/sh\n')
+    tool.chmod(0o755)
+    (tmp_path / 'store').mkdir()
+    kept = {
+        'CMAKE_C_COMPILER_LAUNCHER': str(tool),
+        'CMAKE_CXX_COMPILER_LAUNCHER': str(tool),
+        'CMAKE_CUDA_COMPILER_LAUNCHER': str(tool),
+        'CUTEAFD_KACHE': str(tool),
+        'CUTEAFD_KACHE_CACHE_DIR': str(tmp_path / 'store'),
+        'SCCACHE_DIR': str(tmp_path / 'store'),
+        'RUSTC_WRAPPER': str(tool),
+        'RUSTC_WORKSPACE_WRAPPER': str(tool),
     }
-    for key, value in inherited.items():
+    # Not listed: an outer build's state, names that only share a prefix, and plain names.
+    removed = {'CUTEAFD_KACHE_MODE': 'enabled', 'KACHE_DIR': str(tool), 'CUTEAFD_SCCACHE_DIR': str(tool),
+               'RUSTFLAGS': '-Awarnings', 'CC': 'cc', 'CXX': 'c++', 'PLAIN_LOOKING_NAME': 'FAKE_VALUE'}
+    for key, value in {**kept, **removed}.items():
         monkeypatch.setenv(key, value)
-    for key in gate.scrub_lease_env(os.environ)[1]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv('KEEP_PLAIN_VAR', 'kept')
-    seen_envs = []
+    for key in gate.privacy.LOCK_NAMES:
+        monkeypatch.delenv(key, raising=False)
+    seen = {}
 
     def run_logged(cmd, log_path, env, cwd, timeout):
-        seen_envs.append(dict(env))
-        if 'pytest' in cmd:
-            Path(log_path).write_text('=== 5 passed in 0.10s ===\n')
-        elif '--no-run' in cmd:
-            Path(log_path).write_text(BUILD_OK)
-        else:
-            Path(log_path).write_text('test result: ok. 3 passed; 0 failed; 0 ignored\n')
+        kind = 'scripts' if 'pytest' in cmd else 'build' if '--no-run' in cmd else 'tests'
+        seen[kind] = dict(env)
+        Path(log_path).write_text({'scripts': '=== 5 passed in 0.10s ===\n', 'build': BUILD_OK,
+                                   'tests': 'test result: ok. 3 passed; 0 failed; 0 ignored\n'}[kind])
         return 0, 1.0
 
     monkeypatch.setattr(gate, 'prepare', lambda source, root, owned=False: None)
@@ -687,19 +696,18 @@ def test_gate_keeps_cargo_cache_and_scrubs_only_script_fixtures(tmp_path, monkey
     monkeypatch.setattr(gate, 'validate_full_test_ids', lambda *a: {})
     args = SimpleNamespace(**vars(ARGS), cargo=True, scripts=True, benches=False, jobs=1)
     record = gate.gate(ROOT, tmp_path, args)
-    assert record['status'] == 'pass'
-    expected_scrubbed = sorted(inherited)
-    assert record['scrubbed_env'] == []
-    assert record['suites'][0]['scrubbed_env'] == []
-    assert record['suites'][1]['scrubbed_env'] == expected_scrubbed
-    assert len(seen_envs) == 3
-    for env in seen_envs:
-        assert env.get('KEEP_PLAIN_VAR') == 'kept'
-        for key in expected_scrubbed:
-            if 'CARGO_TARGET_DIR' in env:
-                assert env[key] == inherited[key]
-            else:
-                assert key not in env
+    assert record['status'] == 'pass' and set(seen) == {'build', 'tests', 'scripts'}
+    for kind in ('build', 'tests'):
+        assert {key: seen[kind].get(key) for key in kept} == kept
+        assert seen[kind]['CARGO_NET_OFFLINE'] == 'true'
+    assert not set(kept) & set(seen['scripts'])
+    assert seen['scripts']['CUTEAFD_TEST_PYTHON'] == '/usr/bin/python3'
+    for env in seen.values():
+        assert not set(removed) & set(env)
+        assert env['GIT_CONFIG_GLOBAL'] == os.devnull and env['GIT_CONFIG_NOSYSTEM'] == '1'
+    # Receipts may name listed settings only: any other name could be outside text.
+    for suite in record['suites']:
+        assert not set(removed) - {'CUTEAFD_KACHE_MODE', 'CC', 'CXX'} & set(suite['scrubbed_env'])
 
 
 WORKER_LEASE_ENV = {
@@ -721,7 +729,7 @@ def test_tests_never_inherit_the_gate_or_parent_lease(tmp_path, monkeypatch):
     (tmp_path / 'logs').mkdir()
     for key, value in WORKER_LEASE_ENV.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setenv('PEERSWARM_ROOT', '/kept/root')
+    monkeypatch.setenv('PEERSWARM_ROOT', str(tmp_path))
     monkeypatch.setenv('PEERSWARM_JOB_ID', '661')
     seen = []
 
@@ -747,10 +755,16 @@ def test_tests_never_inherit_the_gate_or_parent_lease(tmp_path, monkeypatch):
     builds = [env for cmd, env in seen if '--no-run' in cmd]
     tests = [env for cmd, env in seen if '--no-run' not in cmd]
     assert len(builds) == 1 and len(tests) == 2
+    # `peerswarm resource exec` itself needs the lease. The command it starts is wrapped, so
+    # Cargo and its build scripts get none of it, and no value is in the arguments.
     assert all(builds[0][key] == value for key, value in WORKER_LEASE_ENV.items())
+    command = next(cmd for cmd, _ in seen if '--no-run' in cmd)
+    names = command[command.index('cargo') - 1].split(',')
+    assert 'CARGO_BUILD_JOBS' in names and not set(gate.privacy.LOCK_NAMES) & set(names)
+    assert not any(value in part for value in ('661:793', '/tmp/claim') for part in command)
     for env in tests:
         assert not set(WORKER_LEASE_ENV) & set(env)
-        assert env['PEERSWARM_ROOT'] == '/kept/root' and env['PEERSWARM_JOB_ID'] == '661'
+        assert 'PEERSWARM_ROOT' not in env and 'PEERSWARM_JOB_ID' not in env
     for suite in record['suites']:
         assert set(WORKER_LEASE_ENV) <= set(suite['scrubbed_env'])
 
@@ -821,18 +835,35 @@ def test_gate_requirements_check_prefers_gate_venv_and_fails_fast_on_mismatch(tm
     main_repo = tmp_path / 'main'
     worktree = tmp_path / 'worktree'
     gate_venv = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/gate-venv/bin'
-    for path in (main_repo / '.venv/bin', worktree, gate_venv):
+    for path in (main_repo / '.venv/bin', main_repo / '.git/worktrees/w', worktree, gate_venv):
         path.mkdir(parents=True)
+    (worktree / '.git').write_text(f'gitdir: {main_repo}/.git/worktrees/w\n')
+    (main_repo / '.git/worktrees/w/commondir').write_text('../..\n')
     for python in (main_repo / '.venv/bin/python', gate_venv / 'python'):
         python.write_text('#!/bin/sh\n')
         python.chmod(0o755)
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(gate, 'REPO', main_repo)
-    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: str(main_repo / '.git') + '\n')
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: pytest.fail('python_for ran a command'))
     monkeypatch.setattr(gate, 'installed_packages', lambda python: dict(expected))
-    # Worktree without .venv linked prefers ~/Developer/cuteafd/peerswarm.state/caches/gate-venv over main checkout's .venv.
+    # A worktree without its own .venv uses the gate venv. A main checkout never uses its own .venv.
+    assert gate.python_for(main_repo) == gate_venv / 'python'
     assert gate.python_for(worktree) == gate_venv / 'python'
-    # Worktree with .venv linked uses its own .venv first.
+    # A link into the main checkout's .venv is not the worktree's own.
+    (worktree / '.venv').symlink_to(main_repo / '.venv')
+    assert gate.python_for(worktree) == gate_venv / 'python'
+    # With no gate venv, or one that links there, the gate stops; it does not fall back.
+    gate_venv.parent.rename(tmp_path / 'moved-venv')
+    for source in (worktree, main_repo):
+        with pytest.raises(SystemExit, match='no usable gate Python'):
+            gate.python_for(source)
+    gate_venv.parent.symlink_to(main_repo / '.venv')
+    with pytest.raises(SystemExit, match='never uses'):
+        gate.python_for(worktree)
+    gate_venv.parent.rename(tmp_path / 'bad-link')
+    (tmp_path / 'moved-venv').rename(gate_venv.parent)
+    # A real .venv of its own comes first.
+    (worktree / '.venv').rename(tmp_path / 'old-link')
     (worktree / '.venv/bin').mkdir(parents=True)
     worktree_py = worktree / '.venv/bin/python'
     worktree_py.write_text('#!/bin/sh\n')
@@ -864,9 +895,9 @@ def test_missing_installed_programs_manifest_surfaces_in_receipt_error(tmp_path,
         monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(8, 1, 0)], [test_id]))
     result = gate.cargo(ROOT, tmp_path, SimpleNamespace(**vars(ARGS), full=False), {})
     assert result['status'] == 'failed' and result['failing'] == [test_id]
-    assert result['error'] == '1 failed; ' + reason
+    assert result['error'] == '1 failed; placement inputs: missing-programs-manifest'
     receipt = gate.render({'task': 't', 'verdict': 'failed', 'head': 'a' * 40, 'dirty': False, 'suites': [result]})
-    assert reason in receipt
+    assert 'missing-programs-manifest' in receipt and reason not in receipt and test_id in receipt
 
 
 def test_help_warns_against_systemd_supplementary_groups():
@@ -1348,7 +1379,8 @@ def test_merge_installed_planners_are_unique_in_input_tests_and_match_programs_e
         'required installed PROGRAMS.json missing: /tmp/PROGRAMS.json',
         'required installed PROGRAMS.json: /tmp/PROGRAMS.json',
     ):
-        assert gate.PLACEMENT_INPUT_ERROR.search(sample) is not None
+        assert [code for code, pattern in gate.PLACEMENT_INPUT_REASONS if pattern.search(sample)] == \
+            ['missing-programs-manifest']
 
 
 @pytest.mark.parametrize('cpus,mem_gib,cap', [(64, 183, 21), (24, 94, 8), (24, 30, 5), (2, 4, 1)])
