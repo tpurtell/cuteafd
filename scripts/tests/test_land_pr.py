@@ -357,11 +357,11 @@ def seed_local_branch(world, branch='work/agy/demo', commit_sha=None):
 
 
 def test_branch_mode_happy_path_creates_best_effort_pr_pushes_dev_and_flips_both_hosts(
-        world, tmp_path, monkeypatch, capsys):
+        world, tmp_path, monkeypatch, capfd):
     seed_local_branch(world, 'work/agy/demo')
     gh_log = fake_create(tmp_path, monkeypatch, reply(world))
     rc = run_branch(world, branch='work/agy/demo', pr_title='Demo landing', pr_body='Automated test body')
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert rc == 0, out.err
     assert git(world.origin, 'rev-parse', 'dev') == world.head
     assert git(world.origin, 'rev-parse', 'refs/heads/work/agy/demo') == world.head
@@ -378,7 +378,7 @@ def test_branch_mode_happy_path_creates_best_effort_pr_pushes_dev_and_flips_both
                                'base': 'dev', 'draft': False, 'maintainer_can_modify': True}]
 
 
-def test_branch_mode_remote_only_branch_reuses_open_pr_and_cleans_temp_ref(world, tmp_path, monkeypatch, capsys):
+def test_branch_mode_remote_only_branch_reuses_open_pr_and_cleans_temp_ref(world, tmp_path, monkeypatch, capfd):
     git(world.work, 'push', '-q', 'origin', f'{world.head}:refs/heads/work/codex/remote-only')
     gh_log = make_fake_gh(tmp_path, monkeypatch, '''
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
@@ -389,7 +389,7 @@ echo "unexpected gh call: $*" >&2
 exit 1
 ''')
     rc = run_branch(world, branch='work/codex/remote-only', sha=None)
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert rc == 0, out.err
     assert git(world.origin, 'rev-parse', 'dev') == world.head
     assert 'https://github.com/tpurtell/cuteafd/pull/42' in out.out
@@ -653,11 +653,11 @@ def test_parse_args_validates_pr_and_branch_modes():
 @pytest.mark.parametrize('body', [
     'Line one\nLine two\n', 'Line one \r\nLine two\r\n\r\n', '  spaces  ', 'caf\u00e9 "quotes" $(x) `y` \\', '', None,
 ])
-def test_record_matches_exactly_what_was_sent(world, tmp_path, monkeypatch, capsys, body):
+def test_record_matches_exactly_what_was_sent(world, tmp_path, monkeypatch, capfd, body):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
     landed(world, run_branch(world, pr_title=' Example landing ', pr_body=body))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     [request] = sent(tmp_path)
     [path] = record_paths(out.out)
     assert path.parent == tmp_path and path.stat().st_mode & 0o777 == 0o600
@@ -697,11 +697,11 @@ def test_record_example_matches_peerswarm(world):
     ('created_at', MISSING), ('created_at', None), ('created_at', 'soon'),
     ('created_at', '2026-12-01T03:00:00.000Z'), ('created_at', '2026-12-1T03:00:00Z'),
 ])
-def test_bad_reply_field_gets_no_record_but_the_same_landing(world, tmp_path, monkeypatch, capsys, path, value):
+def test_bad_reply_field_gets_no_record_but_the_same_landing(world, tmp_path, monkeypatch, capfd, path, value):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world, **{path: value}))
     landed(world, run_branch(world, pr_title='t', pr_body='b'))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert record_paths(out.out) == [], f'BAD REPLY MADE A RECORD: {path}={value!r}'
     assert 'no landing record' in out.err and len(sent(tmp_path)) == 1
     url = reply(world, **{path: value}).get('html_url', '(created)')
@@ -710,11 +710,11 @@ def test_bad_reply_field_gets_no_record_but_the_same_landing(world, tmp_path, mo
 
 
 @pytest.mark.parametrize('body', ['', 'not json', '[]', 'null', '{}', '\udcff'.encode('utf-8', 'surrogatepass').decode('latin-1')])
-def test_created_pr_with_an_unreadable_reply_lands_without_a_record(world, tmp_path, monkeypatch, capsys, body):
+def test_created_pr_with_an_unreadable_reply_lands_without_a_record(world, tmp_path, monkeypatch, capfd, body):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, body)
     landed(world, run_branch(world))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert record_paths(out.out) == [] and 'no landing record' in out.err
     assert f'landed branch work/agy/demo ((created)): dev {world.head}' in out.out
     assert len(sent(tmp_path)) == 1
@@ -733,11 +733,11 @@ def test_created_pr_with_an_unreadable_reply_lands_without_a_record(world, tmp_p
     ('', 1, 'a PR may exist; not retrying'),
 ])
 def test_unclear_or_refused_create_is_sent_once_and_lands(
-        world, tmp_path, monkeypatch, capsys, status, exit_code, message):
+        world, tmp_path, monkeypatch, capfd, status, exit_code, message):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world), status=status, exit_code=exit_code)
     landed(world, run_branch(world))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
     assert record_paths(out.out) == [], 'BAD REPLY MADE A RECORD'
     assert message in out.err and 'continuing with direct local push' in out.err
@@ -751,30 +751,30 @@ def test_unclear_or_refused_create_is_sent_once_and_lands(
     'X-First: 1\r\nHTTP/2.0 201 Created\r\n\r\n', 'HTTP/2.0 201 Created\n',
 ])
 def test_reply_without_a_clear_status_or_body_never_makes_a_record(
-        world, tmp_path, monkeypatch, capsys, prefix, exit_code):
+        world, tmp_path, monkeypatch, capfd, prefix, exit_code):
     """Most prefixes leave a valid reply after a blank line. The rest can't make a record at all."""
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, prefix + json.dumps(reply(world)), status='', exit_code=exit_code)
     landed(world, run_branch(world))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert record_paths(out.out) == [], 'BAD REPLY MADE A RECORD'
     assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
     assert not list(tmp_path.glob('land-pr-record-*')) and 'PRIVATE' not in out.out + out.err
 
 
-def test_create_timeout_is_sent_once_and_lands(world, tmp_path, monkeypatch, capsys):
+def test_create_timeout_is_sent_once_and_lands(world, tmp_path, monkeypatch, capfd):
     assert land.CREATE_TIMEOUT == 30
     monkeypatch.setattr(land, 'CREATE_TIMEOUT', 2)
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world), sleep=20)
     landed(world, run_branch(world, pr_title='PRIVATE-TITLE', pr_body='PRIVATE-BODY'))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
     assert record_paths(out.out) == [] and 'TimeoutExpired' in out.err and 'not retrying' in out.err
     assert 'PRIVATE' not in out.out + out.err
 
 
-def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, monkeypatch, capsys):
+def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, monkeypatch, capfd):
     """The first run may have made a PR, then stopped before dev moved. The next run reuses it."""
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world), status='502 Bad Gateway', exit_code=1)
@@ -787,18 +787,18 @@ def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, mo
     assert stopped == 2 and len(sent(tmp_path)) == 1
     (tmp_path / 'listed').write_text('[{"number": 999, "url": "https://github.com/tpurtell/cuteafd/pull/999"}]')
     landed(world, run_branch(world))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
     assert 'reusing existing open PR' in out.err and record_paths(out.out) == []
     # Once dev has the commit, another run stops before any PR step, and a resume skips that step.
     assert run_branch(world) == 2
     assert run_branch(world, resume_promotion=True) == 0
     assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
-    assert record_paths(capsys.readouterr().out) == []
+    assert record_paths(capfd.readouterr().out) == []
 
 
 @pytest.mark.parametrize('failure', ['mkstemp', 'write', 'print'])
-def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, monkeypatch, capsys, failure):
+def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, monkeypatch, capfd, failure):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
 
@@ -810,17 +810,16 @@ def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, 
     elif failure == 'write':
         monkeypatch.setattr(land.json, 'dump', broken)
     else:
-        real = print
-        monkeypatch.setattr(land, 'print', lambda *a, **k: broken() if str(a[0]).startswith('landing-record-file')
-                            else real(*a, **k), raising=False)
+        real = land.say
+        monkeypatch.setattr(land, 'say', lambda stream, text: not text.startswith('landing-record-file') and real(stream, text))
     landed(world, run_branch(world))
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert record_paths(out.out) == [] and 'no landing record (OSError)' in out.err
     assert not list(tmp_path.glob('land-pr-record-*'))
     assert f'landed branch work/agy/demo (https://github.com/tpurtell/cuteafd/pull/999): dev {world.head}' in out.out
 
 
-def test_promotion_failure_keeps_the_record_and_todays_exit_code(world, tmp_path, monkeypatch, capsys):
+def test_promotion_failure_keeps_the_record_and_todays_exit_code(world, tmp_path, monkeypatch, capfd):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
 
@@ -829,11 +828,11 @@ def test_promotion_failure_keeps_the_record_and_todays_exit_code(world, tmp_path
 
     monkeypatch.setattr(land, 'promote', failed)
     assert run_branch(world) == 3
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert len(record_paths(out.out)) == 1 and 'promotion FAILED' in out.err
 
 
-def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capsys):
+def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capfd):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
 
@@ -843,5 +842,89 @@ def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capsys):
     rc = land.run(branch_args(world), world.hosts,
                   fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT}, push_dev=unclear)
     assert rc == 1
-    assert record_paths(capsys.readouterr().out) == [], 'RECORD BEFORE DEV WAS CONFIRMED'
+    assert record_paths(capfd.readouterr().out) == [], 'RECORD BEFORE DEV WAS CONFIRMED'
     assert not list(tmp_path.glob('land-pr-record-*'))
+
+
+# A real land-pr run in its own process. It breaks a stream at a chosen point, then exits as main() would.
+BROKEN_OUTPUT_CHILD = '''
+import importlib.machinery, importlib.util, json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+c = json.loads(sys.argv[1])
+loader = importlib.machinery.SourceFileLoader('land_pr', c['script'])
+land = importlib.util.module_from_spec(importlib.util.spec_from_loader('land_pr', loader))
+sys.modules['land_pr'] = land
+loader.exec_module(land)
+land.REPO, land.tempfile.tempdir = Path(c['clone']), c['tmp']
+real_push, real_log = land.push_branch_to_dev, land.log
+
+def break_stream():
+    reader, writer = os.pipe()
+    if c['broken'] == 'full':
+        os.set_blocking(writer, False)
+        try:
+            while True:
+                os.write(writer, b'x' * 4096)
+        except BlockingIOError:
+            os.set_blocking(writer, True)
+    else:
+        os.close(reader)
+    os.dup2(writer, 2 if c['broken'].startswith('stderr') else 1)
+    os.close(writer)
+
+def push(plan):
+    dev = real_push(plan)
+    if c['broken'] != 'stderr-after-create':
+        break_stream()
+    return dev
+
+def log(message):
+    real_log(message)
+    if c['broken'] == 'stderr-after-create' and message.startswith('opened best-effort PR'):
+        break_stream()
+
+def fail(*args, **kwargs):
+    raise (land.Refused if c['promote_fails'] and args else OSError)('made-up failure')
+
+land.log = log
+if c['promote_fails']:
+    land.promote = fail
+if c['record'] == 'off':
+    land.write_landing_record = lambda plan: None
+elif c['record'] == 'unwritable':
+    land.tempfile.mkstemp = fail
+hosts = [land.Host(name, Path(c[name]), land.LocalTransport()) for name in ('raptor', 'maxq')]
+sys.exit(land.run(SimpleNamespace(**c['args']), hosts, push_dev=push,
+                  fingerprints=lambda head: {'all': c['fingerprint'], 'v4': c['fingerprint']}))
+'''
+
+
+@pytest.mark.parametrize('record,broken,promote_fails,code', [
+    # "off" is the result without any record output. 120 is what Python already does for a closed stdout.
+    ('off', 'stdout', True, 3), ('on', 'stdout', True, 3), ('unwritable', 'stdout', True, 3),
+    ('off', 'stdout', False, 120), ('on', 'stdout', False, 120),
+    ('off', 'stderr', False, 0), ('on', 'stderr', False, 0), ('unwritable', 'stderr', False, 0),
+    ('off', 'full', True, 3), ('on', 'full', True, 3),
+    ('bad-reply', 'stderr-after-create', False, 0),
+])
+def test_broken_output_never_changes_the_exit_code_or_stops_the_landing(
+        world, tmp_path, monkeypatch, record, broken, promote_fails, code):
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world, **({'head.sha': 'c' * 40} if record == 'bad-reply' else {})))
+    config = dict(script=str(ROOT / 'scripts/dev/land-pr'), clone=str(world.clone), tmp=str(tmp_path),
+                  raptor=str(world.local), maxq=str(world.remote), args=vars(branch_args(world)),
+                  fingerprint=FINGERPRINT, record=record, broken=broken, promote_fails=promote_fails)
+    got = None
+    try:
+        got = subprocess.run([sys.executable, '-c', BROKEN_OUTPUT_CHILD, json.dumps(config)],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode
+    except subprocess.TimeoutExpired:
+        pass
+    assert got is not None, 'THE RECORD OUTPUT BLOCKED THE LANDING'
+    assert git(world.origin, 'rev-parse', 'dev') == world.head, 'THE RECORD OUTPUT STOPPED THE LANDING'
+    assert got == code, 'THE RECORD OUTPUT CHANGED THE EXIT CODE'
+    if not promote_fails:
+        assert link(world.local) == link(world.remote) == world.head
+    if broken in ('stdout', 'full'):  # its path was never shown, so the file is removed
+        assert not list(tmp_path.glob('land-pr-record-*'))
