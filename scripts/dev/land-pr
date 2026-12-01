@@ -336,7 +336,7 @@ def print_notes(notes):
     try:
         sys.stdout.flush()  # normal output goes first, so none of it can complete an unfinished line
     except Exception:
-        pass
+        return  # what's left could still mix with a record line
     deadline = time.monotonic() + NOTES_TIMEOUT
     for stream, text in notes:
         try:
