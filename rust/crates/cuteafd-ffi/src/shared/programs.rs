@@ -467,9 +467,10 @@ impl<'a> Programs<'a> {
         use std::collections::BTreeSet;
         let launch = selected.launch();
         let (family, record) = (launch.family, launch.record);
-        let tracked = (family == SELECTING_FAMILY).then_some(record);
+        // Any other record is always tracked; FP8 only for that family.
+        let tracked = (family == SELECTING_FAMILY || record != cuteafd_core::MlaKvLayout::Fp8).then_some(record);
         if self.mla_record.is_some() { return Err(MlaRecordError::AlreadySelected.into()); }
-        if self.precision_selected && family == SELECTING_FAMILY { return Err(MlaRecordError::AfterPrecision.into()); }
+        if self.precision_selected && tracked.is_some() { return Err(MlaRecordError::AfterPrecision.into()); }
         if record == cuteafd_core::MlaKvLayout::Fp8 {
             selected.selection(&BTreeSet::new())?;
             self.mla_record = tracked;
@@ -2242,6 +2243,58 @@ void mock_sms(int count) {{ sms = count; }}
         for result in run(AttentionPrecision::Fp8) {
             let route = missing.strip_suffix("_bf16").unwrap();
             assert_eq!(result.unwrap().export_name(route), Some(route));
+        }
+    }
+
+    /// GLM 5.3 and ML4 load the launch's own record, including the NoPE programs of an ML4
+    /// `i8:i8` launch, and keep ML4's drafter programs whatever the target's record is. FP8
+    /// launches stay untracked. The names, tags and sizes are written by hand.
+    #[test]
+    fn glm_and_ml4_launches_load_only_their_own_record() {
+        use cuteafd_core::coordinator_programs::launch::LaunchPrograms;
+        use cuteafd_core::MlaKvLayout::{Fp8, I4RopeI8, I8RopeI8, I8};
+        use serde_json::json;
+        let mut entries = Vec::new();
+        for (name, tag, bytes) in [
+            ("glm_producer_m64", "", 656), ("glm_producer_kvi8_m64", "i8", 672), ("glm_producer_kvi4_i8_m64", "i4_i8", 352),
+            ("glm2_sparse_mla_prefill_m4096", "", 656), ("glm2_sparse_mla_prefill_kvi8_m4096", "i8", 672),
+            ("glm2_sparse_mla_prefill_kvi4_i8_m4096", "i4_i8", 352),
+            ("ml4_rank_pack_m64", "", 656), ("ml4_rank_pack_kvi8_i8_m64", "i8_i8", 608),
+            ("ml4_rank_pack_nope_m64", "", 528), ("ml4_rank_pack_nope_kvi8_m64", "i8", 544),
+            ("ml4_draft_producer_m64", "fp8", 656), ("ml4_draft_producer_kvi8_m64", "i8:bf16", 672)] {
+            let mut geometry = json!({"record_bytes": bytes});
+            if !tag.is_empty() { geometry["kv_cache"] = tag.into(); }
+            entries.push(json!({"name": name, "pointers": [{"name": "p"}], "capacity_rows": 64,
+                "scratch_bytes_at_capacity": {"scratch": entries.len() + 1}, "geometry": geometry}));
+        }
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        mock.set(&library, b"mock_sms", 188);
+        mock.set(&library, b"mock_fail", 0);
+        let precision = cuteafd_core::attention::AttentionPrecision::Bf16;
+        for (family, record, exports) in [
+            ("glm5", I8, [("glm_producer_m64", "glm_producer_kvi8_m64"),
+                ("glm2_sparse_mla_prefill_m4096", "glm2_sparse_mla_prefill_kvi8_m4096")]),
+            ("glm5", I4RopeI8, [("glm_producer_m64", "glm_producer_kvi4_i8_m64"),
+                ("glm2_sparse_mla_prefill_m4096", "glm2_sparse_mla_prefill_kvi4_i8_m4096")]),
+            ("mistral_large4", I8RopeI8, [("ml4_rank_pack_m64", "ml4_rank_pack_kvi8_i8_m64"),
+                ("ml4_rank_pack_nope_m64", "ml4_rank_pack_nope_kvi8_m64")])] {
+            let launch = selected(&mock.manifest, LaunchPrograms { family, record, precision });
+            let programs = library.programs().unwrap().for_launch(&launch, None, |_| true).unwrap();
+            assert_eq!(programs.mla_record(), record);
+            for (normal, export) in exports {
+                assert_eq!(programs.export_name(normal), Some(export));
+                assert!(!programs.contains(export), "{export}");
+                programs.program(normal, &["p"]).unwrap();
+                assert_eq!(mock.last(&library, b"mock_loaded"), export);
+            }
+            for draft in ["ml4_draft_producer_m64", "ml4_draft_producer_kvi8_m64"] {
+                assert_eq!(programs.export_name(draft), Some(draft), "{family} {record}");
+            }
+            let fp8 = selected(&mock.manifest, LaunchPrograms { family, record: Fp8, precision: Default::default() });
+            let programs = library.programs().unwrap().for_launch(&fp8, None, |_| false).unwrap();
+            assert_eq!((programs.mla_record, programs.mla_record()), (None, Fp8), "{family}");
+            assert_eq!(programs.export_name(exports[0].0), Some(exports[0].0));
         }
     }
 
