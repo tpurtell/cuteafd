@@ -4504,8 +4504,8 @@ mod tests {
 
     /// The KV flags run-family.sh always passes to `cuteafd plan` (scripts/launch/run-family.sh
     /// plan_draft_args) parse with clap's explicit sources and resolve for each fixed family:
-    /// GLM-served checkpoints, ML4 included, always carry `--draft-kv-cache "$DRAFT_KV_CACHE"`
-    /// (default fp8); MiMo carries --gqa-kv-cache and --swa-kv-cache; every other family its own
+    /// GLM 5.3 and GLM Flash always carry `--draft-kv-cache "$DRAFT_KV_CACHE"` (default fp8).
+    /// ML4's drafter goes through the config instead, but a direct plan takes the flag. MiMo carries --gqa-kv-cache and --swa-kv-cache; every other family its own
     /// key flags (--swa-kv-cache only when SWA_KV_CACHE is configured).
     #[test]
     fn launcher_kv_argv_resolves_for_every_family_it_is_sent_to() {
@@ -4519,8 +4519,9 @@ mod tests {
             args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
             args
         };
-        // Launcher default and an explicit DRAFT_KV_CACHE=bf16 (refused by ML4's FP8-only drafter at serve).
-        for (family, draft, accepted) in [("mistral_large4", "fp8", true), ("mistral_large4", "bf16", false),
+        // ML4's drafter takes exactly the record the flag names. Its windowed rings have no i4.
+        for (family, draft, accepted) in [("mistral_large4", "fp8", true), ("mistral_large4", "bf16", true),
+            ("mistral_large4", "i8", true), ("mistral_large4", "i4", false),
             ("glm5", "fp8", true), ("glm5", "bf16", true), ("glm5_flash", "fp8", true), ("glm5_flash", "bf16", true),
             ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", true),
             ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", true)] {
@@ -4528,7 +4529,12 @@ mod tests {
             assert!(args.explicit_settings.contains("draft_kv_cache"));
             assert_eq!(resolve_family_config(&mut args, family, &Default::default()).is_ok(), accepted,
                 "{family} --draft-kv-cache {draft}");
-            if accepted { options(&args).unwrap(); }
+            if accepted {
+                let layout = options(&args).unwrap().layout.unwrap();
+                if family == "mistral_large4" {
+                    assert_eq!((args.kv.ml4_draft.label(), layout.ml4_draft_kv.label()), (draft, draft));
+                }
+            }
         }
         for family in ["mimo_v2", "muse_spark"] {
             let mut args = plan(&["--draft-kv-cache", "i8"]);
