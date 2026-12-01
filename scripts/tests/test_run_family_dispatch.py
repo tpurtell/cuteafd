@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import ctypes
-import errno
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -924,26 +925,56 @@ def _session_processes(session: int) -> list[int]:
     return found
 
 
-def _stop_in_session(pid: int, session: int) -> None:
-    """Stop `pid` if it's still in `session`. The pidfd keeps naming one process even if its ID is
-    reused. Some Python builds don't have these calls, so use the kernel's. Their numbers are the
-    same on every architecture."""
-    libc = ctypes.CDLL(None, use_errno=True)
+def _kernel_call(number: int, *arguments: int) -> int:
+    """Some Python builds don't have the pidfd calls, so use the kernel's. Their numbers are the same on
+    every architecture."""
+    result = ctypes.CDLL(None, use_errno=True).syscall(*(ctypes.c_long(value) for value in (number, *arguments)))
+    if result < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return result
 
-    def call(number: int, *arguments: int) -> int:
-        result = libc.syscall(*(ctypes.c_long(value) for value in (number, *arguments)))
-        if result < 0 and (code := ctypes.get_errno()) != errno.ESRCH:
-            raise OSError(code, os.strerror(code))
-        return result
 
-    handle = call(434, pid, 0)  # pidfd_open
-    if handle < 0:
-        return
+def _has_exited(handle: int, seconds: float = 0) -> bool:
+    """Wait up to `seconds` for the process that `handle` names to exit."""
+    poll = select.poll()
+    poll.register(handle, select.POLLIN)
+    return bool(poll.poll(seconds * 1000))
+
+
+def _stop(handle: int) -> None:
     try:
-        if os.getsid(pid) == session:
-            call(424, handle, signal.SIGKILL, 0, 0)  # pidfd_send_signal
+        _kernel_call(424, handle, signal.SIGKILL, 0, 0)  # pidfd_send_signal
     except ProcessLookupError:
         pass
+
+
+def _handle_in_session(pid: int, session: int) -> int | None:
+    """A pidfd for `pid`, if it's running in `session`. The handle keeps naming one process even if its
+    ID is reused. That process must still be running after its session is checked. Until it's reaped,
+    nothing else can have its ID, so the session is its own."""
+    try:
+        handle = _kernel_call(434, pid, 0)  # pidfd_open
+    except ProcessLookupError:
+        return None
+    matches = False
+    try:
+        matches = os.getsid(pid) == session and not _has_exited(handle)
+    except ProcessLookupError:
+        pass
+    finally:
+        if not matches:
+            os.close(handle)
+    return handle if matches else None
+
+
+def _stop_in_session(pid: int, session: int) -> None:
+    """Stop `pid` if it's still running in `session`."""
+    handle = _handle_in_session(pid, session)
+    if handle is None:
+        return
+    try:
+        _stop(handle)
     finally:
         os.close(handle)
 
@@ -1001,27 +1032,80 @@ def _run_launcher(command: list[str], *, env: dict[str, str], stdout, stderr,
     raise stopped
 
 
+def test_a_handle_names_only_a_running_process_in_the_right_session() -> None:
+    process = subprocess.Popen(["sleep", "30"], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    handle = None
+    try:
+        handle = _handle_in_session(process.pid, process.pid)
+        assert handle is not None
+        assert _handle_in_session(process.pid, os.getsid(0)) is None, "got a handle in the wrong session"
+        _stop_in_session(process.pid, os.getsid(0))
+        assert not _has_exited(handle, 0.5), "a running process looks stopped"
+        _stop(handle)
+        assert _has_exited(handle, 10), "the process wasn't stopped"
+        # It isn't reaped yet, so its ID and session still exist.
+        assert _handle_in_session(process.pid, process.pid) is None, "got a handle for a stopped process"
+    finally:
+        if handle is not None:
+            os.close(handle)
+        process.kill()  # It isn't reaped yet, so this can't reach another process.
+        process.wait(timeout=10)
+
+
 def test_a_stuck_launcher_and_all_its_children_are_stopped(tmp_path: Path) -> None:
-    pids = tmp_path / "pids"
-    # A child in the launcher's process group, then one that `timeout` runs in another group. Each ends by
-    # itself within 20 s, even if the cleanup is broken.
-    script = """
-sleep 20 & echo $! >> "$1"
-timeout 20 bash -c 'echo $$ >> "$1"; exec sleep 20' _ "$1" & echo $! >> "$1"
-echo $$ >> "$1"; wait"""
-    with (tmp_path / "output").open("wb") as output, pytest.raises(subprocess.TimeoutExpired):
-        _run_launcher(["bash", "-c", script, "launcher", str(pids)], env={"PATH": os.environ["PATH"]}, stdout=output, stderr=output, seconds=5)
-    started = [int(pid) for pid in pids.read_text().split()]
-    assert len(set(started)) == 4, started
-    running = set()
-    for pid in started:
+    started, handles, problems = tmp_path / "started", {}, []
+
+    def open_handles() -> None:
+        """Open a handle for each process while it's running, before the launcher reaches its limit."""
         try:
-            state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
-        except OSError:
-            continue
-        if state not in ("Z", "X"):
-            running.add(pid)
-    assert not running, f"still running after the launcher was stopped: {sorted(running)}"
+            deadline = time.monotonic() + 4
+            while not started.exists() or started.read_text().count("\n") < 4:
+                assert time.monotonic() < deadline, "the processes didn't all start"
+                time.sleep(0.02)
+            pids = {name: int(pid) for name, pid in (line.split() for line in started.read_text().splitlines())}
+            assert len(set(pids.values())) == 4, "some processes have the same ID"
+            session = pids["launcher"]
+            handles["launcher"] = _handle_in_session(session, session)
+            # The launcher is this test's own child. It isn't reaped until every process is stopped.
+            parent = Path(f"/proc/{session}/stat").read_text().rpartition(")")[2].split()[1]
+            assert int(parent) == os.getpid(), "the launcher isn't this test's child"
+            for name, pid in pids.items():
+                if name != "launcher":
+                    handles[name] = _handle_in_session(pid, session)
+            assert None not in handles.values(), f"some processes weren't running in the session: {handles}"
+        except BaseException as error:
+            problems.append(error)
+
+    # A child in the launcher's process group, then one that `timeout` runs in another group. Each ends by
+    # itself within 30 s, even if the cleanup is broken.
+    script = """
+sleep 30 & echo "child $!" >> "$1"
+timeout 30 bash -c 'echo "grandchild $$" >> "$1"; exec sleep 30' _ "$1" & echo "timeout $!" >> "$1"
+echo "launcher $$" >> "$1"; wait"""
+    opener = threading.Thread(target=open_handles)
+    opener.start()
+    try:
+        try:
+            with (tmp_path / "output").open("wb") as output, pytest.raises(subprocess.TimeoutExpired):
+                _run_launcher(["bash", "-c", script, "launcher", str(started)], env={"PATH": os.environ["PATH"]},
+                              stdout=output, stderr=output, seconds=5)
+        finally:
+            opener.join()
+        assert not problems, problems
+        assert set(handles) == {"launcher", "child", "timeout", "grandchild"}
+        deadline = time.monotonic() + 5
+        running = sorted(name for name, handle in handles.items()
+                         if not _has_exited(handle, max(0.0, deadline - time.monotonic())))
+        assert not running, f"still running after the launcher was stopped: {running}"
+    finally:
+        # Only use the handles, so this can't stop any other process.
+        opened = [handle for handle in handles.values() if handle is not None]
+        for handle in opened:
+            _stop(handle)
+        left = [handle for handle in opened if not _has_exited(handle, 10)]
+        for handle in opened:
+            os.close(handle)
+        assert not left, f"{len(left)} processes couldn't be stopped"
 
 
 def test_a_finished_launcher_returns_its_exit_code(tmp_path: Path) -> None:
