@@ -36,8 +36,8 @@ checks the merge commit's parents are exactly (old dev, SHA). In --branch mode
 it attempts a best-effort GitHub PR (unless --no-pr; any gh failure/offline
 error logs a warning and never blocks landing), then atomically pushes
 HEAD:refs/heads/dev using --force-with-lease against the verified origin/dev
-base and re-verifies origin/dev == HEAD. If this run created the PR, it then
-prints one `landing-record-file: PATH` line for PeerSwarm's
+base and re-verifies origin/dev == HEAD. If this run created the PR, it
+prints one `landing-record-file: PATH` line as it exits, for PeerSwarm's
 `merge set-status --landing-record PATH` (the PR then counts as already seen).
 The create request is sent once and never retried, and a missing record never
 changes the landing or its exit code.
@@ -61,7 +61,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import select
 import shlex
 import shutil
 import subprocess
@@ -241,6 +240,7 @@ class Plan:
     branch: str | None = None
     resume_promotion: bool = False
     landing_record: dict | None = None  # set only when this run created the PR
+    notes: list = field(default_factory=list)  # (stream, line) about the record, printed as land-pr exits
 
 
 def pr_view(number):
@@ -321,20 +321,21 @@ def landing_record(plan_, reply, title, body):
             'body_sha256': hashlib.sha256(body.encode()).hexdigest()}
 
 
-def say(stream, text):
-    """Write one short line for the landing record, or return False. Never raises or waits.
+def print_notes(notes):
+    """Print the lines about the landing record. Call this only when the landing is over and its
+    lock is released: a full pipe can block here, which then only delays the exit.
 
     It skips Python's buffer: text left there by a failed write fails again at exit, and Python
-    then changes the exit code. A pipe that is ready for writing takes this much without waiting."""
-    try:
-        fd, data = stream.fileno(), os.fsencode(f'{text}\n')
-        return bool(select.select([], [fd], [], 0)[1]) and os.write(fd, data) == len(data)
-    except Exception:
-        return False
+    then changes the exit code."""
+    for stream, text in notes:
+        try:
+            os.write(stream.fileno(), os.fsencode(f'{text}\n'))
+        except Exception:
+            pass
 
 
 def write_landing_record(plan_):
-    """Write the record to a new private file and print its path. Never affects the landing."""
+    """Write the record to a new private file and note its path. Never affects the landing."""
     if plan_.landing_record is None:
         return
     path = None
@@ -342,15 +343,15 @@ def write_landing_record(plan_):
         handle, path = tempfile.mkstemp(prefix='land-pr-record-', suffix='.json')  # new file, mode 0600
         with os.fdopen(handle, 'w', encoding='ascii') as out:
             json.dump(plan_.landing_record, out, separators=(',', ':'))
-        if not say(sys.stdout, f'landing-record-file: {path}'):
-            raise OSError('cannot print the path')
+        plan_.notes.append((sys.stdout, f'landing-record-file: {path}'))
     except Exception as error:
         try:
             if path is not None:
                 os.unlink(path)
         except OSError:
             pass
-        say(sys.stderr, f'land-pr: warning: no landing record ({type(error).__name__}); the PR stays new in Inbound')
+        plan_.notes.append((sys.stderr, f'land-pr: warning: no landing record ({type(error).__name__}); '
+                                        'the PR stays new in Inbound'))
 
 
 def create_pr_once(plan_, title, body):
@@ -391,8 +392,8 @@ def create_pr_once(plan_, title, body):
     url = url or '(created)'
     log(f'opened best-effort PR {url}')
     if plan_.landing_record is None:
-        say(sys.stderr, 'land-pr: warning: no landing record (the reply did not match the request); '
-            'the PR stays new in Inbound')
+        plan_.notes.append((sys.stderr, 'land-pr: warning: no landing record (the reply did not match the '
+                                        'request); the PR stays new in Inbound'))
     return url
 
 
@@ -747,10 +748,10 @@ def hosts_for(args):
 
 
 def run(args, hosts, fingerprints=head_fingerprints, view=pr_view, merge_pr=pr_merge,
-        create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev):
+        create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, notes=None):
     cleanup_refs = []
     try:
-        return land(args, hosts, fingerprints, view, merge_pr, create_pr, push_dev, cleanup_refs)
+        return land(args, hosts, fingerprints, view, merge_pr, create_pr, push_dev, cleanup_refs, notes)
     finally:
         if getattr(args, 'pr', None) is not None:
             cleanup_refs.append(f'refs/land-pr/{args.pr}')
@@ -774,10 +775,12 @@ def resume_command_hint(planned, args):
 
 
 def land(args, hosts, fingerprints, view, merge_pr,
-         create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None):
+         create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None, notes=None):
     pr_url = None
     try:
         planned = plan(args, hosts[0], fingerprints, view, cleanup_refs=cleanup_refs)
+        if notes is not None:
+            planned.notes = notes
         for target in planned.targets:
             log(f'{STORES[target.kind]}: {target.name} ({"named" if target.named else "current, unchanged"}) '
                 f'INPUTS.json {target.inputs_sha256[:12]}')
@@ -820,7 +823,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
                     pr_url = create_pr(planned, title=getattr(args, 'pr_title', None),
                                        body=getattr(args, 'pr_body', None))
                 dev = push_dev(planned)
-                # dev is confirmed. Print this before promotion, whose failure must not lose it.
+                # dev is confirmed. Promotion can fail after this; the path is printed either way.
                 write_landing_record(planned)
         else:
             dev = merge(planned, merge_pr)
@@ -909,6 +912,14 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    notes = []
+    try:
+        return locked_run(args, notes)
+    finally:
+        print_notes(notes)
+
+
+def locked_run(args, notes):
     BUILDS.mkdir(parents=True, exist_ok=True)
     with open(BUILDS.parent / 'land-pr.lock', 'a') as guard:
         try:
@@ -921,7 +932,7 @@ def main(argv=None):
         except Refused as error:
             log(f'REFUSED before merging: {error}')
             return 2
-        return run(args, hosts)
+        return run(args, hosts, notes=notes)
 
 
 if __name__ == '__main__':

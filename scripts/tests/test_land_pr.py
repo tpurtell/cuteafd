@@ -1,10 +1,12 @@
 """scripts/dev/land-pr: verify, merge, then promote current on every host, fail-closed."""
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -341,12 +343,19 @@ def branch_args(world, branch='work/agy/demo', **overrides):
     return SimpleNamespace(**{**values, **overrides})
 
 
-def run_branch(world, branch='work/agy/demo', fingerprints=None, hosts=None, create_pr=None, **overrides):
+def run_branch(world, branch='work/agy/demo', fingerprints=None, hosts=None, create_pr=None, push_dev=None,
+               **overrides):
     expected = fingerprints or {'all': FINGERPRINT, 'v4': FINGERPRINT}
     kwargs = {'fingerprints': lambda head: expected}
     if create_pr is not None:
         kwargs['create_pr'] = create_pr
-    return land.run(branch_args(world, branch=branch, **overrides), hosts or world.hosts, **kwargs)
+    if push_dev is not None:
+        kwargs['push_dev'] = push_dev
+    notes = []
+    try:
+        return land.run(branch_args(world, branch=branch, **overrides), hosts or world.hosts, notes=notes, **kwargs)
+    finally:
+        land.print_notes(notes)  # as main() does
 
 
 def seed_local_branch(world, branch='work/agy/demo', commit_sha=None):
@@ -673,7 +682,7 @@ def test_record_matches_exactly_what_was_sent(world, tmp_path, monkeypatch, capf
     # The exact bytes PeerSwarm's strict parser accepts (it also has this order in its own test).
     assert path.read_text() == json.dumps(expected, separators=(',', ':'))
     assert path.stat().st_size <= 1024
-    assert out.out.index('landing-record-file: ') < out.out.index('landed branch')
+    assert out.out.index('landed branch') < out.out.index('landing-record-file: ')
     assert 'PRIVATE' not in out.out + out.err
 
 
@@ -782,8 +791,7 @@ def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, mo
     def refused(plan_):
         raise land.Refused('made-up push refusal')
 
-    stopped = land.run(branch_args(world), world.hosts, fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT},
-                       push_dev=refused)
+    stopped = run_branch(world, push_dev=refused)
     assert stopped == 2 and len(sent(tmp_path)) == 1
     (tmp_path / 'listed').write_text('[{"number": 999, "url": "https://github.com/tpurtell/cuteafd/pull/999"}]')
     landed(world, run_branch(world))
@@ -797,7 +805,7 @@ def test_next_run_after_an_unclear_create_makes_no_second_pr(world, tmp_path, mo
     assert record_paths(capfd.readouterr().out) == []
 
 
-@pytest.mark.parametrize('failure', ['mkstemp', 'write', 'print'])
+@pytest.mark.parametrize('failure', ['mkstemp', 'write'])
 def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, monkeypatch, capfd, failure):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
@@ -807,11 +815,8 @@ def test_record_that_cannot_be_saved_never_changes_the_landing(world, tmp_path, 
 
     if failure == 'mkstemp':
         monkeypatch.setattr(land.tempfile, 'mkstemp', broken)
-    elif failure == 'write':
-        monkeypatch.setattr(land.json, 'dump', broken)
     else:
-        real = land.say
-        monkeypatch.setattr(land, 'say', lambda stream, text: not text.startswith('landing-record-file') and real(stream, text))
+        monkeypatch.setattr(land.json, 'dump', broken)
     landed(world, run_branch(world))
     out = capfd.readouterr()
     assert record_paths(out.out) == [] and 'no landing record (OSError)' in out.err
@@ -839,15 +844,14 @@ def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capfd):
     def unclear(plan_):
         raise land.PostPushError('made-up unclear push')
 
-    rc = land.run(branch_args(world), world.hosts,
-                  fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT}, push_dev=unclear)
+    rc = run_branch(world, push_dev=unclear)
     assert rc == 1
     assert record_paths(capfd.readouterr().out) == [], 'RECORD BEFORE DEV WAS CONFIRMED'
     assert not list(tmp_path.glob('land-pr-record-*'))
 
 
-# A real land-pr run in its own process. It breaks a stream at a chosen point, then exits as main() would.
-BROKEN_OUTPUT_CHILD = '''
+# The real main(), with its real lock, in its own process. `broken` breaks a stream at a chosen point.
+LANDING_CHILD = '''
 import importlib.machinery, importlib.util, json, os, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -856,26 +860,19 @@ loader = importlib.machinery.SourceFileLoader('land_pr', c['script'])
 land = importlib.util.module_from_spec(importlib.util.spec_from_loader('land_pr', loader))
 sys.modules['land_pr'] = land
 loader.exec_module(land)
-land.REPO, land.tempfile.tempdir = Path(c['clone']), c['tmp']
-real_push, real_log = land.push_branch_to_dev, land.log
+land.REPO, land.BUILDS, land.tempfile.tempdir = Path(c['clone']), Path(c['tmp']) / 'lock/builds', c['record_dir']
+real_run, real_push, real_log, real_promote = land.run, land.push_branch_to_dev, land.log, land.promote
+real_print_notes = land.print_notes
 
 def break_stream():
     reader, writer = os.pipe()
-    if c['broken'] == 'full':
-        os.set_blocking(writer, False)
-        try:
-            while True:
-                os.write(writer, b'x' * 4096)
-        except BlockingIOError:
-            os.set_blocking(writer, True)
-    else:
-        os.close(reader)
+    os.close(reader)
     os.dup2(writer, 2 if c['broken'].startswith('stderr') else 1)
     os.close(writer)
 
 def push(plan):
     dev = real_push(plan)
-    if c['broken'] != 'stderr-after-create':
+    if c['broken'] in ('stdout', 'stderr'):
         break_stream()
     return dev
 
@@ -884,20 +881,44 @@ def log(message):
     if c['broken'] == 'stderr-after-create' and message.startswith('opened best-effort PR'):
         break_stream()
 
-def fail(*args, **kwargs):
-    raise (land.Refused if c['promote_fails'] and args else OSError)('made-up failure')
+def promote(hosts, targets):
+    (Path(c['tmp']) / 'promotion-ran').touch()
+    if c['promote_fails']:
+        raise land.Refused('made-up promotion failure')
+    return real_promote(hosts, targets)
 
-land.log = log
-if c['promote_fails']:
-    land.promote = fail
+def unwritable(*args, **kwargs):
+    raise OSError('made-up failure')
+
+def print_notes(notes):
+    if c.get('note_fd') is not None:
+        os.dup2(c['note_fd'], 2)  # only the record lines use the test's pipe, not land-pr's own log
+    real_print_notes(notes)
+
+def run(args, hosts, **kwargs):
+    code = real_run(args, hosts, push_dev=push,
+                    fingerprints=lambda head: {'all': c['fingerprint'], 'v4': c['fingerprint']}, **kwargs)
+    if c['signal'] is not None:
+        os.write(c['signal'], b'x')  # the landing is over
+    return code
+
+land.run, land.log, land.promote, land.print_notes = run, log, promote, print_notes
+land.parse_args = lambda argv: SimpleNamespace(**c['args'])
+land.hosts_for = lambda args: [land.Host(name, Path(c[name]), land.LocalTransport()) for name in ('raptor', 'maxq')]
 if c['record'] == 'off':
     land.write_landing_record = lambda plan: None
 elif c['record'] == 'unwritable':
-    land.tempfile.mkstemp = fail
-hosts = [land.Host(name, Path(c[name]), land.LocalTransport()) for name in ('raptor', 'maxq')]
-sys.exit(land.run(SimpleNamespace(**c['args']), hosts, push_dev=push,
-                  fingerprints=lambda head: {'all': c['fingerprint'], 'v4': c['fingerprint']}))
+    land.tempfile.mkstemp = unwritable
+sys.exit(land.main())
 '''
+
+
+def landing_child(world, tmp_path, **changes):
+    config = dict(script=str(ROOT / 'scripts/dev/land-pr'), clone=str(world.clone), tmp=str(tmp_path),
+                  record_dir=str(tmp_path), raptor=str(world.local), maxq=str(world.remote),
+                  args=vars(branch_args(world)), fingerprint=FINGERPRINT, record='on', broken='none',
+                  promote_fails=False, signal=None)
+    return [sys.executable, '-c', LANDING_CHILD, json.dumps({**config, **changes})]
 
 
 @pytest.mark.parametrize('record,broken,promote_fails,code', [
@@ -905,26 +926,90 @@ sys.exit(land.run(SimpleNamespace(**c['args']), hosts, push_dev=push,
     ('off', 'stdout', True, 3), ('on', 'stdout', True, 3), ('unwritable', 'stdout', True, 3),
     ('off', 'stdout', False, 120), ('on', 'stdout', False, 120),
     ('off', 'stderr', False, 0), ('on', 'stderr', False, 0), ('unwritable', 'stderr', False, 0),
-    ('off', 'full', True, 3), ('on', 'full', True, 3),
     ('bad-reply', 'stderr-after-create', False, 0),
 ])
 def test_broken_output_never_changes_the_exit_code_or_stops_the_landing(
         world, tmp_path, monkeypatch, record, broken, promote_fails, code):
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world, **({'head.sha': 'c' * 40} if record == 'bad-reply' else {})))
-    config = dict(script=str(ROOT / 'scripts/dev/land-pr'), clone=str(world.clone), tmp=str(tmp_path),
-                  raptor=str(world.local), maxq=str(world.remote), args=vars(branch_args(world)),
-                  fingerprint=FINGERPRINT, record=record, broken=broken, promote_fails=promote_fails)
-    got = None
-    try:
-        got = subprocess.run([sys.executable, '-c', BROKEN_OUTPUT_CHILD, json.dumps(config)],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode
-    except subprocess.TimeoutExpired:
-        pass
-    assert got is not None, 'THE RECORD OUTPUT BLOCKED THE LANDING'
+    got = subprocess.run(landing_child(world, tmp_path, record=record, broken=broken, promote_fails=promote_fails),
+                         stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode
     assert git(world.origin, 'rev-parse', 'dev') == world.head, 'THE RECORD OUTPUT STOPPED THE LANDING'
     assert got == code, 'THE RECORD OUTPUT CHANGED THE EXIT CODE'
     if not promote_fails:
         assert link(world.local) == link(world.remote) == world.head
-    if broken in ('stdout', 'full'):  # its path was never shown, so the file is removed
-        assert not list(tmp_path.glob('land-pr-record-*'))
+
+
+@pytest.mark.parametrize('promote_fails', [False, True])
+@pytest.mark.parametrize('pipe,stream', [
+    ('full', 'path'), ('partly-full', 'path'), ('shared', 'path'), ('long-path', 'path'),
+    ('full', 'warning'), ('partly-full', 'warning'), ('shared', 'warning'),
+])
+def test_blocked_record_output_can_only_delay_the_exit(
+        world, tmp_path, monkeypatch, pipe, stream, promote_fails):
+    """This test owns the pipe. While the record line is blocked, the landing is over and unlocked."""
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+    changes = dict(promote_fails=promote_fails, record='on' if stream == 'path' else 'unwritable')
+    reader, writer = os.pipe()
+    signal_reader, signal_writer = os.pipe()
+    size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+    filler = child = None
+    try:
+        if pipe == 'long-path':
+            # The line is longer than the whole empty pipe, so the write blocks part of the way through.
+            record_dir = str(tmp_path)
+            while len(record_dir) < 4060:
+                record_dir += '/' + 'd' * min(200, 4060 - len(record_dir) - 1 or 1)
+            os.makedirs(record_dir)
+            changes['record_dir'] = record_dir
+        elif pipe == 'shared':
+            filler = subprocess.Popen(['cat', '/dev/zero'], stdout=writer, stderr=subprocess.DEVNULL)
+        else:
+            os.write(writer, b'x' * (size if pipe == 'full' else size - 10))  # 10 bytes are too few for a line
+        # land-pr's own log also uses stderr, so for a warning the child swaps in the pipe at the end.
+        streams = {'stdout': writer if stream == 'path' else subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+        if stream == 'warning':
+            changes['note_fd'] = writer
+        argv = landing_child(world, tmp_path, signal=signal_writer, **changes)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, pass_fds=(signal_writer, writer), **streams)
+        os.close(signal_writer)
+        signal_writer = None
+        finished = select.select([signal_reader], [], [], 20)[0] and os.read(signal_reader, 1) == b'x'
+        assert finished, 'THE RECORD OUTPUT STOPPED THE LANDING'
+        assert (tmp_path / 'promotion-ran').exists() and git(world.origin, 'rev-parse', 'dev') == world.head
+        expected = 'a' * 40 if promote_fails else world.head
+        assert link(world.local) == link(world.remote) == expected
+        with pytest.raises(subprocess.TimeoutExpired):  # it really is blocked
+            child.wait(timeout=1)
+        with open(tmp_path / 'lock/land-pr.lock', 'a') as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = False
+            except BlockingIOError:
+                locked = True
+        assert not locked, 'THE RECORD OUTPUT HELD THE LANDING LOCK'
+        # Once the pipe is read, the whole line arrives and the exit code is the normal one.
+        if filler is not None:
+            filler.kill()
+            filler.wait()
+        os.close(writer)
+        writer = None
+        output = b''
+        while chunk := os.read(reader, 65536):
+            output += chunk
+        assert child.wait(timeout=20) == (3 if promote_fails else 0), 'THE RECORD OUTPUT CHANGED THE EXIT CODE'
+        if stream == 'path':
+            line = output.split(b'landing-record-file: ', 1)[1].split(b'\n', 1)[0]
+            assert json.loads(Path(os.fsdecode(line)).read_bytes())['pr'] == 999
+            assert pipe != 'long-path' or len(line) + len('landing-record-file: \n') > size
+        else:
+            assert b'land-pr: warning: no landing record (OSError)' in output
+    finally:
+        for process in (child, filler):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+        for fd in (reader, writer, signal_reader, signal_writer):
+            if fd is not None:
+                os.close(fd)
