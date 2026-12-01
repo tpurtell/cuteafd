@@ -5,6 +5,11 @@ fn test_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
     cuteafd_loader::plan::testing::SimulatedHost::raptor().plan_command(binary)
 }
 
+/// A process that starts a launcher: no live root setting, and HOME and TMPDIR inside `private`.
+fn launcher_command(binary: impl AsRef<std::ffi::OsStr>, private: &tempfile::TempDir) -> Command {
+    cuteafd_loader::plan::testing::SimulatedHost::raptor().launcher_command(binary, private.path())
+}
+
 #[test]
 fn plan_accepts_the_global_memory_policy_and_refuses_removed_budget_flags() {
     for (flag, value, accepted) in [
@@ -585,7 +590,8 @@ fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
             std::fs::write(&path, &output.stdout).unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let python = test_command(interpreter).args(["-I", "-c", r#"
+            let private = tempfile::tempdir().unwrap();
+            let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -641,7 +647,8 @@ fn installed_flash_exlr8_bounded_spark_plans_preserve_worker_budget_and_capabili
             std::fs::write(&path, &output.stdout).unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let python = test_command(interpreter).args(["-I", "-c", r#"
+            let private = tempfile::tempdir().unwrap();
+            let python = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -778,7 +785,8 @@ fn installed_real_planner_launch(root: &std::path::Path, capture: &str, snapshot
     let temporary = tempfile::tempdir().unwrap();
     let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
         .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-    let output = test_command(interpreter).args(["-I", "-c", r#"
+    let private = tempfile::tempdir().unwrap();
+    let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import importlib, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -1088,7 +1096,8 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let output = test_command(interpreter).args(["-I", "-c", r#"
+            let private = tempfile::tempdir().unwrap();
+            let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -1102,7 +1111,8 @@ capture_v41_real_planner_launch(*map(Path, sys.argv[2:]))
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let output = test_command(interpreter).args(["-I", "-c", r#"
+            let private = tempfile::tempdir().unwrap();
+            let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -1116,7 +1126,8 @@ capture_kimi_real_planner_launch(*map(Path, sys.argv[2:]))
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
-            let output = test_command(interpreter).args(["-I", "-c", r#"
+            let private = tempfile::tempdir().unwrap();
+            let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))

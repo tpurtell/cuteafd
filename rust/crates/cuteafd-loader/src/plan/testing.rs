@@ -3,6 +3,7 @@
 //! all-zero payloads, so a fixture costs no disk.
 pub mod exlr8;
 pub mod env;
+pub mod process;
 mod header_templates;
 pub use env::SimCluster;
 
@@ -53,8 +54,17 @@ impl SimulatedHost {
     }
 
     /// CLI tests use the same fixture as in-process plans. Normal binaries ignore this input.
+    /// The process inherits no live root setting ([`process::LIVE_ROOT_SETTINGS`]).
     pub fn plan_command(&self, binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-        let mut command = std::process::Command::new(binary);
+        let mut command = process::test_process(binary);
+        command.env("CUTEAFD_TEST_HOST", serde_json::to_string(self).expect("serialize simulated host"));
+        command
+    }
+
+    /// [`Self::plan_command`] for a process that starts a launcher, with its own `HOME` and
+    /// `TMPDIR` inside `private` ([`process::launcher_process`]).
+    pub fn launcher_command(&self, binary: impl AsRef<std::ffi::OsStr>, private: &Path) -> std::process::Command {
+        let mut command = process::launcher_process(binary, private).expect("private HOME and TMPDIR for a launcher");
         command.env("CUTEAFD_TEST_HOST", serde_json::to_string(self).expect("serialize simulated host"));
         command
     }

@@ -254,7 +254,8 @@ mod tests {
             std::fs::write(&deployment_path, serde_json::to_vec(&deployment)?)?;
             let temporary = root.path().join("launch");
             std::fs::create_dir(&temporary)?;
-            let output = std::process::Command::new(&python).args(["-I", "-c", r#"
+            let private = tempfile::tempdir()?;
+            let output = testing::process::launcher_process(&python, private.path())?.args(["-I", "-c", r#"
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
@@ -897,7 +898,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
     /// shell validation and checkpoint recipes are checked by serve.
     fn launch_check() -> Result<()> {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let output = std::process::Command::new("bash")
+        let output = cuteafd_loader::plan::testing::process::test_process("bash")
             .args(["-c", "source \"$1/scripts/lib/release-common.sh\"; for SPARK_COUNT in {1..8}; do release_validate_spark_count || exit; done", "launch-test"])
             .arg(source).output()?;
         assert!(output.status.success(), "launcher count qualification: {}", String::from_utf8_lossy(&output.stderr));
