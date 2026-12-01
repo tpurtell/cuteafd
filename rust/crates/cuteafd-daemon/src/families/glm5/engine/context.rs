@@ -227,14 +227,17 @@ fn prefill_source(cfg: &GlmDsaConfig, index: usize, unit: ContextUnit) -> Prefil
         shards: if source == index { unit.shards } else { unit.source_shards } }
 }
 
+/// [`GlmEngine::record_contracts`].
+fn record_contracts(cfg: &GlmDsaConfig) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..cfg.layers).map(|l| cfg.record_bytes(l)).collect();
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.dedup();
+    out
+}
+
 impl<'a> GlmEngine<'a> {
     /// Record row bytes of each record contract (`cfg.attention_kinds()` order).
-    fn record_contracts(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = (0..self.cfg.layers).map(|l| self.cfg.record_bytes(l)).collect();
-        out.sort_unstable_by(|a, b| b.cmp(a));
-        out.dedup();
-        out
-    }
+    fn record_contracts(&self) -> Vec<usize> { record_contracts(&self.cfg) }
 
     /// Local pool pages per GPU (the scratch page follows them): half the logical ids under
     /// context, all of them otherwise.
@@ -836,6 +839,45 @@ mod tests {
         assert!(covered[..100].iter().all(|&c| c == 0) && covered[100..].iter().all(|&c| c == 1));
         // A 4,096-row lane at an odd page offset needs the full limit on one GPU.
         assert_eq!(commit_blocks(&[RECORD_BYTES], 0, 32, 4096, &ids(66, 0), context_commit_pages(4096) as usize).unwrap().1, 33);
+    }
+
+    /// Split-context prefill with every record, on both models' real layers: each layer's staging
+    /// has its source's record size, its commit plane is that size's, and the commits copy whole
+    /// records. The sizes are written by hand.
+    #[test]
+    fn every_record_gathers_and_commits_at_its_own_size() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+        let limit = context_commit_pages(512) as usize;
+        let seq = ids(9, 1);
+        for config in [cuteafd_loader::plan::testing::glm5_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
+            for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
+                let cfg = GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
+                let contracts = record_contracts(&cfg);
+                assert_eq!(contracts, if cfg.variant.is_glm() { vec![rope] } else { vec![rope, nope] }, "{record}");
+                assert_eq!(contracts.len(), cfg.attention_kinds().len());
+                assert_eq!(record_page_bytes(&cfg) as usize, 64 * rope);
+                for layer in 0..cfg.layers {
+                    let unit = ContextUnit { history: 0, shards: [1, 2], source_shards: [3, 4], commits: 1 };
+                    let bytes = if cfg.rope(layer) { rope } else { nope };
+                    let source = prefill_source(&cfg, layer, unit);
+                    // A layer reading another's latent reads the same record.
+                    assert_eq!((source.record_bytes, cfg.rope(cfg.kv_source(layer))), (bytes, cfg.rope(layer)), "{record} {layer}");
+                    assert_eq!(source.shards, if cfg.owns_kv(layer) { [1, 2] } else { [3, 4] });
+                    assert!(contracts.contains(&bytes));
+                }
+                for rank in 0..2 {
+                    let (table, commits) = commit_blocks(&contracts, rank, 100, 450, &seq, limit).unwrap();
+                    for (plane, &bytes) in contracts.iter().enumerate() {
+                        let at = plane * 3 * limit;
+                        for i in 0..commits {
+                            let (src, dst, size) = (table[at + i] as usize, table[at + limit + i] as usize, table[at + 2 * limit + i] as usize);
+                            assert!(size > 0 && size % bytes == 0 && src % bytes == 0 && dst % bytes == 0, "{record}");
+                            assert_eq!(dst / (64 * bytes), (seq[src / (64 * bytes)] >> 1) as usize, "{record}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Mistral Large 4: one record plane per record contract (656-byte RoPE, 528-byte NoPE pages),

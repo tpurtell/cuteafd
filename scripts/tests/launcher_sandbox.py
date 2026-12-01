@@ -141,6 +141,12 @@ def fake_resolved_settings(args, family, sparks):
             raise SystemExit("GLM5_FLASH_REPLAY_RECORDS=shared keeps the records in one GPU's prefill scratch; serve it without a head split")
         if value("--mla-kv-cache", "fp8") != "fp8":
             result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
+    if family in ("glm5", "mistral_large4"):
+        if value("--mla-kv-cache", "fp8") != "fp8":
+            result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
+        # Only ML4's drafter record reaches the plan's config.
+        if config.get("DRAFT_KV_CACHE", "fp8") != "fp8":
+            result["draft_kv_cache"] = {"value": config["DRAFT_KV_CACHE"], "provenance": "explicit"}
     return result
 
 
