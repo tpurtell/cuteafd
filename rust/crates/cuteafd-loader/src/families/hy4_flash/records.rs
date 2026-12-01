@@ -14,10 +14,17 @@ pub struct KvFormats {
 }
 
 impl KvFormats {
+    /// Whether either layer kind stores a v1 integer MLA record.
+    pub const fn has_int(self) -> bool {
+        self.dsa.int().is_some() || self.swa.int().is_some()
+    }
+
     /// `MLA_KV_CACHE=dsa` with `SWA_KV_CACHE=swa` (`default`: the family's, not named by the
     /// launch). The ring keeps the DSA records' RoPE key. It takes `bf16` or `i8` (a window has
     /// no `i4` record); `fp8` only as the DSA layers' own FP8 record. Until this build serves
-    /// Hy4-flash's integer records (`serving`) both kinds store one BF16 or FP8 record.
+    /// Hy4-flash's integer records (`serving`) both kinds store one BF16 or FP8 record; once
+    /// served, integer KV requires integer records on both MLA and SWA layers (only the 4
+    /// GPU-qualified integer pairs: `i8`/`i8`, `i8:i8`/`i8`, `i4`/`i8`, `i4:i8`/`i8`).
     pub fn resolve(dsa: MlaKvLayout, swa: KvPrecision, default: bool, serving: bool) -> Result<Self> {
         let rope = dsa.format().rope;
         let dsa = dsa.k2_int_with("hy4_flash", serving)?;
@@ -30,10 +37,54 @@ impl KvFormats {
             ensure!(serving, "hy4_flash sliding-window layers store the MLA_KV_CACHE format today: \
                 SWA_KV_CACHE={swa}{} and MLA_KV_CACHE={} must match", if default { " (default)" } else { "" },
                 dsa.format().content);
-            ensure!(swa != KvPrecision::Fp8, "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 \
-                record (SWA rings take bf16 or i8 with MLA_KV_CACHE={dsa})");
+            if swa == KvPrecision::Fp8 {
+                let expected = if dsa.int().is_some() { "i8" } else { "bf16" };
+                anyhow::bail!(
+                    "hy4_flash SWA_KV_CACHE=fp8{} is only the MLA layers' own FP8 record \
+                     (set SWA_KV_CACHE={expected} with MLA_KV_CACHE={dsa})",
+                    if default { " (default)" } else { "" }
+                );
+            }
+            ensure!(
+                dsa.int().is_some() == ring.int().is_some(),
+                "hy4_flash integer KV requires integer records on both MLA and SWA layers \
+                 (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; \
+                 got MLA_KV_CACHE={dsa}, SWA_KV_CACHE={swa}{})",
+                if default { " (default)" } else { "" }
+            );
         }
         Ok(Self { dsa, swa: ring })
+    }
+
+    /// Re-validate an already-constructed `(dsa, swa)` pair against the serving contract
+    /// (shared by `admission::gather` and `Hy4Engine::new_serving` so direct callers cannot bypass
+    /// [`Self::resolve`]).
+    pub fn validate(self) -> Result<Self> {
+        let resolved = Self::resolve(self.dsa, self.swa.format().content, false, HY4_FLASH_K2_MLA_KV_SERVING)?;
+        ensure!(
+            resolved == self,
+            "hy4_flash SWA-512 record {} must keep MLA record {}'s {} RoPE key (expected {})",
+            self.swa,
+            self.dsa,
+            self.dsa.format().rope,
+            resolved.swa
+        );
+        Ok(resolved)
+    }
+
+    /// Refuse 2-GPU `ATTENTION_PLACEMENT=heads` when either layer kind stores an integer KV
+    /// record. Single-GPU (`whole`/`heads`) and 2-GPU `context` (ContextSplit, default) are
+    /// qualified; 2-GPU `heads` remains allowed for BF16/FP8.
+    pub fn check_attention_placement(self, gpus: usize, attention: crate::placement::AttentionPlacement) -> Result<()> {
+        if self.has_int() && gpus == 2 && attention == crate::placement::AttentionPlacement::Heads {
+            anyhow::bail!(
+                "hy4_flash integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) is not qualified with 2-GPU \
+                 ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU",
+                self.dsa,
+                self.swa.format().content
+            );
+        }
+        Ok(())
     }
 
     /// The records of a serve or golden command line: without `--swa-kv-cache` the rings store
@@ -116,10 +167,28 @@ pub(crate) mod tests {
     #[test]
     fn only_storable_dsa_and_swa_pairs_resolve() {
         use MlaKvLayout::*;
-        let expected = [(Bf16, Bf16), (Bf16, I8), (Fp8, Bf16), (Fp8, Fp8), (Fp8, I8), (I8, Bf16), (I8, I8),
-            (I8RopeI8, I8RopeI8), (I4, Bf16), (I4, I8), (I4RopeI8, I8RopeI8)];
+        let expected = [
+            (Bf16, Bf16), (Fp8, Bf16), (Fp8, Fp8),
+            (I8, I8), (I8RopeI8, I8RopeI8), (I4, I8), (I4RopeI8, I8RopeI8),
+        ];
         let found = pairs().iter().map(|pair| (pair.dsa, pair.swa)).collect::<Vec<_>>();
         assert_eq!(found, expected);
+        // Mixed integer/non-integer pairs stay refused fail-closed even when serving=true.
+        for (dsa, swa) in [
+            (Bf16, KvPrecision::I8), (Fp8, KvPrecision::I8),
+            (I8, KvPrecision::Bf16), (I4, KvPrecision::Bf16),
+        ] {
+            let err = KvFormats::resolve(dsa, swa, false, true).unwrap_err().to_string();
+            assert!(err.contains("requires integer records on both MLA and SWA layers"), "{dsa:?} {swa:?}: {err}");
+        }
+        for (dsa, swa) in [(I8, KvPrecision::Fp8), (I4, KvPrecision::Fp8), (Bf16, KvPrecision::Fp8)] {
+            let err = KvFormats::resolve(dsa, swa, false, true).unwrap_err().to_string();
+            assert!(err.contains("only the MLA layers' own FP8"), "{dsa:?} {swa:?}: {err}");
+        }
+        for (dsa, swa) in [(I8RopeI8, KvPrecision::Bf16), (I8RopeI8, KvPrecision::Fp8),
+            (I4RopeI8, KvPrecision::Bf16), (I4RopeI8, KvPrecision::Fp8)] {
+            assert!(KvFormats::resolve(dsa, swa, false, true).is_err(), "{dsa:?} {swa:?}");
+        }
         // Off: one BF16 or FP8 record for both kinds, exactly as before.
         for &dsa in MlaKvLayout::ALL {
             for swa in KvPrecision::ALL {
@@ -129,8 +198,107 @@ pub(crate) mod tests {
         }
         // A command line that names only the DSA record keeps one record for both.
         for dsa in [Bf16, Fp8] { assert_eq!(KvFormats::launch(dsa, None).unwrap(), KvFormats { dsa, swa: dsa }); }
-        assert_eq!(KvFormats::launch(I8, None).is_ok(), HY4_FLASH_K2_MLA_KV_SERVING);
+        assert_eq!(KvFormats::launch(I8, None).unwrap(), KvFormats { dsa: I8, swa: I8 });
+        assert_eq!(KvFormats::launch(I8RopeI8, None).unwrap(), KvFormats { dsa: I8RopeI8, swa: I8RopeI8 });
+        assert!(KvFormats::launch(I4, None).unwrap_err().to_string().contains("no i4 record"));
+        assert!(KvFormats::launch(I4RopeI8, None).unwrap_err().to_string().contains("no i4 record"));
         assert!(KvFormats::resolve(I4, I4.format().content, false, true).unwrap_err().to_string().contains("no i4 record"));
+        // validate() catches directly constructed invalid or RoPE-mismatched pairs.
+        for &(dsa, swa) in &expected {
+            assert_eq!(KvFormats { dsa, swa }.validate().unwrap(), KvFormats { dsa, swa });
+        }
+        for (dsa, swa) in [(Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8RopeI8, I8), (I4RopeI8, I8), (I8, I8RopeI8)] {
+            assert!(KvFormats { dsa, swa }.validate().is_err(), "{dsa:?} {swa:?}");
+        }
+    }
+
+    #[test]
+    fn attention_placement_refuses_only_two_gpu_heads_with_integer_kv() {
+        use crate::placement::AttentionPlacement::{Context, Heads, Layers};
+        for formats in pairs() {
+            // 1 GPU heads (whole) and 2 GPU context are always allowed.
+            formats.check_attention_placement(1, Heads).unwrap();
+            formats.check_attention_placement(2, Context).unwrap();
+            formats.check_attention_placement(2, Layers).unwrap();
+            // 2 GPU heads is refused iff either layer kind is integer; BF16/FP8 stay allowed.
+            let res = formats.check_attention_placement(2, Heads);
+            if formats.has_int() {
+                let err = res.unwrap_err().to_string();
+                assert!(err.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{formats:?}: {err}");
+            } else {
+                res.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn integer_record_programs_match_exact_48_qualified_symbols() {
+        // Exact 48 GPU-qualified integer program symbols from data/2026/12/01/hy4f-48-program-and-c1c4-audit.md.
+        const QUALIFIED_48: [&str; 48] = [
+            "hy4f2_draft_attention_i4",
+            "hy4f2_draft_attention_i4_i8",
+            "hy4f2_draft_attention_i8",
+            "hy4f2_draft_attention_i8_i8",
+            "hy4f2_mla_dsa_decode_i4",
+            "hy4f2_mla_dsa_decode_i4_i8",
+            "hy4f2_mla_dsa_decode_i8",
+            "hy4f2_mla_dsa_decode_i8_i8",
+            "hy4f2_mla_dsa_partial_i4_h0",
+            "hy4f2_mla_dsa_partial_i4_h16",
+            "hy4f2_mla_dsa_partial_i4_i8_h0",
+            "hy4f2_mla_dsa_partial_i4_i8_h16",
+            "hy4f2_mla_dsa_partial_i8_h0",
+            "hy4f2_mla_dsa_partial_i8_h16",
+            "hy4f2_mla_dsa_partial_i8_i8_h0",
+            "hy4f2_mla_dsa_partial_i8_i8_h16",
+            "hy4f2_mla_rank_norm_pack_i4",
+            "hy4f2_mla_rank_norm_pack_i4_i8",
+            "hy4f2_mla_rank_norm_pack_i8",
+            "hy4f2_mla_rank_norm_pack_i8_i8",
+            "hy4f2_mla_swa_decode_i8",
+            "hy4f2_mla_swa_decode_i8_i8",
+            "hy4f2_mla_swa_extend_i8",
+            "hy4f2_mla_swa_extend_i8_i8",
+            "hy4f2_paged_staging_gather_kv_i4",
+            "hy4f2_paged_staging_gather_kv_i4_i8",
+            "hy4f2_paged_staging_gather_kv_i8",
+            "hy4f2_paged_staging_gather_kv_i8_i8",
+            "hy4f_draft_attention_i4",
+            "hy4f_draft_attention_i4_i8",
+            "hy4f_draft_attention_i8",
+            "hy4f_draft_attention_i8_i8",
+            "hy4f_draft_gather_i4",
+            "hy4f_draft_gather_i4_i8",
+            "hy4f_draft_gather_i8",
+            "hy4f_draft_gather_i8_i8",
+            "hy4f_mla_dsa_decode_i4",
+            "hy4f_mla_dsa_decode_i4_i8",
+            "hy4f_mla_dsa_decode_i8",
+            "hy4f_mla_dsa_decode_i8_i8",
+            "hy4f_mla_rank_norm_pack_i4",
+            "hy4f_mla_rank_norm_pack_i4_i8",
+            "hy4f_mla_rank_norm_pack_i8",
+            "hy4f_mla_rank_norm_pack_i8_i8",
+            "hy4f_mla_swa_decode_i8",
+            "hy4f_mla_swa_decode_i8_i8",
+            "hy4f_mla_swa_extend_i8",
+            "hy4f_mla_swa_extend_i8_i8",
+        ];
+        let all_names: Vec<String> = integer_programs().into_keys().collect();
+        assert_eq!(all_names, QUALIFIED_48);
+        // Qualified serving scopes (1-GPU whole + 2-GPU context, excluding refused 2-GPU heads)
+        // cover the exact same 48 integer symbols.
+        let qualified_scopes = [(1, false, 1), (2, true, 1), (2, true, 2)].into_iter()
+            .flat_map(|(gpus, context_split, tp)| [None, Some(tp)].map(|draft_tp| RecordScope { gpus, context_split, draft_tp }));
+        let qualified_names: Vec<String> = pairs().into_iter()
+            .filter(|f| f.has_int())
+            .flat_map(|formats| qualified_scopes.clone().flat_map(move |scope| record_programs(formats, scope)))
+            .filter(|(_, layout)| layout.int().is_some())
+            .map(|(name, _)| name)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(qualified_names, QUALIFIED_48);
     }
 
     #[test]

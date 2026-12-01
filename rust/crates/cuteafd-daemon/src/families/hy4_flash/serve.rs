@@ -115,6 +115,16 @@ impl ServeArgs {
     /// The DSA and SWA records this launch stores; refused here before anything is loaded.
     fn kv_formats(&self) -> Result<KvFormats> { KvFormats::launch(self.kv_format, self.swa_format) }
 
+    /// Validate KV record pair and attention placement together before any checkpoint or GPU work.
+    pub(crate) fn validate_kv_and_placement(&self) -> Result<(KvFormats, &'static str, AttentionPlacement)> {
+        let formats = self.kv_formats()?;
+        let gpus = if self.split_device.is_some() { 2 } else { 1 };
+        let (resolved_attention, attention_placement) =
+            resolve_attention_placement(gpus, self.attention_placement.as_str())?;
+        formats.check_attention_placement(gpus, attention_placement)?;
+        Ok((formats, resolved_attention, attention_placement))
+    }
+
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
         Ok(cuteafd_loader::plan::resolve_decode_rows(
             "hy4_flash",
@@ -409,11 +419,9 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         args.peers.len() <= 6 && args.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == args.peers.len(),
         "Hy4-flash supports 0..=6 distinct Spark peer endpoints"
     );
-    args.kv_formats()?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
+    let (_, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
     args.resolved_decode_rows(gpus)?;
-    let (resolved_attention, attention_placement) =
-        resolve_attention_placement(gpus, args.attention_placement.as_str())?;
     // Resolve after the early decode-width and attention checks, but before admission.
     if args.dfly2.is_none() && args.peers.is_empty() {
         let view = args.attention.selected_view.clone().map(Ok)
@@ -1396,6 +1404,71 @@ mod tests {
         assert!(r_ctx.iter().any(|r| r.allocation.id == "hy4_flash.context_staging.0"));
         assert!(r_ctx.iter().any(|r| r.allocation.id == "hy4_flash.context_staging.1"));
         super::reconcile_runtime_inventory(&admitted_ctx.solved, &inputs_ctx, &w_ctx, &r_ctx)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hy4f_serve_kv_and_attention_placement_matrix() -> anyhow::Result<()> {
+        use clap::Parser;
+        use cuteafd_core::MlaKvLayout as Mla;
+        use cuteafd_loader::families::hy4_flash::records::KvFormats;
+        use cuteafd_loader::placement::AttentionPlacement as Place;
+
+        let parse = |extra: &[&str]| -> anyhow::Result<(KvFormats, &'static str, Place)> {
+            let mut argv = vec!["cuteafd", "serve-hy4f", "--snapshot", "/s", "--native-lib", "/l"];
+            argv.extend_from_slice(extra);
+            let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(argv)?.command
+                else { panic!("expected ServeHy4f") };
+            args.validate_kv_and_placement()
+        };
+
+        // 1. All 7 accepted (MLA, SWA) pairs resolve to exact physical formats on 1-GPU auto/heads and 2-GPU auto/context.
+        let accepted = [
+            ("fp8", "fp8", Mla::Fp8, Mla::Fp8),
+            ("bf16", "bf16", Mla::Bf16, Mla::Bf16),
+            ("fp8", "bf16", Mla::Fp8, Mla::Bf16),
+            ("i8", "i8", Mla::I8, Mla::I8),
+            ("i8:bf16", "i8", Mla::I8, Mla::I8),
+            ("i8:i8", "i8", Mla::I8RopeI8, Mla::I8RopeI8),
+            ("i4", "i8", Mla::I4, Mla::I8),
+            ("i4:bf16", "i8", Mla::I4, Mla::I8),
+            ("i4:i8", "i8", Mla::I4RopeI8, Mla::I8RopeI8),
+        ];
+        for (mla, swa, exp_dsa, exp_swa) in accepted {
+            let expected = KvFormats { dsa: exp_dsa, swa: exp_swa };
+            for (extra, exp_label, exp_place) in [
+                (&["--attention-placement", "auto"][..], "whole", Place::Heads),
+                (&["--attention-placement", "heads"][..], "whole", Place::Heads),
+                (&["--split-device", "1", "--attention-placement", "auto"][..], "context", Place::Context),
+                (&["--split-device", "1", "--attention-placement", "context"][..], "context", Place::Context),
+            ] {
+                let mut flags = vec!["--mla-kv-cache", mla, "--swa-kv-cache", swa];
+                flags.extend_from_slice(extra);
+                assert_eq!(parse(&flags)?, (expected, exp_label, exp_place), "MLA={mla} SWA={swa} {extra:?}");
+            }
+            // Refusal A: 2-GPU heads is allowed for BF16/FP8 (including fp8/bf16) and refused for integer KV.
+            let res = parse(&["--mla-kv-cache", mla, "--swa-kv-cache", swa, "--split-device", "1", "--attention-placement", "heads"]);
+            if expected.has_int() {
+                let err = res.unwrap_err().to_string();
+                assert!(err.contains("2-GPU ATTENTION_PLACEMENT=heads"), "MLA={mla} SWA={swa}: {err}");
+            } else {
+                assert_eq!(res?, (expected, "heads", Place::Heads), "2-GPU heads non-int MLA={mla} SWA={swa}");
+            }
+        }
+
+        // Default serve-hy4f (no KV flags) keeps fp8/fp8.
+        assert_eq!(parse(&[])?, (KvFormats { dsa: Mla::Fp8, swa: Mla::Fp8 }, "whole", Place::Heads));
+
+        // Refusal B: every untested mixed integer/non-integer pair and SWA=i4/invalid fp8 pair fails closed.
+        for (mla, swa) in [
+            ("i8", "bf16"), ("i4", "bf16"), ("bf16", "i8"), ("fp8", "i8"),
+            ("i8", "fp8"), ("i4", "fp8"), ("bf16", "fp8"),
+            ("i8:i8", "bf16"), ("i8:i8", "fp8"), ("i4:i8", "bf16"), ("i4:i8", "fp8"),
+            ("fp8", "i4"), ("bf16", "i4"), ("i8", "i4"), ("i4", "i4"), ("i8:i8", "i4"), ("i4:i8", "i4"),
+        ] {
+            assert!(parse(&["--mla-kv-cache", mla, "--swa-kv-cache", swa]).is_err(),
+                "serve-hy4f must refuse MLA={mla} SWA={swa}");
+        }
         Ok(())
     }
 

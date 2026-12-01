@@ -385,12 +385,14 @@ pub const KIMI_K2_MLA_KV_SERVING: bool = false;
 /// FP8 serve either way.
 pub const HY4_K2_MLA_KV_SERVING: bool = false;
 
-/// Whether this build serves Hy4-flash's v1 integer MLA records: the same four on full-history
-/// DSA layers, and `i8` on its SWA-512 MLA ring (`SWA_KV_CACHE=i8`; no windowed `i4`). The
-/// switch [`MlaKvLayout::hy4_flash`] reads. Its engine stores one BF16/FP8 record for both
-/// layer kinds today, so it stays off until the DSA and SWA caches, prefix pages, DSA partials
-/// and program selection follow their own records. BF16 and FP8 serve either way.
-pub const HY4_FLASH_K2_MLA_KV_SERVING: bool = false;
+/// Whether this build serves Hy4-flash's v1 integer MLA records: the four GPU-qualified
+/// integer pairs (`i8`, `i8:i8`, `i4`, `i4:i8` on full-history DSA layers paired with
+/// `SWA_KV_CACHE=i8`, where the SWA-512 ring keeps the MLA RoPE precision: `i8` or `i8:i8`;
+/// no windowed `i4`). The switch [`MlaKvLayout::hy4_flash`] reads. Untested mixed
+/// integer/non-integer pairs and 2-GPU `ATTENTION_PLACEMENT=heads` with integer KV stay
+/// refused fail-closed; BF16 and FP8 (including `fp8`/`bf16`) serve either way, and `fp8`
+/// stays the default.
+pub const HY4_FLASH_K2_MLA_KV_SERVING: bool = true;
 
 impl MlaKvLayout {
     /// The v1 integer record of a RoPE layer; `None` for BF16 and FP8.

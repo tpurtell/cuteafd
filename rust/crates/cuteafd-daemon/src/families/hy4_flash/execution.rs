@@ -2005,6 +2005,8 @@ impl<'a> Hy4Engine<'a> {
         let max_rows = unit_rows.max(decode_rows);
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4Engine supports 1 or 2 GPUs, got {gpus}");
+        formats.validate()?;
+        formats.check_attention_placement(gpus, attention)?;
         let context_split = match (gpus, attention) {
             (1, AttentionPlacement::Heads) => false,
             (2, AttentionPlacement::Heads) => false,

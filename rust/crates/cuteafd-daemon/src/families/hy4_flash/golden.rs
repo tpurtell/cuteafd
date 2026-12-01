@@ -336,6 +336,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         );
     }
     let (_, attention) = super::serve::resolve_attention_placement(devices.len(), args.attention_placement.as_str())?;
+    formats.check_attention_placement(devices.len(), attention)?;
     let context_split = attention == cuteafd_loader::placement::AttentionPlacement::Context;
     let local_pages = if context_split { max_pages.div_ceil(2).max(16) } else { max_pages };
     let draft_tp = if args.resume_dfly2 && args.tp2_dflash { 2 } else { 1 };

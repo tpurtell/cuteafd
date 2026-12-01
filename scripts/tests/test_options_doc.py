@@ -439,14 +439,18 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default == "0"
                 assert lever["families"] == ["Kimi K3"]
                 assert 'draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"' in (ROOT / "scripts/launch/run-family.sh").read_text()
-            elif key in ("GQA_KV_CACHE", "SWA_KV_CACHE"):
+            elif key in ("GQA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Muse"]:
                 # Muse FP8 stores full and sliding layers alike: both keys name it.
-                assert lever["families"] == ["Muse"]
                 assert default == "family default"
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
                 assert kv_caches("muse_spark")[key][:2] == ["bf16", "fp8"]
+            elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
+                # Hy4-flash integer KV pairs MLA i8/i8:i8/i4/i4:i8 with SWA i8; fp8 stays default.
+                assert default == "family default"
+                assert "`MLA_KV_CACHE=i8`, `i8:i8`, `i4` or `i4:i8` with `SWA_KV_CACHE=i8`" in lever["enable"]
+                assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
+                assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["fp8", "bf16", "i8"]
             elif key == "MLA_KV_CACHE":
-                # GLM Flash is the only family whose opt-in MLA records serve today.
                 assert lever["families"] == ["GLM Flash"]
                 assert default == "family default"
                 assert "`MLA_KV_CACHE=bf16`, `i8` or `i4`" in lever["enable"]

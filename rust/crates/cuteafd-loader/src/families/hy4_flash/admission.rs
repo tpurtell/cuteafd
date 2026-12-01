@@ -275,6 +275,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Use --rtx 1 or --rtx 2.",
         ));
     }
+    let formats = super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format };
+    formats.validate().map_err(|error| {
+        refused(
+            format!("{error:#}"),
+            "Use BF16/FP8 (fp8/fp8, bf16/bf16, fp8/bf16) or a qualified integer pair (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8).",
+        )
+    })?;
+    formats.check_attention_placement(gpus, request.attention).map_err(|error| {
+        refused(
+            format!("{error:#}"),
+            "Use ATTENTION_PLACEMENT=auto/context on 2 GPUs, or 1 GPU.",
+        )
+    })?;
     if request.spark_bytes.len() != ranks {
         return Err(refused(
             format!(

@@ -1845,25 +1845,37 @@ if "--resolve-settings-only" in args:
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
         # The launcher's early record check, like the Rust resolver: GLM 5.3 and ML4 serve fp8
-        # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
-        # record is refused unless the fixture says this build serves its K2 lane. Until then
-        # Hy4-flash's SWA-512 ring stores the MLA record, so the two latents must match.
+        # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Hy4-flash
+        # serves fp8, bf16, fp8/bf16 and the 4 qualified integer pairs (HY4_FLASH_K2_MLA_KV_SERVING),
+        # and Kimi and Hy4 serve bf16 and fp8 (MlaKvLayout::k2_int_with); every other record is
+        # refused unless the fixture says this build serves its K2 lane.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
                   "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
                   "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
         served = {"glm5": ("fp8",), "mistral_large4": ("fp8",),
-                  "glm5_flash": ("fp8", "bf16", "i8", "i4")}.get(family, ("fp8", "bf16"))
-        refused = [f"{k}={v}" for k, v in named.items() if v not in served]
+                  "glm5_flash": ("fp8", "bf16", "i8", "i4"),
+                  "hy4_flash": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")}.get(family, ("fp8", "bf16"))
+        kv_named = {k: v for k, v in named.items() if k.endswith("_KV_CACHE")}
+        refused = [f"{k}={v}" for k, v in kv_named.items() if v not in served]
         if refused and not os.environ.get("STUB_K2_KERNELS"):
             print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
             sys.exit(2)
-        mla, swa = named.get("MLA_KV_CACHE", ""), named.get("SWA_KV_CACHE")
-        if family == "hy4_flash" and swa is not None and swa != mla.split(":")[0] and not os.environ.get("STUB_K2_KERNELS"):
-            print(f"Error: hy4_flash sliding-window layers store the MLA_KV_CACHE format today: "
-                  f"SWA_KV_CACHE={swa} and MLA_KV_CACHE={mla} must match", file=sys.stderr)
-            sys.exit(2)
+        if family == "hy4_flash":
+            mla = named.get("MLA_KV_CACHE", "fp8")
+            swa = named.get("SWA_KV_CACHE", "fp8")
+            mla_int = mla in ("i8", "i8:i8", "i4", "i4:i8")
+            swa_int = swa == "i8"
+            if swa == "fp8" and mla != "fp8":
+                print(f"Error: hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record", file=sys.stderr)
+                sys.exit(2)
+            if mla_int != swa_int:
+                print(f"Error: hy4_flash integer KV requires integer records on both MLA and SWA layers", file=sys.stderr)
+                sys.exit(2)
+            if (mla_int or swa_int) and named.get("RTX_GPUS") == "2" and named.get("ATTENTION_PLACEMENT") == "heads":
+                print("Error: hy4_flash integer KV is not qualified with 2-GPU ATTENTION_PLACEMENT=heads", file=sys.stderr)
+                sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     if checkpoint.get("model_type", "") in ("kimi_k3", "kimi_k31"):
@@ -4618,13 +4630,10 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
 @pytest.mark.parametrize("family, keys, refusal", [
     ("kimi_k3", "MLA_KV_CACHE=i8\n", "needs the K2 kernels"), ("kimi_k3", "MLA_KV_CACHE=i4:i8\n", "needs the K2 kernels"),
     ("kimi_k3", "DRAFT_KV_CACHE=i8\n", "needs the K2 kernels"), ("hy4", "MLA_KV_CACHE=i4\n", "needs the K2 kernels"),
-    ("hy4", "MLA_KV_CACHE=i8:i8\n", "needs the K2 kernels"),
-    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "needs the K2 kernels"),
-    ("hy4_flash", "SWA_KV_CACHE=i8\n", "needs the K2 kernels"),
-    ("hy4_flash", "MLA_KV_CACHE=bf16\n", "must match")])
+    ("hy4", "MLA_KV_CACHE=i8:i8\n", "needs the K2 kernels")])
 def test_refused_kimi_and_hy4_record_stops_nothing_under_restart(tmp_path, family, keys, refusal):
-    """A Kimi / Hy4 integer record (or a Hy4-flash SWA ring the engine cannot store apart) is
-    refused by the Rust resolver (the settings-only plan) before --restart tears anything down."""
+    """A Kimi / Hy4 integer record is refused by the Rust resolver (the settings-only plan)
+    before --restart tears anything down."""
     result = _kv_lane_launch(tmp_path, family, keys, restart=True)
     assert result.returncode == 2, result.stderr
     assert refusal in result.stderr and "nothing was stopped" in result.stderr
@@ -4641,12 +4650,18 @@ def test_refused_kimi_and_hy4_record_stops_nothing_under_restart(tmp_path, famil
     ("kimi_k3", "", "fp8", False), ("kimi_k3", "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=bf16\n", "bf16", False),
     ("hy4", "MLA_KV_CACHE=bf16:bf16\n", "bf16", False), ("hy4_flash", "", "fp8", False),
     ("hy4_flash", "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", "bf16", False),
-    # A build that serves the lane (stubbed) passes the early check.
+    # A build that serves Kimi/Hy4 (stubbed) passes the early check; Hy4-flash serves its qualified
+    # records natively without STUB_K2_KERNELS.
     ("kimi_k3", "MLA_KV_CACHE=i8:bf16\n", "i8", True), ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
-    ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", True)])
+    ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", "fp8", True),
+    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", True),
+    ("hy4_flash", "MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", "i8:i8", True),
+    ("hy4_flash", "MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", "i4", True),
+    ("hy4_flash", "MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", "i4:i8", True)])
 def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys, served, checked):
     """bf16/fp8 serve today: no early check; MLA_KV_CACHE reaches serve in canonical spelling."""
-    result = _kv_lane_launch(tmp_path, family, keys, extra_env={"STUB_K2_KERNELS": "1"})
+    extra_env = {"STUB_K2_KERNELS": "1"} if family != "hy4_flash" else {}
+    result = _kv_lane_launch(tmp_path, family, keys, extra_env=extra_env)
     assert result.returncode == 0, result.stderr
     early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
     assert len(early) == (1 if checked else 0), early
@@ -4658,6 +4673,115 @@ def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys
         assert serve[serve.index("--swa-kv-cache") + 1] == swa
     else:
         assert "--swa-kv-cache" not in serve
+
+
+@pytest.mark.parametrize("keys, rtx, placement, exp_mla, exp_swa", [
+    ("", 1, "auto", "fp8", "fp8"),
+    ("", 1, "heads", "fp8", "fp8"),
+    ("", 2, "auto", "fp8", "fp8"),
+    ("", 2, "context", "fp8", "fp8"),
+    ("", 2, "heads", "fp8", "fp8"),
+    ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", 2, "heads", "bf16", "bf16"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 1, "heads", "fp8", "bf16"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 2, "context", "fp8", "bf16"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 2, "heads", "fp8", "bf16"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 1, "auto", "i8", "i8"),
+    ("MLA_KV_CACHE=i8:bf16\nSWA_KV_CACHE=i8\n", 1, "heads", "i8", "i8"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 2, "auto", "i8", "i8"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 2, "context", "i8", "i8"),
+    ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", 1, "heads", "i8:i8", "i8"),
+    ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", 2, "context", "i8:i8", "i8"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", 1, "heads", "i4", "i8"),
+    ("MLA_KV_CACHE=i4:bf16\nSWA_KV_CACHE=i8\n", 2, "context", "i4", "i8"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 1, "heads", "i4:i8", "i8"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 2, "context", "i4:i8", "i8"),
+])
+def test_hy4_flash_accepted_kv_pairs_and_placements_reach_plan_and_serve(tmp_path, keys, rtx, placement, exp_mla, exp_swa):
+    """All 7 allowed Hy4-flash KV pairs (including fp8/bf16 and 4 qualified integer pairs) reach
+    both plan and serve on qualified placements without STUB_K2_KERNELS."""
+    config, model, _ = _KV_LANES["hy4_flash"]
+    base = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=original\nATTENTION_PLACEMENT={placement}\n")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(tmp_path, config, model, base + keys,
+                                   physical_gpus=(0,) if rtx == 1 else (0, 1),
+                                   extra_args=("--wip", "kv"), encoder_plan=planned,
+                                   deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1})
+    assert result.returncode == 0, result.stderr
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan " in line and "--deployment" in line))
+    assert plan[plan.index("--mla-kv-cache") + 1] == exp_mla
+    if "SWA_KV_CACHE=" in keys:
+        assert plan[plan.index("--swa-kv-cache") + 1] == exp_swa
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line))
+    assert serve[serve.index("--mla-kv-cache") + 1] == exp_mla
+    assert serve[serve.index("--swa-kv-cache") + 1] == exp_swa
+
+
+@pytest.mark.parametrize("keys, rtx, placement, refusal", [
+    # Refusal A: 2-GPU ATTENTION_PLACEMENT=heads with every integer KV pair.
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
+    ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
+    # Refusal B: untested mixed integer/non-integer pairs, fp8 SWA without fp8 MLA, SWA=i4.
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\n", 1, "auto", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=i8\n", 1, "auto", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("SWA_KV_CACHE=i8\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=i8\n", 1, "auto", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", 2, "context", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=fp8\n", 1, "auto", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=fp8\n", 2, "context", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=bf16\n", 2, "context", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n", 1, "auto", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i4\n", 1, "auto", "is not a hy4_flash KV cache format"),
+    ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=i4\n", 1, "auto", "is not a hy4_flash KV cache format"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i4\n", 1, "auto", "is not a hy4_flash KV cache format"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i4\n", 2, "context", "is not a hy4_flash KV cache format"),
+])
+def test_hy4_flash_refused_kv_pairs_and_2gpu_heads_stop_nothing_under_restart(tmp_path, keys, rtx, placement, refusal):
+    """Refusal A (2-GPU heads with integer KV) and Refusal B (untested mixed integer pairs, SWA=i4,
+    non-fp8 MLA with fp8 SWA) fail closed in the launcher BEFORE --restart stops any container."""
+    config, model, _ = _KV_LANES["hy4_flash"]
+    base = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=original\nATTENTION_PLACEMENT={placement}\n")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(tmp_path, config, model, base + keys,
+                                   physical_gpus=(0,) if rtx == 1 else (0, 1),
+                                   extra_args=("--wip", "kv"), encoder_plan=planned,
+                                   deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+                                   restart=True)
+    assert result.returncode == 2, result.stderr
+    assert refusal in result.stderr, result.stderr
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-hy4f --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("speculator, exp_flag", [("auto", "dfly2"), ("dfly2", "dfly2"), ("off", "off")])
+def test_hy4_flash_early_kv_check_passes_resolved_speculator(tmp_path, speculator, exp_flag):
+    """Pre-stop Hy4-flash KV check forwards the resolved drafter state (dfly2 vs off) so drafter
+    programs are checked before --restart stops anything iff drafter is ON."""
+    config = {"model_type": "hy_v4_flash", "num_hidden_layers": 42,
+              "mlp_layer_types": ["dense"] + ["sparse"] * 41, "dfly_num_hidden_layers": 5}
+    base = (f"SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR={speculator}\nVISION=off\nAUDIO=off\n"
+            "CORE_VIEW=original\nMLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(tmp_path, config, "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC", base,
+                                   physical_gpus=(0, 1), extra_args=("--wip", "kv"), encoder_plan=planned,
+                                   deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1})
+    assert result.returncode == 0, result.stderr
+    early = shlex.split(next(line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line))
+    assert early[early.index("--speculator") + 1] == exp_flag, early
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])
