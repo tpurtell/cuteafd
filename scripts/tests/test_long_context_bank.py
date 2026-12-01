@@ -216,6 +216,10 @@ def _is_tool_path(parts: tuple[str, ...]) -> bool:
             return not name.startswith((".", "@"))
         case (".nvm", "versions", "node", _, "lib", "node_modules", scope, name):
             return scope.startswith("@") and not name.startswith(".")
+        case (".nvm", "versions", "node", _, "lib", "node_modules", scope, package, "bin", "claude.exe"):
+            return scope.startswith("@") and not package.startswith(".")  # one native file
+        case (".bun", "install", "global", "node_modules", scope, package, name):  # one native file
+            return scope.startswith("@") and not package.startswith(".") and name in long_context_harness._STANDALONE_TOOLS
     return False
 
 
@@ -368,6 +372,13 @@ def test_mount_check_resolves_links_but_never_the_home(tmp_path, monkeypatch):
     (".rustup/toolchains/fake/bin", True), (".rustup/toolchains/fake/lib", True),
     (".rustup/toolchains/fake/libexec", True), (".nvm/versions/node/v1/bin/node", True),
     (".nvm/versions/node/v1/lib/node_modules/codex", True), (".nvm/versions/node/v1/lib/node_modules/@org/cli", True),
+    (".nvm/versions/node/v1/lib/node_modules/@org/cli/bin/claude.exe", True),
+    (".nvm/versions/node/v1/lib/node_modules/@org/cli/bin", False),
+    (".nvm/versions/node/v1/lib/node_modules/@org/cli/bin/other", False),
+    (".bun/install/global/node_modules/@org/cli/claude", True),
+    (".bun/install/global/node_modules/@org/cli", False), (".bun/install/global/node_modules/@org/cli/other", False),
+    (".bun/install/global/node_modules/cli/bin/claude", False), (".bun/install/global/node_modules/@org/.fake/claude", False),
+    (".bun/install/global/node_modules", False), (".bun/bin/claude", False),
     (".rustup", False), (".rustup/toolchains/fake", False), (".rustup/toolchains/fake/etc", False),
     (".rustup/toolchains/fake/lib/sub", False), (".nvm/versions/node/v1", False), (".nvm/versions/node/v1/bin", False),
     (".nvm/versions/node/v1/bin/other", False), (".nvm/versions/node/v1/lib/node_modules", False),
