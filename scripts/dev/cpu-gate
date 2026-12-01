@@ -65,7 +65,11 @@ checker, before it creates anything there and again before each Rust step. It st
 if the folder changed, also after the build lock is granted. A change after the last
 check, or inside the folder, can still be missed. Cargo builds, tests and benches get
 exactly that folder as CUTEAFD_BUILD_ROOT, with --source too. Placement inputs come
-from it, and an unfiltered gate stops when no set there has the checkout's key.
+from it. Without --skip-live-planners, an unfiltered gate stops when no all-family set
+there has the checkout's key (with --full, no V4 set either). A filtered run uses a
+set with that key or, when there is none, a path that cannot exist, so a test that
+needs the set fails. An unfiltered --skip-live-planners run still uses `current`, and
+most tests that read it do not check its key.
 CUTEAFD_CACHE_ROOT and PEERSWARM_CACHES never reach a child, and must not: run-family.sh
 replaces folders under the cache root, and CUTEAFD_CACHE_ROOT would override the
 private HOME of a launcher that a test starts. Lease settings reach only the PeerSwarm lock commands; after
@@ -84,8 +88,12 @@ Script tests also need ldconfig, node, cmake, bwrap, cc, c++, nm, tmux, curl, jq
 findmnt on PATH, and a peerswarm that the gate can find and whose --version works.
 The gate stops with missing-tool or unusable-tool before any test, because tests
 are skipped without some of them. /usr/bin, /bin, /usr/sbin and /sbin are added
-after the caller's folders. Script tests get a private folder that holds only a link
-to that peerswarm, and no PEERSWARM_* setting.
+after the caller's folders. On PATH, script tests find only a guard for that
+peerswarm, in a private folder, and they get no PEERSWARM_* setting. The guard
+allows --version, and `resource` exec, hold, status and pick with a
+PEERSWARM_STATE_DIR under the gate's TMPDIR. It refuses everything else, and
+--container (it stops containers), before peerswarm starts. A checkout with its own
+peerswarm build still finds that first; conftest.py's private state folder covers it.
 
 What each listed setting accepts. An unset setting uses its default, and an empty
 one keeps its usual meaning. A bad value stops the gate with exit 78 and
@@ -955,13 +963,16 @@ def placement_inputs(source, env, args):
     Returns (record, error). record maps 'all'/'v4' to the chosen path, how it
     was chosen and the key; error is set when a required inventory has no match.
     """
-    if not args.cargo or args.skip_live_planners:
+    focused = bool(getattr(args, 'cargo_filter', None))
+    if not args.cargo or (args.skip_live_planners and not focused):
         return dict(skipped='--skip-live-planners' if args.cargo else 'no cargo suite'), None
     publications = _placement_publications(source)
     started = time.monotonic()
     try:
         fingerprints = publications.checkout_fingerprints(source)
     except (OSError, ValueError, KeyError, AttributeError) as error:
+        if focused:  # no key, so no set can match: see apply_placement_inputs
+            return {kind: dict(key='unknown', how=None, path=None) for kind in PLACEMENT_VARIABLES}, None
         return {}, f'cannot compute placement inputs key for {source} ({error_kind(error)})'
     builds = cuteafd_paths.builds_root(source, lookup_env(env))
 
@@ -1012,11 +1023,18 @@ def placement_inputs(source, env, args):
     return record, '; '.join(errors) or None
 
 
+# Cannot exist. Most tests that read a set do not check its key, so without this they
+# would use `current`, whatever its key. With it, they fail.
+NO_MATCHING_INPUTS = {'all': '/nonexistent/no-matching-placement-inputs/share/PROGRAMS.json',
+                      'v4': '/nonexistent/no-matching-v4-placement-inputs'}
+
+
 def apply_placement_inputs(env, record):
+    """Point each variable at the matching set. A looked-up set with no match never means `current`."""
     for kind, variable in PLACEMENT_VARIABLES.items():
-        entry = record.get(kind) or {}
-        if entry.get('path') and not env.get(variable):
-            env[variable] = entry['path']
+        entry = record.get(kind)
+        if entry and not env.get(variable):
+            env[variable] = entry.get('path') or NO_MATCHING_INPUTS[kind]
     return env
 
 
@@ -1339,12 +1357,14 @@ def scripts(source, root, args, env):
     scrubbed_env = listed([*scrubbed_env, *scrubbed_lease, *extra])
     python = python_for(source)
     # Tests of the real scheduler find peerswarm on PATH: conftest.py removes PEERSWARM_ROOT,
-    # and a new worktree has no build. They get only this binary, in its own folder, with
-    # no PEERSWARM_* setting. conftest.py gives them a private state folder.
+    # and a new worktree has no build. They get a guard in a folder of its own, and no
+    # PEERSWARM_* setting. It starts the checked binary only for the resource commands and
+    # only with a private state folder under this TMPDIR, which conftest.py sets.
     tools = root / 'tmp' / f'gate-bin-{RUN_ID}'
+    program = script_tools(env.get('PATH', ''))
     tools.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not (tools / 'peerswarm').is_symlink():
-        (tools / 'peerswarm').symlink_to(script_tools(env.get('PATH', '')))
+    if not (tools / 'peerswarm').exists():
+        privacy.write_peerswarm_guard(tools, program, root / 'tmp', sys.executable)
     env['PATH'] = os.pathsep.join([str(tools), env['PATH']]) if env.get('PATH') else str(tools)
     # Launch helpers that look for a Python try this one first.
     env['CUTEAFD_TEST_PYTHON'] = str(python)
