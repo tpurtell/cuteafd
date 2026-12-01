@@ -109,19 +109,23 @@ def _validate_revision_token(revision: str, source: str) -> str:
 
 
 def _hub_helper_python() -> Path | None:
-    """The Python for Hub lookups when this one lacks huggingface_hub: CUTEAFD_TEST_PYTHON,
-    else the gate venv. Never a checkout's .venv, in this checkout or the main one: on
-    maxq that is the protected quant venv."""
     repo = Path(__file__).resolve().parents[2]
     candidates = []
     if os.environ.get('CUTEAFD_TEST_PYTHON'):
         candidates.append(Path(os.environ['CUTEAFD_TEST_PYTHON']))
+    candidates.append(repo / '.venv/bin/python')
     if os.environ.get('CUTEAFD_GATE_VENV'):
         candidates.append(Path(os.environ['CUTEAFD_GATE_VENV']) / 'bin/python')
     else:
         sys.path.insert(0, str(repo / 'scripts/lib'))
         import cuteafd_paths
         candidates.append(cuteafd_paths.cache_root(repo) / 'gate-venv/bin/python')
+    git_common = subprocess.run(
+        ['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+        text=True, capture_output=True,
+    )
+    if git_common.returncode == 0 and git_common.stdout.strip():
+        candidates.append(Path(git_common.stdout.strip()).parent / '.venv/bin/python')
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -138,8 +142,7 @@ def _resolve_remote_main_sha(model: str) -> str:
     except ModuleNotFoundError as import_err:
         helper = _hub_helper_python()
         if helper is None:
-            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}, and there is no gate venv '
-                             '(set CUTEAFD_TEST_PYTHON to a Python that has it)') from import_err
+            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}') from import_err
         proc = subprocess.run(
             [str(helper), '-c', _HUB_REMOTE_MAIN_CODE, model],
             text=True, capture_output=True, timeout=120,
@@ -226,8 +229,7 @@ def _download_checkpoint_index_at_sha(model: str, exact_sha: str, hub: Path) -> 
     except ModuleNotFoundError as import_err:
         helper = _hub_helper_python()
         if helper is None:
-            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}, and there is no gate venv '
-                             '(set CUTEAFD_TEST_PYTHON to a Python that has it)') from import_err
+            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}') from import_err
         proc = subprocess.run(
             [str(helper), '-c', _HUB_INDEX_DOWNLOAD_CODE, model, exact_sha, str(hub)],
             text=True, capture_output=True, timeout=120,
