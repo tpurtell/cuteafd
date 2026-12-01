@@ -1139,7 +1139,7 @@ mod tests {
         let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
         let raw = RawManifest::from_manifest_bytes(&std::fs::read(&path).unwrap()).unwrap();
         let plan = AttentionReductionPlan::new(glm::DECODE_ROWS as usize, Some(7), None).unwrap();
-        for config in [glm5_config(), crate::plan::testing::mistral_large4_config()] {
+        for config in [crate::plan::testing::glm5_full_config(), crate::plan::testing::mistral_large4_config()] {
             for (record, rope, nope) in [(Fp8, ("", 656), ("", 528)), (Bf16, ("_kvbf16", 1152), ("_kvbf16", 1024)),
                 (I8, ("_kvi8", 672), ("_kvi8", 544)), (I8RopeI8, ("_kvi8_i8", 608), ("_kvi8", 544)),
                 (I4, ("_kvi4", 416), ("_kvi4", 288)), (I4RopeI8, ("_kvi4_i8", 352), ("_kvi4", 288))] {
@@ -1212,7 +1212,8 @@ mod tests {
 
     /// Two RTX PRO 6000 cards in one host reported totals 3 MiB apart (#68). GLM 5.3's one layers
     /// order, with one page limit from both totals, plans each record either way around. This also
-    /// covers the other placements. A pinned pool charges each record's own KV bytes.
+    /// covers the other placements. A pinned pool charges each record's own KV bytes. This plans the
+    /// two-layer test checkpoint, not GLM 5.3's 78 layers.
     #[test]
     fn unequal_gpus_plan_every_record_and_placement() {
         use crate::placement::AttentionPlacement;

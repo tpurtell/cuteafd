@@ -503,6 +503,17 @@ pub fn mimo_pro_tensors() -> Vec<Tensor> {
 }
 
 /// GLM 5.3's config with two layers (dense, MoE with a shared indexer).
+/// [`glm5_config`] with GLM 5.3's real 78 layers, as zai-org/GLM-5.3 and the K4-MC checkpoint
+/// list them: 3 dense layers, and 21 full and 57 shared indexers. For tests that read only the config.
+pub fn glm5_full_config() -> Value {
+    let mut config = glm5_config();
+    config["num_hidden_layers"] = 78.into();
+    config["first_k_dense_replace"] = 3.into();
+    config["mlp_layer_types"] = (0..78).map(|layer| if layer < 3 { "dense" } else { "sparse" }).collect();
+    config["indexer_types"] = (0..78).map(|layer| if layer < 3 || (layer - 2) % 4 == 0 { "full" } else { "shared" }).collect();
+    config
+}
+
 pub fn glm5_config() -> Value {
     json!({
         "architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa", "vocab_size": 64,
