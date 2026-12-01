@@ -2267,11 +2267,11 @@ fi
 # A non-default GLM-family record is checked by the launch plan's own Rust resolver now.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
   [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$draft_kv_cache" != fp8 ) ]]; then
-  if [[ "$checkpoint_family" == mistral_large4 ]]; then
-    release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv" "DRAFT_KV_CACHE=$draft_kv_cache"
-  else
-    release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv"
-  fi
+  glm_kv_check=("MLA_KV_CACHE=$glm_mla_kv")
+  # GLM 5.3's record writer depends on the core view, so the check needs the launch's own.
+  [[ "$family" != glm5 ]] || glm_kv_check+=("CORE_VIEW=$core_view")
+  [[ "$checkpoint_family" != mistral_large4 ]] || glm_kv_check+=("DRAFT_KV_CACHE=$draft_kv_cache")
+  release_kv_record_check "${glm_kv_check[@]}"
 fi
 # GLM, GLM Flash, Hy4, Hy4-flash, MiMo, Qwen: L2_PREFETCH (off, auto = 3/4 of
 # the L2, or MiB; unset: auto for GLM 5.3, GLM 5.3 Flash, Hy4 and Hy4-flash,

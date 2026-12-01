@@ -103,6 +103,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     let selected = GlmDsaConfig::from_hf(&checkpoint.config).map(|cfg| cfg.with_kv_cache(options.mla_kv))
         .map_or(Ok(None), |cfg| -> anyhow::Result<_> {
             check_record_manifest(&cfg, shape.manifest.is_some())?;
+            crate::families::glm5::core::check_record_writer(&cfg, checkpoint)?;
             Ok(shape.manifest.clone().map(|manifest| select_launch(manifest, &cfg, report)).transpose()?)
         });
     let selected = selected.map(|launch| if let Some(launch) = launch {
@@ -1220,7 +1221,7 @@ mod tests {
         use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
         let dir = tempfile::tempdir().unwrap();
-        write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        write_snapshot(dir.path(), &glm5_config(), &crate::plan::testing::glm5_bf16_attention_tensors(), None);
         let input = PlanInput::open(dir.path()).unwrap();
         let cfg = GlmDsaConfig::from_hf(&glm5_config()).unwrap();
         let manifest = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
@@ -1255,6 +1256,36 @@ mod tests {
         }
     }
 
+    /// FP8 attention weights use the fused FP8-weight producer. The plan refuses every other
+    /// record with them, and names the model and format. FP8 plans the same as before, and
+    /// BF16 attention weights, which use another producer, plan every record.
+    #[test]
+    fn fp8_attention_weights_plan_only_fp8_records() {
+        use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
+        let manifest = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        for (fp8_weights, tensors) in [(true, glm5_tensors(|n, r, k| fp8(n, r, k, None))),
+            (false, crate::plan::testing::glm5_bf16_attention_tensors())] {
+            let hub = tempfile::tempdir().unwrap();
+            let snapshot = hub.path().join("models--zai-org--GLM-5.3/snapshots/test");
+            std::fs::create_dir_all(&snapshot).unwrap();
+            write_snapshot(&snapshot, &glm5_config(), &tensors, None);
+            let input = PlanInput::open(&snapshot).unwrap();
+            for &record in MlaKvLayout::ALL {
+                let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
+                    layout: Some(LayoutOptions { workspace_manifest: Some(manifest.clone()), mla_kv: record,
+                        physical_sms: Some(188), ..native_fixture_options(1) }), ..Default::default() }).unwrap();
+                let refused = fp8_weights && record != MlaKvLayout::Fp8;
+                assert_eq!(report.placement_supported, !refused, "{fp8_weights} {record}: {:?}", report.hints);
+                if refused {
+                    let notes = report.memory_layout.unwrap().notes.join("\n");
+                    assert!(notes.contains(&format!("GLM 5.3 checkpoint zai-org/GLM-5.3 has FP8 attention weights, \
+                        and {record} KV isn't available with them yet")), "{notes}");
+                }
+            }
+        }
+    }
+
     /// Another record is never planned without its programs, or for EXLR8, whose FP8 plans
     /// still work. The refusal says why.
     #[test]
@@ -1262,7 +1293,7 @@ mod tests {
         use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
         use cuteafd_core::MlaKvLayout::{Fp8, I8};
         let dir = tempfile::tempdir().unwrap();
-        write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        write_snapshot(dir.path(), &glm5_config(), &crate::plan::testing::glm5_bf16_attention_tensors(), None);
         let input = PlanInput::open(dir.path()).unwrap();
         let path = dir.path().join("PROGRAMS.json");
         std::fs::write(&path, native_manifest().to_string()).unwrap();

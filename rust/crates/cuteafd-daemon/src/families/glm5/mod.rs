@@ -15,7 +15,7 @@ pub(crate) mod drafter;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::glm5::GlmDsaConfig;
+use cuteafd_loader::families::glm5::{core::check_view_record_writer, GlmDsaConfig};
 use crate::shared::spark_intake::SparkLink;
 
 use std::ffi::c_void;
@@ -610,6 +610,35 @@ mod draft_cli_tests {
             < serve.find("serving_concurrency(").unwrap());
     }
 
+    /// With FP8 attention weights, serve refuses every record but FP8 and names the model and
+    /// format. Golden's `open` makes the same call. Both do so before loading the native library.
+    #[test]
+    fn serve_refuses_other_records_with_fp8_attention_weights() {
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_loader::plan::{checkpoint::{CheckpointView, CoreView}, testing};
+        for (fp8_weights, tensors) in [(true, testing::glm5_tensors(|n, r, k| testing::fp8(n, r, k, None))),
+            (false, testing::glm5_bf16_attention_tensors())] {
+            let hub = tempfile::tempdir().unwrap();
+            let snapshot = hub.path().join("models--zai-org--GLM-5.3/snapshots/test");
+            std::fs::create_dir_all(&snapshot).unwrap();
+            testing::write_snapshot(&snapshot, &testing::glm5_config(), &tensors, None);
+            let view = CheckpointView::select(&snapshot, CoreView::Original).unwrap();
+            for &record in MlaKvLayout::ALL {
+                let cfg = GlmDsaConfig::from_hf(&view.config().unwrap()).unwrap().with_kv_cache(record);
+                let result = check_view_record_writer(&cfg, &view).map_err(|error| format!("{error:#}"));
+                if fp8_weights && record != MlaKvLayout::Fp8 {
+                    assert_eq!(result, Err(format!("GLM 5.3 checkpoint zai-org/GLM-5.3 has FP8 attention weights, \
+                        and {record} KV isn't available with them yet: use MLA_KV_CACHE=fp8")));
+                } else { assert_eq!(result, Ok(()), "{fp8_weights} {record}"); }
+            }
+        }
+        let (open, serve) = (include_str!("mod.rs"), include_str!("serve.rs"));
+        let open = open.split(concat!("pub(crate) fn ", "open(")).nth(1).unwrap();
+        assert!(open.find("check_view_record_writer(&cfg, &view)?").unwrap() < open.find("NativeLibrary::load").unwrap());
+        let serve = serve.split(concat!("async fn ", "run_serve(")).nth(1).unwrap();
+        assert!(serve.find("check_view_record_writer(").unwrap() < serve.find("serving_concurrency(").unwrap());
+    }
+
     /// Serve and golden share these arguments and this selection. With the switch on, each record
     /// is the target's own, whatever the drafter's is. With it off, only FP8 is allowed, and
     /// EXLR8 always needs FP8. The names and geometry are constructed.
@@ -1027,6 +1056,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let native = catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
     check_native_record(record, native)?;
     let cfg = cfg.with_kv_cache(record);
+    if !native { check_view_record_writer(&cfg, &view)?; }
     validate_selected_attention(&view, &cfg)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(cfg.family_id());

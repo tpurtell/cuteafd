@@ -1868,6 +1868,12 @@ if "--resolve-settings-only" in args:
                 sys.exit(2)
             print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
             sys.exit(2)
+        # check_view_record_writer, for the core view the launcher passes.
+        mla = named.get("MLA_KV_CACHE", "fp8")
+        if family == "glm5" and mla != "fp8" and os.environ.get("STUB_FP8_ATTENTION_VIEW") == named["CORE_VIEW"]:
+            print(f"Error: GLM 5.3 checkpoint test/model has FP8 attention weights, and {mla} KV "
+                  "isn't available with them yet: use MLA_KV_CACHE=fp8", file=sys.stderr)
+            sys.exit(2)
         if family == "kimi_k3":
             spec = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
             drafter_snap = args[args.index("--drafter-snapshot") + 1] if "--drafter-snapshot" in args else None
@@ -4705,6 +4711,22 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
         assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
+
+
+@pytest.mark.parametrize("value", ["bf16", "i8", "i8:i8", "i4", "i4:i8"])
+def test_fp8_attention_weights_refuse_the_record_before_restart_stops_anything(tmp_path, value):
+    """The early check gets the launch's core view. If the plan refuses the record for that
+    view's FP8 attention weights, the launch ends before --restart stops anything. The refusal
+    is stubbed; Rust tests cover the rule."""
+    config = {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
+    result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n", restart=True,
+                                   extra_env={"STUB_K2_KERNELS": "1", "STUB_FP8_ATTENTION_VIEW": "original"})
+    assert result.returncode == 2, result.stderr
+    assert f"GLM 5.3 checkpoint test/model has FP8 attention weights, and {value} KV isn't available" in result.stderr
+    assert "nothing was stopped" in result.stderr
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
 
 
 @pytest.mark.parametrize("value, served", [("fp8", False), ("fp8", True), ("bf16", True), ("i8", True)])

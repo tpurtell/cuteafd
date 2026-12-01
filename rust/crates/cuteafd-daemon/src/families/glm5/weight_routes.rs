@@ -344,9 +344,7 @@ pub(super) fn layer_routes(
     ] {
         r.push(false, key, Operation::Tensor(r.weight(op)?))?;
     }
-    let core_attention = [Op::QA, Op::KvA, Op::QB, Op::O].into_iter()
-        .filter_map(|op| cfg.stem(layer, op)).all(|stem|
-            core.get_weight(&stem).is_some() || core.native.contains_key(&stem));
+    let core_attention = cuteafd_loader::families::glm5::core::staged_attention(cfg, layer, core);
     cuteafd_loader::families::glm5::core::validate_attention_format(cfg, layer, core)?;
     let attention = [Op::QA, Op::KvA, Op::QB, Op::KvB, Op::O]
         .into_iter()

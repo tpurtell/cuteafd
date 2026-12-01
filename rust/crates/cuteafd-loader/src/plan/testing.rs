@@ -555,6 +555,17 @@ pub fn write_glm5_dflash2_drafter(dir: &Path) {
         &shapes.iter().map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
 }
 
+/// [`glm5_tensors`] with FP8 experts and BF16 attention weights, as the K4-MC checkpoint's original core has.
+pub fn glm5_bf16_attention_tensors() -> Vec<Tensor> {
+    let attention = |name: &str| name.contains(".self_attn.") && !name.contains(".indexer.");
+    glm5_tensors(|name, n, k| fp8(name, n, k, None)).into_iter()
+        .filter(|(name, ..)| !(attention(name) && name.ends_with(".weight_scale_inv")))
+        .map(|(name, dtype, shape)| {
+            let dtype = if attention(&name) { "BF16" } else { dtype };
+            (name, dtype, shape)
+        }).collect()
+}
+
 /// Every tensor serve-glm stages for `glm5_config`; `expert` supplies layer
 /// 1's routed expert 0 (`model.layers.1.mlp.experts.0`).
 pub fn glm5_tensors(expert: impl Fn(&str, usize, usize) -> Vec<Tensor>) -> Vec<Tensor> {

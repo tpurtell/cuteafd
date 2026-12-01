@@ -52,6 +52,48 @@ pub fn fused_bf16(group: &str, program: &str, names: &[String], native_bf16: boo
     Ok(false)
 }
 
+/// Whether `layer`'s attention runs in stages (trellis or converted cores, and all of ML4's).
+/// Otherwise GLM 5.3 uses a fused producer. Loading and [`check_record_writer`] both use this.
+pub fn staged_attention(cfg: &GlmDsaConfig, layer: usize, inventory: &CoreInventory) -> bool {
+    [Op::QA, Op::KvA, Op::QB, Op::O].into_iter().filter_map(|op| cfg.stem(layer, op)).all(|stem|
+        inventory.get_weight(&stem).is_some() || inventory.native.contains_key(&stem))
+}
+
+/// Refuses records other than FP8 if GLM 5.3 would write them with its fused FP8-weight producer
+/// (`glm_producer`). No GPU has run that producer's other exports, and only plain FP8 attention
+/// weights, like zai-org/GLM-5.3's, use it. The plan, the launcher's early check, serve and
+/// golden all call this. FP8 records always pass, and nothing is read for them.
+pub fn check_record_writer(cfg: &GlmDsaConfig, checkpoint: &Checkpoint) -> Result<()> {
+    if !cfg.variant.is_glm() || cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 { return Ok(()); }
+    let inventory = CoreInventory::from_checkpoint(cfg, checkpoint)?;
+    for layer in 0..cfg.layers {
+        if staged_attention(cfg, layer, &inventory) { continue; }
+        let group = [Op::QA, Op::KvA, Op::QB, Op::KvB, Op::O].into_iter()
+            .filter_map(|op| cfg.weight(layer, op)).collect::<Vec<_>>();
+        let bf16 = fused_bf16("attention", "glm_producer / glm_o", &group, true, |name| Ok(checkpoint.header(name)
+            .with_context(|| format!("missing {name} header"))?.dtype.clone()))?;
+        ensure!(bf16, "GLM 5.3 checkpoint {} has FP8 attention weights, and {} KV isn't available with them yet: \
+            use MLA_KV_CACHE=fp8", model_name(&checkpoint.snapshot), cfg.kv_cache);
+    }
+    Ok(())
+}
+
+/// [`check_record_writer`] for a launch's core view, for callers with no open checkpoint: the
+/// launcher's early check, serve and golden. It reads only the coordinator's headers, and opens
+/// nothing for ML4 or FP8 records. Callers refuse EXLR8 records first.
+pub fn check_view_record_writer(cfg: &GlmDsaConfig, view: &crate::plan::checkpoint::CheckpointView) -> Result<()> {
+    if !cfg.variant.is_glm() || cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 { return Ok(()); }
+    check_record_writer(cfg, &Checkpoint::coordinator_view(view, false, false)?)
+}
+
+/// `org/model` from a Hugging Face snapshot path, else the path itself.
+fn model_name(snapshot: &std::path::Path) -> String {
+    snapshot.ancestors().find_map(|dir| {
+        let (org, model) = dir.file_name()?.to_str()?.strip_prefix("models--")?.split_once("--")?;
+        Some(format!("{org}/{model}"))
+    }).unwrap_or_else(|| snapshot.display().to_string())
+}
+
 pub fn validate_attention_format(cfg: &GlmDsaConfig, layer: usize, inventory: &CoreInventory)
     -> std::result::Result<(), UnsupportedAttentionFormat> {
     if cfg.variant.is_glm() { return Ok(()); }
