@@ -50,9 +50,9 @@ recording each bench's medians. Everything lives under
 pytest's basetemp. Submodules are initialized at their pinned commits first.
 Compiling (cargo test --no-run) holds a build slot (scripts/build/build-slot.sh,
 slot 0 is build.lock); running the tests holds none. Each suite has its own
-timeout. The python is the worktree's own .venv, else <cache root>/gate-venv,
-verified against scripts/dev/gate-requirements.txt. The gate stops when neither
-works. It never uses a main checkout's .venv or another checkout's.
+timeout. The python is always <cache root>/gate-venv, verified against
+scripts/dev/gate-requirements.txt. The gate stops when it is missing or does not
+match, and never installs anything.
 
 Inherited settings (scripts/lib/gate_privacy.py SETTINGS): the gate restarts itself
 once with only the settings listed there, and stops if any other is left. Each child
@@ -66,9 +66,41 @@ build settings. Lease settings reach only the PeerSwarm lock commands; after
 then run offline, without Git's global or system configuration or the saved
 Hugging Face login.
 
-This does not keep secrets from every test. Tests run as the same user and can
-still open private files (HOME stays real for Rust tests) or read /proc for the
-processes above the gate. It limits what tests inherit and what the gate shares.
+This keeps inherited settings out of tests. It does not keep every secret from
+them. Tests run as the same user, so they can still open private files (HOME stays
+real for Rust tests). They can also read /proc for the processes above the gate and
+for a running lock command, which holds the lease settings. The gate limits what
+tests inherit and what it shares.
+
+What each listed setting accepts. An unset setting uses its default, and an empty
+one keeps its usual meaning. A bad value stops the gate with exit 78 and
+`invalid-setting: NAME (value withheld)`. A plain path is absolute, has no `..`,
+and uses only letters, digits and `. _ + - /`.
+  PATH                              plain folders that exist; others are dropped
+                                    (also ones with spaces, such as WSL's
+                                    /mnt/c/Program Files), and a required tool
+                                    that is then missing stops the gate
+  HOME                              a plain folder that exists
+  PEERSWARM_ROOT, RUSTUP_HOME, HF_HOME, CUTEAFD_DEPLOYMENT_TEST_HF_HOME,
+  CUTEAFD_V4_PLACEMENT_INPUTS       a plain folder that exists
+  CUTEAFD_DEPLOYMENT_TEST_PROGRAMS  a plain file that exists
+  PEERSWARM_CACHES, PEERSWARM_STATE_DIR, CUTEAFD_CACHE_ROOT, CUTEAFD_BUILD_ROOT,
+  CARGO_HOME, SCCACHE_DIR, CUTEAFD_KACHE_CACHE_DIR
+                                    a plain folder, or a new one in a folder
+                                    that exists
+  CUTEAFD_KACHE_REMOTE              a plain path; when it is unavailable, the
+                                    gate warns and uses plain compilers
+  CUTEAFD_KACHE                     1, or an executable's plain path or name
+  PEERSWARM_BIN, RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER,
+  CMAKE_{C,CXX,CUDA}_COMPILER_LAUNCHER
+                                    an executable's plain path or name; another
+                                    build's compiler-cache.sh is ignored
+  CUTEAFD_KACHE_MAX_SIZE            bytes, or a number with KiB/MiB/GiB/TiB
+  CUTEAFD_KACHE_TIMEOUT_SECONDS     1 to 99999
+  CUTEAFD_BUILD_CACHES              on or off
+  CUTEAFD_TEST_JOBS, CUTEAFD_TEST_THREAD_CAP, and the build lock's
+  CARGO_BUILD_JOBS                  1 to 9999
+PeerSwarm sets the lease settings. Their formats are in gate_privacy.py.
 
 Raw output is private: each run writes new owner-only (0600) files in its own 0700
 logs/private-<run>/ directory, nextest's JUnit report included. The job log, stdout,
@@ -285,7 +317,7 @@ def error_kind(error):
 
 def child_env(*receivers):
     """The checked settings for a child of this process (see gate_privacy.SETTINGS)."""
-    return privacy.select(os.environ, REPO, *receivers)
+    return privacy.select(os.environ, *receivers)
 
 
 def lock_env(env):
@@ -316,8 +348,7 @@ def checked(cmd, **kwargs):
 
 
 def gate_venv_for(env=None):
-    """Shared host gate venv (<cache root>/gate-venv, peerswarm.state/caches/gate-venv);
-    the only shared one the gate uses, so maxq's quant venv is never touched."""
+    """Shared host gate venv (<cache root>/gate-venv, peerswarm.state/caches/gate-venv)."""
     return cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
 
 
@@ -364,22 +395,12 @@ def check_venv(python, requirements=GATE_REQUIREMENTS):
 
 
 def python_for(source):
-    """The worktree's own .venv, else the gate venv. Never a main checkout's .venv, not even
-    through a link: it can be a protected quant venv (maxq). Never another checkout's."""
-    source = Path(source).resolve()
-    own = source / '.venv'
-    shared = gate_venv_for()
-    if own.is_dir() and own.resolve() == own and not privacy.in_main_venv(own, source):
-        venv = own
-    elif privacy.in_main_venv(shared, source) or privacy.in_main_venv(shared, REPO):
-        raise SystemExit(f"cpu-gate: {shared} links into the main checkout's .venv, which the gate never uses")
-    else:
-        venv = shared
+    """The gate venv's Python, the same for every checkout. Never installs or falls back."""
+    venv = gate_venv_for()
     python = venv / 'bin/python'
     if not python.is_file():
-        raise SystemExit(f'cpu-gate: no usable gate Python at {python} '
-                         f'(create {shared} with: uv venv --python 3.12 {shared} && '
-                         f'uv pip sync --python {shared}/bin/python {GATE_REQUIREMENTS})')
+        raise SystemExit(f'cpu-gate: no gate Python at {python} (create it with: uv venv --python 3.12 {venv} && '
+                         f'uv pip sync --python {python} {GATE_REQUIREMENTS})')
     return check_venv(python)
 
 
@@ -1590,7 +1611,7 @@ def restart_clean():
     Afterwards this process's own /proc environment is clean too. The flag is an argument,
     never a setting, and skips nothing: with it, any other setting left stops the gate."""
     try:
-        clean = privacy.select(os.environ, REPO, *privacy.RECEIVERS)
+        clean = privacy.select(os.environ, *privacy.RECEIVERS)
     except privacy.BadSetting as error:
         log(f'invalid-setting: {error.args[0]} (value withheld); stopped before any test')
         sys.exit(BAD_SETTING_EXIT)
@@ -1600,12 +1621,10 @@ def restart_clean():
             log('unlisted-settings: settings outside the list are still present; stopped before any test')
             sys.exit(BAD_SETTING_EXIT)
         return
-    python = sys.executable
-    if not python or privacy.in_main_venv(Path(python).parent, REPO):
-        python = shutil.which('python3', path=clean['PATH'])
-        if not python:
-            log("no python3 on PATH outside the main checkout's .venv")
-            sys.exit(BAD_SETTING_EXIT)
+    python = sys.executable or shutil.which('python3', path=clean['PATH'])
+    if not python:
+        log('no python3 on PATH')
+        sys.exit(BAD_SETTING_EXIT)
     sys.stdout.flush()
     sys.stderr.flush()
     os.execve(python, [python, str(Path(__file__).resolve()), CLEAN_FLAG, *sys.argv[1:]], clean)

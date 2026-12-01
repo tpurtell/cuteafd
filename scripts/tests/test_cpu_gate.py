@@ -828,47 +828,24 @@ def test_named_step5_refusal_cases_are_not_full_tier_exclusions():
     assert 'plan::families::step5::tests::nvfp4_min_card_admits_native_w4a4_and_bf16_root_stays_reference_only' in gate.FULL_TESTS
 
 
-def test_gate_requirements_check_prefers_gate_venv_and_fails_fast_on_mismatch(tmp_path, monkeypatch):
+def test_gate_requirements_check_uses_only_the_gate_venv_and_fails_fast(tmp_path, monkeypatch):
     expected = gate.parse_requirements()
     assert len(expected) >= 40 and expected.get('pytest') == '9.1.1'
     assert 'torch' not in expected and 'transformers' not in expected
-    main_repo = tmp_path / 'main'
-    worktree = tmp_path / 'worktree'
-    gate_venv = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/gate-venv/bin'
-    for path in (main_repo / '.venv/bin', main_repo / '.git/worktrees/w', worktree, gate_venv):
-        path.mkdir(parents=True)
-    (worktree / '.git').write_text(f'gitdir: {main_repo}/.git/worktrees/w\n')
-    (main_repo / '.git/worktrees/w/commondir').write_text('../..\n')
-    for python in (main_repo / '.venv/bin/python', gate_venv / 'python'):
+    worktree, gate_venv = tmp_path / 'worktree', tmp_path / 'Developer/cuteafd/peerswarm.state/caches/gate-venv'
+    for python in (worktree / '.venv/bin/python', gate_venv / 'bin/python'):
+        python.parent.mkdir(parents=True)
         python.write_text('#!/bin/sh\n')
         python.chmod(0o755)
     monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setattr(gate, 'REPO', main_repo)
-    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: pytest.fail('python_for ran a command'))
+    monkeypatch.setattr(gate, 'REPO', worktree)
     monkeypatch.setattr(gate, 'installed_packages', lambda python: dict(expected))
-    # A worktree without its own .venv uses the gate venv. A main checkout never uses its own .venv.
-    assert gate.python_for(main_repo) == gate_venv / 'python'
-    assert gate.python_for(worktree) == gate_venv / 'python'
-    # A link into the main checkout's .venv is not the worktree's own.
-    (worktree / '.venv').symlink_to(main_repo / '.venv')
-    assert gate.python_for(worktree) == gate_venv / 'python'
-    # With no gate venv, or one that links there, the gate stops; it does not fall back.
-    gate_venv.parent.rename(tmp_path / 'moved-venv')
-    for source in (worktree, main_repo):
-        with pytest.raises(SystemExit, match='no usable gate Python'):
-            gate.python_for(source)
-    gate_venv.parent.symlink_to(main_repo / '.venv')
-    with pytest.raises(SystemExit, match='never uses'):
+    assert gate.python_for(worktree) == gate_venv / 'bin/python'
+    # With no gate venv the gate stops with the command that creates one. It uses no other.
+    gate_venv.rename(tmp_path / 'moved-venv')
+    with pytest.raises(SystemExit, match='no gate Python at .*uv venv'):
         gate.python_for(worktree)
-    gate_venv.parent.rename(tmp_path / 'bad-link')
-    (tmp_path / 'moved-venv').rename(gate_venv.parent)
-    # A real .venv of its own comes first.
-    (worktree / '.venv').rename(tmp_path / 'old-link')
-    (worktree / '.venv/bin').mkdir(parents=True)
-    worktree_py = worktree / '.venv/bin/python'
-    worktree_py.write_text('#!/bin/sh\n')
-    worktree_py.chmod(0o755)
-    assert gate.python_for(worktree) == worktree_py
+    (tmp_path / 'moved-venv').rename(gate_venv)
     # Mismatched venv fails fast with exact sync command: missing, wrong version, or extra quant packages.
     for mutated, detail in (
         ({k: v for k, v in expected.items() if k != 'pytest-xdist'}, 'missing: pytest-xdist==3.8.0'),
