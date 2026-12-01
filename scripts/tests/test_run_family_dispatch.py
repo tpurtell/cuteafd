@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import functools
 import json
 import os
 import re
@@ -370,16 +371,12 @@ def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subpr
         (tools / name).write_text(f'#!{shutil.which("bash")}\necho "{name} $*" >> {shlex.quote(str(calls))}\n')
         (tools / name).chmod(0o755)
     env = {"HOME": str(own), "HF_HOME": str(hf), "LANG": "C.UTF-8", "PATH": str(tools)}
-    for name in ("docker", "ssh"):
-        assert shutil.which(name, path=env["PATH"]) == str(tools / name), f"this could use the real {name}"
-    scripts = [ROOT / "scripts" / name for name in ("launch/run-family.sh", "lib/release-common.sh", "lib/peerswarm.sh", "lib/cdi-gpus.sh")]
-    full_path = re.compile(r"(?<![\w.~])/(?:[\w.-]+/)*(?:docker|ssh)(?![\w./-])")
-    for script in scripts:
-        assert not full_path.search(script.read_text()), f"{script.name} doesn't find docker or ssh through PATH"
-    before = _files(own), _files(outside)
-    result = subprocess.run([shutil.which("bash"), str(scripts[0]), *args], env=env, capture_output=True, text=True, timeout=60)
-    assert _files(outside) == before[1], "the launcher changed a HOME that isn't its own"
-    assert _files(own) == before[0], "the launcher changed its own HOME"
+    _check_launch(env, tmp_path)
+    before = _files(own, folders=True), _files(outside, folders=True)
+    result = subprocess.run([shutil.which("bash"), str(ROOT / "scripts/launch/run-family.sh"), *args],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert _files(outside, folders=True) == before[1], "the launcher changed a HOME that isn't its own"
+    assert _files(own, folders=True) == before[0], "the launcher changed its own HOME"
     assert not calls.exists(), "the launcher used docker or ssh"
     return result
 
@@ -1027,11 +1024,10 @@ def _stop_in_session(pid: int, session: int) -> None:
         os.close(handle)
 
 
-# The only settings that a launch takes from the test run. conftest.py sets them, so that launches don't
-# depend on the host. The launch code only reads them: it checks whether the three folders exist so it can
-# mount them read-only, and reads the rest. The test or _launch_environment sets everything else.
-LAUNCH_INPUT_FOLDERS = {"CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"}
-LAUNCH_SETTINGS = LAUNCH_INPUT_FOLDERS | {"CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_TEST_HOST"}
+# The only setting that a launch takes from the test run: the fake host memory that the real planner uses.
+# conftest.py sets it, and so do the Rust tests that start these launches. It isn't a path. The test or
+# _launch_environment sets everything else, so a launch never uses a real host's folders, even without conftest.py.
+LAUNCH_SETTINGS = {"CUTEAFD_TEST_HOST"}
 # Settings that can choose a launch's folders. A test may set one only to a path inside its own folder.
 FOLDER_SETTING = re.compile(r"HOME|HF_HOME|TMPDIR|PROFILE_DIR|(?:XDG|WIP|PEERSWARM)_\w+"
                             r"|(?:CUTEAFD|RELEASE)_\w*(?:ROOT|DIR|HOME|CACHE|BUILD|STATE|STAG|LAYOUT|VENV)\w*")
@@ -1048,12 +1044,12 @@ class _LaunchEnvironment(dict):
 
 def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
     """A launch deletes and replaces files in some of its folders. After following links, each one must be
-    inside `folder`, the test's own folder. Otherwise, this raises an error before the launch starts."""
-    places = {name: value for name, value in env.items()
-              if FOLDER_SETTING.fullmatch(name) and name not in LAUNCH_INPUT_FOLDERS and value}
+    inside `folder`, the test's own folder."""
+    places = {name: value for name, value in env.items() if FOLDER_SETTING.fullmatch(name) and value}
     if env.get("CUTEAFD_NAMESPACE_ROOT"):
         places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
-    cache = env.get("CUTEAFD_CACHE_ROOT") or os.path.join(env["HOME"], LAUNCH_CACHE)
+    # The checkout's peerswarm.sh can use PEERSWARM_CACHES. A copied launcher doesn't have that file.
+    cache = env.get("CUTEAFD_CACHE_ROOT") or env.get("PEERSWARM_CACHES") or os.path.join(env["HOME"], LAUNCH_CACHE)
     for name in ("builds", "run-config", "wip-run", "wip-slots"):
         places[f"the cache's {name}"] = os.path.join(cache, name)
     for name, value in places.items():
@@ -1061,15 +1057,44 @@ def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
             raise ValueError(f"{name} isn't inside the test's own folder")
 
 
+@functools.lru_cache(maxsize=None)
+def _launchers_find_programs_in_path() -> bool:
+    """Whether the launch scripts find docker and ssh only through PATH, and never change it."""
+    scripts = [ROOT / "run.sh", ROOT / "scripts/launch/run-family.sh", *(ROOT / "scripts/lib" / name for name in (
+        "release-common.sh", "peerswarm.sh", "cdi-gpus.sh", "family-keys.sh", "attention-placement.sh"))]
+    other_way = re.compile(r"(?<![\w.~])/(?:[\w.-]+/)*(?:docker|ssh)(?![\w./-])|\bcommand -p\b|^\s*(?:export )?PATH=", re.MULTILINE)
+    return not any(other_way.search(script.read_text()) for script in scripts)
+
+
+def _check_launch(env: dict[str, str], folder: Path) -> None:
+    """Check a launch before it starts. It may only write to or delete from `folder`, the test's own folder,
+    and its docker and ssh must be the test's own fakes."""
+    _check_launch_folders(env, folder)
+    for name in ("docker", "ssh"):
+        found = shutil.which(name, path=env["PATH"])
+        if found is None or not Path(found).resolve().is_relative_to(folder.resolve()):
+            raise ValueError(f"{name} isn't the test's own fake")
+    if not _launchers_find_programs_in_path():
+        raise ValueError("a launch script can find docker or ssh without PATH")
+
+
 def _launch_environment(folder: Path, settings: dict[str, str]) -> _LaunchEnvironment:
     """The settings for a launch in `folder`, the test's own folder: `settings`, LAUNCH_SETTINGS from this
-    process, and its own HOME and temporary folder."""
-    temporary = folder / "launch-tmp"
-    temporary.mkdir(parents=True, exist_ok=True)
-    env = _LaunchEnvironment({name: os.environ[name] for name in LAUNCH_SETTINGS if name in os.environ}
-                             | {"LANG": "C.UTF-8"} | settings | {"HOME": str(folder / "home"), "TMPDIR": str(temporary)})
-    _check_launch_folders(env, folder)
-    return env
+    process, and the launch's own folders and made-up host files. It never looks for a model online, and its
+    Python doesn't write bytecode into the checkout."""
+    from launcher_sandbox import FAKE_GPU_UUIDS
+    temporary, inputs = folder / "launch-tmp", folder / "launch-inputs"
+    folders = {"CUTEAFD_FUSE_SYSFS_ROOT": inputs / "fuse", "CUTEAFD_GPU_POWERD_DIR": inputs / "gpu-powerd",
+               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run"}
+    for place in (temporary, *folders.values()):
+        place.mkdir(parents=True, exist_ok=True)
+    spec = inputs / "nvidia.yaml"
+    spec.write_text("devices:\n" + "".join(f"  - name: {name}\n" for name in (*FAKE_GPU_UUIDS, "0", "1", "all")))
+    return _LaunchEnvironment({name: os.environ[name] for name in LAUNCH_SETTINGS if name in os.environ}
+                              | {name: str(place) for name, place in folders.items()}
+                              | {"CUTEAFD_CDI_CHECK": "off", "CUTEAFD_CDI_SPECS": str(spec), "HF_HUB_OFFLINE": "1",
+                                 "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+                              | settings | {"HOME": str(folder / "home"), "TMPDIR": str(temporary)})
 
 
 class _LaunchCleanupError(RuntimeError):
@@ -1505,7 +1530,9 @@ OUTSIDE_SETTINGS = (
     "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_PROFILE_DIR", "CUTEAFD_REMOTE_CACHE_ROOT",
     "CUTEAFD_SITE_HUB", "CUTEAFD_SOURCE_ROOT", "CUTEAFD_TEST_BUILD_ROOT", "HF_HOME", "HOME", "PEERSWARM_CACHES",
     "PEERSWARM_MADE_UP_DIR", "PEERSWARM_ROOT", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "RELEASE_PROFILE_NSYS_ROOT",
-    "TMPDIR", "WIP_LAYOUT_SLOT", "WIP_ROOT", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+    "TMPDIR", "WIP_LAYOUT_SLOT", "WIP_ROOT", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    # Launches only read these, but they must never be real folders or files.
+    "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR")
 
 
 def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch) -> None:
@@ -1517,13 +1544,38 @@ def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch
     assert env["STUB_MADE_UP"] == "added"
     taken = sorted(name for name, value in env.items() if value == _made_up_key())
     assert not taken, f"the launch took settings it doesn't need: {taken}"
-    assert sorted(set(env) - LAUNCH_SETTINGS) == ["HF_HOME", "HOME", "LANG", "PATH", "STUB_MADE_UP", "TMPDIR"]
+    assert sorted(set(env) - LAUNCH_SETTINGS) == [
+        "CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
+        "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE",
+        "STUB_MADE_UP", "TMPDIR"]
+    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"):
+        assert Path(env[name]).is_relative_to(tmp_path), f"{name} isn't the test's own"
 
 
-def _files(folder: Path) -> dict[str, tuple]:
-    """Every file in `folder`, with its contents and when it last changed."""
-    return {str(path.relative_to(folder)): (path.read_bytes(), path.stat().st_mtime_ns)
-            for path in sorted(folder.rglob("*")) if path.is_file()}
+@pytest.mark.parametrize("name", ["docker", "ssh"])
+@pytest.mark.parametrize("kind", ["missing", "outside", "link"])
+def test_a_launch_never_starts_without_its_own_fake_programs(tmp_path: Path, name: str, kind: str) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    fakes = launch / "bin"
+    for place in (fakes, outside):
+        place.mkdir(parents=True)
+    for program in ("docker", "ssh"):
+        place = outside if program == name and kind != "missing" else fakes
+        if program != name or kind != "missing":
+            (place / program).write_text("#!/bin/sh\n")
+            (place / program).chmod(0o755)
+    if kind == "link":
+        (fakes / name).symlink_to(outside / name)
+    env = _launch_environment(launch, {"PATH": f"{fakes}:{outside}", "HF_HOME": str(launch / "hf")})
+    with pytest.raises(ValueError, match=f"^{name} isn't the test's own fake$"):
+        _check_launch(env, launch)
+
+
+def _files(folder: Path, folders: bool = False) -> dict[str, tuple]:
+    """Every file in `folder`, with its contents and when it last changed. With `folders`, this includes
+    folders, so it finds files that were made and then deleted."""
+    return {str(path.relative_to(folder)): (path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
+            for path in sorted((folder, *folder.rglob("*"))) if path.is_file() or (folders and path.is_dir())}
 
 
 def test_a_wip_launch_replaces_files_only_in_its_own_folder(tmp_path: Path, monkeypatch) -> None:
@@ -1547,7 +1599,7 @@ def test_a_wip_launch_replaces_files_only_in_its_own_folder(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("name", ["CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT",
-                                  "CUTEAFD_REMOTE_CACHE_ROOT", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "WIP_ROOT",
+                                  "CUTEAFD_REMOTE_CACHE_ROOT", "PEERSWARM_CACHES", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "WIP_ROOT",
                                   "XDG_CACHE_HOME", "the namespace's hf-home", "the cache's wip-run"])
 @pytest.mark.parametrize("kind", ["outside", "link", "relative"])
 def test_a_launch_never_starts_with_a_folder_outside_its_test(tmp_path: Path, monkeypatch, name: str, kind: str) -> None:
@@ -2018,6 +2070,7 @@ print(json.dumps(deployment))
     if not with_nest:
         # Hide any nest the host has, keeping only the stub directory and the system tools.
         env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+    _check_launch(env, tmp_path)
     # Capture through files, not pipes: the per-host worker legs print
     # concurrently, and a pipe capture also loses a writer that is a moment
     # behind the launcher when it exits.
