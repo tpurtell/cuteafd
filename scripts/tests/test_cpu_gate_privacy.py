@@ -186,10 +186,65 @@ COMPILE_TEXT_COPIED = (
      "    found = []\n"),)
 
 
+# The real paths.rs, checked like Fixture::build_for_tests() checks it: this test program
+# must be inside an allowed build folder.
+FOLDER_TEST = '''
+#![allow(dead_code)]
+mod paths;
+#[test]
+fn folder_agreement() {
+    let allowed: Vec<_> = paths::allowed_build_roots().iter().map(|p| p.display().to_string()).collect();
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../folders.txt");
+    std::fs::write(out, format!("{}\\n{}", paths::builds_root().unwrap().display(), allowed.join("\\n"))).unwrap();
+    let program = std::env::current_exe().unwrap();
+    assert!(allowed.iter().any(|root| program.starts_with(root)), "test program outside the allowed build folders");
+}
+'''
+
+# Uses the launcher library's real cuteafd_cache_root, copied without peerswarm.sh as the
+# run-family tests copy it. Refuses to delete anything outside the new test folder.
+FAKE_LAUNCHER = '''
+sandbox="$(realpath "$1")"
+source "$2/release-common.sh" || exit 8
+layout="$(cuteafd_cache_root)/wip-run/fake-slot"
+for path in "$layout" "$layout.tmp"; do
+  case "$(realpath -m "$path")" in "$sandbox"/*) ;; *) echo "refused: outside the test folder" >&2; exit 9 ;; esac
+done
+rm -rf "$layout.tmp" "$layout" && mkdir -p "$layout" && echo staged >"$layout/staged"
+'''
+LAUNCHER_HOME_TEST = '''
+#[test]
+fn launcher_keeps_its_private_home() {
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sandbox = probe.join("../../..").canonicalize().unwrap();
+    let done = std::process::Command::new("bash").args(["--noprofile", "--norc"])
+        .arg(probe.join("launch.sh")).arg(&sandbox).arg(sandbox.join("launcher-lib"))
+        .env("HOME", sandbox.join("launch-home")).output().unwrap();
+    assert!(done.status.success(), "launcher exit {:?}", done.status.code());
+}
+'''
+CACHE_ROOT_PASSED_ON = (("           'CUTEAFD_BUILD_ROOT': str(builds)}\n",
+                         "           'CUTEAFD_BUILD_ROOT': str(builds),\n"
+                         "           'CUTEAFD_CACHE_ROOT': os.environ['CUTEAFD_CACHE_ROOT']}\n"),)
+BUILD_ROOT_NOT_SET = (("'CARGO_NET_OFFLINE': 'true',\n           'CUTEAFD_BUILD_ROOT': str(builds)}\n",
+                       "'CARGO_NET_OFFLINE': 'true'}\n"),)
+REFUSING_CHECKER = '''
+import sys
+if any('unsafe-fs' in path for path in sys.argv[1:]):
+    sys.exit(f'unsafe build filesystem: {sys.argv[1:]}')
+'''
+
+
 def _write(path, text, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(mode)
+
+
+@pytest.fixture(autouse=True)
+def task_folders_in_tmp_path(tmp_path, monkeypatch):
+    """In-process tests use tmp_path as the task folder, which must be in the gate's build folder."""
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path)
 
 
 class Sandbox:
@@ -197,6 +252,7 @@ class Sandbox:
 
     def __init__(self, root, probe=PROBE, changes=(), limit=None, rust=False, addopts=''):
         self.root, self.repo, self.builds = root, root / 'repo', root / 'builds'
+        self.folders = {'CUTEAFD_CACHE_ROOT': str(root / 'caches'), 'CUTEAFD_BUILD_ROOT': str(self.builds)}
         for relative in ('scripts/dev/cpu-gate', 'scripts/dev/gate-requirements.txt', 'scripts/lib/cuteafd_paths.py',
                          'scripts/lib/gate_privacy.py', 'scripts/hw/peerswarm_resource.py',
                          'scripts/build/compiler-cache.sh', 'rust/.config/nextest.toml'):
@@ -228,8 +284,7 @@ class Sandbox:
 
     def settings(self, extra):
         return {**extra, 'PATH': os.environ['PATH'], 'HOME': str(self.root / 'home'),
-                'CUTEAFD_CACHE_ROOT': str(self.root / 'caches'), 'CUTEAFD_BUILD_ROOT': str(self.builds),
-                'CARGO_HOME': str(self.root / 'cargo-home'), 'CUTEAFD_BUILD_CACHES': 'off',
+                **self.folders, 'CARGO_HOME': str(self.root / 'cargo-home'), 'CUTEAFD_BUILD_CACHES': 'off',
                 'PEERSWARM_BIN': str(self.root / 'peerswarm-fake'), 'PEERSWARM_STATE_DIR': str(self.root / 'state')}
 
     def run(self, *arguments, extra=FAKE_SETTINGS, jobs=2, planners=False):
@@ -400,6 +455,180 @@ def test_the_restart_cannot_be_skipped(tmp_path, flag):
         assert not subject.builds.exists(), 'the gate started work'
     else:
         assert done.returncode == 1 and (subject.builds / 't/cpu-gate.json').is_file()
+
+
+def _folder_choices(root):
+    """name: (the caller's settings, the build folder the gate must choose)."""
+    default = root / 'home/Developer/cuteafd/peerswarm.state/caches'
+    build, cache, swarm = root / 'a/builds', root / 'b', root / 'c'
+    names = ('CUTEAFD_BUILD_ROOT', 'CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES')
+    every = dict(zip(names, map(str, (build, cache, swarm))))
+    return {
+        'build': ({names[0]: str(build)}, build),
+        'cache': ({names[1]: str(cache)}, cache / 'builds'),
+        'peerswarm': ({names[2]: str(swarm)}, swarm / 'builds'),
+        'cache over peerswarm': ({names[1]: str(cache), names[2]: str(swarm)}, cache / 'builds'),
+        'all three': (every, build),
+        'tilde build': ({names[0]: '~/t'}, root / 'home/t'),
+        'tilde cache': ({names[1]: '~/u'}, root / 'home/u/builds'),
+        'link': ({names[0]: str(root / 'link')}, root / 'real'),
+        'default, checkout outside HOME': ({}, default / 'builds'),
+        'other source': ({}, default / 'builds'),
+    }
+
+
+def _run_folder_choice(root, name, changes=()):
+    sandbox = Sandbox(root, rust=True, changes=changes)
+    for path in ('a', 'b', 'c', 'real', 'home/u', 'home/Developer/cuteafd/peerswarm.state/caches'):
+        (root / path).mkdir(parents=True)
+        if path in ('b', 'c', 'home/u') or path.endswith('caches'):
+            (root / path / 'gate-venv').symlink_to(sys.prefix)
+    (root / 'link').symlink_to(root / 'real')
+    shutil.copy2(ROOT / 'rust/crates/cuteafd-core/src/paths.rs', sandbox.repo / 'rust/probe/src/paths.rs')
+    _write(sandbox.repo / 'rust/probe/src/lib.rs', FOLDER_TEST)
+    sandbox.folders, sandbox.builds = _folder_choices(root)[name]
+    source, arguments = sandbox.repo, ()
+    if name == 'other source':  # inside HOME, so Rust alone would choose this checkout's own caches
+        source = root / 'home/other'
+        shutil.copytree(sandbox.repo, source)
+        arguments = ('--source', str(source))
+    sandbox.run('--cargo', 'folder_agreement', *arguments, extra={})
+    found = source / 'folders.txt'
+    return sandbox, found.read_text().splitlines() if found.exists() else []
+
+
+@pytest.mark.parametrize('name', list(_folder_choices(Path('/'))))
+def test_rust_tests_use_exactly_the_gates_build_folder(tmp_path, name):
+    subject, folders = _run_folder_choice(tmp_path, name)
+    expected = str(subject.builds.resolve())
+    assert folders == [expected, expected], 'Rust and the gate use different build folders'
+    assert subject.code == 0 and subject.record['suites'][0]['passed'] == 1
+
+
+@pytest.mark.parametrize('name', ['build', 'cache', 'other source'])
+def test_without_the_gates_build_folder_rust_refuses_its_own_test_program(tmp_path, name):
+    control, folders = _run_folder_choice(tmp_path, name, BUILD_ROOT_NOT_SET)
+    assert control.code == 1 and (not folders or folders[0] != str(control.builds.resolve()))
+    assert found_in(control.raw, ('test program outside the allowed build folders',))
+
+
+def _snapshot(folder):
+    """Every path under folder with its type, mode, size, change time and content."""
+    seen = {}
+    for path in sorted(folder.rglob('*')):
+        info = path.lstat()
+        seen[str(path.relative_to(folder))] = (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ino,
+                                               path.read_bytes() if stat.S_ISREG(info.st_mode) else None)
+    return seen
+
+
+def test_a_launcher_started_by_a_rust_test_stays_in_its_private_home(tmp_path):
+    """Passing CUTEAFD_CACHE_ROOT on would let it replace folders in the gate's cache. Fake folders only."""
+    def run(name, changes=()):
+        sandbox = Sandbox(tmp_path / name, rust=True, changes=changes)
+        root = sandbox.root
+        for library in ('release-common.sh', 'cdi-gpus.sh'):
+            (root / 'launcher-lib').mkdir(exist_ok=True)
+            shutil.copy2(ROOT / 'scripts/lib' / library, root / 'launcher-lib' / library)
+        home_cache = root / 'launch-home/Developer/cuteafd/peerswarm.state/caches'
+        for cache, owner in ((home_cache, 'home'), (root / 'caches', 'gate')):
+            _write(cache / 'wip-run/fake-slot' / f'{owner}-marker', owner)
+            _write(cache / 'run-config' / f'{owner}-marker', owner)
+        _write(sandbox.repo / 'rust/probe/launch.sh', FAKE_LAUNCHER)
+        _write(sandbox.repo / 'rust/probe/src/lib.rs', LAUNCHER_HOME_TEST)
+        before = _snapshot(root / 'caches')
+        sandbox.run('--cargo', 'launcher_keeps')
+        return sandbox, home_cache / 'wip-run/fake-slot', _snapshot(root / 'caches') == before
+
+    control, home_slot, unchanged = run('control', CACHE_ROOT_PASSED_ON)
+    assert control.code == 0 and not unchanged and (control.root / 'caches/wip-run/fake-slot/staged').is_file() \
+        and (home_slot / 'home-marker').is_file(), \
+        'the unprotected copy did not move the launcher into the gate cache, so this test proves nothing'
+    subject, home_slot, unchanged = run('subject')
+    assert unchanged, "the launcher changed the gate's cache"
+    assert subject.code == 0 and (home_slot / 'staged').is_file() and not (home_slot / 'home-marker').exists(), \
+        'the launcher did not use its private HOME'
+
+
+@pytest.mark.parametrize('where', ['direct', 'through a link', 'lenient source checker'])
+def test_an_unsafe_build_folder_is_refused_before_anything_is_created(tmp_path, where):
+    sandbox = Sandbox(tmp_path)
+    (tmp_path / 'unsafe-fs').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'unsafe-fs')
+    arguments = []
+    if where == 'lenient source checker':  # the tested checkout's own (empty) checker allows everything
+        shutil.copytree(sandbox.repo, tmp_path / 'other')
+        arguments = ['--source', str(tmp_path / 'other')]
+    _write(sandbox.repo / 'scripts/build/assert-build-filesystem.py', REFUSING_CHECKER)
+    sandbox.folders = {**sandbox.folders,
+                       'CUTEAFD_BUILD_ROOT': str(tmp_path / ('link' if where == 'through a link' else 'unsafe-fs') / 'builds')}
+    done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
+                           '--scripts', 'scripts/tests/test_probe.py', *arguments],
+                          env=sandbox.settings({}), capture_output=True, timeout=60)
+    assert done.returncode == 1 and b'unsafe-build-root' in done.stderr
+    assert b'unsafe-fs' not in done.stdout + done.stderr, 'the refusal shows the path'
+    assert not list((tmp_path / 'unsafe-fs').iterdir()), 'the gate created something in the unsafe folder'
+
+
+def test_the_real_checker_still_refuses_mnt_scratch():
+    with pytest.raises(SystemExit) as refused:  # decided from the path alone, nothing there is opened
+        gate.assert_build_filesystem(Path('/mnt/scratch/gate-test/builds'))
+    assert 'unsafe-build-root' in str(refused.value) and '/mnt' not in str(refused.value)
+
+
+def test_a_changed_or_mismatched_build_folder_stops_the_gate(tmp_path, monkeypatch):
+    for name in ('one', 'two', 'outside'):
+        (tmp_path / name / 't').mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(tmp_path / 'one')
+    monkeypatch.setattr(gate, 'BUILDS', link)
+    monkeypatch.setattr(gate, 'assert_build_filesystem', lambda path: None)
+    builds = gate.build_folder(link / 't')
+    assert builds == tmp_path / 'one' and gate.build_folder(link / 't', {'CUTEAFD_BUILD_ROOT': str(builds)}) == builds
+    command = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'])
+    env = {'CUTEAFD_BUILD_ROOT': str(builds), 'PATH': os.environ['PATH']}
+    assert subprocess.run(command, env=env).returncode == 0
+
+    def refused(reason, *args):
+        with pytest.raises(SystemExit, match=reason) as error:
+            gate.build_folder(*args)
+        assert str(tmp_path) not in str(error.value), 'the error shows a path'
+    refused('build-root-mismatch', link / 't', {'CUTEAFD_BUILD_ROOT': str(link)})  # the caller's own value
+    (tmp_path / 'one/linked').symlink_to(tmp_path / 'outside')
+    refused('build-root-mismatch', link / 'linked')
+    link.rename(tmp_path / 'old-link')
+    link.symlink_to(tmp_path / 'two')
+    refused('build-root-changed', link / 't')
+    # Replaced while waiting for the build lock: the wrapper checks again before Cargo starts.
+    (tmp_path / 'one').rename(tmp_path / 'moved')
+    (tmp_path / 'one').mkdir()
+    done = subprocess.run(command, env=env, capture_output=True)
+    assert done.returncode == privacy.CHANGED_FOLDER_EXIT and str(tmp_path).encode() not in done.stderr
+
+
+def test_folder_settings_accept_only_tilde_home_and_unused_names(tmp_path):
+    (tmp_path / 'home').mkdir()
+    (tmp_path / 'file').write_text('')
+    (tmp_path / 'dangling').symlink_to(tmp_path / 'missing')
+    env = {'PATH': os.environ['PATH'], 'HOME': str(tmp_path / 'home')}
+    for name in privacy.PATH_LOOKUP:
+        assert privacy.select({**env, name: '~'}, privacy.GATE)[name] == env['HOME']
+        for bad in ('~root', '~root/x', '~/../x', str(tmp_path / 'file'), f'{tmp_path}/file/', str(tmp_path / 'dangling')):
+            with pytest.raises(privacy.BadSetting):
+                privacy.select({**env, name: bad}, privacy.GATE)
+    chosen = privacy.select({**env, 'CUTEAFD_BUILD_ROOT': '~/new'}, *privacy.RECEIVERS)
+    assert chosen['CUTEAFD_BUILD_ROOT'] == f'{env["HOME"]}/new' and privacy.select(chosen, *privacy.RECEIVERS) == chosen
+
+
+def test_unexpected_compiler_cache_output_is_kept_only_in_the_private_log(tmp_path, monkeypatch, capfd):
+    _write(tmp_path / 'scripts/build/compiler-cache.sh', f'cuteafd_compiler_cache_setup() {{ PATH="{tmp_path}/bin:$PATH"; }}\n')
+    _write(tmp_path / 'bin/python3', f'#!/bin/sh\necho {OWN}\n', 0o755)
+    monkeypatch.setattr(gate, 'HELPER_LOGS', tmp_path / 'logs/private-test')
+    gate.compiler_cache_env(tmp_path, tmp_path / 'build', {'PATH': os.environ['PATH'], 'HOME': str(tmp_path)})
+    out, err = capfd.readouterr()
+    assert OWN not in out + err and 'setup unavailable (ValueError)' in err
+    logs = list((tmp_path / 'logs/private-test').glob('compiler-cache-*.log'))
+    assert len(logs) == 1 and OWN in logs[0].read_text() and stat.S_IMODE(logs[0].stat().st_mode) == 0o600
 
 
 def test_the_restart_happens_once_and_keeps_the_process(tmp_path):

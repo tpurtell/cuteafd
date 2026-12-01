@@ -30,6 +30,12 @@ def matched_placement_inputs(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def task_folders_in_tmp_path(tmp_path, monkeypatch):
+    """These tests use tmp_path as the task folder, which must be in the gate's build folder."""
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def no_dependency_fetch(monkeypatch):
     """The fetch step has its own tests (test_cpu_gate_privacy.py)."""
     monkeypatch.setattr(gate, 'fetch_dependencies', lambda source, root, args, env: None)
@@ -519,6 +525,18 @@ def test_worker_budget_reaches_both_runners(tmp_path, monkeypatch):
     assert calls[0][calls[0].index('-n', 3) + 1] == '4'
 
 
+@pytest.mark.parametrize('skip', [False, True])
+def test_every_rust_test_run_gets_the_gate_python(tmp_path, monkeypatch, skip):
+    (tmp_path / 'logs').mkdir()
+    _fake(monkeypatch, [(0, BUILD_OK), (0, 'test result: ok. 1 passed; 0 failed; 0 ignored\n')])
+    run_logged, envs = gate.run_logged, []
+    monkeypatch.setattr(gate, 'run_logged', lambda cmd, path, env, cwd, timeout:
+                        envs.append(env) or run_logged(cmd, path, env, cwd, timeout))
+    args = SimpleNamespace(**{**vars(ARGS), 'skip_live_planners': skip})
+    assert gate.cargo(ROOT, tmp_path, args, {})['status'] == 'pass'
+    assert envs[1]['CUTEAFD_TEST_PYTHON'] == '/gate-venv/bin/python' and 'CUTEAFD_TEST_PYTHON' not in envs[0]
+
+
 def test_slow_runs_only_explicit_cpu_tests(tmp_path, monkeypatch):
     (tmp_path / 'logs').mkdir()
     ok = 'test result: ok. 1 passed; 0 failed; 0 ignored\n'
@@ -700,7 +718,9 @@ def test_gate_keeps_cargo_cache_and_only_listed_settings(tmp_path, monkeypatch):
     for kind in ('build', 'tests'):
         assert {key: seen[kind].get(key) for key in kept} == kept
         assert seen[kind]['CARGO_NET_OFFLINE'] == 'true'
-    assert not set(kept) & set(seen['scripts'])
+        assert seen[kind]['CUTEAFD_BUILD_ROOT'] == str(tmp_path.resolve())
+    assert not set(kept) & set(seen['scripts']) and 'CUTEAFD_BUILD_ROOT' not in seen['scripts']
+    assert not any({'CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES'} & set(env) for env in seen.values())
     assert seen['scripts']['CUTEAFD_TEST_PYTHON'] == '/usr/bin/python3'
     for env in seen.values():
         assert not set(removed) & set(env)
@@ -759,7 +779,7 @@ def test_tests_never_inherit_the_gate_or_parent_lease(tmp_path, monkeypatch):
     # Cargo and its build scripts get none of it, and no value is in the arguments.
     assert all(builds[0][key] == value for key, value in WORKER_LEASE_ENV.items())
     command = next(cmd for cmd, _ in seen if '--no-run' in cmd)
-    names = command[command.index('cargo') - 1].split(',')
+    names = command[command.index('cargo') - 2].split(',')
     assert 'CARGO_BUILD_JOBS' in names and not set(gate.privacy.LOCK_NAMES) & set(names)
     assert not any(value in part for value in ('661:793', '/tmp/claim') for part in command)
     for env in tests:
@@ -850,13 +870,28 @@ def test_gate_requirements_check_uses_only_the_gate_venv_and_fails_fast(tmp_path
     for mutated, detail in (
         ({k: v for k, v in expected.items() if k != 'pytest-xdist'}, 'missing: pytest-xdist==3.8.0'),
         ({**expected, 'numpy': '1.26.4'}, 'version mismatch: numpy==1.26.4 (expected 2.5.3)'),
+        ({**expected, 'bad|name': '1'}, 'unexpected packages: unreadable==1'),
+        ({**expected, '': '1'}, 'unexpected packages: unreadable==1'),
         ({**expected, 'torch': '2.14.1+cu130', 'transformers': '5.19.0'}, 'unexpected packages: torch==2.14.1+cu130'),
     ):
         monkeypatch.setattr(gate, 'installed_packages', lambda python, m=mutated: m)
         with pytest.raises(SystemExit) as refused:
             gate.python_for(worktree)
         message = str(refused.value)
-        assert detail in message and 'uv pip sync --python' in message
+        assert detail in message and 'uv pip sync --python' in message and 'bad|name' not in message
+
+
+def test_the_package_list_keeps_a_nameless_package(tmp_path):
+    site = tmp_path / 'site'
+    for name, metadata in (('named-1', 'Metadata-Version: 2.1\nName: Some_Pkg\nVersion: 1\n'),
+                           ('broken-2', 'Metadata-Version: 2.1\nVersion: 2\n')):
+        (site / f'{name}.dist-info').mkdir(parents=True)
+        (site / f'{name}.dist-info/METADATA').write_text(metadata)
+    python = tmp_path / 'python'  # this Python, seeing only that folder's packages
+    python.write_text(f'#!{sys.executable} -I\nimport sys\nsys.path = [{str(site)!r}] + [p for p in sys.path if "site-packages" not in p]\n'
+                      'exec(sys.argv[sys.argv.index("-c") + 1])\n')
+    python.chmod(0o755)
+    assert gate.installed_packages(python) == {'some-pkg': '1', '': '2'}
 
 
 @pytest.mark.parametrize('nextest', [False, True])
@@ -1328,6 +1363,30 @@ def test_placement_explicit_override_is_kept_only_when_it_matches(tmp_path, plac
                                                     key=record['all']['key'], matches=True)
     assert gate.apply_placement_inputs({'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': good}, record)[
         'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == good
+
+
+def test_placement_uses_only_the_gates_build_folder_and_never_an_unmatched_current(tmp_path, placement_lib):
+    """With --source, the tested checkout's own store could hold another set (#122)."""
+    checkout, home = _publication_tree(tmp_path)
+    own_store = home / 'Developer/cuteafd/peerswarm.state/caches/builds'
+    gate_builds = tmp_path / 'gate-builds'
+    # The gate's store has only `current`, whose key is wrong. The checkout's own store matches.
+    shutil.copytree(own_store, gate_builds, symlinks=True, ignore=shutil.ignore_patterns('b' * 40))
+    env = {'HOME': str(home), 'CUTEAFD_BUILD_ROOT': str(gate_builds)}
+    record, error = REAL_PLACEMENT_INPUTS(checkout, env, _placement_args())
+    assert 'no placement-inputs publication records' in error and 'no v4-placement-inputs publication' in error
+    assert record['all']['path'] is None and record['v4']['path'] is None
+    # The reverse: the gate's store matches and the checkout's own store does not.
+    (tmp_path / 'other').mkdir()
+    matching = tmp_path / 'other/builds'
+    shutil.copytree(own_store, matching, symlinks=True)
+    for kind in ('placement-inputs', 'v4-placement-inputs'):
+        (own_store / kind / ('b' * 40)).rename(tmp_path / f'moved-{kind}')
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args())
+    assert error, 'the checkout store must not match by itself'
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home), 'CUTEAFD_BUILD_ROOT': str(matching)}, _placement_args())
+    assert error is None and record['all']['path'] == str(matching / 'placement-inputs' / ('b' * 40) / 'share/PROGRAMS.json')
+    assert record['v4']['path'] == str(matching / 'v4-placement-inputs' / ('b' * 40))
 
 
 def test_placement_resolution_is_skipped_without_installed_planners(tmp_path, placement_lib):

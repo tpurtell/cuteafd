@@ -60,7 +60,15 @@ gets only its own share. Unlisted names are removed whatever they are called, an
 RUSTFLAGS, CC and CXX are not listed, so a caller cannot change them. A listed
 setting that is present but invalid stops the gate before any test; the message
 names it and withholds its value. Script tests get no PeerSwarm, cache-root or
-build settings. Lease settings reach only the PeerSwarm lock commands; after
+build settings. The gate checks the filesystem of its real build folder, with its own
+checker, before it creates anything there and again before each Rust step. It stops
+if the folder changed, also after the build lock is granted. A change after the last
+check, or inside the folder, can still be missed. Cargo builds, tests and benches get
+exactly that folder as CUTEAFD_BUILD_ROOT, with --source too. Placement inputs come
+from it, and an unfiltered gate stops when no set there has the checkout's key.
+CUTEAFD_CACHE_ROOT and PEERSWARM_CACHES never reach a child, and must not: run-family.sh
+replaces folders under the cache root, and CUTEAFD_CACHE_ROOT would override the
+private HOME of a launcher that a test starts. Lease settings reach only the PeerSwarm lock commands; after
 `resource exec` grants the build lock, Cargo keeps just its CARGO_BUILD_JOBS limit.
 `cargo fetch --locked` runs first with HOME's Git configuration. Builds and tests
 then run offline, without Git's global or system configuration or the saved
@@ -87,7 +95,9 @@ and uses only letters, digits and `. _ + - /`.
   PEERSWARM_CACHES, PEERSWARM_STATE_DIR, CUTEAFD_CACHE_ROOT, CUTEAFD_BUILD_ROOT,
   CARGO_HOME, SCCACHE_DIR, CUTEAFD_KACHE_CACHE_DIR
                                     a plain folder, or a new one in a folder
-                                    that exists
+                                    that exists; an existing file is refused
+                                    (PEERSWARM_ROOT, PEERSWARM_CACHES and the
+                                    two CUTEAFD roots also accept ~ and ~/...)
   CUTEAFD_KACHE_REMOTE              a plain path; when it is unavailable, the
                                     gate warns and uses plain compilers
   CUTEAFD_KACHE                     1, or an executable's plain path or name
@@ -155,7 +165,6 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
 import gate_privacy as privacy  # noqa: E402
-_default_cache_root = cuteafd_paths.cache_root(REPO)
 BUILDS = cuteafd_paths.builds_root(REPO)
 GATE_REQUIREMENTS = REPO / 'scripts/dev/gate-requirements.txt'
 # Real-checkpoint V4 placement tests: minutes each, need sparknest snapshots.
@@ -347,6 +356,45 @@ def checked(cmd, **kwargs):
     return result.stdout
 
 
+def assert_build_filesystem(path):
+    """Refuse an unsafe build filesystem (NTFS, /mnt/scratch, read-only). The error has no path.
+
+    Always this gate's own checker. The tested checkout's copy could be older or changed,
+    so it is not trusted to allow a folder."""
+    try:
+        checked([sys.executable, '-I', str(REPO / 'scripts/build/assert-build-filesystem.py'), str(path)])
+    except SystemExit:
+        raise SystemExit('cpu-gate: unsafe-build-root: the build folder is on a filesystem that the gate '
+                         'refuses (path withheld); see scripts/build/assert-build-filesystem.py') from None
+
+
+BUILD_FOLDERS = {}  # BUILDS as configured: the (real path, identity) that was first checked
+
+
+def build_folder(root, env=None):
+    """The gate's build folder, with links followed: exactly what Rust tests get.
+
+    Rust would otherwise choose from the tested checkout and its own settings, and refuse
+    test programs built here (Fixture::build_for_tests). Stops when the folder has
+    changed since it was first checked, when the task folder or env's CUTEAFD_BUILD_ROOT
+    is not inside or equal to it, or when either filesystem is refused."""
+    builds = BUILDS.resolve()
+    if not privacy.plain_path(str(builds)):
+        raise SystemExit('cpu-gate: build-root-unusable: the real path of the build folder is not a plain path '
+                         '(path withheld)')
+    if not root.resolve().is_relative_to(builds):
+        raise SystemExit('cpu-gate: build-root-mismatch: the task folder links outside the build folder '
+                         '(paths withheld)')
+    if (env or {}).get('CUTEAFD_BUILD_ROOT', str(builds)) != str(builds):
+        raise SystemExit('cpu-gate: build-root-mismatch: Cargo would use another build folder (paths withheld)')
+    assert_build_filesystem(builds)
+    assert_build_filesystem(root)
+    found = (builds, privacy.folder_identity(builds))
+    if BUILD_FOLDERS.setdefault(str(BUILDS), found) != found:
+        raise SystemExit('cpu-gate: build-root-changed: the build folder changed during the run (path withheld)')
+    return builds
+
+
 def gate_venv_for(env=None):
     """Shared host gate venv (<cache root>/gate-venv, peerswarm.state/caches/gate-venv)."""
     return cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
@@ -367,8 +415,8 @@ def parse_requirements(path=GATE_REQUIREMENTS):
 
 def installed_packages(python):
     probe = ('import importlib.metadata as m, json, re; '
-             'print(json.dumps({re.sub(r"[-_.]+", "-", d.metadata["Name"]).lower(): d.version '
-             'for d in m.distributions() if d.metadata.get("Name")}))')
+             'print(json.dumps({re.sub(r"[-_.]+", "-", d.metadata.get("Name") or "").lower(): d.version '
+             'for d in m.distributions()}))')
     try:
         return json.loads(checked([str(python), '-I', '-c', probe], timeout=30))
     except ValueError:
@@ -378,8 +426,9 @@ def installed_packages(python):
 def check_venv(python, requirements=GATE_REQUIREMENTS):
     expected = parse_requirements(requirements)
     plain = re.compile(r'[A-Za-z0-9._+!-]{1,64}')
-    actual = {name: version if plain.fullmatch(str(version)) else 'unreadable'
-              for name, version in installed_packages(python).items() if plain.fullmatch(name)}
+    # An unreadable name is never in the requirements, so it stops the gate below.
+    actual = {name if plain.fullmatch(name) else 'unreadable': version if plain.fullmatch(str(version)) else 'unreadable'
+              for name, version in installed_packages(python).items()}
     missing = [f'{name}=={ver}' for name, ver in sorted(expected.items()) if name not in actual]
     wrong = [f'{name}=={actual[name]} (expected {ver})' for name, ver in sorted(expected.items())
              if name in actual and actual[name] != ver]
@@ -405,7 +454,7 @@ def python_for(source):
 
 
 def prepare(source, root, owned=False):
-    checked([sys.executable, str(source / 'scripts/build/assert-build-filesystem.py'), str(root)])
+    assert_build_filesystem(root)
     for path in (root / 'tmp', root / 'logs'):
         path.mkdir(parents=True, exist_ok=True)
     # `submodule update` checks out the commit HEAD records, so an uncommitted pin bump (a gitlink
@@ -686,6 +735,8 @@ def resolved_child_tools(env):
 
 def compile_failure(path, code):
     """Fixed words, rustc error codes and counts from a build log; never its text."""
+    if code == privacy.CHANGED_FOLDER_EXIT:
+        return 'build-root-changed: the build folder changed before Cargo started (path withheld)'
     if code == privacy.BAD_JOB_LIMIT_EXIT:
         return 'invalid-setting: CARGO_BUILD_JOBS from the build lock (value withheld)'
     found = RUSTC_ERROR.findall(path.read_text(errors='replace'))
@@ -764,7 +815,7 @@ def compiler_cache_env(source, root, env):
     try:
         result = subprocess.run(['bash', '--noprofile', '--norc', '-c', command, 'cpu-gate', helper, str(root),
                                  ','.join(privacy.CACHE_OUTPUTS)], env=env, capture_output=True, timeout=30)
-        raw = (result.stderr,)
+        raw = (result.stdout, result.stderr)  # private log only
         if result.returncode:
             reason = 'setup failed'
         else:
@@ -1005,7 +1056,8 @@ def cargo(source, root, args, env):
     env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     target = root / f'target-cpu-gate-{mode}-{run_id}'
-    checked([sys.executable, str(source / 'scripts/build/assert-build-filesystem.py'), str(target)])
+    assert_build_filesystem(target)
+    build_folder(root, env)
     env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
            'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
     env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
@@ -1039,9 +1091,9 @@ def cargo(source, root, args, env):
         return {**result, 'status': 'failed'}
     full = getattr(args, 'full', False)
     test_filter = getattr(args, 'cargo_filter', None)
-    if not args.skip_live_planners:
-        # Installed launcher checks import the same pytest helpers as the script suite.
-        env['CUTEAFD_TEST_PYTHON'] = str(python_for(source))
+    # Installed launcher checks import the same pytest helpers as the script suite.
+    # spark_topology.rs otherwise looks for a Python under its own cache root.
+    env['CUTEAFD_TEST_PYTHON'] = str(python_for(source))
     if not args.skip_live_planners:
         env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
                        env.get('HF_HOME') or str(Path(env.get('HOME', str(Path.home()))) / '.cache/huggingface'))
@@ -1078,6 +1130,7 @@ def cargo(source, root, args, env):
             test_args += ['-E', ' & '.join(expressions)]
     if nextest:
         report.unlink(missing_ok=True)
+    build_folder(root, env)
     log(f"cargo: running tests ({'nextest' if nextest else 'cargo test'}, {env['RUST_TEST_THREADS']} workers, no build slot)")
     test_log = private_logs(root) / 'cargo-test.log'
     code, test_s = run_logged(test_args, test_log, env, source / 'rust', args.cargo_timeout)
@@ -1160,7 +1213,8 @@ def benches(source, root, args, env):
     env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     target = root / f'target-cpu-gate-release-{mode}-{run_id}'
-    checked([sys.executable, str(source / 'scripts/build/assert-build-filesystem.py'), str(target)])
+    assert_build_filesystem(target)
+    build_folder(root, env)
     env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16))}
     result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
     build_s = test_s = 0.
@@ -1188,6 +1242,7 @@ def benches(source, root, args, env):
             result.setdefault('errors', []).append(f'{test}: compile failed: {compile_failure(build_log, code)}')
             continue
         test_log = private_logs(root) / f'bench-{test}.log'
+        build_folder(root, env)
         test_env = {**env, **bounds}
         code, seconds = run_logged(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
                                     '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env,
@@ -1280,8 +1335,9 @@ def scripts(source, root, args, env):
 
 
 def gate(source, root, args, owned=False):
-    if args.scripts or (args.cargo and getattr(args, 'full', False) and not getattr(args, 'skip_live_planners', False)):
+    if args.scripts or args.cargo:
         python_for(source)
+    builds = build_folder(root)
     prepare(source, root, owned)
     # Record the gated commit before running: a checkout that moves during the
     # gate would otherwise be credited with tests that ran against older source.
@@ -1295,7 +1351,8 @@ def gate(source, root, args, owned=False):
     fetch_env = {**child_env(privacy.BUILD), **own}
     fetch_env.setdefault('CARGO_HOME', str(persistent_cargo_home(lookup_env(fetch_env))))
     env = {**child_env(privacy.BUILD, privacy.RUST), **own, **privacy.NO_LOGINS,
-           'CARGO_HOME': fetch_env['CARGO_HOME'], 'CARGO_NET_OFFLINE': 'true'}
+           'CARGO_HOME': fetch_env['CARGO_HOME'], 'CARGO_NET_OFFLINE': 'true',
+           'CUTEAFD_BUILD_ROOT': str(builds)}
     script_env = {**child_env(), **own, **privacy.NO_LOGINS}
     held = sorted(name for name in privacy.LOCK_NAMES if name in os.environ)
     placement, error = placement_inputs(source, env, args)
@@ -1355,7 +1412,7 @@ def publishable(record):
 
     def side(part):
         source = Path(part['source']) if part.get('source') else REPO
-        builds = cuteafd_paths.builds_root(source, lookup_env(child_env()))
+        builds = BUILDS.resolve()
         cases = {}
         for suite in part['suites']:
             cases.update(suite.get('cases') or {})
@@ -1513,7 +1570,9 @@ def main():
     if (args.cargo_jobs, args.pytest_jobs) != suite_jobs(args.jobs, concurrent, args.jobs):
         log(f'--jobs {args.jobs}: each suite capped at {cap} workers on this host (CUTEAFD_TEST_THREAD_CAP overrides)')
     root = BUILDS / args.task
+    assert_build_filesystem(BUILDS.resolve())  # before creating anything in it
     root.mkdir(parents=True, exist_ok=True)
+    build_folder(root)
     global HELPER_LOGS
     HELPER_LOGS = root / 'logs' / f'private-{RUN_ID}'
     signal.signal(signal.SIGTERM, interrupt)
@@ -1521,7 +1580,7 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
     if not args.base:
         # Fail in seconds, before waiting for a lease or compiling anything.
-        _, error = placement_inputs(args.source.resolve(), dict(os.environ), args)
+        _, error = placement_inputs(args.source.resolve(), {**os.environ, 'CUTEAFD_BUILD_ROOT': str(BUILDS.resolve())}, args)
         if error:
             record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
                           head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
