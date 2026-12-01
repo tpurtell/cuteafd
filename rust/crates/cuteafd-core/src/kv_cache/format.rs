@@ -382,8 +382,8 @@ pub const KIMI_K2_MLA_KV_SERVING: bool = false;
 /// #2942 K2/K4): the switch [`MlaKvLayout::hy4`] reads. The DSA cache, ContextSplit staging,
 /// prefix pages, DFly2 recall and program selection all follow the launch's record; a launch
 /// also needs the Hy4 integer programs, which admission checks in the installed set. BF16 and
-/// FP8 serve either way.
-pub const HY4_K2_MLA_KV_SERVING: bool = false;
+/// FP8 serve either way (FP8 remains the default).
+pub const HY4_K2_MLA_KV_SERVING: bool = true;
 
 /// Whether this build serves Hy4-flash's v1 integer MLA records: the same four on full-history
 /// DSA layers, and `i8` on its SWA-512 MLA ring (`SWA_KV_CACHE=i8`; no windowed `i4`). The

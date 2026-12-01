@@ -651,6 +651,21 @@ impl FamilyModel for Model {
             })?;
         let modes = placement_hy4::layer_modes(&self.cfg, gpus, attention);
         let kv_format = options.mla_kv;
+        if let Err(refused) = crate::families::hy4::admission::validate_kv_launch(
+            kv_format, gpus, attention, false, false,
+        ) {
+            return Err(CacheGeometryError::Unsupported {
+                family: "hy4",
+                what: if attention == AttentionPlacement::Heads {
+                    "2-GPU integer MLA_KV_CACHE does not support ATTENTION_PLACEMENT=heads"
+                } else if attention == AttentionPlacement::Layers {
+                    "2-GPU integer MLA_KV_CACHE does not support ATTENTION_PLACEMENT=layers"
+                } else {
+                    let _ = refused;
+                    "unsupported integer MLA_KV_CACHE launch mode"
+                },
+            });
+        }
         let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
         let logical_unit_rows = if context_split {
             2 * PAGE_ROWS as u64

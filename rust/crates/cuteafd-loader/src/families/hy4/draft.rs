@@ -412,6 +412,7 @@ pub struct RankAdmission {
 #[derive(Clone, Debug)]
 pub struct Admission {
     pub tp: usize,
+    pub kv_format: MlaKvLayout,
     pub slots: usize,
     pub block_rows: usize,
     pub ranks: Vec<RankAdmission>,
@@ -479,6 +480,7 @@ impl Admission {
         }
         Ok(Self {
             tp,
+            kv_format: kv,
             slots,
             block_rows,
             ranks,

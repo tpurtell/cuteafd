@@ -188,6 +188,39 @@ pub(super) fn resolve_attention_placement(
     }
 }
 
+/// Validates Hy4 attention placement, integer MLA KV launch-regime refusals (sharing
+/// [`admission::validate_kv_launch`] with the planner), and early `PROGRAMS.json` record
+/// installation (`hy4_records::require_installed`) BEFORE startup or GPU allocations.
+pub(super) fn validate_serve_kv_launch(
+    kv_format: MlaKvLayout,
+    gpus: usize,
+    attention_setting: &str,
+    dfly2: bool,
+    tp2_dflash: bool,
+    manifest: &Path,
+) -> Result<(&'static str, AttentionPlacement)> {
+    if gpus == 2 && attention_setting == "layers" && kv_format.int().is_some() {
+        admission::validate_kv_launch(kv_format, gpus, AttentionPlacement::Layers, dfly2, tp2_dflash)
+            .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+    }
+    let (resolved_attention, attention_placement) =
+        resolve_attention_placement(gpus, attention_setting)?;
+    admission::validate_kv_launch(kv_format, gpus, attention_placement, dfly2, tp2_dflash)
+        .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+    let context_split = gpus == 2 && attention_placement == AttentionPlacement::Context;
+    let records = cuteafd_loader::families::hy4::records::record_programs(
+        kv_format,
+        cuteafd_loader::families::hy4_records::RecordScope {
+            gpus,
+            context_split,
+            draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
+        },
+    );
+    cuteafd_loader::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
+        .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
+    Ok((resolved_attention, attention_placement))
+}
+
 fn pending_code_allowance(
     sample: &cuteafd_loader::placement::RuntimeSample,
     rank: usize,
@@ -416,8 +449,17 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
     );
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     args.resolved_decode_rows(gpus)?;
-    let (resolved_attention, attention_placement) =
-        resolve_attention_placement(gpus, args.attention_placement.as_str())?;
+    if gpus == 2 && args.attention_placement == "layers" && args.kv_format.int().is_some() {
+        admission::validate_kv_launch(
+            args.kv_format,
+            gpus,
+            AttentionPlacement::Layers,
+            args.dfly2 == Some(true),
+            args.tp2_dflash,
+        )
+        .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+    }
+    let _ = resolve_attention_placement(gpus, args.attention_placement.as_str())?;
     if args.dfly2.is_none() {
         let view = args
             .attention
@@ -437,6 +479,14 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         !args.tp2_dflash || (args.dfly2 == Some(true) && gpus == 2),
         "Hy4 --tp2-dflash requires --dfly2 and --split-device"
     );
+    let (resolved_attention, attention_placement) = validate_serve_kv_launch(
+        args.kv_format,
+        gpus,
+        args.attention_placement.as_str(),
+        args.dfly2 == Some(true),
+        args.tp2_dflash,
+        &args.manifest,
+    )?;
     let decode_rows = args.resolved_decode_rows(gpus)?;
     args.prefix.resolve_entries(args.max_sequences);
     let prefill = args.prefill()?;
@@ -445,6 +495,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         .value("dfly2", args.dfly2 == Some(true))
         .value("attention-placement", resolved_attention)
         .value("tp2-dflash", if args.tp2_dflash { "on" } else { "off" })
+        .value("mla-kv-cache", args.kv_format.label())
         .publish();
 
     let encoding = ModelEncoding::Hy4Flash(Arc::new(Hy4Encoding::from_snapshot(&args.snapshot)?));
@@ -1598,6 +1649,142 @@ mod tests {
             };
             assert_eq!(args.tp2_dflash, expected, "{argv:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_hy4_parses_all_supported_mla_kv_formats_and_keeps_fp8_default() -> anyhow::Result<()> {
+        use cuteafd_core::MlaKvLayout;
+        let parse = |extra: &[&str]| -> anyhow::Result<super::ServeArgs> {
+            let mut argv = vec!["cuteafd", "serve-hy4", "--snapshot", "/s", "--native-lib", "/l"];
+            argv.extend_from_slice(extra);
+            let crate::cli::Commands::ServeHy4(args) = crate::cli::Cli::try_parse_from(argv)?.command else {
+                anyhow::bail!("expected ServeHy4");
+            };
+            Ok(args)
+        };
+        assert_eq!(parse(&[])?.kv_format, MlaKvLayout::Fp8);
+        for (raw, expected) in [
+            ("fp8", MlaKvLayout::Fp8),
+            ("fp8:bf16", MlaKvLayout::Fp8),
+            ("bf16", MlaKvLayout::Bf16),
+            ("bf16:bf16", MlaKvLayout::Bf16),
+            ("i8", MlaKvLayout::I8),
+            ("i8:bf16", MlaKvLayout::I8),
+            ("i8:i8", MlaKvLayout::I8RopeI8),
+            ("i4", MlaKvLayout::I4),
+            ("i4:bf16", MlaKvLayout::I4),
+            ("i4:i8", MlaKvLayout::I4RopeI8),
+        ] {
+            assert_eq!(parse(&["--mla-kv-cache", raw])?.kv_format, expected, "{raw}");
+        }
+        for bad in ["int8", "fp8:i8", "bf16:i8", "i8:i4", "i4:i4", ""] {
+            assert!(parse(&["--mla-kv-cache", bad]).is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_hy4_kv_launch_refusals_and_early_require_installed_match_admission() -> anyhow::Result<()> {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::hy4::{admission, records::record_programs};
+        use cuteafd_loader::families::hy4_records::RecordScope;
+        use cuteafd_loader::placement::AttentionPlacement;
+
+        let dir = tempfile::tempdir()?;
+        let complete_manifest = dir.path().join("complete-programs.json");
+        let empty_manifest = dir.path().join("empty-programs.json");
+        std::fs::write(&empty_manifest, r#"{"programs":[]}"#)?;
+
+        // Build complete manifest covering all 40 integer programs.
+        let mut entries = Vec::new();
+        for &layout in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
+            for (gpus, context_split, draft_tp) in [(1, false, Some(1)), (2, true, Some(2))] {
+                for (name, fmt) in record_programs(layout, RecordScope { gpus, context_split, draft_tp }) {
+                    let bytes = fmt.record_bytes();
+                    let geometry = if name.contains("_gather_") {
+                        serde_json::json!({"row_bytes": bytes, "page_bytes": bytes * 64})
+                    } else {
+                        serde_json::json!({"kv_cache": fmt.kernel_kv_cache(true)})
+                    };
+                    entries.push(serde_json::json!({"name": name, "geometry": geometry}));
+                }
+            }
+        }
+        // Deduplicate hy4_draft_gather_* shared between 1x and 2x scopes.
+        let mut seen = std::collections::BTreeSet::new();
+        entries.retain(|e| seen.insert(e["name"].as_str().unwrap().to_owned()));
+        assert_eq!(entries.len(), 40);
+        std::fs::write(&complete_manifest, serde_json::json!({"programs": entries}).to_string())?;
+
+        // 1. Server refusal matrix matches admission::validate_kv_launch for every format/regime.
+        for &fmt in MlaKvLayout::ALL {
+            let is_int = fmt.int().is_some();
+            for (gpus, setting, resolved, dfly2, tp2_dflash, expected_setting) in [
+                (1usize, "auto", AttentionPlacement::Heads, false, false, None),
+                (1, "heads", AttentionPlacement::Heads, true, false, None),
+                (2, "auto", AttentionPlacement::Context, false, false, None),
+                (2, "context", AttentionPlacement::Context, true, true, None),
+                // Refusal 1: 2x RTX heads + int KV (still accepted for fp8/bf16!)
+                (2, "heads", AttentionPlacement::Heads, false, false, is_int.then_some("ATTENTION_PLACEMENT=heads")),
+                (2, "heads", AttentionPlacement::Heads, true, true, is_int.then_some("ATTENTION_PLACEMENT=heads")),
+                // Refusal 2: 2x RTX layers (refused for all formats in serve; names format for int KV!)
+                (2, "layers", AttentionPlacement::Layers, false, false, Some("ATTENTION_PLACEMENT=layers")),
+                (2, "layers", AttentionPlacement::Layers, true, true, Some("ATTENTION_PLACEMENT=layers")),
+                // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + int KV (still accepted for fp8/bf16!)
+                (2, "auto", AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
+                (2, "context", AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
+            ] {
+                let serve_res = super::validate_serve_kv_launch(
+                    fmt, gpus, setting, dfly2, tp2_dflash, &complete_manifest,
+                );
+                let adm_res = admission::validate_kv_launch(fmt, gpus, resolved, dfly2, tp2_dflash);
+                match expected_setting {
+                    Some(needle) => {
+                        let err = format!("{:#}", serve_res.unwrap_err());
+                        assert!(err.contains(needle), "{fmt} {gpus}GPU {setting} dfly2={dfly2} tp2={tp2_dflash}: {err}");
+                        if is_int {
+                            assert!(err.contains(&format!("MLA_KV_CACHE={fmt}")), "must name format: {err}");
+                            assert!(adm_res.is_err(), "admission must agree on integer refusal");
+                        }
+                    }
+                    None => {
+                        assert!(serve_res.is_ok(), "{fmt} {gpus}GPU {setting} dfly2={dfly2} tp2={tp2_dflash}: {serve_res:?}");
+                        assert!(adm_res.is_ok(), "admission must agree on acceptance");
+                    }
+                }
+            }
+        }
+
+        // 2. Early require_installed catches missing target OR draft integer programs before startup.
+        for &fmt in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
+            let err = format!(
+                "{:#}",
+                super::validate_serve_kv_launch(fmt, 2, "auto", true, true, &empty_manifest).unwrap_err()
+            );
+            assert!(err.contains("no Hy4 programs") && err.contains(&format!("hy42_draft_attention_{}", fmt.program_tag())), "{fmt}: {err}");
+            // Verify target and DFly2 draft records resolve the exact same integer format.
+            let scope_records = record_programs(fmt, RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) });
+            assert!(scope_records.contains_key(&format!("hy42_mla_dsa_decode_{}", fmt.program_tag())));
+            assert!(scope_records.contains_key(&format!("hy42_draft_attention_{}", fmt.program_tag())));
+            assert!(scope_records.contains_key(&format!("hy4_draft_gather_{}", fmt.program_tag())));
+            assert!(scope_records.values().all(|&f| f == fmt));
+        }
+        // BF16 and FP8 never require an installed integer manifest.
+        for fmt in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
+            super::validate_serve_kv_launch(fmt, 2, "auto", true, true, &empty_manifest)?;
+        }
+
+        // 3. Source-order check: early validation runs before tokenizer/CUDA/program loading, and
+        // both target engine and DFly2 drafter receive the same `worker_args.kv_format`.
+        let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        let validate_pos = source.find("validate_serve_kv_launch(").unwrap();
+        let encoding_pos = source.find("Hy4Encoding::from_snapshot").unwrap();
+        let native_pos = source.find("NativeLibrary::load").unwrap();
+        let measure_pos = source.find("RuntimeInventory::measure").unwrap();
+        assert!(validate_pos < encoding_pos && encoding_pos < native_pos && native_pos < measure_pos);
+        assert!(source.contains("worker_args.kv_format"));
+        assert!(source.contains(".value(\"mla-kv-cache\", args.kv_format.label())"));
         Ok(())
     }
 }

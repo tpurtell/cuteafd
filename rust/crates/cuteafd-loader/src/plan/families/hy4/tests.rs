@@ -116,8 +116,16 @@ fn hy4_config_json(exl3: bool) -> serde_json::Value {
 }
 
 /// Build a synthetic header-only 78-layer Hy4 snapshot (either BF16 fused source
-/// or EXL3 K4 MUL1 MC with optional compact K6/K8 core).
+/// or EXL3 K4 MUL1 MC with optional compact K6/K8 core and optional bundled DFly2).
 fn synthetic_hy4_snapshot(exl3: bool, compact_core_bits: Option<usize>) -> tempfile::TempDir {
+    synthetic_hy4_snapshot_ext(exl3, compact_core_bits, false)
+}
+
+fn synthetic_hy4_snapshot_ext(
+    exl3: bool,
+    compact_core_bits: Option<usize>,
+    include_dfly2: bool,
+) -> tempfile::TempDir {
     let cfg_json = hy4_config_json(exl3);
     let parsed = Hy4Config::from_hf(&cfg_json).unwrap();
     let (h, v, hc) = (parsed.hidden, parsed.vocab_size, parsed.hc_mult);
@@ -256,6 +264,38 @@ fn synthetic_hy4_snapshot(exl3: bool, compact_core_bits: Option<usize>) -> tempf
                     &[parsed.experts, parsed.hidden, parsed.moe_intermediate],
                 ));
             }
+        }
+    }
+
+    if include_dfly2 {
+        use crate::families::hy4::draft::{matrix_shapes, PREFIX};
+        for stage in 0..5 {
+            for (suffix, shape) in matrix_shapes(&parsed) {
+                tensors.push(t(format!("{PREFIX}{stage}.{suffix}.weight"), "BF16", &shape));
+            }
+            for (suffix, width) in [
+                ("input_layernorm.weight", h),
+                ("post_attention_layernorm.weight", h),
+                ("self_attn.q_a_layernorm.weight", parsed.q_lora_rank),
+                ("self_attn.kv_a_layernorm.weight", parsed.kv_lora_rank),
+                ("self_attn.learnable_sink_param", parsed.heads),
+            ] {
+                tensors.push(t(format!("{PREFIX}{stage}.{suffix}"), "BF16", &[width]));
+            }
+        }
+        for (suffix, shape) in [
+            ("mtp_fusion.enorm.weight", vec![h]),
+            ("mtp_fusion.hnorm.weight", vec![h]),
+            ("mtp_fusion.gate", vec![h]),
+            ("mtp_fusion.eh_proj.weight", vec![h, 2 * h]),
+            ("hidden_correction.hidden_norm.weight", vec![h]),
+            ("hidden_correction.embed_norm.weight", vec![h]),
+            ("hidden_correction.gate_proj.weight", vec![h, 2 * h]),
+            ("hidden_correction.up_proj.weight", vec![h, 2 * h]),
+            ("hidden_correction.down_proj.weight", vec![h, h]),
+            ("final_norm.weight", vec![h]),
+        ] {
+            tensors.push(t(format!("{PREFIX}{suffix}"), "BF16", &shape));
         }
     }
 
@@ -743,6 +783,279 @@ fn hy4_refuses_tp2_dflash_before_its_missing_programs() -> anyhow::Result<()> {
     for dfly2 in [true, false] {
         let what = refuse(MlaKvLayout::I8, 1, dfly2, false).expect("an empty manifest has no i8 programs");
         assert!(what.contains("this build has no Hy4 programs"), "DFly2 {dfly2}: {what}");
+    }
+    Ok(())
+}
+
+/// Synthetic EXL3 K4 MUL1 Hy4 snapshot that also carries the bundled 5-layer DFly2 tensors and a
+/// PROGRAMS.json containing all 40 qualified integer MLA KV programs.
+fn synthetic_hy4_snapshot_with_dfly2() -> (tempfile::TempDir, std::path::PathBuf) {
+    use crate::families::hy4::records::all_record_programs;
+    use crate::families::hy4_records::exported_manifest;
+    use cuteafd_core::PhysicalKvLayout;
+
+    let dir = synthetic_hy4_snapshot_ext(true, Some(8), true);
+    let manifest = dir.path().join("share/PROGRAMS.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    for (tp, intermediate) in [(1usize, 2048usize), (2, 1024)] {
+        let root = dir.path().join(format!("lib/exl3/exl3-hy4-k45-mul1/rtx-tp{tp}"));
+        for capacity in crate::placement::inventory::exl3_capacities(4096) {
+            let path = root.join(format!("m{capacity}"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("v41_exl3.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "capacity": capacity, "hidden": 6144, "experts": 256, "intermediate": intermediate, "top_k": 8,
+                    "bits": [4, 5], "codebook": "mul1", "activation": "silu_post_clamp", "swiglu_limit": 10.0,
+                    "input_format": "e4m3_k32", "trellis_lut": {"bytes": 4096}, "buffers": {
+                        "scratch": {"allocation": "scratch", "dtype": "f32", "bytes": capacity * 64, "zero_on_create": false}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    // Populate PROGRAMS.json with all 40 integer MLA KV programs.
+    let all_int: Vec<serde_json::Value> = MlaKvLayout::ALL
+        .iter()
+        .copied()
+        .filter(|layout| layout.int().is_some())
+        .flat_map(|layout| exported_manifest(&all_record_programs(layout))["programs"].as_array().unwrap().clone())
+        .collect();
+    assert_eq!(all_int.len(), 40);
+    std::fs::write(&manifest, serde_json::json!({"programs": all_int}).to_string()).unwrap();
+    (dir, manifest)
+}
+
+#[test]
+fn hy4_integer_kv_refusal_matrix_and_early_require_installed() -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, validate_kv_launch, Coordinator, FactsRequest};
+    use crate::placement::families::hy4 as hy4_place;
+    use crate::placement::planner::PrefillShape;
+    use cuteafd_core::PhysicalKvLayout;
+
+    let (dir, manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+
+    // 1. Complete refusal matrix: validate_kv_launch vs full PlanInput::plan agreement.
+    let int_formats = [MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
+    let float_formats = [MlaKvLayout::Fp8, MlaKvLayout::Bf16];
+
+    for &fmt in MlaKvLayout::ALL {
+        let is_int = fmt.int().is_some();
+        for (gpus, req_att, resolved_att, dfly2, tp2_dflash, expected_refusal) in [
+            // 1x RTX: all qualified (whole attention, with or without TP1 DFly2)
+            (1usize, None, AttentionPlacement::Heads, false, false, None),
+            (1, None, AttentionPlacement::Heads, true, false, None),
+            (1, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, true, false, None),
+            // 2x RTX ContextSplit: qualified with SPECULATOR=off or TP2_DFLASH=on
+            (2, None, AttentionPlacement::Context, false, false, None),
+            (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, false, false, None),
+            (2, None, AttentionPlacement::Context, true, true, None),
+            (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, true, None),
+            // Refusal 1: 2x RTX ATTENTION_PLACEMENT=heads + integer KV
+            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, false, false, is_int.then_some("ATTENTION_PLACEMENT=heads")),
+            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, true, true, is_int.then_some("ATTENTION_PLACEMENT=heads")),
+            // Refusal 2: 2x RTX ATTENTION_PLACEMENT=layers + integer KV
+            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, false, false, is_int.then_some("ATTENTION_PLACEMENT=layers")),
+            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, true, true, is_int.then_some("ATTENTION_PLACEMENT=layers")),
+            // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + integer KV
+            (2, None, AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
+            (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
+        ] {
+            let direct = validate_kv_launch(fmt, gpus, resolved_att, dfly2, tp2_dflash);
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = gpus;
+            let mut layout = host.layout();
+            layout.workspace_manifest = Some(manifest.clone());
+            layout.mla_kv = fmt;
+            layout.tp2_dflash = tp2_dflash;
+            let opts = PlanOptions {
+                placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+                attention_placement: req_att,
+                draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout),
+                ..Default::default()
+            };
+            let report = input.plan(&opts)?;
+            let hints = format!("{:?}", report.hints);
+            match expected_refusal {
+                Some(setting) => {
+                    let err = direct.expect_err(&format!("expected refusal for {fmt} {gpus}GPU {resolved_att:?} dfly2={dfly2} tp2={tp2_dflash}"));
+                    assert!(err.what.contains(setting) && err.what.contains(&format!("MLA_KV_CACHE={fmt}")), "direct: {}", err.what);
+                    assert!(!report.placement_supported, "plan should refuse {fmt} {setting}: {hints}");
+                    assert!(hints.contains(setting) && hints.contains(&format!("MLA_KV_CACHE={fmt}")), "plan hints: {hints}");
+                }
+                None => {
+                    direct.unwrap_or_else(|e| panic!("unexpected direct refusal for {fmt} {gpus}GPU {resolved_att:?} dfly2={dfly2} tp2={tp2_dflash}: {e}"));
+                    assert!(report.placement_supported && report.fits, "plan should admit {fmt} {gpus}GPU {resolved_att:?} dfly2={dfly2} tp2={tp2_dflash}: {hints}");
+                }
+            }
+        }
+    }
+
+    // 2. DECODE_ROWS > 64 remains structurally refused with integer KV.
+    for fmt in int_formats {
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 2;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.mla_kv = fmt;
+        let opts = PlanOptions {
+            placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            decode_rows: Some(128),
+            vision: crate::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        };
+        assert!(input.plan(&opts).is_err(), "DECODE_ROWS=128 must be refused for {fmt}");
+    }
+
+    // 3. Early require_installed in admission::gather: missing programs refuse BEFORE downstream
+    // Spark/target/draft inventory checks (even with intentionally inconsistent spark_bytes).
+    let empty_manifest = dir.path().join("empty-programs.json");
+    std::fs::write(&empty_manifest, r#"{"programs":[]}"#)?;
+    for fmt in int_formats {
+        let refused = admission::gather(&FactsRequest {
+            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: fmt, dfly2: true, tp2_dflash: true, manifest_path: Some(&empty_manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] },
+            attention: AttentionPlacement::Context,
+            // Deliberately mismatched spark_ranks vs spark_bytes to prove require_installed runs first!
+            spark_ranks: 4, spark_bytes: vec![],
+            prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
+            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
+            vision_replicas: 1, media_cache_bytes: None,
+        }).expect_err("empty manifest must refuse early");
+        assert!(refused.what.contains("this build has no Hy4 programs"), "{fmt}: {}", refused.what);
+    }
+    // Float formats skip require_installed and proceed to normal validation.
+    for fmt in float_formats {
+        let refused = admission::gather(&FactsRequest {
+            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: fmt, dfly2: true, tp2_dflash: true, manifest_path: Some(&empty_manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] },
+            attention: AttentionPlacement::Context,
+            spark_ranks: 4, spark_bytes: vec![],
+            prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
+            context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
+            host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+            expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
+            vision_replicas: 1, media_cache_bytes: None,
+        }).expect_err("mismatched spark_bytes should be reached for float formats");
+        assert!(refused.what.contains("Spark memory vector length"), "{fmt}: {}", refused.what);
+    }
+    Ok(())
+}
+
+#[test]
+fn hy4_target_and_dfly2_draft_resolve_matching_integer_kv_format() -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4 as hy4_place;
+    use crate::placement::planner::PrefillShape;
+    use cuteafd_core::PhysicalKvLayout;
+
+    let (dir, manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+
+    for &fmt in MlaKvLayout::ALL {
+        for (gpus, attention, tp2_dflash) in [
+            (1usize, AttentionPlacement::Heads, false),
+            (2, AttentionPlacement::Context, true),
+        ] {
+            let inputs = admission::gather(&FactsRequest {
+                checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+                kv_format: fmt, dfly2: true, tp2_dflash, manifest_path: Some(&manifest),
+                coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+                attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
+                prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS,
+                context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16,
+                host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+                replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+                expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off,
+                vision_replicas: 1, media_cache_bytes: None,
+            })?;
+            let draft = inputs.draft.as_ref().expect("DFly2 admission present");
+            assert_eq!(inputs.kv_format, fmt);
+            assert_eq!(draft.kv_format, fmt, "DFly2 draft KV format must match target ({gpus} GPU)");
+            assert_eq!(draft.tp, gpus);
+            // Verify DFly2 workspace KV staging actually scales with fmt.record_bytes().
+            let rank0 = draft.rank(0).unwrap();
+            let kv_view = rank0.workspace.views().get("kv").expect("kv view");
+            let expected_kv_rows = 16 * (2048 + 7);
+            assert_eq!(
+                kv_view.bytes(),
+                expected_kv_rows * fmt.record_bytes(),
+                "DFly2 kv bytes must equal slots*(topk+block)*record_bytes for {fmt} ({gpus} GPU)"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hy4_integer_plans_admit_unequal_2x_rtx_gpus() -> anyhow::Result<()> {
+    use cuteafd_core::PhysicalKvLayout;
+
+    let (dir, manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let input = PlanInput::open_view(&selected)?;
+
+    // Mirrors real host unequal RTX PRO 6000 totals (#68 / GLM Flash 2ebf06265e) plus a larger 8 GiB skew.
+    for totals in [
+        [101_396_774_912u64, 101_393_629_184u64],
+        [101_393_629_184u64, 101_396_774_912u64],
+        [96u64 << 30, 88u64 << 30],
+        [88u64 << 30, 96u64 << 30],
+    ] {
+        for &fmt in MlaKvLayout::ALL {
+            for dfly2 in [true, false] {
+                let mut host = crate::plan::testing::SimulatedHost::raptor();
+                host.gpu_count = 2;
+                let mut layout = host.layout();
+                layout.rtx_bytes = totals.to_vec();
+                layout.workspace_manifest = Some(manifest.clone());
+                layout.mla_kv = fmt;
+                layout.tp2_dflash = dfly2;
+                let opts = PlanOptions {
+                    placement: crate::plan::ExpertPlacement::from_spark_ranks(6),
+                    draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
+                    vision: crate::plan::MediaMode::Off,
+                    layout: Some(layout),
+                    ..Default::default()
+                };
+                let report = input.plan(&opts)?;
+                assert!(
+                    report.placement_supported && report.fits,
+                    "unequal 2x RTX {totals:?} {fmt} dfly2={dfly2} refused: {:?}",
+                    report.hints
+                );
+                let memory = report.memory_layout.as_ref().expect("memory layout");
+                assert!(memory.pool_tokens > 0, "{totals:?} {fmt} dfly2={dfly2}");
+                let rtx: Vec<_> = memory
+                    .devices
+                    .iter()
+                    .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                    .collect();
+                assert_eq!(rtx.len(), 2);
+                for (gpu, device) in rtx.iter().enumerate() {
+                    assert_eq!(device.capacity_bytes, totals[gpu]);
+                }
+            }
+        }
     }
     Ok(())
 }

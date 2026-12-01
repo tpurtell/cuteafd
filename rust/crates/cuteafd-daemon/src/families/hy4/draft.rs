@@ -824,6 +824,12 @@ impl<'a> Drafter<'a> {
     ) -> Result<Self> {
         let tp = admission.tp;
         ensure!(
+            admission.kv_format == format,
+            "Hy4 DFly2 admitted KV format {} differs from target {}",
+            admission.kv_format,
+            format
+        );
+        ensure!(
             matches!(tp, 1 | 2) && devices.len() >= tp && admission.ranks.len() == tp,
             "Hy4 DFly2 TP{tp} requires at least {tp} coordinator devices"
         );

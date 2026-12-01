@@ -224,8 +224,8 @@ def test_tp2_dflash_default_table_matches_supported_families():
                         if section == "Family support: option values" and header[0] == "Layout")
     assert header[1:] == [family for family in COLUMNS if MATRIX["TP2_DFLASH"][family]]
     assert rows == [
-        ["Two RTX with DFlash2 / DFly2", "`on`", "`on`", "`on`", "checkpoint geometry", "`on`", "`on`"],
-        ["One RTX or no DFlash2 / DFly2", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`"],
+        ["Two RTX with DFlash2 / DFly2", "`on`", "`on`", "`on`", "checkpoint geometry", "`on`", "`on`", "`on`"],
+        ["One RTX or no DFlash2 / DFly2", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`"],
     ]
     assert DEFAULTS["TP2_DFLASH"] == "on"
 
@@ -446,11 +446,13 @@ def test_optional_levers_are_default_off_and_documented():
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
                 assert kv_caches("muse_spark")[key][:2] == ["bf16", "fp8"]
             elif key == "MLA_KV_CACHE":
-                # GLM Flash is the only family whose opt-in MLA records serve today.
-                assert lever["families"] == ["GLM Flash"]
+                # GLM Flash and Hy4 serve opt-in MLA records today.
+                assert lever["families"] == ["GLM Flash", "Hy4"]
                 assert default == "family default"
                 assert "`MLA_KV_CACHE=bf16`, `i8` or `i4`" in lever["enable"]
+                assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
                 assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4"]
+                assert kv_caches("hy4")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
             elif key == "ATTENTION_PRECISION":
                 assert default == "bf16"
                 assert "`ATTENTION_PRECISION=fp8`" in lever["enable"]

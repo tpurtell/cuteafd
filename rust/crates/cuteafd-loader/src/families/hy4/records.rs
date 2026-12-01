@@ -99,6 +99,99 @@ mod tests {
     }
 
     #[test]
+    fn qualified_40_program_symbol_list_matches_exact_hy4_inventory() {
+        // Exact 40 qualified integer MLA KV program symbols (16 hy4_* + 24 hy42_*):
+        // Batches A+B+C (Item #69, hy4-40-program-coverage.md).
+        const QUALIFIED_40: [&str; 40] = [
+            // Batch A — 1x RTX whole + DFly2 TP1 (16 symbols)
+            "hy4_mla_rank_norm_pack_i8",
+            "hy4_mla_dsa_decode_i8",
+            "hy4_draft_attention_i8",
+            "hy4_draft_gather_i8",
+            "hy4_mla_rank_norm_pack_i8_i8",
+            "hy4_mla_dsa_decode_i8_i8",
+            "hy4_draft_attention_i8_i8",
+            "hy4_draft_gather_i8_i8",
+            "hy4_mla_rank_norm_pack_i4",
+            "hy4_mla_dsa_decode_i4",
+            "hy4_draft_attention_i4",
+            "hy4_draft_gather_i4",
+            "hy4_mla_rank_norm_pack_i4_i8",
+            "hy4_mla_dsa_decode_i4_i8",
+            "hy4_draft_attention_i4_i8",
+            "hy4_draft_gather_i4_i8",
+            // Batches B+C — 2x RTX ContextSplit + DFly2 TP2 (24 symbols)
+            "hy42_mla_rank_norm_pack_i8",
+            "hy42_mla_dsa_decode_i8",
+            "hy42_mla_dsa_partial_i8_h0",
+            "hy42_mla_dsa_partial_i8_h32",
+            "hy42_paged_staging_gather_kv_i8",
+            "hy42_draft_attention_i8",
+            "hy42_mla_rank_norm_pack_i8_i8",
+            "hy42_mla_dsa_decode_i8_i8",
+            "hy42_mla_dsa_partial_i8_i8_h0",
+            "hy42_mla_dsa_partial_i8_i8_h32",
+            "hy42_paged_staging_gather_kv_i8_i8",
+            "hy42_draft_attention_i8_i8",
+            "hy42_mla_rank_norm_pack_i4",
+            "hy42_mla_dsa_decode_i4",
+            "hy42_mla_dsa_partial_i4_h0",
+            "hy42_mla_dsa_partial_i4_h32",
+            "hy42_paged_staging_gather_kv_i4",
+            "hy42_draft_attention_i4",
+            "hy42_mla_rank_norm_pack_i4_i8",
+            "hy42_mla_dsa_decode_i4_i8",
+            "hy42_mla_dsa_partial_i4_i8_h0",
+            "hy42_mla_dsa_partial_i4_i8_h32",
+            "hy42_paged_staging_gather_kv_i4_i8",
+            "hy42_draft_attention_i4_i8",
+        ];
+        let expected: BTreeSet<String> = QUALIFIED_40.into_iter().map(str::to_owned).collect();
+        assert_eq!(expected.len(), 40);
+
+        let integer_layouts: Vec<MlaKvLayout> = MlaKvLayout::ALL
+            .iter()
+            .copied()
+            .filter(|layout| layout.int().is_some())
+            .collect();
+        assert_eq!(integer_layouts, vec![MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8]);
+
+        // All 40 qualified symbols are covered by the admitted 1x RTX and 2x RTX ContextSplit scopes.
+        let admitted_scopes = [
+            RecordScope { gpus: 1, context_split: false, draft_tp: None },
+            RecordScope { gpus: 1, context_split: false, draft_tp: Some(1) },
+            RecordScope { gpus: 2, context_split: true, draft_tp: None },
+            RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+        ];
+        let mut from_admitted = BTreeSet::new();
+        for &layout in &integer_layouts {
+            let mut per_layout = BTreeSet::new();
+            for scope in admitted_scopes {
+                let programs = record_programs(layout, scope);
+                assert!(programs.values().all(|&fmt| fmt == layout), "{layout:?} {scope:?}");
+                per_layout.extend(programs.into_keys());
+            }
+            assert_eq!(per_layout.len(), 10, "{layout:?}: {per_layout:?}");
+            from_admitted.extend(per_layout);
+        }
+        assert_eq!(from_admitted, expected);
+
+        // `all_record_programs` across the four integer formats equals the exact 40-symbol set.
+        let from_all: BTreeSet<String> = integer_layouts
+            .iter()
+            .flat_map(|&layout| all_record_programs(layout).into_keys())
+            .collect();
+        assert_eq!(from_all, expected);
+
+        // Every published integer program in placement-inputs records its exact format.
+        for &layout in &integer_layouts {
+            let programs = all_record_programs(layout);
+            crate::families::hy4_records::assert_published(&programs)
+                .unwrap_or_else(|error| panic!("{layout:?}: {error:#}"));
+        }
+    }
+
+    #[test]
     fn only_integer_records_need_the_installed_manifest_at_admission() {
         let programs = |layout| record_programs(layout, SCOPES[5]);
         for layout in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] { require_installed("Hy4", None, &programs(layout)).unwrap(); }

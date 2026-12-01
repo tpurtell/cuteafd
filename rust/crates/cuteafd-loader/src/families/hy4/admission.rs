@@ -38,6 +38,58 @@ fn refused(what: impl Into<String>, how: impl Into<String>) -> Refused {
     }
 }
 
+/// Shared fail-closed launch-regime check for Hy4 integer MLA KV records (`i8`, `i8:i8`, `i4`,
+/// `i4:i8`). Called by `cuteafd plan` (settings-only and layout), `admission::gather`,
+/// `cache_geometry`, and `serve-hy4` so launcher, planner, and server agree identically.
+///
+/// Only the regimes qualified on GPUs are admitted for integer MLA KV:
+/// - 1x RTX whole attention (with or without TP1 DFly2)
+/// - 2x RTX ContextSplit (`ATTENTION_PLACEMENT=auto|context`, with `SPECULATOR=off` or
+///   default `TP2_DFLASH=on`)
+///
+/// BF16 and FP8 launches are unaffected and continue to work identically to `dev`.
+pub fn validate_kv_launch(
+    kv_format: MlaKvLayout,
+    gpus: usize,
+    attention: AttentionPlacement,
+    dfly2: bool,
+    tp2_dflash: bool,
+) -> Result<(), Refused> {
+    if kv_format.int().is_none() {
+        return Ok(());
+    }
+    if gpus == 2 {
+        match attention {
+            AttentionPlacement::Heads => {
+                return Err(refused(
+                    format!(
+                        "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=heads"
+                    ),
+                    "Use ATTENTION_PLACEMENT=auto or context (ContextSplit) with integer MLA_KV_CACHE, or MLA_KV_CACHE=fp8 or bf16.",
+                ));
+            }
+            AttentionPlacement::Layers => {
+                return Err(refused(
+                    format!(
+                        "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=layers"
+                    ),
+                    "Use ATTENTION_PLACEMENT=auto or context (ContextSplit) with integer MLA_KV_CACHE, or MLA_KV_CACHE=fp8 or bf16.",
+                ));
+            }
+            AttentionPlacement::Context => {}
+        }
+        if dfly2 && !tp2_dflash {
+            return Err(refused(
+                format!(
+                    "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} with DFly2 does not support TP2_DFLASH=off"
+                ),
+                "Use default TP2_DFLASH=on (split DFly2 across both GPUs), SPECULATOR=off, or MLA_KV_CACHE=fp8 or bf16.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The coordinator edge: planned cards or measured pre-weight samples.
 #[derive(Debug, Clone)]
 pub enum Coordinator {
@@ -300,6 +352,31 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Use two RTX GPUs with SPECULATOR=dfly2, or set TP2_DFLASH=off.",
         ));
     }
+    validate_kv_launch(
+        request.kv_format,
+        gpus,
+        request.attention,
+        request.dfly2,
+        request.tp2_dflash,
+    )?;
+    let modes = hy4::layer_modes(cfg, gpus, request.attention);
+    let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
+    // Verify required integer MLA KV programs early, before target/Spark/draft inventory work.
+    let records = super::records::record_programs(
+        request.kv_format,
+        crate::families::hy4_records::RecordScope {
+            gpus,
+            context_split,
+            draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
+        },
+    );
+    crate::families::hy4_records::require_installed("Hy4", request.manifest_path, &records)
+        .map_err(|error| {
+            refused(
+                format!("{error:#}"),
+                "Use a build that exports this record's Hy4 programs, or MLA_KV_CACHE=fp8 or bf16.",
+            )
+        })?;
     if request.spark_bytes.len() != ranks {
         return Err(refused(
             format!(
@@ -325,7 +402,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         })?;
 
     let shape = request.prefill;
-    let modes = hy4::layer_modes(cfg, gpus, request.attention);
     let targets = target_arenas(request.checkpoint, cfg, request.model_core, &modes, gpus)
         .map_err(|error| {
             refused(
@@ -344,7 +420,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         (request.context_tokens > 0).then_some(context_tokens),
     );
 
-    let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
     let page_rows = if context_split {
         2 * PAGE_ROWS as u64
     } else {
@@ -454,21 +529,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     };
     let host_headroom = (8u64 << 30).max(host_total / 10);
 
-    let records = super::records::record_programs(
-        request.kv_format,
-        crate::families::hy4_records::RecordScope {
-            gpus,
-            context_split,
-            draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
-        },
-    );
-    crate::families::hy4_records::require_installed("Hy4", request.manifest_path, &records)
-    .map_err(|error| {
-        refused(
-            format!("{error:#}"),
-            "Use a build that exports this record's Hy4 programs, or MLA_KV_CACHE=fp8 or bf16.",
-        )
-    })?;
     let index_topk = IndexTopkScratch::resolve(
         request.manifest_path,
         gpus,
