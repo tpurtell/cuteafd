@@ -1300,8 +1300,8 @@ release_redact_error() {
 # whether there is no local refs/main or it could not run. Success prints no warnings.
 #
 # An explicit revision or local refs/main needs only the standard library. Asking the
-# Hub for main needs huggingface_hub: wip_aot_scopes.py uses python3's own, else a
-# venv's (_hub_helper_python: CUTEAFD_TEST_PYTHON, then the checkout and gate venvs).
+# Hub for main needs huggingface_hub: wip_aot_scopes.py uses python3's own, else that of
+# CUTEAFD_TEST_PYTHON or the gate venv (_hub_helper_python), never a checkout's .venv.
 release_resolve_model_revision() {
   local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error status=0
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
