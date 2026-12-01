@@ -602,6 +602,68 @@ def scan(candidate, cutoff, stop_early=True):
                 return
 
 
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
+
+
+def scan_fd(candidate, cutoff, *, target_fd: int | None, target_stat: os.stat_result, stop_early=True):
+    """Descriptor-bound equivalent of scan() operating exclusively on an already-opened candidate."""
+    me = os.getuid()
+    seen = set()
+
+    def record(info: os.stat_result) -> bool:
+        candidate.newest = max(candidate.newest, info.st_mtime)
+        candidate.inodes.add(info.st_ino)
+        key = (info.st_dev, info.st_ino)
+        if key not in seen:
+            seen.add(key)
+            candidate.allocated += info.st_blocks * 512
+        return stop_early and candidate.newest >= cutoff
+
+    if record(target_stat) or target_fd is None:
+        return
+    if target_stat.st_uid != me and not os.access('.', os.W_OK | os.X_OK, dir_fd=target_fd):
+        candidate.reason = f'directory owned by uid {target_stat.st_uid} and not writable: {candidate.path}'
+        return
+
+    def walk(cur_fd: int, cur_path: Path):
+        try:
+            names = os.listdir(cur_fd)
+        except OSError as error:
+            candidate.reason = f'unreadable: {error.filename or cur_path}'
+            return
+        for name in names:
+            try:
+                info = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                candidate.reason = f'unreadable: {cur_path / name} ({error})'
+                return
+            if record(info):
+                return
+            if stat.S_ISDIR(info.st_mode):
+                if info.st_uid != me and not os.access(name, os.W_OK | os.X_OK, dir_fd=cur_fd):
+                    candidate.reason = f'directory owned by uid {info.st_uid} and not writable: {cur_path / name}'
+                    return
+                try:
+                    child_fd = _open_dir_nofollow(cur_fd, name, context='traversal')
+                except PermissionError as error:
+                    candidate.reason = str(error)
+                    return
+                except OSError:
+                    candidate.reason = f'unreadable: {cur_path / name}'
+                    return
+                try:
+                    walk(child_fd, cur_path / name)
+                finally:
+                    os.close(child_fd)
+                if candidate.reason or (stop_early and candidate.newest >= cutoff):
+                    return
+
+    walk(target_fd, candidate.path)
+
+
 def _lstat_mode(path: Path):
     """Return st_mode from os.lstat(path), or None when missing or inaccessible."""
     try:
@@ -885,14 +947,16 @@ def held_lock_inodes():
     return inodes
 
 
+_O_PATH = getattr(os, 'O_PATH', 0)
 _ROOT_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+_PATH_DIR_OPEN_FLAGS = (_O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 
 
-def _open_dir_nofollow(parent_fd: int, name: str, *, context: str) -> int:
+def _open_dir_nofollow(parent_fd: int, name: str, *, context: str, flags: int = _DIR_OPEN_FLAGS) -> int:
     """Open child directory `name` in `parent_fd` with O_DIRECTORY | O_NOFOLLOW."""
     try:
-        return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        return os.open(name, flags, dir_fd=parent_fd)
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             is_link = error.errno == errno.ELOOP
@@ -906,17 +970,58 @@ def _open_dir_nofollow(parent_fd: int, name: str, *, context: str) -> int:
         raise
 
 
-def _open_rel_dir_fd(base_fd: int, parts) -> int:
-    """Walk directory components from base_fd using O_DIRECTORY | O_NOFOLLOW; caller closes fd."""
-    cur_fd = os.dup(base_fd)
+def _open_dir_for_remove(parent_fd: int, name: str, me: int, *, context: str) -> int:
+    """Open child directory `name` in `parent_fd` with O_RDONLY | O_DIRECTORY | O_NOFOLLOW.
+
+    If EACCES occurs on an owned unreadable directory (e.g. mode 0000/0300), pins it with
+    O_PATH | O_NOFOLLOW, verifies ownership via fstat(), repairs permissions via
+    /proc/self/fd/<pfd> (descriptor-bound, no symlink following), and reopens O_RDONLY on
+    that exact descriptor.
+    """
     try:
-        for part in parts:
+        return _open_dir_nofollow(parent_fd, name, context=context)
+    except PermissionError as open_err:
+        if open_err.errno != errno.EACCES or not _O_PATH:
+            raise
+        path_fd = _open_dir_nofollow(parent_fd, name, context=context, flags=_PATH_DIR_OPEN_FLAGS)
+        try:
+            info = os.fstat(path_fd)
+            if info.st_uid != me:
+                raise open_err
+            os.chmod(f'/proc/self/fd/{path_fd}', stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+            rd_fd = os.open(f'/proc/self/fd/{path_fd}', _ROOT_OPEN_FLAGS)
+            try:
+                if not _same_inode(os.fstat(rd_fd), info):
+                    raise PermissionError(f'directory identity changed during permission repair: {name!r}')
+            except BaseException:
+                os.close(rd_fd)
+                raise
+            return rd_fd
+        finally:
+            os.close(path_fd)
+
+
+def _open_rel_dir_fd(base_fd: int, parts, *, enum_leaf: bool = False, collect_inodes: bool = False):
+    """Walk directory components from base_fd using O_DIRECTORY | O_NOFOLLOW; caller closes fd.
+
+    Uses search-only O_PATH descriptors for non-enumerated components so mode-0300 ancestors
+    work without read permission; uses O_RDONLY on the final component when enum_leaf=True.
+    """
+    cur_fd = os.dup(base_fd)
+    inodes = []
+    try:
+        last = len(parts) - 1
+        for index, part in enumerate(parts):
             if part in ('', '.', '..') or '/' in part:
                 raise PermissionError(f'invalid path component: {part!r}')
-            next_fd = _open_dir_nofollow(cur_fd, part, context='traversal')
+            flags = _DIR_OPEN_FLAGS if (enum_leaf and index == last) else _PATH_DIR_OPEN_FLAGS
+            next_fd = _open_dir_nofollow(cur_fd, part, context='traversal', flags=flags)
             os.close(cur_fd)
             cur_fd = next_fd
-        return cur_fd
+            if collect_inodes and index >= 1:
+                info = os.fstat(cur_fd)
+                inodes.append((info.st_dev, info.st_ino))
+        return (cur_fd, inodes) if collect_inodes else cur_fd
     except BaseException:
         os.close(cur_fd)
         raise
@@ -954,14 +1059,36 @@ def _clear_dir_fd(dir_fd: int, me: int):
     for name in os.listdir(dir_fd):
         child_info = os.lstat(name, dir_fd=dir_fd)
         if stat.S_ISDIR(child_info.st_mode):
-            child_fd = _open_dir_nofollow(dir_fd, name, context='traversal')
+            child_fd = _open_dir_for_remove(dir_fd, name, me, context='traversal')
             try:
+                child_stat = os.fstat(child_fd)
                 _clear_dir_fd(child_fd, me)
+                cur_child = os.lstat(name, dir_fd=dir_fd)
+                if not stat.S_ISDIR(cur_child.st_mode) or not _same_inode(cur_child, child_stat):
+                    raise PermissionError(f'directory replaced during removal: {name!r}')
+                os.rmdir(name, dir_fd=dir_fd)
             finally:
                 os.close(child_fd)
-            os.rmdir(name, dir_fd=dir_fd)
         else:
             os.unlink(name, dir_fd=dir_fd)
+
+
+def _remove_opened_entry(parent_fd: int, name: str, target_fd: int | None, target_stat: os.stat_result,
+                         *, allow_symlink: bool = False):
+    """Delete an already-opened/verified entry, confirming inode identity before final unlink/rmdir."""
+    if target_fd is not None:
+        _clear_dir_fd(target_fd, os.getuid())
+        cur_entry = os.lstat(name, dir_fd=parent_fd)
+        if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
+            raise PermissionError(f'entry replaced during removal: {name!r}')
+        os.rmdir(name, dir_fd=parent_fd)
+        return
+    cur_entry = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(cur_entry.st_mode) and not allow_symlink:
+        raise PermissionError(f'refusing symlink target: {name!r}')
+    if stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, target_stat):
+        raise PermissionError(f'entry replaced before unlink: {name!r}')
+    os.unlink(name, dir_fd=parent_fd)
 
 
 def _remove_entry_at(parent_fd: int, name: str, *, allow_symlink: bool):
@@ -972,17 +1099,17 @@ def _remove_entry_at(parent_fd: int, name: str, *, allow_symlink: bool):
     if stat.S_ISLNK(info.st_mode):
         if not allow_symlink:
             raise PermissionError(f'refusing symlink target: {name!r}')
-        os.unlink(name, dir_fd=parent_fd)
+        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=True)
         return
     if not stat.S_ISDIR(info.st_mode):
-        os.unlink(name, dir_fd=parent_fd)
+        _remove_opened_entry(parent_fd, name, None, info, allow_symlink=allow_symlink)
         return
-    target_fd = _open_dir_nofollow(parent_fd, name, context='target')
+    target_fd = _open_dir_for_remove(parent_fd, name, os.getuid(), context='target')
     try:
-        _clear_dir_fd(target_fd, os.getuid())
+        target_stat = os.fstat(target_fd)
+        _remove_opened_entry(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
     finally:
         os.close(target_fd)
-    os.rmdir(name, dir_fd=parent_fd)
 
 
 def remove(path, *, root=None, root_fd=None):
@@ -999,7 +1126,7 @@ def remove(path, *, root=None, root_fd=None):
         if owns_root_fd:
             root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
         try:
-            parent_fd = _open_rel_dir_fd(root_fd, parts[:-1])
+            parent_fd = _open_rel_dir_fd(root_fd, parts[:-1], enum_leaf=False)
             try:
                 _remove_entry_at(parent_fd, parts[-1], allow_symlink=False)
             finally:
@@ -1020,15 +1147,59 @@ def remove(path, *, root=None, root_fd=None):
 _DEFAULT_REMOVE = remove
 
 
-def _invoke_remove(path: Path, *, root: Path, root_fd: int):
-    """Bind remove() to the verified root_fd in production while keeping 1-arg test monkeypatches working."""
-    if remove is _DEFAULT_REMOVE:
-        remove(path, root=root, root_fd=root_fd)
-    else:
-        remove(path)
+def _verify_root_identity(root: Path, root_fd: int, root_stat: os.stat_result):
+    """Fail closed if root pathname no longer refers to the pinned root_fd inode or manifest."""
+    try:
+        cur_root = os.stat(root)
+    except OSError as error:
+        raise PinError(f'cache root is no longer accessible ({root}): {error}') from error
+    if not _same_inode(cur_root, root_stat):
+        raise PinError(f'cache root was replaced or moved during run: {root}')
+    try:
+        fd_pin = os.lstat(PINS_FILE, dir_fd=root_fd)
+    except FileNotFoundError:
+        fd_pin = None
+    except OSError as error:
+        raise PinError(f'cannot lstat {PINS_FILE} in cache root: {error}') from error
+    try:
+        path_pin = os.lstat(root / PINS_FILE)
+    except FileNotFoundError:
+        path_pin = None
+    except OSError as error:
+        raise PinError(f'cannot lstat {root / PINS_FILE}: {error}') from error
+    if (fd_pin is None) != (path_pin is None) or (fd_pin is not None and not _same_inode(fd_pin, path_pin)):
+        raise PinError(f'cache root manifest identity diverged from pinned root: {root}')
 
 
-def _prune_empty_fd(dir_fd: int, logical_path: Path, canonical_path: Path, cutoff, emptied, pins) -> int:
+def _open_candidate_fd(root_fd: int, root: Path, path: Path):
+    """Open (parent_fd, child_name, target_fd, target_stat, ancestor_inodes) anchored at root_fd."""
+    parts = _relative_candidate_parts(path, root)
+    parent_fd, ancestor_inodes = _open_rel_dir_fd(
+        root_fd, parts[:-1], enum_leaf=False, collect_inodes=True,
+    )
+    if parts[0] != 'wip-run':
+        ancestor_inodes = []
+    child_name = parts[-1]
+    target_fd = None
+    try:
+        info = os.lstat(child_name, dir_fd=parent_fd)
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError(f'refusing symlink target: {child_name!r}')
+        if stat.S_ISDIR(info.st_mode):
+            target_fd = _open_dir_nofollow(parent_fd, child_name, context='target')
+            target_stat = os.fstat(target_fd)
+        else:
+            target_stat = info
+        return parent_fd, child_name, target_fd, target_stat, ancestor_inodes
+    except BaseException:
+        if target_fd is not None:
+            os.close(target_fd)
+        os.close(parent_fd)
+        raise
+
+
+def _prune_empty_fd(dir_fd: int, logical_path: Path, canonical_path: Path, cutoff,
+                    emptied_inodes, emptied_paths, pins) -> int:
     removed = 0
     try:
         names = sorted(os.listdir(dir_fd))
@@ -1046,31 +1217,45 @@ def _prune_empty_fd(dir_fd: int, logical_path: Path, canonical_path: Path, cutof
         try:
             child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
         except OSError:
-            continue  # symlink (ELOOP), vanished, or unreadable
+            continue  # symlink (ELOOP/ENOTDIR), vanished, or unreadable
         try:
-            initial_mtime = os.fstat(child_fd).st_mtime
-            removed += _prune_empty_fd(child_fd, child_logical, child_canonical, cutoff, emptied, pins)
+            pre_stat = os.fstat(child_fd)
+            removed_below = _prune_empty_fd(
+                child_fd, child_logical, child_canonical, cutoff, emptied_inodes, emptied_paths, pins,
+            )
+            removed += removed_below
             if pins and any(
                 related(child_canonical, protected) or related(child_logical, protected)
                 for pin in pins
                 for protected in pin.protected_paths
             ):
                 continue
-            child_entries = os.listdir(child_fd)
+            if os.listdir(child_fd):
+                continue
+            cur_stat = os.fstat(child_fd)
+            child_inode = (cur_stat.st_dev, cur_stat.st_ino)
+            was_emptied = (
+                child_inode in emptied_inodes
+                or (removed_below > 0 and pre_stat.st_mtime < cutoff)
+                or (emptied_paths and (child_logical in emptied_paths or child_canonical in emptied_paths))
+            )
+            if not (cur_stat.st_mtime < cutoff or was_emptied):
+                continue
+            # Keep child_fd open so its inode cannot be recycled while checking and removing name.
+            cur_entry = os.lstat(name, dir_fd=dir_fd)
+            if not stat.S_ISDIR(cur_entry.st_mode) or not _same_inode(cur_entry, cur_stat):
+                continue
+            os.rmdir(name, dir_fd=dir_fd)
+            removed += 1
         except OSError:
             continue
         finally:
             os.close(child_fd)
-        if not child_entries and (initial_mtime < cutoff or child_logical in emptied or child_canonical in emptied):
-            try:
-                os.rmdir(name, dir_fd=dir_fd)
-                removed += 1
-            except OSError:
-                pass
     return removed
 
 
-def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=None, dir_fd=None):
+def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=None, dir_fd=None,
+                emptied_inodes=()):
     """Remove empty directories under wip-run, never wip-run itself: idle ones anywhere, and the
     parents of what this run deleted (their mtime just changed). A fresh empty directory elsewhere
     may be a launcher's staging parent between its mkdir and its first file.
@@ -1078,7 +1263,13 @@ def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=No
     Traverses and removes exclusively via O_NOFOLLOW directory descriptors; never follows symlinks.
     """
     directory = Path(directory)
-    emptied_set = set(emptied)
+    inode_set = set(emptied_inodes)
+    path_set = set()
+    for item in emptied:
+        if isinstance(item, tuple) and len(item) == 2:
+            inode_set.add(item)
+        else:
+            path_set.add(item)
     if dir_fd is not None:
         canonical_base = None
         if root is not None:
@@ -1092,7 +1283,7 @@ def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=No
                     continue
         if canonical_base is None:
             canonical_base = Path(os.path.realpath(directory.parent)) / directory.name
-        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, emptied_set, pins)
+        return _prune_empty_fd(dir_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
     if root is not None:
         root = Path(root)
         real_root = Path(os.path.realpath(root))
@@ -1114,11 +1305,11 @@ def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=No
                 return 0
         try:
             try:
-                base_fd = _open_rel_dir_fd(root_fd, rel.parts)
+                base_fd = _open_rel_dir_fd(root_fd, rel.parts, enum_leaf=True)
             except OSError:
                 return 0
             try:
-                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, emptied_set, pins)
+                return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
             finally:
                 os.close(base_fd)
         finally:
@@ -1139,7 +1330,7 @@ def prune_empty(directory, cutoff, emptied=(), pins=(), *, root=None, root_fd=No
         except OSError:
             return 0
         try:
-            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, emptied_set, pins)
+            return _prune_empty_fd(base_fd, directory, canonical_base, cutoff, inode_set, path_set, pins)
         finally:
             os.close(base_fd)
     finally:
@@ -1229,28 +1420,35 @@ def gather(root, *, now_utc=None, today=None):
 
 
 def collect(root, args, *, now_utc=None):
+    root = Path(root)
     start_dt = utc_now(now_utc)
     now = start_dt.timestamp()
     cutoff = now - args.days * 86400
     real.cache_clear()
     try:
-        env, partial, manifest = gather(root, now_utc=start_dt)
-    except (PinError, OSError) as error:
-        reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
-        return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
-    gathered = time.time()
-    if env is None:
-        reason = 'docker is installed but its containers could not be listed'
-        return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
-    if partial:
-        log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
-    report_pins(manifest, emit=log)
-    active_pins = env.pins
-    chosen, kept = plan(root, args.days, now, env)
-    before = free_bytes(root)
-    deleted, deleted_allocated, errors, emptied = 0, 0, [], set()
-    root_fd = None if args.dry_run else os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+        root_fd = os.open(Path(os.path.realpath(root)), _ROOT_OPEN_FLAGS)
+        root_stat = os.fstat(root_fd)
+    except OSError as error:
+        return abort_run(root, f'cannot open cache root ({root}): {error}', dry_run=args.dry_run, now_utc=start_dt)
     try:
+        try:
+            _verify_root_identity(root, root_fd, root_stat)
+            env, partial, manifest = gather(root, now_utc=start_dt)
+            _verify_root_identity(root, root_fd, root_stat)
+        except (PinError, OSError) as error:
+            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
+        gathered = time.time()
+        if env is None:
+            reason = 'docker is installed but its containers could not be listed'
+            return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
+        if partial:
+            log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
+        report_pins(manifest, emit=log)
+        active_pins = env.pins
+        chosen, kept = plan(root, args.days, now, env)
+        before = free_bytes(root)
+        deleted, deleted_allocated, errors, emptied_inodes = 0, 0, [], set()
         for candidate in chosen:
             age = (now - candidate.newest) / 86400
             line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
@@ -1258,10 +1456,11 @@ def collect(root, args, *, now_utc=None):
                 print('would delete ' + line)
                 continue
             # Reread the pin manifest immediately before each deletion (cheap and fail-closed);
-            # refresh Docker/proc scans every 60s.
+            # refresh Docker/proc scans every 60s. Verify root pathname still points to root_fd.
             real.cache_clear()
             reread_dt = start_dt if now_utc is not None else utc_now()
             try:
+                _verify_root_identity(root, root_fd, root_stat)
                 if time.time() - gathered > 60:
                     env, _, manifest = gather(root, now_utc=reread_dt)
                     gathered = time.time()
@@ -1269,6 +1468,7 @@ def collect(root, args, *, now_utc=None):
                     manifest = load_pin_manifest(root, now_utc=reread_dt)
                     if env is not None:
                         env.pins = manifest.active
+                _verify_root_identity(root, root_fd, root_stat)
                 active_pins = manifest.active
             except (PinError, OSError) as error:
                 reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
@@ -1279,34 +1479,62 @@ def collect(root, args, *, now_utc=None):
                     deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
                     kept_lines=kept_lines, now_utc=reread_dt,
                 )
-            fresh = Candidate(candidate.path, candidate.kind)
-            containment = _containment_error(candidate.path, root)
-            if not containment:
-                scan(fresh, cutoff)
-            reason = containment or ('docker query failed' if env is None else fresh.reason or (
-                'used again' if fresh.newest >= cutoff else protection(fresh, env)))
-            if reason:
-                kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
-                continue
             containment = _containment_error(candidate.path, root)
             if containment:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
                 continue
             try:
-                _invoke_remove(candidate.path, root=root, root_fd=root_fd)
+                parent_fd, child_name, target_fd, target_stat, ancestor_inodes = _open_candidate_fd(
+                    root_fd, root, candidate.path,
+                )
+            except OSError as error:
+                errors.append(f'{candidate.path}: {error}')
+                log(f'could not delete {candidate.path}: {error}')
+                continue
+            try:
+                fresh = Candidate(candidate.path, candidate.kind)
+                scan_fd(fresh, cutoff, target_fd=target_fd, target_stat=target_stat)
+                reason = 'docker query failed' if env is None else fresh.reason or (
+                    'used again' if fresh.newest >= cutoff else protection(fresh, env))
+                if reason:
+                    kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
+                    continue
+                try:
+                    _verify_root_identity(root, root_fd, root_stat)
+                except (PinError, OSError) as error:
+                    reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+                    kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
+                    return abort_run(
+                        root, reason, log_suffix='aborting remaining deletions',
+                        dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
+                        deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
+                        kept_lines=kept_lines, now_utc=reread_dt,
+                    )
+                cur_entry = os.lstat(child_name, dir_fd=parent_fd)
+                if not _same_inode(cur_entry, target_stat):
+                    kept.append(Candidate(candidate.path, candidate.kind, reason='entry replaced before deletion'))
+                    continue
+                if remove is _DEFAULT_REMOVE:
+                    _remove_opened_entry(parent_fd, child_name, target_fd, target_stat, allow_symlink=False)
+                else:
+                    remove(candidate.path)
                 deleted += 1
                 deleted_allocated += candidate.allocated
-                emptied.update(candidate.path.parents)
+                emptied_inodes.update(ancestor_inodes)
                 print('deleted ' + line)
             except OSError as error:
                 errors.append(f'{candidate.path}: {error}')
                 log(f'could not delete {candidate.path}: {error}')
+            finally:
+                if target_fd is not None:
+                    os.close(target_fd)
+                os.close(parent_fd)
         for candidate in kept:
             print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
         if not args.dry_run:
             wip_fd = None
             try:
-                wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',))
+                wip_fd = _open_rel_dir_fd(root_fd, ('wip-run',), enum_leaf=True)
             except OSError:
                 wip_fd = None
             if wip_fd is not None:
@@ -1314,7 +1542,9 @@ def collect(root, args, *, now_utc=None):
                     real.cache_clear()
                     reread_dt = start_dt if now_utc is not None else utc_now()
                     try:
+                        _verify_root_identity(root, root_fd, root_stat)
                         manifest = load_pin_manifest(root, now_utc=reread_dt)
+                        _verify_root_identity(root, root_fd, root_stat)
                         active_pins = manifest.active
                     except (PinError, OSError) as error:
                         reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
@@ -1323,13 +1553,13 @@ def collect(root, args, *, now_utc=None):
                             dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
                             deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
                         )
-                    prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins,
-                                root=root, root_fd=root_fd, dir_fd=wip_fd)
+                    prune_empty(root / 'wip-run', cutoff, pins=active_pins,
+                                root=root, root_fd=root_fd, dir_fd=wip_fd,
+                                emptied_inodes=emptied_inodes)
                 finally:
                     os.close(wip_fd)
     finally:
-        if root_fd is not None:
-            os.close(root_fd)
+        os.close(root_fd)
     docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)

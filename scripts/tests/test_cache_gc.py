@@ -1527,3 +1527,178 @@ def test_prune_empty_toctou_symlink_swap_on_wip_run_and_child_blocked_by_dir_fd(
     assert (root_b / 'wip-run/slot_swap').is_symlink()
     assert (outside_child / 'empty_nested').is_dir()
     assert fds_after == fds_before
+
+
+def test_prune_empty_refuses_refreshed_dir_and_replaced_inode_and_binds_emptied_to_inode(tmp_path, monkeypatch):
+    # Review #502 I1: prune_empty rechecks post-recursion mtime and named entry inode identity
+    # while child_fd is open, and binds emptied allowance to exact parent (st_dev, st_ino).
+    root = tmp_path / 'cache'
+    (root / 'wip-run/refreshed_slot').mkdir(parents=True)
+    (root / 'wip-run/replaced_slot').mkdir(parents=True)
+    (root / 'wip-run/emptied_replaced_slot').mkdir(parents=True)
+    backdate(root / 'wip-run')
+
+    orig_emptied_stat = (root / 'wip-run/emptied_replaced_slot').lstat()
+    orig_emptied_inode = (orig_emptied_stat.st_dev, orig_emptied_stat.st_ino)
+    # Replace emptied_replaced_slot with a fresh empty directory at the same name (new inode).
+    (root / 'wip-run/emptied_replaced_slot').rename(tmp_path / 'old_emptied_slot')
+    (root / 'wip-run/emptied_replaced_slot').mkdir()
+
+    real_listdir = os.listdir
+    hooks = {'refreshed': False, 'replaced': False}
+
+    def hook_listdir(fd_or_path):
+        result = real_listdir(fd_or_path)
+        if isinstance(fd_or_path, int):
+            target = Path(os.readlink(f'/proc/self/fd/{fd_or_path}'))
+            if target == gc.real(root / 'wip-run/refreshed_slot') and not hooks['refreshed']:
+                hooks['refreshed'] = True
+                touch(root / 'wip-run/refreshed_slot', NOW)
+            elif target == gc.real(root / 'wip-run/replaced_slot') and not hooks['replaced']:
+                hooks['replaced'] = True
+                (root / 'wip-run/replaced_slot').rename(tmp_path / 'old_replaced_slot')
+                (root / 'wip-run/replaced_slot').mkdir()
+        return result
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(os, 'listdir', hook_listdir)
+    removed = gc.prune_empty(root / 'wip-run', NOW - 7 * 86400, root=root, emptied_inodes={orig_emptied_inode})
+    monkeypatch.setattr(os, 'listdir', real_listdir)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    assert hooks == {'refreshed': True, 'replaced': True}
+    assert removed == 0
+    assert (root / 'wip-run/refreshed_slot').is_dir()
+    assert (root / 'wip-run/replaced_slot').is_dir()
+    assert (root / 'wip-run/emptied_replaced_slot').is_dir()
+    assert fds_after == fds_before
+
+
+def test_search_only_0300_ancestor_and_owned_unreadable_dir_removal(tmp_path, monkeypatch):
+    # Review #502 I2: non-enumerated ancestors open with O_PATH (search-only, works on 0300),
+    # and owned unreadable directories (0000/0300) are repaired descriptor-bound via O_PATH + /proc/self/fd.
+    if os.geteuid() == 0:
+        pytest.skip('root bypasses 0300/0000 mode checks')
+
+    root = tmp_path / 'cache'
+    make(root / 'builds/task_0300/STATUS.md', age=NOW)
+    make(root / 'builds/task_0300/head/tmp/old_blob')
+    backdate(root / 'builds/task_0300/head')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    head_dir = root / 'builds/task_0300/head'
+    head_dir.chmod(0o300)
+    fds_before = len(os.listdir('/proc/self/fd'))
+    try:
+        args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+        assert gc.collect(root, args) == 0
+        assert not (head_dir / 'tmp').exists()
+        assert (root / 'builds/task_0300/STATUS.md').is_file()
+    finally:
+        head_dir.chmod(0o755)
+
+    # Owned 0000 target containing a 0300 subdir is repaired and removed descriptor-bound.
+    unreadable = root / 'builds/owned_0000'
+    make(unreadable / 'sub_0300/leaf')
+    (unreadable / 'sub_0300').chmod(0o300)
+    unreadable.chmod(0o000)
+    try:
+        gc.remove(unreadable, root=root)
+        assert not unreadable.exists()
+    finally:
+        if unreadable.exists():
+            unreadable.chmod(0o755)
+            if (unreadable / 'sub_0300').exists():
+                (unreadable / 'sub_0300').chmod(0o755)
+    assert len(os.listdir('/proc/self/fd')) == fds_before
+
+
+def test_collect_candidate_replaced_with_new_real_dir_refuses_final_rmdir(tmp_path, monkeypatch, capsys):
+    # Review #502 I3: collect() opens target_fd before scan_fd/protection and refuses final rmdir()
+    # when the directory name is replaced by a different real directory (new inode) before removal completes.
+    root = tmp_path / 'cache'
+    make(root / 'builds/task_swap_real/STATUS.md', age=NOW)
+    make(root / 'builds/task_swap_real/head/tmp/old_blob')
+    backdate(root / 'builds/task_swap_real/head')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    real_clear = gc._clear_dir_fd
+    swapped = {'done': False}
+
+    def clear_then_replace(dir_fd, me):
+        real_clear(dir_fd, me)
+        if not swapped['done']:
+            swapped['done'] = True
+            (root / 'builds/task_swap_real/head/tmp').rename(tmp_path / 'detached_old_tmp')
+            make(root / 'builds/task_swap_real/head/tmp/fresh_launcher_file', age=NOW)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_clear_dir_fd', clear_then_replace)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    monkeypatch.setattr(gc, '_clear_dir_fd', real_clear)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    err = capsys.readouterr().err
+    assert swapped['done']
+    assert rc == 1
+    assert 'entry replaced during removal' in err
+    assert (root / 'builds/task_swap_real/head/tmp/fresh_launcher_file').is_file()
+    assert fds_after == fds_before
+
+
+def test_collect_root_replaced_mid_run_aborts_fail_closed(tmp_path, monkeypatch, capsys):
+    # Review #502 I4: if root is renamed/replaced during collection, collect() fails closed with
+    # exit 2 instead of reading a replacement manifest and deleting pinned evidence from the original root.
+    root = tmp_path / 'cache'
+    replacement = tmp_path / 'replacement_cache'
+    replacement.mkdir()
+
+    make(root / 'builds/aaa_first/blob')
+    make(root / 'builds/bbb_pinned/blob')
+    backdate(root / 'builds/aaa_first')
+    backdate(root / 'builds/bbb_pinned')
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+    write_pins(root, [
+        {'path': 'builds/bbb_pinned', 'owner': 'agy', 'expires': future, 'reason': 'Pinned in original root'},
+    ])
+    # Also make a second unpinned candidate so the loop reaches a reread after aaa_first.
+    make(root / 'builds/ccc_after_swap/blob')
+    backdate(root / 'builds/ccc_after_swap')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    real_remove_opened = gc._remove_opened_entry
+    moved_root = tmp_path / 'moved_original_cache'
+    swapped = {'done': False}
+
+    def swap_root_after_first(parent_fd, name, target_fd, target_stat, *, allow_symlink=False):
+        real_remove_opened(parent_fd, name, target_fd, target_stat, allow_symlink=allow_symlink)
+        if name == 'aaa_first' and not swapped['done']:
+            swapped['done'] = True
+            root.rename(moved_root)
+            replacement.rename(root)
+
+    fds_before = len(os.listdir('/proc/self/fd'))
+    monkeypatch.setattr(gc, '_remove_opened_entry', swap_root_after_first)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    rc = gc.collect(root, args)
+    monkeypatch.setattr(gc, '_remove_opened_entry', real_remove_opened)
+    fds_after = len(os.listdir('/proc/self/fd'))
+
+    err = capsys.readouterr().err
+    assert swapped['done']
+    assert rc == 2
+    assert 'cache root was replaced or moved during run' in err
+    assert not (moved_root / 'builds/aaa_first').exists()
+    assert (moved_root / 'builds/bbb_pinned/blob').is_file()
+    assert (moved_root / 'builds/ccc_after_swap/blob').is_file()
+    assert fds_after == fds_before
