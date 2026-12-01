@@ -282,6 +282,39 @@ fn ml4_target_caches_preserve_nope_and_shared_latent_geometry() {
     }
 }
 
+/// Every record on both models' real layers: each latent owner's pool has its own record's size
+/// (written by hand), and every other layer has the floor.
+#[test]
+fn target_caches_charge_every_layers_own_record() {
+    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+    for config in [crate::plan::testing::glm5_config(), crate::plan::testing::mistral_large4_config()] {
+        for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
+            let cfg = GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
+            for partitioned in [false, true] {
+                let mut target = target(0);
+                target.partitioned = partitioned;
+                target.page_tokens = if partitioned { 128 } else { 64 };
+                target.owned_layers = (0..cfg.layers).map(|layer| layer % 3 != 2).collect();
+                let mut contract = Contract::fixed(target.page_tokens, target.maximum_pages, 2,
+                    Facts { allocation_granularity: vec![], driver_page_tables: vec![], phase_order: planner::PhaseOrder::DRAFT_THEN_TARGET,
+                        allocations: vec![], deferred: vec![], sequential: vec![],
+                        reservations: vec![], allowances: vec![], resident_weights: vec![] });
+                contract.variables = vec![Variable::Prefill(vec![target.prefill.as_ref().unwrap().0]), Variable::Lanes(vec![1])];
+                contract.components = target.components(&cfg).unwrap();
+                let facts = contract.facts(&[0, 0], 17).unwrap();
+                for (layer, &owned) in target.owned_layers.iter().enumerate() {
+                    let bytes = if owned && cfg.owns_kv(layer) {
+                        searched(18 * 64 * if cfg.rope(layer) { rope } else { nope })
+                    } else { 256 };
+                    let id = format!("glm.target.gpu.0.kv.{layer}");
+                    assert_eq!(facts.allocations.iter().find(|owner| owner.id == id).unwrap().bytes, bytes,
+                        "{} {record} layer {layer}", cfg.family_id());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn target_buffer_curves_cover_floor_breaks_and_reject_invalid_geometry() {
     let mut target = target(1);

@@ -11,6 +11,24 @@ use super::*;
 /// (exact rank I/O and rings are charged from the selected working set).
 const SPARK: SparkCharges = SparkCharges { wave_bytes: gib(190), basis: Basis::Calibrated };
 
+/// The same selection as the daemon's: this launch's record, then (for FP8) its precision.
+fn select_launch(manifest: std::sync::Arc<serde_json::Value>, cfg: &GlmDsaConfig, report: &PlanReport)
+    -> Result<cuteafd_core::coordinator_programs::launch::SelectedManifest,
+        cuteafd_core::coordinator_programs::launch::LaunchProgramsError> {
+    use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+    launch_manifest(&RawManifest::from_planner_manifest(manifest)?, LaunchPrograms {
+        family: cfg.family_id(), record: cfg.kv_cache,
+        precision: report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default() })
+}
+
+/// Checks that non-FP8 records have a manifest with their programs. Without one, the planner
+/// falls back to estimates of the FP8 programs.
+fn check_record_manifest(cfg: &GlmDsaConfig, manifest: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(manifest || cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
+        "{} {} records need --workspace-manifest with their programs", cfg.family_id(), cfg.kv_cache);
+    Ok(())
+}
+
 pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyModel,
     input: &crate::plan::PlanInput, options: &mut LayoutOptions) -> MemoryLayout {
     report.tp2_dflash = Some(options.tp2_dflash);
@@ -33,10 +51,8 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
                     "sm_120", options.rtx_bytes[0]).sms) as usize;
                 manifest.as_ref().map(|manifest| {
                     validate_unique_program_names(manifest)?;
-                    let mut manifest = (**manifest).clone();
-                    cuteafd_core::attention::select_sparse_mla_manifest(&mut manifest,
-                        report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default());
-                    crate::placement::families::glm5::manifest_context_for_cards(&cfg, &manifest, &[sms], plan)
+                    let launch = select_launch(manifest.clone(), &cfg, report)?;
+                    crate::placement::families::glm5::manifest_context_for_cards(&cfg, launch.manifest(), &[sms], plan)
                 }).transpose().map(Option::flatten)
             })();
             match selected {
@@ -82,9 +98,25 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     let mut notes = vec![format!("resolved context {} tokens (checkpoint {})", shape.context_tokens, shape.checkpoint_context),
         format!("attention placement {}", report.attention_placement)];
     notes.extend(fallback_note);
-    shape.select_card_plans(report, options, &mut notes);
+    // Once, from the raw manifest: this launch's record and precision, then the card's plans. A
+    // config error is reported below, with the rest of the plan's.
+    let selected = GlmDsaConfig::from_hf(&checkpoint.config).map(|cfg| cfg.with_kv_cache(options.mla_kv))
+        .map_or(Ok(None), |cfg| -> anyhow::Result<_> {
+            check_record_manifest(&cfg, shape.manifest.is_some())?;
+            Ok(shape.manifest.clone().map(|manifest| select_launch(manifest, &cfg, report)).transpose()?)
+        });
+    let selected = selected.map(|launch| if let Some(launch) = launch {
+        shape.manifest = Some(std::sync::Arc::new(match launch.for_card(options.coordinator_sms(0)) {
+            Ok(card) => card.manifest().clone(),
+            Err(error) => {
+                report.placement_supported = false;
+                notes.push(error.to_string());
+                launch.manifest().clone()
+            }
+        }));
+    });
     mapped_table_note(report, &mut notes);
-    let core = (|| -> anyhow::Result<_> {
+    let core = selected.and_then(|()| -> anyhow::Result<_> {
         let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?;
         let core = crate::families::glm5::core::CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
@@ -93,7 +125,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         Ok(Some(crate::families::glm5::core::CoreCharges::from_package(&cfg, &core, cfg.layers,
             ranks, owners.as_deref(), shape.prefill_rows as usize, prefill.waves as usize, draft_rows,
             shape.manifest.as_deref().context("GLM K6 requires PROGRAMS.json with native exports")?)?))
-    })();
+    });
     let lanes = prefill.waves;
     let mut working = crate::placement::SparkWorkingSet { rtx_layers: Vec::new(),
         spark_layers: if spark_ranks > 0 { (0..model.spec().layers.len()).collect() } else { Vec::new() },
@@ -425,9 +457,12 @@ fn figure_recommendation(admitted: &crate::placement::families::glm5::admission:
         None => manifest.map(|value| serde_json::to_vec(value).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
             .transpose()?.unwrap_or_else(|| "unavailable".into()),
     };
-    let layout = format!("snapshot/{}; context/{}; concurrency/{:?}; draft/{:?}; replies/{:?}",
+    let ml4_draft = (checkpoint.model_type() == Some("mistral_large4") && !options.glm5_drafter_disabled)
+        .then_some(options.ml4_draft_kv);
+    let layout = format!("snapshot/{}; context/{}; concurrency/{:?}; draft/{:?}; replies/{:?}{}",
         checkpoint.snapshot.display(), options.context_tokens, options.concurrency,
-        options.glm5_drafter_snapshot, options.spark_reply_formats);
+        options.glm5_drafter_snapshot, options.spark_reply_formats,
+        crate::placement::families::glm5::figure_records(options.mla_kv, ml4_draft));
     Ok(admitted.census_recommendation(crate::placement::inventory::FigureIdentity {
         declared_graphs: "", programs_sha256: &hash, native_sha256: "unavailable in header-only plan",
         toolchain: "unavailable in header-only plan", gpu_class: "requested physical card capacities",
@@ -686,7 +721,9 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     anyhow::ensure!(attention == crate::placement::AttentionPlacement::Heads
         || (split && matches!(attention, crate::placement::AttentionPlacement::Context | crate::placement::AttentionPlacement::Layers)),
         "GLM EXLR8 requires heads or two-GPU context/layers attention");
-    let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv);
+    anyhow::ensure!(options.mla_kv == cuteafd_core::MlaKvLayout::Fp8,
+        "EXLR8 GLM 5.3 stores fp8 latent records, not {}", options.mla_kv);
+    let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?;
     let rows = if options.prefill_rows == 0 { 4096 } else { options.prefill_rows };
     let context = if options.context_tokens == 0 { 1 << 20 } else { options.context_tokens };
     let (active_drafts, _) = drafter_admission(options, checkpoint)?;
@@ -1087,6 +1124,178 @@ mod tests {
         let explicit_memory = explicit.memory_layout.unwrap();
         assert_eq!(auto_memory.devices, explicit_memory.devices);
         assert!(auto_memory.notes.iter().any(|note| note.starts_with("auto attention fallback: layers")));
+    }
+
+    /// The published exports every real layer uses, for each record and card. The record's tags
+    /// and sizes are written by hand: an ML4 layer without a RoPE key uses the `i8` programs of
+    /// an `i8:i8` launch and the `i4` ones of an `i4:i8` launch. The workspace charges cover the
+    /// selected exports' own scratch, whole and split, decode, prefill and split context.
+    #[test]
+    fn every_layer_plans_its_own_records_published_programs_and_scratch() {
+        use crate::placement::families::glm5 as glm;
+        use cuteafd_core::coordinator_programs::{attention_partial_program_of, AttentionReductionPlan, CoordinatorPrograms};
+        use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        let raw = RawManifest::from_manifest_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let plan = AttentionReductionPlan::new(glm::DECODE_ROWS as usize, Some(7), None).unwrap();
+        for config in [glm5_config(), crate::plan::testing::mistral_large4_config()] {
+            for (record, rope, nope) in [(Fp8, ("", 656), ("", 528)), (Bf16, ("_kvbf16", 1152), ("_kvbf16", 1024)),
+                (I8, ("_kvi8", 672), ("_kvi8", 544)), (I8RopeI8, ("_kvi8_i8", 608), ("_kvi8", 544)),
+                (I4, ("_kvi4", 416), ("_kvi4", 288)), (I4RopeI8, ("_kvi4_i8", 352), ("_kvi4", 288))] {
+                let cfg = GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
+                let launch = launch_manifest(&raw, LaunchPrograms { family: cfg.family_id(), record,
+                    precision: cuteafd_core::attention::AttentionPrecision::Fp8 }).unwrap();
+                for sms in [170u32, 188] {
+                    let own = CoordinatorPrograms { family: cfg.program_family(), split_family: cfg.split_program_family() };
+                    let card = launch.for_card(sms).unwrap().with_attention_plan(plan, |name| own.contains(name)).unwrap();
+                    let entry = |name: &str| card.manifest()["programs"].as_array().unwrap().iter()
+                        .find(|program| program["name"] == name).unwrap_or_else(|| panic!("{record}: no {name}"));
+                    let scratch = |name: &str| entry(name)["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0);
+                    let family = cfg.program_family();
+                    let split = cfg.split_program_family().unwrap();
+                    let mut partial_scratch = 0;
+                    let mut kinds = std::collections::BTreeSet::new();
+                    for layer in 0..cfg.layers {
+                        let (tag, bytes) = if cfg.rope(layer) { rope } else { nope };
+                        assert_eq!(cfg.record_bytes(layer), bytes);
+                        assert_eq!(cfg.rope(cfg.kv_source(layer)), cfg.rope(layer));
+                        let kind = cfg.attention_kind(layer);
+                        if !kinds.insert(kind) { continue; }
+                        let nope_tag = if cfg.rope(layer) { "" } else { "_nope" };
+                        let mut names: Vec<String> = [family, split].into_iter().flat_map(|prefix|
+                            [format!("{prefix}_{kind}_decode_m64"), format!("{prefix}_{kind}_prefill_m4096")]).collect();
+                        names.push(glm::context_gather(&cfg, kind));
+                        for begin in [0, cfg.heads / 2] {
+                            let name = attention_partial_program_of(card.manifest(), family, kind, "", begin,
+                                glm::DECODE_ROWS as usize, sms as usize, &plan).unwrap();
+                            partial_scratch = partial_scratch.max(scratch(&name));
+                            names.push(name);
+                        }
+                        for cap in ["m64", "m4096"] {
+                            if cfg.variant.is_glm() {
+                                for prefix in [family, split] {
+                                    for stage in ["producer", "producer_bf16", "stage_rank_pack"] {
+                                        names.push(format!("{prefix}_{stage}_{cap}"));
+                                    }
+                                }
+                            } else { names.push(format!("ml4_rank_pack{nope_tag}_{cap}")); }
+                        }
+                        for name in names {
+                            let program = entry(&name);
+                            let export = match name.rsplit_once("_m") {
+                                Some((stem, rows)) if rows.parse::<u32>().is_ok() => format!("{stem}{tag}_m{rows}"),
+                                _ => format!("{name}{tag}"),
+                            };
+                            if record == Fp8 { assert!(program.get("export_name").is_none(), "{name}"); }
+                            else { assert_eq!(program["export_name"], export.as_str(), "{name}"); }
+                            let field = if name.contains("_gather_") { "row_bytes" } else { "record_bytes" };
+                            // FP8 readers don't state their record's size.
+                            if record != Fp8 || field == "row_bytes" { assert_eq!(program["geometry"][field], bytes, "{name}"); }
+                        }
+                    }
+                    assert_eq!(kinds.len(), cfg.attention_kinds().len());
+                    for (is_split, prefix) in [(false, family), (true, split)] {
+                        let charged = glm::manifest_scratch(&cfg, is_split, card.manifest()).unwrap();
+                        for kind in cfg.attention_kinds() {
+                            assert!(charged[0].programs >= scratch(&format!("{prefix}_{kind}_decode_m64")), "{record} {prefix}");
+                            assert!(charged[1].programs >= scratch(&format!("{prefix}_{kind}_prefill_m4096")), "{record} {prefix}");
+                        }
+                    }
+                    assert!(partial_scratch > 0);
+                    assert_eq!(glm::manifest_context_for_cards(&cfg, launch.manifest(), &[sms as usize], plan).unwrap()
+                        .expect("context programs").partial_scratch, partial_scratch, "{record} {sms}");
+                }
+            }
+        }
+    }
+
+    /// Two RTX PRO 6000 cards in one host reported totals 3 MiB apart (#68). GLM 5.3's one layers
+    /// order, with one page limit from both totals, plans each record either way around. This also
+    /// covers the other placements. A pinned pool charges each record's own KV bytes.
+    #[test]
+    fn unequal_gpus_plan_every_record_and_placement() {
+        use crate::placement::AttentionPlacement;
+        use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let input = PlanInput::open(dir.path()).unwrap();
+        let cfg = GlmDsaConfig::from_hf(&glm5_config()).unwrap();
+        let manifest = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        let (first, second) = (101_396_774_912, 101_393_629_184);
+        for placement in [AttentionPlacement::Layers, AttentionPlacement::Heads, AttentionPlacement::Context] {
+            for totals in [[first, second], [second, first]] {
+                for pool in [None, Some(131_072)] {
+                    for (record, bytes) in [(Fp8, 656), (Bf16, 1152), (I8, 672), (I8RopeI8, 608), (I4, 416), (I4RopeI8, 352)] {
+                        let label = format!("{placement:?} {totals:?} {pool:?} {record}");
+                        let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
+                            attention_placement: Some(placement), layout: Some(LayoutOptions {
+                                rtx_bytes: totals.to_vec(), physical_sms: Some(188), workspace_manifest: Some(manifest.clone()),
+                                mla_kv: record, context_tokens: 65536, pool_tokens: pool,
+                                onboard: Some(crate::placement::OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
+                                host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                                host_cache_bytes: Some(0), ..Default::default() }), ..Default::default() }).unwrap();
+                        assert!(report.placement_supported, "{label}: {:?}", report.hints);
+                        assert_eq!(report.attention_placement, placement, "{label}");
+                        let memory = report.memory_layout.unwrap();
+                        assert!(memory.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes), "{label}");
+                        let Some(pool) = pool else { assert!(memory.pool_tokens > 0, "{label}"); continue };
+                        assert_eq!(memory.pool_tokens, pool, "{label}");
+                        // Every layer's records are on one GPU (layers), both (heads), or half on
+                        // each (context). The KV charges also hold the index keys and spare pages.
+                        let records = pool * cfg.layers as u64 * bytes * if placement == AttentionPlacement::Heads { 2 } else { 1 };
+                        let charged: u64 = memory.devices.iter().flat_map(|device| &device.items)
+                            .filter(|item| item.category == Category::Kv).map(|item| item.bytes).sum();
+                        assert!(charged > records && charged < records + records / 4, "{label}: {charged} for {records}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Another record is never planned without its programs, or for EXLR8, whose FP8 plans
+    /// still work. The refusal says why.
+    #[test]
+    fn other_records_are_refused_without_their_programs_or_on_exlr8() {
+        use crate::plan::{ExpertPlacement, PlanInput, PlanOptions};
+        use cuteafd_core::MlaKvLayout::{Fp8, I8};
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let input = PlanInput::open(dir.path()).unwrap();
+        let path = dir.path().join("PROGRAMS.json");
+        std::fs::write(&path, native_manifest().to_string()).unwrap();
+        let plan = |record| input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
+            layout: Some(LayoutOptions { workspace_manifest: Some(path.clone()), mla_kv: record,
+                ..native_fixture_options(1) }), ..Default::default() }).unwrap();
+        assert!(plan(Fp8).placement_supported, "{:?}", plan(Fp8).hints);
+        let refused = plan(I8);
+        assert!(!refused.placement_supported);
+        let notes = refused.memory_layout.unwrap().notes.join("\n");
+        assert!(notes.contains("i8 records need the missing coordinator export"), "{notes}");
+        let cfg = |record| GlmDsaConfig::from_hf(&glm5_config()).unwrap().with_kv_cache(record);
+        assert!(check_record_manifest(&cfg(Fp8), false).is_ok() && check_record_manifest(&cfg(I8), true).is_ok());
+        assert_eq!(check_record_manifest(&cfg(I8), false).unwrap_err().to_string(),
+            "glm5 i8 records need --workspace-manifest with their programs");
+        let native = tempfile::tempdir().unwrap();
+        crate::plan::testing::exlr8::glm_admission_snapshot(native.path());
+        let checkpoint = Checkpoint::open(native.path()).unwrap();
+        let programs = crate::plan::testing::exlr8::glm_admission_programs();
+        let plan = |record| native_layout(&checkpoint, &LayoutOptions { mla_kv: record, ..native_fixture_options(1) },
+            4, &programs, "k4").map(|_| ()).map_err(|error| format!("{error:#}"));
+        assert_eq!(plan(Fp8), Ok(()));
+        assert_eq!(plan(I8), Err("EXLR8 GLM 5.3 stores fp8 latent records, not i8".into()));
+    }
+
+    /// FP8 figures keep their identities. Any other record, the target's or the drafter's, has its own.
+    #[test]
+    fn saved_figures_name_every_record_except_fp8() {
+        use crate::placement::families::glm5::figure_records;
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8RopeI8, I8};
+        for draft in [None, Some(Fp8)] { assert_eq!(figure_records(Fp8, draft), ""); }
+        assert_eq!(figure_records(I8RopeI8, None), "; mla-kv/i8:i8");
+        assert_eq!(figure_records(Fp8, Some(I8)), "; draft-mla-kv/i8");
+        assert_eq!(figure_records(Bf16, Some(I8)), "; mla-kv/bf16; draft-mla-kv/i8");
     }
 
     /// GLM 5.3's DFlash2 drafter (an unpaged ring) carries no prefix marks or draft pages: its

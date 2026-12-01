@@ -1,7 +1,7 @@
 //! GLM 5.x (glm_moe_dsa) coordinator over the exported glm_* programs.
 //!
 //! One layer: input norm (fused with the previous layer's residual add),
-//! MLA producer (writes the FP8 656-byte latent record), DSA index producer
+//! MLA producer (writes the launch's latent record, FP8's 656 bytes by default), DSA index producer
 //! and top-k on full-indexer layers (shared layers reuse the last full
 //! layer's selection), sparse MLA, W_UV + o_proj, post-attention norm, then
 //! the dense MLP or the MoE (router, expert input quantization, shared
@@ -108,9 +108,8 @@ pub(crate) const PAGE_ROWS: usize = 64;
 
 /// Statuses follow the ids in a decode workspace's `select` buffer at a fixed offset.
 const SELECT_STATUS_OFFSET: usize = DECODE_ROWS * 4;
-/// One FP8 latent record with RoPE (656 B): the only records this engine stores. A launch
-/// naming any other `MLA_KV_CACHE` is refused before serving ([`cuteafd_core::MlaKvLayout::glm`]
-/// until this build serves the K2 records) and [`GlmEngine::new`] refuses a configuration that names one.
+/// One FP8 latent record with RoPE (656 B), which GLM 5.3's native prefill kernel reads. Every
+/// other size comes from the configuration ([`GlmDsaConfig::record_bytes`]).
 pub(crate) const RECORD_BYTES: usize = cuteafd_core::MlaKvLayout::Fp8.record_bytes();
 const RECORD_PAGE_BYTES: usize = PAGE_ROWS * RECORD_BYTES;
 pub(crate) const INDEX_PAGE_BYTES: usize = 8448;
@@ -756,6 +755,13 @@ pub struct StartupGraphCapture {
     pub after: cuteafd_loader::placement::inventory::GraphMemorySample,
 }
 
+/// The caches store `stored` records; the loaded programs write and read `loaded` ones.
+fn check_record(stored: cuteafd_core::MlaKvLayout, loaded: cuteafd_core::MlaKvLayout) -> Result<()> {
+    ensure!(stored == loaded,
+        "the GLM engine stores {stored} latent records, but its loaded programs use {loaded}");
+    Ok(())
+}
+
 impl<'a> GlmEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: GlmDsaConfig,
@@ -763,9 +769,9 @@ impl<'a> GlmEngine<'a> {
         embedding: TokenEmbedding<'a>, depth: crate::shared::prefill_depth::PrefillDepth,
         context_mode: Option<GlmContext>, cos_sin: Dev<'a>) -> Result<Self> {
         let stream = stream_owner.raw;
-        // The engine's pages, staging and programs are the FP8 record's ([`RECORD_BYTES`]).
-        ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
-            "the GLM engine stores fp8 latent records, not {} (#2942 K2 wiring)", cfg.kv_cache);
+        // Pages, staging and prefix state follow the configuration's record, so the loaded
+        // programs must be that record's own.
+        check_record(cfg.kv_cache, programs.mla_record())?;
         let prefill_lanes = depth.waves;
         ensure!((1..=4).contains(&prefill_lanes), "GLM prefill lanes must match admitted inventory");
         ensure!(depth.unit_rows == prefill_rows, "GLM prefill depth runs {}-row units, the engine {prefill_rows}",
@@ -2799,8 +2805,9 @@ impl<'a> GlmEngine<'a> {
             self.dump_selection(rank, w, index, tables)?;
         }
         // Shared-indexer layers read the previous full layer's `indices`.
-        // Neither quality tier has a faster native prefill route than BF16 here.
-        if !tables.decode {
+        // FP8: neither quality tier has a faster native prefill route than BF16 here. The native
+        // kernel reads only FP8 records; each other record's prefill reader is its export.
+        if !tables.decode && self.cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 {
             let scale = ((self.cfg.qk_nope_head_dim + self.cfg.qk_rope_head_dim) as f32).powf(-0.5);
             // SAFETY: query, cache, indices, lengths and the attention output are
             // live buffers of the step's rows on this rank's stream.
@@ -3287,6 +3294,44 @@ mod long_graph_tests {
         assert!(prefill_logits_plan(&[4096, 0], 1).is_err());
     }
 
+
+    #[test]
+    fn stored_and_loaded_records_must_match() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+        let records = [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8];
+        for stored in records {
+            for loaded in records {
+                let result = super::check_record(stored, loaded);
+                assert_eq!(result.is_ok(), stored == loaded, "{stored} {loaded}");
+                if let Err(error) = result {
+                    assert_eq!(error.to_string(), format!("the GLM engine stores {stored} latent records, \
+                        but its loaded programs use {loaded}"));
+                }
+            }
+        }
+    }
+
+    /// The native prefill kernel reads FP8 records only. Its one call is FP8-only, and every
+    /// other record takes the next branch, which runs the exports. Heads, layers, split context,
+    /// packed segments and replay all get their prefill reader there. ML4 only runs exports.
+    #[test]
+    fn only_fp8_records_reach_the_native_prefill() {
+        let source = include_str!("engine.rs");
+        let source = &source[..source.find("\n    fn stored_and_loaded_records_must_match").unwrap()];
+        let calls: Vec<_> = source.match_indices("self.library.glm_mla_prefill(").map(|(at, _)| at).collect();
+        let body = source.find("\n    fn attention_over(").unwrap();
+        assert!(matches!(calls[..], [call] if call > body));
+        let guard = body + source[body..calls[0]].rfind(
+            "if !tables.decode && self.cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 {").unwrap();
+        assert_eq!(source[guard..calls[0]].matches("} else {").count(), 0);
+        let rest = &source[calls[0]..];
+        assert!(rest.find("} else {").unwrap() < rest.find("glm_sparse_mla_{mode}_{cap}").unwrap());
+        assert!(rest.find("glm_sparse_mla_{mode}_{cap}").unwrap() < rest.find("self.o_proj(").unwrap());
+        for other in [include_str!("engine/context.rs"), include_str!("engine/layers.rs"), include_str!("engine/packing.rs"),
+            include_str!("engine/local_graph.rs"), include_str!("engine/tp2.rs"), include_str!("engine/native_dense.rs")] {
+            assert!(!other.contains("glm_mla_prefill("));
+        }
+    }
 
     #[test]
     fn scratch_page_records_stay_within_allocated_pool_tail() {

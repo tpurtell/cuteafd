@@ -194,20 +194,40 @@ fn setting<T: serde::Serialize>(value: cuteafd_core::launch_settings::Resolved<T
     cuteafd_core::launch_settings::Resolved { value: serde_json::to_value(value.value).expect("setting serialization"), provenance: value.provenance }
 }
 
-/// What a GLM Flash launch with a record other than FP8 needs whatever its memory: a checkpoint
-/// that isn't EXLR8, and all of the record's programs. run-family.sh checks this (settings only)
-/// before it stops anything.
+/// [`check_record_programs`] for a GLM Flash launch.
 fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::Path,
     manifest: Option<&std::path::Path>) -> Result<()> {
+    check_record_programs("glm5_flash", record, None, snapshot, manifest)
+}
+
+/// What a GLM-family launch with a record other than FP8 needs whatever its memory: a checkpoint
+/// that isn't EXLR8 (for the target's record), and all of the record's programs. `draft` is
+/// ML4's drafter ring, whose record is separate. run-family.sh checks this (settings only)
+/// before it stops anything.
+fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft: Option<cuteafd_core::MlaKvLayout>,
+    snapshot: &std::path::Path, manifest: Option<&std::path::Path>) -> Result<()> {
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
-    if record == cuteafd_core::MlaKvLayout::Fp8 { return Ok(()); }
-    anyhow::ensure!(!cuteafd_loader::plan::exlr8::recognizes(snapshot)?,
-        "EXLR8 GLM Flash stores fp8 latent records, not {record}");
+    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
+    let name = match family { "glm5_flash" => "GLM Flash", "mistral_large4" => "Mistral Large 4", _ => "GLM 5.3" };
+    let draft = draft.filter(|&draft| draft != MlaKvLayout::Fp8);
+    if record == MlaKvLayout::Fp8 && draft.is_none() { return Ok(()); }
+    anyhow::ensure!(record == MlaKvLayout::Fp8 || !cuteafd_loader::plan::exlr8::recognizes(snapshot)?,
+        "EXLR8 {name} stores fp8 latent records, not {record}");
     let path = manifest.unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("GLM Flash {record} records need their programs: reading {}", path.display()))?;
-    launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?,
-        LaunchPrograms { family: "glm5_flash", record, precision: Default::default() })?;
+    let bytes = std::fs::read(path).with_context(|| format!("{name} {} records need their programs: reading {}",
+        draft.filter(|_| record == MlaKvLayout::Fp8).unwrap_or(record), path.display()))?;
+    let selected = launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?,
+        LaunchPrograms { family, record, precision: Default::default() })?;
+    let Some(draft) = draft else { return Ok(()) };
+    let programs = selected.manifest()["programs"].as_array().context("invalid program manifest")?;
+    // One GPU's drafter, and the two-GPU one, which a later setting may choose.
+    for prefix in ["ml4_draft", "ml4_draft2"] {
+        for stage in ["producer", "attention"] {
+            let export = format!("{prefix}_{stage}{}_m64", draft.fp8_base_program_suffix(true));
+            anyhow::ensure!(programs.iter().any(|program| program["name"] == export.as_str()),
+                "{name} {draft} drafter records need the missing coordinator export {export}");
+        }
+    }
     Ok(())
 }
 
@@ -488,6 +508,14 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             };
         }
         args.glm5_draft_bf16 |= args.draft_fp8 == Some(false);
+    }
+    // The records this plan sizes, as for GLM Flash below: the launcher gives serve these values
+    // and no others. FP8 ones are left out, so an FP8 plan is unchanged.
+    if matches!(family, "glm5" | "mistral_large4") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+        resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+    }
+    if family == "mistral_large4" && args.kv.ml4_draft != cuteafd_core::MlaKvLayout::Fp8 {
+        resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ml4_draft.label()), None, "", "")));
     }
     if family == "glm5_flash" {
         let configured = |key: &str| cfg.get(key).map(String::as_str);
@@ -1258,6 +1286,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
+        if matches!(family, "glm5" | "mistral_large4") {
+            check_record_programs(family, args.kv.mla, (family == "mistral_large4").then_some(args.kv.ml4_draft),
+                &snapshot, args.workspace_manifest.as_deref())?;
+        }
         if family == "kimi_k3" { check_kimi_record(&args, &snapshot, &family_config, true)?; }
         if family == "hy4_flash" { check_hy4_flash_record(&args, &cfg, &family_config)?; }
         if family == "hy4" { check_hy4_record(&args, &cfg, &family_config)?; }
@@ -3122,6 +3154,77 @@ mod tests {
         assert!(cuteafd_loader::plan::exlr8::recognizes(dir.path()).unwrap());
         assert_eq!(check(Fp8), Ok(()));
         assert_eq!(check(I8), Err("EXLR8 GLM Flash stores fp8 latent records, not i8".into()));
+    }
+
+    /// GLM 5.3 and ML4, before the launcher stops anything: the target's and ML4's drafter's
+    /// programs are checked separately, EXLR8 keeps its FP8 target, and FP8 checks nothing. The
+    /// names and geometry are constructed.
+    #[test]
+    fn the_early_check_covers_glm_and_ml4_targets_and_the_drafter() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8RopeI8, I8};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("PROGRAMS.json");
+        let check = |family, record, draft| check_record_programs(family, record, draft, dir.path(), Some(&manifest))
+            .map_err(|e| format!("{e:#}"));
+        assert_eq!(check("glm5", Fp8, None), Ok(())); // these never read the manifest
+        assert_eq!(check("mistral_large4", Fp8, Some(Fp8)), Ok(()));
+        assert!(check("glm5", I8, None).unwrap_err().contains("GLM 5.3 i8 records need their programs: reading"));
+        assert!(check("mistral_large4", Fp8, Some(Bf16)).unwrap_err()
+            .contains("Mistral Large 4 bf16 records need their programs: reading"));
+        let mut programs = Vec::new();
+        for (name, tag, bytes) in [("glm_sparse_mla_decode_m64", "fp8", 656), ("glm_sparse_mla_decode_kvi8_m64", "i8", 672),
+            ("ml4_rank_pack_m64", "fp8", 656), ("ml4_rank_pack_kvi8_i8_m64", "i8_i8", 608),
+            ("ml4_rank_pack_nope_m64", "fp8", 528), ("ml4_rank_pack_nope_kvi8_m64", "i8", 544)] {
+            programs.push(serde_json::json!({"name": name, "geometry": {"kv_cache": tag, "record_bytes": bytes}}));
+        }
+        for prefix in ["ml4_draft", "ml4_draft2"] {
+            for stage in ["producer", "attention"] {
+                programs.push(serde_json::json!({"name": format!("{prefix}_{stage}_kvi8_m64"), "geometry": {}}));
+            }
+        }
+        let write = |programs: &[serde_json::Value]|
+            std::fs::write(&manifest, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        write(&programs);
+        assert_eq!(check("glm5", I8, None), Ok(()));
+        assert!(check("glm5", Bf16, None).unwrap_err().contains("glm_sparse_mla_decode_kvbf16_m64"));
+        // ML4's target and drafter in every combination: neither stands in for the other.
+        assert_eq!(check("mistral_large4", I8RopeI8, Some(I8)), Ok(()));
+        assert_eq!(check("mistral_large4", I8RopeI8, Some(Fp8)), Ok(()));
+        assert_eq!(check("mistral_large4", Fp8, Some(I8)), Ok(()));
+        assert!(check("mistral_large4", Fp8, Some(Bf16)).unwrap_err()
+            .contains("bf16 drafter records need the missing coordinator export ml4_draft_producer_kvbf16_m64"));
+        let without: Vec<_> = programs.iter().filter(|p| p["name"] != "ml4_draft2_attention_kvi8_m64").cloned().collect();
+        write(&without);
+        assert!(check("mistral_large4", I8RopeI8, Some(I8)).unwrap_err().contains("ml4_draft2_attention_kvi8_m64"));
+        assert_eq!(check("mistral_large4", I8RopeI8, Some(Fp8)), Ok(()));
+        std::fs::create_dir(dir.path().join("experts")).unwrap();
+        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
+        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
+        std::fs::write(dir.path().join("experts/exlr8-layer-003.index.safetensors"), index).unwrap();
+        assert_eq!(check("glm5", Fp8, None), Ok(()));
+        assert_eq!(check("glm5", I8, None), Err("EXLR8 GLM 5.3 stores fp8 latent records, not i8".into()));
+    }
+
+    /// The launcher compares both with what it was asked for. FP8 plans name neither.
+    #[test]
+    fn glm_and_ml4_plans_name_each_record_unless_it_is_fp8() {
+        use cuteafd_core::MlaKvLayout::{self as Mla, Bf16, Fp8, I4RopeI8, I8};
+        for family in ["glm5", "mistral_large4"] {
+            for &target in <Mla as cuteafd_core::PhysicalKvLayout>::ALL {
+                for draft in [Fp8, Bf16, I8] {
+                    let mut request = args(std::path::Path::new("/model"), 0, false);
+                    (request.kv.mla, request.kv.ml4_draft) = (target, draft);
+                    let mut settings = resolve_settings(&mut request, family, &Default::default()).unwrap();
+                    let mut named = |key: &str| settings.remove(key).map(|setting| setting.value);
+                    assert_eq!(named("mla_kv_cache"), (target != Fp8).then(|| target.label().into()), "{family} {target}");
+                    assert_eq!(named("draft_kv_cache"),
+                        (family == "mistral_large4" && draft != Fp8).then(|| draft.label().into()), "{family} {draft}");
+                    let layout = options(&request).unwrap().layout.unwrap();
+                    assert_eq!((layout.mla_kv, layout.ml4_draft_kv), (target, draft));
+                }
+            }
+        }
+        assert_eq!(I4RopeI8.label(), "i4:i8");
     }
 
     /// The launcher gives serve the record the plan names, so only a non-FP8 Flash plan names one.

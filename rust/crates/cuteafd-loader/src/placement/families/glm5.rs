@@ -402,6 +402,14 @@ pub fn drafter_residency(snapshot: &std::path::Path, slots: usize, sequences: us
 /// Bytes ahead of a draft-window prefix mark (its captured frontier; the GLM prefix family).
 pub const DRAFT_MARK_HEADER: usize = 16;
 
+/// The records in a saved memory figure's layout: the target's, and ML4's drafter ring's. FP8
+/// adds nothing, so FP8 figures keep their identities.
+pub fn figure_records(target: cuteafd_core::MlaKvLayout, ml4_draft: Option<cuteafd_core::MlaKvLayout>) -> String {
+    [("mla-kv", Some(target)), ("draft-mla-kv", ml4_draft)].into_iter()
+        .filter_map(|(name, record)| record.filter(|&record| record != cuteafd_core::MlaKvLayout::Fp8)
+            .map(|record| format!("; {name}/{record}"))).collect()
+}
+
 /// One prefix mark of a window-ring drafter: its header and one slot's draft windows.
 pub fn draft_window_mark_bytes(layout: &crate::formats::dflash::MlaDraftRuntimeLayout) -> anyhow::Result<usize> {
     Ok(DRAFT_MARK_HEADER + layout.window_mark_bytes()?)

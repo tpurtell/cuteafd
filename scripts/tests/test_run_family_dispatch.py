@@ -3194,7 +3194,7 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, fam
 # The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM 5.3 and
 # ML4 bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
 # kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_SERVING; plan.rs kv_cache_keys tests): this
-# sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve checks they reach it.
+# sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_serve checks they reach it.
 @pytest.mark.parametrize("family,extra,message", [
     ("glm5_flash", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
     ("glm5_flash", "MLA_KV_CACHE=i8:i8\n", "MLA_KV_CACHE=i8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
@@ -4606,10 +4606,10 @@ def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
     ("glm5", None, "fp8"), ("glm5", "fp8:bf16", "fp8"), ("glm5", "i8:bf16", "i8"), ("glm5", "i8:i8", "i8:i8"),
     ("glm5", "i4:i8", "i4:i8"), ("glm5", "bf16", "bf16"), ("glm5_flash", None, "fp8"),
     ("glm5_flash", "bf16", "bf16"), ("glm5_flash", "i8:bf16", "i8"), ("glm5_flash", "i4", "i4")])
-def test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve(tmp_path, family, value, canonical):
-    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan. GLM Flash serve takes the
-    record its plan names; the fp8-only GLM 5.3 serve, and every fp8 launch, takes no MLA flag.
-    GLM Flash's records pass the early check; for GLM 5.3, a build that serves them is stubbed."""
+def test_glm_mla_kv_cache_reaches_the_plan_and_serve(tmp_path, family, value, canonical):
+    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan. Serve takes the record its
+    plan names, and an fp8 launch takes no MLA flag. GLM Flash's records pass the early check;
+    for GLM 5.3, a build that serves them is stubbed."""
     config = ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
               if family == "glm5" else SPLIT_CONFIGS["glm5_flash"])
     result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "",
@@ -4621,7 +4621,7 @@ def test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve(tmp_path, family
                             if "cuteafd plan " in line and "--resolve-settings-only" not in line))
     assert plan[plan.index("--mla-kv-cache") + 1] == canonical
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
-    if family == "glm5_flash" and canonical != "fp8":
+    if canonical != "fp8":
         assert serve.count("--mla-kv-cache") == 1 and f"--mla-kv-cache {canonical}" in serve, serve
     else:
         assert "--mla-kv-cache" not in serve
@@ -4642,6 +4642,45 @@ def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, r
     assert (f"the deployment plan sizes {planned or 'fp8'} MLA KV records, not MLA_KV_CACHE={requested}"
             in result.stderr), result.stderr
     assert not any("cuteafd serve-" in line or line.startswith("docker run -d") for line in result.stderr.splitlines())
+
+
+ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
+              "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
+ML4_KEYS = "SPECULATOR=off\nAUDIO=off\nVISION=off\n"
+
+
+@pytest.mark.parametrize("family", ["glm5", "mistral_large4"])
+@pytest.mark.parametrize("key,setting,message", [
+    ("MLA_KV_CACHE", "mla_kv_cache", "MLA KV records"), ("DRAFT_KV_CACHE", "draft_kv_cache", "drafter records")])
+@pytest.mark.parametrize("requested,planned", [("i8", None), ("i8", "bf16"), ("fp8", "i8")])
+def test_glm_and_ml4_never_serve_a_record_the_plan_did_not_size(tmp_path, family, key, setting, message,
+                                                                requested, planned):
+    """The target and ML4's drafter are each compared with the plan. GLM 5.3's DFlash2 is
+    another kind of drafter, and isn't."""
+    if family == "glm5" and key == "DRAFT_KV_CACHE":
+        pytest.skip("GLM 5.3's DFlash2 isn't an MLA drafter")
+    config, keys = ((ML4_CONFIG, ML4_KEYS) if family == "mistral_large4" else
+                    ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, ""))
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"}}
+    if planned:
+        settings[setting] = {"value": planned, "provenance": "explicit"}
+    result = _family_launch_result(tmp_path, config, "test/model", f"{keys}{key}={requested}\n",
+                                   extra_env={"STUB_K2_KERNELS": "1"},
+                                   deployment_overrides={"resolved_settings": settings})
+    assert result.returncode != 0
+    assert (f"the deployment plan sizes {planned or 'fp8'} {message}, not {key}={requested}" in result.stderr), result.stderr
+    assert not any("cuteafd serve-" in line or line.startswith("docker run -d") for line in result.stderr.splitlines())
+
+
+@pytest.mark.parametrize("value, canonical", [("bf16", "bf16"), ("i8:bf16", "i8"), ("i8:i8", "i8:i8"), ("i4:i8", "i4:i8")])
+def test_ml4_target_and_drafter_records_are_independent(tmp_path, value, canonical):
+    """One launch has different target and drafter records (a build that serves them is stubbed)."""
+    result = _family_launch_result(tmp_path, ML4_CONFIG, "test/model",
+                                   f"{ML4_KEYS}MLA_KV_CACHE={value}\nDRAFT_KV_CACHE=i8\n",
+                                   extra_env={"STUB_K2_KERNELS": "1"})
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
+    assert f"--mla-kv-cache {canonical}" in serve and "--draft-kv-cache i8" in serve, serve
 
 
 @pytest.mark.parametrize("family, keys", [
@@ -4673,10 +4712,7 @@ def test_ml4_drafter_record_reaches_the_plan_and_serve(tmp_path, value, served):
     """FP8 launches whatever the switch says, and needs no early check. BF16 and i8 launch once
     the build serves them (stubbed here); test_refused_glm_record_stops_nothing_under_restart
     covers the switch off. The target stays FP8."""
-    config = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
-              "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
-    result = _family_launch_result(tmp_path, config, "test/model",
-                                   f"SPECULATOR=off\nAUDIO=off\nVISION=off\nDRAFT_KV_CACHE={value}\n",
+    result = _family_launch_result(tmp_path, ML4_CONFIG, "test/model", f"{ML4_KEYS}DRAFT_KV_CACHE={value}\n",
                                    extra_env={"STUB_K2_KERNELS": "1"} if served else {})
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()

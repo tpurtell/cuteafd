@@ -142,6 +142,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_core::concurrency::validate(cfg.family_id(), max_sequences as u64)?;
     args.prefix.resolve_entries(max_sequences);
     if cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
+        super::check_native_record(args.engine.mla_kv_cache, true)?;
         super::native_activation(&args.engine, cfg.first_moe_layer, cfg.layers, true)?;
     }
     let api = args.api.load()?;

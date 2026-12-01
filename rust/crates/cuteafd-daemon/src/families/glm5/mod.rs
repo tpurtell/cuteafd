@@ -37,17 +37,35 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::KvPrecision, cuteafd_core
     value.parse()
 }
 
-/// Checks this launch's records. Serve and golden call it before they load any weights.
-fn check_records(args: &EngineArgs, cfg: &GlmDsaConfig) -> Result<()> {
+/// Checks this launch's records, and returns the target's. Serve and golden call it before they
+/// load any weights.
+fn check_records(args: &EngineArgs, cfg: &GlmDsaConfig) -> Result<cuteafd_core::MlaKvLayout> {
     check_records_with(args, cfg, cuteafd_core::K2_MLA_KV_SERVING)
 }
 
 /// [`check_records`] with the switch given.
-fn check_records_with(args: &EngineArgs, cfg: &GlmDsaConfig, k2_kernels: bool) -> Result<()> {
+fn check_records_with(args: &EngineArgs, cfg: &GlmDsaConfig, k2_kernels: bool) -> Result<cuteafd_core::MlaKvLayout> {
     if cfg.variant.ml4().is_some() {
         cuteafd_core::MlaKvLayout::ml4_draft_with(Some(args.draft_kv_cache), k2_kernels)?;
     } else { args.dflash_kv()?; }
+    Ok(args.mla_kv_cache.glm_with(cfg.family_id(), k2_kernels)?)
+}
+
+/// EXLR8's planned native stages write and read FP8 records only.
+fn check_native_record(record: cuteafd_core::MlaKvLayout, native: bool) -> Result<()> {
+    ensure!(!native || record == cuteafd_core::MlaKvLayout::Fp8,
+        "EXLR8 GLM 5.3 stores fp8 latent records, not {record}");
     Ok(())
+}
+
+/// This launch's program selection, from its only read of the manifest. The loaded programs,
+/// admission, context and native bindings all use it, so they can't use different records' programs.
+fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
+    -> Result<cuteafd_core::coordinator_programs::launch::SelectedManifest> {
+    use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
+        family: cfg.family_id(), record: cfg.kv_cache, precision: args.attention.attention_precision })?)
 }
 
 impl EngineArgs {
@@ -76,6 +94,9 @@ pub(crate) struct EngineArgs {
     /// what [`cuteafd_core::MlaKvLayout::ml4_draft`] serves. [`check_records`] checks it.
     #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::KvPrecision,
+    /// `MLA_KV_CACHE`: the target's latent KV records. [`check_records`] checks it.
+    #[arg(long, default_value = "fp8")]
+    pub mla_kv_cache: cuteafd_core::MlaKvLayout,
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -589,6 +610,60 @@ mod draft_cli_tests {
             < serve.find("serving_concurrency(").unwrap());
     }
 
+    /// Serve and golden share these arguments and this selection. With the switch on, each record
+    /// is the target's own, whatever the drafter's is. With it off, only FP8 is allowed, and
+    /// EXLR8 always needs FP8. The names and geometry are constructed.
+    #[test]
+    fn one_selection_takes_the_requested_target_record() {
+        use cuteafd_core::{attention::AttentionPrecision, MlaKvLayout, PhysicalKvLayout as _};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("PROGRAMS.json");
+        let glm = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::glm5_config()).unwrap();
+        let ml4 = GlmDsaConfig::from_hf(&cuteafd_loader::plan::testing::mistral_large4_config()).unwrap();
+        let mut programs = Vec::new();
+        for &record in MlaKvLayout::ALL {
+            for family in ["glm", "ml4"] {
+                programs.push(serde_json::json!({"name": format!("{family}_sparse_mla_decode{}_m64", record.fp8_base_program_suffix(true)),
+                    "geometry": {"kv_cache": record.program_tag(), "record_bytes": record.record_bytes()}}));
+                if record == MlaKvLayout::Fp8 {
+                    programs.push(serde_json::json!({"name": format!("{family}_sparse_mla_decode_m64_bf16"),
+                        "geometry": {"attention_precision": "bf16"}}));
+                }
+            }
+        }
+        std::fs::write(&path, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        for (cfg, family) in [(&glm, "glm5"), (&ml4, "mistral_large4")] {
+            let route = format!("{}_sparse_mla_decode_m64", cfg.program_family());
+            for &record in MlaKvLayout::ALL {
+                for draft in ["fp8", "bf16"] {
+                    let args = Parse::try_parse_from(["test", "--snapshot", "/model", "--native-lib", "/native.so",
+                        "--mla-kv-cache", record.label(), "--draft-kv-cache", draft]).unwrap().engine;
+                    assert_eq!(check_records_with(&args, cfg, true).unwrap(), record);
+                    assert_eq!(check_records_with(&args, cfg, false).is_ok(),
+                        record == MlaKvLayout::Fp8 && (family == "glm5" || draft == "fp8"), "{family} {record} {draft}");
+                    let launch = select_launch(&args, &cfg.clone().with_kv_cache(record), &path).unwrap();
+                    assert_eq!((launch.launch().family, launch.launch().record, launch.launch().precision),
+                        (family, record, AttentionPrecision::Bf16));
+                    let program = launch.manifest()["programs"].as_array().unwrap().iter()
+                        .find(|program| program["name"] == route.as_str()).unwrap();
+                    if record == MlaKvLayout::Fp8 {
+                        assert_eq!(program["geometry"]["attention_precision"], "bf16");
+                    } else { assert_eq!(program["geometry"]["record_bytes"], record.record_bytes()); }
+                }
+            }
+        }
+        for &record in MlaKvLayout::ALL {
+            assert!(check_native_record(record, false).is_ok());
+            match check_native_record(record, true) {
+                Ok(()) => assert_eq!(record, MlaKvLayout::Fp8),
+                Err(error) => assert_eq!(error.to_string(), format!("EXLR8 GLM 5.3 stores fp8 latent records, not {record}")),
+            }
+        }
+        let default = Parse::try_parse_from(["test", "--snapshot", "/model", "--native-lib", "/native.so"]).unwrap().engine;
+        assert_eq!(default.mla_kv_cache, MlaKvLayout::Fp8);
+        assert_eq!(check_records(&default, &glm).unwrap(), MlaKvLayout::Fp8);
+    }
+
     #[test]
     fn native_prefill_activation_cli_defaults_to_a16() {
         let parse = |extra: &[&str]| {
@@ -948,11 +1023,13 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     cuteafd_core::set_expert_geometry(catalog.routed_experts().geometry()?)
         .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
     let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
-    check_records(args, &cfg)?;
+    let record = check_records(args, &cfg)?;
+    let native = catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
+    check_native_record(record, native)?;
+    let cfg = cfg.with_kv_cache(record);
     validate_selected_attention(&view, &cfg)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(cfg.family_id());
-    let native = catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
     if native {
         ensure!(args.exlr8_manifest.is_some(), "native EXLR8 requires --exlr8-manifest");
         native_activation(args, cfg.first_moe_layer, cfg.layers, false)?;
@@ -1039,8 +1116,6 @@ impl Opened {
         let dense_catalog = &self.catalog;
         ensure!(!args.skip_routed_experts || args.peers.is_none(),
             "--skip-routed-experts is a coordinator-only diagnostic; do not pass --peers");
-        let programs = self.library.programs()?.with_manifest(&args.manifest)?;
-        programs.capacities().require_context("glm5", args.max_context)?;
         let provisional_drafter = args.draft.as_deref().map(dflash::DflashConfig::read).transpose()?;
         if let Some(cfg) = &provisional_drafter {
             ensure!(cfg.hidden == self.cfg.hidden && cfg.vocab == self.cfg.vocab_size
@@ -1059,9 +1134,6 @@ impl Opened {
                     &args.snapshot, slots, args.draft_sequences, args.max_context, sms, cache_format)?)
             })
         } else { None };
-        if ml4_draft.is_some() {
-            cuteafd_ffi::mla_draft::Ml4ContextProjection::validate(&programs)?;
-        }
         let draft_width = provisional_drafter.as_ref().map(|cfg| cfg.drafts())
             .or(ml4_draft.as_ref().map(|layout| layout.lead().capacity().block_rows / layout.lead().capacity().max_batch_sequences));
         let attention_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
@@ -1071,15 +1143,18 @@ impl Opened {
             && args.manifest.file_name() == Some("PROGRAMS.json".as_ref()) && legacy_manifest.exists() {
             &legacy_manifest
         } else { &args.manifest };
-        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
-        cuteafd_core::attention::select_sparse_mla_manifest(&mut manifest, args.attention.attention_precision);
+        let launch = select_launch(args, &self.cfg, manifest_path)?;
+        let manifest = launch.manifest();
         // GLM 5.3's own programs (`glm_*`, and the head split's `glm2_*`), sampled as the runtime
         // inventory; the image's other families are never launched here.
         // Mistral Large 4 runs its own `ml4_*` programs (whole attention on each GPU).
         let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: self.cfg.program_family(),
             split_family: args.split_device.and(self.cfg.split_program_family()) };
-        let programs = programs.with_sparse_mla_precision(args.attention.attention_precision, |name| selected.contains(name))?
-            .with_attention_plan(attention_plan, |name| selected.contains(name))?;
+        let programs = self.library.programs()?.for_launch(&launch, Some(attention_plan), |name| selected.contains(name))?;
+        programs.capacities().require_context("glm5", args.max_context)?;
+        if ml4_draft.is_some() {
+            cuteafd_ffi::mla_draft::Ml4ContextProjection::validate(&programs)?;
+        }
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: args.device })?);
         let stream = stream_owner.raw;
@@ -1128,7 +1203,7 @@ impl Opened {
             let sms = devices.iter().map(|&device| crate::shared::peer_split::on_device(
                 &self.library, device, || self.library.sm_count())).collect::<Result<Vec<_>>>()?;
             cuteafd_loader::placement::families::glm5::manifest_context_for_cards(
-                &self.cfg, &manifest, &sms, attention_plan)?
+                &self.cfg, manifest, &sms, attention_plan)?
         } else { None };
         let requested = cuteafd_loader::placement::families::glm5::resolve_context_attention(
             &self.cfg, requested, devices.len(), context.is_some(), !native)?;
@@ -1148,10 +1223,10 @@ impl Opened {
             let config = serde_json::from_slice(&std::fs::read(self.snapshot.join("config.json"))?)?;
             let selection = cuteafd_loader::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
             let plans = native_dense_records.iter().map(|rank| rank.plan.clone()).collect::<Vec<_>>();
-            cuteafd_loader::plan::exlr8::dense::programs::resolve_activations(&manifest, &config,
+            cuteafd_loader::plan::exlr8::dense::programs::resolve_activations(manifest, &config,
                 records, layers, &plans, Some(args.exlr8_prefill_activations), Exlr8PrefillActivations::default())?;
             native_dense_records.iter().map(|rank| cuteafd_loader::plan::exlr8::dense::programs::select(
-                &programs, &manifest, &selection, records, layers, &rank.plan,
+                &programs, manifest, &selection, records, layers, &rank.plan,
                 args.exlr8_prefill_activations == Exlr8PrefillActivations::A8)).collect::<Result<Vec<_>>>()?
         } else { Vec::new() };
         let mut native_load: std::collections::BTreeSet<String> = native_selected.iter().flatten().cloned().collect();
@@ -1167,6 +1242,20 @@ impl Opened {
                     || (cuteafd_core::coordinator_programs::program_namespace(name) == Some("exlr8")
                         && !name.starts_with("exlr8_dense_")))))?;
             tracing::info!(loaded, skipped, "GLM programs loaded");
+            // The exports behind this record's writers and readers, one line per layer kind.
+            let family = self.cfg.program_family();
+            for kind in self.cfg.attention_kinds() {
+                let layer = (0..self.cfg.layers).find(|&layer| self.cfg.attention_kind(layer) == *kind)
+                    .context("GLM layer kind")?;
+                let export = |name: String| programs.export_name(&name).map(str::to_owned);
+                tracing::info!(record = %self.cfg.kv_cache, kind, record_bytes = self.cfg.record_bytes(layer),
+                    writer = ?if self.cfg.variant.is_glm() { export("glm_stage_rank_pack_m64".into()) }
+                        else { export(format!("ml4_rank_pack{}_m64", if self.cfg.rope(layer) { "" } else { "_nope" })) },
+                    decode = ?export(format!("{family}_{kind}_decode_m64")),
+                    prefill = ?export(format!("{family}_{kind}_prefill_m4096")),
+                    gather = ?export(cuteafd_loader::placement::families::glm5::context_gather(&self.cfg, kind)),
+                    "GLM MLA KV records");
+            }
             Ok(())
         })?;
         self.startup_probe(&devices, "glm/programs-before-weights", None, false)?;
@@ -1204,7 +1293,7 @@ impl Opened {
             for (owned, layouts) in native_dense_records.iter().zip(&native_scratch) {
                 for (layout, rows, a8) in [(&layouts[0], engine::DECODE_ROWS, false),
                     (&layouts[1], args.prefill_rows, args.exlr8_prefill_activations == Exlr8PrefillActivations::A8)] {
-                    ensure!(layout.linear == LinearScratchLayout::from_manifest(&manifest, &selection,
+                    ensure!(layout.linear == LinearScratchLayout::from_manifest(manifest, &selection,
                         records, layers, &owned.plan, rows, a8)?, "admitted native scratch differs from exported route");
                 }
             }
@@ -1258,7 +1347,7 @@ impl Opened {
             };
             Ok(Some(cuteafd_loader::families::glm5::core::CoreCharges::from_package(&self.cfg,
                 &core, layers, devices.len(), owners.as_deref(), args.prefill_rows, prefill_lanes,
-                draft_rows, &manifest)?))
+                draft_rows, manifest)?))
         }).transpose()?.flatten();
         // Context/program and graph bytes come from maintained recipe figures.
         let exchange_f32 = glm::local_exchange_f32()?;
@@ -1329,7 +1418,7 @@ impl Opened {
                 native_records.as_ref().context("native records")?, &selection, devices.len(), rank,
                 self.cfg.hidden, self.cfg.vocab_size).map(|plan| plan.dense_plan().clone())).collect::<Result<Vec<_>>>()?;
             let shared = native_plans.iter().map(|plan| plan.residency().to_vec()).collect::<Vec<_>>();
-            let workspace = cuteafd_loader::plan::exlr8::shared_execution_workspace(&manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
+            let workspace = cuteafd_loader::plan::exlr8::shared_execution_workspace(manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
             TargetFacts::native(&selection, layers, &native_dense_records.iter().map(|owned| owned.plan.clone()).collect::<Vec<_>>(),
                 &vocabulary, &shared, &native_scratch, &workspace, storage)?
         };
@@ -1436,9 +1525,10 @@ impl Opened {
             let gpu_classes = inventory.gpus.iter().map(|gpu| format!("{}/{}/{}", gpu.arch,
                 gpu.sms, gpu.total_bytes)).collect::<Vec<_>>().join(",");
             let drivers = inventory.gpus.iter().map(|gpu| gpu.driver.as_str()).collect::<Vec<_>>().join(",");
-            let layout = format!("snapshot/{}; draft/{:?}; context/{}; C{:?}; host-prefix/{}; replies/{:?}",
+            let layout = format!("snapshot/{}; draft/{:?}; context/{}; C{:?}; host-prefix/{}; replies/{:?}{}",
                 self.snapshot.display(), args.draft, args.max_context, serving.map(|(_, c)| c),
-                host_config.as_ref().map_or(0, |config| config.bytes), cuteafd_core::spark_reply::requested());
+                host_config.as_ref().map_or(0, |config| config.bytes), cuteafd_core::spark_reply::requested(),
+                glm::figure_records(self.cfg.kv_cache, ml4_draft.as_ref().map(|layout| layout.lead().cache_format())));
             cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
                 "memory_reconciliation_provenance": {
                     "schema_version": 1, "family": "glm5", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
@@ -1711,7 +1801,7 @@ impl Opened {
         let mut native_owners = Vec::new();
         let (embedding, ((model, mut shares), tp2)) = crate::shared::placement::load_while_admitting(admission, || {
             if let Some(records) = &native_records {
-                let loaded = self.load_native(args, native_load.as_ref().context("native loader admission absent")?, records, &native_dense_records, owners.as_deref(), layers, &programs, &manifest, &loader, &devices, stream,
+                let loaded = self.load_native(args, native_load.as_ref().context("native loader admission absent")?, records, &native_dense_records, owners.as_deref(), layers, &programs, manifest, &loader, &devices, stream,
                     peer_stream, native_push.take(), &media, &ml4_draft, &mut draft_file, &draft_home,
                     std::mem::take(&mut native_plans), tp2_range.clone())?;
                 planned_drafter = loaded.3;
@@ -1846,7 +1936,7 @@ impl Opened {
         if native {
             // The same owned plans selected programs before load and drove landing.
             for (rank, selected) in native_selected.iter().enumerate() {
-                let bound = engine.on(rank, || engine::native_dense::NativePrograms::bind(&programs, &manifest, selected))?;
+                let bound = engine.on(rank, || engine::native_dense::NativePrograms::bind(&programs, manifest, selected))?;
                 engine.native_dense.push(Some(bound));
             }
         }
@@ -1873,7 +1963,7 @@ impl Opened {
         }
         if context_kv {
             // The solver charged staging over the compiled extent it was given.
-            engine.attach_context(args.max_context, &manifest)?;
+            engine.attach_context(args.max_context, manifest)?;
         }
         engine.fp8_prefill = fp8_prefill.clone();
         if args.skip_routed_experts {

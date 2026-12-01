@@ -1092,6 +1092,39 @@ mod ownership_tests {
         for other in [rope_only, owned, moved] { assert_ne!(identity(&other), ml4); }
     }
 
+    /// Every record on both models' real layers: a saved page and a restored row have each
+    /// owner's own record size, and no record's prefixes match another's. The sizes are
+    /// written by hand.
+    #[test]
+    fn every_record_saves_and_restores_its_own_bytes() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
+        for config in [cuteafd_loader::plan::testing::glm5_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
+            let mut identities = Vec::new();
+            for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
+                let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
+                let paged: Vec<PagedBuffers> = super::super::engine::paged_layers(&cfg, &vec![true; cfg.layers]).into_iter()
+                    .map(|(layer, bytes)| (0, bytes.map(|bytes| (buffer((layer + 1) << 32, 4 * PAGE_ROWS * bytes, 0), bytes)), None))
+                    .collect();
+                let owners: Vec<usize> = (0..cfg.layers).filter(|&layer| cfg.owns_kv(layer))
+                    .map(|layer| if cfg.rope(layer) { rope } else { nope }).collect();
+                let segments = page_segments(&paged, false, true, 1);
+                assert_eq!(segments.iter().map(|s| s.bytes).collect::<Vec<_>>(),
+                    owners.iter().map(|bytes| PAGE_ROWS * bytes).collect::<Vec<_>>(), "{record}");
+                let mut copies = Vec::new();
+                copy_rows(&paged, false, TailCopy { from: 0, to: 3, rows: 5, owner: None }, |_, _, src| {
+                    copies.push(src.bytes); Ok(())
+                }).unwrap();
+                assert_eq!(copies, owners.iter().map(|bytes| 5 * bytes).collect::<Vec<_>>(), "{record}");
+                identities.push(cuteafd_core::PrefixIdentity::new("glm5_dsa_index_v1", cuteafd_core::KvRecords::Mla {
+                    layout: cfg.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim })
+                    .with_geometry(&layer_geometry(&paged)));
+            }
+            for (i, a) in identities.iter().enumerate() {
+                for (j, b) in identities.iter().enumerate() { assert_eq!(a == b, i == j, "{i} {j}"); }
+            }
+        }
+    }
+
     /// GLM 5.3 DFlash2 (its GQA ring is not window-only MLA) keeps today's mark-free layout:
     /// mark bytes 0 for any drafter that is not a window ring, so no arena slots and no marks.
     #[test]

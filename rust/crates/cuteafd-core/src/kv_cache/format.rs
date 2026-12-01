@@ -401,16 +401,16 @@ pub const MLA_ROPE_DIMS: usize = 64;
 /// Latent dims sharing one FP32 scale in [`MlaKvLayout::Fp8`].
 pub const MLA_FP8_SCALE_GROUP: usize = 128;
 
-/// Whether this build serves the GLM-family K2 MLA records (BF16 GLM-family MLA and the v1
-/// `i8`/`i4` records, #2942 K2/K4): the one switch [`MlaKvLayout::glm`] reads. While it is
-/// off, every such layout is refused at plan and launch with [`KvFormatError::NeedsK2Kernels`].
-/// The K2/K4 kernels in the sparkinfer pin (Pin Bump #2) are necessary but not sufficient:
-/// flip it only together with the integrated serving path, which today is FP8-only. That
-/// path needs serve-glm/serve-glmf MLA args forwarded by the launcher, the ML4 mtp_dspark
-/// drafter arg taking MLA layouts (it parses GQA planes today), the engines' record bytes,
-/// caches, prefix pages and program selection (`fp8_base_program_suffix`) following
-/// `kv_cache`, the K2 exports, serve-side admission from the same layout, and a qualified
-/// fidelity/speed run.
+/// Whether this build serves GLM 5.3's and Mistral Large 4's other target records (BF16 and the
+/// v1 `i8`/`i4` records, #2942 K2/K4) and ML4's `mtp_dspark` BF16 and `i8` rings: the one switch
+/// [`MlaKvLayout::glm`] and [`MlaKvLayout::ml4_draft`] read (GLM Flash has
+/// [`GLM_FLASH_K2_MLA_KV_SERVING`]). While it is off, they refuse every record but FP8 in the
+/// plan, the launcher, serve and golden. The plan, its charges, the loaded programs, the caches,
+/// prefix pages, prefill and the launcher all follow the launch's records, target and drafter
+/// separately. Turn it on only after GPU runs show that each path is correct: the records' own
+/// programs run, the KV really is those records, and the output is finite. These records are
+/// user options: fidelity and speed are measured and reported, and never decide whether a
+/// record is allowed. FP8 serves either way.
 pub const K2_MLA_KV_SERVING: bool = false;
 
 /// Whether this build serves GLM 5.3 Flash's BF16, `i8` and `i4` records: the switch
