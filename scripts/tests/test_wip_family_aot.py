@@ -1166,8 +1166,7 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='HF_HUB_OFFLINE'):
         aot.config_scopes({'FAMILY': 'glm5_flash', 'MODEL_ID': repo, 'SPARK_COUNT': '2', 'RTX_GPUS': '1'})
     # The online half needs huggingface_hub, so run_launcher_function makes `python3` the
-    # interpreter running this test. A host python3 without the package falls back to a venv
-    # found through the checkout's Git layout, such as a main checkout's .venv.
+    # interpreter running this test, whatever python3 or gate venv the host has.
     offline_launcher = run_launcher_function(
         tmp_path, 'RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$2"',
         repo, hf_home, HF_HUB_OFFLINE='1')
@@ -1218,6 +1217,45 @@ def _run_revision_launcher(tmp_path, python3, command=RESOLVE_LOCAL, args=(), **
                                  python3=python3, lib=lib, **settings)
 
 
+@pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
+@pytest.mark.parametrize('configured', ['nothing', 'missing paths', 'gate venv'])
+def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, configured):
+    """A private repository whose main checkout has a .venv that records any use."""
+    main = tmp_path / 'main'
+    shutil.copytree(ROOT / 'scripts/lib', main / 'scripts/lib', ignore=shutil.ignore_patterns('__pycache__'))
+    git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-C', str(main)]
+    git_env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp_path), 'GIT_CONFIG_NOSYSTEM': '1'}
+    for command in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture'],
+                    ['worktree', 'add', '-q', '--detach', str(tmp_path / 'linked')]):
+        subprocess.run([*git, *command], check=True, env=git_env, capture_output=True, timeout=60)
+    used = tmp_path / 'venv-used'
+    venv_python = main / '.venv/bin/python'
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(f'#!/bin/sh\n: > {shlex.quote(str(used))}\necho {"d" * 40}\n')
+    venv_python.chmod(0o755)
+    gate_python = tmp_path / 'gate-venv/bin/python'
+    gate_python.parent.mkdir(parents=True)
+    gate_python.write_text('#!/bin/sh\n' + TEST_PYTHON)
+    gate_python.chmod(0o755)
+    settings = {'nothing': {},
+                'missing paths': {'CUTEAFD_TEST_PYTHON': str(tmp_path / 'absent'), 'CUTEAFD_GATE_VENV': str(tmp_path / 'absent')},
+                'gate venv': {'CUTEAFD_GATE_VENV': str(gate_python.parent.parent)}}[configured]
+    checkout = tmp_path / 'linked' if layout == 'linked worktree' else main
+    sha = 'c' * 40
+    routes = {f'/api/models/{REVISION_REPO}/revision/main': (
+        200, {'Content-Type': 'application/json'}, json.dumps({'id': REVISION_REPO, 'sha': sha}).encode())}
+    with _serve_mock_hub(monkeypatch, routes):
+        result = run_launcher_function(
+            tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
+            python3=NO_HUB_PYTHON, lib=checkout / 'scripts/lib', HF_ENDPOINT=os.environ['HF_ENDPOINT'], **settings)
+    assert not used.exists()
+    if configured == 'gate venv':
+        assert (result.returncode, result.stdout) == (0, sha + '\n'), result.stderr
+    else:
+        assert (result.returncode, result.stdout) == (2, '')
+        assert 'huggingface_hub is unavailable in ' in result.stderr
+
+
 def _revision_snapshot(tmp_path, sha, ref=False):
     root = tmp_path / f'hf/hub/models--{REVISION_REPO.replace("/", "--")}'
     (root / 'snapshots' / sha).mkdir(parents=True)
@@ -1230,6 +1268,7 @@ def test_launcher_reports_missing_hub_package_not_missing_ref(tmp_path):
     result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON)
     assert result.returncode == 2
     assert f'cannot resolve the revision of {REVISION_REPO} (exit 2): WIP AOT: huggingface_hub is unavailable in ' in result.stderr
+    assert 'set CUTEAFD_TEST_PYTHON' in result.stderr
     assert 'set MODEL_REVISION' in result.stderr
     assert 'refs/main' not in result.stderr
 
