@@ -456,6 +456,16 @@ pub fn ml4_tp2_draft_layouts(snapshot: &std::path::Path, slots: usize, sequences
     ])
 }
 
+/// Checks ML4's real drafter, whole or for two GPUs, and its ring format with the same layouts the
+/// plan and serve use, at their smallest size: a launch's own slots and context are the plan's to
+/// check. The launcher's early check calls this before it stops anything.
+pub fn check_ml4_drafter(snapshot: &std::path::Path, tp2: bool, cache_format: cuteafd_core::MlaKvLayout)
+    -> anyhow::Result<()> {
+    if tp2 { ml4_tp2_draft_layouts(snapshot, 1, 1, 1, 1, cache_format)?; }
+    else { ml4_draft_layout(snapshot, 1, 1, 1, 1, cache_format)?; }
+    Ok(())
+}
+
 pub fn drafter_staging(snapshot: &std::path::Path, slots: usize, sequences: usize,
     bf16: bool) -> anyhow::Result<u64> {
     use crate::families::glm5::draft_representation::{draft_geometry, GlmDraftCapacity,

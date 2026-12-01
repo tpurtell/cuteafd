@@ -1297,8 +1297,19 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
-            check_record_programs(family, args.kv.mla, active_ml4_draft(&args, family)?, &snapshot,
-                args.workspace_manifest.as_deref())?;
+            let ml4_draft = active_ml4_draft(&args, family)?;
+            check_record_programs(family, args.kv.mla, ml4_draft, &snapshot, args.workspace_manifest.as_deref())?;
+            // FP8 reads nothing new. The launcher passes its final TP2 choice.
+            if let Some(record) = ml4_draft.filter(|&record| record != cuteafd_core::MlaKvLayout::Fp8) {
+                let tp2 = match (args.tp2_dflash, cfg.get("TP2_DFLASH").map(String::as_str)) {
+                    (Some(explicit), _) => explicit,
+                    (None, None | Some("" | "off")) => false,
+                    (None, Some("on")) => true,
+                    (None, Some(_)) => anyhow::bail!("TP2_DFLASH must be on or off"),
+                };
+                cuteafd_loader::placement::families::glm5::check_ml4_drafter(&snapshot, tp2, record)
+                    .with_context(|| format!("Mistral Large 4 {record} drafter records"))?;
+            }
             if family == "glm5" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
                 // The launcher's early check passes the launch's core view.
                 let view = args.attention.select(&snapshot)?;
@@ -3197,6 +3208,56 @@ mod tests {
         }
         let error = check(&fp8, "MLA_KV_CACHE=i8\n", &programs).unwrap_err();
         assert!(error.contains("GLM 5.3 checkpoint zai-org/GLM-5.3 has FP8 attention weights, and i8 KV isn't available"), "{error}");
+    }
+
+    /// The early check reads the launch checkpoint's own drafter (so a model override's too), whole
+    /// or TP2, before the launcher stops anything. FP8, and a launch with no drafter, read nothing.
+    /// The program names are constructed.
+    #[test]
+    fn the_early_check_reads_ml4s_real_drafter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for prefix in ["ml4_draft", "ml4_draft2"] {
+            for stage in ["producer", "attention"] {
+                for tag in ["kvi8", "kvbf16"] {
+                    programs.push(serde_json::json!({"name": format!("{prefix}_{stage}_{tag}_m64"), "geometry": {}}));
+                }
+            }
+        }
+        let manifest = dir.path().join("PROGRAMS.json");
+        std::fs::write(&manifest, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        let snapshot = |name: &str, params: Option<String>| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("config.json"),
+                cuteafd_loader::plan::testing::mistral_large4_config().to_string()).unwrap();
+            if let Some(params) = params { std::fs::write(path.join("params.json"), params).unwrap(); }
+            path
+        };
+        let good = snapshot("good", Some(ml4_params("2048,2048,2048")));
+        let bad = [snapshot("window", Some(ml4_params("1024,1024,1024"))), snapshot("none", None),
+            snapshot("no-drafter", Some("{}".into()))];
+        let config = dir.path().join("kv-check.config");
+        let check = |snapshot: &std::path::Path, draft: &str, speculator: &str, tp2: &str| {
+            std::fs::write(&config, format!("MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE={draft}\nTP2_DFLASH={tp2}\n")).unwrap();
+            let mut request = args(snapshot, 0, false);
+            (request.config, request.workspace_manifest) = (Some(config.clone()), Some(manifest.clone()));
+            (request.layout, request.resolve_settings_only) = (false, true);
+            request.speculator = speculator.into();
+            run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        assert_eq!(check(&good, "i8", "dspark", "both"), Err("TP2_DFLASH must be on or off".into()));
+        for tp2 in ["off", "on"] {
+            for draft in ["bf16", "i8"] {
+                assert_eq!(check(&good, draft, "dspark", tp2), Ok(()), "{draft} {tp2}");
+                for bad in &bad {
+                    let error = check(bad, draft, "dspark", tp2).unwrap_err();
+                    assert!(error.contains(&format!("Mistral Large 4 {draft} drafter records")), "{draft} {tp2}: {error}");
+                    assert_eq!(check(bad, draft, "off", tp2), Ok(()), "{draft} {tp2}");
+                }
+            }
+            for bad in &bad { assert_eq!(check(bad, "fp8", "dspark", tp2), Ok(()), "{tp2}"); }
+        }
     }
 
     /// ML4's `params.json` drafter block, as released except for the rings' windows.

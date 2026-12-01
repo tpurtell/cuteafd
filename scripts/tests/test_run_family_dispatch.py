@@ -1875,6 +1875,12 @@ if "--resolve-settings-only" in args:
             print(f"Error: GLM 5.3 checkpoint test/model has FP8 attention weights, and {mla} KV "
                   "isn't available with them yet: use MLA_KV_CACHE=fp8", file=sys.stderr)
             sys.exit(2)
+        # check_ml4_drafter, with the launch's own speculator and TP2 choice.
+        if family == "mistral_large4" and named.get("DRAFT_KV_CACHE") != "fp8" and os.environ.get("STUB_BAD_ML4_DRAFTER"):
+            final = [args[args.index("--speculator") + 1], named["TP2_DFLASH"]]
+            if final == os.environ["STUB_BAD_ML4_DRAFTER"].split():
+                print(f"Error: Mistral Large 4 {named['DRAFT_KV_CACHE']} drafter records: bad params.json", file=sys.stderr)
+                sys.exit(2)
         if family == "kimi_k3":
             spec = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
             drafter_snap = args[args.index("--drafter-snapshot") + 1] if "--drafter-snapshot" in args else None
@@ -4731,6 +4737,22 @@ def test_ml4_ignores_its_drafter_record_without_a_drafter(tmp_path, value, specu
     else:
         assert "--draft-kv-cache" not in serve, serve
         assert f"note: DRAFT_KV_CACHE={value} is ignored with SPECULATOR=off" in lines
+
+
+@pytest.mark.parametrize("value", ["bf16", "i8"])
+@pytest.mark.parametrize("tp2", ["on", "off"])
+@pytest.mark.parametrize("model, override", [("test/model", ""), ("test/override-model", "SPECULATOR_MODEL_ID=test/other\n")])
+def test_ml4_checks_the_real_drafter_before_restart_stops_anything(tmp_path, value, tp2, model, override):
+    """The early check gets the launch's own checkpoint, speculator and TP2 choice. If it refuses
+    the drafter (stubbed; Rust tests cover the rule), the launch ends before anything is stopped."""
+    result = _family_launch_result(tmp_path, ML4_CONFIG, model,
+                                   f"{ML4_KEYS}{override}TP2_DFLASH={tp2}\nDRAFT_KV_CACHE={value}\n", restart=True,
+                                   extra_env={"STUB_BAD_ML4_DRAFTER": f"dspark {tp2}"})
+    assert result.returncode == 2, result.stderr
+    assert f"{value} drafter records: bad params.json" in result.stderr and "nothing was stopped" in result.stderr
+    check = next(line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line)
+    assert f"--checkpoint-model-id {model} " in check, check
+    _nothing_stopped(result)
 
 
 @pytest.mark.parametrize("value", ["i4", "int8"])
