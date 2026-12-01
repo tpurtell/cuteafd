@@ -381,7 +381,7 @@ def test_scripts_parse_failing_ids_and_empty_runs(tmp_path, monkeypatch):
     # An id counts once pytest lists it (review #450), so the fake also answers --collect-only.
     module = 'scripts/tests/test_cpu_gate.py'
     calls = _fake(monkeypatch, [(1, f'FAILED {module}::test_y - assert 0\n=== 1 failed, 20 passed, 2 skipped in 3.10s ===\n'),
-                                (0, f'{module}::test_x\n{module}::test_y\n')])
+                                (0, f'{module}::test_x\n{module}::test_y\n2 tests collected in 0.01s\n')])
     result = gate.scripts(ROOT, tmp_path, ARGS, {})
     assert result['status'] == 'failed' and result['failing'] == [f'{module}::test_y'] and result['ids_certain']
     assert (result['passed'], result['failed'], result['skipped']) == (20, 1, 2)
@@ -1373,6 +1373,30 @@ def test_placement_explicit_override_is_kept_only_when_it_matches(tmp_path, plac
                                                     key=record['all']['key'], matches=True)
     assert gate.apply_placement_inputs({'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': good}, record)[
         'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == good
+    # Another file beside the set's own is not that set, whatever INPUTS.json two folders up says (review #462).
+    other = store / ('b' * 40) / 'other/PROGRAMS.json'
+    other.parent.mkdir()
+    other.write_text('{}')
+    for wrong in (other, store / ('b' * 40) / 'share/OTHER.json'):
+        record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home), 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(wrong)},
+                                              _placement_args(full=False))
+        assert error and 'explicit CUTEAFD_DEPLOYMENT_TEST_PROGRAMS' in error, 'a file outside the set was accepted'
+    # Given through a link: the real path is checked and used, so a link changed later changes nothing.
+    link = tmp_path / 'link.json'
+    link.symlink_to(good)
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home), 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(link)},
+                                          _placement_args(full=False))
+    link.unlink()
+    link.symlink_to(stale)
+    assert error is None and gate.apply_placement_inputs({'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(link)}, record)[
+        'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == good
+    # A set found through `current` is named by its own real path (placement_publications.resolve does this).
+    for kind in ('placement-inputs', 'v4-placement-inputs'):
+        (store.parent / kind / 'current').unlink()
+        (store.parent / kind / 'current').symlink_to('b' * 40)
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args())
+    assert error is None and record['all']['how'] == 'current' and record['all']['path'] == good
+    assert record['v4']['path'] == str(store.parent / 'v4-placement-inputs' / ('b' * 40))
 
 
 def test_placement_uses_only_the_gates_build_folder_and_never_an_unmatched_current(tmp_path, placement_lib):

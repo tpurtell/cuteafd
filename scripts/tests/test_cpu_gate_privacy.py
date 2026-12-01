@@ -1378,7 +1378,14 @@ def test_a_checked_peerswarm_is_the_program_that_runs_or_the_gate_stops(tmp_path
         with pytest.raises(SystemExit, match='unusable-tool: PEERSWARM_BIN') as stopped:
             use()
         assert str(tmp_path) not in str(stopped.value)
-    monkeypatch.setenv('PEERSWARM_BIN', '')  # an empty value keeps its meaning: not set
+    # An empty value is refused too (review #462): it would quietly run the normal program.
+    with pytest.raises(privacy.BadSetting) as refused:
+        privacy.select({**env, 'PEERSWARM_BIN': ''}, privacy.GATE)
+    assert refused.value.args == ('PEERSWARM_BIN',)
+    monkeypatch.setenv('PEERSWARM_BIN', '')
+    with pytest.raises(SystemExit, match='unusable-tool: PEERSWARM_BIN'):
+        gate.HWLOCK.peerswarm_bin()
+    monkeypatch.delenv('PEERSWARM_BIN')
     assert gate.HWLOCK.peerswarm_bin() == str(tmp_path / 'checkout/peerswarm/target/release/peerswarm')
 
 
@@ -1497,7 +1504,7 @@ import pytest
 @pytest.mark.parametrize('value', VALUES, ids=IDS)
 def test_case(value): assert value != FAILS
 '''
-PREFIX_TRUSTED = (("    ids, cases = privacy.match_cases(lines, [*sorted(names.files), *collected])\n",
+PREFIX_TRUSTED = (("    ids, cases = privacy.match_cases(lines, [*unreadable, *collected])\n",
                    "    ids, cases = {line: line.split(' - ', 1)[0] for line in lines}, {name: 1 for name in collected}\n"),)
 
 
@@ -1538,9 +1545,11 @@ def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, m
     listed = [f'{module}::t[foo]', f'{module}::t[foo] - old]', f'{module}::t[bar] - x]', f'{module}::u']
     (tmp_path / 'logs').mkdir()
 
+    ending = ['4 tests collected in 0.01s']
+
     def run_logged(cmd, path, env, cwd, timeout):
         assert '--collect-only' in cmd and cmd[-1] == module
-        Path(path).write_text('\n'.join(listed) + '\n')
+        Path(path).write_text('\n'.join([*listed, *ending]) + '\n')
         return 0, 1.
     monkeypatch.setattr(gate, 'run_logged', run_logged)
     args = SimpleNamespace(scripts_timeout=9)
@@ -1548,8 +1557,17 @@ def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, m
     def ids(*lines):
         return gate.pytest_ids(ROOT, tmp_path, args, {}, sys.executable, list(lines))
     cases = dict(zip(listed, (1, 2, 3, 1)))
-    assert ids(f'{module}::t[bar] - x] - assert 0', f'{module}::u', f'{module} - ImportError') == (
-        sorted([listed[2], listed[3], module]), cases, True)
+    assert ids(f'{module}::t[bar] - x] - assert 0', f'{module}::u') == (sorted([listed[2], listed[3]]), cases, True)
+    # A file fails without a test only when this collection itself could not read it (review #462).
+    assert ids(f'{module} - ImportError')[2] is False, 'a file that collects was taken as a collection error'
+    # A collection that stopped, was cut, or disagrees with its own last line is not used at all.
+    for ending[:] in ([], ['3 tests collected in 0.01s'], ['4 tests collected, 1 error in 0.01s'],
+                      ['no tests collected in 0.01s'], ['4 tests collected (1 deselected) in 0.01s']):
+        assert ids(f'{module}::u') == ([f'{module}::u'], {}, False), f'an incomplete collection was used: {ending}'
+    listed[:], ending[:] = [], [f'ERROR {module}', 'no tests collected, 1 error in 0.01s']
+    assert ids(f'{module} - ImportError') == ([module], {}, True)
+    listed[:], ending[:] = [f'{module}::t[foo]', f'{module}::t[foo] - old]', f'{module}::t[bar] - x]', f'{module}::u'], \
+        ['4 tests collected in 0.01s']
     # Fits two listed tests: kept whole and uncertain, never cut to the shorter id.
     line = f'{module}::t[foo] - old]'
     assert ids(line) == ([line], cases, False)
@@ -1622,11 +1640,16 @@ def test_a_process_started_by_a_rust_test_inherits_no_live_root(tmp_path):
     sandbox = Sandbox(tmp_path, rust=True)
     shutil.copy2(ROOT / PROCESS_HELPERS, sandbox.repo / 'rust/probe/src/process.rs')
     _write(sandbox.repo / 'rust/probe/src/lib.rs', 'pub mod process;\n')
-    sandbox.run('--cargo', 'live_root', extra={})
+    sandbox.run('--cargo', 'live_root', '--keep', extra={})
     reached = [name for name in LIVE_ROOT_SETTINGS
                if found_in(sandbox.raw, (f'inherited {name}', f'the outside folder of {name} changed'))]
     assert not reached, f'a started process was given: {reached}'
     assert not found_in(sandbox.raw, ('is not the private folder', 'is not 0700', 'so this proves nothing'))
+    # The probe keeps answers only, in 0600 files in a 0700 folder that is gone when its test ends (review #462).
+    assert not found_in(sandbox.raw, ('is not 0600', 'holds more than fixed answers', 'a new private folder',
+                                      'the probe folder is open to others'))
+    assert (sandbox.builds / 't/head/tmp').is_dir() and not list((sandbox.builds / 't/head/tmp').glob('live-root-probe-*')), \
+        'the probe left its folder behind'
     suite = sandbox.record['suites'][0]
     assert (sandbox.code, suite['passed'], suite['failed'], suite['ignored']) == (0, 1, 0, 1)
 
@@ -1648,3 +1671,18 @@ def test_rust_tests_start_launchers_only_through_the_helpers():
         starts = source.count("sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))")
         private = source.count('launcher_command(interpreter, &private)') + source.count('launcher_process(&python, private.path())')
         assert starts == private and starts, f'{name}: {starts} launcher starts, {private} with a private HOME and TMPDIR'
+
+
+def test_only_the_last_pytest_summary_counts(tmp_path, monkeypatch):
+    """A known summary printed earlier never stands in for an unknown last one (review #462)."""
+    (tmp_path / 'logs').mkdir()
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/python'))
+    monkeypatch.setattr(gate, 'script_tools', lambda path: Path('/checked/peerswarm'))
+
+    def result(text):
+        monkeypatch.setattr(gate, 'run_logged', lambda cmd, path, *a: (Path(path).write_text(text), (0, 1.))[1])
+        return gate.scripts(ROOT, tmp_path, SimpleNamespace(scripts_timeout=9), {'PATH': os.environ['PATH']})
+    hidden = result('9 passed in 1.00s\n5 passed, 1 rerun in 9.00s\n')
+    assert (hidden['status'], hidden['passed']) == ('failed', 0) and hidden['error'].startswith('unknown-pytest-summary')
+    shown = result('5 passed, 1 rerun in 1.00s\n9 passed in 9.00s\n')  # a test printed the first line
+    assert (shown['status'], shown['passed'], shown['summary']) == ('pass', 9, '9 passed')

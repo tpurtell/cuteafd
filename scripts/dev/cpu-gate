@@ -120,7 +120,8 @@ and uses only letters, digits and `. _ + - /`.
                                     gate warns and uses plain compilers
   CUTEAFD_KACHE                     1, or an executable's plain path or name
   PEERSWARM_BIN                     an executable file's plain path, never a bare
-                                    name; it is the program that runs, and the
+                                    name, and never empty (unset it instead); it
+                                    is the program that runs, and the
                                     gate stops if it cannot be used
   RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER,
   CMAKE_{C,CXX,CUDA}_COMPILER_LAUNCHER
@@ -309,6 +310,9 @@ PYTEST_COUNT = re.compile(r'(\d{1,6}) (' + PYTEST_WORDS + r')(?=, |\Z)')
 # A line shaped like pytest's last one, whatever its words: an unknown summary, not a missing one.
 PYTEST_SUMMARY_SHAPE = re.compile(
     r'^=*\s*(?:\d{1,6} |no tests )[^\n]{0,400} in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
+# What `pytest --collect-only -q` ends with: (tests listed, errors).
+PYTEST_COLLECTED = re.compile(
+    r'^=*\s*(?:(\d{1,6}) tests? collected|no tests collected)(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s\s*=*$', re.M)
 PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S.*)$', re.M)
 # Release benches with a bound: (crate, label, test target, test-name filter, environment).
 BENCHES = (('cuteafd-core', 'draft_history_bench', 'all', 'draft_history_host_cost_per_round',
@@ -973,7 +977,7 @@ def peerswarm_program():
     peerswarm_resource.peerswarm_bin() goes on to the checkout's own build when it cannot
     use the setting. The gate never does: it stops instead."""
     custom = os.environ.get('PEERSWARM_BIN')
-    if not custom:
+    if custom is None:
         return _FIND_PEERSWARM()
     if not (privacy.plain_path(custom) and os.path.isfile(custom) and os.access(custom, os.X_OK)):
         raise SystemExit('cpu-gate: unusable-tool: PEERSWARM_BIN is not an executable file (value withheld); '
@@ -1072,18 +1076,21 @@ def placement_inputs(source, env, args):
         store = builds / publications.STORES[kind]
         given = env.get(variable)
         if given:
-            root = Path(given)
-            root = root.parent.parent if kind == 'all' else root
-            recorded = publications.recorded_fingerprint(root)
+            # The real path, used from here on: a link changed later cannot point the tests
+            # elsewhere. The all-family file must be the set's own share/PROGRAMS.json.
+            real = Path(given).resolve()
+            root = real.parent.parent if kind == 'all' else real
+            member = kind != 'all' or (real.name, real.parent.name) == ('PROGRAMS.json', 'share')
+            recorded = publications.recorded_fingerprint(root) if member else None
             matches = recorded is not None and publications.inputs_key(recorded) == key
-            entry = dict(path=given, how=f'explicit {variable}', key=key, matches=matches)
+            entry = dict(path=str(real), how=f'explicit {variable}', key=key, matches=matches)
             if not matches:
                 errors.append(f'explicit {variable} (value withheld) does not record this checkout\'s inputs key '
                               f'{key[:16]} (differs: {differences(kind, recorded)})')
         else:
             path, how = publications.resolve(store, fingerprints[kind])
             entry = dict(key=key, how=how, path=None)
-            if path is not None:
+            if path is not None:  # publications.resolve() returns the set's real folder, also for `current`
                 entry['path'] = str(path / 'share/PROGRAMS.json') if kind == 'all' else str(path)
                 entry['engine_commit'] = (publications.recorded_fingerprint(path) or {}).get('engine_commit')
             elif required[kind]:
@@ -1410,21 +1417,29 @@ def pytest_ids(source, root, args, env, python, lines):
     A line is `<id>` or `<id> - <message>`, and an id can hold ` - ` itself, so the text
     never says where the id ends: `t[a] - b]` could be the test `t[a]`. pytest therefore
     lists the tests of every file a line names (same safe environment, private log), and a
-    line counts only when it fits exactly one listed id, or one tracked file (a collection
-    error has no test). Its place in that order is its case number. Any other line stays
+    line counts only when it fits exactly one listed id, or one file that this collection
+    itself could not read (a collection error has no test). The list counts only when it
+    is complete. Its place in that order is its case number. Any other line stays
     whole and makes the ids uncertain, which fails --base: never a known failure."""
     names = privacy.SourceNames([source], env=child_env())
     names.load()
-    modules = sorted({line.split('::', 1)[0] for line in lines if '::' in line} & set(names.files))
-    collected = []
+    modules = sorted({line.split('::', 1)[0].split(' - ', 1)[0] for line in lines} & set(names.files))
+    collected, unreadable = [], []
     if modules:
         path = private_logs(root) / 'pytest-collect.log'
         run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
                     '-p', 'no:randomly', '--basetemp', str(root / 'tmp/pytest-collect'), *modules],
                    path, env, source, args.scripts_timeout)
-        collected = [line for line in path.read_text(errors='replace').splitlines()
-                     if line.split('::', 1)[0] in modules and '::' in line]
-    ids, cases = privacy.match_cases(lines, [*sorted(names.files), *collected])
+        text = path.read_text(errors='replace')
+        collected = [line for line in text.splitlines() if line.split('::', 1)[0] in modules and '::' in line]
+        # Files that pytest itself says it could not collect: only these can fail without a test.
+        unreadable = sorted({line[6:] for line in text.splitlines() if line.startswith('ERROR ')} & set(modules))
+        # The list is used only when pytest's own last line agrees with it: as many tests as
+        # it listed and as many errors as it named. A stopped, cut or failed collection is not.
+        ended = PYTEST_COLLECTED.findall(text)[-1:]
+        if ended != [(str(len(collected)) if collected else '', str(len(unreadable)) if unreadable else '')]:
+            collected, unreadable = [], []
+    ids, cases = privacy.match_cases(lines, [*unreadable, *collected])
     cases = {identifier: cases[identifier] for identifier in collected}
     certain = len(ids) == len(set(lines))
     return sorted({ids.get(line, line) for line in lines}), cases, certain
@@ -1457,7 +1472,10 @@ def scripts(source, root, args, env):
            '-p', 'no:randomly', getattr(args, 'pytest_target', 'scripts/tests')]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     text = test_log.read_text(errors='replace')
-    summary = PYTEST_SUMMARY.findall(text)
+    # Only the last line shaped like a summary counts. A known one printed earlier (by a
+    # test) never stands in for a last one that the gate does not know.
+    shaped = PYTEST_SUMMARY_SHAPE.findall(text)
+    summary = PYTEST_SUMMARY.findall(shaped[-1]) if shaped else []
     counts = {key: int(value) for value, key in PYTEST_COUNT.findall(summary[-1] if summary else '')}
     # Recorded apart, never added to the test counts. pytest 9.1.1 itself counts a failed
     # subtest as `failed`, with the test that holds it, and a skipped one as `skipped`.
@@ -1470,7 +1488,7 @@ def scripts(source, root, args, env):
                   **({'subtests': subtests} if subtests else {}))
     if code == 124:
         result.update(status='failed', error=f'timed out after {args.scripts_timeout} s')
-    elif not summary and PYTEST_SUMMARY_SHAPE.search(text):
+    elif not summary and shaped:
         result.update(status='failed', error='unknown-pytest-summary: the summary has words the gate does not know '
                                              '(text withheld; see the private log)')
     elif not summary or result['passed'] == 0:

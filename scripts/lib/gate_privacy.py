@@ -85,7 +85,8 @@ _TICKETS = _matches(r'[0-9]{1,18}(?::[0-9]{1,18})*')
 _NUMBER = _matches(r'[0-9]{1,18}')
 
 # name: (receiver, check, why it is needed). Present but invalid stops the gate: dropping
-# a mistyped path could test other inputs and pass. An empty value is kept as it is.
+# a mistyped path could test other inputs and pass. An empty value is kept as it is
+# (PEERSWARM_BIN alone is refused when empty).
 # Script tests get none of these; PATH, HOME, USER and LOGNAME are built by base().
 SETTINGS = {
     'PEERSWARM_ROOT': (GATE, _directory, 'cache-root lookup and the lock client'),
@@ -185,6 +186,8 @@ def select(environ, *receivers):
         if check is _executable and value.endswith('/compiler-cache.sh'):
             continue
         valid = not value or (check(value, chosen['PATH']) if check is _executable else check(value))
+        if name == 'PEERSWARM_BIN' and not value:
+            valid = False  # empty would quietly run the normal program instead of the one meant
         if name == 'CUTEAFD_KACHE' and value == '1':
             valid = True  # compiler-cache.sh's own meaning: find kache on PATH
         if not valid:
