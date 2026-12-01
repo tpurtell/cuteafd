@@ -745,6 +745,23 @@ def test_unclear_or_refused_create_is_sent_once_and_lands(
     assert 'PRIVATE' not in out.out + out.err
 
 
+@pytest.mark.parametrize('exit_code', [0, 1])
+@pytest.mark.parametrize('prefix', [
+    '', 'not a status line\n', '\n\n', 'X-Test: a\r\n\r\n', 'HTTP/2.0 abc\r\n\r\n', 'HTTP/2.0 2011 Created\r\n\r\n',
+    'X-First: 1\r\nHTTP/2.0 201 Created\r\n\r\n', 'HTTP/2.0 201 Created\n',
+])
+def test_reply_without_a_clear_status_or_body_never_makes_a_record(
+        world, tmp_path, monkeypatch, capsys, prefix, exit_code):
+    """Most prefixes leave a valid reply after a blank line. The rest can't make a record at all."""
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, prefix + json.dumps(reply(world)), status='', exit_code=exit_code)
+    landed(world, run_branch(world))
+    out = capsys.readouterr()
+    assert record_paths(out.out) == [], 'BAD REPLY MADE A RECORD'
+    assert len(sent(tmp_path)) == 1, 'THE CREATE REQUEST WAS SENT MORE THAN ONCE'
+    assert not list(tmp_path.glob('land-pr-record-*')) and 'PRIVATE' not in out.out + out.err
+
+
 def test_create_timeout_is_sent_once_and_lands(world, tmp_path, monkeypatch, capsys):
     assert land.CREATE_TIMEOUT == 30
     monkeypatch.setattr(land, 'CREATE_TIMEOUT', 2)
@@ -825,5 +842,6 @@ def test_unconfirmed_push_gets_no_record(world, tmp_path, monkeypatch, capsys):
 
     rc = land.run(branch_args(world), world.hosts,
                   fingerprints=lambda head: {'all': FINGERPRINT, 'v4': FINGERPRINT}, push_dev=unclear)
-    assert rc == 1 and record_paths(capsys.readouterr().out) == []
+    assert rc == 1
+    assert record_paths(capsys.readouterr().out) == [], 'RECORD BEFORE DEV WAS CONFIRMED'
     assert not list(tmp_path.glob('land-pr-record-*'))
