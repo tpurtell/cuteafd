@@ -11,7 +11,7 @@ placement through the family resolver: ContextSplit (`context`) on the 12
 MLA/DSA layers (parity-owned KV/index pages with no DSA KV replication, ~2.0×
 KV pool capacity) and head-split on the 30 SWA-512 layers. Explicit
 `ATTENTION_PLACEMENT=heads` opts into replicated-KV head-split across all
-layers; single-GPU layouts keep whole layers.
+layers for BF16/FP8 KV; single-GPU layouts keep whole layers.
 
 | Layout | Starting config |
 |---|---|

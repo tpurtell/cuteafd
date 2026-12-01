@@ -8,14 +8,15 @@ Rust definitions are in
 
 Exporting a program does not enable its format. Launches can select:
 
-- **MLA:** Kimi K3 / K3.1 (all four RoPE records, on the setups it allows) and
-  GLM Flash (`i8` and `i4` NoPE records).
+- **MLA:** Kimi K3 / K3.1, Hy4 and Hy4-flash (all four RoPE records, on the
+  setups they allow) and GLM Flash (`i8` and `i4` NoPE records).
 - **GQA:** Step-5, Muse, Qwen4, dense Qwen, Inkling, Inkling Mini and MiniMax
   (`i8`, `i8:i4`, `i4`), and MiMo (`i8:i4`, `i4`).
-- **SWA `i8`:** Step-5, Muse, Inkling and Inkling Mini.
+- **SWA `i8`:** Step-5, Muse, Inkling and Inkling Mini, and Hy4-flash with
+  integer MLA (its ring is an MLA record).
 - **Drafter `i8`:** MiMo, Muse and Kimi MLA DFlash2.
 
-GLM 5.3, Mistral Large 4, Hy4 and Hy4-flash refuse these records, though their
+GLM 5.3 and Mistral Large 4 refuse these records, though their
 integer MLA programs are exported. MiMo's full-attention and SWA `i8` is a
 different record (symmetric `s8`, FP32 scale per 32 dims). See
 [KV cache keys](../options.md#family-support-option-values).

@@ -49,7 +49,7 @@ executable in the release card set.
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) selects `context`
 (ContextSplit: parity-owned DSA KV and IndexCache pages across both GPUs with no
 KV replication). Explicit `ATTENTION_PLACEMENT=heads` opts into replicated-KV
-head-split; single-GPU layouts keep whole layers, and `layers` is refused.
+head-split for BF16/FP8 KV; single-GPU layouts keep whole layers, and `layers` is refused.
 
 | Layout | Starting config | Planned pool / onboarding (DFly2 + ViT on `spark:0`) |
 | --- | --- | --- |
