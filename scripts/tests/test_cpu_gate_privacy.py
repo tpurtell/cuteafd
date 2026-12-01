@@ -58,7 +58,7 @@ OWN = 'OWN_MADE_' + str(122)  # a value the unsafe probe makes itself
 
 # What removing both layers of environment cleaning looks like.
 UNPROTECTED = (('    restart_clean()\n    try:', '    try:'),
-               ('    return privacy.select(os.environ, REPO, *receivers)', '    return dict(os.environ)'))
+               ('    return privacy.select(os.environ, *receivers)', '    return dict(os.environ)'))
 
 PROBE = '''
 import os, subprocess, sys
@@ -441,7 +441,7 @@ def test_a_listed_but_invalid_setting_stops_the_gate(tmp_path, name):
     (tmp_path / 'home').mkdir()
     env = {'PATH': os.environ['PATH'], 'HOME': str(tmp_path / 'home'), name: BAD_VALUES[name]}
     with pytest.raises(privacy.BadSetting) as refused:
-        privacy.select(env, ROOT, *privacy.RECEIVERS)
+        privacy.select(env, *privacy.RECEIVERS)
     assert refused.value.args == (name,), 'the refusal must hold the name only'
 
 
@@ -456,6 +456,16 @@ def test_a_mistyped_placement_path_never_tests_the_published_set(tmp_path, name)
     assert not sandbox.builds.exists(), 'the gate started work'
 
 
+def test_help_says_what_every_caller_setting_accepts():
+    text = gate.__doc__.split('What each listed setting accepts.', 1)[1]
+    text = text.replace('CMAKE_{C,CXX,CUDA}_COMPILER_LAUNCHER', ' '.join(
+        f'CMAKE_{language}_COMPILER_LAUNCHER' for language in ('C', 'CXX', 'CUDA')))
+    words = set(privacy.SourceNames.WORD.findall(text))
+    caller = {name for name, rule in privacy.SETTINGS.items() if rule[0] != privacy.LOCK}
+    missing = {'PATH', 'HOME', 'PEERSWARM_STATE_DIR', 'CARGO_BUILD_JOBS', *caller} - words
+    assert not missing, f'the help does not cover: {sorted(missing)}'
+
+
 def test_listed_settings_reach_only_their_receivers(tmp_path):
     home, tool = tmp_path / 'home', tmp_path / 'tool'
     home.mkdir()
@@ -466,37 +476,22 @@ def test_listed_settings_reach_only_their_receivers(tmp_path):
            'CUTEAFD_KACHE': 'tool', 'CUTEAFD_KACHE_REMOTE': '/nonexistent/remote', 'HF_HOME': str(home),
            'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(tmp_path / 'PROGRAMS.json'),
            'RUSTC_WRAPPER': '/gone/scripts/build/compiler-cache.sh', 'CUTEAFD_KACHE_MAX_SIZE': '200GiB'}
-    plain = privacy.select(env, ROOT)
+    plain = privacy.select(env)
     assert set(plain) == {'PATH', 'HOME', 'USER', 'LOGNAME', *privacy.CHILD_DEFAULTS}
     assert plain['PATH'] == str(tmp_path) and plain['HOME'] == str(home)
-    cargo = privacy.select(env, ROOT, privacy.BUILD, privacy.RUST)
+    cargo = privacy.select(env, privacy.BUILD, privacy.RUST)
     # An unavailable remote is left for compiler-cache.sh, which warns and goes on. Another
     # build's managed wrapper is dropped, so it cannot turn kache off.
     assert set(cargo) - set(plain) == {'CUTEAFD_KACHE', 'CUTEAFD_KACHE_REMOTE', 'CUTEAFD_KACHE_MAX_SIZE', 'HF_HOME',
                                        'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'}
-    assert set(privacy.select(env, ROOT, privacy.LOCK)) - set(plain) == set(LEASE)
+    assert set(privacy.select(env, privacy.LOCK)) - set(plain) == set(LEASE)
     # An empty value keeps its meaning (build-cache-plan.py sets these two).
     empty = {'PATH': str(tmp_path), 'HOME': str(home), 'CUTEAFD_KACHE': '', 'CUTEAFD_KACHE_REMOTE': ''}
-    chosen = privacy.select(empty, ROOT, privacy.BUILD)
+    chosen = privacy.select(empty, privacy.BUILD)
     assert chosen['CUTEAFD_KACHE'] == chosen['CUTEAFD_KACHE_REMOTE'] == ''
     # The restart compares its settings with the same choice, so choosing again changes nothing.
-    everything = privacy.select(env, ROOT, *privacy.RECEIVERS)
-    assert privacy.select(everything, ROOT, *privacy.RECEIVERS) == everything
-
-
-def test_path_never_holds_the_main_checkouts_venv(tmp_path):
-    main, worktree = tmp_path / 'main', tmp_path / 'worktree'
-    for path in (main / '.venv/bin', main / '.git/worktrees/w', worktree, tmp_path / 'ok'):
-        path.mkdir(parents=True)
-    (worktree / '.git').write_text(f'gitdir: {main}/.git/worktrees/w\n')
-    (main / '.git/worktrees/w/commondir').write_text('../..\n')
-    (tmp_path / 'link').symlink_to(main / '.venv/bin')
-    assert privacy.main_checkout(worktree) == main and privacy.main_checkout(main) == main
-    env = {'HOME': str(tmp_path), 'VIRTUAL_ENV': str(main / '.venv'), 'PYTHONPATH': str(main / '.venv'),
-           'PATH': os.pathsep.join(map(str, (main / '.venv/bin', tmp_path / 'link', tmp_path / 'ok')))}
-    for source in (worktree, main):
-        chosen = privacy.select(env, source, *privacy.RECEIVERS)
-        assert chosen['PATH'] == str(tmp_path / 'ok') and not {'VIRTUAL_ENV', 'PYTHONPATH'} & set(chosen)
+    everything = privacy.select(env, *privacy.RECEIVERS)
+    assert privacy.select(everything, *privacy.RECEIVERS) == everything
 
 
 @pytest.mark.parametrize('body, reason', [

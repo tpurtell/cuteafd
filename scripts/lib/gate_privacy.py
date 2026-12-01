@@ -140,45 +140,21 @@ NO_LOGINS = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
              'HF_HUB_DISABLE_IMPLICIT_TOKEN': '1', 'HF_TOKEN_PATH': os.devnull}
 
 
-def main_checkout(source):
-    """The main checkout that owns source's Git directory, read without running Git."""
-    source = Path(source).resolve()
-    entry = source / '.git'
-    if not entry.is_file():
-        return source
-    try:
-        text = entry.read_text(encoding='utf-8', errors='replace').strip()
-        git_dir = (source / text.removeprefix('gitdir:').strip()).resolve()
-        common = (git_dir / (git_dir / 'commondir').read_text(encoding='utf-8', errors='replace').strip()).resolve()
-    except OSError:
-        return source
-    return common.parent
-
-
-def in_main_venv(directory, source):
-    """Whether directory is, or links into, the main checkout's .venv (protected on maxq)."""
-    venv = main_checkout(source) / '.venv'
-    real = os.path.realpath(directory)
-    return any(real == root or real.startswith(root + os.sep)
-               for root in (str(venv), os.path.realpath(venv)))
-
-
-def base(environ, source):
+def base(environ):
     """What every child starts from: checked PATH and HOME, the account, fixed values."""
     account = pwd.getpwuid(os.getuid())
     home = environ.get('HOME') or account.pw_dir
     if not _directory(home):
         raise BadSetting('HOME')
     # Missing PATH folders are normal. main() stops when a required tool is not found.
-    path = [entry for entry in environ.get('PATH', '').split(os.pathsep)
-            if _directory(entry) and not in_main_venv(entry, source)]
+    path = [entry for entry in environ.get('PATH', '').split(os.pathsep) if _directory(entry)]
     return {'PATH': os.pathsep.join(path), 'HOME': home, 'USER': account.pw_name,
             'LOGNAME': account.pw_name, **CHILD_DEFAULTS}
 
 
-def select(environ, source, *receivers):
+def select(environ, *receivers):
     """base() plus the listed settings for receivers. Raises BadSetting on a bad value."""
-    chosen = base(environ, source)
+    chosen = base(environ)
     for name, (receiver, check, _) in SETTINGS.items():
         value = environ.get(name)
         if value is None or receiver not in receivers:
