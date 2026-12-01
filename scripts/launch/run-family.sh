@@ -1781,6 +1781,7 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off) now, before --restart
 # stops any service; a refusal names the kernels and stops nothing.
+kv_record_check_args=()
 release_kv_record_check() {
   local dir config rc=0
   dir="$(cuteafd_cache_root)/run-config"
@@ -1789,8 +1790,8 @@ release_kv_record_check() {
   printf '%s\n' "$@" >"$config"
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
     -v "$config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-kv-check.config \
-    >/dev/null || rc=$?
+    --checkpoint-model-id "$model" "${kv_record_check_args[@]}" --resolve-settings-only --speculator off \
+    --config /run/cuteafd-kv-check.config >/dev/null || rc=$?
   rm -f "$config"
   ((rc == 0)) || release_die "$*: refused by the plan above; nothing was stopped"
 }
@@ -2243,6 +2244,8 @@ fi
 # A non-default GLM-family record is checked by the launch plan's own Rust resolver now.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
   [[ "$glm_mla_kv" != fp8 || ( "$checkpoint_family" == mistral_large4 && "$draft_kv_cache" != fp8 ) ]]; then
+  # GLM 5.3's record writer depends on the core view, so the check needs the launch's own.
+  [[ "$family" != glm5 ]] || kv_record_check_args=("${core_view_args[@]}")
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv" "DRAFT_KV_CACHE=$draft_kv_cache"
   else

@@ -134,7 +134,10 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
         .unwrap_or_else(|| args.engine.attention.select(&args.engine.snapshot))?;
     args.engine.attention.validate_view(&view)?;
     let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
-    super::check_records(&args.engine, &cfg)?;
+    let record = super::check_records(&args.engine, &cfg)?;
+    if !cuteafd_loader::plan::exlr8::recognizes(&args.engine.snapshot)? {
+        super::check_view_record_writer(&cfg.clone().with_kv_cache(record), &view)?;
+    }
     super::validate_selected_attention(&view, &cfg)?;
     args.engine.attention.selected_view = Some(view);
     let max_sequences = crate::shared::memory::budget::serving_concurrency(

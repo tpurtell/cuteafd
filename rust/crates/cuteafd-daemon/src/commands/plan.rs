@@ -958,8 +958,16 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.resolve_settings_only {
         match family {
             "glm5_flash" => check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?,
-            "glm5" | "mistral_large4" => check_record_programs(family, args.kv.mla,
-                (family == "mistral_large4").then_some(args.kv.ml4_draft), &snapshot, args.workspace_manifest.as_deref())?,
+            "glm5" | "mistral_large4" => {
+                check_record_programs(family, args.kv.mla, (family == "mistral_large4").then_some(args.kv.ml4_draft),
+                    &snapshot, args.workspace_manifest.as_deref())?;
+                if family == "glm5" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+                    // The launcher's early check passes the launch's core view.
+                    let view = args.attention.select(&snapshot)?;
+                    let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
+                    cuteafd_loader::families::glm5::core::check_view_record_writer(&cfg.with_kv_cache(args.kv.mla), &view)?;
+                }
+            }
             _ => {}
         }
         let mut output = resolved_output(serde_json::json!({"family": family}), &args, settings, &cfg, replay_explicit);
