@@ -1263,25 +1263,80 @@ release_hf_home() {
   printf '%s\n' "${HF_HOME:-$HOME/.cache/huggingface}"
 }
 
+# The Python for Hub lookups when python3 lacks huggingface_hub. CUTEAFD_TEST_PYTHON or
+# CUTEAFD_GATE_VENV is used if set, and one that cannot be run is an error, never
+# replaced. Otherwise it is the gate venv, else python3 itself, so the result does not
+# depend on the checkout. Callers must stop if this fails: with CUTEAFD_TEST_PYTHON
+# empty, the helper chooses by checkout layout instead.
+release_hub_python() {
+  local python setting=""
+  if [[ -n "${CUTEAFD_TEST_PYTHON:-}" ]]; then
+    setting=CUTEAFD_TEST_PYTHON python="$CUTEAFD_TEST_PYTHON"
+  elif [[ -n "${CUTEAFD_GATE_VENV:-}" ]]; then
+    setting=CUTEAFD_GATE_VENV python="$CUTEAFD_GATE_VENV/bin/python"
+  else
+    python="$(cuteafd_cache_root)/gate-venv/bin/python"
+  fi
+  if [[ -f "$python" && -x "$python" ]]; then
+    printf '%s\n' "$python"
+  elif [[ -n "$setting" ]]; then
+    echo "cuteafd release: $setting is set, but its Python is not a file that can be run" >&2
+    return 2
+  else
+    type -P python3 || { echo "cuteafd release: python3 is missing" >&2; return 127; }
+  fi
+}
+
+# A fixed command: it takes no value from this launch, and names the Python as launches do.
+release_revision_check_hint() {
+  cat <<'TXT'
+To see it, replace MODEL_ID and run this read-only check from the checkout; do not save or share its output:
+  bash -c '. scripts/lib/release-common.sh && python="$(release_hub_python)" && CUTEAFD_TEST_PYTHON="$python" python3 scripts/lib/wip_aot_scopes.py --resolve-revision --model "$1"' check MODEL_ID
+TXT
+}
+
+# Print MODEL's revision. On failure, print one fixed reason and return the helper's
+# status; callers must not discard it. The helper's own text is never shown: it can hold
+# tokens, private addresses or settings, and launcher output is often saved. A reason is
+# named only when the last line matches exactly. Success prints no warnings.
+#
+# An explicit revision or local refs/main needs only the standard library. Asking the
+# Hub for main needs huggingface_hub: the helper uses python3's own, else
+# release_hub_python. That is always an existing file, and the helper tries
+# CUTEAFD_TEST_PYTHON first, so a clone and a linked worktree get the same result.
 release_resolve_model_revision() {
-  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper
+  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error reason status=0 hub_python
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
   if [[ -f "$helper" ]]; then
-    local -a cmd=(python3 "$helper" --resolve-revision --model "$model")
+    hub_python="$(release_hub_python)" || return
+    local -a cmd=(env "CUTEAFD_TEST_PYTHON=$hub_python" python3 "$helper" --resolve-revision --model "$model")
     [[ -z "$explicit" ]] || cmd+=(--revision "$explicit")
     [[ -z "$hf_home" ]] || cmd+=(--hf-home "$hf_home")
-    "${cmd[@]}"
-    return
+    { error="$("${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
+    ((status != 0)) || return 0
+    case "${error##*$'\n'}" in
+      "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'")
+        reason="huggingface_hub is not installed in python3 or in the Python for Hub lookups; set CUTEAFD_TEST_PYTHON to a Python that has it" ;;
+      "WIP AOT: no local refs/main for $model and HF_HUB_OFFLINE is enabled")
+        reason="there is no local refs/main and HF_HUB_OFFLINE is enabled" ;;
+      *)
+        if python3 -I -c pass >/dev/null 2>&1; then
+          reason="the lookup failed. Its output can hold private values, so it is not shown. $(release_revision_check_hint)"
+        else
+          reason="python3 cannot start"
+        fi ;;
+    esac
+    printf 'cuteafd release: cannot resolve the revision of %s (exit %s): %s\n' "$model" "$status" "$reason" >&2
+    return "$status"
   fi
   if [[ -n "$explicit" ]]; then
     printf '%s\n' "$explicit"
     return
   fi
   local root="${hf_home:-${HF_HOME:-$HOME/.cache/huggingface}}/hub/models--${model//\//--}"
-  [[ -s "$root/refs/main" ]] || return 1
-  local rev
-  rev="$(release_trim "$(<"$root/refs/main")")"
-  [[ -n "$rev" ]] || return 1
+  local rev=""
+  [[ ! -s "$root/refs/main" ]] || rev="$(release_trim "$(<"$root/refs/main")")"
+  [[ -n "$rev" ]] || { echo "cuteafd release: local refs/main is missing or empty for $model" >&2; return 1; }
   printf '%s\n' "$rev"
 }
 
@@ -1304,7 +1359,7 @@ release_config_family() {
   hf_home="$(release_hf_home)"
   hub="$hf_home/hub"
   dir="$hub/models--${model//\//--}"
-  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home" 2>/dev/null)" || revision=""
+  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
   [[ -z "${2:-}" ]] || attention="$2"
   local selected_config=config.json
   case "$attention" in
@@ -1383,7 +1438,7 @@ release_onboard() {
   local value="$1" model="$2" revision="${3:-}" hf_home hub snapshot
   hf_home="$(release_hf_home)"
   hub="$hf_home/hub/models--${model//\//--}"
-  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home" 2>/dev/null)" || revision=""
+  [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
   snapshot="$hub/snapshots/$revision/config.json"
   local -a args=(--onboard "$value")
   [[ ! -f "$snapshot" ]] || args+=("$snapshot")
@@ -1762,8 +1817,8 @@ release_resolve_local_model_revision() {
   local hf_home="$1"
   local model_root="$hf_home/hub/models--${RELEASE_MODEL_ID//\//--}"
   if [[ -z "$RELEASE_MODEL_REVISION" ]]; then
-    RELEASE_MODEL_REVISION="$(release_resolve_model_revision "$RELEASE_MODEL_ID" "" "$hf_home" 2>/dev/null)" ||
-      release_die "MODEL_REVISION is empty and $RELEASE_MODEL_ID has no local refs/main"
+    RELEASE_MODEL_REVISION="$(release_resolve_model_revision "$RELEASE_MODEL_ID" "" "$hf_home")" ||
+      release_die "MODEL_REVISION is empty and the revision of $RELEASE_MODEL_ID could not be resolved (error above); fix that, or set MODEL_REVISION"
   fi
   [[ "$RELEASE_MODEL_REVISION" =~ ^[0-9a-f]{40,64}$ ]] ||
     release_die "resolved model revision is not 40..64 lowercase hex: $RELEASE_MODEL_REVISION"
