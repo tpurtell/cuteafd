@@ -993,11 +993,15 @@ def _stop_in_session(pid: int, session: int) -> None:
         os.close(handle)
 
 
-# The settings a test launcher may take from the test run, apart from any that look private.
-LAUNCH_SETTINGS = {"HOME", "HF_HOME", "HF_HUB_OFFLINE", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH",
-                   "PEERSWARM_STATE_DIR", "SHELL", "TERM", "TMPDIR", "TZ", "USER", "XDG_CACHE_HOME"}
-LAUNCH_PREFIXES = ("CUTEAFD_", "RELEASE_PROFILE_")
-PRIVATE_NAME = re.compile("KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE)
+# The only settings that a launch takes from the test run. conftest.py sets them, so that launches don't
+# depend on the host. The launch code only reads them: it checks whether the three folders exist so it can
+# mount them read-only, and reads the rest. The test or _launch_environment sets everything else.
+LAUNCH_INPUT_FOLDERS = {"CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"}
+LAUNCH_SETTINGS = LAUNCH_INPUT_FOLDERS | {"CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_TEST_HOST"}
+# Settings that can choose a launch's folders. A test may set one only to a path inside its own folder.
+FOLDER_SETTING = re.compile(r"HOME|HF_HOME|TMPDIR|PROFILE_DIR|(?:XDG|WIP|PEERSWARM)_\w+"
+                            r"|(?:CUTEAFD|RELEASE)_\w*(?:ROOT|DIR|HOME|CACHE|BUILD|STATE|STAG|LAYOUT|VENV)\w*")
+LAUNCH_CACHE = "Developer/cuteafd/peerswarm.state/caches"
 
 
 class _LaunchEnvironment(dict):
@@ -1008,11 +1012,30 @@ class _LaunchEnvironment(dict):
         return f"<{len(self)} settings, not shown>"
 
 
-def _launch_environment(settings: dict[str, str]) -> _LaunchEnvironment:
-    """`settings`, plus the few that a launcher needs from this process. It never takes a private one."""
-    return _LaunchEnvironment({name: value for name, value in os.environ.items()
-                               if (name in LAUNCH_SETTINGS or name.startswith(LAUNCH_PREFIXES))
-                               and not PRIVATE_NAME.search(name)} | settings)
+def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
+    """A launch deletes and replaces files in some of its folders. After following links, each one must be
+    inside `folder`, the test's own folder. Otherwise, this raises an error before the launch starts."""
+    places = {name: value for name, value in env.items()
+              if FOLDER_SETTING.fullmatch(name) and name not in LAUNCH_INPUT_FOLDERS and value}
+    if env.get("CUTEAFD_NAMESPACE_ROOT"):
+        places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
+    cache = env.get("CUTEAFD_CACHE_ROOT") or os.path.join(env["HOME"], LAUNCH_CACHE)
+    for name in ("builds", "run-config", "wip-run", "wip-slots"):
+        places[f"the cache's {name}"] = os.path.join(cache, name)
+    for name, value in places.items():
+        if not os.path.isabs(value) or not Path(value).resolve().is_relative_to(folder.resolve()):
+            raise ValueError(f"{name} isn't inside the test's own folder")
+
+
+def _launch_environment(folder: Path, settings: dict[str, str]) -> _LaunchEnvironment:
+    """The settings for a launch in `folder`, the test's own folder: `settings`, LAUNCH_SETTINGS from this
+    process, and its own HOME and temporary folder."""
+    temporary = folder / "launch-tmp"
+    temporary.mkdir(parents=True, exist_ok=True)
+    env = _LaunchEnvironment({name: os.environ[name] for name in LAUNCH_SETTINGS if name in os.environ}
+                             | {"LANG": "C.UTF-8"} | settings | {"HOME": str(folder / "home"), "TMPDIR": str(temporary)})
+    _check_launch_folders(env, folder)
+    return env
 
 
 class _LaunchCleanupError(RuntimeError):
@@ -1442,14 +1465,80 @@ def test_a_launcher_failure_does_not_show_its_settings(tmp_path: Path, monkeypat
         assert caught.value.code == 1
 
 
-def test_a_launcher_takes_only_the_settings_it_needs(monkeypatch) -> None:
-    for name in ("MADE_UP_API_KEY", "MADE_UP_SETTING", "CUTEAFD_MADE_UP_TOKEN", "AWS_SECRET_ACCESS_KEY"):
+# Settings that a real run may have. None of them may reach a launch from the test run.
+OUTSIDE_SETTINGS = (
+    "CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_GATE_VENV", "CUTEAFD_KACHE_CACHE_DIR", "CUTEAFD_LOCK_DIR",
+    "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_PROFILE_DIR", "CUTEAFD_REMOTE_CACHE_ROOT",
+    "CUTEAFD_SITE_HUB", "CUTEAFD_SOURCE_ROOT", "CUTEAFD_TEST_BUILD_ROOT", "HF_HOME", "HOME", "PEERSWARM_CACHES",
+    "PEERSWARM_MADE_UP_DIR", "PEERSWARM_ROOT", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "RELEASE_PROFILE_NSYS_ROOT",
+    "TMPDIR", "WIP_LAYOUT_SLOT", "WIP_ROOT", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+
+
+def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch) -> None:
+    unwanted = (*OUTSIDE_SETTINGS, "MADE_UP_API_KEY", "MADE_UP_SETTING", "CUTEAFD_MADE_UP_SETTING",
+                "CUTEAFD_MADE_UP_TOKEN", "RELEASE_PROFILE_MADE_UP", "AWS_SECRET_ACCESS_KEY")
+    for name in unwanted:
         monkeypatch.setenv(name, _made_up_key())
-    monkeypatch.setenv("CUTEAFD_MADE_UP_SETTING", "kept")
-    env = _launch_environment({"STUB_MADE_UP": "added"})
-    assert (env["PATH"], env["CUTEAFD_MADE_UP_SETTING"], env["STUB_MADE_UP"]) == (os.environ["PATH"], "kept", "added")
+    env = _launch_environment(tmp_path, {"PATH": "/usr/bin:/bin", "HF_HOME": str(tmp_path / "hf"), "STUB_MADE_UP": "added"})
+    assert env["STUB_MADE_UP"] == "added"
     assert sorted(name for name, value in env.items() if value == _made_up_key()) == []
-    assert all(name in LAUNCH_SETTINGS or name.startswith(("STUB_", *LAUNCH_PREFIXES)) for name in env)
+    assert sorted(set(env) - LAUNCH_SETTINGS) == ["HF_HOME", "HOME", "LANG", "PATH", "STUB_MADE_UP", "TMPDIR"]
+
+
+def _files(folder: Path) -> dict[str, tuple]:
+    """Every file in `folder`, with its contents and when it last changed."""
+    return {str(path.relative_to(folder)): (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def test_a_wip_launch_replaces_files_only_in_its_own_folder(tmp_path: Path, monkeypatch) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    layout = "wip-run/folder-test/serve-default"
+    own, other = launch / "home" / LAUNCH_CACHE / layout, outside / layout
+    # A WIP launch deletes both of these in the cache folder it uses. Even a wrong one is in this test's folder.
+    for old in (own, own.with_name("serve-default.tmp"), other, other.with_name("serve-default.tmp")):
+        assert old.resolve().is_relative_to(tmp_path.resolve()), "refusing to launch: this could delete outside the test"
+        old.mkdir(parents=True)
+        (old / "old-file").write_text(f"a made-up file in {'its own' if launch in old.parents else 'an outside'} folder")
+    before = _files(outside)
+    for name in OUTSIDE_SETTINGS:
+        monkeypatch.setenv(name, str(outside))
+    result = _family_launch_result(launch, SPLIT_CONFIGS["qwen4"], "test/model",
+                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\n", extra_args=("--wip", "folder-test"))
+    assert _files(outside) == before, "the launch used the outside folder"
+    assert result.returncode == 0, result.stderr
+    assert not (own / "old-file").exists() and not own.with_name("serve-default.tmp").exists(), "it kept its old layout"
+    assert (own / "lib/libcuteafd_native.so").is_file(), "it didn't write its new layout"
+
+
+@pytest.mark.parametrize("name", ["CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT",
+                                  "CUTEAFD_REMOTE_CACHE_ROOT", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "WIP_ROOT",
+                                  "XDG_CACHE_HOME", "the namespace's hf-home", "the cache's wip-run"])
+@pytest.mark.parametrize("kind", ["outside", "link", "relative"])
+def test_a_launch_never_starts_with_a_folder_outside_its_test(tmp_path: Path, monkeypatch, name: str, kind: str) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    launch.mkdir()
+    outside.mkdir()
+    (launch / "link").symlink_to(outside)
+    value = {"outside": str(outside), "link": str(launch / "link/folder"), "relative": "folder"}[kind]
+    if name.startswith("the "):
+        # These follow a link inside a folder that's otherwise private.
+        parent, child = {"the namespace's hf-home": (launch / "namespace", "hf-home"),
+                         "the cache's wip-run": (launch / "cache", "wip-run")}[name]
+        parent.mkdir()
+        (parent / child).symlink_to(outside if kind == "outside" else launch / "link/folder" if kind == "link" else "../link")
+        extra = {"the namespace's hf-home": "CUTEAFD_NAMESPACE_ROOT", "the cache's wip-run": "CUTEAFD_CACHE_ROOT"}[name]
+        extra_env = {extra: str(parent)}
+    else:
+        extra_env = {name: value}
+
+    def start(*arguments, **options):
+        raise AssertionError("the launch started")
+
+    monkeypatch.setitem(globals(), "_run_launcher", start)
+    with pytest.raises(ValueError, match=f"^{re.escape(name)} isn't inside the test's own folder$"):
+        _family_launch_result(launch, {"model_type": "deepseek_v4"}, "test/model",
+                              "SPECULATOR=off\nVISION=off\nAUDIO=off\n", extra_env=extra_env)
 
 
 def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys: str,
@@ -1879,7 +1968,7 @@ print(json.dumps(deployment))
     initial_count = 0 if "EXPERT_BACKEND=local" in keys else 1
     config.write_text(f"MODEL_ID={model}\nSPARK_COUNT={initial_count}\n" + "".join(
         f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in range(8)) + keys)
-    env = _launch_environment({"HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    env = _launch_environment(tmp_path, {"HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
            "STUB_PROGRAMS": str(tmp_path / "PROGRAMS.json"), "STUB_SPARK_COUNT": str(exact_count),
            "STUB_DEPLOYMENT": str(deployment_stub), "STUB_CHECKPOINT": json.dumps(family_config), "STUB_MODEL_ID": model,
            "STUB_CONFIG_PATH": str(hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / ("a" * 40 if native_v41 else "abc") / "config.json"),
@@ -1891,7 +1980,6 @@ print(json.dumps(deployment))
            "STUB_PLAN_RTX_BYTES": str(plan_rtx_bytes if plan_rtx_bytes is not None else 8 << 30),
            "FAKE_GPUS": json.dumps(gpus),
            **(extra_env or {})})
-    env["HOME"] = str(tmp_path / "home")
     if not with_nest:
         # Hide any nest the host has, keeping only the stub directory and the system tools.
         env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
