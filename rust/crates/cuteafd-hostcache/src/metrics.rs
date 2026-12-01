@@ -65,6 +65,9 @@ pub struct Snapshot {
     /// nothing: the hook is a no-op and never executes.
     pub device_evictions: u64,
     pub host_evictions: u64,
+    /// Store-pressure eviction passes that evicted at least one snapshot (one per `make_room`
+    /// that freed room), so `host_eviction_ns / host_eviction_events` is the per-store cost.
+    pub host_eviction_events: u64,
     /// Host wall time selecting and releasing store-pressure victims.
     pub host_eviction_ns: u64,
     pub host_evicted_bytes: u64,

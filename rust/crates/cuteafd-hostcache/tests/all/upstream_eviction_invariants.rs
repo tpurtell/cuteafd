@@ -569,4 +569,7 @@ fn decode_hooks_never_evict_host_snapshots() {
     }
     assert!(cache.metrics().host_evictions > 0);
     assert!(cache.metrics().host_eviction_ns > 0);
+    // One event per make_room that evicted: at least one, never more than the victims.
+    let events = cache.metrics().host_eviction_events;
+    assert!(events > 0 && events <= cache.metrics().host_evictions, "host_eviction_events {events}");
 }

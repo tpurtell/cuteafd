@@ -1024,6 +1024,7 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             for key in &victims { self.payloads.remove(key); }
             let metrics = self.metrics.get_mut();
             metrics.host_evictions += victims.len() as u64;
+            metrics.host_eviction_events += 1;
             metrics.host_evicted_bytes += freed;
             let eviction_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             metrics.host_eviction_ns += eviction_ns;
