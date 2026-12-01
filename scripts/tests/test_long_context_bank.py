@@ -157,7 +157,9 @@ def _sandbox_answers(run, **checks) -> dict[str, bool]:
 
     A broken sandbox could put anything in that output, so it must never reach an
     assertion or a frame pytest prints (with --showlocals, every local variable). A
-    failure in `run` or a check is reported by type only, without its traceback."""
+    failure in `run` or a check is reported by type only, without its traceback. The
+    output is cleared first, and the failed check's frame is gone with its exception."""
+    output = None
     try:
         output = run()
         answers = {name: bool(check(output)) for name, check in checks.items()}
@@ -165,6 +167,8 @@ def _sandbox_answers(run, **checks) -> dict[str, bool]:
         failure = type(error).__name__
     else:
         return answers
+    finally:
+        output = None
     pytest.fail(f"sandbox command did not run: {failure}", pytrace=False)
 
 
@@ -190,31 +194,263 @@ def _read_without_sandbox(command: str) -> str:
                           capture_output=True, text=True, timeout=15).stdout
 
 
-def _mounts_show(argv: list[str], path: Path) -> bool:
-    """Whether a bind in the bwrap options would show `path`. Compares names only: it never
-    touches `path` or runs `argv`, so it is safe to use for the real home."""
-    sources = [Path(argv[i + 1]) for i, option in enumerate(argv) if option in ("--bind", "--ro-bind")]
-    return any(path.is_relative_to(source) for source in sources)
+_BWRAP_BIND_OPTIONS = frozenset(
+    f"--{kind}bind{suffix}" for kind in ("", "ro-", "dev-") for suffix in ("", "-try")
+)
+# Options that cannot show a host path. Their value counts come from the harness. Every other
+# option is refused, including overlays, file descriptors and --args, even if the harness adds it.
+_BWRAP_PLAIN_OPTIONS = frozenset({
+    "--unshare-all", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
+    "--clearenv", "--hostname", "--tmpfs", "--proc", "--dev", "--chdir", "--remount-ro", "--symlink", "--setenv",
+})
 
 
-def _mounts_show_real_home(argv: list[str]) -> bool:
-    return _mounts_show(argv, Path(pwd.getpwuid(os.getuid()).pw_dir))
+def _is_tool_path(parts: tuple[str, ...]) -> bool:
+    """Whether `parts`, below the home, is exactly a path sandbox_tool_argv binds for a tool."""
+    match parts:
+        case (".rustup", "toolchains", _, sub):
+            return sub in long_context_harness._RUST_SUBDIRS
+        case (".nvm", "versions", "node", _, "bin", name):
+            return name in long_context_harness._STANDALONE_TOOLS
+        case (".nvm", "versions", "node", _, "lib", "node_modules", name):
+            return not name.startswith((".", "@"))
+        case (".nvm", "versions", "node", _, "lib", "node_modules", scope, name):
+            return scope.startswith("@") and not name.startswith(".")
+    return False
 
 
-def test_mount_check_finds_a_home_shown_directly_or_by_a_parent():
-    home = Path("/fake-homes/user")  # names only; nothing is created or run
-    for source, shown in (("/fake-homes/user", True), ("/fake-homes", True), ("/", True),
-                          ("/fake-homes/user/tool", False), ("/fake-homes/other", False)):
-        for option in ("--bind", "--ro-bind"):
-            assert _mounts_show(["bwrap", "--proc", "/proc", option, source, "/x", "--", "true"], home) is shown
+def _source_problem(source: str, home: Path) -> str | None:
+    """Why binding `source` could show `home`. Only `source` is ever resolved, never `home`."""
+    if source == "/dev/null":  # hides a private file
+        return None
+    if not source.startswith("/"):
+        return "a relative mount source"
+
+    def check(name: str) -> str | None:
+        path = Path(os.path.normpath("/" + name.lstrip("/")))  # normpath keeps a leading //
+        if path.is_relative_to("/proc") or path.is_relative_to("/dev"):
+            return "a mount of /proc or /dev"
+        if home.is_relative_to(path):
+            return "a mount of the home or a folder above it"
+        if path.is_relative_to(home) and not _is_tool_path(path.relative_to(home).parts):
+            return "a mount from inside the home that is not a tool"
+        return None
+
+    problem = check(source)  # by name first, so a private path is refused without touching it
+    if problem is not None:
+        return problem
+    try:
+        return check(os.path.realpath(source, strict=True))
+    except OSError:
+        return "a missing mount source"  # even for -try, because it could appear before the launch
 
 
-def test_sandbox_answers_never_expose_output():
+def _mount_problem(argv: list[str], home: Path) -> str | None:
+    """Why launching bwrap with `argv` could show `home`, as a fixed reason, or None.
+
+    Reads the options in order up to `--` and refuses anything it cannot check. A link or
+    folder changed between this check and the launch is not caught."""
+    private_processes = False
+    index = 1
+    while index < len(argv) and argv[index] != "--":
+        option = argv[index]
+        if option in _BWRAP_BIND_OPTIONS:
+            count = 2
+        elif option in _BWRAP_PLAIN_OPTIONS and option in long_context_harness._BWRAP_OPTIONS:
+            count = long_context_harness._BWRAP_OPTIONS[option]
+        else:
+            return "an unknown option"
+        values = argv[index + 1 : index + 1 + count]
+        if len(values) < count or "--" in values:
+            return "a missing value"
+        if option in _BWRAP_BIND_OPTIONS:
+            problem = _source_problem(values[0], home)
+            if problem is not None:
+                return problem
+        private_processes = private_processes or option in ("--unshare-all", "--unshare-pid")
+        index += 1 + count
+    if index >= len(argv):
+        return "no -- before the command"
+    # Otherwise /proc/<pid>/root of a host process shows the host's files.
+    return None if private_processes else "a shared process list"
+
+
+_REAL_POPEN = subprocess.Popen
+
+
+def _refuse_unsafe_bwrap(args, home: Path) -> None:
+    """Fail, with a fixed reason and no paths, unless `args` is safe to start."""
+    words = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+    words = [os.fsdecode(word) for word in words]
+    if words and os.path.basename(words[0]) == "bwrap" and not isinstance(args, (str, bytes, os.PathLike)):
+        problem = _mount_problem(words, home)
+    else:  # bwrap started any other way, such as by a shell, cannot be checked
+        problem = "bwrap started indirectly" if any("bwrap" in os.path.basename(word) for word in words) else None
+    if problem is not None:
+        pytest.fail(f"refused to start bwrap: {problem}", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def checked_bwrap_launches(monkeypatch):
+    """Check every bwrap command as it starts. subprocess.run and the harness use this same Popen."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    class CheckedPopen(_REAL_POPEN):
+        def __init__(self, args, *rest, **kwargs):
+            _refuse_unsafe_bwrap(args, home)
+            super().__init__(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", CheckedPopen)
+
+
+@pytest.fixture
+def tmp_path():
+    """Always outside the real home. A gate's scratch folder is inside it, and mounting a
+    sandbox workspace from there would be refused."""
+    with tempfile.TemporaryDirectory(prefix="cuteafd-test-", dir="/tmp", ignore_cleanup_errors=True) as path:
+        yield Path(path)
+
+
+FAKE_HOME = "/fake-homes/user"  # a name only: never created
+
+
+def _problem(*options: str, home: str = FAKE_HOME, command: tuple[str, ...] = ("--", "true")) -> str | None:
+    """Check made-up options. Nothing here is ever run."""
+    return _mount_problem(["bwrap", "--unshare-all", *options, *command], Path(home))
+
+
+HOME_MOUNT = "a mount of the home or a folder above it"
+PRIVATE_MOUNT = "a mount from inside the home that is not a tool"
+
+
+@pytest.mark.parametrize("option", sorted(_BWRAP_BIND_OPTIONS))
+def test_mount_check_covers_every_bind_type(tmp_path, option):
+    assert len(_BWRAP_BIND_OPTIONS) == 6
+    assert _problem(option, str(tmp_path), "/x") is None
+    for source, problem in (
+        (FAKE_HOME, HOME_MOUNT), ("/fake-homes", HOME_MOUNT), ("/", HOME_MOUNT), ("//", HOME_MOUNT),
+        ("//fake-homes/user", HOME_MOUNT), ("/fake-homes/user/", HOME_MOUNT),
+        ("/fake-homes/other/..", HOME_MOUNT), ("/fake-homes/other/../user/.fake", PRIVATE_MOUNT),
+        (f"{FAKE_HOME}/.fake", PRIVATE_MOUNT), (f"{FAKE_HOME}/work/folder", PRIVATE_MOUNT),
+        ("/proc/1/root", "a mount of /proc or /dev"), ("/dev", "a mount of /proc or /dev"),
+        ("fake-homes", "a relative mount source"), (str(tmp_path / "absent"), "a missing mount source"),
+        # Outside the home, so only its missing source is refused.
+        ("/fake-homes/user2", "a missing mount source"),
+    ):
+        assert _problem(option, source, "/x") == problem, source
+
+
+def test_mount_check_resolves_links_but_never_the_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    similar = tmp_path / "home2"
+    private = home / ".fake"
+    for folder in (private, similar):
+        folder.mkdir(parents=True)
+    for name, target in (("to-home", home), ("to-parent", tmp_path), ("to-private", private), ("to-similar", similar)):
+        (tmp_path / name).symlink_to(target)
+    tool = home / ".rustup/toolchains/fake/lib"
+    tool.parent.mkdir(parents=True)
+    tool.symlink_to(private)
+    resolved = []
+    real = os.path.realpath
+    monkeypatch.setattr(os.path, "realpath", lambda path, **kw: resolved.append(str(path)) or real(path, **kw))
+    for source, problem in (("to-home", HOME_MOUNT), ("to-parent", HOME_MOUNT), ("to-private", PRIVATE_MOUNT),
+                            ("to-private/../..", HOME_MOUNT), ("home/.rustup/toolchains/fake/lib", PRIVATE_MOUNT),
+                            ("to-similar", None), ("home2", None)):
+        assert _problem("--ro-bind", f"{tmp_path}/{source}", "/x", home=str(home)) == problem, source
+    resolved.clear()
+    for source in (home, private, tmp_path):
+        assert _problem("--ro-bind", str(source), "/x", home=str(home)) is not None
+    assert resolved == []  # refused by name, without resolving anything
+
+
+@pytest.mark.parametrize("parts,allowed", [
+    (".rustup/toolchains/fake/bin", True), (".rustup/toolchains/fake/lib", True),
+    (".rustup/toolchains/fake/libexec", True), (".nvm/versions/node/v1/bin/node", True),
+    (".nvm/versions/node/v1/lib/node_modules/codex", True), (".nvm/versions/node/v1/lib/node_modules/@org/cli", True),
+    (".rustup", False), (".rustup/toolchains/fake", False), (".rustup/toolchains/fake/etc", False),
+    (".rustup/toolchains/fake/lib/sub", False), (".nvm/versions/node/v1", False), (".nvm/versions/node/v1/bin", False),
+    (".nvm/versions/node/v1/bin/other", False), (".nvm/versions/node/v1/lib/node_modules", False),
+    (".nvm/versions/node/v1/lib/node_modules/@org", False), (".nvm/versions/node/v1/lib/node_modules/.fake", False),
+    (".local", False), (".config", False), (".cache", False), (".bun", False), (".cargo", False),
+])
+def test_mount_check_allows_only_exact_tool_paths_in_the_home(tmp_path, parts, allowed):
+    path = tmp_path / parts
+    path.mkdir(parents=True)
+    assert _problem("--ro-bind", str(path), "/x", home=str(tmp_path)) == (None if allowed else PRIVATE_MOUNT)
+
+
+def test_mount_check_reads_options_in_order_and_refuses_what_it_cannot_check(tmp_path, monkeypatch):
+    source = str(tmp_path)
+    # Every option the harness uses is known, with its value count. --setenv's values and the
+    # command are not options, even when they look like mounts.
+    assert set(long_context_harness._BWRAP_OPTIONS) == _BWRAP_PLAIN_OPTIONS | {"--bind", "--ro-bind"}
+    assert _problem("--setenv", "--ro-bind", "/") is None
+    assert _problem("--ro-bind", "/dev/null", "/x", "--proc", "/proc") is None
+    assert _problem(command=("--", "--bind", "/", "/x", "--fake-option")) is None
+    for option in ("--fake-option", "--args", "--overlay-src", "--overlay", "--tmp-overlay", "--ro-overlay",
+                   "--bind-fd", "--ro-bind-fd", "--file", "--bind-data", "--ro-bind-data", "--share-net", "/x"):
+        assert _problem(option, "3", "/x") == "an unknown option", option
+    # Adding an option to the harness does not make this check trust it.
+    monkeypatch.setitem(long_context_harness._BWRAP_OPTIONS, "--overlay-src", 1)
+    assert _problem("--overlay-src", "/") == "an unknown option"
+    assert _problem("--ro-bind", source, "/x", "--hostname") == "a missing value"
+    assert _problem("--ro-bind", source) == "a missing value"
+    assert _problem("--ro-bind", source, command=()) == "a missing value"
+    assert _problem("--ro-bind", source, "/x", command=()) == "no -- before the command"
+    argv = ["bwrap", "--proc", "/proc", "--", "true"]
+    assert _mount_problem(argv, Path(FAKE_HOME)) == "a shared process list"
+    for option in ("--unshare-all", "--unshare-pid"):
+        assert _mount_problem(["bwrap", option, *argv[1:]], Path(FAKE_HOME)) is None
+
+
+@pytest.mark.parametrize("launch", ["run", "popen", "run_shell", "shell text", "another program"])
+def test_every_bwrap_launch_is_checked_before_it_starts(tmp_path, monkeypatch, launch):
+    # bwrap itself refuses this option, so nothing could run even without the check.
+    argv = ["bwrap", "--fake-option"]
+    started = []
+    real_init = _REAL_POPEN.__init__
+    monkeypatch.setattr(_REAL_POPEN, "__init__",
+                        lambda self, *a, **k: started.append(True) or real_init(self, *a, **k))
+    sandbox = WorkspaceSandbox(tmp_path / "sb")
+    monkeypatch.setattr(sandbox, "bwrap_argv", lambda inner: argv)
+    start = {
+        "run": lambda: subprocess.run(argv, capture_output=True, timeout=15),
+        "popen": lambda: subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(15),
+        "run_shell": lambda: sandbox.execute_tool("run_shell", {"command": "true"}),
+        "shell text": lambda: subprocess.run("/usr/bin/bwrap --fake-option", shell=True, capture_output=True, timeout=15),
+        "another program": lambda: subprocess.run(["env", *argv], capture_output=True, timeout=15),
+    }[launch]
+    with pytest.raises(pytest.fail.Exception, match="^refused to start bwrap: ") as refused:
+        start()
+    assert refused.value.pytrace is False and started == []
+
+
+def test_sandbox_answers_never_expose_output(tmp_path):
+    """A check that fails while holding the output leaves no copy in the failure or its frames."""
+    secret_file = _plant_fake_secret(tmp_path)
+
+    def broken(output):
+        held = output
+        raise ValueError(held)
+
     with pytest.raises(pytest.fail.Exception) as failed:
-        _sandbox_answers(lambda: 1 / 0)
+        _sandbox_answers(secret_file.read_text, broken=broken)
     assert failed.value.pytrace is False
     # pytest would also print a chained exception's frames and their variables.
     assert failed.value.__context__ is None and failed.value.__cause__ is None
+
+    def leaked():
+        secret = secret_file.read_text()
+        shown = [str(failed.value), repr(failed.value.args)]
+        traceback = failed.value.__traceback__
+        while traceback is not None:
+            shown.append(repr(traceback.tb_frame.f_locals))
+            traceback = traceback.tb_next
+        return any(secret in text for text in shown)
+
+    exposed = leaked()
+    assert not exposed, "the failure still holds the output"
     assert _sandbox_answers(lambda: "output", found=lambda out: "put" in out) == {"found": True}
 
 
@@ -291,8 +527,6 @@ def test_privacy_and_secret_scanner():
     assert "secret:bearer_secret" in scan_text_for_secrets("Authorization: Bearer abcdef1234567890abcdef1234")
     assert "literal:custom" in scan_text_for_secrets("oops my_super_secret_val_99", [("custom", "my_super_secret_val_99")])
     # TJ-private hostnames, username, paths, handles, internals, emails
-    import socket
-
     real_host = socket.gethostname()
     for bad, prefix in [
         ("running on raptor today", "privacy:private_hostname"),
@@ -398,8 +632,6 @@ def test_bwrap_run_shell_isolation(tmp_path):
 
     The only secret is a fake one in a fake home that the same command can read outside the sandbox."""
     sb = WorkspaceSandbox(tmp_path / "bwrap_sb")
-    exposed = _mounts_show_real_home(sb.bwrap_argv(["true"]))
-    assert not exposed, "a sandbox mount would show the real home"
 
     def shell(command, **checks):
         return _sandbox_answers(lambda: sb.execute_tool("run_shell", {"command": command}), **checks)
@@ -443,8 +675,8 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
     """Verify Codex & Claude bwrap wrappers never expose the real home, a host home's logins, secrets,
     ~/.ssh or HF token, host username/hostname, or /mnt/sparknest, and delete temp cred copies.
 
-    The logins and secrets are fakes in a fake host home. Only the real home's mounts are
-    checked, by name, before anything runs."""
+    The logins and secrets are fakes in a fake host home. checked_bwrap_launches keeps both
+    launches, including the version check, away from the real home."""
     sb = WorkspaceSandbox(tmp_path / "cli_sb")
     login_home = _fake_login_home(tmp_path / "login_home")  # never the real login
     secret_file = _plant_fake_secret(login_home)
@@ -473,8 +705,6 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
             cmd = build_cli_bwrap_argv(
                 sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=cli_kind, inner_cmd=["/bin/bash", "-c", probe]
             )
-            exposed = _mounts_show_real_home(cmd)
-            assert not exposed, "a sandbox mount would show the real home"
             answers = _sandbox_answers(
                 lambda: launch(cmd), secret=_holds(secret_file), ran=lambda out: out.startswith("exit_code=0\n"),
                 isolated=lambda out: "EPHEMERAL_ISOLATED_OK" in out, user=lambda out: "(user)" in out,
