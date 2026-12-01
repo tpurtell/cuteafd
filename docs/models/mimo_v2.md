@@ -30,7 +30,7 @@ placeholder Spark hosts and addresses): V2.6 Flash MOPD [min](../../examples/con
   GQA with a learned per-layer sink bias on the rest; sinks are taken on SWA
   layers only. NeoX RoPE on a partial head width; i8 full-attention KV
   (FP32 scale per 32 dims) in paged pools and i8 SWA rings by default. The
-  launcher keys are `GQA_KV_CACHE=i8|bf16` (full attention; unset omits
+  launcher keys are `GQA_KV_CACHE=i8|bf16|fp8|i8:i4|i4` (full attention; unset omits
   `--gqa-kv-cache`, so the daemon default i8 applies) and
   `SWA_KV_CACHE=i8|bf16|fp8` (sliding and native-MTP rings). `cuteafd plan`
   takes the same `--gqa-kv-cache` and `--swa-kv-cache` flags.

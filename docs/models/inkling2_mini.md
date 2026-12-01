@@ -20,8 +20,8 @@ encoding limits. See [memory policy](../options.md#memory-and-pools).
     and injecting gated cross-pass messages through per-layer rank-64 controllers (`attn`, `k`, `v`, `mlp`).
   - Coda: physical layers `18..24` (visits `42..48`).
 - **48 distinct cache slots:** every visit owns its own KV and short-convolution state:
-  - **8 global paged KV slots** (`[5, 11, 17, 23, 29, 35, 41, 47]`), FP8 (default) or BF16.
-  - **40 local sliding-window-1024 slots**, BF16 rings.
+  - **8 global paged KV slots** (`[5, 11, 17, 23, 29, 35, 41, 47]`), FP8 (default), BF16, `i8`, `i8:i4` or `i4`.
+  - **40 local sliding-window-1024 slots**, BF16 (default) or `i8` rings.
   - **48 contiguous FP32 short-convolution lag slots** (width `6656 = 2304 + 2304 + 1024 + 1024`, 3 lags per slot).
 - **Attention:** GQA 24/8 × 128 (`H=2304`, group size 3), relative-position bias (`d_rel=16`,
   local window 1024, global extent 1024), per-token per-head attention sinks, sigmoid output gate,

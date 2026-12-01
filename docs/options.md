@@ -329,12 +329,12 @@ measurement remains pending (#2320); no speed figure is claimed here. Inkling ac
 `PREFIX_CACHE_ENTRIES`, `HOST_CACHE_BYTES`, KV reservation and loop-abort keys,
 plus `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS` (a multiple of 64 up to
 4096), `PREFILL_WAVES` (1-3), `GPU_GRAPH_RESERVE`, its extra/cap keys and
-`GRAPH_TRACE` and `GQA_KV_CACHE=bf16|fp8` (global layers; `SWA_KV_CACHE` accepts
-only the fixed local-ring `bf16`). `PREFILL_PACKING=unrestricted` is the
+`GRAPH_TRACE`, `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4` (global layers) and
+`SWA_KV_CACHE=bf16|i8` (local rings). `PREFILL_PACKING=unrestricted` is the
 packing Inkling always runs; `exact` refuses at startup (no attested
-coordinator packed-route cap). Global KV defaults to FP8; BF16 remains an explicit option;
-FP8 stores native E4M3 payloads with per-token/head FP32 K/V scales. Local
-rings stay BF16, convolution/residual state stays F32, and prefix restores
+coordinator packed-route cap). Global KV defaults to FP8, which
+stores native E4M3 payloads with per-token/head FP32 K/V scales. Local
+rings default to BF16, convolution/residual state stays F32, and prefix restores
 preserve captured state exactly. Report the admitted KV
 pool rather than assuming the default target fits these owners.
 
@@ -345,7 +345,8 @@ Inkling 2 Mini (`inkling2_mini`, `inkling2_loop`) exposes `cuteafd serve --famil
 `./run.sh --config examples/configs/inkling2-mini-1x-rtx.config --wip SLOT` on **1× RTX (0 Sparks, TP1)**.
 All 24 physical routed-expert layers stay resident on GPU 0 (native NVFP4 W4A4 layers `0..20` +
 native MXFP8 W8A8 layers `20..24`), executed across 48 visits with 48 distinct KV + short-conv slots
-(8 global paged slots defaulting to FP8 + 40 SWA-1024 rings). `SPECULATOR=off|dspark|dflash2` defaults to
+(8 global paged slots defaulting to FP8 + 40 SWA-1024 rings defaulting to BF16; same
+`GQA_KV_CACHE` and `SWA_KV_CACHE` values as Inkling 2 Small). `SPECULATOR=off|dspark|dflash2` defaults to
 `dflash2`; `dspark` selects the bundled 3-layer recurrent Markov drafter. `dflash2` selects
 `incoai/Inkling-2-Mini-DFlash2` at revision `4f9088ea66c21f2b99ed657d1941c306b03e84d2`
 (or `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION`), sharing target embedding and head.
@@ -1446,7 +1447,7 @@ Muse, MiMo, Kimi block dSpark and Inkling expose independent `DRAFT_KV_CACHE`
 default to `DRAFT_KV_CACHE=bf16` and accept `fp8`. It
 never changes target KV.
 
-Inkling defaults to `GQA_KV_CACHE=fp8`; `bf16` is an explicit option for global layers. FP8 records hold 2,048 E4M3 payload bytes
+Inkling defaults to `GQA_KV_CACHE=fp8`; global layers also accept `bf16`, `i8`, `i8:i4` and `i4`. FP8 records hold 2,048 E4M3 payload bytes
 plus 16 FP32 per-token/head K/V scales: exactly 2,112 bytes per global layer
 per pool token, versus 4,096 bytes in BF16. Local rings default to BF16 and
 convolution marks stay FP32. Tail copies include the scales byte-exactly.
@@ -1678,8 +1679,8 @@ views and renamed snapshots; otherwise it defaults off. Drafter packing validate
 actual FP8 matrix alignment, not the target family name. Explicit MTP defaults
 to one stage. These settings
 are resolved in Rust for both config planning and launching. MiMo plan uses
-`--gqa-kv-cache i8|bf16` for its full-attention records and `--swa-kv-cache` for
-its sliding and native-MTP rings, matching the launcher's `GQA_KV_CACHE` and
+`--gqa-kv-cache i8|bf16|fp8|i8:i4|i4` for its full-attention records and
+`--swa-kv-cache i8|bf16|fp8` for its sliding and native-MTP rings, matching the launcher's `GQA_KV_CACHE` and
 `SWA_KV_CACHE`. Every family's plan takes the KV cache key flags its serve command
 takes (`--mla-kv-cache`, `--gqa-kv-cache`, `--swa-kv-cache`, `--draft-kv-cache`)
 and refuses one for a kind of cache the family does not store.

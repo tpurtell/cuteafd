@@ -119,12 +119,12 @@ published arm. A report may still mark short-fresh continuation uncovered.
 
 The v5 launch matrix pins measured historical cards in its `retired` list:
 all NVFP4 cards, Step-5 FP8, GLM Flash tr3, and the previously retired layouts.
-The published `current-matrix.json` and root README now pin passing v5 rc1
-max cards, retain earlier measured cells until their replacement passes, and
-include all 27 measured retirement pins. Entirely pending checkpoint rows
-remain outside the table until their first passing report exists. GLM Flash
-EXLR8 is withheld in all three columns: rc1 refuses its native vocabulary
-arena names; fixed-build follow-up cards are pending.
+For v5, the published `current-matrix.json` and root README pinned passing v5 rc1
+max cards, kept earlier measured cells until their replacement passed, and
+included all 27 measured retirement pins. Entirely pending checkpoint rows
+stayed outside the table until their first passing report existed. GLM Flash
+EXLR8 was withheld in all three columns: rc1 refused its native vocabulary
+arena names, and fixed-build follow-up cards were pending.
 New measured retirements are `v41-flash-reference-tp4`,
 `v4-flash-reference-tp4`, `glm53f-exl3-5090` (K3.25 + Core FP8),
 `glm53-exlr8-a8-max`, `qwen38-27b-bf16-min-nospec`, and

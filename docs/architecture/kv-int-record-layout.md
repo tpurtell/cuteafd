@@ -6,12 +6,19 @@ This is the binary format of the `i8` and `i4` KV-cache records for v8
 Rust definitions are in
 [`kv_cache/int_format.rs`](../../rust/crates/cuteafd-core/src/kv_cache/int_format.rs).
 
-No family can select these layouts yet. They are not `PhysicalKvLayout`s, they
-parse from no launch value, and every family resolver still returns the
-existing bf16/fp8 layouts, so `i8`/`i4` fail closed as before. MiMo's existing
-`int8` is a different record (symmetric `s8`, FP32 scale per 32 dims) and keeps
-working. Each P3 lane enables a layout for its family once its kernels are
-wired.
+Exporting a program does not enable its format. Launches can select:
+
+- **MLA:** Kimi K3 / K3.1 (all four RoPE records, on the setups it allows) and
+  GLM Flash (`i8` and `i4` NoPE records).
+- **GQA:** Step-5, Muse, Qwen4, dense Qwen, Inkling, Inkling Mini and MiniMax
+  (`i8`, `i8:i4`, `i4`), and MiMo (`i8:i4`, `i4`).
+- **SWA `i8`:** Step-5, Muse, Inkling and Inkling Mini.
+- **Drafter `i8`:** MiMo, Muse and Kimi MLA DFlash2.
+
+GLM 5.3, Mistral Large 4, Hy4 and Hy4-flash refuse these records, though their
+integer MLA programs are exported. MiMo's full-attention and SWA `i8` is a
+different record (symmetric `s8`, FP32 scale per 32 dims). See
+[KV cache keys](../options.md#family-support-option-values).
 
 ## Groups and codes
 
@@ -110,12 +117,11 @@ becomes `_` (`i8`, `i8_i8`, `i4`, `i4_i8`). Hy4 names programs
 `hy4_mla_rank_norm_pack_{tag}`. The `program_suffix` is `_` plus the tag,
 extending the `""`/`"_fp8"` convention of the Kimi and MLA-drafter exporters.
 These tags come from K2 R2 (kv-mla-k2-fork `5429e3c2`), which merged the
-`i8`/`i8:bf16` names. Until K2 R2 lands they are provisional, and so are the
-cuteafd-side exporter names, which no exporter emits yet.
+`i8`/`i8:bf16` names. Kimi and Hy4 exports use these tags; GLM-family
+exports put `_kv{tag}` before any row-capacity suffix.
 
 GQA tags use the same rule (`i8`, `i8_i4`, `i4`), and the GQA suffix is
-`_kv_{tag}`, extending the rows' `_kv_fp8`. No GQA integer program is exported
-yet, so K3 fixes these names.
+`_kv_{tag}`, extending the rows' `_kv_fp8`.
 
 K1's `fp8_mimo_g64` is MiMo's existing per-64 FP32-scale E4M3 record
 (`MimoKvLayout::Fp8`). It is not defined here.

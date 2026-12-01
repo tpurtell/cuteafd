@@ -106,7 +106,9 @@ compares every view with the same attention settings as the K8 base.
   dense MLPs prefill as static W8A8 on their own scales; BF16 attention,
   indexer and shared experts quantize to FP8 blocks at load (GLM Flash has
   no BF16 path for them; `CUTEAFD_GLM_BF16=native` is the GLM 5.3 family's).
-- KV format: FP8 MLA latent record on the MLA+DSA layers; a recurrent FP32
+- KV format: `MLA_KV_CACHE=fp8|bf16|i8|i4` (default `fp8`) selects the MLA+DSA
+  layers' latent record, with no RoPE part; EXLR8 checkpoints take only `fp8`
+  (see [KV cache keys](../options.md#family-support-option-values)). Also, a recurrent FP32
   state per KDA layer plus short-convolution state. `GLM5_FLASH_KDA_STATE=bf16`
   (`--kda-state bf16`, opt-in; BF16 KDA projections on one GPU) stores the
   recurrent state in BF16, rounded after every decode, verify and commit row

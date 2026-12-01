@@ -88,10 +88,9 @@ Full notes: [v7.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v7
 ## Models
 
 One basic-profile card per model and quant on this release: the natural minimum
-(1× RTX + the fewest Sparks) or maximum (2× RTX + 4 or 6 Sparks). In the 5090
-column, cards labelled "simulated 5090" ran on an RTX PRO 6000 capped at
-31.8 GiB (memory only, not SM count or clocks) until real RTX 5090 cards replace
-them. Earlier releases and every other
+(1× RTX + the fewest Sparks) or maximum (2× RTX + 4 or 6 Sparks). Retired
+cards labelled "simulated 5090" ran on an RTX PRO 6000 capped at
+31.8 GiB (memory only, not SM count or clocks). Earlier releases and every other
 report: [benchmarks](benchmarks/README.md).
 
 V4.1 also supports [StridedPLE](https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE),
@@ -340,8 +339,8 @@ Last Release-smoke cards for retired configurations; no new measurements. Versio
 Cards measure text C1, warmed C8 aggregate code throughput, cold exactly-8,192-token prefill,
 quick fidelity against the family golden reference and exact prefix-cache
 restore. They are single launches: compare releases only with matched-prompt
-runs. Simulated 5090 cells cap memory only; SM count, L2, clocks and power are
-not emulated, so their speed is indicative and likely optimistic.
+runs. Retired simulated 5090 cards capped memory only; SM count, L2, clocks and
+power were not emulated, so their speed is indicative and likely optimistic.
 [How releases are measured](docs/release-testing.md) ·
 [all reports](benchmarks/README.md)
 
@@ -418,7 +417,7 @@ controls support the release default.
 ## Working on it
 
 [`AGENTS.md`](AGENTS.md) is the standing guide for agents and collaborators
-working on CuteAFD. [`PLAN.md`](PLAN.md) is the roadmap.
+working on CuteAFD. The roadmap up to v7.0.0 is in [`PLAN.md`](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md).
 [WIP hardware cards](docs/wip-cards.md) runs candidate builds through the
 release card matrix. [Usage history and console access](docs/usage-and-console-access.md)
 covers request accounting, the `/usage` dashboard and the console unlock secret.

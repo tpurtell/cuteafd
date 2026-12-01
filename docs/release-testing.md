@@ -4,7 +4,7 @@
 
 Each model and quant gets a basic profile on two reference layouts: the
 natural minimum (1× RTX + the fewest Sparks it fits) and the maximum
-(2× RTX + 4 or 6 Sparks). A third column covers a 32 GB card (RTX 5090).
+(2× RTX + 4 or 6 Sparks).
 
 Release smoke measures text C1 decode, warmed C8 aggregate code throughput,
 cold exactly-8,192-token prefill (served tokenizer and chat template), quick fidelity against the family golden reference, exact
@@ -16,13 +16,11 @@ measurements: compare cells across releases only with matched-prompt runs
 on the prompt. A release regression is C1 more than 3% slower in every
 matched pair, or a median more than 5% slower.
 
-## The 5090 column
+## Retired 5090 cards
 
-Only real RTX 5090 measurements fill this column. Until real exports arrive,
-cells stay pending; a hardware-class marker alone is not proof of hardware.
-Older memory-capped PRO 6000 simulations remain archived in benchmark history,
-not published as current 5090 cards. Planner-only no-fit reports contain no
-performance.
+Current cards have no 5090 column. Older memory-capped PRO 6000 simulations
+remain in benchmark history and README's retired cards. Planner-only no-fit
+reports contain no performance.
 
 ## Context
 

@@ -22,7 +22,7 @@ layers; single-GPU layouts keep whole layers.
 
 The [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
 runs `original`, `k6-compact` and `fp8-compact` on the same two-RTX
-layout as the K8 base. Cards and quality comparisons are pending measurement.
+layout as the K8 base. README's multi-core views table links its cards. Quality comparisons are pending.
 
 ## Vision
 

@@ -55,7 +55,10 @@ The sampled Inferact 4.16 reference uses a different draft-sampling/rejection
 method and is not directly comparable (#2312). TP1 runs on one RTX; TP2 splits 96 query/16 KV heads to
 48/8 per rank and splits FFN neurons, with private exchange flags and local
 per-rank prefix marks. FC/norms are replicated, Markov/confidence on the head.
-`DRAFT_KV_CACHE` selects FP8 (default) or BF16 independently of target KV and drafter weights.
+`DRAFT_KV_CACHE` selects FP8 (default) or BF16 independently of target KV and drafter weights;
+MLA DFlash2 drafters also accept `i8`. `MLA_KV_CACHE` (default `fp8`) also accepts `bf16`, `i8`,
+`i8:i8`, `i4` and `i4:i8`. Integer target or draft KV refuses some setups: see
+[KV cache keys](../options.md#family-support-option-values).
 One-RTX K6 fit depends on pool/context and Spark capacity: the matched
 766,784-token pool at the measured post-reboot Spark capacity fits the
 Inferact drafter with two onboarded layers. The default 108 GiB Spark budget

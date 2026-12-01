@@ -6,7 +6,7 @@ reason, and a prefill estimate. The shared code owns the serve loop, the decode
 lanes, the prefill schedule, the Spark exchange, the Spark compute owners and
 admission. This page maps those shared parts to the code. Read it before you
 port a family (MiniMax Flash is next) or change shared code. Why the engine is
-built this way: [PLAN "One engine, shared structure"](../../PLAN.md#one-engine-shared-structure-tj-2026-10-25).
+built this way: [PLAN "One engine, shared structure"](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#one-engine-shared-structure-tj-2026-10-25).
 Working rules: [AGENTS.md](../../AGENTS.md).
 
 Line-numbered pointers are at dev `5cd3295a1` (2026-10-29); the graph-cache
@@ -232,7 +232,7 @@ Reference ports:
 - Step-5, Qwen4 and GLM Flash also implement it.
 
 The ordering, row-ownership and head rules are in
-[PLAN "Prefill contract"](../../PLAN.md#prefill-contract-tj-2026-10-23).
+[PLAN "Prefill contract"](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-contract-tj-2026-10-23).
 
 ### Never block the issuing thread
 
@@ -368,7 +368,7 @@ showed on both, so test any exchange change on both:
 Links are `SparkLink::new_waves(..., waves, wave_rows)`
 ([daemon/shared/spark_intake.rs:1474](../../rust/crates/cuteafd-daemon/src/shared/spark_intake.rs#L1474)).
 Every request and reply is one registered RC SEND, with no chunking and no
-credit beyond ring depth ([PLAN, "Frames"](../../PLAN.md#prefill-executor-api-shared-2026-10-23)).
+credit beyond ring depth ([PLAN, "Frames"](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-executor-api-shared-2026-10-23)).
 
 ### Spark side: typed compute owners
 
@@ -532,7 +532,7 @@ These are the gates; the tiers and bars are in
 2. **Golden byte-exactness.** Run your family's golden subcommand through
    `scripts/bench/golden-run.py`. Unit N=1 vs N must be byte-identical (logits
    and KV). Families whose Spark exports use FP32 atomics gate on KL instead
-   ([PLAN "Prefill contract", gates](../../PLAN.md#prefill-contract-tj-2026-10-23)).
+   ([PLAN "Prefill contract", gates](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-contract-tj-2026-10-23)).
 3. **Exact prefix cache.**
    - The bench's `cache_exact` check ([rust/crates/cuteafd-bench/src/baseline.rs:319](../../rust/crates/cuteafd-bench/src/baseline.rs#L319))
      covers prompt-end and turn-end restores, which must be byte-identical.
@@ -552,7 +552,7 @@ These are the gates; the tiers and bars are in
 
    Speed ratios must be ≥ 0.95, and the port must also match the family's
    absolute prefill reference
-   ([PLAN "Prefill contract"](../../PLAN.md#prefill-contract-tj-2026-10-23)).
+   ([PLAN "Prefill contract"](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-contract-tj-2026-10-23)).
 6. **New kernels.** These need three checks:
    - `scripts/build/compare-sm-exports.py --sms 188,170` (CPU-only; review
      object and cubin differences);
