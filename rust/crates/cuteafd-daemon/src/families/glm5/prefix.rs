@@ -1098,7 +1098,7 @@ mod ownership_tests {
     #[test]
     fn every_record_saves_and_restores_its_own_bytes() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4RopeI8, I8RopeI8, I4, I8};
-        for config in [cuteafd_loader::plan::testing::glm5_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
+        for config in [cuteafd_loader::plan::testing::glm5_full_config(), cuteafd_loader::plan::testing::mistral_large4_config()] {
             let mut identities = Vec::new();
             for (record, rope, nope) in [(Fp8, 656, 528), (Bf16, 1152, 1024), (I8, 672, 544), (I8RopeI8, 608, 544), (I4, 416, 288), (I4RopeI8, 352, 288)] {
                 let cfg = cuteafd_loader::families::glm5::GlmDsaConfig::from_hf(&config).unwrap().with_kv_cache(record);
