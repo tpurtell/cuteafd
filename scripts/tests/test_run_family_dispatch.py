@@ -4765,7 +4765,7 @@ def test_ml4_still_refuses_records_its_drafter_never_takes_without_a_drafter(tmp
 
 
 @pytest.mark.parametrize("value", ["i8", "i4"])
-@pytest.mark.parametrize("override", ["", "SPECULATOR_MODEL_ID=test/other-drafter\n"])
+@pytest.mark.parametrize("override", ["", "SPECULATOR_MODEL_ID=test/draft\n"])
 @pytest.mark.parametrize("speculator", ["dflash2", "off"])
 def test_glm_refuses_integer_drafter_records_before_restart_stops_anything(tmp_path, value, override, speculator):
     """GLM 5.3's DFlash2 never takes one, whatever target or drafter model the launch names."""
