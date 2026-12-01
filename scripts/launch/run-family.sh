@@ -1779,9 +1779,11 @@ if [[ ( "$family" == inkling2 || "$family" == inkling2_mini ) && "$coordinator_g
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
-# (the settings-only plan, the records in --config, --speculator off) now, before --restart
-# stops any service; a refusal names the kernels and stops nothing.
+# (the settings-only plan, the records in --config, --speculator off unless the caller sets
+# kv_record_check_speculator) now, before --restart stops any service; a refusal names the
+# kernels and stops nothing.
 kv_record_check_args=()
+kv_record_check_speculator=off
 release_kv_record_check() {
   local dir config rc=0
   dir="$(cuteafd_cache_root)/run-config"
@@ -1790,7 +1792,7 @@ release_kv_record_check() {
   printf '%s\n' "$@" >"$config"
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
     -v "$config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" "${kv_record_check_args[@]}" --resolve-settings-only --speculator off \
+    --checkpoint-model-id "$model" "${kv_record_check_args[@]}" --resolve-settings-only --speculator "$kv_record_check_speculator" \
     --config /run/cuteafd-kv-check.config >/dev/null || rc=$?
   rm -f "$config"
   ((rc == 0)) || release_die "$*: refused by the plan above; nothing was stopped"
