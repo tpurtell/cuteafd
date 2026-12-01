@@ -1479,9 +1479,18 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
 
 /// Runs the real `plan` command on live example configs that `keep` accepts. It uses the published
 /// programs without other MLA records, then the same ones plus every GLM-family and ML4 program
-/// copied for each other record with 64 GiB of scratch. Everything it prints must be the same.
+/// copied for each other record with 64 GiB of scratch and, where it has one, an invalid attention
+/// recipe. Everything it prints must be the same, and every GLM-family and ML4 plan must fit.
 fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> usize {
-    use cuteafd_core::{coordinator_programs::{fp8_base_record, program_namespace}, MlaKvLayout, PhysicalKvLayout};
+    use cuteafd_core::{coordinator_programs::{fp8_base_record, program_namespace, select_card_plans}, MlaKvLayout, PhysicalKvLayout};
+    const OTHER_RECIPE: &str = "another record's recipe";
+    // Reading a copy's scratch changes a plan, and reading its recipe fails one.
+    let spoil = |plan: &mut serde_json::Value| {
+        plan["scratch_bytes_at_capacity"] = serde_json::json!({"scratch": 64u64 << 30});
+        if let Some(recipe) = plan.get_mut("geometry").and_then(|geometry| geometry.get_mut("attention_plan_scratch")) {
+            *recipe = OTHER_RECIPE.into();
+        }
+    };
     let hf_home = require_installed_hf_home(scope, std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
     let programs = installed_example_programs(
         std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
@@ -1506,12 +1515,29 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
             if !names.insert(other.clone()) { continue; }
             let mut copy = entry.clone();
             copy["name"] = other.into();
-            copy["scratch_bytes_at_capacity"] = serde_json::json!({"scratch": 64u64 << 30});
+            spoil(&mut copy);
+            // `select_card_plans` replaces a program's scratch and geometry with its card plan's.
+            for card in copy.get_mut("card_plans").and_then(|plans| plans.as_array_mut()).into_iter().flatten() { spoil(card); }
             extra.push(copy);
         }
     }
     assert!(extra.len() > 351, "{} other-record programs", extra.len());
     mixed["programs"].as_array_mut().unwrap().extend(extra);
+    // The card plans stay valid, and both values are still there after the planner's own selection on each card.
+    for sms in [170, 188] {
+        let mut selected = mixed.clone();
+        select_card_plans(&mut selected, sms).unwrap();
+        let (mut with_cards, mut recipes) = (0, 0);
+        for program in selected["programs"].as_array().unwrap().iter().filter(|program| names.contains(program["name"].as_str().unwrap())) {
+            assert_eq!(program["scratch_bytes_at_capacity"], serde_json::json!({"scratch": 64u64 << 30}), "{sms} SMs: {}", program["name"]);
+            let recipe = program["geometry"].get("attention_plan_scratch");
+            assert!(recipe.is_none_or(|recipe| recipe == OTHER_RECIPE), "{sms} SMs: {}", program["name"]);
+            with_cards += usize::from(program.get("card_plans").is_some());
+            recipes += usize::from(recipe.is_some());
+        }
+        assert!(with_cards > 0 && recipes >= with_cards, "{sms} SMs: {recipes} copies have a recipe and {with_cards} have card plans");
+        eprintln!("{scope}: after card selection for {sms} SMs, {} copies: {with_cards} with card plans, {recipes} with an invalid recipe", names.len());
+    }
     let files = tempfile::tempdir().unwrap();
     let publication = programs.parent().unwrap().parent().unwrap().canonicalize().unwrap();
     let copies = [("published", &base), ("mixed", &mixed)].map(|(label, manifest)| {
@@ -1542,11 +1568,11 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
             && keep(path.file_name().unwrap().to_str().unwrap()))
         .collect::<Vec<_>>();
     examples.sort();
-    let (mut differ, mut planned, mut cases) = (Vec::new(), std::collections::BTreeSet::new(), 0);
+    let (mut differ, mut unfit, mut planned, mut cases) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new(), 0);
     for example in &examples {
         let name = example.file_name().unwrap().to_str().unwrap().to_owned();
         let raw = std::fs::read_to_string(example).unwrap();
-        let config = raw.lines().filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
+        let config = raw.lines().filter(|line| !line.trim_start().starts_with('#')).filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
         let revision = config.get("MODEL_REVISION").copied();
         require_installed_snapshot(&name, config["MODEL_ID"], revision, &hf_home);
         let mut options: Vec<&[&str]> = vec![&["--speculator", "off"], &[]];
@@ -1585,12 +1611,16 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
                 let group = ["glm53-flash", "glm53", "mistral-large4"].into_iter()
                     .find(|prefix| name.starts_with(prefix)).unwrap_or(&name);
                 planned.insert((group.to_owned(), config["RTX_GPUS"].to_owned()));
+            } else if name.starts_with("glm53") || name.starts_with("mistral-large4") {
+                unfit.push(format!("{name} {option:?}"));
             }
         }
     }
     assert!(differ.is_empty(), "other MLA records changed these plans:\n{}", differ.join("\n"));
     eprintln!("{scope}: {cases} cases in {} configs; plans that fit: {planned:?}", examples.len());
-    for (group, gpus) in [("glm53", "1"), ("glm53", "2"), ("glm53-flash", "1"), ("glm53-flash", "2")] {
+    assert!(unfit.is_empty(), "these plans don't fit, so they can't show a change:\n{}", unfit.join("\n"));
+    for (group, gpus) in [("glm53", "1"), ("glm53", "2"), ("glm53-flash", "1"), ("glm53-flash", "2"),
+        ("mistral-large4", "1"), ("mistral-large4", "2")] {
         assert!(planned.contains(&(group.to_owned(), gpus.to_owned())), "no {group} plan fits on {gpus} RTX");
     }
     cases
