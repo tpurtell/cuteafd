@@ -50,8 +50,33 @@ recording each bench's medians. Everything lives under
 pytest's basetemp. Submodules are initialized at their pinned commits first.
 Compiling (cargo test --no-run) holds a build slot (scripts/build/build-slot.sh,
 slot 0 is build.lock); running the tests holds none. Each suite has its own
-timeout. The python is the checkout's .venv, else <cache root>/gate-venv,
-else the main checkout's .venv, verified against scripts/dev/gate-requirements.txt.
+timeout. The python is the worktree's own .venv, else <cache root>/gate-venv,
+verified against scripts/dev/gate-requirements.txt. The gate stops when neither
+works. It never uses a main checkout's .venv or another checkout's.
+
+Inherited settings (scripts/lib/gate_privacy.py SETTINGS): the gate restarts itself
+once with only the settings listed there, and stops if any other is left. Each child
+gets only its own share. Unlisted names are removed whatever they are called, and
+RUSTFLAGS, CC and CXX are not listed, so a caller cannot change them. A listed
+setting that is present but invalid stops the gate before any test; the message
+names it and withholds its value. Script tests get no PeerSwarm, cache-root or
+build settings. Lease settings reach only the PeerSwarm lock commands; after
+`resource exec` grants the build lock, Cargo keeps just its CARGO_BUILD_JOBS limit.
+`cargo fetch --locked` runs first with HOME's Git configuration. Builds and tests
+then run offline, without Git's global or system configuration or the saved
+Hugging Face login.
+
+This does not keep secrets from every test. Tests run as the same user and can
+still open private files (HOME stays real for Rust tests) or read /proc for the
+processes above the gate. It limits what tests inherit and what the gate shares.
+
+Raw output is private: each run writes new owner-only (0600) files in its own 0700
+logs/private-<run>/ directory, nextest's JUnit report included. The job log, stdout,
+cpu-gate.md and cpu-gate.json hold fixed reasons, counts and test names only. A
+name's words must appear in the gated source's tracked files. Other parameters
+become their place in collection order ([case 3]); anything else is numbered and
+withheld. --base compares full ids in memory, and fails when it cannot tell them
+apart. When something is withheld, read the private log.
 
 The verdict comes from the parsed test summaries, never from an exit code
 alone: a suite passes only when its summaries report more than zero tests and
@@ -72,6 +97,7 @@ stay.
 from __future__ import annotations
 
 import argparse
+import builtins
 from contextlib import contextmanager, nullcontext
 import fcntl
 import importlib.util
@@ -87,6 +113,7 @@ import shutil
 import signal
 import stat
 import threading
+import traceback
 import xml.etree.ElementTree as ET
 import sys
 import time
@@ -95,6 +122,7 @@ import uuid
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
+import gate_privacy as privacy  # noqa: E402
 _default_cache_root = cuteafd_paths.cache_root(REPO)
 BUILDS = cuteafd_paths.builds_root(REPO)
 GATE_REQUIREMENTS = REPO / 'scripts/dev/gate-requirements.txt'
@@ -159,12 +187,14 @@ INSTALLED_INPUT_TESTS = (
     *LIVE_PLANNERS,
     *INSTALLED_PLANNERS,
 )
-PLACEMENT_INPUT_ERROR = re.compile(
-    r'stale V4 placement inputs:[^\n]*?regenerate inputs'
-    r'|missing live V4 inputs at [^\n]+'
-    r'|required (?:installed )?PROGRAMS(?:\.json)?(?: missing)?: [^\n]+'
-    r'|missing placement (?:provenance|input) [^\n]+'
-    r'|stale placement inputs: [^\n]+'
+# Fixed codes for planner input failures. Test output is only matched, never copied.
+PLACEMENT_INPUT_REASONS = (
+    ('stale-v4-placement-inputs', re.compile(r'stale V4 placement inputs:[^\n]*?regenerate inputs')),
+    ('missing-live-v4-inputs', re.compile(r'missing live V4 inputs at [^\n]+')),
+    ('missing-programs-manifest', re.compile(r'required (?:installed )?PROGRAMS(?:\.json)?(?: missing)?: [^\n]+')),
+    ('missing-placement-provenance', re.compile(r'missing placement provenance [^\n]+')),
+    ('missing-placement-input', re.compile(r'missing placement input [^\n]+')),
+    ('stale-placement-inputs', re.compile(r'stale placement inputs: [^\n]+')),
 )
 # Hermetic matrices still >=10s on raptor (2026-11-07), plus external inputs.
 FULL_TESTS = (
@@ -193,25 +223,22 @@ NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 TOOLCHAIN = ('cargo', 'rustc')
 HOMEBREW_BIN = Path('/home/linuxbrew/.linuxbrew/bin')
 RUSTUP_HOME = Path('/opt/rustup')
-CARGO_RESULT = re.compile(r'^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored', re.M)
+CARGO_RESULT = re.compile(r'^test result: (?:ok|FAILED)\. (\d{1,6}) passed; (\d{1,6}) failed; (\d{1,6}) ignored', re.M)
 CARGO_FAIL = re.compile(r'^test (\S+) \.\.\. FAILED$', re.M)
-CARGO_PANIC_ID = re.compile(r"^---- (\S+) stdout ----$", re.M)
-PYTEST_SUMMARY = re.compile(r'^=*\s*(.*?\b(?:passed|failed|error|errors|no tests ran)\b.*?) in [\d.]+s', re.M)
-PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S+)', re.M)
+RUSTC_ERROR = re.compile(r'^error(?:\[(E\d{4})\])?[: ]', re.M)
+# Numbers and pytest's own words only, so the matched text can be shown.
+PYTEST_SUMMARY = re.compile(
+    r'^=*\s*((?:\d{1,6} (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:, )?)+|no tests ran)'
+    r' in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
+PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S.*)$', re.M)
 # Release benches with a bound: (crate, label, test target, test-name filter, environment).
 BENCHES = (('cuteafd-core', 'draft_history_bench', 'all', 'draft_history_host_cost_per_round',
             {'CUTEAFD_POLICY_BENCH_MAX_US': '1200'}),)
 BENCH_MEDIANS = re.compile(r'medians: (.*?)(?:, total|$)', re.M)
-BENCH_VALUE = re.compile(r'(\w+) ([\d.]+) us')
+BENCH_VALUE = re.compile(r'\b(round|plan|shape|observe) (\d{1,7}(?:\.\d{1,3})?) us')
 CMAKE_LAUNCHER_ENV = re.compile(r'CMAKE_.*_COMPILER_LAUNCHER\Z')
 SCRUBBED_ENV_PREFIXES = ('CUTEAFD_KACHE', 'KACHE_', 'CUTEAFD_SCCACHE', 'SCCACHE_')
 SCRUBBED_ENV_NAMES = ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')
-# The gate's own lease and, on a PeerSwarm worker host, the parent job's fenced lease it
-# borrows. They belong to the gate's process tree (its build-slot turns), never to the tests:
-# a fixture that runs peerswarm or hwlock on its own scratch root must see an unleased host.
-LEASE_ENV_NAMES = ('PEERSWARM_HOST_ROLE',)
-LEASE_ENV_PREFIXES = ('PEERSWARM_REMOTE_', 'PEERSWARM_PARENT_')
-LEASE_ENV_SUFFIX = '_LOCKS_HELD'  # PEERSWARM_LOCKS_HELD and every compat *_LOCKS_HELD
 # Per-run scratch under head/ and base/, deleted on exit unless --keep.
 SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-release')
 SCRATCH_TOP = 10
@@ -225,23 +252,72 @@ STOPPING = threading.Event()
 TERMINATED_SIGNAL = None
 GATE_LEASE_WAIT = 7200
 GATE_LEASE_POLL = 1.0
+RUN_ID = uuid.uuid4().hex[:12]
+CLEAN_FLAG = '--restarted-with-clean-environment'
+BAD_SETTING_EXIT = 78
+# Where failed helpers' raw output goes; main() sets it once the task directory is known.
+HELPER_LOGS = None
 
 
 def log(message):
     print(f'cpu-gate: {message}', file=sys.stderr, flush=True)
 
 
+def private_logs(root):
+    """This run's owner-only directory for raw output; nothing in it is ever reused."""
+    return privacy.private_directory(root / 'logs' / f'private-{RUN_ID}')
+
+
+def keep_output(label, *texts):
+    """Save raw helper output privately; return the words that say where."""
+    if HELPER_LOGS is None:
+        return 'output withheld'
+    try:
+        return f'private log {privacy.save_private(HELPER_LOGS, label, *texts)}'
+    except OSError:
+        return 'output withheld; its private log could not be written'
+
+
+def error_kind(error):
+    """A built-in exception's class name. Its text may quote child output or a setting."""
+    return next(kind.__name__ for kind in type(error).__mro__ if getattr(builtins, kind.__name__, None) is kind)
+
+
+def child_env(*receivers):
+    """The checked settings for a child of this process (see gate_privacy.SETTINGS)."""
+    return privacy.select(os.environ, REPO, *receivers)
+
+
+def lock_env(env):
+    """env plus the lease settings. Only for a PeerSwarm lock command."""
+    held = child_env(privacy.LOCK)
+    return {**env, **{name: held[name] for name in privacy.LOCK_NAMES if name in held},
+            **{name: os.environ[name] for name in ('PEERSWARM_ROOT', 'PEERSWARM_BIN') if name in os.environ}}
+
+
+def lookup_env(env):
+    """env plus the gate's own cache and build root overrides, for path lookup only."""
+    return {**{name: os.environ[name] for name in privacy.PATH_LOOKUP if name in os.environ}, **env}
+
+
 def checked(cmd, **kwargs):
-    result = subprocess.run(cmd, text=True, capture_output=True, **kwargs)
+    name = f'{Path(cmd[0]).name} {" ".join(str(part) for part in cmd[1:3])}'
+    kwargs.setdefault('env', child_env())
+    try:
+        result = subprocess.run(cmd, encoding='utf-8', errors='replace', capture_output=True, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        raise SystemExit(f'cpu-gate: {name} timed out ({keep_output("helper", error.stdout, error.stderr)})') from None
+    except OSError as error:
+        raise SystemExit(f'cpu-gate: {name} did not start ({error_kind(error)})') from None
     if result.returncode:
-        raise SystemExit(f'cpu-gate: {cmd[0]} {" ".join(cmd[1:3])} failed: {(result.stderr or result.stdout).strip()[-400:]}')
+        raise SystemExit(f'cpu-gate: {name} failed (exit {result.returncode}; '
+                         f'{keep_output("helper", result.stdout, result.stderr)})')
     return result.stdout
 
 
 def gate_venv_for(env=None):
     """Shared host gate venv (<cache root>/gate-venv, peerswarm.state/caches/gate-venv);
-    preferred over a main checkout's .venv so worktrees on maxq never fall back to the
-    quant venv."""
+    the only shared one the gate uses, so maxq's quant venv is never touched."""
     return cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
 
 
@@ -262,15 +338,17 @@ def installed_packages(python):
     probe = ('import importlib.metadata as m, json, re; '
              'print(json.dumps({re.sub(r"[-_.]+", "-", d.metadata["Name"]).lower(): d.version '
              'for d in m.distributions() if d.metadata.get("Name")}))')
-    result = subprocess.run([str(python), '-c', probe], text=True, capture_output=True, timeout=30)
-    if result.returncode:
-        raise SystemExit(f'cpu-gate: failed to inspect venv {python}: {(result.stderr or result.stdout).strip()[-400:]}')
-    return json.loads(result.stdout)
+    try:
+        return json.loads(checked([str(python), '-I', '-c', probe], timeout=30))
+    except ValueError:
+        raise SystemExit(f'cpu-gate: {python} did not list its packages') from None
 
 
 def check_venv(python, requirements=GATE_REQUIREMENTS):
     expected = parse_requirements(requirements)
-    actual = installed_packages(python)
+    plain = re.compile(r'[A-Za-z0-9._+!-]{1,64}')
+    actual = {name: version if plain.fullmatch(str(version)) else 'unreadable'
+              for name, version in installed_packages(python).items() if plain.fullmatch(name)}
     missing = [f'{name}=={ver}' for name, ver in sorted(expected.items()) if name not in actual]
     wrong = [f'{name}=={actual[name]} (expected {ver})' for name, ver in sorted(expected.items())
              if name in actual and actual[name] != ver]
@@ -286,14 +364,23 @@ def check_venv(python, requirements=GATE_REQUIREMENTS):
 
 
 def python_for(source):
-    common = Path(checked(['git', '-C', str(source), 'rev-parse', '--path-format=absolute', '--git-common-dir']).strip()).parent
-    candidates = [*([] if source.resolve() == common.resolve() else [source / '.venv/bin/python']),
-                  gate_venv_for() / 'bin/python', REPO / '.venv/bin/python', common / '.venv/bin/python']
-    for candidate in candidates:
-        if candidate.is_file():
-            return check_venv(candidate)
-    raise SystemExit(f'cpu-gate: no .venv here, in {gate_venv_for()}, or in the main checkout '
-                     f'(uv venv --python 3.12 .venv && uv pip sync --python .venv/bin/python {GATE_REQUIREMENTS}; see AGENTS.md)')
+    """The worktree's own .venv, else the gate venv. Never a main checkout's .venv, not even
+    through a link: it can be a protected quant venv (maxq). Never another checkout's."""
+    source = Path(source).resolve()
+    own = source / '.venv'
+    shared = gate_venv_for()
+    if own.is_dir() and own.resolve() == own and not privacy.in_main_venv(own, source):
+        venv = own
+    elif privacy.in_main_venv(shared, source) or privacy.in_main_venv(shared, REPO):
+        raise SystemExit(f"cpu-gate: {shared} links into the main checkout's .venv, which the gate never uses")
+    else:
+        venv = shared
+    python = venv / 'bin/python'
+    if not python.is_file():
+        raise SystemExit(f'cpu-gate: no usable gate Python at {python} '
+                         f'(create {shared} with: uv venv --python 3.12 {shared} && '
+                         f'uv pip sync --python {shared}/bin/python {GATE_REQUIREMENTS})')
+    return check_venv(python)
 
 
 def prepare(source, root, owned=False):
@@ -321,7 +408,8 @@ def pin_changes(source):
         # --ignore-submodules=dirty: only a moved commit counts, not edits inside a submodule.
         cmd = ['git', '-C', str(source), 'diff', '--raw', '--ignore-submodules=dirty']
         out = subprocess.run(cmd + (['--cached'] if cached else []) + ['HEAD'],
-                             capture_output=True, text=True, check=True).stdout
+                             capture_output=True, encoding='utf-8', errors='replace', check=True,
+                             env=child_env()).stdout
         for line in out.splitlines():
             meta, _, path = line.partition('\t')
             if '160000' in meta.split()[:2]:
@@ -331,7 +419,7 @@ def pin_changes(source):
 
 def run_logged(cmd, log_path, env, cwd, timeout):
     started = time.monotonic()
-    with open(log_path, 'w') as output:
+    with privacy.create_private(log_path) as output:
         if STOPPING.is_set():
             output.write('cpu-gate: terminated before start\n')
             return 130, 0.0
@@ -541,7 +629,8 @@ def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
     a rustup that cannot answer leaves the caller on the other candidates."""
     if not root.is_dir():
         return None
-    env = dict(os.environ if env is None else env, RUSTUP_HOME=str(root))
+    env, _ = scrub_lease_env(child_env(privacy.BUILD) if env is None else env)
+    env['RUSTUP_HOME'] = str(root)
     rustup = root / 'bin/rustup'
     if not (rustup.is_file() and os.access(rustup, os.X_OK)):
         found = shutil.which('rustup', path=env.get('PATH'))
@@ -549,7 +638,7 @@ def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
             return None
         rustup = Path(found)
     try:
-        result = subprocess.run([str(rustup), 'which', 'cargo'], capture_output=True, text=True,
+        result = subprocess.run([str(rustup), 'which', 'cargo'], capture_output=True, encoding='utf-8', errors='replace',
                                 timeout=10, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -572,6 +661,17 @@ def resolved_child_tools(env):
     tools = {name: shutil.which(name, path=path) for name in
              ('cargo', 'rustc', 'nasm', 'cmake', 'cc', 'c++', 'make', 'ninja', 'pkg-config')}
     return path, dict(toolchain_bin=str(toolchain) if toolchain else None, tools=tools)
+
+
+def compile_failure(path, code):
+    """Fixed words, rustc error codes and counts from a build log; never its text."""
+    if code == privacy.BAD_JOB_LIMIT_EXIT:
+        return 'invalid-setting: CARGO_BUILD_JOBS from the build lock (value withheld)'
+    found = RUSTC_ERROR.findall(path.read_text(errors='replace'))
+    if found:
+        codes = sorted({error for error in found if error})[:5]
+        return ', '.join([*codes, f'{len(found)} error lines']) + f' (exit {code}; private log {path})'
+    return f'exit {code}; missing or unsuccessful build-finished event (private log {path})'
 
 
 def cargo_build_succeeded(path):
@@ -605,83 +705,104 @@ def scrub_compiler_cache_env(env):
 
 
 def scrub_lease_env(env):
-    """Test-suite env without lease or fence state (see LEASE_ENV_NAMES)."""
-    cleaned = dict(env)
-    scrubbed = sorted(key for key in cleaned if key in LEASE_ENV_NAMES or key.startswith(LEASE_ENV_PREFIXES)
-                      or key.endswith(LEASE_ENV_SUFFIX))
-    for key in scrubbed:
-        cleaned.pop(key)
-    return cleaned, scrubbed
+    """env without lease or fence state, and the listed names that were removed."""
+    return ({name: value for name, value in env.items() if name not in privacy.LOCK_NAMES},
+            sorted(name for name in privacy.LOCK_NAMES if name in env))
+
+
+def listed(names):
+    """Only names written in gate_privacy; any other name could be outside text."""
+    return sorted(set(names) & {*privacy.SETTINGS, *privacy.CACHE_OUTPUTS})
 
 
 def compiler_cache_env(source, root, env):
     """Use the shipping fail-soft wrapper, with per-run config and local arch stores."""
     env = dict(env)
-    env.setdefault('CARGO_HOME', str(persistent_cargo_home(env)))
+    env.setdefault('CARGO_HOME', str(persistent_cargo_home(lookup_env(env))))
     if env.get('CUTEAFD_BUILD_CACHES') == 'off':
         env, _ = scrub_compiler_cache_env(env)
         return env
-    cache_dir = cuteafd_paths.cache_root(source, env)
+    cache_dir = cuteafd_paths.cache_root(source, lookup_env(env))
     native = cache_dir / 'tools' / platform.machine() / 'kache'
     env['CUTEAFD_KACHE'] = env.get('CUTEAFD_KACHE') or (str(native) if native.is_file() else '1')
     env.setdefault('CUTEAFD_KACHE_CACHE_DIR', str(cache_dir / 'kache'))
-    # Reinitialize managed launchers: the inherited config/shims belong to the
-    # caller's build. Preserve cache paths and unmanaged compiler wrappers.
-    if env.get('CUTEAFD_KACHE_ACTIVE') and env.get('RUSTC_WRAPPER', '').endswith('/compiler-cache.sh'):
-        for key in ('RUSTC_WRAPPER', 'CMAKE_C_COMPILER_LAUNCHER', 'CMAKE_CXX_COMPILER_LAUNCHER'):
-            env.pop(key, None)
-        for key in ('CC', 'CXX'):
-            if env.get(key, '').startswith(env.get('CUTEAFD_KACHE_SHIM_DIR', '/nonexistent') + '/'):
-                env.pop(key, None)
+    # Set up managed launchers again: an inherited one belongs to the caller's build.
+    # Keep cache paths and unmanaged compiler wrappers.
+    for key in ('RUSTC_WRAPPER', 'CMAKE_C_COMPILER_LAUNCHER', 'CMAKE_CXX_COMPILER_LAUNCHER'):
+        if env.get(key, '').endswith('/compiler-cache.sh'):
+            env.pop(key)
     for key in ('CUTEAFD_KACHE_ACTIVE', 'CUTEAFD_KACHE_MODE', 'CUTEAFD_KACHE_WARNING_DIR'):
         env.pop(key, None)
     helper = str(source / 'scripts/build/compiler-cache.sh')
-    command = "source \"$1\"; cuteafd_compiler_cache_setup \"$2\"; exec python3 -c 'import os,json; print(json.dumps(dict(os.environ)))'"
+    # Return only the names the helper exports, on a pipe of its own. Anything else it
+    # prints, on any path through it, is saved privately and never read back or logged.
+    command = ('source "$1" >&2; cuteafd_compiler_cache_setup "$2" >&2; exec python3 -I -c '
+               "'import json,os,sys; json.dump({k: os.environ[k] for k in sys.argv[1].split(\",\") if k in os.environ}, sys.stdout)'"
+               ' "$3"')
+    reason = raw = None
     try:
-        result = subprocess.run(['bash', '-c', command, 'cpu-gate', helper, str(root)],
-                                env=env, text=True, capture_output=True, timeout=30)
-        if result.stderr:
-            log(result.stderr.strip())
-        if result.returncode == 0:
-            return json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        log(f'warning: compiler cache setup unavailable: {error}; using plain compilers')
-    else:
-        log('warning: compiler cache setup failed; using plain compilers')
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-c', command, 'cpu-gate', helper, str(root),
+                                 ','.join(privacy.CACHE_OUTPUTS)], env=env, capture_output=True, timeout=30)
+        raw = (result.stderr,)
+        if result.returncode:
+            reason = 'setup failed'
+        else:
+            exported = json.loads(result.stdout)
+            if not (isinstance(exported, dict) and set(exported) <= set(privacy.CACHE_OUTPUTS)
+                    and all(isinstance(value, str) for value in exported.values())):
+                reason = 'setup returned unexpected output'
+            else:
+                if result.stderr:
+                    state = 'kache is on' if exported.get('CUTEAFD_KACHE_ACTIVE') else 'using plain compilers'
+                    log(f'warning: compiler cache setup printed a warning; {state} '
+                        f'({keep_output("compiler-cache", result.stderr)})')
+                return {**env, **exported}
+    except subprocess.TimeoutExpired as error:
+        reason, raw = 'setup timed out', (error.stdout, error.stderr)
+    except (OSError, ValueError) as error:
+        reason = f'setup unavailable ({error_kind(error)})'
+    log(f'warning: compiler cache {reason}; using plain compilers ({keep_output("compiler-cache", *(raw or ()))})')
     env, _ = scrub_compiler_cache_env(env)
     return env
 
 
+VERSION_TEXT = {'rustc': re.compile(r'^rustc (\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d{1,3})?)?) \(([0-9a-f]{7,12}) ', re.M),
+                'cargo': re.compile(r'^cargo (\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d{1,3})?)?) \(([0-9a-f]{7,12}) ', re.M)}
+KACHE_STATS = ('local_hits', 'remote_hits', 'prefetch_hits', 'misses')
+
+
 def compiler_cache_receipt(env, target):
+    """Fixed words, counts, gate paths and parsed versions; never the tools' own text."""
     active = env.get('CUTEAFD_KACHE_ACTIVE')
     warning = Path(env.get('CUTEAFD_KACHE_WARNING_DIR', '/nonexistent')) / 'first-failure'
     event_root = str(Path(env['KACHE_CONFIG']).parent.parent) if env.get('KACHE_CONFIG') else str(target.parent)
     record = dict(event_root=event_root, mode='fallback' if warning.is_file() else 'kache' if active else 'plain',
-                  target=str(target), wrapper=env.get('RUSTC_WRAPPER', ''),
-                  cache_dir=env.get('KACHE_CACHE_DIR'), hits=None, misses=None,
-                  rustflags=env.get('RUSTFLAGS', ''), cargo_encoded_rustflags=env.get('CARGO_ENCODED_RUSTFLAGS', ''))
-    timeouts = sorted(warning.parent.glob('timeouts/*'))
-    record['invocation_timeouts'] = [path.read_text(errors='replace').strip() for path in timeouts if path.is_file()]
-    if timeouts and not warning.is_file():
+                  target=str(target), hits=None, misses=None)
+    record['invocation_timeouts'] = sum(path.is_file() for path in warning.parent.glob('timeouts/*'))
+    if record['invocation_timeouts'] and not warning.is_file():
         record['mode'] = 'kache-with-timeouts'
     if warning.is_file():
-        record['fallback'] = warning.read_text(errors='replace').strip()
+        record['fallback_record'] = str(warning)
     for name, command in (('rustc', ['rustc', '-vV']), ('cargo', ['cargo', '-V'])):
+        record[name] = None
         try:
-            version = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
-            record[name] = version.stdout.strip() if version.returncode == 0 else None
+            version = subprocess.run(command, env=env, capture_output=True, encoding='utf-8', errors='replace', timeout=5)
+            found = VERSION_TEXT[name].search(version.stdout) if version.returncode == 0 else None
+            record[name] = f'{found[1]} ({found[2]})' if found else None
         except (OSError, subprocess.SubprocessError):
-            record[name] = None
+            pass
     if active:
         try:
             result = subprocess.run([active, '--json', 'stats', '--root', event_root, '--full'],
-                                    env=env, capture_output=True, text=True, timeout=15)
+                                    env=env, capture_output=True, encoding='utf-8', errors='replace', timeout=15)
             payload = json.loads(result.stdout)
-            stats = payload.get('report', payload)['summary']
-            record.update(hits=sum(stats.get(k, 0) for k in ('local_hits', 'remote_hits', 'prefetch_hits')),
-                          misses=stats['misses'], stats=stats)
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-            record['stats_error'] = str(error)
+            summary = payload.get('report', payload)['summary']
+            stats = {name: int(summary.get(name, 0)) for name in KACHE_STATS[:3]} | {'misses': int(summary['misses'])}
+            if not all(0 <= value < 10 ** 9 for value in stats.values()):
+                raise ValueError
+            record.update(hits=sum(stats[name] for name in KACHE_STATS[:3]), misses=stats['misses'], stats=stats)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            record['stats_error'] = 'kache stats unavailable'
     return record
 
 
@@ -715,9 +836,10 @@ def gate_lease(directory=None, slots=None, timeout=GATE_LEASE_WAIT):
         ) as grant:
             wait_s = round(time.monotonic() - started, 3)
             allocated = (grant or {}).get('slots', {}).get('cpu-gate', [0])
-            slot = allocated[0] if allocated else 0
-            log(f'gate lease {slot}/{effective_slots} acquired after {wait_s:.1f}s (ticket #{(grant or {}).get("ticket_seq")})')
-            yield dict(slot=slot, slots=effective_slots, ticket=(grant or {}).get('ticket_seq', 0), wait_s=wait_s)
+            slot = int(allocated[0]) if allocated else 0
+            ticket = int((grant or {}).get('ticket_seq') or 0)
+            log(f'gate lease {slot}/{effective_slots} acquired after {wait_s:.1f}s (ticket #{ticket})')
+            yield dict(slot=slot, slots=effective_slots, ticket=ticket, wait_s=wait_s)
     except HWLOCK.Cancelled as exc:
         raise KeyboardInterrupt('terminated while waiting for gate lease') from exc
     finally:
@@ -758,8 +880,19 @@ def placement_inputs(source, env, args):
     try:
         fingerprints = publications.checkout_fingerprints(source)
     except (OSError, ValueError, KeyError, AttributeError) as error:
-        return {}, f'cannot compute placement inputs key for {source}: {error}'
-    builds = cuteafd_paths.builds_root(source, env)
+        return {}, f'cannot compute placement inputs key for {source} ({error_kind(error)})'
+    builds = cuteafd_paths.builds_root(source, lookup_env(env))
+
+    def differences(kind, recorded):
+        """Names this checkout's own fingerprint has; a publication's other names are only counted."""
+        names = publications.differing(fingerprints[kind], recorded)
+        ours = {'unreadable INPUTS.json', *publications.FINGERPRINT,
+                *(path for tier in fingerprints[kind].values() if isinstance(tier, dict) for path in tier)}
+        shown = [name for name in names if name in ours]
+        other = len(names) - len(shown)
+        return ', '.join(shown[:6] + ([f'{other} not in this checkout'] if other else [])) + \
+            (' ...' if len(shown) > 6 else '')
+
     required = {'all': not getattr(args, 'cargo_filter', None),
                 'v4': getattr(args, 'full', False) and not getattr(args, 'cargo_filter', None)}
     record, errors = {}, []
@@ -774,9 +907,8 @@ def placement_inputs(source, env, args):
             matches = recorded is not None and publications.inputs_key(recorded) == key
             entry = dict(path=given, how=f'explicit {variable}', key=key, matches=matches)
             if not matches:
-                differing = publications.differing(fingerprints[kind], recorded)
-                errors.append(f'explicit {variable}={given} does not record this checkout\'s inputs key {key[:16]} '
-                              f'(differs: {", ".join(differing[:6])}{" ..." if len(differing) > 6 else ""})')
+                errors.append(f'explicit {variable} (value withheld) does not record this checkout\'s inputs key '
+                              f'{key[:16]} (differs: {differences(kind, recorded)})')
         else:
             path, how = publications.resolve(store, fingerprints[kind])
             entry = dict(key=key, how=how, path=None)
@@ -785,14 +917,13 @@ def placement_inputs(source, env, args):
                 entry['engine_commit'] = (publications.recorded_fingerprint(path) or {}).get('engine_commit')
             elif required[kind]:
                 current = publications.recorded_fingerprint(store / 'current')
-                differing = publications.differing(fingerprints[kind], current)
                 compiled = getattr(publications, 'resolve_compiled', lambda *a: None)(store, fingerprints[kind])
                 remedy = (f're-attest it in seconds, no compile (only the selection tier differs): '
                           f'python3 scripts/build/export-placement-inputs.py --reattest-from {compiled} '
                           f'--output {store}/<sha>{" --v4" if kind == "v4" else ""}'
                           if compiled is not None else f'publish one from this commit: {EXPORT_COMMANDS[kind]}')
                 errors.append(f'no {publications.STORES[kind]} publication records this checkout\'s inputs key '
-                              f'{key[:16]} (vs current: {", ".join(differing[:6])}{" ..." if len(differing) > 6 else ""}); '
+                              f'{key[:16]} (vs current: {differences(kind, current)}); '
                               f'{remedy}, then rerun (or set {variable})')
         record[kind] = entry
     record['seconds'] = round(time.monotonic() - started, 3)
@@ -809,7 +940,7 @@ def apply_placement_inputs(env, record):
 
 def validate_full_test_ids(source, root, args, env):
     """Check exclusions against compiled libtest IDs, independently of the runner."""
-    path = root / 'logs/cargo-test-inventory.log'
+    path = private_logs(root) / 'cargo-test-inventory.log'
     code, seconds = run_logged(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked',
                                 '--lib', '--bins', '--tests', '--', '--list', '--format', 'terse'], path, env, source / 'rust', args.cargo_timeout)
     names = {line.removesuffix(': test') for line in path.read_text(errors='replace').splitlines()
@@ -832,7 +963,23 @@ def validate_full_test_ids(source, root, args, env):
     return result
 
 
+def fetch_dependencies(source, root, args, env):
+    """Download locked crates before anything is built; returns an error or None.
+
+    Fetching runs no build script, so only this step keeps HOME's Git configuration
+    (the sparknest dependency is a Git one). Builds and tests then run offline without it."""
+    version = checked(['rustc', '-vV'], env=env, timeout=30)
+    host = re.search(r'^host: ([a-z0-9_]+(?:-[a-z0-9_]+){2,3})$', version, re.M)
+    if not host:
+        return 'dependency fetch failed (no rustc host)'
+    path = private_logs(root) / 'cargo-fetch.log'
+    code, _ = run_logged(['nice', '-n', '19', 'cargo', 'fetch', '--locked', '--target', host[1]],
+                         path, env, source / 'rust', args.cargo_build_timeout)
+    return f'dependency fetch failed (exit {code}; private log {path})' if code else None
+
+
 def cargo(source, root, args, env):
+    env, scrubbed_lease = scrub_lease_env(env)  # before anything can run project code
     run_id = uuid.uuid4().hex[:12]
     env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
@@ -841,37 +988,34 @@ def cargo(source, root, args, env):
     env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
            'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
     env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
-                   str(cuteafd_paths.builds_root(source, env) / 'placement-inputs/current/share/PROGRAMS.json'))
+                   str(cuteafd_paths.builds_root(source, lookup_env(env)) / 'placement-inputs/current/share/PROGRAMS.json'))
     placement = getattr(args, 'placement_inputs', None)
     log('cargo: compiling tests (build slot held while compiling)')
-    build_log = root / 'logs/cargo-build.log'
+    build_log = private_logs(root) / 'cargo-build.log'
     code, build_s = run_logged(
         HWLOCK.exec_argv(
             ['build'],
-            ['cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+            privacy.keep_only(sys.executable, env, [
+                'cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics']),
             nice=19,
             owner='cpu-gate-cargo',
         ),
         build_log,
-        env,
+        lock_env(env),
         source / 'rust',
         args.cargo_build_timeout,
     )
     complete = cargo_build_succeeded(build_log)
     result = dict(suite='cargo', build_exit=code, build_complete=complete, build_s=round(build_s), build_log=str(build_log),
                   compiler_cache=compiler_cache_receipt(env, target),
-                  scrubbed_env=[], deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
+                  scrubbed_env=scrubbed_lease, deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
                   **({'placement_inputs': placement} if placement is not None else {}))
     if code or not complete:
-        tail = [line for line in build_log.read_text(errors='replace').splitlines() if line.startswith('error')][:5]
-        return {**result, 'status': 'failed', 'error': 'compile failed: ' + ('; '.join(tail) or
-                f'exit {code}; missing or unsuccessful build-finished event')}
+        return {**result, 'status': 'failed', 'error': f'compile failed: {compile_failure(build_log, code)}'}
     if not getattr(args, 'cargo_filter', None):
         result.update(validate_full_test_ids(source, root, args, env))
     if 'error' in result:
         return {**result, 'status': 'failed'}
-    # Compiling took its build-slot turn under the lease; the tests run without it.
-    env, result['scrubbed_env'] = scrub_lease_env(env)
     full = getattr(args, 'full', False)
     test_filter = getattr(args, 'cargo_filter', None)
     if not args.skip_live_planners:
@@ -892,7 +1036,7 @@ def cargo(source, root, args, env):
     nextest = nextest_for(env)
     # nextest's store is workspace-relative, independent of CARGO_TARGET_DIR.
     profile_name = 'cpu-gate-full' if full else 'cpu-gate'
-    report = root / f'logs/nextest/{profile_name}/junit.xml'
+    report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
     if nextest:
         config = root / 'nextest.toml'
         profile = source / 'rust/.config/nextest.toml'
@@ -902,7 +1046,7 @@ def cargo(source, root, args, env):
         if full and '[profile.cpu-gate-full]' not in profile_text:
             full_profile = (REPO / 'rust/.config/nextest.toml').read_text().split('[profile.cpu-gate-full]', 1)[1]
             profile_text += '\n[profile.cpu-gate-full]' + full_profile
-        config.write_text('[store]\ndir = ' + json.dumps(str(root / 'logs/nextest')) + '\n' + profile_text)
+        config.write_text('[store]\ndir = ' + json.dumps(str(private_logs(root) / 'nextest')) + '\n' + profile_text)
         test_args = ['nice', '-n', '19', nextest, 'nextest', 'run', '--workspace', '--locked',
                      '--config-file', str(config), '--profile', profile_name, '--no-fail-fast', '--test-threads',
                      env['RUST_TEST_THREADS']]
@@ -914,18 +1058,20 @@ def cargo(source, root, args, env):
     if nextest:
         report.unlink(missing_ok=True)
     log(f"cargo: running tests ({'nextest' if nextest else 'cargo test'}, {env['RUST_TEST_THREADS']} workers, no build slot)")
-    test_log = root / 'logs/cargo-test.log'
+    test_log = private_logs(root) / 'cargo-test.log'
     code, test_s = run_logged(test_args, test_log, env, source / 'rust', args.cargo_timeout)
     text = test_log.read_text(errors='replace')
     totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
     if nextest:
+        if report.is_file():
+            report.chmod(0o600)  # nextest made it with the normal umask, inside our 0700 directory
         totals, nextest_ids = parse_nextest(report)
         if not sum(t[0] + t[1] for t in totals):
             code = code or 1  # Passing doctests cannot mask an empty/missing nextest run.
     passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
     ids = nextest_ids if nextest else sorted(set(CARGO_FAIL.findall(text)))
     if nextest and code != 124 and not test_filter:
-        doc_log = root / 'logs/cargo-doc.log'
+        doc_log = private_logs(root) / 'cargo-doc.log'
         doc_code, doc_s = run_logged(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--doc'],
                                     doc_log, env, source / 'rust', args.cargo_timeout)
         doc_text = doc_log.read_text(errors='replace')
@@ -939,7 +1085,7 @@ def cargo(source, root, args, env):
         test_s += doc_s
     if getattr(args, 'slow', False):
         for crate, name in SLOW_TESTS:
-            slow_log = root / f'logs/slow-{name}.log'
+            slow_log = private_logs(root) / f'slow-{name.replace("::", "-")}.log'
             slow_code, seconds = run_logged(['nice', '-n', '19', 'cargo', 'test', '--locked', '-p', crate,
                                              name, '--', '--ignored'], slow_log, env, source / 'rust', args.cargo_timeout)
             slow_text = slow_log.read_text(errors='replace')
@@ -962,9 +1108,9 @@ def cargo(source, root, args, env):
     else:
         result['status'] = 'pass'
     if result['status'] == 'failed' and set(ids).intersection(INSTALLED_INPUT_TESTS):
-        reasons = sorted(set(PLACEMENT_INPUT_ERROR.findall(text)))
+        reasons = [code for code, pattern in PLACEMENT_INPUT_REASONS if pattern.search(text)]
         if reasons:
-            result['error'] += '; ' + '; '.join(reasons)
+            result['error'] += '; placement inputs: ' + ', '.join(reasons)
     return result
 
 
@@ -988,26 +1134,29 @@ def parse_nextest(report):
 
 def benches(source, root, args, env):
     """Release-mode bound checks: each bench passes only when its test ran and passed."""
+    env, scrubbed_lease = scrub_lease_env(env)
     run_id = uuid.uuid4().hex[:12]
     env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     target = root / f'target-cpu-gate-release-{mode}-{run_id}'
     checked([sys.executable, str(source / 'scripts/build/assert-build-filesystem.py'), str(target)])
     env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16))}
-    result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=[])
+    result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
     build_s = test_s = 0.
     for crate, test, test_target, test_name, bounds in BENCHES:
         log(f'benches: compiling {crate}/{test} (release, build slot held while compiling)')
-        build_log = root / f'logs/bench-{test}-build.log'
+        build_log = private_logs(root) / f'bench-{test}-build.log'
         code, seconds = run_logged(
             HWLOCK.exec_argv(
                 ['build'],
-                ['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, '--no-run', '--message-format=json-render-diagnostics'],
+                privacy.keep_only(sys.executable, env, [
+                    'cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, '--no-run',
+                    '--message-format=json-render-diagnostics']),
                 nice=19,
                 owner='cpu-gate-bench',
             ),
             build_log,
-            env,
+            lock_env(env),
             source / 'rust',
             args.cargo_build_timeout,
         )
@@ -1015,10 +1164,10 @@ def benches(source, root, args, env):
         if code or not cargo_build_succeeded(build_log):
             result['failed'] += 1
             result['failing'].append(test)
-            result.setdefault('errors', []).append(f'{test}: compile exit {code}')
+            result.setdefault('errors', []).append(f'{test}: compile failed: {compile_failure(build_log, code)}')
             continue
-        test_log = root / f'logs/bench-{test}.log'
-        test_env, result['scrubbed_env'] = scrub_lease_env({**env, **bounds})
+        test_log = private_logs(root) / f'bench-{test}.log'
+        test_env = {**env, **bounds}
         code, seconds = run_logged(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
                                     '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env,
                                    source / 'rust', args.cargo_timeout)
@@ -1045,12 +1194,46 @@ def benches(source, root, args, env):
     return result
 
 
+def pytest_ids(source, root, args, env, python, lines):
+    """(full ids, cases, whether every id is certain) for pytest's `FAILED`/`ERROR` lines.
+
+    A full id made only of words from tracked source needs no check. Otherwise pytest lists
+    that file's tests (same safe environment, private log). The line must match one listed
+    id, whose place in that order becomes its case number."""
+    names = privacy.SourceNames([source], env=child_env())
+    ids, pending = {}, []
+    for line in lines:
+        token = line.split(' - ', 1)[0]
+        if names.safe(token):
+            ids[line] = token
+        else:
+            pending.append(line)
+    cases = {}
+    modules = sorted({line.split('::', 1)[0] for line in pending} & set(names.files))
+    if modules:
+        path = private_logs(root) / 'pytest-collect.log'
+        run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+                    '-p', 'no:randomly', '--basetemp', str(root / 'tmp/pytest-collect'), *modules],
+                   path, env, source, args.scripts_timeout)
+        collected = [line for line in path.read_text(errors='replace').splitlines()
+                     if line.split('::', 1)[0] in modules and '::' in line]
+        matched, cases = privacy.match_cases(pending, collected)
+        ids.update(matched)
+    certain = len(ids) == len(set(lines))
+    return sorted({ids.get(line, line) for line in lines}), cases, certain
+
+
 def scripts(source, root, args, env):
     env, scrubbed_env = scrub_compiler_cache_env(env)
     env, scrubbed_lease = scrub_lease_env(env)
-    scrubbed_env = sorted(scrubbed_env + scrubbed_lease)
+    # Script tests need no build, cache-root or PeerSwarm setting (conftest.py sets its own).
+    extra = sorted(name for name in env if name in privacy.SETTINGS or name in privacy.CACHE_OUTPUTS)
+    env = {name: value for name, value in env.items() if name not in extra}
+    scrubbed_env = listed([*scrubbed_env, *scrubbed_lease, *extra])
     python = python_for(source)
-    test_log = root / 'logs/pytest.log'
+    # Launch helpers that look for a Python try this one first.
+    env['CUTEAFD_TEST_PYTHON'] = str(python)
+    test_log = private_logs(root) / 'pytest.log'
     log(f"scripts: pytest ({python}, {getattr(args, 'pytest_jobs', 16)} workers)")
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--basetemp',
            str(root / 'tmp/pytest'), '-n', str(getattr(args, 'pytest_jobs', 16)),
@@ -1059,11 +1242,11 @@ def scripts(source, root, args, env):
     text = test_log.read_text(errors='replace')
     summary = PYTEST_SUMMARY.findall(text)
     counts = {key: int(value) for value, key in re.findall(r'(\d+) (passed|failed|errors?|skipped)', summary[-1] if summary else '')}
-    ids = sorted(set(PYTEST_FAIL.findall(text)))
+    ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text))
     result = dict(suite='scripts', exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
                   passed=counts.get('passed', 0), failed=counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0),
-                  skipped=counts.get('skipped', 0), failing=ids, summary=summary[-1] if summary else None,
-                  scrubbed_env=scrubbed_env)
+                  skipped=counts.get('skipped', 0), failing=ids, cases=cases, ids_certain=certain,
+                  summary=summary[-1] if summary else None, scrubbed_env=scrubbed_env)
     if code == 124:
         result.update(status='failed', error=f'timed out after {args.scripts_timeout} s')
     elif not summary or result['passed'] == 0:
@@ -1087,8 +1270,13 @@ def gate(source, root, args, owned=False):
     # The scratch root lives in peerswarm.state/caches, inside the main checkout's work
     # tree: stop Git discovery at TMPDIR so a test's non-repository temp directory never
     # resolves to that checkout (its HEAD, status or config).
-    env = {**os.environ, 'TMPDIR': str(root / 'tmp'), 'PYTHONDONTWRITEBYTECODE': '1',
-           'GIT_CEILING_DIRECTORIES': str(root / 'tmp')}
+    own = {'TMPDIR': str(root / 'tmp'), 'GIT_CEILING_DIRECTORIES': str(root / 'tmp')}
+    fetch_env = {**child_env(privacy.BUILD), **own}
+    fetch_env.setdefault('CARGO_HOME', str(persistent_cargo_home(lookup_env(fetch_env))))
+    env = {**child_env(privacy.BUILD, privacy.RUST), **own, **privacy.NO_LOGINS,
+           'CARGO_HOME': fetch_env['CARGO_HOME'], 'CARGO_NET_OFFLINE': 'true'}
+    script_env = {**child_env(), **own, **privacy.NO_LOGINS}
+    held = sorted(name for name in privacy.LOCK_NAMES if name in os.environ)
     placement, error = placement_inputs(source, env, args)
     args.placement_inputs = placement
     if error:
@@ -1098,6 +1286,12 @@ def gate(source, root, args, owned=False):
                     suites=[dict(suite='cargo', status='failed', error=f'placement inputs: {error}',
                                  passed=0, failed=0, failing=[], placement_inputs=placement)])
     env = apply_placement_inputs(env, placement)
+    error = fetch_dependencies(source, root, args, fetch_env) if args.cargo or args.benches else None
+    if error:
+        return dict(source=str(source), head=head, dirty=False, moved=False, scratch=[], scrubbed_env=[],
+                    placement_inputs=placement, status='failed', private_logs=str(private_logs(root)),
+                    suites=[dict(suite='cargo' if args.cargo else 'benches', status='failed', error=error,
+                                 passed=0, failed=0, failing=[])])
     scrubbed_env = []
     requested = [fn for enabled, fn in ((args.cargo, cargo), (args.scripts, scripts),
                                          (args.benches, benches)) if enabled]
@@ -1106,19 +1300,104 @@ def gate(source, root, args, owned=False):
         return [fn(source, root, args, env) for fn in requested if fn is not scripts]
     with ThreadPoolExecutor(max_workers=1 if getattr(args, 'jobs', 2) == 1 else 2) as pool:
         rust = pool.submit(rust_suites)
-        python = pool.submit(scripts, source, root, args, env) if args.scripts else None
+        python = pool.submit(scripts, source, root, args, script_env) if args.scripts else None
         suites = rust.result()
         if python is not None:
             suites.append(python.result())
     for suite in suites:
-        suite['scrubbed_env'] = sorted(set(suite.get('scrubbed_env', [])) | set(scrubbed_env))
+        suite['scrubbed_env'] = listed({*suite.get('scrubbed_env', []), *scrubbed_env, *held})
     suites.sort(key=lambda suite: ('cargo', 'scripts', 'benches').index(suite['suite']))
     scratch = scratch_usage(root / 'tmp')
     moved = checked(['git', '-C', str(source), 'rev-parse', 'HEAD']).strip() != head
     dirty = bool(checked(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no']).strip())
     passed = suites and all(s['status'] == 'pass' for s in suites) and not moved
     return dict(source=str(source), head=head, dirty=dirty, moved=moved, suites=suites, scratch=scratch,
-                scrubbed_env=scrubbed_env, placement_inputs=placement, status='pass' if passed else 'failed')
+                scrubbed_env=scrubbed_env, placement_inputs=placement, private_logs=str(private_logs(root)),
+                status='pass' if passed else 'failed')
+
+
+# Everything a receipt may hold. A field that is not listed here is never written.
+RECORD_FIELDS = ('task', 'started', 'verdict', 'status', 'exit', 'error', 'head', 'dirty', 'moved', 'source', 'full',
+                 'skip_live_planners', 'gate_lease', 'resolved_tools', 'scrubbed_env', 'private_logs')
+SUITE_FIELDS = ('suite', 'status', 'error', 'errors', 'exit', 'passed', 'failed', 'ignored', 'skipped', 'binaries',
+                'full', 'summary', 'build_exit', 'build_complete', 'build_s', 'test_s', 'build_log', 'log', 'logs',
+                'python', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain',
+                'inventory_exit', 'inventory_s', 'inventory_log', 'missing_full_tests',
+                'missing_merge_installed_planners', 'skipped_full_tests', 'skipped_live_planners')
+PLACEMENT_FIELDS = ('key', 'how', 'matches')
+
+
+def publishable(record):
+    """The shared form of a record: listed fields, with checked names, commits and paths."""
+    def commit(value):
+        return value if re.fullmatch(r'[0-9a-f]{4,64}', str(value)) else 'unknown'
+
+    def side(part):
+        source = Path(part['source']) if part.get('source') else REPO
+        builds = cuteafd_paths.builds_root(source, lookup_env(child_env()))
+        cases = {}
+        for suite in part['suites']:
+            cases.update(suite.get('cases') or {})
+        names = privacy.SourceNames([source], known=(*FULL_TESTS, *INSTALLED_INPUT_TESTS, *(b[1] for b in BENCHES),
+                                                     *(name for _, name in SLOW_TESTS)),
+                                    env=child_env(), cases=cases)
+
+        def stored(path):
+            return path if Path(path).is_relative_to(builds) and '..' not in Path(path).parts else '(outside the store; withheld)'
+
+        def placement(found):
+            shown = {key: found[key] for key in ('skipped', 'seconds', 'stub') if key in found}
+            for kind in PLACEMENT_VARIABLES:
+                if found.get(kind):
+                    entry = {key: found[kind][key] for key in PLACEMENT_FIELDS if key in found[kind]}
+                    entry['path'] = stored(found[kind]['path']) if found[kind].get('path') else None
+                    if found[kind].get('engine_commit'):
+                        entry['engine_commit'] = commit(found[kind]['engine_commit'])
+                    shown[kind] = entry
+            return shown
+
+        safe = {key: part[key] for key in RECORD_FIELDS if key in part}
+        safe['head'] = commit(part.get('head'))
+        if part.get('placement_inputs') is not None:
+            safe['placement_inputs'] = placement(part['placement_inputs'])
+        safe['suites'] = []
+        for suite in part['suites']:
+            shown = {key: suite[key] for key in SUITE_FIELDS if key in suite}
+            if 'failing' in suite:
+                shown['failing'] = [names.identifier(raw) for raw in suite['failing']]
+            if suite.get('deployment_test_programs'):
+                shown['deployment_test_programs'] = stored(suite['deployment_test_programs'])
+            if suite.get('placement_inputs') is not None:
+                shown['placement_inputs'] = placement(suite['placement_inputs'])
+            safe['suites'].append(shown)
+        scratch = Counter()
+        for entry in part.get('scratch') or []:
+            scratch[names.scratch(entry['name'])] += entry['bytes']
+        safe['scratch'] = [{'name': name, 'bytes': size} for name, size in scratch.most_common()]
+        return safe, names
+
+    safe, names = side(record)
+    if record.get('base'):
+        safe['base'] = side(record['base'])[0]
+    if record.get('new_failing') is not None:
+        safe['new_failing'] = {suite: [names.identifier(raw) for raw in ids]
+                               for suite, ids in record['new_failing'].items()}
+    return safe
+
+
+def publish(record, root):
+    """Write both receipts and return (verdict, text). With no safe summary, the gate fails."""
+    try:
+        safe = publishable(record)
+        text = render(safe)
+        payload = json.dumps(safe, indent=2) + '\n'
+    except Exception as error:
+        safe = dict(task=record['task'], verdict='failed', status='failed', exit=1, head='unknown', dirty=False, suites=[],
+                    error=f'no safe summary ({error_kind(error)}; {keep_output("summary", traceback.format_exc())})')
+        text, payload = render(safe), json.dumps(safe, indent=2) + '\n'
+    (root / 'cpu-gate.json').write_text(payload)
+    (root / 'cpu-gate.md').write_text(text)
+    return safe['verdict'], text
 
 
 def render(record):
@@ -1142,6 +1421,12 @@ def render(record):
             note = (note + '; ' if note else '') + f"{test} medians " + ', '.join(f'{k} {v:.0f} us' for k, v in values.items())
         lines.append(f"| {suite['suite']} | {suite['status']} | {suite.get('passed', '')} | {suite.get('failed', '')} | "
                      f"{suite.get('build_s', 0) + suite.get('inventory_s', 0) + suite.get('test_s', 0)} | {note} |")
+    if record.get('error'):
+        lines += ['', f"Error: {record['error']}"]
+    if record.get('private_logs') and record['verdict'] != 'pass':
+        lines += ['', f"Private logs: `{record['private_logs']}`"]
+    if any(suite.get('ids_certain') is False for suite in record['suites']):
+        lines += ['', 'Some failing ids could not be matched to collected tests; see the private log.']
     for suite in record['suites']:
         placement = suite.get('placement_inputs') or {}
         for kind in ('all', 'v4'):
@@ -1208,6 +1493,8 @@ def main():
         log(f'--jobs {args.jobs}: each suite capped at {cap} workers on this host (CUTEAFD_TEST_THREAD_CAP overrides)')
     root = BUILDS / args.task
     root.mkdir(parents=True, exist_ok=True)
+    global HELPER_LOGS
+    HELPER_LOGS = root / 'logs' / f'private-{RUN_ID}'
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     signal.signal(signal.SIGINT, interrupt)
@@ -1218,8 +1505,7 @@ def main():
             record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
                           head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
                           dirty=False, suites=[dict(suite='cargo', status='failed', error=f'placement inputs: {error}')])
-            (root / 'cpu-gate.json').write_text(json.dumps(record, indent=2) + '\n')
-            (root / 'cpu-gate.md').write_text(render(record))
+            publish(record, root)
             log(f'verdict failed before compiling: placement inputs: {error}')
             return 1
     try:
@@ -1227,15 +1513,29 @@ def main():
         with gate_lease() if whole_gate else nullcontext(None) as lease:
             args.gate_lease = lease
             return run_gate(args, root)
-    except (KeyboardInterrupt, TimeoutError) as error:
-        code = 128 + TERMINATED_SIGNAL if TERMINATED_SIGNAL else 130 if isinstance(error, KeyboardInterrupt) else 75
-        record = dict(task=args.task, verdict='terminated' if code != 75 else 'failed',
-                      status='terminated' if code != 75 else 'failed', exit=code, error=str(error),
-                      head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
-                      dirty=False, suites=[])
-        (root / 'cpu-gate.json').write_text(json.dumps(record, indent=2) + '\n')
-        (root / 'cpu-gate.md').write_text(render(record))
-        log(f"{record['verdict']}: {error} (exit {code})")
+    except (Exception, KeyboardInterrupt, SystemExit) as error:
+        # Never print or save an exception's text here: it can quote a helper's output.
+        # checked() and its callers raise SystemExit with fixed text only.
+        stopped = isinstance(error, KeyboardInterrupt)
+        if stopped:
+            code = 128 + TERMINATED_SIGNAL if TERMINATED_SIGNAL else 130
+            reason = f'signal {int(TERMINATED_SIGNAL)}' if TERMINATED_SIGNAL else 'interrupted'
+        elif isinstance(error, TimeoutError):
+            code, reason = 75, 'timed out waiting for the gate lease'
+        elif isinstance(error, SystemExit):
+            code, reason = 1, error.code if isinstance(error.code, str) else f'stopped (exit {error.code})'
+        elif isinstance(error, privacy.BadSetting):
+            code, reason = BAD_SETTING_EXIT, f'invalid-setting: {error.args[0]} (value withheld)'
+        else:
+            code, reason = 1, f'internal error ({error_kind(error)}; {keep_output("internal", traceback.format_exc())})'
+        try:
+            head = checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip()
+        except (SystemExit, privacy.BadSetting):
+            head = 'unknown'
+        verdict = 'terminated' if stopped else 'failed'
+        publish(dict(task=args.task, verdict=verdict, status=verdict, exit=code, error=reason, head=head,
+                     dirty=False, suites=[]), root)
+        log(f'{verdict}: {reason} (exit {code})')
         return code
     finally:
         if args.keep:
@@ -1268,7 +1568,7 @@ def run_gate(args, root):
         # missing build/report, or unexplained failure must never become green
         # just because both failing-id sets happen to be empty.
         comparable = all(not side.get('moved') and all(
-            suite.get('passed', 0) > 0 and (suite['status'] == 'pass' or (
+            suite.get('passed', 0) > 0 and suite.get('ids_certain', True) and (suite['status'] == 'pass' or (
                 suite.get('failed', 0) > 0
                 and suite['failed'] == len(suite.get('failing', []))
                 and suite.get('exit', 0) != 124
@@ -1278,12 +1578,50 @@ def run_gate(args, root):
         record['verdict'] = 'pass' if comparable and not any(record['new_failing'].values()) else 'failed'
     else:
         record['verdict'] = record['status']
-    (root / 'cpu-gate.json').write_text(json.dumps(record, indent=2) + '\n')
-    (root / 'cpu-gate.md').write_text(render(record))
-    sys.stdout.write(render(record))
-    log(f"verdict {record['verdict']}: {root / 'cpu-gate.md'}")
-    return 0 if record['verdict'] == 'pass' else 1
+    verdict, text = publish(record, root)
+    sys.stdout.write(text)
+    log(f"verdict {verdict}: {root / 'cpu-gate.md'}")
+    return 0 if verdict == 'pass' else 1
+
+
+def restart_clean():
+    """Replace this process (same pid) once, keeping only the listed settings.
+
+    Afterwards this process's own /proc environment is clean too. The flag is an argument,
+    never a setting, and skips nothing: with it, any other setting left stops the gate."""
+    try:
+        clean = privacy.select(os.environ, REPO, *privacy.RECEIVERS)
+    except privacy.BadSetting as error:
+        log(f'invalid-setting: {error.args[0]} (value withheld); stopped before any test')
+        sys.exit(BAD_SETTING_EXIT)
+    if sys.argv[1:2] == [CLEAN_FLAG]:
+        del sys.argv[1]
+        if dict(os.environ) != clean:
+            log('unlisted-settings: settings outside the list are still present; stopped before any test')
+            sys.exit(BAD_SETTING_EXIT)
+        return
+    python = sys.executable
+    if not python or privacy.in_main_venv(Path(python).parent, REPO):
+        python = shutil.which('python3', path=clean['PATH'])
+        if not python:
+            log("no python3 on PATH outside the main checkout's .venv")
+            sys.exit(BAD_SETTING_EXIT)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(python, [python, str(Path(__file__).resolve()), CLEAN_FLAG, *sys.argv[1:]], clean)
+
+
+def entry():
+    restart_clean()
+    try:
+        return main()
+    except privacy.BadSetting as error:
+        log(f'invalid-setting: {error.args[0]} (value withheld); stopped before any test')
+        return BAD_SETTING_EXIT
+    except Exception as error:
+        log(f'internal error ({error_kind(error)}; {keep_output("internal", traceback.format_exc())})')
+        return 1
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(entry())
