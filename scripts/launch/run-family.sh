@@ -1785,8 +1785,9 @@ if [[ ( "$family" == inkling2 || "$family" == inkling2_mini ) && "$coordinator_g
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
-# (the settings-only plan, the records in --config, --speculator off) now, before --restart
-# stops any service; a refusal names the kernels and stops nothing.
+# (the settings-only plan, the records in --config, --speculator off unless the caller sets
+# RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
+# kernels and stops nothing.
 release_kv_record_check() {
   local dir config rc=0 speculator_arg="${RELEASE_KV_CHECK_SPECULATOR:-off}"
   local -a extra_args=()
