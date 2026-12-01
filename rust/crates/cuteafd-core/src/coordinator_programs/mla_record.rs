@@ -16,23 +16,27 @@ use crate::attention::{sparse_mla_precision_stem, AttentionPrecision};
 use crate::{MlaKvLayout, PhysicalKvLayout};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The one family that can select a record other than FP8, so the one whose selection is tracked.
+/// The family whose FP8 choice is tracked too. GLM 5.3 and Mistral Large 4 also select other
+/// records ([`Lane`]), which are tracked, but their FP8 launches are left exactly as they were.
 /// Any other family needs its own program list, a check that its graphs cannot outlive its
-/// programs, and the record in its saved memory figures, before it can be added here.
+/// programs, and the record in its saved memory figures, before it gets a [`Lane`].
 pub const SELECTING_FAMILY: &str = "glm5_flash";
 /// The export name of a manifest entry that [`select_mla_record_manifest`] renamed.
 pub const EXPORT_NAME: &str = "export_name";
-/// Manifest key naming the family and record already selected ([`SELECTING_FAMILY`] only, FP8
-/// included). It exists only in memory, and nothing there hashes or saves that copy.
+/// Manifest key naming the family and record already selected (FP8 only for
+/// [`SELECTING_FAMILY`]). It exists only in memory, and nothing saves that copy.
 pub(super) const SELECTED: &str = "selected_mla_record";
-/// Records per GLM Flash KV page.
+/// Records per latent KV page.
 const PAGE_ROWS: u64 = 64;
 /// The records GLM Flash's NoPE layers can have besides FP8. Every one has its own tag and size.
 const NOPE_RECORDS: [MlaKvLayout; 3] = [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I4];
+/// The records a layer with a RoPE key can have besides FP8 (GLM 5.3, and ML4's RoPE layers).
+const ROPE_RECORDS: [MlaKvLayout; 5] = [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I8RopeI8,
+    MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MlaRecordError {
-    #[error("{family} has no {record} record programs: only GLM 5.3 Flash can select another record")]
+    #[error("{family} has no {record} record programs: only GLM 5.3, GLM 5.3 Flash and Mistral Large 4 can select another record")]
     Family { family: String, record: MlaKvLayout },
     #[error("GLM 5.3 Flash has no {0} record: its layers have no RoPE key")]
     Record(MlaKvLayout),
@@ -118,28 +122,92 @@ enum Listed { No, UnknownTag, Program { base: String, record: MlaKvLayout } }
 
 fn digits(text: &str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) }
 
-/// GLM Flash's record-dependent programs: the explicit list, never a general suffix rule.
-/// `capped` names carry `_m{rows}`; the gather serves any row count and has none.
-fn listed_base(stem: &str, capped: bool) -> bool {
-    if !capped { return stem == "glmf_paged_staging_gather_kv"; }
-    let partial = |rest: &str| rest.split_once("_s").is_some_and(|(begin, splits)| digits(begin) && digits(splits));
-    matches!(stem, "glmf_mla_producer" | "glmf2_mla_producer"
-        | "glmf_sparse_mla_decode" | "glmf_sparse_mla_prefill"
-        | "glmf2_sparse_mla_decode" | "glmf2_sparse_mla_prefill" | "glmf_stage_rank_norm")
-        || stem.strip_prefix("glmf_sparse_mla_partial_h").is_some_and(partial)
+/// A family that can select another record, and its own list of record-dependent programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane { Flash, Glm, Ml4 }
+
+impl Lane {
+    /// The lane of a model family id.
+    fn of(family: &str) -> Option<Self> {
+        match family {
+            SELECTING_FAMILY => Some(Self::Flash),
+            "glm5" => Some(Self::Glm),
+            "mistral_large4" => Some(Self::Ml4),
+            _ => None,
+        }
+    }
+
+    /// A normal program every launch in this lane needs, named when there is no listed one at all.
+    fn required(self) -> &'static str {
+        match self {
+            Self::Flash => "glmf_mla_producer_m64",
+            Self::Glm => "glm_sparse_mla_decode_m64",
+            Self::Ml4 => "ml4_sparse_mla_decode_m64",
+        }
+    }
+
+    /// The record-dependent programs: explicit lists, never a general suffix rule. `capped`
+    /// names carry `_m{rows}`; the gathers serve any row count and have none. ML4's drafter
+    /// (`ml4_draft*`) isn't listed: its ring has its own record, whatever the target's is.
+    fn listed_base(self, stem: &str, capped: bool) -> bool {
+        if !capped {
+            return match self {
+                Self::Flash => stem == "glmf_paged_staging_gather_kv",
+                Self::Glm => stem == "glm_paged_staging_gather_kv",
+                Self::Ml4 => matches!(stem, "ml4_paged_staging_gather_kv" | "ml4_paged_staging_gather_kv_nope"),
+            };
+        }
+        let partial = |prefix: &str| stem.strip_prefix(prefix).and_then(|rest| rest.split_once("_s"))
+            .is_some_and(|(begin, splits)| digits(begin) && digits(splits));
+        match self {
+            Self::Flash => matches!(stem, "glmf_mla_producer" | "glmf2_mla_producer"
+                | "glmf_sparse_mla_decode" | "glmf_sparse_mla_prefill"
+                | "glmf2_sparse_mla_decode" | "glmf2_sparse_mla_prefill" | "glmf_stage_rank_norm")
+                || partial("glmf_sparse_mla_partial_h"),
+            // `producer_bf16` takes BF16 weights: its record is still its own tag's.
+            Self::Glm => matches!(stem, "glm_producer" | "glm2_producer" | "glm_producer_bf16" | "glm2_producer_bf16"
+                | "glm_sparse_mla_decode" | "glm_sparse_mla_prefill"
+                | "glm2_sparse_mla_decode" | "glm2_sparse_mla_prefill"
+                | "glm_stage_rank_pack" | "glm2_stage_rank_pack")
+                || partial("glm_sparse_mla_partial_h"),
+            Self::Ml4 => matches!(stem, "ml4_rank_pack" | "ml4_rank_pack_nope"
+                | "ml4_sparse_mla_decode" | "ml4_sparse_mla_prefill"
+                | "ml4_sparse_mla_nope_decode" | "ml4_sparse_mla_nope_prefill"
+                | "ml42_sparse_mla_decode" | "ml42_sparse_mla_prefill"
+                | "ml42_sparse_mla_nope_decode" | "ml42_sparse_mla_nope_prefill")
+                || partial("ml4_sparse_mla_partial_h") || partial("ml4_sparse_mla_nope_partial_h"),
+        }
+    }
+}
+
+/// Whether listed program `name` (normal or export name) handles records with a RoPE key.
+fn has_rope(name: &str) -> bool { !name.starts_with("glmf") && !name.contains("_nope") }
+
+/// The record a layer stores in a launch with `record`. Without a RoPE key, `i8:i8` is `i8` and
+/// `i4:i8` is `i4`.
+fn stored_record(record: MlaKvLayout, rope: bool) -> MlaKvLayout {
+    match (record, rope) {
+        (MlaKvLayout::I8RopeI8, false) => MlaKvLayout::I8,
+        (MlaKvLayout::I4RopeI8, false) => MlaKvLayout::I4,
+        _ => record,
+    }
 }
 
 /// Classifies one export name, without its BF16-arithmetic `_bf16` ending if it has one.
-fn listed(name: &str) -> Listed {
+fn listed(lane: Lane, name: &str) -> Listed {
     let (stem, cap) = match name.rsplit_once("_m") {
         Some((stem, rows)) if digits(rows) => (stem, Some(rows)),
         _ => (name, None),
     };
     let base = |stem: &str| cap.map_or_else(|| stem.to_owned(), |rows| format!("{stem}_m{rows}"));
-    if listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record: MlaKvLayout::Fp8 }; }
-    for record in NOPE_RECORDS {
-        if let Some(stem) = stem.strip_suffix(record.fp8_base_program_suffix(false)) {
-            if listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record }; }
+    if lane.listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record: MlaKvLayout::Fp8 }; }
+    for record in ROPE_RECORDS {
+        for rope in [true, false] {
+            if stored_record(record, rope) != record { continue; }
+            let Some(stem) = stem.strip_suffix(record.fp8_base_program_suffix(rope)) else { continue };
+            if has_rope(stem) == rope && lane.listed_base(stem, cap.is_some()) {
+                return Listed::Program { base: base(stem), record };
+            }
         }
     }
     // Any other `_kv…` after a listed name, with or without its capacity or `_bf16`, is a record or
@@ -147,7 +215,7 @@ fn listed(name: &str) -> Listed {
     let known = |name: &str| {
         let name = name.strip_suffix("_bf16").unwrap_or(name);
         let stem = name.rsplit_once("_m").filter(|(_, rows)| digits(rows)).map_or(name, |(stem, _)| stem);
-        listed_base(stem, true) || listed_base(stem, false)
+        lane.listed_base(stem, true) || lane.listed_base(stem, false)
     };
     if name.match_indices("_kv").any(|(at, _)| known(&name[..at])) {
         return Listed::UnknownTag;
@@ -162,8 +230,8 @@ fn listed(name: &str) -> Listed {
 pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if record == MlaKvLayout::Fp8 { return Ok(None); }
-    if family != SELECTING_FAMILY { return Err(MlaRecordError::Family { family: family.into(), record }); }
-    if !NOPE_RECORDS.contains(&record) { return Err(MlaRecordError::Record(record)); }
+    let Some(lane) = Lane::of(family) else { return Err(MlaRecordError::Family { family: family.into(), record }) };
+    if lane == Lane::Flash && !NOPE_RECORDS.contains(&record) { return Err(MlaRecordError::Record(record)); }
     let (mut seen, mut bases) = (BTreeSet::new(), BTreeSet::new());
     let mut selection = MlaRecordSelection::empty();
     let mut found = HashMap::new();
@@ -173,10 +241,10 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
             Some((stem, AttentionPrecision::Bf16)) => (stem, true),
             _ => (name, false),
         };
-        match listed(stem) {
+        match listed(lane, stem) {
             Listed::UnknownTag => return Err(MlaRecordError::UnknownTag(name.into())),
             Listed::Program { base, record: own } => {
-                if alternate || own != record {
+                if alternate || own != stored_record(record, has_rope(&base)) {
                     selection.remove.insert(name.into());
                 } else if found.insert(base.clone(), name).is_some() {
                     return Err(MlaRecordError::Duplicate(base));
@@ -194,14 +262,14 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
         selection.rename.insert((*export).into(), base.clone());
     }
     if selection.rename.is_empty() {
-        return Err(MlaRecordError::Missing { record, export: export_name("glmf_mla_producer_m64", record) });
+        return Err(MlaRecordError::Missing { record, export: export_name(lane.required(), record) });
     }
     Ok(Some(selection))
 }
 
 /// The export name of normal program `base` for `record`: the tag goes before `_m{rows}`, else last.
 fn export_name(base: &str, record: MlaKvLayout) -> String {
-    let tag = record.fp8_base_program_suffix(false);
+    let tag = record.fp8_base_program_suffix(has_rope(base));
     match base.rsplit_once("_m") {
         Some((stem, rows)) if digits(rows) => format!("{stem}{tag}_m{rows}"),
         _ => format!("{base}{tag}"),
@@ -210,20 +278,22 @@ fn export_name(base: &str, record: MlaKvLayout) -> String {
 
 /// Checks that export `name`'s own `geometry` says it uses `record`, before it gets its normal name.
 ///
-/// Producers, readers, partials and `rank_norm` report their record's tag and size; both must
-/// match. The gather copies whole pages and reports only sizes, with no tag. Its sizes are enough
-/// **only here**: GLM Flash's records have no RoPE key and their sizes are all different (BF16 1024,
-/// FP8 528, i8 544 and i4 288 bytes; a test keeps that true). RoPE records of two layouts can
-/// have one size, so a family with a RoPE key must check a tag (or another exact fact) instead.
+/// Producers, readers, partials, `rank_norm` and `rank_pack` report their record's tag and size;
+/// both must match. The gathers copy whole pages and report only sizes, with no tag. That is
+/// enough because each layer kind's six (RoPE) or four (NoPE) records all have different sizes,
+/// and the two kinds share none (a test keeps that true). A layout without that property must
+/// check a tag (or another exact fact) instead.
 pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &serde_json::Value)
     -> Result<(), MlaRecordError> {
-    let bytes = record.nope_record_bytes() as u64;
+    let rope = has_rope(name);
+    let record = stored_record(record, rope);
+    let bytes = if rope { record.record_bytes() } else { record.nope_record_bytes() } as u64;
     let check = |field: &'static str, expected: serde_json::Value| {
         let found = &geometry[field];
         (*found == expected).then_some(()).ok_or_else(|| MlaRecordError::Metadata {
             name: name.into(), record, field, expected: expected.to_string(), found: found.to_string() })
     };
-    if name.starts_with("glmf_paged_staging_gather_kv") {
+    if name.contains("_paged_staging_gather_kv") {
         check("row_bytes", bytes.into())?;
         check("page_rows", PAGE_ROWS.into())?;
         check("page_bytes", (bytes * PAGE_ROWS).into())
@@ -236,7 +306,7 @@ pub fn check_mla_record_geometry(name: &str, record: MlaKvLayout, geometry: &ser
 /// Edits the parsed manifest that planning reads, and returns the selection that
 /// `Programs::with_mla_record` later makes on the loaded programs (`None` for FP8). Call it once per copy, on the raw manifest and before precision selection, which
 /// only FP8 then uses. For [`SELECTING_FAMILY`], FP8 only records the choice; FP8 in any other
-/// family changes nothing. Each renamed entry keeps its export name under [`EXPORT_NAME`]. On
+/// family, GLM 5.3 and Mistral Large 4 included, changes nothing. Each renamed entry keeps its export name under [`EXPORT_NAME`]. On
 /// any error the manifest is unchanged.
 ///
 /// A manifest cannot show that precision was selected first (after FP8 precision it equals one
@@ -278,7 +348,11 @@ pub(super) fn select_mla_record_manifest(manifest: &mut serde_json::Value, famil
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::listed as listed_in;
     use serde_json::{json, Value};
+
+    /// GLM Flash's own list.
+    fn listed(name: &str) -> Listed { listed_in(Lane::Flash, name) }
 
     /// Every listed base program, as the published GLM Flash set names them.
     const BASES: [&str; 24] = [
@@ -672,7 +746,7 @@ mod tests {
     #[test]
     fn every_other_family_and_rope_record_is_refused() {
         let all = manifest(mixed());
-        for family in ["glm5", "mistral_large4", "deepseek_v4", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen4", "hy4", "glmf", ""] {
+        for family in ["deepseek_v4", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen4", "hy4", "glmf", ""] {
             for record in NOPE_RECORDS {
                 assert_eq!(refused(&all, family, record), MlaRecordError::Family { family: family.into(), record });
             }
@@ -769,5 +843,119 @@ mod tests {
     fn nope_record_sizes_are_all_different() {
         let sizes: BTreeSet<_> = NOPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8]).map(|r| r.nope_record_bytes()).collect();
         assert_eq!(sizes, BTreeSet::from([288, 528, 544, 1024]));
+    }
+
+    /// The same for GLM 5.3's and ML4's untagged gathers, which copy both kinds of record.
+    #[test]
+    fn rope_and_nope_record_sizes_are_all_different() {
+        let sizes: Vec<_> = ROPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8]).map(|r| r.record_bytes())
+            .chain(NOPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8]).map(|r| r.nope_record_bytes())).collect();
+        assert_eq!(sizes.len(), 10);
+        assert_eq!(sizes.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([288, 352, 416, 528, 544, 608, 656, 672, 1024, 1152]));
+    }
+
+    /// GLM 5.3 and ML4 against the published exports: what a lane lists is exactly what has that
+    /// record's page shape, apart from ML4's drafter. The expected names come from the manifest.
+    /// Then each record's selection: its own exports under their normal names (a NoPE program of
+    /// an `i8:i8` or `i4:i8` launch is the `i8` or `i4` one), and nothing else changed or kept.
+    #[test]
+    fn glm_and_ml4_select_exactly_their_published_record_programs() {
+        let path = crate::paths::placement_inputs_manifest().expect("published placement inputs path");
+        let text = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let published: Value = serde_json::from_slice(&text).unwrap();
+        let programs = published["programs"].as_array().unwrap();
+        let name = |p: &Value| p["name"].as_str().unwrap().to_owned();
+        let alternate = |name: &str| matches!(sparse_mla_precision_stem(name), Some((_, AttentionPrecision::Bf16)));
+        let sizes: BTreeMap<u64, MlaKvLayout> = ROPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8])
+            .flat_map(|r| [(r.record_bytes() as u64, r)].into_iter()
+                .chain((stored_record(r, false) == r).then(|| (r.nope_record_bytes() as u64, r)))).collect();
+        for (lane, family, namespaces) in [
+            (Lane::Glm, "glm5", &["glm", "glm2", "glm_stage", "glm2_stage"][..]),
+            (Lane::Ml4, "mistral_large4", &["ml4", "ml42"])] {
+            let mut pages = BTreeMap::new();
+            for program in programs {
+                let name = name(program);
+                assert!(!matches!(listed_in(lane, &name), Listed::UnknownTag), "{name}");
+                let owned = crate::coordinator_programs::program_namespace(&name).is_some_and(|n| namespaces.contains(&n));
+                if !owned || name.starts_with("ml4_draft") || alternate(&name) { continue; }
+                let record = program["pointers"].as_array().unwrap().iter().find_map(|pointer| {
+                    let bytes = pointer["shape"].as_str()?.strip_prefix("[pages,")?.strip_suffix(']')?.parse::<u64>().ok()?;
+                    sizes.get(&(bytes / PAGE_ROWS)).copied().filter(|_| bytes % PAGE_ROWS == 0)
+                });
+                if let Some(record) = record { pages.insert(name, record); }
+            }
+            let taken: BTreeMap<String, MlaKvLayout> = programs.iter().map(name).filter(|n| !alternate(n))
+                .filter_map(|n| match listed_in(lane, &n) { Listed::Program { record, .. } => Some((n, record)), _ => None }).collect();
+            assert!(!pages.is_empty());
+            assert_eq!(taken, pages, "{family}");
+            let bases: BTreeSet<&String> = pages.iter().filter(|(_, r)| **r == MlaKvLayout::Fp8).map(|(n, _)| n).collect();
+            for record in ROPE_RECORDS {
+                let mut selected = published.clone();
+                let selection = select_mla_record_manifest(&mut selected, family, record).unwrap().unwrap();
+                assert_eq!(selection.rename().values().collect::<BTreeSet<_>>(), bases, "{family} {record}");
+                for (export, normal) in selection.rename() {
+                    let rope = has_rope(normal);
+                    assert_eq!(pages[export], if rope { record } else { stored_record(record, false) }, "{export}");
+                    assert_eq!(*export, export_name(normal, record));
+                }
+                let (kept, before): (BTreeSet<String>, BTreeSet<String>) =
+                    (names(&selected).into_iter().collect(), programs.iter().map(name).collect());
+                let others: BTreeSet<_> = before.iter().filter(|n| !pages.contains_key(*n) && !alternate(n)).cloned().collect();
+                assert_eq!(kept, others.into_iter().chain(bases.iter().map(|n| n.to_string())).collect(), "{family} {record}");
+                assert_eq!(kept.iter().filter(|n| n.starts_with("ml4_draft")).collect::<Vec<_>>(),
+                    before.iter().filter(|n| n.starts_with("ml4_draft")).collect::<Vec<_>>(), "{family} {record}");
+                // Without any one of them, the launch is refused by that export's name.
+                for export in selection.rename().keys() {
+                    let mut missing = published.clone();
+                    missing["programs"].as_array_mut().unwrap().retain(|p| p["name"] != export.as_str());
+                    assert_eq!(select_mla_record(family, record, names(&missing).iter().map(String::as_str)),
+                        Err(MlaRecordError::Missing { record, export: export.clone() }));
+                }
+            }
+        }
+    }
+
+    /// Names, sizes and tags written by hand. Each lane leaves the other lanes' programs alone.
+    #[test]
+    fn glm_and_ml4_records_need_their_own_names_and_metadata() {
+        use MlaKvLayout::{Bf16, I4, I4RopeI8, I8, I8RopeI8};
+        for (base, record, export, tag, bytes) in [
+            ("glm_producer_bf16_m64", Bf16, "glm_producer_bf16_kvbf16_m64", "bf16", 1152),
+            ("glm2_stage_rank_pack_m4096", I8RopeI8, "glm2_stage_rank_pack_kvi8_i8_m4096", "i8_i8", 608),
+            ("glm_sparse_mla_partial_h32_s11_m64", I4RopeI8, "glm_sparse_mla_partial_h32_s11_kvi4_i8_m64", "i4_i8", 352),
+            ("ml42_sparse_mla_prefill_m4096", I4, "ml42_sparse_mla_prefill_kvi4_m4096", "i4", 416),
+            ("ml4_sparse_mla_nope_decode_m64", I8RopeI8, "ml4_sparse_mla_nope_decode_kvi8_m64", "i8", 544),
+            ("ml4_rank_pack_nope_m64", I4RopeI8, "ml4_rank_pack_nope_kvi4_m64", "i4", 288),
+        ] {
+            assert_eq!(export_name(base, record), export);
+            let geometry = json!({"kv_cache": tag, "record_bytes": bytes});
+            check_mla_record_geometry(export, record, &geometry).unwrap();
+            for (field, wrong) in [("kv_cache", json!("fp8")), ("record_bytes", json!(656)), ("kv_cache", Value::Null)] {
+                let mut geometry = geometry.clone();
+                geometry[field] = wrong;
+                assert!(matches!(check_mla_record_geometry(export, record, &geometry),
+                    Err(MlaRecordError::Metadata { field: f, .. }) if f == field), "{export} {field}");
+            }
+        }
+        for (export, record, bytes) in [("glm_paged_staging_gather_kv_kvi8", I8, 672u64),
+            ("ml4_paged_staging_gather_kv_nope_kvi8", I8RopeI8, 544)] {
+            let geometry = |bytes: u64| json!({"row_bytes": bytes, "page_rows": 64, "page_bytes": bytes * 64});
+            check_mla_record_geometry(export, record, &geometry(bytes)).unwrap();
+            assert!(check_mla_record_geometry(export, record, &geometry(656)).is_err());
+        }
+        // Wrong forms, including a RoPE tag on a NoPE program.
+        for (lane, name) in [(Lane::Glm, "glm_producer_kvi2_m64"), (Lane::Glm, "glm_stage_rank_pack_m64_kvi8"),
+            (Lane::Ml4, "ml4_rank_pack_nope_kvi8_i8_m64"), (Lane::Ml4, "ml4_sparse_mla_decode_m64_kvi8")] {
+            assert!(matches!(listed_in(lane, name), Listed::UnknownTag), "{name}");
+        }
+        for (lane, name) in [(Lane::Glm, "glmf_mla_producer_kvi8_m64"), (Lane::Glm, "ml4_rank_pack_kvi8_m64"),
+            (Lane::Ml4, "ml4_draft_producer_kvi8_m64"), (Lane::Ml4, "ml4_draft2_attention_kvbf16_m64"),
+            (Lane::Ml4, "glm_producer_kvi8_m64"), (Lane::Flash, "glm_producer_kvi8_m64")] {
+            assert!(matches!(listed_in(lane, name), Listed::No), "{name}");
+        }
+        for (family, export) in [("glm5", "glm_sparse_mla_decode_kvi8_m64"), ("mistral_large4", "ml4_sparse_mla_decode_kvi8_m64")] {
+            assert_eq!(refused(&manifest(Vec::new()), family, I8), MlaRecordError::Missing { record: I8, export: export.into() });
+        }
     }
 }
