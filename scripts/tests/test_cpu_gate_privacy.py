@@ -230,6 +230,7 @@ CACHE_ROOT_PASSED_ON = (("           'CUTEAFD_BUILD_ROOT': str(builds)}\n",
                          "           'CUTEAFD_CACHE_ROOT': os.environ['CUTEAFD_CACHE_ROOT']}\n"),)
 BUILD_ROOT_NOT_SET = (("'CARGO_NET_OFFLINE': 'true',\n           'CUTEAFD_BUILD_ROOT': str(builds)}\n",
                        "'CARGO_NET_OFFLINE': 'true'}\n"),)
+PATHS_CHECKOUT_FILTER = '.filter(|probe| probe.join("peerswarm.toml").is_file())'
 REFUSING_CHECKER = '''
 import sys
 if any('unsafe-fs' in path for path in sys.argv[1:]):
@@ -488,7 +489,14 @@ def _run_folder_choice(root, name, changes=()):
         if path in ('b', 'c', 'home/u') or path.endswith('caches'):
             (root / path / 'gate-venv').symlink_to(sys.prefix)
     (root / 'link').symlink_to(root / 'real')
-    shutil.copy2(ROOT / 'rust/crates/cuteafd-core/src/paths.rs', sandbox.repo / 'rust/probe/src/paths.rs')
+    # A real gate's TMPDIR is inside the main checkout's peerswarm.state, so the real
+    # paths.rs would find that checkout above this folder and choose as the gate does. The
+    # control then cannot fail (#2125). Here nothing above the test's own folder is a
+    # checkout, for the control and the protected gate alike, wherever pytest runs.
+    paths = (ROOT / 'rust/crates/cuteafd-core/src/paths.rs').read_text()
+    assert paths.count(PATHS_CHECKOUT_FILTER) == 1, 'the line to bound in paths.rs is not there exactly once'
+    _write(sandbox.repo / 'rust/probe/src/paths.rs', paths.replace(
+        PATHS_CHECKOUT_FILTER, PATHS_CHECKOUT_FILTER[:-1] + f' && probe.starts_with({json.dumps(str(root.resolve()))}))'))
     _write(sandbox.repo / 'rust/probe/src/lib.rs', FOLDER_TEST)
     sandbox.folders, sandbox.builds = _folder_choices(root)[name]
     source, arguments = sandbox.repo, ()
@@ -589,9 +597,12 @@ def test_a_changed_or_mismatched_build_folder_stops_the_gate(tmp_path, monkeypat
     monkeypatch.setattr(gate, 'assert_build_filesystem', lambda path: None)
     builds = gate.build_folder(link / 't')
     assert builds == tmp_path / 'one' and gate.build_folder(link / 't', {'CUTEAFD_BUILD_ROOT': str(builds)}) == builds
-    command = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'])
+    command = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'], gate.checked_identity())
     env = {'CUTEAFD_BUILD_ROOT': str(builds), 'PATH': os.environ['PATH']}
     assert subprocess.run(command, env=env).returncode == 0
+    # Without the identity that passed the check, Cargo never starts.
+    unchecked = privacy.keep_only(sys.executable, {'CUTEAFD_BUILD_ROOT': str(builds)}, ['true'])
+    assert subprocess.run(unchecked, env=env, capture_output=True).returncode == privacy.CHANGED_FOLDER_EXIT
 
     def refused(reason, *args):
         with pytest.raises(SystemExit, match=reason) as error:
@@ -890,14 +901,14 @@ def test_compiler_cache_setup_never_shares_what_it_prints(tmp_path, monkeypatch,
 
 
 def test_kache_receipt_holds_no_tool_text(tmp_path, monkeypatch):
-    warned = tmp_path / 'warned'
+    warned = tmp_path / 'compiler-cache/warned'  # where the gate's own run folder has it
     _write(warned / 'first-failure', FAKE_SETTINGS['AAA_FIRST_TOKEN'])
     _write(warned / 'timeouts/1', FAKE_SETTINGS['FAVOURITE_COLOUR'])
     text = json.dumps({'summary': {'local_hits': 2, 'misses': 1, 'fakeharmless122': 'fakeharmless122'}})
     monkeypatch.setattr(gate.subprocess, 'run', lambda command, **k: SimpleNamespace(
         returncode=0, stdout=text if '--json' in command else f'{command[0]} 1.99.1 (abcdef123 2026) fakeharmless122\n'))
     receipt = gate.compiler_cache_receipt({'CUTEAFD_KACHE_ACTIVE': '/kache', 'CUTEAFD_KACHE_WARNING_DIR': str(warned),
-                                           'RUSTFLAGS': 'fakeharmless122'}, tmp_path / 'target')
+                                           'RUSTFLAGS': 'fakeharmless122'}, tmp_path / 'target', tmp_path)
     assert not found_in({'receipt': json.dumps(receipt).encode()})
     assert (receipt['mode'], receipt['invocation_timeouts'], receipt['hits'], receipt['misses']) == ('fallback', 1, 2, 1)
     assert receipt['rustc'] == '1.99.1 (abcdef123)'
@@ -1035,6 +1046,18 @@ def test_receipts_hold_only_listed_fields_and_checked_names(tmp_path):
 def test_pytest_summary_and_bench_labels_accept_only_their_own_words():
     assert gate.PYTEST_SUMMARY.findall('= 1 failed, 2 passed, 3 warnings in 100.02s (0:01:40) =') == ['1 failed, 2 passed, 3 warnings']
     assert not gate.PYTEST_SUMMARY.findall('fakeharmless122 1 passed in 1.00s')
+    # Every word the pinned pytest can write (KNOWN_TYPES, one and many), and no other.
+    every = ('1 failed, 2 passed, 3 skipped, 4 deselected, 5 xfailed, 6 xpassed, 7 warnings, 8 errors, '
+             '9 subtests passed, 1 subtests failed, 2 subtests skipped')
+    for summary in (every, '1 passed, 1 warning, 1 error, 1 subtests passed', 'no tests ran'):
+        assert gate.PYTEST_SUMMARY.findall(f'{summary} in 0.01s') == [summary]
+    assert set(gate.PYTEST_COUNT.findall(every)) == {
+        ('1', 'failed'), ('2', 'passed'), ('3', 'skipped'), ('4', 'deselected'), ('5', 'xfailed'), ('6', 'xpassed'),
+        ('7', 'warnings'), ('8', 'errors'), ('9', 'subtests passed'), ('1', 'subtests failed'), ('2', 'subtests skipped')}
+    for unknown in ('2 passed, 1 rerun', '2 passed, 1 subtest passed', '2 passed, 1 subtests fakeharmless122',
+                    '2 passed, 3 subtests', '2 passed fakeharmless122', '2 passed, 1 SUBPASSED'):
+        assert not gate.PYTEST_SUMMARY.findall(f'{unknown} in 0.01s'), unknown
+        assert gate.PYTEST_SUMMARY_SHAPE.search(f'{unknown} in 0.01s'), unknown
     assert gate.BENCH_VALUE.findall('round 1.5 us, fakeharmless122 2 us') == [('round', '1.5')]
 
 
@@ -1081,3 +1104,502 @@ def test_private_files_are_new_and_the_umask_is_unchanged(tmp_path):
     after = os.umask(before)
     os.umask(before)
     assert after == before
+
+
+# ---- Review #450 and gate #2125 ----
+
+def _rust_steps(monkeypatch, tmp_path, on_command, nextest=True, after=lambda number: None):
+    """cargo() and benches() with fake commands; on_command(number, cmd) runs as each one starts, after(number) as it ends."""
+    (tmp_path / 'one/t').mkdir(parents=True)
+    link = tmp_path / 'link'
+    link.symlink_to(tmp_path / 'one')
+    started = []
+    listed = ''.join(f'{name}: test\n' for name in {*gate.FULL_TESTS, *gate.MERGE_INSTALLED_PLANNERS})
+
+    def run_logged(cmd, path, env, cwd, timeout):
+        on_command(len(started), cmd)
+        started.append(cmd)
+        Path(path).write_text('{"reason":"build-finished","success":true}\n' if '--no-run' in cmd else
+                              listed if '--list' in cmd else 'test result: ok. 1 passed; 0 failed; 0 ignored\n')
+        after(len(started) - 1)
+        return 0, 1.
+    for name, value in {'BUILDS': link, 'run_logged': run_logged, 'assert_build_filesystem': lambda path: None,
+                        'compiler_cache_env': lambda source, root, env: dict(env),
+                        'compiler_cache_receipt': lambda env, target, run: {},
+                        'nextest_for': lambda env: '/nextest' if nextest else None,
+                        'python_for': lambda source: Path('/python'),
+                        'parse_nextest': lambda report: ([(1, 0, 0)], [])}.items():
+        monkeypatch.setattr(gate, name, value)
+    monkeypatch.setattr(gate.HWLOCK, 'peerswarm_bin', lambda: '/peerswarm')
+    return link, started
+
+
+RUST_COMMANDS = ('build', 'test list', 'tests', 'doc tests', *('slow test',) * len(gate.SLOW_TESTS))
+
+
+@pytest.mark.parametrize('swapped_before', range(1, len(RUST_COMMANDS) + 1))
+def test_the_build_folder_is_checked_before_every_cargo_command_that_can_compile(tmp_path, monkeypatch, swapped_before):
+    """The folder is replaced while one command runs. The next one must not start (review #450)."""
+    def swap(number):
+        if number == swapped_before - 1:  # after this command's own check: seen before the next one
+            shutil.copytree(tmp_path / 'one', tmp_path / 'two')  # the same files in another folder
+            link.unlink()
+            link.symlink_to(tmp_path / 'two')
+    link, started = _rust_steps(monkeypatch, tmp_path, lambda number, cmd: None, after=swap)
+    args = SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9, skip_live_planners=False, slow=True)
+    if swapped_before == len(RUST_COMMANDS):
+        # The stated limit: nothing checks after the last command has started.
+        assert gate.cargo(ROOT, link / 't', args, {'HOME': str(tmp_path)})['status'] == 'pass'
+        assert len(started) == len(RUST_COMMANDS)
+        return
+    with pytest.raises(SystemExit, match='build-root-changed') as stopped:
+        gate.cargo(ROOT, link / 't', args, {'HOME': str(tmp_path)})
+    assert len(started) == swapped_before, f'{RUST_COMMANDS[swapped_before]} started in a changed build folder'
+    assert str(tmp_path) not in str(stopped.value)
+
+
+@pytest.mark.parametrize('swapped_before', [1, 2])
+def test_the_build_folder_is_checked_before_each_bench_command(tmp_path, monkeypatch, swapped_before):
+    def swap(number):
+        if number == swapped_before - 1:
+            shutil.copytree(tmp_path / 'one', tmp_path / 'two')
+            link.unlink()
+            link.symlink_to(tmp_path / 'two')
+    link, started = _rust_steps(monkeypatch, tmp_path, lambda number, cmd: None, after=swap)
+    args = SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9)
+    if swapped_before == 2 * len(gate.BENCHES):
+        assert gate.benches(ROOT, link / 't', args, {'HOME': str(tmp_path)})['status'] == 'pass'
+        return
+    with pytest.raises(SystemExit, match='build-root-changed'):
+        gate.benches(ROOT, link / 't', args, {'HOME': str(tmp_path)})
+    assert len(started) == swapped_before, 'a bench command started in a changed build folder'
+
+
+@pytest.mark.parametrize('suite', ['cargo', 'benches'])
+def test_cargo_starts_only_in_the_folder_whose_filesystem_was_checked(tmp_path, monkeypatch, suite):
+    """Replaced at the same path after the check and before the wrapper is made: a new
+    identity taken then would accept the replacement (review #450)."""
+    codes = []
+
+    def start_wrapper(number, cmd):
+        if '--no-run' in cmd:  # what `peerswarm resource exec` would start once the lock is granted
+            wrapper = cmd[cmd.index(sys.executable):cmd.index('cargo')] + ['true']
+            codes.append(subprocess.run(wrapper, env={'CUTEAFD_BUILD_ROOT': str(tmp_path / 'one'),
+                                                      'PATH': os.environ['PATH']}, capture_output=True).returncode)
+    link, started = _rust_steps(monkeypatch, tmp_path, start_wrapper)
+    monkeypatch.setattr(gate.HWLOCK, 'exec_argv', lambda locks, command, **k: ['/peerswarm', '--', *command])
+    real_log, swapped = gate.log, []
+
+    def log(message):  # runs between the folder check and the wrapper's construction
+        if 'compiling' in message and not swapped:
+            (tmp_path / 'one').rename(tmp_path / 'moved')
+            (tmp_path / 'one/t').mkdir(parents=True)
+            swapped.append(True)
+        real_log(message)
+    monkeypatch.setattr(gate, 'log', log)
+    args = SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9, skip_live_planners=False)
+    env = {'HOME': str(tmp_path), 'CUTEAFD_BUILD_ROOT': str(tmp_path / 'one')}
+    try:
+        getattr(gate, suite)(ROOT, link / 't', args, env)
+    except SystemExit:
+        pass  # a later check may also stop the gate; the wrapper's answer is what matters
+    assert swapped and codes[:1] == [privacy.CHANGED_FOLDER_EXIT], 'Cargo would start in a folder that was never checked'
+
+
+def test_a_folder_replaced_during_the_filesystem_check_is_not_recorded_as_checked(tmp_path, monkeypatch):
+    (tmp_path / 'one/t').mkdir(parents=True)
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'one')
+
+    def check(path):
+        if (tmp_path / 'one').exists() and not (tmp_path / 'moved').exists():
+            (tmp_path / 'one').rename(tmp_path / 'moved')
+            (tmp_path / 'one/t').mkdir(parents=True)
+    monkeypatch.setattr(gate, 'assert_build_filesystem', check)
+    with pytest.raises(SystemExit, match='build-root-changed'):
+        gate.build_folder(tmp_path / 'one/t')
+    assert str(tmp_path / 'one') not in gate.BUILD_FOLDERS, 'the replacement was recorded as the checked folder'
+
+
+def test_two_runs_of_one_task_have_their_own_nextest_config_and_report(tmp_path, monkeypatch):
+    """Focused runs take no gate lease, so two can overlap. The second starts while the first's
+    nextest is about to read its config (review #450)."""
+    results, arguments = {}, SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9, skip_live_planners=True,
+                                             cargo_filter='some_test')
+
+    def fake_nextest(number, cmd):
+        if 'nextest' not in cmd:
+            return
+        run = gate.RUN_ID
+        if run == 'first':  # the other run does everything before this nextest reads its config
+            monkeypatch.setattr(gate, 'RUN_ID', 'second')
+            results['second'] = gate.cargo(ROOT, link / 't', arguments, {'HOME': str(tmp_path)})
+            monkeypatch.setattr(gate, 'RUN_ID', 'first')
+        import tomllib
+        config = tomllib.loads(Path(cmd[cmd.index('--config-file') + 1]).read_text())
+        _write(Path(config['store']['dir']) / 'cpu-gate/junit.xml',
+               f'<testsuites><testsuite><testcase name="{run}"/></testsuite></testsuites>')
+    link, started = _rust_steps(monkeypatch, tmp_path, fake_nextest)
+    monkeypatch.setattr(gate, 'parse_nextest', PARSE_NEXTEST)
+    monkeypatch.setattr(gate, 'RUN_ID', 'first')
+    results['first'] = gate.cargo(ROOT, link / 't', arguments, {'HOME': str(tmp_path)})
+    configs = [cmd[cmd.index('--config-file') + 1] for cmd in started if 'nextest' in cmd]
+    assert len(set(configs)) == 2, 'both runs use one nextest config'
+    for run in ('first', 'second'):
+        assert results[run]['status'] == 'pass', f'the {run} run lost its report to the other run'
+        assert f'private-{run}/' in next(config for config in configs if f'private-{run}/' in config)
+        report = (link / f't/logs/private-{run}/nextest/cpu-gate/junit.xml').read_text()
+        assert f'name="{run}"' in report, f"the {run} run's report holds the other run's results"
+
+
+PARSE_NEXTEST = gate.parse_nextest
+
+
+def test_fetch_and_offline_builds_use_the_same_target_rules(tmp_path, monkeypatch):
+    """A fetch limited to the host target can miss what a configured build.target needs offline (review #450)."""
+    calls = []
+
+    def run_logged(cmd, path, env, cwd, timeout):
+        calls.append((cmd, cwd))
+        return 0, 1.
+    monkeypatch.setattr(gate, 'run_logged', run_logged)
+    monkeypatch.setattr(gate, 'checked', lambda cmd, **k: pytest.fail('asked rustc for a target'))
+    args = SimpleNamespace(cargo_build_timeout=9)
+    assert gate.fetch_dependencies(tmp_path, tmp_path, args, {'HOME': str(tmp_path)}) is None
+    (cmd, cwd), = calls
+    assert cmd[cmd.index('cargo'):] == ['cargo', 'fetch', '--locked'] and cwd == tmp_path / 'rust'
+    assert not any(part.startswith('--target') for part in cmd), 'the fetch names a target that the build may not use'
+    # No Cargo command of the gate names one either, so both follow the same configuration.
+    source = (ROOT / 'scripts/dev/cpu-gate').read_text()
+    assert "'--target'" not in source and 'CARGO_BUILD_TARGET' not in source
+
+
+RUSTUP_PROBE = '#!/bin/sh\nenv >>"{record}"\n[ "$1" = which ] && echo "{cargo}"\n'
+
+
+def test_the_rustup_probe_gets_only_the_settings_it_needs(tmp_path, monkeypatch):
+    """Every caller passes the gate's whole environment (review #450)."""
+    record, home = tmp_path / 'record', tmp_path / 'home'
+    cargo = tmp_path / 'toolchains/1.99.1/bin/cargo'
+    for tool in (cargo, cargo.with_name('rustc')):
+        _write(tool, '#!/bin/sh\n', 0o755)
+    for root in (tmp_path / 'opt-rustup', home / '.rustup'):
+        _write(root / 'bin/rustup', RUSTUP_PROBE.format(record=record, cargo=cargo), 0o755)
+    (tmp_path / 'cargo-home').mkdir()
+    env = {**FAKE_SETTINGS, **LEASE, 'PATH': '/usr/bin:/bin', 'HOME': str(home), 'CARGO_HOME': str(tmp_path / 'cargo-home'),
+           'RUSTUP_HOME': str(home / '.rustup'), 'CUTEAFD_CACHE_ROOT': str(tmp_path / 'fakecache122'),
+           'PEERSWARM_CACHES': str(tmp_path / 'fakecache122'), 'PEERSWARM_ROOT': str(tmp_path / 'fakeroot122'),
+           'PEERSWARM_STATE_DIR': str(tmp_path / 'fakestate122'), 'CUTEAFD_BUILD_ROOT': str(tmp_path / 'fakebuild122'),
+           'HF_HOME': str(tmp_path / 'fakehf122')}
+    needles = NEEDLES + LEASE_NEEDLES + ('fakecache122', 'fakeroot122', 'fakestate122', 'fakebuild122', 'fakehf122')
+    subprocess.run([str(home / '.rustup/bin/rustup'), 'which', 'cargo'], env=env, check=True, capture_output=True)
+    assert found_in({'probe': record.read_bytes()}, needles), 'the fake rustup records nothing, so this test proves nothing'
+    allowed = {'PATH', 'HOME', 'USER', 'LOGNAME', *privacy.CHILD_DEFAULTS, 'RUSTUP_HOME', 'CARGO_HOME', 'PWD', 'SHLVL', '_',
+               'OLDPWD'}
+    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'opt-rustup')
+    probe = gate.rustup_toolchain_bin  # toolchain_bins() uses its default root, /opt/rustup: point that here
+    monkeypatch.setattr(gate, 'rustup_toolchain_bin',
+                        lambda root=None, env=None: probe(root=root or tmp_path / 'opt-rustup', env=env))
+    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+    callers = {
+        'direct': lambda: probe(root=home / '.rustup', env=env),
+        'resolved_child_tools': lambda: gate.resolved_child_tools(env),
+        'toolchain_path': lambda: gate.toolchain_path({**env, 'PATH': '/nonexistent'}),
+    }
+    for caller, call in callers.items():
+        record.write_text('')
+        call()
+        seen = record.read_text()
+        assert seen, f'{caller} did not start rustup'
+        assert not found_in({caller: seen.encode()}, needles), f'{caller} gave rustup a gate-only or unlisted setting'
+        names = {line.split('=', 1)[0] for line in seen.splitlines() if '=' in line}
+        assert names <= allowed, f'{caller} gave rustup: {sorted(names - allowed)}'
+        assert f'CARGO_HOME={tmp_path}/cargo-home' in seen and 'RUSTUP_HOME=' in seen
+    # The same answer as before: the toolchain that rustup names, nothing installed or chosen by the gate.
+    record.write_text('')
+    assert probe(root=home / '.rustup', env=env) == cargo.parent
+    assert record.read_text().count('RUSTUP_HOME=') == 1 and 'RUSTUP_TOOLCHAIN' not in record.read_text()
+
+
+CHECKOUT_PEERSWARM = '#!/bin/sh\necho started >>"{started}"\n[ "$1" = --version ] && echo "peerswarm checkout"\nexit 0\n'
+PEERSWARM_BIN_UNCHECKED = (("HWLOCK.peerswarm_bin = peerswarm_program  # exec_argv() and hold() look it up in the module\n", ''),)
+
+
+def test_a_custom_peerswarm_never_falls_back_to_the_checkouts_scheduler(tmp_path):
+    """A bare name passed the check, but the lock client does not look on PATH (review #450)."""
+    def run(name, changes=()):
+        sandbox = Sandbox(tmp_path / name, probe='def test_fine(): pass\n', changes=changes)
+        started = sandbox.root / 'started'
+        _write(sandbox.repo / 'peerswarm/target/release/peerswarm', CHECKOUT_PEERSWARM.format(started=started), 0o755)
+        _write(sandbox.root / 'bin/peerswarm-custom', FAKE_PEERSWARM.replace('LIMIT', 'None'), 0o755)
+        if changes:  # the old check: a name found on PATH is enough
+            library = sandbox.repo / 'scripts/lib/gate_privacy.py'
+            text = library.read_text()
+            assert text.count("'PEERSWARM_BIN': (GATE, _program,") == 1
+            library.write_text(text.replace("'PEERSWARM_BIN': (GATE, _program,", "'PEERSWARM_BIN': (GATE, _executable,"))
+        env = sandbox.settings({})
+        env.update(PEERSWARM_BIN='peerswarm-custom', PATH=os.pathsep.join((str(sandbox.root / 'bin'), env['PATH'])))
+        done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
+                               '--scripts', 'scripts/tests/test_probe.py'], env=env, capture_output=True, timeout=120,
+                              cwd=sandbox.root)
+        return done, started.exists()
+
+    _, started = run('control', PEERSWARM_BIN_UNCHECKED)
+    assert started, "the unprotected copy did not start the checkout's scheduler, so this test proves nothing"
+    done, started = run('subject')
+    assert not started, "the checkout's scheduler was started instead of the custom one"
+    assert done.returncode == gate.BAD_SETTING_EXIT and b'invalid-setting: PEERSWARM_BIN (value withheld)' in done.stderr
+
+
+def test_a_checked_peerswarm_is_the_program_that_runs_or_the_gate_stops(tmp_path, monkeypatch):
+    home, custom = tmp_path / 'home', tmp_path / 'bin/peerswarm-custom'
+    home.mkdir()
+    _write(custom, '#!/bin/sh\n', 0o755)
+    _write(tmp_path / 'checkout/peerswarm.toml', '')
+    _write(tmp_path / 'checkout/peerswarm/target/release/peerswarm', '#!/bin/sh\n', 0o755)
+    env = {'PATH': f'{tmp_path}/bin:/usr/bin:/bin', 'HOME': str(home)}
+    for bad in ('peerswarm-custom', 'bin/peerswarm-custom', './peerswarm-custom', str(tmp_path / 'bin'),
+                str(tmp_path / 'missing')):
+        with pytest.raises(privacy.BadSetting):
+            privacy.select({**env, 'PEERSWARM_BIN': bad}, privacy.GATE)
+    assert privacy.select({**env, 'PEERSWARM_BIN': str(custom)}, privacy.GATE)['PEERSWARM_BIN'] == str(custom)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(tmp_path / 'checkout'))
+    monkeypatch.setenv('PEERSWARM_BIN', str(custom))
+    assert gate.HWLOCK.exec_argv(['build'], ['true'])[0] == str(custom) == gate.HWLOCK.peerswarm_bin()
+    custom.chmod(0o644)  # unusable after it was checked
+    assert gate._FIND_PEERSWARM() == str(tmp_path / 'checkout/peerswarm/target/release/peerswarm'), \
+        'the lock client alone does not fall back, so this test proves nothing'
+    for use in (lambda: gate.HWLOCK.exec_argv(['build'], ['true']), lambda: gate.script_tools(env['PATH']),
+                lambda: gate.HWLOCK.hold(['cpu-gate']).__enter__()):
+        with pytest.raises(SystemExit, match='unusable-tool: PEERSWARM_BIN') as stopped:
+            use()
+        assert str(tmp_path) not in str(stopped.value)
+    monkeypatch.setenv('PEERSWARM_BIN', '')  # an empty value keeps its meaning: not set
+    assert gate.HWLOCK.peerswarm_bin() == str(tmp_path / 'checkout/peerswarm/target/release/peerswarm')
+
+
+OLD_HELPER = '''cuteafd_compiler_cache_setup() {
+  mkdir -p "$1/compiler-cache"
+  export CUTEAFD_KACHE_ACTIVE="$FAKE_KACHE" CUTEAFD_KACHE_MODE=enabled
+  export KACHE_CONFIG="$HOME/$AAA_FIRST_TOKEN/compiler-cache/config.toml"
+  export CUTEAFD_KACHE_WARNING_DIR="$HOME/$AAA_FIRST_TOKEN/compiler-cache/warned"
+  mkdir -p "$CUTEAFD_KACHE_WARNING_DIR" && echo x >"$CUTEAFD_KACHE_WARNING_DIR/first-failure"
+}
+'''
+
+
+def test_the_cache_receipt_never_publishes_a_source_checkouts_own_paths(tmp_path, monkeypatch):
+    """An older --source checkout's helper builds its paths from run-time data (review #450)."""
+    _write(tmp_path / 'source/scripts/build/compiler-cache.sh', OLD_HELPER)
+    _write(tmp_path / 'kache', f'#!/bin/sh\necho started >>{tmp_path}/kache-started\n', 0o755)
+    monkeypatch.setattr(gate, 'HELPER_LOGS', tmp_path / 'logs/private-test')
+    run, target = tmp_path / 'head/compiler-cache-runs/run', tmp_path / 'head/target'
+    env = gate.compiler_cache_env(tmp_path / 'source', run, {
+        'PATH': os.environ['PATH'], 'HOME': str(tmp_path), 'CUTEAFD_CACHE_ROOT': str(tmp_path),
+        'FAKE_KACHE': str(tmp_path / 'kache'), 'AAA_FIRST_TOKEN': FAKE_SETTINGS['AAA_FIRST_TOKEN']})
+    assert found_in({'helper': json.dumps(env).encode()}, FIRST), \
+        'the helper handed back no run-time text, so this test proves nothing'
+    receipt = gate.compiler_cache_receipt(env, target, run)
+    suite = dict(suite='cargo', status='pass', passed=1, failed=0, failing=[], compiler_cache=receipt)
+    _, text = gate.publish(dict(task='t', verdict='pass', status='pass', head='a' * 40, dirty=False, suites=[suite]), tmp_path)
+    shared = {'receipt': json.dumps(receipt).encode(), 'md': text.encode(), 'json': (tmp_path / 'cpu-gate.json').read_bytes()}
+    assert not found_in(shared, FIRST), "the helper's own path was published"
+    assert (receipt['mode'], receipt['paths_error']) == ('unverified', gate.CACHE_PATHS_UNVERIFIED)
+    assert 'fallback_record' not in receipt and receipt['event_root'] == '(withheld)'
+    assert not (tmp_path / 'kache-started').exists(), 'statistics were read from a folder the gate did not check'
+    # The gate's own places are shown as before.
+    own = gate.compiler_cache_receipt({'KACHE_CONFIG': str(run / 'compiler-cache/config.toml'),
+                                       'CUTEAFD_KACHE_WARNING_DIR': str(run / 'compiler-cache/warned')}, target, run)
+    assert own['event_root'] == str(run) and own['mode'] == 'plain' and 'paths_error' not in own
+
+
+FAILING_KACHE = '''#!/bin/sh
+[ "$1" = --version ] && exit 0
+stat -c %a "{run}" >>"{seen}"
+exit {code}
+'''
+
+
+@pytest.mark.parametrize('suite', ['cargo', 'benches'])
+@pytest.mark.parametrize('code, record', [(1, 'warned/first-failure'), (124, 'warned/timeouts/*')])
+def test_compiler_cache_records_with_full_arguments_stay_private(tmp_path, monkeypatch, suite, code, record):
+    """compiler-cache.sh writes `$*` with the normal umask (review #450). Its folder is 0700 first."""
+    previous = os.umask(0o022)
+    try:
+        folders = []
+        real = gate.compiler_cache_env
+
+        def recorded(source, root, env):
+            folders.append(root)
+            _write(tmp_path / 'kache', FAILING_KACHE.format(run=root, seen=tmp_path / 'seen', code=code), 0o755)
+            return real(source, root, {**env, 'PATH': os.environ['PATH'], 'CUTEAFD_KACHE': str(tmp_path / 'kache'),
+                                       'CUTEAFD_KACHE_CACHE_DIR': str(tmp_path / 'store')})
+        link, started = _rust_steps(monkeypatch, tmp_path, lambda number, cmd: None, nextest=False)
+        monkeypatch.setattr(gate, 'compiler_cache_env', recorded)
+        monkeypatch.setattr(gate, 'HELPER_LOGS', tmp_path / 'logs/private-test')
+        captured = []
+        run_logged = gate.run_logged
+        monkeypatch.setattr(gate, 'run_logged', lambda cmd, path, env, *a: (captured.append(env), run_logged(cmd, path, env, *a))[1])
+        args = SimpleNamespace(cargo_build_timeout=9, cargo_timeout=9, skip_live_planners=True, cargo_filter='some_test')
+        getattr(gate, suite)(ROOT, link / 't', args, {'HOME': str(tmp_path)})
+        (run,), env = folders, captured[0]
+        assert env.get('CUTEAFD_KACHE_ACTIVE') == str(tmp_path / 'kache'), 'kache is off, so this test proves nothing'
+        # One compiler call through the real wrapper, as Cargo makes it.
+        done = subprocess.run([env['RUSTC_WRAPPER'], 'true', '--cfg', FAKE_SETTINGS['AAA_FIRST_TOKEN']],
+                              env={name: value for name, value in env.items() if not name.startswith('PEERSWARM_')},
+                              capture_output=True, timeout=60)
+        assert done.returncode == 0
+        records = list((run / 'compiler-cache').glob(record))
+        assert records and found_in({'record': records[0].read_bytes()}, FIRST), \
+            'the wrapper wrote no arguments, so this test proves nothing'
+        assert run.parent == link / 't/compiler-cache-runs'
+        info = run.stat()
+        assert stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.getuid(), \
+            "another user can reach the compiler cache's records"
+        assert (tmp_path / 'seen').read_text().split() == ['700'], 'the folder was not private before the first record'
+    finally:
+        os.umask(previous)
+
+
+NO_KEY = PUBLICATIONS.replace("def checkout_fingerprints(root): return {'all': {}, 'v4': {}}",
+                              "def checkout_fingerprints(root): raise ValueError('an older checkout')")
+INHERITED_SET_KEPT = (("        if entry:\n            if entry.get('matches') is False:\n                entry = {}\n",
+                       "        if entry and not env.get(variable):\n"),)
+
+
+def test_an_inherited_set_that_was_never_checked_is_not_used(tmp_path):
+    """No key can be computed (an older --source checkout), so the inherited set cannot be checked (review #450)."""
+    def run(name, changes=()):
+        sandbox = Sandbox(tmp_path / name, rust=True, changes=changes)
+        assert NO_KEY != PUBLICATIONS
+        _write(sandbox.repo / 'scripts/lib/placement_publications.py', NO_KEY)
+        shutil.copy2(ROOT / 'rust/crates/cuteafd-core/src/paths.rs', sandbox.repo / 'rust/probe/src/paths.rs')
+        _write(sandbox.repo / 'rust/probe/src/lib.rs', '#![allow(dead_code)]\nmod paths;\n#[test]\nfn reads_the_set() {\n'
+               '    assert!(std::fs::read(paths::placement_inputs_manifest().unwrap()).is_ok(), "no placement set");\n}\n')
+        inherited = sandbox.root / 'inherited/share/PROGRAMS.json'
+        _write(inherited, '{}')
+        return sandbox.run('--cargo', 'reads_the_set', extra={'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(inherited)})
+
+    control = run('control', INHERITED_SET_KEPT)
+    assert control.code == 0, 'the unprotected copy did not read the inherited set, so this test proves nothing'
+    subject = run('subject')
+    assert subject.code == 1 and subject.record['suites'][0]['failed'] == 1, 'the test read a set that was never checked'
+    assert found_in(subject.raw, ('no placement set',))
+    assert subject.record['placement_inputs']['all'] == {'key': 'unknown', 'how': None, 'path': None}
+
+
+ID_PROBE = '''
+import pytest
+@pytest.mark.parametrize('value', VALUES, ids=IDS)
+def test_case(value): assert value != FAILS
+'''
+PREFIX_TRUSTED = (("    ids, cases = privacy.match_cases(lines, [*sorted(names.files), *collected])\n",
+                   "    ids, cases = {line: line.split(' - ', 1)[0] for line in lines}, {name: 1 for name in collected}\n"),)
+
+
+@pytest.mark.parametrize('ids', [['foo', 'foo] - old', 'foo] - new'], ['foo] - old', 'foo] - new'],
+                                 ['a | `b` - c', 'a | `b` - d'], ['x - y] - z', 'x - y]  - z']])
+def test_a_new_failure_is_never_hidden_as_a_known_one(tmp_path, ids):
+    """`t[foo] - old]` fails in the base and `t[foo] - new]` here: cut at ` - `, both look like `t[foo]` (review #450)."""
+    def run(name, changes=()):
+        sandbox = Sandbox(tmp_path / name, probe='def test_fine(): pass\n', changes=changes)
+
+        def commit(fails):
+            probe = ID_PROBE.replace('VALUES', repr(list(range(len(ids))))).replace('IDS', repr(ids))
+            _write(sandbox.repo / 'scripts/tests/test_probe.py', 'def test_fine(): pass\n' + probe.replace('FAILS', str(fails)))
+            for command in (['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x']):
+                subprocess.run(['git', '-C', str(sandbox.repo), *command], check=True, capture_output=True,
+                               env=sandbox.settings({}))
+        commit(len(ids) - 2)  # the base: the case before last fails
+        commit(len(ids) - 1)  # here: the last case fails instead
+        return sandbox.run('--scripts', 'scripts/tests/test_probe.py', '--base', 'HEAD~1', extra={})
+
+    control = run('control', PREFIX_TRUSTED)
+    assert control.record['base']['suites'][0]['failed'] == control.record['suites'][0]['failed'] == 1
+    assert control.code == 0 and control.record['verdict'] == 'pass', \
+        'the unprotected copy did not hide the new failure, so this test proves nothing'
+    subject = run('subject')
+    assert subject.code == 1 and subject.record['verdict'] == 'failed', 'a new failure was hidden as a known one'
+    suite = subject.record['suites'][0]
+    if suite['ids_certain']:  # exact ids: the new one is named by its place, never by its text
+        assert subject.record['new_failing'] == {'scripts': [f'scripts/tests/test_probe.py::test_case[case {len(ids)}]']}
+    else:
+        assert ids[0] == 'foo', 'only the id that fits two listed tests may be uncertain'
+    shared = b''.join(subject.shared.values())
+    assert b'old]' not in shared and b'new]' not in shared and b'`b`' not in shared, 'a parameter was shared'
+
+
+def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, monkeypatch):
+    module = 'scripts/tests/test_cpu_gate_privacy.py'
+    listed = [f'{module}::t[foo]', f'{module}::t[foo] - old]', f'{module}::t[bar] - x]', f'{module}::u']
+    (tmp_path / 'logs').mkdir()
+
+    def run_logged(cmd, path, env, cwd, timeout):
+        assert '--collect-only' in cmd and cmd[-1] == module
+        Path(path).write_text('\n'.join(listed) + '\n')
+        return 0, 1.
+    monkeypatch.setattr(gate, 'run_logged', run_logged)
+    args = SimpleNamespace(scripts_timeout=9)
+
+    def ids(*lines):
+        return gate.pytest_ids(ROOT, tmp_path, args, {}, sys.executable, list(lines))
+    cases = dict(zip(listed, (1, 2, 3, 1)))
+    assert ids(f'{module}::t[bar] - x] - assert 0', f'{module}::u', f'{module} - ImportError') == (
+        sorted([listed[2], listed[3], module]), cases, True)
+    # Fits two listed tests: kept whole and uncertain, never cut to the shorter id.
+    line = f'{module}::t[foo] - old]'
+    assert ids(line) == ([line], cases, False)
+    # Not listed, or not a tracked file: uncertain too.
+    for line in (f'{module}::gone - boom', 'scripts/tests/not_tracked.py::t', 'scripts/tests/not_tracked.py - boom'):
+        assert ids(line)[2] is False, line
+
+
+SUBTESTS_PROBE = '''
+def test_plain(): pass
+def test_with_subtests(subtests):
+    for number in range(3):
+        with subtests.test(number=number):
+            assert number != FAILS
+'''
+
+
+@pytest.mark.parametrize('fails, code', [(-1, 0), (1, 1)])
+def test_a_real_run_with_subtests_is_counted_by_its_tests(tmp_path, fails, code):
+    """#2125 ended `..., 286 subtests passed`, and the gate recorded 0/0/0 and no summary."""
+    subject = Sandbox(tmp_path, probe=SUBTESTS_PROBE.replace('FAILS', str(fails)))
+    subject.run('--scripts', 'scripts/tests/test_probe.py', extra={})
+    suite = subject.record['suites'][0]
+    assert found_in(subject.raw, ('subtests passed in ',)), 'pytest wrote no subtest count, so this test proves nothing'
+    assert (subject.code, suite.get('error')) == (code, None if code == 0 else '2 failed'), 'the summary was not accepted'
+    if code == 0:
+        assert (suite['status'], suite['passed'], suite['failed'], suite['subtests']) == ('pass', 2, 0, {'passed': 3})
+    else:
+        # pytest 9.1.1 counts the failed subtest and the test that holds it as `failed`.
+        assert (suite['status'], suite['exit'], suite['passed'], suite['subtests']) == ('failed', 1, 1, {'passed': 2})
+        assert suite['failed'] == 2 and suite['failing'] == ['scripts/tests/test_probe.py::test_with_subtests']
+
+
+@pytest.mark.parametrize('summary, exit_code, status, error', [
+    ('7883 passed, 55 skipped, 3 warnings, 286 subtests passed', 0, 'pass', None),
+    ('1 passed, 1 subtests passed', 0, 'pass', None),
+    ('5 passed, 2 subtests passed, 1 subtests failed', 0, 'failed', '0 failed, 1 subtests failed'),
+    ('5 passed, 2 subtests skipped', 0, 'pass', None),
+    ('286 subtests passed', 0, 'failed', 'no pytest summary parsed (nothing ran?)'),
+    ('5 passed, 1 rerun', 0, 'failed', 'unknown-pytest-summary'),
+    ('5 passed, 286 subtests fakeharmless122', 0, 'failed', 'unknown-pytest-summary'),
+    ('1 failed, 7883 passed, 55 skipped, 3 warnings, 286 subtests passed', 1, 'failed', '1 failed'),
+    ('5 passed, 1 error, 2 xfailed, 1 xpassed, 4 deselected', 1, 'failed', '1 failed'),
+])
+def test_subtest_counts_are_never_test_counts_and_unknown_words_fail(tmp_path, monkeypatch, summary, exit_code, status, error):
+    (tmp_path / 'logs').mkdir()
+    monkeypatch.setattr(gate, 'python_for', lambda source: Path('/python'))
+    monkeypatch.setattr(gate, 'script_tools', lambda path: Path('/checked/peerswarm'))
+    monkeypatch.setattr(gate, 'run_logged', lambda cmd, path, *a: (Path(path).write_text(f'{summary} in 9.00s\n'), (exit_code, 1.))[1])
+    result = gate.scripts(ROOT, tmp_path, SimpleNamespace(scripts_timeout=9), {'PATH': os.environ['PATH']})
+    assert result['status'] == status and (error is None or result['error'].startswith(error)), result.get('error')
+    counted = dict(gate.PYTEST_COUNT.findall(summary)) if gate.PYTEST_SUMMARY.findall(f'{summary} in 9.00s') else {}
+    by_word = {word: int(count) for count, word in gate.PYTEST_COUNT.findall(summary)} if counted else {}
+    assert result['passed'] == by_word.get('passed', 0), 'subtests were added to the tests that passed'
+    assert result['skipped'] == by_word.get('skipped', 0) and result['failed'] == by_word.get('failed', 0) + by_word.get('error', 0)
+    assert result.get('subtests', {}) == {word.split()[1]: count for word, count in by_word.items() if word.startswith('subtests')}
+    _, text = gate.publish(dict(task='t', verdict=status, status=status, head='a' * 40, dirty=False, suites=[result]), tmp_path)
+    assert not found_in({'md': text.encode(), 'json': (tmp_path / 'cpu-gate.json').read_bytes()})

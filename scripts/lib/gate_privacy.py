@@ -62,6 +62,12 @@ def _executable(value, path=None):
     return _file(value) and os.access(value, os.X_OK)
 
 
+def _program(value):
+    """An executable file's plain absolute path. A bare name is refused: the lock client
+    does not look on PATH, so it would use another program (review #450)."""
+    return _file(value) and os.access(value, os.X_OK)
+
+
 def _matches(pattern):
     compiled = re.compile(pattern)
     return lambda value: len(value) <= MAX_VALUE and compiled.fullmatch(value) is not None
@@ -83,7 +89,7 @@ _NUMBER = _matches(r'[0-9]{1,18}')
 # Script tests get none of these; PATH, HOME, USER and LOGNAME are built by base().
 SETTINGS = {
     'PEERSWARM_ROOT': (GATE, _directory, 'cache-root lookup and the lock client'),
-    'PEERSWARM_BIN': (GATE, _executable, 'the lock client'),
+    'PEERSWARM_BIN': (GATE, _program, 'the lock client'),
     'PEERSWARM_CACHES': (GATE, _new_directory, 'cache-root lookup'),
     # Never given to a child: a launcher that a Rust test starts with a private HOME would
     # use this cache root instead, and replace folders in it.
@@ -197,7 +203,8 @@ def folder_identity(path):
 # the command it starts. This wrapper goes after its `--`, so it runs once the lock is
 # granted, however long that took. It keeps only the names it is given, and so keeps that
 # limit; values never enter argv. `cargo -j N` still overrides the limit. It also checks
-# that CUTEAFD_BUILD_ROOT is still the folder that the gate checked.
+# that CUTEAFD_BUILD_ROOT is still the folder whose filesystem the gate checked: the caller
+# passes that folder's identity, and this never takes a new one.
 BAD_JOB_LIMIT_EXIT = 78
 CHANGED_FOLDER_EXIT = 79
 _KEEP_ONLY = (
@@ -220,12 +227,14 @@ _KEEP_ONLY = (
     'os.execvpe(sys.argv[3],sys.argv[3:],env)\n')
 
 
-def keep_only(python, env, command):
-    """command, run with only env's names. env['CUTEAFD_BUILD_ROOT'], when set, must not change."""
+def keep_only(python, env, command, identity=None):
+    """command, run with only env's names.
+
+    identity is the folder_identity that passed the gate's filesystem check. With
+    env['CUTEAFD_BUILD_ROOT'] set, the command starts only if that folder still has it;
+    without an identity it never starts."""
     names = {*env, 'CARGO_BUILD_JOBS'} - set(LOCK_NAMES)
-    root = env.get('CUTEAFD_BUILD_ROOT')
-    return [str(python), '-I', '-c', _KEEP_ONLY, ','.join(sorted(names)),
-            folder_identity(root) if root else '-', *command]
+    return [str(python), '-I', '-c', _KEEP_ONLY, ','.join(sorted(names)), identity or '-', *command]
 
 
 # The only `peerswarm` a script test can find on PATH (a checkout's own build, when it has
@@ -399,7 +408,8 @@ def match_cases(failed_lines, collected):
     """({line: full ID}, {full ID: case number}) for pytest's `FAILED <id>[ - message]` text.
 
     IDs may contain spaces and ` - `, so only an ID that pytest collected is trusted. A
-    line that fits no collected ID, or more than one, is left out.
+    line that fits no collected ID, or more than one, is left out: `t[a] - b]` fits both
+    `t[a]` and `t[a] - b]` when both exist, and the caller then treats it as uncertain.
     """
     cases, seen = {}, {}
     for identifier in collected:

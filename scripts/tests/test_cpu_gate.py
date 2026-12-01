@@ -370,7 +370,7 @@ def test_full_tier_adds_only_its_missing_profile_for_an_older_base(tmp_path, mon
     result = gate.cargo(source, tmp_path, SimpleNamespace(**vars(ARGS), full=True), {})
     assert result['status'] == 'pass'
     import tomllib
-    config = tomllib.loads((tmp_path / 'nextest.toml').read_text())
+    config = tomllib.loads((gate.private_logs(tmp_path) / 'nextest.toml').read_text())
     assert set(config['profile']) == {'cpu-gate', 'cpu-gate-full'}
     assert config['profile']['cpu-gate-full']['junit']['report-skipped'] == 'all'
 
@@ -378,10 +378,14 @@ def test_full_tier_adds_only_its_missing_profile_for_an_older_base(tmp_path, mon
 def test_scripts_parse_failing_ids_and_empty_runs(tmp_path, monkeypatch):
     (tmp_path / 'logs').mkdir()
     monkeypatch.setattr(gate, 'python_for', lambda source: Path('/usr/bin/python3'))
-    _fake(monkeypatch, [(1, 'FAILED scripts/tests/test_x.py::test_y - assert 0\n=== 1 failed, 20 passed, 2 skipped in 3.10s ===\n')])
+    # An id counts once pytest lists it (review #450), so the fake also answers --collect-only.
+    module = 'scripts/tests/test_cpu_gate.py'
+    calls = _fake(monkeypatch, [(1, f'FAILED {module}::test_y - assert 0\n=== 1 failed, 20 passed, 2 skipped in 3.10s ===\n'),
+                                (0, f'{module}::test_x\n{module}::test_y\n')])
     result = gate.scripts(ROOT, tmp_path, ARGS, {})
-    assert result['status'] == 'failed' and result['failing'] == ['scripts/tests/test_x.py::test_y']
+    assert result['status'] == 'failed' and result['failing'] == [f'{module}::test_y'] and result['ids_certain']
     assert (result['passed'], result['failed'], result['skipped']) == (20, 1, 2)
+    assert '--collect-only' in calls[1] and calls[1][-1] == module
     _fake(monkeypatch, [(0, '808 passed in 100.00s\n')])
     assert gate.scripts(ROOT, tmp_path, ARGS, {})['status'] == 'pass'
     _fake(monkeypatch, [(5, 'no tests ran in 0.01s\n')])
@@ -575,7 +579,7 @@ def test_missing_nextest_report_cannot_be_masked_by_passing_doctests(tmp_path, m
     monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
     result = gate.cargo(ROOT, tmp_path, ARGS, {})
     assert calls[1][4:6] == ['nextest', 'run']
-    config = tmp_path / 'nextest.toml'
+    config = gate.private_logs(tmp_path) / 'nextest.toml'  # this run's own (review #450)
     assert str(gate.private_logs(tmp_path) / 'nextest') in config.read_text()
     assert calls[1][calls[1].index('--config-file') + 1] == str(config)
     assert result['status'] == 'failed' and result['exit'] != 0
@@ -957,11 +961,11 @@ def test_compiler_cache_setup_retains_cache_configuration(tmp_path):
     assert configured['KACHE_CACHE_DIR'] == str(tmp_path / 'cache' / gate.platform.machine())
     assert configured['KEEP_VAR'] == 'kept'
     assert configured['CARGO_INCREMENTAL'] == '0'
-    assert gate.compiler_cache_receipt(configured, tmp_path / 'target')['mode'] == 'kache'
+    assert gate.compiler_cache_receipt(configured, tmp_path / 'target', tmp_path / 'build')['mode'] == 'kache'
     warning = Path(configured['CUTEAFD_KACHE_WARNING_DIR']) / 'first-failure'
     warning.parent.mkdir()
     warning.write_text('exit 124: timed out')
-    assert gate.compiler_cache_receipt(configured, tmp_path / 'target')['mode'] == 'fallback'
+    assert gate.compiler_cache_receipt(configured, tmp_path / 'target', tmp_path / 'build')['mode'] == 'fallback'
 
 
 def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
@@ -1239,7 +1243,7 @@ def test_cache_stats_uses_configured_build_event_root(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout=json.dumps(stats))
     monkeypatch.setattr(gate.subprocess, 'run', run)
     receipt = gate.compiler_cache_receipt({'CUTEAFD_KACHE_ACTIVE': '/kache',
-                                          'KACHE_CONFIG': str(root / 'compiler-cache/config.toml')}, root / 'target')
+                                          'KACHE_CONFIG': str(root / 'compiler-cache/config.toml')}, root / 'target', root)
     assert receipt['event_root'] == str(root)
     assert receipt['hits'] == 14 and receipt['misses'] == 3
     assert calls[-1] == ['/kache', '--json', 'stats', '--root', str(root), '--full']
@@ -1416,14 +1420,64 @@ def test_a_filtered_run_uses_a_matching_set_or_a_path_that_cannot_exist(tmp_path
         gate.NO_MATCHING_INPUTS['v4']
 
 
-def test_placement_resolution_is_skipped_without_installed_planners(tmp_path, placement_lib):
+def test_placement_resolution_is_skipped_only_without_cargo(tmp_path, placement_lib):
     checkout, home = _publication_tree(tmp_path, edit='python/tools/aot/package_exl3_aot.py')
-    for args in (_placement_args(skip_live_planners=True), _placement_args(cargo=False),
-                 _placement_args(cargo=False, cargo_filter='some_test')):
+    for args in (_placement_args(cargo=False), _placement_args(cargo=False, cargo_filter='some_test'),
+                 _placement_args(cargo=False, skip_live_planners=True)):
         record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, args)
         assert error is None and 'skipped' in record
-    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args(cargo_filter='some_test'))
-    assert error is None and record['all']['path'] is None  # focused runs: resolve when possible, never refuse
+    # Focused and --skip-live-planners runs: resolve when possible, never refuse, never `current`.
+    for args in (_placement_args(cargo_filter='some_test'), _placement_args(skip_live_planners=True)):
+        record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, args)
+        assert error is None and record['all']['path'] is None and record['v4']['path'] is None
+        env = gate.apply_placement_inputs({}, record)
+        assert {kind: env[name] for kind, name in gate.PLACEMENT_VARIABLES.items()} == gate.NO_MATCHING_INPUTS
+
+
+@pytest.mark.parametrize('filtered', [False, True])
+def test_a_skip_live_run_uses_only_a_set_whose_key_was_checked(tmp_path, placement_lib, monkeypatch, filtered):
+    """Tests outside the planner lists read the set too (launch_parity). Unfiltered --skip-live-planners
+    runs used `current`, or an inherited setting, without a check (review #450)."""
+    checkout, home = _publication_tree(tmp_path)
+    store = home / 'Developer/cuteafd/peerswarm.state/caches/builds'
+    current = str(store / 'placement-inputs/current/share/PROGRAMS.json')  # exists, with another key
+    stale = str(store / 'placement-inputs' / ('a' * 40) / 'share/PROGRAMS.json')
+    good = str(store / 'placement-inputs' / ('b' * 40) / 'share/PROGRAMS.json')
+    args = _placement_args(skip_live_planners=True, cargo_filter='some_test' if filtered else None, full=False)
+
+    def used(source, inherited):
+        """What Cargo is given for the all-family set, through the gate's own steps."""
+        env = {'HOME': str(home), **inherited}
+        record, error = REAL_PLACEMENT_INPUTS(source, env, args)
+        if error:
+            return error
+        (tmp_path / 'logs').mkdir(exist_ok=True)
+        envs = []
+        _fake(monkeypatch, [(0, BUILD_OK), (0, 'test result: ok. 1 passed; 0 failed; 0 ignored\n')])
+
+        def run_logged(cmd, path, env, cwd, timeout):
+            envs.append(env)
+            Path(path).write_text(BUILD_OK)
+            return 0, 1.
+        monkeypatch.setattr(gate, 'run_logged', run_logged)
+        gate.cargo(source, tmp_path, SimpleNamespace(**{**vars(ARGS), **vars(args)}), gate.apply_placement_inputs(env, record))
+        return envs[0]['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS']
+
+    assert Path(current).is_file() and Path(stale).is_file(), 'the wrong sets must exist, or this test proves nothing'
+    assert used(checkout, {}) == good
+    assert used(checkout, {'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': good}) == good
+    assert 'explicit CUTEAFD_DEPLOYMENT_TEST_PROGRAMS' in used(checkout, {'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': stale})
+    # A checkout whose key cannot be computed (an older --source): nothing was checked, so nothing is used.
+    for inherited in ({}, {'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': stale}, {'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': current}):
+        assert used(tmp_path / 'no-checkout', inherited) == gate.NO_MATCHING_INPUTS['all'], 'an unchecked set was used'
+    for kind in ('placement-inputs', 'v4-placement-inputs'):  # only `current` is left, with the wrong key
+        (store / kind / ('b' * 40)).rename(tmp_path / f'moved-{kind}')
+    assert used(checkout, {}) == gate.NO_MATCHING_INPUTS['all'], 'a set with another key was used'
+    # A full run still stops.
+    _, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args(full=False))
+    assert 'no placement-inputs publication records' in error
+    _, error = REAL_PLACEMENT_INPUTS(tmp_path / 'no-checkout', {'HOME': str(home)}, _placement_args(full=False))
+    assert 'cannot compute placement inputs key' in error
 
 
 def test_placement_key_matches_the_real_checkout_and_its_current_publication():

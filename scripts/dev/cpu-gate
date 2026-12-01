@@ -61,15 +61,18 @@ RUSTFLAGS, CC and CXX are not listed, so a caller cannot change them. A listed
 setting that is present but invalid stops the gate before any test; the message
 names it and withholds its value. Script tests get no PeerSwarm, cache-root or
 build settings. The gate checks the filesystem of its real build folder, with its own
-checker, before it creates anything there and again before each Rust step. It stops
-if the folder changed, also after the build lock is granted. A change after the last
-check, or inside the folder, can still be missed. Cargo builds, tests and benches get
-exactly that folder as CUTEAFD_BUILD_ROOT, with --source too. Placement inputs come
-from it. Without --skip-live-planners, an unfiltered gate stops when no all-family set
-there has the checkout's key (with --full, no V4 set either). A filtered run uses a
-set with that key or, when there is none, a path that cannot exist, so a test that
-needs the set fails. An unfiltered --skip-live-planners run still uses `current`, and
-most tests that read it do not check its key.
+checker, before it creates anything there and again before every Cargo command that
+can compile: each build, the test list, the test run, doc tests, slow tests and
+benches. It stops if the folder changed. After the build lock is granted, Cargo starts
+only if the folder still has the identity that passed that check. A change after the
+last check, or inside the folder, can still be missed. Cargo builds, tests and benches
+get exactly that folder as CUTEAFD_BUILD_ROOT, with --source too. Placement inputs come
+from it. Whenever Cargo runs, each placement setting is a set whose key was checked and
+equals the checkout's, or a path that cannot exist, so a test that needs the set fails.
+An inherited setting is checked the same way and is never used unchecked. Without
+--skip-live-planners, an unfiltered gate stops when no all-family set there has the
+checkout's key (with --full, no V4 set either). Filtered runs and --skip-live-planners
+runs do not stop for that. No run uses `current` unless its key matches.
 CUTEAFD_CACHE_ROOT and PEERSWARM_CACHES never reach a child, and must not: run-family.sh
 replaces folders under the cache root, and CUTEAFD_CACHE_ROOT would override the
 private HOME of a launcher that a test starts. Lease settings reach only the PeerSwarm lock commands; after
@@ -116,7 +119,10 @@ and uses only letters, digits and `. _ + - /`.
   CUTEAFD_KACHE_REMOTE              a plain path; when it is unavailable, the
                                     gate warns and uses plain compilers
   CUTEAFD_KACHE                     1, or an executable's plain path or name
-  PEERSWARM_BIN, RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER,
+  PEERSWARM_BIN                     an executable file's plain path, never a bare
+                                    name; it is the program that runs, and the
+                                    gate stops if it cannot be used
+  RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER,
   CMAKE_{C,CXX,CUDA}_COMPILER_LAUNCHER
                                     an executable's plain path or name; another
                                     build's compiler-cache.sh is ignored
@@ -133,11 +139,15 @@ cpu-gate.md and cpu-gate.json hold fixed reasons, counts and test names only. A
 name's words must appear in the gated source's tracked files. Other parameters
 become their place in collection order ([case 3]); anything else is numbered and
 withheld. --base compares full ids in memory, and fails when it cannot tell them
-apart. When something is withheld, read the private log.
+apart. A failing id counts only when pytest lists exactly one test that the line
+fits; any other line is uncertain. When something is withheld, read the private log.
+The compiler cache's own records (full compiler arguments) are in a 0700 folder per
+run, compiler-cache-runs/<run>/.
 
 The verdict comes from the parsed test summaries, never from an exit code
 alone: a suite passes only when its summaries report more than zero tests and
-no failures. Failing test ids are listed per suite. --base REV runs the same
+no failures. pytest's subtest counts are recorded apart and never added to the
+test counts; a summary with any other word fails the suite. Failing test ids are listed per suite. --base REV runs the same
 gate on a detached worktree of REV and reports only the ids that are new in
 this checkout. --skip-live-planners explicitly excludes both live V4 and installed
 checkpoint planners and records that choice. Missing or stale compiler inputs
@@ -285,10 +295,20 @@ RUSTUP_HOME = Path('/opt/rustup')
 CARGO_RESULT = re.compile(r'^test result: (?:ok|FAILED)\. (\d{1,6}) passed; (\d{1,6}) failed; (\d{1,6}) ignored', re.M)
 CARGO_FAIL = re.compile(r'^test (\S+) \.\.\. FAILED$', re.M)
 RUSTC_ERROR = re.compile(r'^error(?:\[(E\d{4})\])?[: ]', re.M)
-# Numbers and pytest's own words only, so the matched text can be shown.
+# Numbers and pytest's own words only, so the matched text can be shown. The words are
+# KNOWN_TYPES of the pinned pytest 9.1.1 (_pytest/terminal.py), with its plurals of error
+# and warning. It writes `1 subtests passed`, never a singular. A plugin's own word (such
+# as `rerun`) is not accepted: no pinned plugin writes one.
+PYTEST_SUBTESTS = ('subtests passed', 'subtests failed', 'subtests skipped')
+PYTEST_WORDS = '|'.join(('passed', 'failed', 'errors?', 'skipped', 'deselected', 'xfailed', 'xpassed', 'warnings?',
+                         *PYTEST_SUBTESTS))
 PYTEST_SUMMARY = re.compile(
-    r'^=*\s*((?:\d{1,6} (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:, )?)+|no tests ran)'
+    r'^=*\s*((?:\d{1,6} (?:' + PYTEST_WORDS + r')(?:, )?)+|no tests ran)'
     r' in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
+PYTEST_COUNT = re.compile(r'(\d{1,6}) (' + PYTEST_WORDS + r')(?=, |\Z)')
+# A line shaped like pytest's last one, whatever its words: an unknown summary, not a missing one.
+PYTEST_SUMMARY_SHAPE = re.compile(
+    r'^=*\s*(?:\d{1,6} |no tests )[^\n]{0,400} in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
 PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S.*)$', re.M)
 # Release benches with a bound: (crate, label, test target, test-name filter, environment).
 BENCHES = (('cuteafd-core', 'draft_history_bench', 'all', 'draft_history_host_cost_per_round',
@@ -405,12 +425,31 @@ def build_folder(root, env=None):
                          '(paths withheld)')
     if (env or {}).get('CUTEAFD_BUILD_ROOT', str(builds)) != str(builds):
         raise SystemExit('cpu-gate: build-root-mismatch: Cargo would use another build folder (paths withheld)')
-    assert_build_filesystem(builds)
-    assert_build_filesystem(root)
-    found = (builds, privacy.folder_identity(builds))
+    # The identity recorded is the one the folder had on both sides of the filesystem
+    # check, so a folder swapped in during the check is never recorded as checked.
+    try:
+        before = privacy.folder_identity(builds)
+        assert_build_filesystem(builds)
+        assert_build_filesystem(root)
+        found = (builds, privacy.folder_identity(builds))
+    except OSError:
+        before = found = None
+    if found is None or found[1] != before:
+        raise SystemExit('cpu-gate: build-root-changed: the build folder changed during the run (path withheld)')
     if BUILD_FOLDERS.setdefault(str(BUILDS), found) != found:
         raise SystemExit('cpu-gate: build-root-changed: the build folder changed during the run (path withheld)')
     return builds
+
+
+def checked_identity():
+    """The build folder's identity that passed build_folder()'s filesystem check."""
+    return BUILD_FOLDERS[str(BUILDS)][1]
+
+
+def run_cargo(cmd, log_path, env, root, cwd, timeout):
+    """run_logged for a Cargo command that can compile: the build folder is checked again first."""
+    build_folder(root, env)
+    return run_logged(cmd, log_path, env, cwd, timeout)
 
 
 def gate_venv_for(env=None):
@@ -717,8 +756,12 @@ def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
     a rustup that cannot answer leaves the caller on the other candidates."""
     if not root.is_dir():
         return None
-    env, _ = scrub_lease_env(child_env(privacy.BUILD) if env is None else env)
-    env['RUSTUP_HOME'] = str(root)
+    # Only what `rustup which` uses, whatever the caller holds: the base settings and the
+    # two homes. The same HOME, homes and folder as before, so the same toolchain answers.
+    given = os.environ if env is None else env
+    env = {**privacy.base(given), 'RUSTUP_HOME': str(root)}
+    if given.get('CARGO_HOME'):
+        env['CARGO_HOME'] = given['CARGO_HOME']
     rustup = root / 'bin/rustup'
     if not (rustup.is_file() and os.access(rustup, os.X_OK)):
         found = shutil.which('rustup', path=env.get('PATH'))
@@ -831,6 +874,10 @@ def compiler_cache_env(source, root, env):
                ' "$3"')
     reason = raw = None
     try:
+        # The wrapper writes full compiler arguments under root (warned/first-failure and
+        # timeouts/*) with the normal umask. root is made 0700 before the helper or a
+        # compiler can write there, so those records are never readable by others.
+        privacy.private_directory(root)
         result = subprocess.run(['bash', '--noprofile', '--norc', '-c', command, 'cpu-gate', helper, str(root),
                                  ','.join(privacy.CACHE_OUTPUTS)], env=env, capture_output=True, timeout=30)
         raw = (result.stdout, result.stderr)  # private log only
@@ -861,11 +908,23 @@ VERSION_TEXT = {'rustc': re.compile(r'^rustc (\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d
 KACHE_STATS = ('local_hits', 'remote_hits', 'prefetch_hits', 'misses')
 
 
-def compiler_cache_receipt(env, target):
-    """Fixed words, counts, gate paths and parsed versions; never the tools' own text."""
+CACHE_PATHS_UNVERIFIED = "compiler cache paths are not this run's own (withheld; no statistics read)"
+
+
+def compiler_cache_receipt(env, target, run):
+    """Fixed words, counts, gate paths and parsed versions; never the tools' own text.
+
+    run is the folder the gate gave the cache helper. The helper's own paths (it can be an
+    older --source checkout's) are only compared with the places inside run that the gate
+    expects. They are never published, and when one differs nothing is read from them."""
     active = env.get('CUTEAFD_KACHE_ACTIVE')
-    warning = Path(env.get('CUTEAFD_KACHE_WARNING_DIR', '/nonexistent')) / 'first-failure'
-    event_root = str(Path(env['KACHE_CONFIG']).parent.parent) if env.get('KACHE_CONFIG') else str(target.parent)
+    expected = {'KACHE_CONFIG': str(run / 'compiler-cache/config.toml'),
+                'CUTEAFD_KACHE_WARNING_DIR': str(run / 'compiler-cache/warned')}
+    warning = run / 'compiler-cache/warned/first-failure'
+    event_root = str(run) if env.get('KACHE_CONFIG') else str(target.parent)
+    if any(env.get(name, path) != path for name, path in expected.items()):
+        return dict(event_root='(withheld)', mode='unverified', target=str(target), hits=None, misses=None,
+                    paths_error=CACHE_PATHS_UNVERIFIED)
     record = dict(event_root=event_root, mode='fallback' if warning.is_file() else 'kache' if active else 'plain',
                   target=str(target), hits=None, misses=None)
     record['invocation_timeouts'] = sum(path.is_file() for path in warning.parent.glob('timeouts/*'))
@@ -905,6 +964,24 @@ def _load_hwlock():
 
 
 HWLOCK = _load_hwlock()
+_FIND_PEERSWARM = HWLOCK.peerswarm_bin
+
+
+def peerswarm_program():
+    """The lock client's program. A set PEERSWARM_BIN is exactly the program that runs.
+
+    peerswarm_resource.peerswarm_bin() goes on to the checkout's own build when it cannot
+    use the setting. The gate never does: it stops instead."""
+    custom = os.environ.get('PEERSWARM_BIN')
+    if not custom:
+        return _FIND_PEERSWARM()
+    if not (privacy.plain_path(custom) and os.path.isfile(custom) and os.access(custom, os.X_OK)):
+        raise SystemExit('cpu-gate: unusable-tool: PEERSWARM_BIN is not an executable file (value withheld); '
+                         'the gate never falls back to another peerswarm')
+    return custom
+
+
+HWLOCK.peerswarm_bin = peerswarm_program  # exec_argv() and hold() look it up in the module
 
 
 @contextmanager
@@ -963,15 +1040,17 @@ def placement_inputs(source, env, args):
     Returns (record, error). record maps 'all'/'v4' to the chosen path, how it
     was chosen and the key; error is set when a required inventory has no match.
     """
-    focused = bool(getattr(args, 'cargo_filter', None))
-    if not args.cargo or (args.skip_live_planners and not focused):
-        return dict(skipped='--skip-live-planners' if args.cargo else 'no cargo suite'), None
+    # Whenever Cargo runs, the sets are looked up: tests outside the planner lists read them
+    # too (launch_parity), and must never get a set whose key was not checked.
+    relaxed = bool(getattr(args, 'cargo_filter', None)) or args.skip_live_planners
+    if not args.cargo:
+        return dict(skipped='no cargo suite'), None
     publications = _placement_publications(source)
     started = time.monotonic()
     try:
         fingerprints = publications.checkout_fingerprints(source)
     except (OSError, ValueError, KeyError, AttributeError) as error:
-        if focused:  # no key, so no set can match: see apply_placement_inputs
+        if relaxed:  # no key, so no set can match, an inherited one included: see apply_placement_inputs
             return {kind: dict(key='unknown', how=None, path=None) for kind in PLACEMENT_VARIABLES}, None
         return {}, f'cannot compute placement inputs key for {source} ({error_kind(error)})'
     builds = cuteafd_paths.builds_root(source, lookup_env(env))
@@ -986,8 +1065,7 @@ def placement_inputs(source, env, args):
         return ', '.join(shown[:6] + ([f'{other} not in this checkout'] if other else [])) + \
             (' ...' if len(shown) > 6 else '')
 
-    required = {'all': not getattr(args, 'cargo_filter', None),
-                'v4': getattr(args, 'full', False) and not getattr(args, 'cargo_filter', None)}
+    required = {'all': not relaxed, 'v4': getattr(args, 'full', False) and not relaxed}
     record, errors = {}, []
     for kind, variable in PLACEMENT_VARIABLES.items():
         key = publications.inputs_key(fingerprints[kind])
@@ -1030,10 +1108,15 @@ NO_MATCHING_INPUTS = {'all': '/nonexistent/no-matching-placement-inputs/share/PR
 
 
 def apply_placement_inputs(env, record):
-    """Point each variable at the matching set. A looked-up set with no match never means `current`."""
+    """Point each variable at the set whose key was checked and matches, else at a path that cannot exist.
+
+    An inherited value is replaced as well. It is used only as its entry's own path, which
+    placement_inputs() checked; with no key to check it against, it is not used."""
     for kind, variable in PLACEMENT_VARIABLES.items():
         entry = record.get(kind)
-        if entry and not env.get(variable):
+        if entry:
+            if entry.get('matches') is False:
+                entry = {}
             env[variable] = entry.get('path') or NO_MATCHING_INPUTS[kind]
     return env
 
@@ -1041,8 +1124,9 @@ def apply_placement_inputs(env, record):
 def validate_full_test_ids(source, root, args, env):
     """Check exclusions against compiled libtest IDs, independently of the runner."""
     path = private_logs(root) / 'cargo-test-inventory.log'
-    code, seconds = run_logged(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked',
-                                '--lib', '--bins', '--tests', '--', '--list', '--format', 'terse'], path, env, source / 'rust', args.cargo_timeout)
+    code, seconds = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked',
+                               '--lib', '--bins', '--tests', '--', '--list', '--format', 'terse'], path, env, root,
+                              source / 'rust', args.cargo_timeout)
     names = {line.removesuffix(': test') for line in path.read_text(errors='replace').splitlines()
              if line.endswith(': test')}
     missing_full = sorted(set(FULL_TESTS) - names)
@@ -1067,13 +1151,11 @@ def fetch_dependencies(source, root, args, env):
     """Download locked crates before anything is built; returns an error or None.
 
     Fetching runs no build script, so only this step keeps HOME's Git configuration
-    (the sparknest dependency is a Git one). Builds and tests then run offline without it."""
-    version = checked(['rustc', '-vV'], env=env, timeout=30)
-    host = re.search(r'^host: ([a-z0-9_]+(?:-[a-z0-9_]+){2,3})$', version, re.M)
-    if not host:
-        return 'dependency fetch failed (no rustc host)'
+    (the sparknest dependency is a Git one). Builds and tests then run offline without it.
+    No --target: the offline steps build for whatever target the checkout or the Cargo home
+    configures, and fetching for every target always covers it."""
     path = private_logs(root) / 'cargo-fetch.log'
-    code, _ = run_logged(['nice', '-n', '19', 'cargo', 'fetch', '--locked', '--target', host[1]],
+    code, _ = run_logged(['nice', '-n', '19', 'cargo', 'fetch', '--locked'],
                          path, env, source / 'rust', args.cargo_build_timeout)
     return f'dependency fetch failed (exit {code}; private log {path})' if code else None
 
@@ -1081,7 +1163,8 @@ def fetch_dependencies(source, root, args, env):
 def cargo(source, root, args, env):
     env, scrubbed_lease = scrub_lease_env(env)  # before anything can run project code
     run_id = uuid.uuid4().hex[:12]
-    env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
+    cache_run = root / 'compiler-cache-runs' / run_id
+    env = compiler_cache_env(source, cache_run, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     target = root / f'target-cpu-gate-{mode}-{run_id}'
     assert_build_filesystem(target)
@@ -1097,7 +1180,8 @@ def cargo(source, root, args, env):
         HWLOCK.exec_argv(
             ['build'],
             privacy.keep_only(sys.executable, env, [
-                'cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics']),
+                'cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+                checked_identity()),
             nice=19,
             owner='cpu-gate-cargo',
         ),
@@ -1108,7 +1192,7 @@ def cargo(source, root, args, env):
     )
     complete = cargo_build_succeeded(build_log)
     result = dict(suite='cargo', build_exit=code, build_complete=complete, build_s=round(build_s), build_log=str(build_log),
-                  compiler_cache=compiler_cache_receipt(env, target),
+                  compiler_cache=compiler_cache_receipt(env, target, cache_run),
                   scrubbed_env=scrubbed_lease, deployment_test_programs=env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'],
                   **({'placement_inputs': placement} if placement is not None else {}))
     if code or not complete:
@@ -1139,7 +1223,8 @@ def cargo(source, root, args, env):
     profile_name = 'cpu-gate-full' if full else 'cpu-gate'
     report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
     if nextest:
-        config = root / 'nextest.toml'
+        # In this run's own folder, like the report: two runs of one task never share it.
+        config = private_logs(root) / 'nextest.toml'
         profile = source / 'rust/.config/nextest.toml'
         if not profile.is_file():  # --base may predate nextest support.
             profile = REPO / 'rust/.config/nextest.toml'
@@ -1158,10 +1243,9 @@ def cargo(source, root, args, env):
             test_args += ['-E', ' & '.join(expressions)]
     if nextest:
         report.unlink(missing_ok=True)
-    build_folder(root, env)
     log(f"cargo: running tests ({'nextest' if nextest else 'cargo test'}, {env['RUST_TEST_THREADS']} workers, no build slot)")
     test_log = private_logs(root) / 'cargo-test.log'
-    code, test_s = run_logged(test_args, test_log, env, source / 'rust', args.cargo_timeout)
+    code, test_s = run_cargo(test_args, test_log, env, root, source / 'rust', args.cargo_timeout)
     text = test_log.read_text(errors='replace')
     totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
     if nextest:
@@ -1174,8 +1258,8 @@ def cargo(source, root, args, env):
     ids = nextest_ids if nextest else sorted(set(CARGO_FAIL.findall(text)))
     if nextest and code != 124 and not test_filter:
         doc_log = private_logs(root) / 'cargo-doc.log'
-        doc_code, doc_s = run_logged(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--doc'],
-                                    doc_log, env, source / 'rust', args.cargo_timeout)
+        doc_code, doc_s = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--doc'],
+                                   doc_log, env, root, source / 'rust', args.cargo_timeout)
         doc_text = doc_log.read_text(errors='replace')
         doc_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(doc_text)]
         passed += sum(t[0] for t in doc_totals)
@@ -1188,8 +1272,8 @@ def cargo(source, root, args, env):
     if getattr(args, 'slow', False):
         for crate, name in SLOW_TESTS:
             slow_log = private_logs(root) / f'slow-{name.replace("::", "-")}.log'
-            slow_code, seconds = run_logged(['nice', '-n', '19', 'cargo', 'test', '--locked', '-p', crate,
-                                             name, '--', '--ignored'], slow_log, env, source / 'rust', args.cargo_timeout)
+            slow_code, seconds = run_cargo(['nice', '-n', '19', 'cargo', 'test', '--locked', '-p', crate,
+                                            name, '--', '--ignored'], slow_log, env, root, source / 'rust', args.cargo_timeout)
             slow_text = slow_log.read_text(errors='replace')
             slow_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(slow_text)]
             passed += sum(t[0] for t in slow_totals)
@@ -1238,7 +1322,8 @@ def benches(source, root, args, env):
     """Release-mode bound checks: each bench passes only when its test ran and passed."""
     env, scrubbed_lease = scrub_lease_env(env)
     run_id = uuid.uuid4().hex[:12]
-    env = compiler_cache_env(source, root / 'compiler-cache-runs' / run_id, env)
+    cache_run = root / 'compiler-cache-runs' / run_id
+    env = compiler_cache_env(source, cache_run, env)
     mode = 'kache' if env.get('CUTEAFD_KACHE_ACTIVE') else 'plain'
     target = root / f'target-cpu-gate-release-{mode}-{run_id}'
     assert_build_filesystem(target)
@@ -1247,6 +1332,7 @@ def benches(source, root, args, env):
     result = dict(suite='benches', passed=0, failed=0, failing=[], medians={}, logs=[], scrubbed_env=scrubbed_lease)
     build_s = test_s = 0.
     for crate, test, test_target, test_name, bounds in BENCHES:
+        build_folder(root, env)
         log(f'benches: compiling {crate}/{test} (release, build slot held while compiling)')
         build_log = private_logs(root) / f'bench-{test}-build.log'
         code, seconds = run_logged(
@@ -1254,7 +1340,7 @@ def benches(source, root, args, env):
                 ['build'],
                 privacy.keep_only(sys.executable, env, [
                     'cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, '--no-run',
-                    '--message-format=json-render-diagnostics']),
+                    '--message-format=json-render-diagnostics'], checked_identity()),
                 nice=19,
                 owner='cpu-gate-bench',
             ),
@@ -1270,11 +1356,10 @@ def benches(source, root, args, env):
             result.setdefault('errors', []).append(f'{test}: compile failed: {compile_failure(build_log, code)}')
             continue
         test_log = private_logs(root) / f'bench-{test}.log'
-        build_folder(root, env)
         test_env = {**env, **bounds}
-        code, seconds = run_logged(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
-                                    '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env,
-                                   source / 'rust', args.cargo_timeout)
+        code, seconds = run_cargo(['cargo', 'test', '--release', '--locked', '-p', crate, '--test', test_target, test_name, '--',
+                                   '--ignored', '--nocapture', '--test-threads', '1'], test_log, test_env, root,
+                                  source / 'rust', args.cargo_timeout)
         test_s += seconds
         text = test_log.read_text(errors='replace')
         totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
@@ -1290,7 +1375,7 @@ def benches(source, root, args, env):
             result['failing'].append(test)
             result.setdefault('errors', []).append(f'{test}: ' + ('timed out' if code == 124 else 'did not run' if not ran
                                                                  else f'bound exceeded or failed (exit {code})'))
-    result.update(compiler_cache=compiler_cache_receipt(env, target),
+    result.update(compiler_cache=compiler_cache_receipt(env, target, cache_run),
                   build_s=round(build_s), test_s=round(test_s), bounds={t: b for _, t, _, _, b in BENCHES},
                   status='pass' if result['passed'] == len(BENCHES) else 'failed')
     if result['status'] == 'failed':
@@ -1322,19 +1407,16 @@ def script_tools(path):
 def pytest_ids(source, root, args, env, python, lines):
     """(full ids, cases, whether every id is certain) for pytest's `FAILED`/`ERROR` lines.
 
-    A full id made only of words from tracked source needs no check. Otherwise pytest lists
-    that file's tests (same safe environment, private log). The line must match one listed
-    id, whose place in that order becomes its case number."""
+    A line is `<id>` or `<id> - <message>`, and an id can hold ` - ` itself, so the text
+    never says where the id ends: `t[a] - b]` could be the test `t[a]`. pytest therefore
+    lists the tests of every file a line names (same safe environment, private log), and a
+    line counts only when it fits exactly one listed id, or one tracked file (a collection
+    error has no test). Its place in that order is its case number. Any other line stays
+    whole and makes the ids uncertain, which fails --base: never a known failure."""
     names = privacy.SourceNames([source], env=child_env())
-    ids, pending = {}, []
-    for line in lines:
-        token = line.split(' - ', 1)[0]
-        if names.safe(token):
-            ids[line] = token
-        else:
-            pending.append(line)
-    cases = {}
-    modules = sorted({line.split('::', 1)[0] for line in pending} & set(names.files))
+    names.load()
+    modules = sorted({line.split('::', 1)[0] for line in lines if '::' in line} & set(names.files))
+    collected = []
     if modules:
         path = private_logs(root) / 'pytest-collect.log'
         run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
@@ -1342,8 +1424,8 @@ def pytest_ids(source, root, args, env, python, lines):
                    path, env, source, args.scripts_timeout)
         collected = [line for line in path.read_text(errors='replace').splitlines()
                      if line.split('::', 1)[0] in modules and '::' in line]
-        matched, cases = privacy.match_cases(pending, collected)
-        ids.update(matched)
+    ids, cases = privacy.match_cases(lines, [*sorted(names.files), *collected])
+    cases = {identifier: cases[identifier] for identifier in collected}
     certain = len(ids) == len(set(lines))
     return sorted({ids.get(line, line) for line in lines}), cases, certain
 
@@ -1376,18 +1458,27 @@ def scripts(source, root, args, env):
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     text = test_log.read_text(errors='replace')
     summary = PYTEST_SUMMARY.findall(text)
-    counts = {key: int(value) for value, key in re.findall(r'(\d+) (passed|failed|errors?|skipped)', summary[-1] if summary else '')}
+    counts = {key: int(value) for value, key in PYTEST_COUNT.findall(summary[-1] if summary else '')}
+    # Recorded apart, never added to the test counts. pytest 9.1.1 itself counts a failed
+    # subtest as `failed`, with the test that holds it, and a skipped one as `skipped`.
+    subtests = {name.split()[1]: counts[name] for name in PYTEST_SUBTESTS if name in counts}
     ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text))
     result = dict(suite='scripts', exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
                   passed=counts.get('passed', 0), failed=counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0),
                   skipped=counts.get('skipped', 0), failing=ids, cases=cases, ids_certain=certain,
-                  summary=summary[-1] if summary else None, scrubbed_env=scrubbed_env)
+                  summary=summary[-1] if summary else None, scrubbed_env=scrubbed_env,
+                  **({'subtests': subtests} if subtests else {}))
     if code == 124:
         result.update(status='failed', error=f'timed out after {args.scripts_timeout} s')
+    elif not summary and PYTEST_SUMMARY_SHAPE.search(text):
+        result.update(status='failed', error='unknown-pytest-summary: the summary has words the gate does not know '
+                                             '(text withheld; see the private log)')
     elif not summary or result['passed'] == 0:
         result.update(status='failed', error='no pytest summary parsed (nothing ran?)')
-    elif result['failed'] or ids or code:
-        result.update(status='failed', error=f"{result['failed']} failed" + ('' if result['failed'] or ids else f' (exit {code})'))
+    elif result['failed'] or subtests.get('failed') or ids or code:
+        result.update(status='failed', error=f"{result['failed']} failed" +
+                      (f", {subtests['failed']} subtests failed" if subtests.get('failed') else '') +
+                      ('' if result['failed'] or subtests.get('failed') or ids else f' (exit {code})'))
     else:
         result['status'] = 'pass'
     return result
@@ -1458,7 +1549,7 @@ RECORD_FIELDS = ('task', 'started', 'verdict', 'status', 'exit', 'error', 'head'
                  'skip_live_planners', 'gate_lease', 'resolved_tools', 'scrubbed_env', 'private_logs')
 SUITE_FIELDS = ('suite', 'status', 'error', 'errors', 'exit', 'passed', 'failed', 'ignored', 'skipped', 'binaries',
                 'full', 'summary', 'build_exit', 'build_complete', 'build_s', 'test_s', 'build_log', 'log', 'logs',
-                'python', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain',
+                'python', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain', 'subtests',
                 'inventory_exit', 'inventory_s', 'inventory_log', 'missing_full_tests',
                 'missing_merge_installed_planners', 'skipped_full_tests', 'skipped_live_planners')
 PLACEMENT_FIELDS = ('key', 'how', 'matches')
