@@ -2257,7 +2257,9 @@ if [[ "$family" == glm5 || "$family" == glm5_flash ]] &&
   # GLM 5.3's record writer depends on the core view, so the check needs the launch's own.
   [[ "$family" != glm5 ]] || kv_record_check_args=("${core_view_args[@]}")
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
-    kv_record_check_speculator="$speculator"  # final by now: the drafter record counts only if it drafts
+    # Both final by now. The check reads the real drafter only if the launch drafts with bf16 or i8.
+    kv_record_check_speculator="$speculator"
+    kv_record_check_args+=(--tp2-dflash "$([[ "$tp2_dflash" == on ]] && echo true || echo false)")
     release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv" "DRAFT_KV_CACHE=$draft_kv_cache"
   else
     release_kv_record_check "MLA_KV_CACHE=$glm_mla_kv"
