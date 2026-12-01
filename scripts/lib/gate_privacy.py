@@ -37,13 +37,18 @@ def _plain(value):
     return len(value) <= MAX_VALUE and PLAIN_PATH.match(value) is not None and '..' not in value.split('/')
 
 
+plain_path = _plain
+
+
 def _directory(value):
     return _plain(value) and os.path.isdir(value)
 
 
 def _new_directory(value):
-    """A directory, or one the gate may create in an existing parent."""
-    return _plain(value) and (os.path.isdir(value) or os.path.isdir(os.path.dirname(value.rstrip('/'))))
+    """A directory, or a name nothing uses yet in an existing parent."""
+    path = value.rstrip('/')
+    return _plain(value) and (os.path.isdir(path) or
+                              (not os.path.lexists(path) and os.path.isdir(os.path.dirname(path))))
 
 
 def _file(value):
@@ -80,7 +85,10 @@ SETTINGS = {
     'PEERSWARM_ROOT': (GATE, _directory, 'cache-root lookup and the lock client'),
     'PEERSWARM_BIN': (GATE, _executable, 'the lock client'),
     'PEERSWARM_CACHES': (GATE, _new_directory, 'cache-root lookup'),
+    # Never given to a child: a launcher that a Rust test starts with a private HOME would
+    # use this cache root instead, and replace folders in it.
     'CUTEAFD_CACHE_ROOT': (GATE, _new_directory, 'cache-root override'),
+    # Cargo gets the gate's own resolved, checked build folder (gate()), not this value.
     'CUTEAFD_BUILD_ROOT': (GATE, _new_directory, 'build-root override'),
     'CUTEAFD_TEST_JOBS': (GATE, _COUNT, 'default worker budget'),
     'CUTEAFD_TEST_THREAD_CAP': (GATE, _COUNT, 'per-suite worker cap'),
@@ -159,6 +167,8 @@ def select(environ, *receivers):
         value = environ.get(name)
         if value is None or receiver not in receivers:
             continue
+        if name in PATH_LOOKUP and (value == '~' or value.startswith('~/')):
+            value = chosen['HOME'] + value[1:]  # as cuteafd_paths and paths.rs do
         # An outer build's managed launcher: the gate sets up its own. Kept without the
         # rest of that build's state, it would look unmanaged and turn kache off.
         if check is _executable and value.endswith('/compiler-cache.sh'):
@@ -172,11 +182,19 @@ def select(environ, *receivers):
     return chosen
 
 
+def folder_identity(path):
+    """`device:inode` of the folder at path: a swapped link, folder or mount changes it."""
+    info = os.stat(path)
+    return f'{info.st_dev}:{info.st_ino}'
+
+
 # `peerswarm resource exec` adds lease settings, and its lock's CARGO_BUILD_JOBS limit, to
 # the command it starts. This wrapper goes after its `--`, so it runs once the lock is
-# granted. It keeps only the names it is given, and so keeps that limit; values never
-# enter argv. `cargo -j N` still overrides the limit.
+# granted, however long that took. It keeps only the names it is given, and so keeps that
+# limit; values never enter argv. `cargo -j N` still overrides the limit. It also checks
+# that CUTEAFD_BUILD_ROOT is still the folder that the gate checked.
 BAD_JOB_LIMIT_EXIT = 78
+CHANGED_FOLDER_EXIT = 79
 _KEEP_ONLY = (
     'import os,re,sys\n'
     'keep=set(sys.argv[1].split(","))\n'
@@ -184,12 +202,25 @@ _KEEP_ONLY = (
     'if not re.fullmatch("[1-9][0-9]{0,3}",env.get("CARGO_BUILD_JOBS","1")):\n'
     ' sys.stderr.write("cpu-gate: invalid CARGO_BUILD_JOBS (value withheld)\\n")\n'
     f' sys.exit({BAD_JOB_LIMIT_EXIT})\n'
-    'os.execvpe(sys.argv[2],sys.argv[2:],env)\n')
+    'root=env.get("CUTEAFD_BUILD_ROOT")\n'
+    'if root:\n'
+    ' try:\n'
+    '  s=os.stat(root)\n'
+    '  same=os.path.realpath(root)==root and f"{s.st_dev}:{s.st_ino}"==sys.argv[2]\n'
+    ' except OSError:\n'
+    '  same=False\n'
+    ' if not same:\n'
+    '  sys.stderr.write("cpu-gate: the build folder changed (path withheld)\\n")\n'
+    f'  sys.exit({CHANGED_FOLDER_EXIT})\n'
+    'os.execvpe(sys.argv[3],sys.argv[3:],env)\n')
 
 
-def keep_only(python, names, command):
-    names = {*names, 'CARGO_BUILD_JOBS'} - set(LOCK_NAMES)
-    return [str(python), '-I', '-c', _KEEP_ONLY, ','.join(sorted(names)), *command]
+def keep_only(python, env, command):
+    """command, run with only env's names. env['CUTEAFD_BUILD_ROOT'], when set, must not change."""
+    names = {*env, 'CARGO_BUILD_JOBS'} - set(LOCK_NAMES)
+    root = env.get('CUTEAFD_BUILD_ROOT')
+    return [str(python), '-I', '-c', _KEEP_ONLY, ','.join(sorted(names)),
+            folder_identity(root) if root else '-', *command]
 
 
 def private_directory(path):
