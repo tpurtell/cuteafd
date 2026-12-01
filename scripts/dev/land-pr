@@ -61,6 +61,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -320,6 +321,18 @@ def landing_record(plan_, reply, title, body):
             'body_sha256': hashlib.sha256(body.encode()).hexdigest()}
 
 
+def say(stream, text):
+    """Write one short line for the landing record, or return False. Never raises or waits.
+
+    It skips Python's buffer: text left there by a failed write fails again at exit, and Python
+    then changes the exit code. A pipe that is ready for writing takes this much without waiting."""
+    try:
+        fd, data = stream.fileno(), os.fsencode(f'{text}\n')
+        return bool(select.select([], [fd], [], 0)[1]) and os.write(fd, data) == len(data)
+    except Exception:
+        return False
+
+
 def write_landing_record(plan_):
     """Write the record to a new private file and print its path. Never affects the landing."""
     if plan_.landing_record is None:
@@ -329,17 +342,15 @@ def write_landing_record(plan_):
         handle, path = tempfile.mkstemp(prefix='land-pr-record-', suffix='.json')  # new file, mode 0600
         with os.fdopen(handle, 'w', encoding='ascii') as out:
             json.dump(plan_.landing_record, out, separators=(',', ':'))
-        print(f'landing-record-file: {path}', flush=True)
+        if not say(sys.stdout, f'landing-record-file: {path}'):
+            raise OSError('cannot print the path')
     except Exception as error:
         try:
             if path is not None:
                 os.unlink(path)
         except OSError:
             pass
-        try:
-            log(f'warning: no landing record ({type(error).__name__}); the PR stays new in Inbound')
-        except Exception:
-            pass
+        say(sys.stderr, f'land-pr: warning: no landing record ({type(error).__name__}); the PR stays new in Inbound')
 
 
 def create_pr_once(plan_, title, body):
@@ -380,7 +391,8 @@ def create_pr_once(plan_, title, body):
     url = url or '(created)'
     log(f'opened best-effort PR {url}')
     if plan_.landing_record is None:
-        log('warning: no landing record (the reply did not match the request); the PR stays new in Inbound')
+        say(sys.stderr, 'land-pr: warning: no landing record (the reply did not match the request); '
+            'the PR stays new in Inbound')
     return url
 
 
