@@ -1167,7 +1167,7 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
         aot.config_scopes({'FAMILY': 'glm5_flash', 'MODEL_ID': repo, 'SPARK_COUNT': '2', 'RTX_GPUS': '1'})
     # The online half needs huggingface_hub, so run_launcher_function makes `python3` the
     # interpreter running this test. A host python3 without the package falls back to a venv
-    # found through the checkout's Git layout, such as a main checkout's .venv.
+    # found through the checkout's Git layout, so the result would depend on the checkout.
     offline_launcher = run_launcher_function(
         tmp_path, 'RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$2"',
         repo, hf_home, HF_HUB_OFFLINE='1')
@@ -1225,7 +1225,7 @@ def _fake_python(path, script, mode=0o755):
     return path
 
 
-def _repo_with_recording_venvs(tmp_path):
+def _checkouts_with_recording_venvs(tmp_path):
     """A private main checkout and linked worktree. Each has a .venv that records any use."""
     main, linked, used = tmp_path / 'main', tmp_path / 'linked', tmp_path / 'venv-used'
     shutil.copytree(ROOT / 'scripts/lib', main / 'scripts/lib', ignore=shutil.ignore_patterns('__pycache__'))
@@ -1242,9 +1242,9 @@ def _repo_with_recording_venvs(tmp_path):
 @pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
 @pytest.mark.parametrize('setting', ['CUTEAFD_TEST_PYTHON', 'CUTEAFD_GATE_VENV', None])
 @pytest.mark.parametrize('python', ['working', 'missing', 'not executable', 'a directory', 'failing', 'without the package'])
-def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, setting, python):
+def test_hub_lookup_does_not_depend_on_the_checkout(tmp_path, monkeypatch, layout, setting, python):
     """SETTING (None: the default gate venv) names PYTHON; python3 has no huggingface_hub."""
-    checkouts, used = _repo_with_recording_venvs(tmp_path)
+    checkouts, used = _checkouts_with_recording_venvs(tmp_path)
     venv = tmp_path / ('named-venv' if setting else 'Developer/cuteafd/peerswarm.state/caches/gate-venv')
     path = venv / 'bin/python'
     if python == 'a directory':
@@ -1274,8 +1274,8 @@ def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, sett
     assert str(venv) not in result.stderr and 'private-detail' not in result.stderr
 
 
-def test_revision_check_hint_is_fixed_and_never_runs_a_checkout_venv(tmp_path):
-    checkouts, used = _repo_with_recording_venvs(tmp_path)
+def test_revision_check_hint_is_fixed_and_does_not_depend_on_the_checkout(tmp_path):
+    checkouts, used = _checkouts_with_recording_venvs(tmp_path)
     failed = run_launcher_function(
         tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
         python3=_fails_lookup('unknown error'), lib=checkouts['main checkout'] / 'scripts/lib')
@@ -1400,7 +1400,7 @@ def test_no_launcher_discards_the_revision_helper_error():
 @pytest.mark.parametrize('setting,usable', [
     ('CUTEAFD_GATE_VENV', True), (None, False), ('CUTEAFD_GATE_VENV', False), ('CUTEAFD_TEST_PYTHON', False)])
 def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, setting, usable):
-    # Unnamed, the helper could pick a checkout's .venv; see test_launcher_never_runs_a_checkout_venv.
+    # Unnamed, the helper chooses by checkout; see test_hub_lookup_does_not_depend_on_the_checkout.
     named = tmp_path / 'named-python'
     venv = tmp_path / 'named-venv'
     path = _fake_python(venv / 'bin/python', 'exit 1\n', 0o755 if usable else 0o644)
