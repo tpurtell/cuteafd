@@ -1052,27 +1052,51 @@ def test_a_handle_names_only_a_running_process_in_the_right_session() -> None:
         process.wait(timeout=10)
 
 
+def _launched_handle(name: str, pid: int, session: int, parent: int) -> int:
+    """A handle for a process that a test launched, checked by its session and parent."""
+    handle = _handle_in_session(pid, session)
+    assert handle is not None, f"{name} stopped, or left the launcher's session, before its handle was opened"
+    try:
+        actual = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+        stopped = _has_exited(handle)  # If it's still running, the parent above is its own.
+    except OSError:
+        actual, stopped = None, True
+    if stopped or actual != parent:
+        os.close(handle)
+        raise AssertionError(f"{name} stopped while its handle was opened" if stopped else f"{name} has the wrong parent")
+    return handle
+
+
+def test_a_launched_handle_names_the_process_that_is_not_the_right_one() -> None:
+    process = subprocess.Popen(["sleep", "30"], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    try:
+        os.close(_launched_handle("child", process.pid, process.pid, os.getpid()))
+        with pytest.raises(AssertionError, match="^child has the wrong parent"):
+            _launched_handle("child", process.pid, process.pid, process.pid)
+        process.kill()
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # It has stopped, but it isn't reaped yet.
+        with pytest.raises(AssertionError, match="^child stopped, or left the launcher's session, before its handle was opened"):
+            _launched_handle("child", process.pid, process.pid, os.getpid())
+    finally:
+        process.kill()  # If it's already reaped, this does nothing.
+        process.wait(timeout=10)
+
+
 def test_a_stuck_launcher_and_all_its_children_are_stopped(tmp_path: Path) -> None:
     started, handles, problems = tmp_path / "started", {}, []
+    parents = {"launcher": None, "child": "launcher", "timeout": "launcher", "grandchild": "timeout"}
 
     def open_handles() -> None:
         """Open a handle for each process while it's running, before the launcher reaches its limit."""
         try:
             deadline = time.monotonic() + 4
-            while not started.exists() or started.read_text().count("\n") < 4:
+            while not started.exists() or started.read_text().count("\n") < len(parents):
                 assert time.monotonic() < deadline, "the processes didn't all start"
                 time.sleep(0.02)
             pids = {name: int(pid) for name, pid in (line.split() for line in started.read_text().splitlines())}
-            assert len(set(pids.values())) == 4, "some processes have the same ID"
-            session = pids["launcher"]
-            handles["launcher"] = _handle_in_session(session, session)
-            # The launcher is this test's own child. It isn't reaped until every process is stopped.
-            parent = Path(f"/proc/{session}/stat").read_text().rpartition(")")[2].split()[1]
-            assert int(parent) == os.getpid(), "the launcher isn't this test's child"
-            for name, pid in pids.items():
-                if name != "launcher":
-                    handles[name] = _handle_in_session(pid, session)
-            assert None not in handles.values(), f"some processes weren't running in the session: {handles}"
+            assert set(pids) == set(parents) and len(set(pids.values())) == len(parents), "the processes aren't all different"
+            for name, parent in parents.items():
+                handles[name] = _launched_handle(name, pids[name], pids["launcher"], pids[parent] if parent else os.getpid())
         except BaseException as error:
             problems.append(error)
 
@@ -1084,28 +1108,30 @@ timeout 30 bash -c 'echo "grandchild $$" >> "$1"; exec sleep 30' _ "$1" & echo "
 echo "launcher $$" >> "$1"; wait"""
     opener = threading.Thread(target=open_handles)
     opener.start()
+    result = None
     try:
         try:
-            with (tmp_path / "output").open("wb") as output, pytest.raises(subprocess.TimeoutExpired):
-                _run_launcher(["bash", "-c", script, "launcher", str(started)], env={"PATH": os.environ["PATH"]},
-                              stdout=output, stderr=output, seconds=5)
+            with (tmp_path / "output").open("wb") as output:
+                result = _run_launcher(["bash", "-c", script, "launcher", str(started)], env={"PATH": os.environ["PATH"]},
+                                       stdout=output, stderr=output, seconds=5)
+        except subprocess.TimeoutExpired:
+            pass
         finally:
             opener.join()
-        assert not problems, problems
-        assert set(handles) == {"launcher", "child", "timeout", "grandchild"}
+        assert not problems, f"couldn't check every process: {problems}"
+        assert result is None, "the launcher wasn't stopped at its limit"
         deadline = time.monotonic() + 5
         running = sorted(name for name, handle in handles.items()
                          if not _has_exited(handle, max(0.0, deadline - time.monotonic())))
         assert not running, f"still running after the launcher was stopped: {running}"
     finally:
         # Only use the handles, so this can't stop any other process.
-        opened = [handle for handle in handles.values() if handle is not None]
-        for handle in opened:
+        for handle in handles.values():
             _stop(handle)
-        left = [handle for handle in opened if not _has_exited(handle, 10)]
-        for handle in opened:
+        left = sorted(name for name, handle in handles.items() if not _has_exited(handle, 10))
+        for handle in handles.values():
             os.close(handle)
-        assert not left, f"{len(left)} processes couldn't be stopped"
+        assert not left, f"couldn't stop: {left}"
 
 
 def test_a_finished_launcher_returns_its_exit_code(tmp_path: Path) -> None:
