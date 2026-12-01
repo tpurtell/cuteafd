@@ -5,6 +5,8 @@ import json
 import os
 import re
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -37,6 +39,34 @@ CASES = [
     ('muse_spark', 'Muse-Spark-Open-EXL3-K4-Core-K6', 6, 'MUSE', 'muse:exl3-k45'),
     ('mistral_large4', 'Mistral-Large-4-EXL3-K4', 6, 'ML4', 'ml4:exl3-k45'),
 ]
+
+
+TEST_PYTHON = f'exec {shlex.quote(sys.executable)} "$@"\n'
+NO_HUB_PYTHON = f'exec {shlex.quote(sys.executable)} -E -S "$@"\n'  # -S: no site-packages, so no huggingface_hub
+
+
+def run_launcher_function(tmp_path, command, *args, python3=TEST_PYTHON, lib=ROOT / 'scripts/lib', timeout=60, **settings):
+    """Run COMMAND after sourcing release-common.sh, with PYTHON3 (an sh script) as `python3`.
+
+    The child gets only the settings below, never this process's environment, which can
+    hold real keys. A failed launch is reported without its traceback, because pytest
+    prints the arguments of each frame, including subprocess's env."""
+    shim = tmp_path / 'launcher-bin/python3'
+    shim.parent.mkdir(exist_ok=True)
+    shim.write_text('#!/bin/sh\n' + python3)
+    shim.chmod(0o755)
+    env = {'PATH': f'{shim.parent}:/usr/bin:/bin', 'HOME': str(tmp_path), 'TMPDIR': str(tmp_path),
+           'GIT_CEILING_DIRECTORIES': str(tmp_path), 'PYTHONDONTWRITEBYTECODE': '1',
+           'HF_HOME': str(tmp_path / 'hf'), 'HF_HUB_DISABLE_TELEMETRY': '1',
+           # Nothing listens on the discard port: an unmocked lookup fails on this host.
+           'HF_HUB_OFFLINE': '0', 'HF_ENDPOINT': 'http://127.0.0.1:9', **settings}
+    try:
+        return subprocess.run(['bash', '-euo', 'pipefail', '-c', f'source "$1"; shift; {command}', 'test',
+                               str(lib / 'release-common.sh'), *map(str, args)],
+                              env=env, text=True, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        failure = type(error).__name__
+    pytest.fail(f'launcher function did not run: {failure}', pytrace=False)
 
 
 def test_local_kimi_scope_does_not_request_zero_rank_spark_exports():
@@ -1050,13 +1080,8 @@ def test_stale_local_refs_main_mcg_wins_over_remote_main_mul1_and_fetches_only_o
         ]
 
         # Launcher revision resolver returns the exact same old_mcg_sha.
-        launcher_rev = subprocess.check_output(
-            ['bash', '-euo', 'pipefail', '-c',
-             'source "$1"; release_resolve_model_revision "$2" "" "$3"',
-             'test', str(ROOT / 'scripts/lib/release-common.sh'), repo, str(hf_home)],
-            text=True, timeout=30,
-        ).strip()
-        assert launcher_rev == old_mcg_sha
+        launcher = run_launcher_function(tmp_path, 'release_resolve_model_revision "$1" "" "$2"', repo, hf_home)
+        assert (launcher.returncode, launcher.stdout.strip()) == (0, old_mcg_sha), launcher.stderr
 
         # Selected CUTEAFD_NAMESPACE_ROOT/hf-home local refs/main also wins over empty HF_HOME and remote main.
         requests.clear()
@@ -1140,14 +1165,14 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
     monkeypatch.setenv('HF_HUB_OFFLINE', '1')
     with pytest.raises(ValueError, match='HF_HUB_OFFLINE'):
         aot.config_scopes({'FAMILY': 'glm5_flash', 'MODEL_ID': repo, 'SPARK_COUNT': '2', 'RTX_GPUS': '1'})
-    offline_launcher = subprocess.run(
-        ['bash', '-euo', 'pipefail', '-c',
-         'source "$1"; RELEASE_MODEL_ID="$2"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$3"',
-         'test', str(ROOT / 'scripts/lib/release-common.sh'), repo, str(hf_home)],
-        text=True, capture_output=True, timeout=30,
-    )
+    # The online half needs huggingface_hub, so run_launcher_function makes `python3` the
+    # interpreter running this test. A host python3 without the package falls back to a venv
+    # found through the checkout's Git layout, such as a main checkout's .venv.
+    offline_launcher = run_launcher_function(
+        tmp_path, 'RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$2"',
+        repo, hf_home, HF_HUB_OFFLINE='1')
     assert offline_launcher.returncode == 2
-    assert 'has no local refs/main' in offline_launcher.stderr
+    assert f'no local refs/main for {repo} and HF_HUB_OFFLINE is enabled' in offline_launcher.stderr
 
     # 2. Online with no refs/main: both scope and launcher resolve the exact same remote main SHA.
     (model_root / 'snapshots' / remote_mul1_sha).mkdir(parents=True)
@@ -1168,17 +1193,141 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
             f'/{repo}/resolve/{remote_mul1_sha}/model.safetensors.index.json',
         }
 
-        launcher_probe = subprocess.check_output(
-            ['bash', '-euo', 'pipefail', '-c',
-             'source "$1"; '
-             'fam="$(release_config_family "$2")"; '
-             'RELEASE_MODEL_ID="$3"; RELEASE_MODEL_REVISION=""; AUDIO=off; '
-             'release_resolve_local_model_revision "$4"; '
-             'printf "%s %s\\n" "$fam" "$RELEASE_MODEL_REVISION"',
-             'test', str(ROOT / 'scripts/lib/release-common.sh'), str(cfg_file), repo, str(hf_home)],
-            text=True, timeout=30,
-        ).strip()
-        assert launcher_probe == f'glm5_flash {remote_mul1_sha}'
+        launcher = run_launcher_function(
+            tmp_path,
+            'fam="$(release_config_family "$1")"; '
+            'RELEASE_MODEL_ID="$2"; RELEASE_MODEL_REVISION=""; AUDIO=off; '
+            'release_resolve_local_model_revision "$3"; '
+            'printf "%s %s\\n" "$fam" "$RELEASE_MODEL_REVISION"',
+            cfg_file, repo, hf_home, HF_ENDPOINT=os.environ['HF_ENDPOINT'])
+        assert (launcher.returncode, launcher.stdout.strip()) == (0, f'glm5_flash {remote_mul1_sha}'), launcher.stderr
+
+
+REVISION_REPO = 'org/GLM-5.3-Flash-Revision'
+RESOLVE_LOCAL = ('RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION="${3:-}"; release_resolve_local_model_revision "$2"; '
+                 'printf "%s\\n" "$RELEASE_MODEL_REVISION"')
+
+
+def _run_revision_launcher(tmp_path, python3, command=RESOLVE_LOCAL, args=(), **settings):
+    """Use a copy of scripts/lib with no Git layout and no .venv, so no venv on this host
+    can supply huggingface_hub."""
+    lib = tmp_path / 'checkout/scripts/lib'
+    if not lib.exists():
+        shutil.copytree(ROOT / 'scripts/lib', lib, ignore=shutil.ignore_patterns('__pycache__'))
+    return run_launcher_function(tmp_path, command, REVISION_REPO, tmp_path / 'hf', *args,
+                                 python3=python3, lib=lib, **settings)
+
+
+def _revision_snapshot(tmp_path, sha, ref=False):
+    root = tmp_path / f'hf/hub/models--{REVISION_REPO.replace("/", "--")}'
+    (root / 'snapshots' / sha).mkdir(parents=True)
+    if ref:
+        (root / 'refs').mkdir()
+        (root / 'refs/main').write_text(sha + '\n')
+
+
+def test_launcher_reports_missing_hub_package_not_missing_ref(tmp_path):
+    result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON)
+    assert result.returncode == 2
+    assert f'cannot resolve the revision of {REVISION_REPO} (exit 2): WIP AOT: huggingface_hub is unavailable in ' in result.stderr
+    assert 'set MODEL_REVISION' in result.stderr
+    assert 'refs/main' not in result.stderr
+
+
+@pytest.mark.parametrize('status,message', [(1, 'ImportError: broken module'), (127, 'python3: not found')])
+def test_launcher_reports_any_revision_helper_failure(tmp_path, status, message):
+    result = _run_revision_launcher(tmp_path, f'echo {shlex.quote(message)} >&2\nexit {status}\n')
+    assert result.returncode == 2
+    assert f'(exit {status}): {message}' in result.stderr
+    assert 'refs/main' not in result.stderr
+
+
+def test_launcher_says_no_local_ref_only_when_the_helper_found_none(tmp_path):
+    result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, HF_HUB_OFFLINE='1')
+    assert result.returncode == 2
+    assert f'WIP AOT: no local refs/main for {REVISION_REPO} and HF_HUB_OFFLINE is enabled' in result.stderr
+    assert 'huggingface_hub is unavailable' not in result.stderr
+
+
+def test_launcher_resolves_pinned_and_local_refs_without_the_hub_package(tmp_path):
+    local, pinned = 'a' * 40, 'b' * 40
+    _revision_snapshot(tmp_path, local, ref=True)
+    _revision_snapshot(tmp_path, pinned)
+    noisy = 'echo "a harmless warning" >&2\n' + NO_HUB_PYTHON
+    for args, expected in (((), local), ((pinned,), pinned)):
+        result = _run_revision_launcher(tmp_path, noisy, args=args)
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected + '\n', '')
+    explicit = _run_revision_launcher(tmp_path, noisy, 'release_resolve_model_revision "$1" "$3" "$2"', args=(pinned,))
+    assert (explicit.returncode, explicit.stdout, explicit.stderr) == (0, pinned + '\n', '')
+
+
+def test_launcher_resolves_remote_main_through_the_named_helper_python(tmp_path, monkeypatch):
+    sha = 'c' * 40
+    _revision_snapshot(tmp_path, sha)
+    path = f'/api/models/{REVISION_REPO}/revision/main'
+    routes = {path: (200, {'Content-Type': 'application/json'}, json.dumps({'id': REVISION_REPO, 'sha': sha}).encode())}
+    with _serve_mock_hub(monkeypatch, routes) as requests:
+        result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, CUTEAFD_TEST_PYTHON=sys.executable,
+                                        HF_ENDPOINT=os.environ['HF_ENDPOINT'])
+    assert (result.returncode, result.stdout) == (0, sha + '\n'), result.stderr
+    assert requests == [('GET', path)]
+
+
+@pytest.mark.parametrize('command,stdout', [
+    ('printf "MODEL_ID=%s\\n" "$1" > "$2.config"; release_config_family "$2.config"', 'deepseek_v41\n'),
+    ('release_onboard all "$1"', 'all\n'),
+])
+def test_fallback_callers_keep_their_answer_and_show_the_helper_error(tmp_path, command, stdout):
+    python3 = ('case " $* " in *" --resolve-revision "*) echo "helper broke" >&2; exit 3;; esac\n' + NO_HUB_PYTHON)
+    result = _run_revision_launcher(tmp_path, python3, command)
+    assert (result.returncode, result.stdout) == (0, stdout)
+    assert '(exit 3): helper broke' in result.stderr
+
+
+def test_no_launcher_discards_the_revision_helper_error():
+    for name in ('scripts/lib/release-common.sh', 'scripts/launch/run-family.sh'):
+        calls = [line for line in (ROOT / name).read_text().splitlines() if '$(release_resolve_model_revision ' in line]
+        assert calls and not [line for line in calls if '/dev/null' in line], name
+
+
+def test_launcher_probes_never_see_or_report_this_process_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv('FAKE_API_KEY', 'fake')
+    inherited = _run_revision_launcher(tmp_path, '[ -z "${FAKE_API_KEY+x}" ] || echo inherited >&2\nexit 1\n')
+    assert '(exit 1): no error output' in inherited.stderr
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _run_revision_launcher(tmp_path, 'exec sleep 30\n', timeout=1)
+    assert failed.value.pytrace is False and 'TimeoutExpired' in str(failed.value)
+    # pytest would also print a chained exception's frames, whose arguments include env.
+    assert failed.value.__context__ is None and failed.value.__cause__ is None
+
+
+def test_revision_errors_redact_secrets_and_private_addresses(tmp_path):
+    token = 'hf_' + 'Z' * 34
+    secrets = {
+        'HF_TOKEN': 'custom-token-value',
+        'HF_ENDPOINT': 'https://user:pass-word@hub.private.example:8443/mirror',
+        'HTTPS_PROXY': 'proxyuser:proxypass@proxy.private.example:3128',
+    }
+    lines = [
+        "Illegal header value b'Bearer opaque-bearer-value'",
+        'Authorization: Basic opaque-basic-value',
+        f'saved {token} and custom-token-value',
+        'Not found for url: https://cdn.private.example/file?X-Sig=url-signature.',
+        "HTTPSConnectionPool(host='other.private.example', port=443): url: /file?X-Sig=path-signature",
+        "certificate is not valid for 'hub.private.example' via proxy.private.example:3128",
+        f'cache {tmp_path}/hf/hub is unreadable \x1b[31m',
+        'ConnectionError: connection refused',
+    ]
+    (tmp_path / 'message').write_text('\n'.join(lines))
+    python3 = f'cat {shlex.quote(str(tmp_path / "message"))} >&2\nexit 1\n'
+    result = _run_revision_launcher(tmp_path, python3, **secrets)
+    leaks = (token, *secrets.values(), 'opaque-', 'custom-token', 'pass-word', 'proxypass', 'private.example',
+             '-signature', str(tmp_path), '\x1b')
+    leaked = [index for index, leak in enumerate(leaks) if leak in result.stderr]
+    assert not leaked  # checked first and by index, so a failure never prints the text it should have hidden
+    assert result.returncode == 2
+    assert 'ConnectionError: connection refused' in result.stderr
+    assert 'cache <HF_HOME>/hub is unreadable' in result.stderr
 
 
 def _write_single_file_safetensors(path: Path, tensor_names: list[str], payload_poison: bytes = b'\xff\xfe\xfd\xfc' * 16) -> int:
