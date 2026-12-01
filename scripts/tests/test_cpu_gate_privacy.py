@@ -121,6 +121,8 @@ HANG = ('import os, time\ndef test_hang(capfd):\n    with capfd.disabled():\n'
 FAKE_PEERSWARM = '''#!/usr/bin/env python3
 """Stands in for `peerswarm resource exec`: adds lease settings and a job limit, like the real one."""
 import os, sys
+if sys.argv[1:] == ['--version']:
+    sys.exit(print('peerswarm fake'))
 command = sys.argv[sys.argv.index('--') + 1:]
 env = dict(os.environ, PEERSWARM_LOCKS_HELD='build', PEERSWARM_BORROWED_LOCKS='build',
            CUTEAFD_HW_LOCKS_HELD='build', PEERSWARM_RESOURCE_TICKET='7')
@@ -631,6 +633,67 @@ def test_unexpected_compiler_cache_output_is_kept_only_in_the_private_log(tmp_pa
     assert len(logs) == 1 and OWN in logs[0].read_text() and stat.S_IMODE(logs[0].stat().st_mode) == 0o600
 
 
+TOOLS_PROBE = '''
+import os, shutil, subprocess
+# Runs while pytest collects, before conftest.py's fixtures could remove a setting.
+NAMES = sorted(name for name in os.environ if name.startswith('PEERSWARM_') or name in (
+    'CUTEAFD_CACHE_ROOT', 'CUTEAFD_BUILD_ROOT', 'CUTEAFD_LOCK_DIR', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'HF_HOME'))
+assert subprocess.run(['ldconfig', '-p'], capture_output=True).returncode == 0
+
+def test_tools_and_no_live_settings():
+    assert NAMES == []
+    assert subprocess.run(['peerswarm', '--version'], capture_output=True, text=True).stdout == 'peerswarm fake\\n'
+    assert os.listdir(os.path.dirname(shutil.which('peerswarm'))) == ['peerswarm']
+'''
+
+
+def _tool_folder(root, *without):
+    """A PATH folder that has links only to the tools the gate needs."""
+    folder = root / 'tools'
+    folder.mkdir()
+    for name in {*gate.SCRIPT_TOOLS, *gate.TOOLCHAIN, 'python3', 'git', 'bash', 'nice'} - set(without):
+        found = shutil.which(name, path=os.pathsep.join((os.environ['PATH'], *privacy.SYSTEM_BINS)))
+        assert found, f'this test needs {name}'
+        (folder / name).symlink_to(found)
+    return folder
+
+
+def test_script_tests_get_system_tools_and_only_the_checked_peerswarm(tmp_path, monkeypatch):
+    """A new worktree with no peerswarm build, a short PATH without it and without /usr/sbin."""
+    subject = Sandbox(tmp_path / 'subject', probe=TOOLS_PROBE)
+    monkeypatch.setenv('PATH', str(_tool_folder(tmp_path, 'ldconfig')))
+    subject.run('--scripts', 'scripts/tests/test_probe.py')
+    suite = subject.record['suites'][0]
+    assert (subject.code, suite['passed'], suite['failed'], suite['skipped']) == (0, 1, 0, 0), 'a tool or setting is wrong'
+
+
+# Not node or cmake: the gate also looks in Homebrew's folder.
+@pytest.mark.parametrize('missing', ['peerswarm', 'ldconfig', 'bwrap'])
+def test_a_missing_tool_stops_the_gate_before_any_test(tmp_path, monkeypatch, missing):
+    sandbox = Sandbox(tmp_path / 'subject', probe=TOOLS_PROBE)
+    library = sandbox.repo / 'scripts/lib/gate_privacy.py'
+    text = library.read_text()
+    assert text.count("SYSTEM_BINS = ('/usr/bin', '/bin', '/usr/sbin', '/sbin')") == 1
+    library.write_text(text.replace("SYSTEM_BINS = ('/usr/bin', '/bin', '/usr/sbin', '/sbin')", 'SYSTEM_BINS = ()'))
+    env = {**sandbox.settings(FAKE_SETTINGS), 'PATH': str(_tool_folder(tmp_path, missing))}
+    if missing == 'peerswarm':
+        del env['PEERSWARM_BIN']
+    done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
+                           '--scripts', 'scripts/tests/test_probe.py'], env=env, capture_output=True, timeout=60)
+    assert f'missing-tool: {missing} (' in done.stderr.decode() and done.returncode == 1
+    assert not sandbox.builds.exists(), 'the gate started work'
+    assert not found_in({'stdout': done.stdout, 'stderr': done.stderr})
+
+
+def test_an_unusable_peerswarm_stops_the_gate_without_sharing_its_output(tmp_path):
+    sandbox = Sandbox(tmp_path)
+    _write(tmp_path / 'peerswarm-fake', f'#!/bin/sh\necho {OWN}; echo {OWN} >&2; exit 3\n', 0o755)
+    done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
+                           '--scripts', 'scripts/tests/test_probe.py'], env=sandbox.settings({}), capture_output=True, timeout=60)
+    assert done.returncode == 1 and b'unusable-tool: peerswarm' in done.stderr and not sandbox.builds.exists()
+    assert not found_in({'stdout': done.stdout, 'stderr': done.stderr}, (OWN,))
+
+
 def test_the_restart_happens_once_and_keeps_the_process(tmp_path):
     subject = Sandbox(tmp_path, changes=(
         ('    os.execve(python, [', "    log(f'restart from {os.getpid()}')\n    os.execve(python, ["),
@@ -707,7 +770,8 @@ def test_listed_settings_reach_only_their_receivers(tmp_path):
            'RUSTC_WRAPPER': '/gone/scripts/build/compiler-cache.sh', 'CUTEAFD_KACHE_MAX_SIZE': '200GiB'}
     plain = privacy.select(env)
     assert set(plain) == {'PATH', 'HOME', 'USER', 'LOGNAME', *privacy.CHILD_DEFAULTS}
-    assert plain['PATH'] == str(tmp_path) and plain['HOME'] == str(home)
+    assert plain['PATH'].split(os.pathsep)[0] == str(tmp_path) and plain['HOME'] == str(home)
+    assert set(plain['PATH'].split(os.pathsep)[1:]) <= set(privacy.SYSTEM_BINS)
     cargo = privacy.select(env, privacy.BUILD, privacy.RUST)
     # An unavailable remote is left for compiler-cache.sh, which warns and goes on. Another
     # build's managed wrapper is dropped, so it cannot turn kache off.
@@ -842,6 +906,7 @@ def test_failed_helpers_and_uncaught_errors_share_no_text(tmp_path, monkeypatch,
     monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
     monkeypatch.setattr(gate.signal, 'signal', lambda *a: None)
     monkeypatch.setattr(gate, 'placement_inputs', lambda *a: ({}, None))
+    monkeypatch.setattr(gate, 'script_tools', lambda path: Path('/checked/peerswarm'))
     monkeypatch.setattr(gate, 'resolved_child_tools', lambda env: (env['PATH'], {}))
     monkeypatch.setattr(gate, 'toolchain_path', lambda env: (env['PATH'], None))
     monkeypatch.setattr(gate.shutil, 'which', lambda *a, **k: '/tool')

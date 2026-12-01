@@ -36,6 +36,12 @@ def task_folders_in_tmp_path(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def script_tools_found(monkeypatch):
+    """The tool checks have their own tests (test_cpu_gate_privacy.py)."""
+    monkeypatch.setattr(gate, 'script_tools', lambda path: Path('/checked/peerswarm'))
+
+
+@pytest.fixture(autouse=True)
 def no_dependency_fetch(monkeypatch):
     """The fetch step has its own tests (test_cpu_gate_privacy.py)."""
     monkeypatch.setattr(gate, 'fetch_dependencies', lambda source, root, args, env: None)

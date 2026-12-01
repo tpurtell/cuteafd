@@ -138,6 +138,10 @@ CACHE_OUTPUTS = (
     'KACHE_OUT_DIR_ALIAS', 'KACHE_VERIFY_RESTORES', 'RUSTC_WRAPPER', 'CC_KNOWN_WRAPPER_CUSTOM',
     'CARGO_INCREMENTAL', 'CC', 'CXX', 'CMAKE_C_COMPILER_LAUNCHER', 'CMAKE_CXX_COMPILER_LAUNCHER')
 
+# Added after the caller's PATH folders when missing: a short PATH can lack /usr/sbin
+# (ldconfig), which stops pytest while it collects tests.
+SYSTEM_BINS = ('/usr/bin', '/bin', '/usr/sbin', '/sbin')
+
 # Fixed values for every child: no prompt for a login and no per-user Python start-up code.
 CHILD_DEFAULTS = {'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONNOUSERSITE': '1',
                   'GIT_TERMINAL_PROMPT': '0'}
@@ -156,6 +160,7 @@ def base(environ):
         raise BadSetting('HOME')
     # Missing PATH folders are normal. main() stops when a required tool is not found.
     path = [entry for entry in environ.get('PATH', '').split(os.pathsep) if _directory(entry)]
+    path += [entry for entry in SYSTEM_BINS if entry not in path and os.path.isdir(entry)]
     return {'PATH': os.pathsep.join(path), 'HOME': home, 'USER': account.pw_name,
             'LOGNAME': account.pw_name, **CHILD_DEFAULTS}
 
