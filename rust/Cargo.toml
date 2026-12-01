@@ -53,3 +53,8 @@ opt-level = 2
 
 [profile.test.package.cuteafd-loader]
 opt-level = 2
+
+# The host-cache suite carries a serve-thread cost bar (make_room <= 5 ms), a production number,
+# so it is measured on optimised code: at opt-level 0 the same make_room reads ~10x slower.
+[profile.test.package.cuteafd-hostcache]
+opt-level = 2

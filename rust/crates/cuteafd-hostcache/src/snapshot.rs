@@ -45,6 +45,126 @@ pub enum EvictionOrder {
     LeastRecent,
 }
 
+/// Tokens per chunk-hash chain entry. Basis: one ancestor test then costs `len / 4096` `u64`
+/// compares (36 at the live 146k-token mean) plus at most one stride of token compares, and
+/// 4,096 divides the 16,384-token device eviction chunk (`kv_reserve.config.chunk`), so chain
+/// entries align with page groups.
+pub(crate) const HASH_STRIDE: usize = 4096;
+
+/// Chain seed: the hash of the empty prefix (entry 0 of every chain).
+const CHAIN_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The chunk-hash chain of `tokens`: entry `i` hashes entry `i - 1` and stride `i`, so equal
+/// entries at `i` mean equal first `i * HASH_STRIDE` tokens (up to a 64-bit collision, which
+/// can only misplace a snapshot between the leaf and ancestor classes, never lose bytes).
+/// Entry 0 is the seed; a trailing partial stride is not hashed.
+fn chunk_chain(tokens: &[u32]) -> Vec<u64> {
+    let mut chain = Vec::with_capacity(tokens.len() / HASH_STRIDE + 1);
+    let mut hash = CHAIN_SEED;
+    chain.push(hash);
+    for stride in tokens.chunks_exact(HASH_STRIDE) {
+        for pair in stride.chunks_exact(2) {
+            let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+            hash = (hash.rotate_left(23) ^ word).wrapping_mul(0x9FB2_1C65_1E98_DF25);
+        }
+        hash ^= hash >> 31;
+        hash = hash.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        hash ^= hash >> 32;
+        chain.push(hash);
+    }
+    chain
+}
+
+/// The `LeastRecent` ancestor relation kept at insert/remove, so choosing victims never compares
+/// whole token paths. A snapshot is an ancestor while another resident path strictly extends
+/// it; whether `a` is a strict prefix of `b` is decided by equal chain entries at
+/// `a.len() / HASH_STRIDE` plus the final partial stride compared exactly.
+#[derive(Default)]
+struct AncestorIndex {
+    /// Every indexed snapshot's chain (`len / HASH_STRIDE + 1` entries).
+    chains: HashMap<Key, Vec<u64>>,
+    /// `(k, chain[k])` with `k = len / HASH_STRIDE`: the snapshots whose last full stride is `k`.
+    ends: HashMap<(usize, u64), Vec<Key>>,
+    /// `(k, chain[k])` for every `k` in `1..=len / HASH_STRIDE`: the snapshots passing through
+    /// that prefix. `k = 0` is every snapshot and is read from the store instead.
+    through: HashMap<(usize, u64), Vec<Key>>,
+    /// Resident paths that strictly extend each snapshot; positive = ancestor.
+    extenders: HashMap<Key, u32>,
+}
+
+impl AncestorIndex {
+    /// Indexed snapshots whose tokens are a strict prefix of `tokens` (whose chain is `chain`).
+    fn strict_prefixes(&self, snapshots: &HashMap<Key, HostSnapshot>, tokens: &[u32],
+        chain: &[u64]) -> Vec<Key> {
+        let mut found = Vec::new();
+        for (k, &hash) in chain.iter().enumerate() {
+            let Some(bucket) = self.ends.get(&(k, hash)) else { continue };
+            let from = k * HASH_STRIDE;
+            found.extend(bucket.iter().copied().filter(|key| {
+                let other = &snapshots[key].meta.tokens;
+                other.len() < tokens.len() && tokens[from..].starts_with(&other[from..])
+            }));
+        }
+        found
+    }
+
+    /// Indexed snapshots that strictly extend `tokens`.
+    fn extensions(&self, snapshots: &HashMap<Key, HostSnapshot>, tokens: &[u32],
+        chain: &[u64]) -> u32 {
+        let k = chain.len() - 1;
+        let from = k * HASH_STRIDE;
+        let extends = |key: &Key| {
+            let other = &snapshots[key].meta.tokens;
+            other.len() > tokens.len() && other[from..tokens.len()] == tokens[from..]
+        };
+        if k == 0 {
+            snapshots.keys().filter(|key| self.chains.contains_key(key) && extends(key)).count() as u32
+        } else {
+            self.through.get(&(k, chain[k])).map_or(0, |bucket| bucket.iter().filter(|key| extends(key)).count() as u32)
+        }
+    }
+
+    /// Index `key`, already in `snapshots`.
+    fn insert(&mut self, snapshots: &HashMap<Key, HostSnapshot>, key: Key) {
+        let tokens = &snapshots[&key].meta.tokens;
+        let chain = chunk_chain(tokens);
+        for prefix in self.strict_prefixes(snapshots, tokens, &chain) {
+            *self.extenders.entry(prefix).or_default() += 1;
+        }
+        let extended = self.extensions(snapshots, tokens, &chain);
+        self.extenders.insert(key, extended);
+        let k = chain.len() - 1;
+        self.ends.entry((k, chain[k])).or_default().push(key);
+        for (k, &hash) in chain.iter().enumerate().skip(1) {
+            self.through.entry((k, hash)).or_default().push(key);
+        }
+        self.chains.insert(key, chain);
+    }
+
+    /// Unindex `snapshot`, already removed from `snapshots`.
+    fn remove(&mut self, snapshots: &HashMap<Key, HostSnapshot>, snapshot: &HostSnapshot) {
+        let Some(chain) = self.chains.remove(&snapshot.key) else { return };
+        let unlist = |map: &mut HashMap<(usize, u64), Vec<Key>>, at: (usize, u64)| {
+            if let Some(bucket) = map.get_mut(&at) {
+                if let Some(i) = bucket.iter().position(|&k| k == snapshot.key) { bucket.swap_remove(i); }
+                if bucket.is_empty() { map.remove(&at); }
+            }
+        };
+        let k = chain.len() - 1;
+        unlist(&mut self.ends, (k, chain[k]));
+        for (k, &hash) in chain.iter().enumerate().skip(1) { unlist(&mut self.through, (k, hash)); }
+        self.extenders.remove(&snapshot.key);
+        for prefix in self.strict_prefixes(snapshots, &snapshot.meta.tokens, &chain) {
+            if let Some(count) = self.extenders.get_mut(&prefix) { *count -= 1; }
+        }
+    }
+
+    /// Whether `key` is an ancestor of another resident path.
+    fn is_ancestor(&self, key: Key) -> bool {
+        self.extenders.get(&key).is_some_and(|&count| count > 0)
+    }
+}
+
 /// Index into the shared page table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct PageRef(
@@ -150,6 +270,8 @@ pub struct Snapshots {
     order: EvictionOrder,
     /// Stores plus lookup hits so far: the clock `HostSnapshot::last_use` is stamped from.
     uses: u64,
+    /// `LeastRecent`'s ancestor relation, kept at insert/remove.
+    ancestors: AncestorIndex,
 }
 
 impl Snapshots {
@@ -172,6 +294,7 @@ impl Snapshots {
             device_map: HashMap::new(),
             next_key: 0,
             uses: 0,
+            ancestors: AncestorIndex::default(),
         }
     }
 
@@ -266,6 +389,7 @@ impl Snapshots {
             .and_then(|(position, &old)| (position == meta.tokens.len()).then_some(old));
         if let Some(old) = replaced {
             if let Some(snapshot) = self.snapshots.remove(&old) {
+                self.ancestors.remove(&self.snapshots, &snapshot);
                 self.release_snapshot(snapshot);
             }
         }
@@ -285,6 +409,7 @@ impl Snapshots {
                 pins: 0,
             },
         );
+        self.ancestors.insert(&self.snapshots, key);
         key
     }
 
@@ -367,26 +492,20 @@ impl Snapshots {
         }
     }
 
-    /// Leaves first, then reusable ancestors; LRU within each class. Sorting token paths
-    /// makes every ancestor adjacent to a descendant without comparing every pair.
+    /// Leaves first, then reusable ancestors (a path another resident path or the incoming store
+    /// strictly extends); LRU within each class. The ancestor relation comes from the chain
+    /// index, so the cost is one chain over the incoming tokens plus a sort of `(bool, u64)`
+    /// keys, independent of how long the shared prefixes are.
     fn least_recent_candidates(&self, incoming: Option<&SnapshotMeta>) -> Vec<Key> {
-        let mut paths: Vec<_> = self.snapshots.values()
-            .map(|s| (s.meta.tokens.as_slice(), Some(s.key))).collect();
-        if let Some(meta) = incoming { paths.push((meta.tokens.as_slice(), None)); }
-        paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-        let mut ancestors = HashSet::new();
-        let mut start = 0;
-        while start < paths.len() {
-            let tokens = paths[start].0;
-            let end = start + paths[start..].iter().take_while(|p| p.0 == tokens).count();
-            if paths.get(end).is_some_and(|next| next.0.starts_with(tokens)) {
-                ancestors.extend(paths[start..end].iter().filter_map(|p| p.1));
-            }
-            start = end;
-        }
-        let mut candidates: Vec<_> = self.snapshots.values().filter(|s| s.pins == 0).collect();
-        candidates.sort_unstable_by_key(|s| (ancestors.contains(&s.key), s.last_use));
-        candidates.into_iter().map(|s| s.key).collect()
+        let incoming: HashSet<Key> = incoming.map(|meta| {
+            let chain = chunk_chain(&meta.tokens);
+            self.ancestors.strict_prefixes(&self.snapshots, &meta.tokens, &chain).into_iter().collect()
+        }).unwrap_or_default();
+        let mut candidates: Vec<_> = self.snapshots.values().filter(|s| s.pins == 0)
+            .map(|s| (self.ancestors.is_ancestor(s.key) || incoming.contains(&s.key), s.last_use, s.key))
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, _, key)| key).collect()
     }
 
     /// Make room in one eviction-order pass, then let the caller plan exactly once.
@@ -452,6 +571,7 @@ impl Snapshots {
             let (_kind, key) = next?;
             let before = self.pool.bytes_used();
             if let Some(snapshot) = self.snapshots.remove(&key) {
+                self.ancestors.remove(&self.snapshots, &snapshot);
                 self.release_snapshot(snapshot);
                 return Some((key, before - self.pool.bytes_used()));
             }
@@ -483,6 +603,7 @@ impl Snapshots {
         self.retention
             .bank_mut(snapshot.meta.kind)
             .remove_exact(&snapshot.meta.tokens);
+        self.ancestors.remove(&self.snapshots, &snapshot);
         self.release_snapshot(snapshot);
         true
     }
@@ -703,6 +824,37 @@ impl Snapshots {
             self.pool.give_back(draft);
         }
         self.pool.give_back(tail);
+    }
+}
+
+#[cfg(test)]
+impl Snapshots {
+    /// The former `LeastRecent` order, kept as the oracle: sort every resident token
+    /// path (and the incoming one) so each ancestor sits next to a descendant, then leaves
+    /// before ancestors, least recent first. Cost grows with the shared-prefix length.
+    fn least_recent_candidates_by_slices(&self, incoming: Option<&SnapshotMeta>) -> Vec<Key> {
+        let mut paths: Vec<_> = self.snapshots.values()
+            .map(|s| (s.meta.tokens.as_slice(), Some(s.key))).collect();
+        if let Some(meta) = incoming { paths.push((meta.tokens.as_slice(), None)); }
+        paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        let mut ancestors = HashSet::new();
+        let mut start = 0;
+        while start < paths.len() {
+            let tokens = paths[start].0;
+            let end = start + paths[start..].iter().take_while(|p| p.0 == tokens).count();
+            if paths.get(end).is_some_and(|next| next.0.starts_with(tokens)) {
+                ancestors.extend(paths[start..end].iter().filter_map(|p| p.1));
+            }
+            start = end;
+        }
+        let mut candidates: Vec<_> = self.snapshots.values().filter(|s| s.pins == 0).collect();
+        candidates.sort_unstable_by_key(|s| (ancestors.contains(&s.key), s.last_use));
+        candidates.into_iter().map(|s| s.key).collect()
+    }
+
+    /// Resident snapshots that carry a chunk-hash chain in the eviction index.
+    fn chained_snapshots(&self) -> usize {
+        self.snapshots.keys().filter(|key| self.ancestors.chains.contains_key(key)).count()
     }
 }
 
@@ -1459,5 +1611,181 @@ mod tests {
             .expect("plan");
         let key = store.commit_store(plan, 0);
         store.unpin(key);
+    }
+    /// Deterministic xorshift64*: the property suite's only source of randomness.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// A measured serving shape: 3,184 resident snapshots (`resident_snapshots`), 146k tokens
+    /// each on average (`prefix.hit_tokens / prefix.hits`), 80 lineages (`entries_prompt`)
+    /// sharing a system prompt, a full pool. The slice sort paid 1.21-1.39 s per store there.
+    /// Bar: 5 ms = 5 % of that run's decode round (101 ms = 57.39 s / 566 rounds).
+    #[test]
+    fn make_room_cost_is_independent_of_shared_prefix_length() {
+        const SNAPSHOTS: usize = 3184;
+        const LINEAGES: usize = 80;
+        const MEAN_TOKENS: usize = 146_000;
+        const STEP: usize = 300;
+        const SYSTEM: usize = 2048;
+        let layout = Layout::family(64, 64, 0);
+        let mut store = super::testing::snapshots_with_layout(SNAPSHOTS as u64 * 64, layout);
+        let no_pages = pages(&[]);
+        let depth = SNAPSHOTS.div_ceil(LINEAGES);
+        let longest = MEAN_TOKENS + depth * STEP;
+        let lineage = |l: usize| -> Vec<u32> {
+            (0..longest as u32).map(|i| if (i as usize) < SYSTEM { i }
+                else { 1_000_000 + (l as u32) * 7919 + i }).collect()
+        };
+        let mut last_of = Vec::new();
+        let mut stored = 0;
+        for l in 0..LINEAGES {
+            let base = lineage(l);
+            let count = (SNAPSHOTS - stored).min(if l < SNAPSHOTS % LINEAGES || SNAPSHOTS % LINEAGES == 0
+                { depth } else { depth - 1 });
+            let mut last = None;
+            for j in 0..count {
+                let len = MEAN_TOKENS - (depth / 2) * STEP + j * STEP;
+                let kind = if j % 2 == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
+                let plan = store.plan_store(meta(kind, &base[..len], false), &no_pages)
+                    .expect("the pool holds every live snapshot");
+                last = Some(store.commit_store(plan, stored as u64));
+                stored += 1;
+            }
+            last_of.push(last.expect("every lineage has a snapshot"));
+        }
+        assert_eq!(store.len(), SNAPSHOTS);
+        assert!(!store.pool.can_take([0, 1, 0, 0, 0]), "the pool is full");
+        let mean = store.snapshots.values().map(|s| s.meta.tokens.len()).sum::<usize>() / SNAPSHOTS;
+        assert!(mean.abs_diff(MEAN_TOKENS) < 1000, "mean resident length {mean}");
+        // Lineage 0 continues: its longest snapshot becomes an ancestor, so the least-recent
+        // leaf is lineage 1's longest.
+        let incoming = meta(SnapshotKind::Turn, &lineage(0), false);
+        let started = std::time::Instant::now();
+        let (victims, _) = store.make_room(&incoming, &no_pages, [0; 5]);
+        let elapsed = started.elapsed();
+        println!("make_room snapshots={SNAPSHOTS} mean_tokens={mean} lineages={LINEAGES} elapsed_us={}",
+            elapsed.as_micros());
+        assert_eq!(victims, vec![last_of[1]], "one least-recent leaf makes room");
+        assert!(elapsed <= std::time::Duration::from_millis(5),
+            "make_room took {elapsed:?} over {SNAPSHOTS} snapshots of ~{MEAN_TOKENS} tokens (bar 5 ms)");
+    }
+
+    /// 1,000 random stores per seed with forks, shared prefixes across stride boundaries,
+    /// equal-length siblings, duplicates across banks, prefixes stored after their
+    /// descendants, lookups, pins and removals: the victim sequence equals the slice sort's.
+    #[test]
+    fn the_chain_order_is_the_slice_order() {
+        const STRIDE: usize = 4096;
+        const MAX_LEN: usize = 3 * STRIDE + 600;
+        for seed in [0x5eed_u64, 0xC0FFEE] {
+            let mut rng = Rng(seed);
+            let mut store = snapshots(1 << 34);
+            let no_pages = pages(&[]);
+            let systems: Vec<Vec<u32>> = (0..3)
+                .map(|_| (0..2 * STRIDE + 17).map(|_| rng.below(1000) as u32).collect()).collect();
+            let mut history: Vec<Vec<u32>> = Vec::new();
+            let mut pinned: Vec<Key> = Vec::new();
+            let mut stores = 0;
+            let mut step = 0u64;
+            let cut_point = |rng: &mut Rng, len: usize| -> usize {
+                if rng.below(2) == 0 {
+                    let k = rng.below(len / STRIDE + 1) * STRIDE;
+                    (k + rng.below(3)).saturating_sub(1).min(len)
+                } else { rng.below(len + 1) }
+            };
+            let derive = |rng: &mut Rng, history: &[Vec<u32>]| -> Vec<u32> {
+                let fresh = |rng: &mut Rng| {
+                    let mut t = systems[rng.below(3)].clone();
+                    t.truncate(rng.below(t.len() + 1));
+                    let extra = rng.below(MAX_LEN - t.len());
+                    t.extend((0..extra).map(|_| rng.below(1000) as u32));
+                    t
+                };
+                if history.is_empty() { return fresh(rng); }
+                let parent = &history[rng.below(history.len())];
+                match rng.below(6) {
+                    0 => fresh(rng),
+                    1 | 2 => {
+                        let mut t = parent[..cut_point(rng, parent.len())].to_vec();
+                        let room = MAX_LEN.saturating_sub(t.len());
+                        let extra = if rng.below(4) == 0 { rng.below(3) } else { rng.below(room + 1) };
+                        t.extend((0..extra.min(room)).map(|_| rng.below(1000) as u32));
+                        t
+                    }
+                    3 => {
+                        let mut t = parent.clone();
+                        if let Some(last) = t.last_mut() { *last = (*last + 1 + rng.below(5) as u32) % 1000; }
+                        t
+                    }
+                    4 => parent[..cut_point(rng, parent.len())].to_vec(),
+                    _ => parent.clone(),
+                }
+            };
+            let check = |store: &Snapshots, rng: &mut Rng, history: &[Vec<u32>]| {
+                assert_eq!(store.chained_snapshots(), store.len(),
+                    "every resident snapshot carries a chunk-hash chain");
+                assert_eq!(store.least_recent_candidates(None),
+                    store.least_recent_candidates_by_slices(None), "victim order, no incoming");
+                let incoming = meta(SnapshotKind::Turn, &derive(rng, history), false);
+                assert_eq!(store.least_recent_candidates(Some(&incoming)),
+                    store.least_recent_candidates_by_slices(Some(&incoming)),
+                    "victim order with an incoming store of {} tokens", incoming.tokens.len());
+            };
+            while stores < 1000 {
+                step += 1;
+                match rng.below(20) {
+                    0..=10 => {
+                        let tokens = derive(&mut rng, &history);
+                        let kind = if rng.below(2) == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
+                        let plan = store.plan_store(meta(kind, &tokens, false), &no_pages).expect("plan");
+                        store.commit_store(plan, step);
+                        history.push(tokens);
+                        stores += 1;
+                        if stores % 25 == 0 { check(&store, &mut rng, &history); }
+                    }
+                    11 | 12 if !history.is_empty() => {
+                        let tokens = history[rng.below(history.len())].clone();
+                        store.lookup(&tokens, step);
+                    }
+                    13 if !store.is_empty() => {
+                        let keys: Vec<Key> = store.snapshots.keys().copied().collect();
+                        let key = keys[rng.below(keys.len())];
+                        store.pin(key);
+                        pinned.push(key);
+                    }
+                    14 if !pinned.is_empty() => {
+                        let key = pinned.swap_remove(rng.below(pinned.len()));
+                        store.unpin(key);
+                    }
+                    15 | 16 => {
+                        let expected = store.least_recent_candidates_by_slices(None).first().copied();
+                        assert_eq!(store.evict_one().map(|(key, _)| key), expected, "evict_one victim");
+                    }
+                    17 if !store.is_empty() => {
+                        let keys: Vec<Key> = store.snapshots.keys().copied().collect();
+                        let key = keys[rng.below(keys.len())];
+                        store.remove(key);
+                        pinned.retain(|&k| k != key);
+                    }
+                    _ => {}
+                }
+            }
+            check(&store, &mut rng, &history);
+            for key in pinned.drain(..) { store.unpin(key); }
+            while let Some(expected) = store.least_recent_candidates_by_slices(None).first().copied() {
+                assert_eq!(store.evict_one().map(|(key, _)| key), Some(expected), "drain victim");
+            }
+            assert!(store.is_empty());
+        }
     }
 }
