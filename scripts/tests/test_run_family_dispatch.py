@@ -4709,7 +4709,7 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
 
 
 @pytest.mark.parametrize("value", ["bf16", "i8", "i8:i8", "i4", "i4:i8"])
-def test_fp8_attention_weights_refuse_the_record_before_restart_stops_anything(tmp_path, value):
+def test_glm_fp8_attention_weights_refuse_the_record_before_restart_stops_anything(tmp_path, value):
     """The early check gets the launch's core view. If the plan refuses the record for that
     view's FP8 attention weights, the launch ends before --restart stops anything. The refusal
     is stubbed; Rust tests cover the rule."""

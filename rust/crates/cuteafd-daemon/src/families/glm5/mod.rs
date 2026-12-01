@@ -614,7 +614,7 @@ mod draft_cli_tests {
     /// format. Golden's `open` makes the same call. Both do so before loading the native library.
     #[test]
     fn serve_refuses_other_records_with_fp8_attention_weights() {
-        use cuteafd_core::MlaKvLayout;
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
         use cuteafd_loader::plan::{checkpoint::{CheckpointView, CoreView}, testing};
         for (fp8_weights, tensors) in [(true, testing::glm5_tensors(|n, r, k| testing::fp8(n, r, k, None))),
             (false, testing::glm5_bf16_attention_tensors())] {
