@@ -1395,9 +1395,31 @@ def test_placement_uses_only_the_gates_build_folder_and_never_an_unmatched_curre
     assert record['v4']['path'] == str(matching / 'v4-placement-inputs' / ('b' * 40))
 
 
+@pytest.mark.parametrize('skip', [False, True])
+def test_a_filtered_run_uses_a_matching_set_or_a_path_that_cannot_exist(tmp_path, placement_lib, skip):
+    """Never `current` with another key: most Rust tests that read it do not check its key."""
+    checkout, home = _publication_tree(tmp_path)
+    store = home / 'Developer/cuteafd/peerswarm.state/caches/builds'
+    args = _placement_args(cargo_filter='some_test', skip_live_planners=skip)
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, args)
+    env = gate.apply_placement_inputs({}, record)
+    assert error is None and env['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == \
+        str(store / 'placement-inputs' / ('b' * 40) / 'share/PROGRAMS.json')
+    for kind in ('placement-inputs', 'v4-placement-inputs'):  # only `current` is left, with the wrong key
+        (store / kind / ('b' * 40)).rename(tmp_path / f'moved-{kind}')
+    record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, args)
+    env = gate.apply_placement_inputs({}, record)
+    assert error is None and {kind: env[name] for kind, name in gate.PLACEMENT_VARIABLES.items()} == gate.NO_MATCHING_INPUTS
+    # Without a key, nothing can match either.
+    record, error = REAL_PLACEMENT_INPUTS(tmp_path / 'no-checkout', {'HOME': str(home)}, args)
+    assert error is None and gate.apply_placement_inputs({}, record)['CUTEAFD_V4_PLACEMENT_INPUTS'] == \
+        gate.NO_MATCHING_INPUTS['v4']
+
+
 def test_placement_resolution_is_skipped_without_installed_planners(tmp_path, placement_lib):
     checkout, home = _publication_tree(tmp_path, edit='python/tools/aot/package_exl3_aot.py')
-    for args in (_placement_args(skip_live_planners=True), _placement_args(cargo=False)):
+    for args in (_placement_args(skip_live_planners=True), _placement_args(cargo=False),
+                 _placement_args(cargo=False, cargo_filter='some_test')):
         record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, args)
         assert error is None and 'skipped' in record
     record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args(cargo_filter='some_test'))

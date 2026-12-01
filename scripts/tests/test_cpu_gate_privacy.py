@@ -268,6 +268,7 @@ class Sandbox:
         for stub in ('assert-build-filesystem.py', 'verify-sparkinfer-source.py'):
             _write(self.repo / 'scripts/build' / stub, '')
         _write(self.repo / 'peerswarm.toml', '')
+        _write(self.repo / 'scripts/lib/placement_publications.py', PUBLICATIONS)
         _write(self.repo / 'pytest.ini', f'[pytest]\naddopts = {addopts}\n')
         _write(self.repo / 'scripts/tests/test_probe.py', probe)
         if rust:
@@ -285,7 +286,9 @@ class Sandbox:
             subprocess.run(['git', '-C', str(self.repo), *command], check=True, capture_output=True, env=self.settings({}))
 
     def settings(self, extra):
-        return {**extra, 'PATH': os.environ['PATH'], 'HOME': str(self.root / 'home'),
+        # The unprotected copies add no system folders, and the tool check would stop them.
+        path = os.pathsep.join((os.environ['PATH'], *privacy.SYSTEM_BINS))
+        return {**extra, 'PATH': path, 'HOME': str(self.root / 'home'),
                 **self.folders, 'CARGO_HOME': str(self.root / 'cargo-home'), 'CUTEAFD_BUILD_CACHES': 'off',
                 'PEERSWARM_BIN': str(self.root / 'peerswarm-fake'), 'PEERSWARM_STATE_DIR': str(self.root / 'state')}
 
@@ -410,7 +413,6 @@ def test_invalid_job_limit_from_the_lock_stops_the_build(tmp_path):
 def test_launcher_error_through_a_rust_test_never_reaches_shared_output(tmp_path):
     def run(name, changes=()):
         sandbox = Sandbox(tmp_path / name, rust=True, changes=changes)
-        _write(sandbox.repo / 'scripts/lib/placement_publications.py', PUBLICATIONS)
         _write(sandbox.repo / 'rust/probe/launcher.py', LAUNCHER)
         _write(sandbox.repo / 'rust/probe/src/lib.rs', LAUNCHER_TEST)
         return sandbox.run('--cargo', 'installed_launcher', planners=True)
@@ -658,10 +660,12 @@ def _tool_folder(root, *without):
     return folder
 
 
-def test_script_tests_get_system_tools_and_only_the_checked_peerswarm(tmp_path, monkeypatch):
+def test_script_tests_get_system_tools_and_only_the_checked_peerswarm(tmp_path):
     """A new worktree with no peerswarm build, a short PATH without it and without /usr/sbin."""
     subject = Sandbox(tmp_path / 'subject', probe=TOOLS_PROBE)
-    monkeypatch.setenv('PATH', str(_tool_folder(tmp_path, 'ldconfig')))
+    tools = _tool_folder(tmp_path, 'ldconfig')
+    settings = subject.settings
+    subject.settings = lambda extra: {**settings(extra), 'PATH': str(tools)}
     subject.run('--scripts', 'scripts/tests/test_probe.py')
     suite = subject.record['suites'][0]
     assert (subject.code, suite['passed'], suite['failed'], suite['skipped']) == (0, 1, 0, 0), 'a tool or setting is wrong'
@@ -680,9 +684,81 @@ def test_a_missing_tool_stops_the_gate_before_any_test(tmp_path, monkeypatch, mi
         del env['PEERSWARM_BIN']
     done = subprocess.run([sys.executable, str(sandbox.repo / 'scripts/dev/cpu-gate'), '--task', 't',
                            '--scripts', 'scripts/tests/test_probe.py'], env=env, capture_output=True, timeout=60)
-    assert f'missing-tool: {missing} (' in done.stderr.decode() and done.returncode == 1
     assert not sandbox.builds.exists(), 'the gate started work'
+    assert f'missing-tool: {missing} (' in done.stderr.decode() and done.returncode == 1
     assert not found_in({'stdout': done.stdout, 'stderr': done.stderr})
+
+
+def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path):
+    """Fake roots only. The fake program records every start, so `not started` is proven."""
+    private, live, outside = tmp_path / 'private', tmp_path / 'live', tmp_path / 'outside'
+    for folder in (private / 'state', live / 'peerswarm.state/work', live / 'home', outside, tmp_path / 'bin'):
+        folder.mkdir(parents=True)
+    _write(live / 'peerswarm.toml', '')
+    _write(live / 'peerswarm.state/work/peerswarm.db', 'live')
+    _write(private / 'file', '')
+    (private / 'link').symlink_to(live / 'peerswarm.state')
+    _write(live / 'program', f'#!/bin/sh\necho started >>{tmp_path}/started\n', 0o755)
+    subprocess.run(['git', 'init', '-q', str(live)], check=True)
+    guard = privacy.write_peerswarm_guard(tmp_path / 'bin', live / 'program', private, sys.executable)
+    assert stat.S_IMODE(guard.stat().st_mode) == 0o700
+    before = _snapshot(live)
+
+    def start(*args, state=None):
+        # Everything that could lead to the fake live root: HOME, the current folder, Git and --root.
+        env = {'PATH': os.environ['PATH'], 'HOME': str(live / 'home'), 'PEERSWARM_ROOT': str(live)}
+        if state is not None:
+            env['PEERSWARM_STATE_DIR'] = str(state)
+        (tmp_path / 'started').write_text('')
+        done = subprocess.run([str(guard), *args], env=env, cwd=live, capture_output=True)
+        return done.returncode, bool((tmp_path / 'started').read_text())
+
+    status, refused = ('--root', str(live), '--json', 'resource', 'status'), (privacy.PEERSWARM_REFUSED_EXIT, False)
+    assert start('--version') == (0, True)
+    for state in (private / 'state', private / 'new/state'):
+        for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
+                        ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
+            assert start(*command, state=state) == (0, True), 'an allowed command was refused'
+    for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
+                  private / 'link/new', private / 'file', f'{private}/../outside', f'{private}-other'):
+        assert start(*status, state=state) == refused, 'peerswarm started without private state'
+    for command in ((), ('job', 'run'), ('--root', str(live), 'mail', 'send'), ('resource', 'reap'), ('resource',),
+                    ('--json', 'gc'), ('--version', 'job'), ('--root',)):
+        assert start(*command, state=private / 'state') == refused, 'another command was started'
+    for option in (('--container', 'c'), ('--container=c',)):
+        assert start('resource', 'hold', '--locks', 'x', *option, state=private / 'state') == refused, \
+            '--container was started'
+    assert _snapshot(live) == before, 'the fake live root changed'
+
+
+def test_collection_cannot_start_peerswarm(tmp_path):
+    """No private state folder exists while pytest collects. The fake program records every start."""
+    probe = ("import subprocess\nCODE = subprocess.run(['peerswarm', 'resource', 'status']).returncode\n"
+             "def test_refused(): assert CODE == 97\n")
+    subject = Sandbox(tmp_path, probe=probe)
+    _write(tmp_path / 'peerswarm-fake', f'#!/bin/sh\n[ "$1" = --version ] && echo peerswarm && exit 0\n'
+           f'echo started >>{tmp_path}/started\n', 0o755)
+    subject.run('--scripts', 'scripts/tests/test_probe.py')
+    assert not (tmp_path / 'started').exists(), 'collection started peerswarm'
+    assert subject.code == 0 and subject.record['suites'][0]['passed'] == 1
+
+
+def test_a_filtered_rust_test_never_reads_current_with_another_key(tmp_path):
+    def run(name, changes=()):
+        sandbox = Sandbox(tmp_path / name, rust=True, changes=changes)
+        shutil.copy2(ROOT / 'rust/crates/cuteafd-core/src/paths.rs', sandbox.repo / 'rust/probe/src/paths.rs')
+        _write(sandbox.repo / 'rust/probe/src/lib.rs', '#![allow(dead_code)]\nmod paths;\n#[test]\nfn reads_the_set() {\n'
+               '    assert!(std::fs::read(paths::placement_inputs_manifest().unwrap()).is_ok(), "no placement set");\n}\n')
+        # PUBLICATIONS matches no set, so this one's key is wrong.
+        _write(sandbox.builds / 'placement-inputs/current/share/PROGRAMS.json', '{}')
+        return sandbox.run('--cargo', 'reads_the_set')
+
+    control = run('control', (("env[variable] = entry.get('path') or NO_MATCHING_INPUTS[kind]",
+                               "env.update({variable: entry['path']} if entry.get('path') else {})"),))
+    assert control.code == 0, 'the unprotected copy did not read current, so this test proves nothing'
+    subject = run('subject')
+    assert subject.code == 1 and subject.record['suites'][0]['failed'] == 1, 'the test read a set with another key'
+    assert found_in(subject.raw, ('no placement set',))
 
 
 def test_an_unusable_peerswarm_stops_the_gate_without_sharing_its_output(tmp_path):

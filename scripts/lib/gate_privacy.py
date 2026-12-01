@@ -228,6 +228,54 @@ def keep_only(python, env, command):
             folder_identity(root) if root else '-', *command]
 
 
+# The only `peerswarm` a script test can find on PATH (a checkout's own build, when it has
+# one, still comes first in peerswarm_bin()). Everything but --version needs a private
+# PEERSWARM_STATE_DIR: without one, peerswarm would find the live state from its root or
+# the current folder. Nothing has set one while pytest collects tests. --container would
+# run `docker stop` whatever the state folder is.
+PEERSWARM_REFUSED_EXIT = 97
+_PEERSWARM_GUARD = """#!{python} -I
+import os, sys
+
+PROGRAM, PRIVATE = {program!r}, {private!r}
+
+
+def refuse(reason):
+    sys.stderr.write(f'peerswarm for tests: refused ({{reason}})\\n')
+    sys.exit({code})
+
+
+args = sys.argv[1:]
+if args == ['--version']:
+    os.execv(PROGRAM, [PROGRAM, *args])
+options = args[:args.index('--')] if '--' in args else args
+at = 0
+while options[at:at + 1] in (['--root'], ['--json']):
+    at += 2 if options[at] == '--root' else 1
+if options[at:at + 1] != ['resource'] or options[at + 1:at + 2] not in (['exec'], ['hold'], ['status'], ['pick']):
+    refuse('command')
+if any(option.startswith('--container') for option in options):
+    refuse('--container')
+state = os.environ.get('PEERSWARM_STATE_DIR', '')
+real = os.path.realpath(state)
+if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):
+    refuse('no private state folder')
+if os.path.lexists(real) and (not os.path.isdir(real) or os.stat(real).st_uid != os.getuid()):
+    refuse('unsafe state folder')
+os.execv(PROGRAM, [PROGRAM, *args])
+"""
+
+
+def write_peerswarm_guard(folder, program, private, python):
+    """A new `peerswarm` in folder that starts program only for private test state under private."""
+    path = Path(folder) / 'peerswarm'
+    with create_private(path) as output:
+        output.write(_PEERSWARM_GUARD.format(python=python, program=str(program), private=os.path.realpath(private),
+                                             code=PEERSWARM_REFUSED_EXIT))
+    os.chmod(path, 0o700)
+    return path
+
+
 def private_directory(path):
     """Create path as 0700 (parents keep the normal umask), or accept our own from this run."""
     path = Path(path)
