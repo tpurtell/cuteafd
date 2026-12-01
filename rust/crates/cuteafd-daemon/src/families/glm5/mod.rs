@@ -1242,20 +1242,18 @@ impl Opened {
                     || (cuteafd_core::coordinator_programs::program_namespace(name) == Some("exlr8")
                         && !name.starts_with("exlr8_dense_")))))?;
             tracing::info!(loaded, skipped, "GLM programs loaded");
-            // The exports behind this record's writers and readers, one line per layer kind.
-            let family = self.cfg.program_family();
+            // Each layer kind's record size, then every export selected for a record other than FP8.
+            // Which of those run depends on the placement and core view: GLM 5.3's original MC core
+            // uses `producer_bf16`, and its K6, K8 and fp8-compact cores use `stage_rank_pack`.
             for kind in self.cfg.attention_kinds() {
                 let layer = (0..self.cfg.layers).find(|&layer| self.cfg.attention_kind(layer) == *kind)
                     .context("GLM layer kind")?;
-                let export = |name: String| programs.export_name(&name).map(str::to_owned);
                 tracing::info!(record = %self.cfg.kv_cache, kind, record_bytes = self.cfg.record_bytes(layer),
-                    writer = ?if self.cfg.variant.is_glm() { export("glm_stage_rank_pack_m64".into()) }
-                        else { export(format!("ml4_rank_pack{}_m64", if self.cfg.rope(layer) { "" } else { "_nope" })) },
-                    decode = ?export(format!("{family}_{kind}_decode_m64")),
-                    prefill = ?export(format!("{family}_{kind}_prefill_m4096")),
-                    gather = ?export(cuteafd_loader::placement::families::glm5::context_gather(&self.cfg, kind)),
                     "GLM MLA KV records");
             }
+            let exports = manifest["programs"].as_array().into_iter().flatten()
+                .filter_map(|program| program["export_name"].as_str()).collect::<Vec<_>>();
+            tracing::info!(record = %self.cfg.kv_cache, ?exports, "GLM MLA KV programs selected (not proof they ran)");
             Ok(())
         })?;
         self.startup_probe(&devices, "glm/programs-before-weights", None, false)?;
