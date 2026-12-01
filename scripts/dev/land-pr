@@ -61,11 +61,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
@@ -78,6 +80,7 @@ STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 CREATE_TIMEOUT = 30  # seconds for the one PR create request
+NOTES_TIMEOUT = 5  # total seconds to wait for output that isn't ready for the record lines
 RECORD_TIME = '%Y-%m-%dT%H:%M:%SZ'
 FINGERPRINT = ('sparkinfer_revision', 'source_tree_sha256', 'engine_sources_sha256', 'selection_sources_sha256')
 
@@ -323,15 +326,34 @@ def landing_record(plan_, reply, title, body):
 
 def print_notes(notes):
     """Print the lines about the landing record. Call this only when the landing is over and its
-    lock is released: a full pipe can block here, which then only delays the exit.
+    lock is released: a blocking pipe can still block a write that looked ready, which then only
+    delays the exit. A line that can't be finished in time has no newline, so it must not be used.
 
     It skips Python's buffer: text left there by a failed write fails again at exit, and Python
     then changes the exit code."""
+    if not notes:
+        return
+    try:
+        sys.stdout.flush()  # normal output goes first, so none of it can complete an unfinished line
+    except Exception:
+        pass
+    deadline = time.monotonic() + NOTES_TIMEOUT
     for stream, text in notes:
         try:
-            os.write(stream.fileno(), os.fsencode(f'{text}\n'))
+            fd, data = stream.fileno(), os.fsencode(f'{text}\n')
+            while data:
+                # Sleeps until the output is ready. It may also be nonblocking, or take only part.
+                if not select.select([], [fd], [], max(0, deadline - time.monotonic()))[1]:
+                    return
+                try:
+                    data = data[os.write(fd, data):]
+                except BlockingIOError:
+                    # Ready for a short line, but not for this one. Try again after a short wait.
+                    if time.monotonic() >= deadline:
+                        return
+                    time.sleep(0.05)
         except Exception:
-            pass
+            return
 
 
 def write_landing_record(plan_):

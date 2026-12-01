@@ -6,9 +6,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -863,6 +865,7 @@ loader.exec_module(land)
 land.REPO, land.BUILDS, land.tempfile.tempdir = Path(c['clone']), Path(c['tmp']) / 'lock/builds', c['record_dir']
 real_run, real_push, real_log, real_promote = land.run, land.push_branch_to_dev, land.log, land.promote
 real_print_notes = land.print_notes
+land.NOTES_TIMEOUT = c['notes_timeout'] or land.NOTES_TIMEOUT
 
 def break_stream():
     reader, writer = os.pipe()
@@ -889,6 +892,19 @@ def promote(hosts, targets):
 
 def unwritable(*args, **kwargs):
     raise OSError('made-up failure')
+
+real_write, line_started = os.write, []
+
+def cut_write(fd, data):
+    if fd != 1:
+        return real_write(fd, data)
+    if line_started:
+        raise BlockingIOError  # looks ready, but takes nothing more
+    line_started.append(True)
+    return real_write(fd, data[:30])
+
+if c['cut']:
+    os.write = cut_write  # Python's own stdout doesn't use this
 
 def print_notes(notes):
     if c.get('note_fd') is not None:
@@ -917,7 +933,8 @@ def landing_child(world, tmp_path, **changes):
     config = dict(script=str(ROOT / 'scripts/dev/land-pr'), clone=str(world.clone), tmp=str(tmp_path),
                   record_dir=str(tmp_path), raptor=str(world.local), maxq=str(world.remote),
                   args=vars(branch_args(world)), fingerprint=FINGERPRINT, record='on', broken='none',
-                  promote_fails=False, signal=None)
+                  promote_fails=False, signal=None, notes_timeout=None,
+                  cut=False)
     return [sys.executable, '-c', LANDING_CHILD, json.dumps({**config, **changes})]
 
 
@@ -940,6 +957,21 @@ def test_broken_output_never_changes_the_exit_code_or_stops_the_landing(
         assert link(world.local) == link(world.remote) == world.head
 
 
+def long_dir(tmp_path):
+    """A folder whose record line is longer than a 4096-byte pipe."""
+    path = str(tmp_path)
+    while len(path) < 4060:
+        path += '/' + 'd' * min(200, 4060 - len(path) - 1 or 1)
+    os.makedirs(path)
+    return path
+
+
+def record_path(output):
+    """The rule for whoever reads the line: the whole line, with its newline, or nothing."""
+    match = re.search(rb'(?m)^landing-record-file: (/[^\n]*/land-pr-record-[^/\n]+\.json)\n', output)
+    return match and Path(os.fsdecode(match[1]))
+
+
 @pytest.mark.parametrize('promote_fails', [False, True])
 @pytest.mark.parametrize('pipe,stream', [
     ('full', 'path'), ('partly-full', 'path'), ('shared', 'path'), ('long-path', 'path'),
@@ -950,7 +982,8 @@ def test_blocked_record_output_can_only_delay_the_exit(
     """This test owns the pipe. While the record line is blocked, the landing is over and unlocked."""
     seed_local_branch(world)
     fake_create(tmp_path, monkeypatch, reply(world))
-    changes = dict(promote_fails=promote_fails, record='on' if stream == 'path' else 'unwritable')
+    changes = dict(promote_fails=promote_fails, record='on' if stream == 'path' else 'unwritable',
+                   notes_timeout=60)  # so that it stays blocked for the whole check
     reader, writer = os.pipe()
     signal_reader, signal_writer = os.pipe()
     size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
@@ -958,11 +991,7 @@ def test_blocked_record_output_can_only_delay_the_exit(
     try:
         if pipe == 'long-path':
             # The line is longer than the whole empty pipe, so the write blocks part of the way through.
-            record_dir = str(tmp_path)
-            while len(record_dir) < 4060:
-                record_dir += '/' + 'd' * min(200, 4060 - len(record_dir) - 1 or 1)
-            os.makedirs(record_dir)
-            changes['record_dir'] = record_dir
+            changes['record_dir'] = long_dir(tmp_path)
         elif pipe == 'shared':
             filler = subprocess.Popen(['cat', '/dev/zero'], stdout=writer, stderr=subprocess.DEVNULL)
         else:
@@ -1000,9 +1029,10 @@ def test_blocked_record_output_can_only_delay_the_exit(
             output += chunk
         assert child.wait(timeout=20) == (3 if promote_fails else 0), 'THE RECORD OUTPUT CHANGED THE EXIT CODE'
         if stream == 'path':
-            line = output.split(b'landing-record-file: ', 1)[1].split(b'\n', 1)[0]
-            assert json.loads(Path(os.fsdecode(line)).read_bytes())['pr'] == 999
-            assert pipe != 'long-path' or len(line) + len('landing-record-file: \n') > size
+            # The filler can leave its bytes on the same line.
+            path = record_path(output[output.index(b'landing-record-file: '):])
+            assert json.loads(path.read_bytes())['pr'] == 999
+            assert pipe != 'long-path' or len(os.fsencode(path)) + len('landing-record-file: \n') > size
         else:
             assert b'land-pr: warning: no landing record (OSError)' in output
     finally:
@@ -1013,3 +1043,79 @@ def test_blocked_record_output_can_only_delay_the_exit(
         for fd in (reader, writer, signal_reader, signal_writer):
             if fd is not None:
                 os.close(fd)
+
+
+class PipeStream:
+    def __init__(self, fd):
+        self.fd = fd
+
+    def fileno(self):
+        return self.fd
+
+
+def test_short_writes_still_print_every_whole_line(monkeypatch):
+    reader, writer = os.pipe()
+    real_write = os.write
+    monkeypatch.setattr(land.os, 'write', lambda fd, data: real_write(fd, data[:7]))
+    lines = ['landing-record-file: /tmp/land-pr-record-x.json', 'land-pr: warning: a second line']
+    land.print_notes([(PipeStream(writer), line) for line in lines])
+    os.close(writer)
+    output = os.read(reader, 65536)
+    os.close(reader)
+    assert output == ''.join(line + '\n' for line in lines).encode(), 'THE RECORD LINE WAS CUT SHORT'
+
+
+def test_waiting_for_output_stops_in_time_without_using_the_cpu(monkeypatch):
+    assert land.NOTES_TIMEOUT == 5
+    monkeypatch.setattr(land, 'NOTES_TIMEOUT', 1)
+    reader, writer = os.pipe()
+    size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+    os.write(writer, b'x' * size)
+    started, cpu = time.monotonic(), time.process_time()
+    land.print_notes([(PipeStream(writer), 'first'), (PipeStream(writer), 'second')])
+    waited, used = time.monotonic() - started, time.process_time() - cpu
+    assert os.get_blocking(writer), 'THE OUTPUT FLAGS CHANGED'
+    os.close(writer)
+    assert os.read(reader, 65536) == b'x' * size and os.read(reader, 1) == b''
+    os.close(reader)
+    assert 0.9 < waited < 4  # one total for both lines
+    assert used < 0.3, 'THE RECORD OUTPUT USED THE CPU WHILE WAITING'
+
+
+@pytest.mark.parametrize('pipe,promote_fails', [('full', True), ('unfinished', True), ('cut', True), ('cut', False)])
+def test_output_that_is_never_ready_ends_after_five_seconds(world, tmp_path, monkeypatch, pipe, promote_fails):
+    """Nothing reads this pipe. land-pr must stop waiting, with today's exit code and no usable path."""
+    # A successful landing's normal output already blocks on a full pipe today, so that case isn't here.
+    seed_local_branch(world)
+    fake_create(tmp_path, monkeypatch, reply(world))
+    reader, writer = os.pipe()
+    changes = dict(cut=pipe == 'cut')
+    size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 65536 if pipe == 'cut' else 4096)
+    if pipe == 'full':
+        os.write(writer, b'x' * size)
+    elif pipe == 'unfinished':  # a nonblocking pipe takes only the first part of a long line
+        os.set_blocking(writer, False)
+        changes['record_dir'] = long_dir(tmp_path)
+    blocking = os.get_blocking(writer)
+    started = time.monotonic()
+    got = None
+    try:
+        got = subprocess.run(landing_child(world, tmp_path, promote_fails=promote_fails, **changes),
+                             stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.DEVNULL, timeout=25).returncode
+    except subprocess.TimeoutExpired:
+        pass
+    waited = time.monotonic() - started
+    assert got is not None, 'THE RECORD OUTPUT PASSED ITS TIME LIMIT'
+    assert got == (3 if promote_fails else 0), 'THE RECORD OUTPUT CHANGED THE EXIT CODE'
+    assert 5 <= waited and os.get_blocking(writer) == blocking
+    os.close(writer)
+    output = b''
+    while chunk := os.read(reader, 65536):
+        output += chunk
+    os.close(reader)
+    assert git(world.origin, 'rev-parse', 'dev') == world.head and (tmp_path / 'promotion-ran').exists()
+    if pipe != 'full':
+        assert b'landing-record-file: /' in output and (promote_fails or b'landed branch' in output)
+        assert not output.endswith(b'\n') and output.rindex(b'landing-record-file: ') > output.rfind(b'\n'), \
+            'OTHER OUTPUT FOLLOWED AN UNFINISHED RECORD LINE'
+    assert record_path(output) is None, 'AN UNFINISHED PATH COULD BE USED'
