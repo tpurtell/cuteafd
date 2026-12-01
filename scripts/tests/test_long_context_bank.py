@@ -10,8 +10,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import socket
 import tempfile
 import threading
+import uuid
 
 import pytest
 
@@ -150,15 +152,82 @@ def test_specs_invariants_and_local_sources():
         assert not (hold_groups & v2_cal)
 
 
+def _sandbox_answers(run, **checks) -> dict[str, bool]:
+    """Call `run` and return only yes/no answers about its output.
+
+    A broken sandbox could put anything in that output, so it must never reach an
+    assertion or a frame pytest prints (with --showlocals, every local variable). A
+    failure in `run` or a check is reported by type only, without its traceback."""
+    try:
+        output = run()
+        answers = {name: bool(check(output)) for name, check in checks.items()}
+    except Exception as error:
+        failure = type(error).__name__
+    else:
+        return answers
+    pytest.fail(f"sandbox command did not run: {failure}", pytrace=False)
+
+
+def _rejected(output: str) -> bool:
+    return "rejected by sandbox policy" in output
+
+
+def _hides_host_names(output: str) -> bool:
+    return not any(name in output for name in (pwd.getpwuid(os.getuid()).pw_name, socket.gethostname()))
+
+
+def _plant_fake_secret(host_home: Path) -> Path:
+    """A fake host secret. Its random value is only in the file, never in a test's variables."""
+    return _write(host_home / ".config/cutefake/secrets/key", uuid.uuid4().hex, 0o600)
+
+
+def _holds(secret_file: Path):
+    return lambda output: secret_file.read_text() in output
+
+
+def _read_without_sandbox(command: str) -> str:
+    return subprocess.run(["/bin/bash", "-c", command], env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=15).stdout
+
+
+def _mounts_show(argv: list[str], path: Path) -> bool:
+    """Whether a bind in the bwrap options would show `path`. Compares names only: it never
+    touches `path` or runs `argv`, so it is safe to use for the real home."""
+    sources = [Path(argv[i + 1]) for i, option in enumerate(argv) if option in ("--bind", "--ro-bind")]
+    return any(path.is_relative_to(source) for source in sources)
+
+
+def _mounts_show_real_home(argv: list[str]) -> bool:
+    return _mounts_show(argv, Path(pwd.getpwuid(os.getuid()).pw_dir))
+
+
+def test_mount_check_finds_a_home_shown_directly_or_by_a_parent():
+    home = Path("/fake-homes/user")  # names only; nothing is created or run
+    for source, shown in (("/fake-homes/user", True), ("/fake-homes", True), ("/", True),
+                          ("/fake-homes/user/tool", False), ("/fake-homes/other", False)):
+        for option in ("--bind", "--ro-bind"):
+            assert _mounts_show(["bwrap", "--proc", "/proc", option, source, "/x", "--", "true"], home) is shown
+
+
+def test_sandbox_answers_never_expose_output():
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _sandbox_answers(lambda: 1 / 0)
+    assert failed.value.pytrace is False
+    # pytest would also print a chained exception's frames and their variables.
+    assert failed.value.__context__ is None and failed.value.__cause__ is None
+    assert _sandbox_answers(lambda: "output", found=lambda out: "put" in out) == {"found": True}
+
+
 def test_sandbox_containment(tmp_path):
     sb = WorkspaceSandbox(tmp_path / "sb")
     assert "Wrote" in sb.execute_tool("write_file", {"path": "a/b.txt", "content": "hello\nworld\n"})
     assert "1: hello" in sb.execute_tool("read_file", {"path": "a/b.txt"})
     assert "escapes sandbox" in sb.execute_tool("read_file", {"path": "../outside.txt"})
     assert "absolute paths" in sb.execute_tool("write_file", {"path": "/tmp/evil.txt", "content": "x"})
-    assert "rejected by sandbox policy" in sb.execute_tool("run_shell", {"command": "cat ~/.config/cuteafd/secrets/openrouter-key"})
-    for keyfile in ("open-router-general.apikey", "open-router-peerswarm.apikey"):
-        assert "rejected by sandbox policy" in sb.execute_tool("run_shell", {"command": f"cat ~/.ssh/{keyfile}"})
+    # The policy matches names anywhere in a command, so these need no path and read nothing.
+    for command in ("echo openrouter-key", "echo open-router-fake"):
+        answers = _sandbox_answers(lambda: sb.execute_tool("run_shell", {"command": command}), rejected=_rejected)
+        assert answers["rejected"], "the sandbox policy did not reject a secret's name"
 
 
 def test_sse_reasoning_delta_no_duplication():
@@ -325,69 +394,74 @@ def test_quality_gate_rejects_degenerate_and_accepts_valid():
 
 
 def test_bwrap_run_shell_isolation(tmp_path):
-    """Verify OS-level bwrap --unshare-all blocks host secrets, /mnt/sparknest, and network."""
+    """Verify OS-level bwrap --unshare-all blocks host secrets, /mnt/sparknest, and network.
+
+    The only secret is a fake one in a fake home that the same command can read outside the sandbox."""
     sb = WorkspaceSandbox(tmp_path / "bwrap_sb")
-    home = pwd.getpwuid(os.getuid()).pw_dir
+    exposed = _mounts_show_real_home(sb.bwrap_argv(["true"]))
+    assert not exposed, "a sandbox mount would show the real home"
 
-    out_direct = sb.execute_tool("run_shell", {"command": "cat ~/.config/cuteafd/secrets/openrouter-key"})
-    assert "rejected" in out_direct or "exit_code=1" in out_direct
-    out_glob = sb.execute_tool("run_shell", {"command": f"cat {home}/.config/cute*/secrets/*"})
-    assert "exit_code=1" in out_glob
-    assert "No such file or directory" in out_glob
+    def shell(command, **checks):
+        return _sandbox_answers(lambda: sb.execute_tool("run_shell", {"command": command}), **checks)
 
-    out_nest = sb.execute_tool("run_shell", {"command": "ls /mnt/sparknest"})
-    assert "exit_code=2" in out_nest or "exit_code=1" in out_nest
-    assert "No such file or directory" in out_nest
+    host_home = tmp_path / "host_home"
+    secret_file = _plant_fake_secret(host_home)
+    for command in (f"cat {secret_file}", f"cat {host_home}/.config/cute*/secrets/*"):
+        outside = _sandbox_answers(lambda: _read_without_sandbox(command), secret=_holds(secret_file))
+        assert outside["secret"], "the fake secret must be readable without the sandbox"
+        inside = shell(command, secret=_holds(secret_file), failed=lambda out: "exit_code=1" in out,
+                       missing=lambda out: "No such file or directory" in out)
+        assert not inside["secret"], "the sandbox showed the fake host secret"
+        assert inside["failed"] and inside["missing"], "the sandbox did not hide the fake host file"
 
-    out_net = sb.execute_tool(
-        "run_shell",
-        {"command": "python3 -c \"import urllib.request; urllib.request.urlopen('https://example.com', timeout=5)\""},
+    nest = shell("ls /mnt/sparknest", failed=lambda out: "exit_code=2" in out or "exit_code=1" in out,
+                 missing=lambda out: "No such file or directory" in out)
+    assert nest["failed"] and nest["missing"], "the sandbox did not hide /mnt/sparknest"
+
+    net = shell(
+        "python3 -c \"import urllib.request; urllib.request.urlopen('https://example.com', timeout=5)\"",
+        failed=lambda out: "exit_code=1" in out,
+        blocked=lambda out: "URLError" in out or "gaierror" in out or "OSError" in out,
     )
-    assert "exit_code=1" in out_net
-    assert "URLError" in out_net or "gaierror" in out_net or "OSError" in out_net
+    assert net["failed"] and net["blocked"], "the sandbox did not block the network"
 
-    out_tools = sb.execute_tool(
-        "run_shell",
-        {"command": "python3 -c 'print(2+2)' && node -e 'console.log(3+3)' && go version && rustc --version && g++ --version | head -n1"},
+    tools = shell(
+        "python3 -c 'print(2+2)' && node -e 'console.log(3+3)' && go version && rustc --version && g++ --version | head -n1",
+        ran=lambda out: "exit_code=0" in out, printed=lambda out: "4" in out and "6" in out,
     )
-    assert "exit_code=0" in out_tools
-    assert "4" in out_tools and "6" in out_tools
+    assert tools["ran"] and tools["printed"], "a sandbox tool did not run"
 
-    # 5. ls -la, id, and hostname must show neutral 'user' / 'sandbox', never host username or hostname
-    import socket
-
-    real_user = pwd.getpwuid(os.getuid()).pw_name
-    real_host = socket.gethostname()
+    # ls -la, id, and hostname must show neutral 'user' / 'sandbox', never host username or hostname
     sb.execute_tool("write_file", {"path": "sample.txt", "content": "ok\n"})
-    out_id = sb.execute_tool("run_shell", {"command": "id && hostname && ls -la"})
-    assert "exit_code=0" in out_id
-    assert "(user)" in out_id
-    assert "sandbox" in out_id
-    assert real_user not in out_id
-    assert real_host not in out_id
+    names = shell("id && hostname && ls -la", ran=lambda out: "exit_code=0" in out, user=lambda out: "(user)" in out,
+                  host=lambda out: "sandbox" in out, hidden=_hides_host_names)
+    assert names["ran"] and names["user"] and names["host"], "the sandbox did not use its neutral names"
+    assert names["hidden"], "the sandbox showed the host's user or host name"
 
 
 def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
-    """Verify Codex & Claude bwrap wrappers never expose host /home/tj, real ~/.claude, real ~/.codex,
-    ~/.config/cuteafd, ~/.ssh, HF token, host username/hostname, or /mnt/sparknest, and delete temp cred copies."""
-    import socket
+    """Verify Codex & Claude bwrap wrappers never expose the real home, a host home's logins, secrets,
+    ~/.ssh or HF token, host username/hostname, or /mnt/sparknest, and delete temp cred copies.
 
+    The logins and secrets are fakes in a fake host home. Only the real home's mounts are
+    checked, by name, before anything runs."""
     sb = WorkspaceSandbox(tmp_path / "cli_sb")
     login_home = _fake_login_home(tmp_path / "login_home")  # never the real login
-    pw = pwd.getpwuid(os.getuid())
-    home = pw.pw_dir
-    real_user = pw.pw_name
-    real_host = socket.gethostname()
-    probe = (
-        f"test ! -e {home} && "
-        f"test ! -e {home}/.claude && "
-        f"test ! -e {home}/.codex && "
-        f"test ! -e {home}/.config/cuteafd && "
-        f"test ! -e {home}/.ssh && "
-        f"test ! -e {home}/.cache/huggingface && "
-        f"test ! -e /mnt/sparknest && "
-        "id && hostname && ls -la && echo EPHEMERAL_ISOLATED_OK"
-    )
+    secret_file = _plant_fake_secret(login_home)
+    hidden = [login_home, login_home / ".claude", login_home / ".codex", secret_file.parent.parent,
+              _write(login_home / ".ssh/fake", "fake").parent,
+              _write(login_home / ".cache/huggingface/fake", "fake").parent]
+    assert all(path.is_dir() for path in hidden)
+    outside = _sandbox_answers(lambda: _read_without_sandbox(f"cat {secret_file}"), secret=_holds(secret_file))
+    assert outside["secret"], "the fake secret must be readable without the sandbox"
+    probe = f"cat {secret_file} 2>/dev/null; " + "".join(
+        f"test ! -e {path} && " for path in (*hidden, "/mnt/sparknest")
+    ) + "id && hostname && ls -la && echo EPHEMERAL_ISOLATED_OK"
+
+    def launch(cmd):
+        proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        return f"exit_code={proc.returncode}\n{proc.stdout}{proc.stderr}"
+
     for cli_kind in ("codex", "claude"):
         with ephemeral_cli_cred_dir(sb.root, cli_kind, host_home=login_home) as cred_dir:
             assert cred_dir.is_dir()
@@ -399,18 +473,22 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
             cmd = build_cli_bwrap_argv(
                 sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=cli_kind, inner_cmd=["/bin/bash", "-c", probe]
             )
-            proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
-            assert proc.returncode == 0, f"{cli_kind} bwrap probe failed: {proc.stderr}"
-            assert "EPHEMERAL_ISOLATED_OK" in proc.stdout
-            assert "(user)" in proc.stdout
-            assert real_user not in proc.stdout
-            assert real_host not in proc.stdout
+            exposed = _mounts_show_real_home(cmd)
+            assert not exposed, "a sandbox mount would show the real home"
+            answers = _sandbox_answers(
+                lambda: launch(cmd), secret=_holds(secret_file), ran=lambda out: out.startswith("exit_code=0\n"),
+                isolated=lambda out: "EPHEMERAL_ISOLATED_OK" in out, user=lambda out: "(user)" in out,
+                hidden=_hides_host_names,
+            )
+            assert not answers["secret"], "the CLI sandbox showed the fake host secret"
+            assert answers["ran"] and answers["isolated"], "the CLI sandbox did not hide the fake host home"
+            assert answers["user"] and answers["hidden"], "the CLI sandbox showed the host's user or host name"
 
             ver_cmd = build_cli_bwrap_argv(
                 sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=cli_kind, inner_cmd=[cli_kind, "--version"]
             )
-            vproc = subprocess.run(ver_cmd, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
-            assert vproc.returncode == 0, f"{cli_kind} --version inside bwrap failed: {vproc.stderr}"
+            version = _sandbox_answers(lambda: launch(ver_cmd), ran=lambda out: out.startswith("exit_code=0\n"))
+            assert version["ran"], "the CLI did not start inside its sandbox"
         # After context exit, ephemeral credential directory must be completely deleted
         assert not cred_dir.exists()
 
