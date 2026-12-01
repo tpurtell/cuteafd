@@ -1105,3 +1105,280 @@ def test_explicit_today_and_utc_midnight_single_clock_boundaries(cache):
         lines = []
         gc.report_pins(manifest, emit=lines.append)
         assert any(expected_snippet in line for line in lines), (instant, lines)
+
+
+def test_cpu_gate_cleanup_blocks_symlink_traversal_and_cleans_normal_scratch(tmp_path):
+    # Item #101: refuse symlink traversal on builds/X, builds/X/head, builds/X/base,
+    # and cpu-gate scratch entries while continuing to clean normal non-symlink scratch.
+    root = tmp_path / 'cache'
+    outside = tmp_path / 'outside'
+
+    # 1. builds/X as a symlink pointing outside (both old and fresh link mtimes).
+    outside_build_old = outside / 'build_x_old'
+    for rel in ('head/tmp/a', 'head/target-cpu-gate/b', 'head/target-cpu-gate-release/c',
+                'base/tmp/d', 'base/target-cpu-gate/e', 'keep.txt'):
+        make(outside_build_old / rel)
+    backdate(outside_build_old)
+
+    outside_build_fresh = outside / 'build_x_fresh'
+    for rel in ('head/tmp/a', 'base/target-cpu-gate/b'):
+        make(outside_build_fresh / rel)
+    backdate(outside_build_fresh)
+
+    (root / 'builds').mkdir(parents=True)
+    link_old = root / 'builds/link_task_old'
+    link_old.symlink_to(outside_build_old)
+    touch(link_old, OLD)
+    link_fresh = root / 'builds/link_task_fresh'
+    link_fresh.symlink_to(outside_build_fresh)
+
+    # 2. builds/X/head as a symlink pointing outside.
+    outside_head = outside / 'head_target'
+    for rel in ('tmp/a', 'target-cpu-gate/b', 'target-cpu-gate-release/c'):
+        make(outside_head / rel)
+    backdate(outside_head)
+    make(root / 'builds/head_link_task/STATUS.md', age=NOW)
+    head_link = root / 'builds/head_link_task/head'
+    head_link.symlink_to(outside_head)
+    touch(head_link, OLD)
+
+    # 3. builds/X/base as a symlink pointing outside.
+    outside_base = outside / 'base_target'
+    for rel in ('tmp/a', 'target-cpu-gate/b', 'target-cpu-gate-release/c'):
+        make(outside_base / rel)
+    backdate(outside_base)
+    make(root / 'builds/base_link_task/STATUS.md', age=NOW)
+    base_link = root / 'builds/base_link_task/base'
+    base_link.symlink_to(outside_base)
+    touch(base_link, OLD)
+
+    # 4. Symlinks nested inside head/base (target-cpu-gate*, tmp) + one normal sibling tmp dir.
+    outside_scratch_1 = outside / 'scratch_target_1'
+    outside_scratch_2 = outside / 'scratch_target_2'
+    outside_scratch_3 = outside / 'scratch_target_3'
+    make(outside_scratch_1 / 'keep1')
+    make(outside_scratch_2 / 'keep2')
+    make(outside_scratch_3 / 'keep3')
+    for ext in (outside_scratch_1, outside_scratch_2, outside_scratch_3):
+        backdate(ext)
+
+    make(root / 'builds/scratch_link_task/STATUS.md', age=NOW)
+    (root / 'builds/scratch_link_task/head').mkdir(parents=True)
+    (root / 'builds/scratch_link_task/base').mkdir(parents=True)
+    s1 = root / 'builds/scratch_link_task/head/target-cpu-gate'
+    s2 = root / 'builds/scratch_link_task/head/target-cpu-gate-release'
+    s3 = root / 'builds/scratch_link_task/base/tmp'
+    s1.symlink_to(outside_scratch_1)
+    s2.symlink_to(outside_scratch_2)
+    s3.symlink_to(outside_scratch_3)
+    for link in (s1, s2, s3):
+        touch(link, OLD)
+    # Normal non-symlink cpu-gate scratch beside those symlinks MUST still be cleaned up.
+    make(root / 'builds/scratch_link_task/head/tmp/real_old')
+    backdate(root / 'builds/scratch_link_task/head/tmp')
+
+    # 5. Normal real cpu-gate scratch dirs (one containing a nested symlink pointing outside).
+    outside_nested = outside / 'nested_inside_real_scratch'
+    make(outside_nested / 'precious')
+    backdate(outside_nested)
+    make(root / 'builds/normal_task/STATUS.md', age=NOW)
+    make(root / 'builds/normal_task/head/target-cpu-gate/debug/a.rlib')
+    (root / 'builds/normal_task/head/target-cpu-gate/nested_link').symlink_to(outside_nested)
+    make(root / 'builds/normal_task/base/target-cpu-gate-release/release/b.rlib')
+    backdate(root / 'builds/normal_task/head')
+    backdate(root / 'builds/normal_task/base')
+
+    # 6. Idle real build dir containing symlinks at head and base/target-cpu-gate pointing outside:
+    # the idle build dir is removed, while both external symlink targets remain untouched.
+    outside_idle_head = outside / 'idle_head_target'
+    outside_idle_scratch = outside / 'idle_scratch_target'
+    make(outside_idle_head / 'tmp/precious')
+    make(outside_idle_scratch / 'precious')
+    backdate(outside_idle_head)
+    backdate(outside_idle_scratch)
+    (root / 'builds/idle_with_links/base').mkdir(parents=True)
+    (root / 'builds/idle_with_links/head').symlink_to(outside_idle_head)
+    (root / 'builds/idle_with_links/base/target-cpu-gate').symlink_to(outside_idle_scratch)
+    backdate(root / 'builds/idle_with_links')
+
+    # Plan must select ONLY the normal non-symlink scratch dirs and the idle real build dir.
+    selected, kept = chosen(root)
+    assert selected == {
+        'builds/scratch_link_task/head/tmp',
+        'builds/normal_task/head/target-cpu-gate',
+        'builds/normal_task/base/target-cpu-gate-release',
+        'builds/idle_with_links',
+    }
+    assert kept == {}
+
+    # Run the real cache-gc script end to end.
+    result = run_script(root, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert 'skipping symlink' in result.stderr
+
+    # Every outside directory and file MUST be untouched.
+    for expected_file in (
+        outside_build_old / 'head/tmp/a',
+        outside_build_old / 'head/target-cpu-gate/b',
+        outside_build_old / 'head/target-cpu-gate-release/c',
+        outside_build_old / 'base/tmp/d',
+        outside_build_old / 'base/target-cpu-gate/e',
+        outside_build_old / 'keep.txt',
+        outside_build_fresh / 'head/tmp/a',
+        outside_build_fresh / 'base/target-cpu-gate/b',
+        outside_head / 'tmp/a',
+        outside_head / 'target-cpu-gate/b',
+        outside_head / 'target-cpu-gate-release/c',
+        outside_base / 'tmp/a',
+        outside_base / 'target-cpu-gate/b',
+        outside_base / 'target-cpu-gate-release/c',
+        outside_scratch_1 / 'keep1',
+        outside_scratch_2 / 'keep2',
+        outside_scratch_3 / 'keep3',
+        outside_nested / 'precious',
+        outside_idle_head / 'tmp/precious',
+        outside_idle_scratch / 'precious',
+    ):
+        assert expected_file.is_file(), f'outside file was touched: {expected_file}'
+
+    # Symlinks themselves are skipped safely (never followed or deleted).
+    for link in (link_old, link_fresh, head_link, base_link, s1, s2, s3):
+        assert link.is_symlink(), f'symlink was unexpectedly removed: {link}'
+
+    # Normal non-symlink cpu-gate scratch dirs and idle real build dir were cleaned up.
+    assert not (root / 'builds/scratch_link_task/head/tmp').exists()
+    assert not (root / 'builds/normal_task/head/target-cpu-gate').exists()
+    assert not (root / 'builds/normal_task/base/target-cpu-gate-release').exists()
+    assert not (root / 'builds/idle_with_links').exists()
+    assert (root / 'builds/scratch_link_task/STATUS.md').is_file()
+    assert (root / 'builds/normal_task/STATUS.md').is_file()
+
+
+def test_top_level_symlink_builds_and_wip_run_never_traversed_or_pruned(tmp_path):
+    root = tmp_path / 'cache'
+    root.mkdir()
+    outside_builds = tmp_path / 'outside_builds'
+    outside_wip = tmp_path / 'outside_wip'
+
+    make(outside_builds / 'idle/blob')
+    make(outside_builds / 'active/STATUS.md', age=NOW)
+    make(outside_builds / 'active/head/tmp/blob')
+    backdate(outside_builds / 'idle')
+    backdate(outside_builds / 'active/head')
+
+    make(outside_wip / 'slot/serve-x/bin/cuteafd')
+    (outside_wip / 'empty_parent/empty_child').mkdir(parents=True)
+    backdate(outside_wip)
+
+    (root / 'builds').symlink_to(outside_builds)
+    (root / 'wip-run').symlink_to(outside_wip)
+
+    assert gc.candidates(root) == []
+    assert gc.prune_empty(root / 'wip-run', NOW) == 0
+
+    result = run_script(root, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert 'skipping symlink directory' in result.stderr
+    assert (outside_builds / 'idle/blob').is_file()
+    assert (outside_builds / 'active/head/tmp/blob').is_file()
+    assert (outside_wip / 'slot/serve-x/bin/cuteafd').is_file()
+    assert (outside_wip / 'empty_parent/empty_child').is_dir()
+    assert (root / 'builds').is_symlink() and (root / 'wip-run').is_symlink()
+
+
+def test_wip_run_symlink_entry_and_symlink_layout_child_never_traversed(tmp_path):
+    root = tmp_path / 'cache'
+    outside_slot = tmp_path / 'outside_wip_slot'
+    outside_bin = tmp_path / 'outside_bin'
+
+    make(outside_slot / 'serve-ext/bin/cuteafd')
+    (outside_slot / 'empty_dir').mkdir(parents=True)
+    backdate(outside_slot)
+    make(outside_bin / 'binary')
+    backdate(outside_bin)
+
+    (root / 'wip-run').mkdir(parents=True)
+    linked_slot = root / 'wip-run/linked_slot'
+    linked_slot.symlink_to(outside_slot)
+    touch(linked_slot, OLD)
+
+    # A directory whose bin/ child is a symlink outside must not be treated as a WIP layout.
+    fake_layout = root / 'wip-run/fake_layout'
+    fake_layout.mkdir()
+    (fake_layout / 'bin').symlink_to(outside_bin)
+    backdate(fake_layout)
+
+    # Real idle WIP layout still gets cleaned up and its emptied parent pruned.
+    make(root / 'wip-run/real_slot/serve-old/bin/cuteafd')
+    backdate(root / 'wip-run/real_slot')
+
+    result = run_script(root, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert (outside_slot / 'serve-ext/bin/cuteafd').is_file()
+    assert (outside_slot / 'empty_dir').is_dir()
+    assert (outside_bin / 'binary').is_file()
+    assert linked_slot.is_symlink()
+    assert (fake_layout / 'bin').is_symlink()
+    assert not (root / 'wip-run/real_slot').exists()
+
+
+def test_mid_run_toctou_symlink_swap_and_remove_containment_refuse_escape(tmp_path, monkeypatch, capsys):
+    # Defense-in-depth: even if builds/X/head or a scratch dir is swapped to a symlink
+    # AFTER plan() chose it and BEFORE collect() removes it, containment blocks removal.
+    import shutil
+
+    root = tmp_path / 'cache'
+    outside = tmp_path / 'outside_toctou'
+    make(outside / 'tmp/precious')
+    make(outside / 'target-cpu-gate/precious')
+    backdate(outside)
+
+    make(root / 'builds/aaa_first/blob')
+    backdate(root / 'builds/aaa_first')
+    make(root / 'builds/bbb_task/STATUS.md', age=NOW)
+    make(root / 'builds/bbb_task/head/tmp/old')
+    make(root / 'builds/bbb_task/base/target-cpu-gate/old')
+    backdate(root / 'builds/bbb_task/head')
+    backdate(root / 'builds/bbb_task/base')
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    real_remove = gc.remove
+    removed_paths = []
+
+    def swap_after_first(path):
+        removed_paths.append(path)
+        real_remove(path)
+        if path.name == 'aaa_first':
+            shutil.rmtree(root / 'builds/bbb_task/head')
+            (root / 'builds/bbb_task/head').symlink_to(outside)
+            shutil.rmtree(root / 'builds/bbb_task/base/target-cpu-gate')
+            (root / 'builds/bbb_task/base/target-cpu-gate').symlink_to(outside / 'target-cpu-gate')
+
+    monkeypatch.setattr(gc, 'remove', swap_after_first)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    assert gc.collect(root, args) == 0
+    out = capsys.readouterr().out
+    assert removed_paths == [root / 'builds/aaa_first']
+    assert 'refusing symlink traversal' in out
+    assert 'refusing symlink target' in out
+    assert (outside / 'tmp/precious').is_file()
+    assert (outside / 'target-cpu-gate/precious').is_file()
+
+    # Direct remove(..., root=root) also enforces containment and refuses symlink/outside targets.
+    monkeypatch.setattr(gc, 'remove', real_remove)
+    make(root / 'builds/compiler-cache/keep')
+    for forbidden in (
+        root / 'builds/bbb_task/head/tmp',
+        root / 'builds/bbb_task/base/target-cpu-gate',
+        outside / 'tmp',
+        root / 'builds',
+        root / 'builds/compiler-cache',
+    ):
+        with pytest.raises(PermissionError):
+            gc.remove(forbidden, root=root)
+    assert (outside / 'tmp/precious').is_file()
+    assert (outside / 'target-cpu-gate/precious').is_file()
+    assert (root / 'builds/compiler-cache/keep').is_file()

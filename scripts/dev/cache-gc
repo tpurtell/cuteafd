@@ -13,6 +13,11 @@ itself, every file and directory, symlinks not followed):
 - staged WIP run layouts in wip-run/ (a directory holding bin/, lib/ or
   share/, or a *.tmp staging directory), then empty wip-run directories.
 
+Symlinks on builds/, wip-run/, builds/*, builds/*/{head,base}, cpu-gate scratch
+entries, or wip-run/ staging directories are never traversed or deleted. Every
+candidate's full path from ROOT is re-verified with lstat and realpath
+containment before scanning and immediately before removal.
+
 A candidate idle for at least --days is deleted unless any of these holds:
 
 - it is, contains, or sits inside the source of a mount of any Docker
@@ -594,33 +599,167 @@ def scan(candidate, cutoff, stop_early=True):
                 return
 
 
+def _lstat_mode(path: Path):
+    """Return st_mode from os.lstat(path), or None when missing or inaccessible."""
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return None
+
+
+def _is_real_dir(path: Path) -> bool:
+    """True only when path exists and is a real directory (not a symlink)."""
+    mode = _lstat_mode(path)
+    return mode is not None and stat.S_ISDIR(mode)
+
+
+def _containment_error(path: Path, root: Path) -> str:
+    """Return '' when path is a non-symlink entry strictly inside root/{builds,wip-run}
+    with no symlink component from root down to path; otherwise return a refusal reason."""
+    try:
+        real_root = Path(os.path.realpath(root))
+    except OSError as error:
+        return f'cannot resolve cache root: {error}'
+    path = Path(path)
+    rel = None
+    for base in (Path(root), real_root):
+        try:
+            rel = path.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        return f'path escapes cache root: {path}'
+    parts = rel.parts
+    if len(parts) < 2 or any(part in ('', '.', '..') for part in parts):
+        return f'invalid candidate path under cache root: {path}'
+    top = parts[0]
+    if top not in PIN_TOP_DIRS:
+        return f'path is outside builds/ and wip-run/: {path}'
+    if top == 'builds' and parts[1] in PROTECTED_BUILDS:
+        return f'protected builds entry: {path}'
+    cur = real_root
+    for index, part in enumerate(parts):
+        cur = cur / part
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            return f'path disappeared: {cur}'
+        except OSError as error:
+            return f'cannot lstat {cur}: {error}'
+        is_leaf = index == len(parts) - 1
+        if stat.S_ISLNK(info.st_mode):
+            return f'refusing symlink {"target" if is_leaf else "traversal"} at {cur}'
+        if not is_leaf and not stat.S_ISDIR(info.st_mode):
+            return f'non-directory ancestor {cur}'
+    expected = real_root.joinpath(*parts)
+    real_top = real_root / top
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError as error:
+        return f'cannot resolve {path}: {error}'
+    if resolved != expected or not inside(resolved, real_top) or resolved == real_top:
+        return f'path resolves outside {top}/: {path} -> {resolved}'
+    return ''
+
+
+def _no_symlink_dir_under(path: Path, base: Path, real_base: Path) -> bool:
+    """True when path is a real directory strictly inside base with no symlink components."""
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return False
+    parts = rel.parts
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        return False
+    cur = real_base
+    for part in parts:
+        cur = cur / part
+        mode = _lstat_mode(cur)
+        if mode is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            return False
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError:
+        return False
+    expected = real_base.joinpath(*parts)
+    return resolved == expected and inside(resolved, real_base) and resolved != real_base
+
+
 def candidates(root):
+    root = Path(root)
+    real_root = Path(os.path.realpath(root))
     builds = root / 'builds'
     found = []
-    if builds.is_dir():
+    builds_mode = _lstat_mode(builds)
+    if builds_mode is not None and stat.S_ISLNK(builds_mode):
+        log(f'skipping symlink directory: {builds}')
+    elif (builds_mode is not None and stat.S_ISDIR(builds_mode)
+          and Path(os.path.realpath(builds)) == real_root / 'builds'):
         for entry in sorted(builds.iterdir()):
             if entry.name in PROTECTED_BUILDS:
                 continue
+            entry_mode = _lstat_mode(entry)
+            if entry_mode is None:
+                continue
+            if stat.S_ISLNK(entry_mode):
+                log(f'skipping symlink entry: {entry}')
+                continue
+            if _containment_error(entry, root):
+                continue
             found.append(Candidate(entry, 'build'))
+            if not stat.S_ISDIR(entry_mode):
+                continue
             for side in ('head', 'base'):
+                side_dir = entry / side
+                side_mode = _lstat_mode(side_dir)
+                if side_mode is None:
+                    continue
+                if stat.S_ISLNK(side_mode):
+                    log(f'skipping symlink directory: {side_dir}')
+                    continue
+                if not stat.S_ISDIR(side_mode):
+                    continue
                 for name in CPU_GATE_SCRATCH:
-                    path = entry / side / name
-                    if path.is_dir() and not path.is_symlink():
+                    path = side_dir / name
+                    path_mode = _lstat_mode(path)
+                    if path_mode is None:
+                        continue
+                    if stat.S_ISLNK(path_mode):
+                        log(f'skipping symlink directory: {path}')
+                        continue
+                    if stat.S_ISDIR(path_mode) and not _containment_error(path, root):
                         found.append(Candidate(path, 'cpu-gate'))
     wip_run = root / 'wip-run'
-    if wip_run.is_dir():
-        found.extend(Candidate(path, 'wip-run') for path in layouts(wip_run))
+    wip_mode = _lstat_mode(wip_run)
+    if wip_mode is not None and stat.S_ISLNK(wip_mode):
+        log(f'skipping symlink directory: {wip_run}')
+    elif (wip_mode is not None and stat.S_ISDIR(wip_mode)
+          and Path(os.path.realpath(wip_run)) == real_root / 'wip-run'):
+        for path in layouts(wip_run):
+            if not _containment_error(path, root):
+                found.append(Candidate(path, 'wip-run'))
     return found
 
 
 def layouts(directory, depth=0):
     """Staged WIP layouts and *.tmp staging directories, at most four levels down."""
+    if not _is_real_dir(directory):
+        return
     try:
-        entries = sorted(p for p in directory.iterdir() if p.is_dir() and not p.is_symlink())
+        entries = sorted(directory.iterdir())
     except OSError:
         return
     for entry in entries:
-        if entry.name.endswith('.tmp') or any((entry / child).is_dir() for child in LAYOUT_CHILDREN):
+        mode = _lstat_mode(entry)
+        if mode is None:
+            continue
+        if stat.S_ISLNK(mode):
+            log(f'skipping symlink entry: {entry}')
+            continue
+        if not stat.S_ISDIR(mode):
+            continue
+        if entry.name.endswith('.tmp') or any(_is_real_dir(entry / child) for child in LAYOUT_CHILDREN):
             yield entry
         elif depth < 3:
             yield from layouts(entry, depth + 1)
@@ -651,6 +790,11 @@ def plan(root, days, now, env):
     for candidate in candidates(root):
         if any(inside(candidate.path, c.path) for c in chosen):
             continue  # already going with its build directory
+        containment = _containment_error(candidate.path, root)
+        if containment:
+            candidate.reason = containment
+            kept.append(candidate)
+            continue
         scan(candidate, cutoff)
         if not candidate.reason and candidate.newest >= cutoff:
             continue  # recently used: not a candidate
@@ -761,21 +905,31 @@ def held_lock_inodes():
     return inodes
 
 
-def remove(path):
-    """Delete path; our own read-only directories (Go module caches, tests) get u+rwx first."""
-    if path.is_symlink() or not path.is_dir():
+def remove(path, *, root=None):
+    """Delete path; our own read-only directories (Go module caches, tests) get u+rwx first.
+
+    When root is provided, refuses any symlink target, symlink ancestor, or path resolving
+    outside root/{builds,wip-run}.
+    """
+    path = Path(path)
+    if root is not None:
+        reason = _containment_error(path, root)
+        if reason:
+            raise PermissionError(reason)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         path.unlink()
         return
     me = os.getuid()
-    info = os.lstat(path)
-    if info.st_uid == me:
+    if info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
         os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
-    for current, dirs, _ in os.walk(path):
+    for current, dirs, _ in os.walk(path, followlinks=False):
         for name in dirs:
             child = os.path.join(current, name)
-            info = os.lstat(child)
-            if stat.S_ISDIR(info.st_mode) and info.st_uid == me and stat.S_IMODE(info.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
-                os.chmod(child, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+            child_info = os.lstat(child)
+            if (stat.S_ISDIR(child_info.st_mode) and child_info.st_uid == me
+                    and stat.S_IMODE(child_info.st_mode) & stat.S_IRWXU != stat.S_IRWXU):
+                os.chmod(child, stat.S_IMODE(child_info.st_mode) | stat.S_IRWXU)
     shutil.rmtree(path)
 
 
@@ -783,10 +937,16 @@ def prune_empty(directory, cutoff, emptied=(), pins=()):
     """Remove empty directories under wip-run, never wip-run itself: idle ones anywhere, and the
     parents of what this run deleted (their mtime just changed). A fresh empty directory elsewhere
     may be a launcher's staging parent between its mkdir and its first file."""
+    directory = Path(directory)
+    if not _is_real_dir(directory):
+        return 0
+    real_dir = Path(os.path.realpath(directory))
     removed = 0
-    for current, dirs, files in os.walk(directory, topdown=False):
+    for current, dirs, files in os.walk(directory, topdown=False, followlinks=False):
         path = Path(current)
         if path == directory or files:
+            continue
+        if not _no_symlink_dir_under(path, directory, real_dir):
             continue
         if pins and any(pin_matches(path, pin) for pin in pins):
             continue
@@ -931,11 +1091,17 @@ def collect(root, args, *, now_utc=None):
                 kept_lines=kept_lines, now_utc=reread_dt,
             )
         fresh = Candidate(candidate.path, candidate.kind)
-        scan(fresh, cutoff)
-        reason = 'docker query failed' if env is None else fresh.reason or (
-            'used again' if fresh.newest >= cutoff else protection(fresh, env))
+        containment = _containment_error(candidate.path, root)
+        if not containment:
+            scan(fresh, cutoff)
+        reason = containment or ('docker query failed' if env is None else fresh.reason or (
+            'used again' if fresh.newest >= cutoff else protection(fresh, env)))
         if reason:
             kept.append(Candidate(candidate.path, candidate.kind, reason=reason))
+            continue
+        containment = _containment_error(candidate.path, root)
+        if containment:
+            kept.append(Candidate(candidate.path, candidate.kind, reason=containment))
             continue
         try:
             remove(candidate.path)
@@ -948,7 +1114,9 @@ def collect(root, args, *, now_utc=None):
             log(f'could not delete {candidate.path}: {error}')
     for candidate in kept:
         print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
-    if not args.dry_run and (root / 'wip-run').is_dir():
+    wip_run = root / 'wip-run'
+    if (not args.dry_run and _is_real_dir(wip_run)
+            and Path(os.path.realpath(wip_run)) == Path(os.path.realpath(root)) / 'wip-run'):
         real.cache_clear()
         reread_dt = start_dt if now_utc is not None else utc_now()
         try:
