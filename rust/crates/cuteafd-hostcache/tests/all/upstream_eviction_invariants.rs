@@ -134,6 +134,7 @@ fn eviction_frees_only_the_evicted_share_of_a_shared_page() {
         store_resident(&mut cache, &third, 3);
 
         assert_eq!(cache.metrics().host_evictions, 2);
+        assert_eq!(cache.metrics().host_eviction_events, 1, "one make_room pass evicted both victims");
         assert_eq!(
             cache.metrics().host_evicted_bytes,
             2 * snap_bytes(),
@@ -163,6 +164,7 @@ fn eviction_frees_only_the_evicted_share_of_a_shared_page() {
         store_resident(&mut cache, &fourth, 4);
         assert_eq!(cache.metrics().pages_copied, 4, "page 7 shared, not recopied");
         assert_eq!(cache.metrics().host_evictions, 2, "the fourth store fits free slabs");
+        assert_eq!(cache.metrics().host_eviction_events, 1, "non-evicting store does not count an event");
         assert_eq!(
             cache.metrics().bytes_used,
             2 * layout.page as u64 + 2 * (layout.tail + layout.scores) as u64

@@ -389,7 +389,9 @@ impl Snapshots {
             .and_then(|(position, &old)| (position == meta.tokens.len()).then_some(old));
         if let Some(old) = replaced {
             if let Some(snapshot) = self.snapshots.remove(&old) {
-                self.ancestors.remove(&self.snapshots, &snapshot);
+                if self.order == EvictionOrder::LeastRecent {
+                    self.ancestors.remove(&self.snapshots, &snapshot);
+                }
                 self.release_snapshot(snapshot);
             }
         }
@@ -409,7 +411,9 @@ impl Snapshots {
                 pins: 0,
             },
         );
-        self.ancestors.insert(&self.snapshots, key);
+        if self.order == EvictionOrder::LeastRecent {
+            self.ancestors.insert(&self.snapshots, key);
+        }
         key
     }
 
@@ -497,6 +501,7 @@ impl Snapshots {
     /// index, so the cost is one chain over the incoming tokens plus a sort of `(bool, u64)`
     /// keys, independent of how long the shared prefixes are.
     fn least_recent_candidates(&self, incoming: Option<&SnapshotMeta>) -> Vec<Key> {
+        debug_assert_eq!(self.order, EvictionOrder::LeastRecent);
         let incoming: HashSet<Key> = incoming.map(|meta| {
             let chain = chunk_chain(&meta.tokens);
             self.ancestors.strict_prefixes(&self.snapshots, &meta.tokens, &chain).into_iter().collect()
@@ -571,7 +576,6 @@ impl Snapshots {
             let (_kind, key) = next?;
             let before = self.pool.bytes_used();
             if let Some(snapshot) = self.snapshots.remove(&key) {
-                self.ancestors.remove(&self.snapshots, &snapshot);
                 self.release_snapshot(snapshot);
                 return Some((key, before - self.pool.bytes_used()));
             }
@@ -603,7 +607,9 @@ impl Snapshots {
         self.retention
             .bank_mut(snapshot.meta.kind)
             .remove_exact(&snapshot.meta.tokens);
-        self.ancestors.remove(&self.snapshots, &snapshot);
+        if self.order == EvictionOrder::LeastRecent {
+            self.ancestors.remove(&self.snapshots, &snapshot);
+        }
         self.release_snapshot(snapshot);
         true
     }
@@ -1612,6 +1618,7 @@ mod tests {
         let key = store.commit_store(plan, 0);
         store.unpin(key);
     }
+
     /// Deterministic xorshift64*: the property suite's only source of randomness.
     struct Rng(u64);
     impl Rng {
@@ -1631,6 +1638,7 @@ mod tests {
     /// sharing a system prompt, a full pool. The slice sort paid 1.21-1.39 s per store there.
     /// Bar: 5 ms = 5 % of that run's decode round (101 ms = 57.39 s / 566 rounds).
     #[test]
+    #[ignore = "CPU benchmark (~1.9 GiB fixture, 5 ms bar): run explicitly in release mode with --nocapture"]
     fn make_room_cost_is_independent_of_shared_prefix_length() {
         const SNAPSHOTS: usize = 3184;
         const LINEAGES: usize = 80;
@@ -1734,6 +1742,10 @@ mod tests {
             let check = |store: &Snapshots, rng: &mut Rng, history: &[Vec<u32>]| {
                 assert_eq!(store.chained_snapshots(), store.len(),
                     "every resident snapshot carries a chunk-hash chain");
+                assert_eq!(store.ancestors.chains.len(), store.len(),
+                    "no orphan chains in ancestor index");
+                assert_eq!(store.ancestors.extenders.len(), store.len(),
+                    "no orphan extenders in ancestor index");
                 assert_eq!(store.least_recent_candidates(None),
                     store.least_recent_candidates_by_slices(None), "victim order, no incoming");
                 let incoming = meta(SnapshotKind::Turn, &derive(rng, history), false);
@@ -1786,6 +1798,104 @@ mod tests {
                 assert_eq!(store.evict_one().map(|(key, _)| key), Some(expected), "drain victim");
             }
             assert!(store.is_empty());
+            assert!(store.ancestors.chains.is_empty(), "chains empty after drain");
+            assert!(store.ancestors.ends.is_empty(), "ends empty after drain");
+            assert!(store.ancestors.through.is_empty(), "through empty after drain");
+            assert!(store.ancestors.extenders.is_empty(), "extenders empty after drain");
         }
+    }
+
+    /// Compact deterministic counterpart to `make_room_cost_is_independent_of_shared_prefix_length`:
+    /// verifies multi-lineage leaf selection against the slice-sort oracle and asserts that
+    /// `strict_prefixes` only probes `ends` buckets along the incoming lineage's hash chain.
+    #[test]
+    fn make_room_shared_lineages_evicts_leaf_with_bounded_bucket_probes() {
+        const LINEAGES: usize = 8;
+        const DEPTH: usize = 8;
+        const SNAPSHOTS: usize = LINEAGES * DEPTH;
+        const SYSTEM: usize = 2048;
+        const BASE_LEN: usize = 2 * HASH_STRIDE + 128;
+        const STEP: usize = 300;
+        let layout = Layout::family(64, 64, 0);
+        let mut store = super::testing::snapshots_with_layout(SNAPSHOTS as u64 * 64, layout);
+        let no_pages = pages(&[]);
+        let longest = BASE_LEN + DEPTH * STEP;
+        let lineage = |l: usize| -> Vec<u32> {
+            (0..longest as u32).map(|i| if (i as usize) < SYSTEM { i }
+                else { 1_000_000 + (l as u32) * 7919 + i }).collect()
+        };
+        let mut last_of = Vec::new();
+        let mut stored = 0u64;
+        for l in 0..LINEAGES {
+            let base = lineage(l);
+            let mut last = None;
+            for j in 0..DEPTH {
+                let len = BASE_LEN + j * STEP;
+                let kind = if j % 2 == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
+                let plan = store.plan_store(meta(kind, &base[..len], false), &no_pages)
+                    .expect("pool holds fixture");
+                last = Some(store.commit_store(plan, stored));
+                stored += 1;
+            }
+            last_of.push(last.expect("non-empty lineage"));
+        }
+        assert_eq!(store.len(), SNAPSHOTS);
+        assert!(!store.pool.can_take([0, 1, 0, 0, 0]), "pool is full");
+        let incoming = meta(SnapshotKind::Turn, &lineage(0), false);
+        let chain = chunk_chain(&incoming.tokens);
+        // Only lineage 0's `DEPTH` snapshots sit in `ends` buckets along `incoming`'s chain;
+        // none of the other 7 lineages' snapshots are probed during `make_room`.
+        let probed: usize = chain.iter().enumerate()
+            .filter_map(|(k, &hash)| store.ancestors.ends.get(&(k, hash)))
+            .map(Vec::len)
+            .sum();
+        assert_eq!(probed, DEPTH, "only the extending lineage's buckets are probed");
+        let expected = store.least_recent_candidates_by_slices(Some(&incoming));
+        assert_eq!(store.least_recent_candidates(Some(&incoming)), expected);
+        let (victims, _) = store.make_room(&incoming, &no_pages, [0; 5]);
+        assert_eq!(victims, vec![last_of[1]], "lineage 0 leaf became ancestor; lineage 1 leaf evicted");
+    }
+
+    /// Boundary cases for `AncestorIndex`: empty store, single entry, all-pinned, empty token
+    /// slice across `HASH_STRIDE`, and confirming `EvictionOrder::Banks` never populates it.
+    #[test]
+    fn ancestor_index_edge_cases_and_cleanup() {
+        let no_pages = pages(&[]);
+        // Empty store, single entry, all-pinned, and empty-token prefix across stride boundary.
+        let mut store = snapshots(1 << 30);
+        let ext_incoming = meta(SnapshotKind::Turn, &[1, 2, 3], false);
+        assert!(store.least_recent_candidates(None).is_empty());
+        assert!(store.least_recent_candidates(Some(&ext_incoming)).is_empty());
+        assert!(store.evict_one().is_none());
+
+        let p0 = store.plan_store(meta(SnapshotKind::Prompt, &[], false), &no_pages).unwrap();
+        let k_empty = store.commit_store(p0, 1);
+        assert_eq!(store.least_recent_candidates(None), vec![k_empty]);
+        assert_eq!(store.least_recent_candidates(Some(&ext_incoming)), vec![k_empty]);
+        store.pin(k_empty);
+        assert!(store.least_recent_candidates(None).is_empty());
+        assert!(store.evict_one().is_none());
+        store.unpin(k_empty);
+
+        let stride_tokens: Vec<u32> = (0..HASH_STRIDE as u32 + 5).collect();
+        let p1 = store.plan_store(meta(SnapshotKind::Turn, &stride_tokens, false), &no_pages).unwrap();
+        let k_long = store.commit_store(p1, 2);
+        assert_eq!(store.least_recent_candidates(None), vec![k_long, k_empty]);
+        assert_eq!(store.evict_one().map(|(k, _)| k), Some(k_long));
+        assert_eq!(store.evict_one().map(|(k, _)| k), Some(k_empty));
+        assert!(store.ancestors.chains.is_empty() && store.ancestors.ends.is_empty()
+            && store.ancestors.through.is_empty() && store.ancestors.extenders.is_empty());
+
+        // Banks eviction order skips AncestorIndex entirely (while resident and after drain).
+        let mut banks = super::testing::snapshots_ordered(1 << 30, EvictionOrder::Banks);
+        let bp = banks.plan_store(meta(SnapshotKind::Prompt, &stride_tokens[..HASH_STRIDE], false), &no_pages).unwrap();
+        banks.commit_store(bp, 1);
+        let bt = banks.plan_store(meta(SnapshotKind::Turn, &stride_tokens, false), &no_pages).unwrap();
+        banks.commit_store(bt, 2);
+        assert!(banks.ancestors.chains.is_empty() && banks.ancestors.ends.is_empty()
+            && banks.ancestors.through.is_empty() && banks.ancestors.extenders.is_empty(),
+            "Banks mode must not populate AncestorIndex");
+        while banks.evict_one().is_some() {}
+        assert!(banks.is_empty());
     }
 }
