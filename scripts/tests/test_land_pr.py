@@ -1065,6 +1065,34 @@ def test_short_writes_still_print_every_whole_line(monkeypatch):
     assert output == ''.join(line + '\n' for line in lines).encode(), 'THE RECORD LINE WAS CUT SHORT'
 
 
+def test_failed_flush_skips_the_record_lines_even_if_the_output_is_ready_again(monkeypatch):
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    size = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+    os.write(writer, b'x' * size)
+    normal = open(writer, 'w', encoding='ascii')
+    normal.write('landed branch x\n')
+    failed = []
+
+    class Stdout:
+        def flush(self):
+            try:
+                normal.flush()
+            except BlockingIOError as error:  # a real failure, which leaves the text in the buffer
+                failed.append(error)
+                assert os.read(reader, size) == b'x' * size  # now the output is ready again
+                raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(land.sys, 'stdout', Stdout())
+        land.print_notes([(PipeStream(writer), 'landing-record-file: /tmp/land-pr-record-x.json')])
+    normal.close()  # as Python does when it exits
+    output = os.read(reader, 65536)
+    os.close(reader)
+    assert len(failed) == 1
+    assert output == b'landed branch x\n', 'A RECORD LINE WAS PRINTED AFTER A FAILED FLUSH'
+
+
 def test_waiting_for_output_stops_in_time_without_using_the_cpu(monkeypatch):
     assert land.NOTES_TIMEOUT == 5
     monkeypatch.setattr(land, 'NOTES_TIMEOUT', 1)
