@@ -31,11 +31,11 @@ release_reject_unused_keys() {
 # families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring), and the
 # Kimi / Hy4 integer records (MLA, Kimi's MLA DFlash2 ring, Hy4-flash's SWA-512 ring),
 # are accepted here; run-family.sh then checks them with the plan's Rust resolver before
-# stopping any service. GLM Flash, Kimi, Hy4, and Hy4-flash serve their qualified records (the
-# check still refuses Flash EXLR8, untested Kimi / Hy4 / Hy4-flash integer-KV regimes, and an
-# image without the record's programs); GLM 5.3 / ML4 are refused until the build serves their
-# lane (cuteafd_core::K2_MLA_KV_SERVING, GLM_FLASH_K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING,
-# HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING).
+# stopping any service. GLM 5.3 / ML4, GLM Flash, Kimi, Hy4, and Hy4-flash serve their records
+# (the check still refuses EXLR8, GLM 5.3's FP8 attention weights, untested Kimi / Hy4 /
+# Hy4-flash integer-KV regimes, and an image without the record's programs). Each has its own
+# switch (cuteafd_core::K2_MLA_KV_SERVING for GLM 5.3 / ML4, GLM_FLASH_K2_MLA_KV_SERVING,
+# KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in

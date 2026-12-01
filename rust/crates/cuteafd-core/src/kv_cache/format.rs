@@ -404,14 +404,14 @@ pub const MLA_FP8_SCALE_GROUP: usize = 128;
 /// Whether this build serves GLM 5.3's and Mistral Large 4's other target records (BF16 and the
 /// v1 `i8`/`i4` records, #2942 K2/K4) and ML4's `mtp_dspark` BF16 and `i8` rings: the one switch
 /// [`MlaKvLayout::glm`] and [`MlaKvLayout::ml4_draft`] read (GLM Flash has
-/// [`GLM_FLASH_K2_MLA_KV_SERVING`]). While it is off, they refuse every record but FP8 in the
-/// plan, the launcher, serve and golden. The plan, its charges, the loaded programs, the caches,
+/// [`GLM_FLASH_K2_MLA_KV_SERVING`]). The plan, its charges, the loaded programs, the caches,
 /// prefix pages, prefill and the launcher all follow the launch's records, target and drafter
-/// separately. Turn it on only after GPU runs show that each path is correct: the records' own
-/// programs run, the KV really is those records, and the output is finite. These records are
-/// user options: fidelity and speed are measured and reported, and never decide whether a
-/// record is allowed. FP8 serves either way.
-pub const K2_MLA_KV_SERVING: bool = false;
+/// separately. GLM 5.3 checkpoints with FP8 attention weights, and EXLR8, still take only FP8
+/// target records. These records are user options: fidelity and speed are measured and
+/// reported, and never decide whether a record is allowed. The code must still be shown to be
+/// correct: a launch loads the chosen records' own programs, its KV really is those records,
+/// and its output is finite. FP8 is the default, and serves either way.
+pub const K2_MLA_KV_SERVING: bool = true;
 
 /// Whether this build serves GLM 5.3 Flash's BF16, `i8` and `i4` records: the switch
 /// [`MlaKvLayout::glm_flash`] reads, and the only one for Flash (GLM 5.3 and ML4 have
@@ -560,8 +560,8 @@ impl MlaKvLayout {
     pub fn parse_float(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.float() }
 
     /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4; GLM 5.3 Flash has
-    /// [`Self::glm_flash`]) or the ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record wait until this
-    /// build serves them ([`K2_MLA_KV_SERVING`]: the K2 kernels plus the integrated serve path).
+    /// [`Self::glm_flash`]; ML4's drafter has [`Self::ml4_draft`]). FP8 always serves. BF16 and
+    /// the integer records serve with [`K2_MLA_KV_SERVING`].
     pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
         self.glm_with(family, K2_MLA_KV_SERVING)
     }

@@ -2252,8 +2252,8 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
   esac
 fi
 # GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM Flash serves fp8
-# (default), bf16, i8 and i4 (MlaKvLayout::glm_flash). GLM 5.3 / ML4 serve fp8; BF16 and the K1
-# integer records are refused until this build serves them (MlaKvLayout::glm_with). Serve takes
+# (default), bf16, i8 and i4 (MlaKvLayout::glm_flash). GLM 5.3 / ML4 serve fp8 (default), bf16,
+# i8, i8:i8, i4 and i4:i8 (MlaKvLayout::glm). Serve takes
 # the record the deployment plan names (below). ML4's mtp_dspark ring (an MLA drafter,
 # DRAFT_KV_CACHE, MlaKvLayout::ml4_draft) has its own record. It reaches the plan through its
 # config channel (below), and must match the plan's too.

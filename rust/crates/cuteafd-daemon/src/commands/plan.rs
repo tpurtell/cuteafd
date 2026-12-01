@@ -2894,22 +2894,24 @@ mod tests {
         let mut flag = args(std::path::Path::new("/model"), 6, false);
         flag.mla_kv_cache = Some("fp8".parse().unwrap());
         assert!(resolve_family_config(&mut flag, "qwen4", &Default::default()).is_err());
-        // GLM 5.3 / ML4 BF16 and K1 integer records wait for the K2 kernels (one switch,
-        // cuteafd_core::K2_MLA_KV_SERVING). GLM Flash has its own switch, which is on: it serves
-        // BF16, i8 and i4, and its NoPE records have no RoPE storage to name.
+        // This build serves every GLM 5.3 / ML4 record, and FP8 stays the default. GLM Flash has
+        // its own switch, also on: it serves BF16, i8 and i4, and its NoPE records have no RoPE
+        // storage to name.
+        for family in ["glm5", "mistral_large4"] {
+            let default = resolved_kv(family, &[]).unwrap();
+            assert_eq!((default.mla, default.ml4_draft), (Mla::Fp8, Mla::Fp8), "{family}");
+            for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:bf16", Mla::I8), ("i8:i8", Mla::I8RopeI8),
+                ("i4", Mla::I4), ("i4:bf16", Mla::I4), ("i4:i8", Mla::I4RopeI8)] {
+                assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", value)]).unwrap().mla, layout, "{family} {value}");
+            }
+        }
+        for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8)] {
+            assert_eq!(resolved_kv("mistral_large4", &[("DRAFT_KV_CACHE", value)]).unwrap().ml4_draft, layout, "{value}");
+        }
         let k2 = |family: &str, config: &[(&str, &str)]| {
             let error = refused(family, config);
             assert!(error.contains("needs the K2 kernels") && error.contains(family), "{family} {config:?}: {error}");
         };
-        if !cuteafd_core::K2_MLA_KV_SERVING {
-            for family in ["glm5", "mistral_large4"] {
-                for value in ["bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] { k2(family, &[("MLA_KV_CACHE", value)]); }
-            }
-            for value in ["bf16", "i8"] {
-                let error = refused("mistral_large4", &[("DRAFT_KV_CACHE", value)]);
-                assert!(error.contains(&format!("drafter {value} KV isn't available yet")) && error.contains("mistral_large4"), "{error}");
-            }
-        }
         assert_eq!(resolved_kv("glm5_flash", &[]).unwrap().mla, Mla::Fp8);
         for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:bf16", Mla::I8), ("i4", Mla::I4), ("i4:bf16", Mla::I4)] {
             assert_eq!(resolved_kv("glm5_flash", &[("MLA_KV_CACHE", value)]).unwrap().mla, layout, "{value}");
@@ -3117,22 +3119,57 @@ mod tests {
         }
     }
 
+    /// run-family.sh checks a non-default GLM 5.3 / ML4 record with this exact call (settings
+    /// only, --speculator off, the record in --config) before --restart stops anything. Served
+    /// records pass only with their programs, and GLM 5.3's FP8 attention weights take only FP8.
+    /// The program names and geometry are constructed.
     #[test]
-    fn settings_only_plan_refuses_unserved_glm_records_for_the_launcher_check() {
-        // run-family.sh checks a non-default GLM-family record with this exact call (settings
-        // only, --speculator off, the record in --config) before --restart stops anything.
+    fn settings_only_plan_checks_glm_and_ml4_records_for_the_launcher() {
+        use cuteafd_loader::plan::testing;
         let dir = tempfile::tempdir().unwrap();
-        for (config, launch, refused) in [
-            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i8\n", true),
-            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=i4:i8\n", true),
-            (cuteafd_loader::plan::testing::glm5_config(), "MLA_KV_CACHE=fp8\n", false),
-            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=fp8\n", true),
-            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=bf16\n", true),
-            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", true),
-            (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n", false),
-        ] {
-            settings_only_kv_check(dir.path(), config, launch, refused && !cuteafd_core::K2_MLA_KV_SERVING);
+        let empty = dir.path().join("EMPTY.json");
+        std::fs::write(&empty, r#"{"programs": []}"#).unwrap();
+        let programs = dir.path().join("PROGRAMS.json");
+        let mut exports = Vec::new();
+        for (name, tag, bytes) in [("glm_sparse_mla_decode_m64", "fp8", 656), ("glm_sparse_mla_decode_kvi8_m64", "i8", 672),
+            ("ml4_rank_pack_m64", "fp8", 656), ("ml4_rank_pack_kvi8_i8_m64", "i8_i8", 608),
+            ("ml4_rank_pack_nope_m64", "fp8", 528), ("ml4_rank_pack_nope_kvi8_m64", "i8", 544)] {
+            exports.push(serde_json::json!({"name": name, "geometry": {"kv_cache": tag, "record_bytes": bytes}}));
         }
+        for prefix in ["ml4_draft", "ml4_draft2"] {
+            for stage in ["producer", "attention"] {
+                exports.push(serde_json::json!({"name": format!("{prefix}_{stage}_kvi8_m64"), "geometry": {}}));
+            }
+        }
+        std::fs::write(&programs, serde_json::json!({"programs": exports}).to_string()).unwrap();
+        let bf16 = dir.path().join("models--test--GLM-BF16/snapshots/test");
+        testing::write_snapshot(&bf16, &testing::glm5_config(), &testing::glm5_bf16_attention_tensors(), None);
+        let fp8 = dir.path().join("models--zai-org--GLM-5.3/snapshots/test");
+        testing::write_snapshot(&fp8, &testing::glm5_config(),
+            &testing::glm5_tensors(|n, r, k| testing::fp8(n, r, k, None)), None);
+        let ml4 = dir.path().join("ml4");
+        std::fs::create_dir(&ml4).unwrap();
+        std::fs::write(ml4.join("config.json"), testing::mistral_large4_config().to_string()).unwrap();
+        let check = |snapshot: &std::path::Path, launch: &str, manifest: &std::path::Path| {
+            let config = dir.path().join("kv-check.config");
+            std::fs::write(&config, launch).unwrap();
+            let mut request = args(snapshot, 0, false);
+            (request.config, request.workspace_manifest) = (Some(config), Some(manifest.into()));
+            (request.layout, request.resolve_settings_only, request.speculator) = (false, true, "off".into());
+            run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        for (snapshot, launch) in [(&bf16, "MLA_KV_CACHE=i8\n"), (&ml4, "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=fp8\n"),
+            (&ml4, "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n"), (&ml4, "MLA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=i8\n")] {
+            assert_eq!(check(snapshot, launch, &programs), Ok(()), "{launch:?}");
+            assert!(check(snapshot, launch, &empty).is_err(), "{launch:?}");
+        }
+        // FP8 needs no programs or weights.
+        for (snapshot, launch) in [(&bf16, "MLA_KV_CACHE=fp8\n"), (&fp8, "MLA_KV_CACHE=fp8\n"),
+            (&ml4, "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n")] {
+            assert_eq!(check(snapshot, launch, &dir.path().join("absent")), Ok(()), "{launch:?}");
+        }
+        let error = check(&fp8, "MLA_KV_CACHE=i8\n", &programs).unwrap_err();
+        assert!(error.contains("GLM 5.3 checkpoint zai-org/GLM-5.3 has FP8 attention weights, and i8 KV isn't available"), "{error}");
     }
 
     /// A record other than FP8 is refused before the launcher stops anything if the checkpoint is
@@ -3845,7 +3882,7 @@ mod tests {
     }
 
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
-    /// record in --config. ML4's drafter has its own refusal (`MlaKvLayout::ml4_draft`).
+    /// record in --config.
     fn settings_only_kv_check(dir: &std::path::Path, config: serde_json::Value, launch: &str, refused: bool) {
         std::fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         let path = dir.join("kv-check.config");
@@ -3858,9 +3895,7 @@ mod tests {
         let result = run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"));
         if refused {
             let error = result.unwrap_err();
-            let drafter = config["model_type"] == "mistral_large4" && launch.starts_with("MLA_KV_CACHE=fp8\n");
-            let expected = if drafter { "isn't available yet" } else { "needs the K2 kernels" };
-            assert!(error.contains(expected), "{launch:?}: {error}");
+            assert!(error.contains("needs the K2 kernels"), "{launch:?}: {error}");
         } else {
             result.unwrap_or_else(|error| panic!("{launch:?}: {error}"));
         }
@@ -4523,18 +4558,12 @@ mod tests {
                 options(&args).unwrap();
             }
         }
-        // Families whose records are fixed accept only their own format when named. GLM Flash's aren't.
+        // Each of these accepts FP8 when named.
         for (family, flag) in [("glm5", "--mla-kv-cache"), ("glm5_flash", "--mla-kv-cache"),
             ("mistral_large4", "--mla-kv-cache"), ("minimax_m3", "--gqa-kv-cache")] {
             assert!(resolve_family_config(&mut plan(&[flag, "fp8"]), family, &Default::default()).is_ok(), "{family}");
-            // GLM 5.3 / ML4 BF16 records are refused until this build serves the K2 records.
-            // GLM Flash serves them: only fp8 is its default.
-            let fixed = match family {
-                "minimax_m3" => false,
-                "glm5_flash" => !cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING,
-                _ => !cuteafd_core::K2_MLA_KV_SERVING,
-            };
-            assert_eq!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_err(), fixed, "{family}");
+            // They also serve BF16 when named.
+            assert!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_ok(), "{family}");
         }
     }
 
