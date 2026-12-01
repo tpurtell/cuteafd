@@ -1265,8 +1265,9 @@ release_hf_home() {
 
 # The Python for Hub lookups when python3 lacks huggingface_hub. CUTEAFD_TEST_PYTHON or
 # CUTEAFD_GATE_VENV is used if set, and one that cannot be run is an error, never
-# replaced. Otherwise it is the gate venv, else python3 itself. Never a checkout's .venv.
-# Callers must stop if this fails: with CUTEAFD_TEST_PYTHON empty, the helper can pick one.
+# replaced. Otherwise it is the gate venv, else python3 itself, so the result does not
+# depend on the checkout. Callers must stop if this fails: with CUTEAFD_TEST_PYTHON
+# empty, the helper chooses by checkout layout instead.
 release_hub_python() {
   local python setting=""
   if [[ -n "${CUTEAFD_TEST_PYTHON:-}" ]]; then
@@ -1302,8 +1303,7 @@ TXT
 # An explicit revision or local refs/main needs only the standard library. Asking the
 # Hub for main needs huggingface_hub: the helper uses python3's own, else
 # release_hub_python. That is always an existing file, and the helper tries
-# CUTEAFD_TEST_PYTHON first, so it never reaches its checkout and main-checkout .venv
-# candidates (maxq's main .venv is the quant venv).
+# CUTEAFD_TEST_PYTHON first, so a clone and a linked worktree get the same result.
 release_resolve_model_revision() {
   local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error reason status=0 hub_python
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
