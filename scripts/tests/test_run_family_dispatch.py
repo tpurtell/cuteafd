@@ -1863,6 +1863,9 @@ if "--resolve-settings-only" in args:
         kv_named = {k: v for k, v in named.items() if k.endswith("_KV_CACHE")}
         refused = [f"{k}={v}" for k, v in kv_named.items() if v not in served]
         if refused and not os.environ.get("STUB_K2_KERNELS"):
+            if family == "mistral_large4" and named.get("MLA_KV_CACHE") == "fp8":  # MlaKvLayout::ml4_draft
+                print(f"Error: {family} {' '.join(refused)}: KV isn't available yet", file=sys.stderr)
+                sys.exit(2)
             print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
             sys.exit(2)
         if family == "kimi_k3":
@@ -4643,7 +4646,8 @@ def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, r
 
 @pytest.mark.parametrize("family, keys", [
     ("glm5", "MLA_KV_CACHE=i8\n"), ("glm5", "MLA_KV_CACHE=bf16\n"), ("glm5", "MLA_KV_CACHE=i4:i8\n"),
-    ("mistral_large4", "DRAFT_KV_CACHE=i8\n"), ("mistral_large4", "MLA_KV_CACHE=i8:i8\n")])
+    ("mistral_large4", "DRAFT_KV_CACHE=bf16\n"), ("mistral_large4", "DRAFT_KV_CACHE=i8\n"),
+    ("mistral_large4", "MLA_KV_CACHE=i8:i8\n")])
 def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
     """A GLM-family record this build cannot serve is refused by the Rust resolver (the
     settings-only plan) before --restart tears down the running coordinator or workers."""
@@ -4654,13 +4658,35 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
     keys = ("SPECULATOR=off\nAUDIO=off\nVISION=off\n" if family == "mistral_large4" else "") + keys
     result = _family_launch_result(tmp_path, config, "test/model", keys, restart=True)
     assert result.returncode == 2, result.stderr
-    assert "needs the K2 kernels" in result.stderr and "nothing was stopped" in result.stderr
+    message = "isn't available yet" if "DRAFT_KV_CACHE" in keys else "needs the K2 kernels"
+    assert message in result.stderr and "nothing was stopped" in result.stderr
     lines = result.stderr.splitlines()
     assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line for line in lines)
     for line in lines:
         assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
+
+
+@pytest.mark.parametrize("value, served", [("fp8", False), ("fp8", True), ("bf16", True), ("i8", True)])
+def test_ml4_drafter_record_reaches_the_plan_and_serve(tmp_path, value, served):
+    """FP8 launches whatever the switch says, and needs no early check. BF16 and i8 launch once
+    the build serves them (stubbed here); test_refused_glm_record_stops_nothing_under_restart
+    covers the switch off. The target stays FP8."""
+    config = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
+              "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
+    result = _family_launch_result(tmp_path, config, "test/model",
+                                   f"SPECULATOR=off\nAUDIO=off\nVISION=off\nDRAFT_KV_CACHE={value}\n",
+                                   extra_env={"STUB_K2_KERNELS": "1"} if served else {})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    assert sum("/run/cuteafd-kv-check.config" in line for line in lines) == (0 if value == "fp8" else 1)
+    plan = shlex.split(next(line for line in lines
+                            if "cuteafd plan " in line and "--resolve-settings-only" not in line))
+    assert plan[plan.index("--mla-kv-cache") + 1] == "fp8" and "--draft-kv-cache" not in plan
+    serve = next(line for line in lines if "cuteafd serve-" in line)
+    assert serve.count("--draft-kv-cache") == 1 and f"--draft-kv-cache {value}" in serve, serve
+    assert "--mla-kv-cache" not in serve
 
 
 @pytest.mark.parametrize("family,keys,expected_flags", [

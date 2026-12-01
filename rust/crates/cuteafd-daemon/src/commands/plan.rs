@@ -797,14 +797,14 @@ fn fixed_kv<T: PartialEq + std::fmt::Display>(family: &str, key: &str, named: Op
     }
 }
 
-/// The per-lane K2 integer-record serving switches the KV resolver reads (the GLM families
-/// read `cuteafd_core::K2_MLA_KV_SERVING` through `MlaKvLayout::glm`, and GLM Flash its own
-/// `GLM_FLASH_K2_MLA_KV_SERVING` through `MlaKvLayout::glm_flash`); tests pass either side.
+/// The per-lane K2 serving switches the KV resolver reads (`glm`: GLM 5.3 and ML4, its drafter
+/// included; GLM Flash reads its own `GLM_FLASH_K2_MLA_KV_SERVING` through
+/// `MlaKvLayout::glm_flash`); tests pass either side.
 #[derive(Debug, Clone, Copy)]
-struct K2Serving { kimi: bool, hy4: bool, hy4_flash: bool }
+struct K2Serving { glm: bool, kimi: bool, hy4: bool, hy4_flash: bool }
 
 impl K2Serving {
-    const BUILD: Self = Self { kimi: cuteafd_core::KIMI_K2_MLA_KV_SERVING, hy4: cuteafd_core::HY4_K2_MLA_KV_SERVING,
+    const BUILD: Self = Self { glm: cuteafd_core::K2_MLA_KV_SERVING, kimi: cuteafd_core::KIMI_K2_MLA_KV_SERVING, hy4: cuteafd_core::HY4_K2_MLA_KV_SERVING,
         hy4_flash: cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING };
 }
 
@@ -872,7 +872,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // GLM 5.3 and Mistral Large 4 latent records: FP8 (default), BF16 and the K1 integer
             // records (`i8`, `i8:i8`, `i4`, `i4:i8`; ML4 NoPE owners store the latent alone), the
             // non-FP8 records refused until this build serves the K2 records.
-            "glm5" | "mistral_large4" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?.glm(family)?,
+            "glm5" | "mistral_large4" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?.glm_with(family, serving.glm)?,
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
@@ -922,14 +922,13 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
     match family {
         // Mistral Large 4's bundled mtp_dspark is an MLA drafter: `DRAFT_KV_CACHE` names its
         // windowed rings' latent (`fp8` default, `bf16`, `i8`; a windowed ring has no `i4`), the
-        // non-FP8 records refused until this build serves the K2 records. It reaches the plan through the
+        // non-FP8 records refused until this build serves them (serve and golden use the same
+        // check, `MlaKvLayout::ml4_draft`). It reaches the plan through the
         // config channel or an explicit `--draft-kv-cache`.
         "mistral_large4" => {
             let precision = draft_choice.map(str::parse::<KvPrecision>).transpose()
                 .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
-            args.kv.ml4_draft = cuteafd_core::KvFormatSet { draft: precision, ..Default::default() }
-                .draft_mla(cuteafd_core::MlaKvLayout::Fp8, cuteafd_core::DraftRing::Windowed)
-                .and_then(|layout| layout.glm("mistral_large4 mtp_dspark"))
+            args.kv.ml4_draft = cuteafd_core::MlaKvLayout::ml4_draft_with(precision, serving.glm)
                 .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
         }
         // ERNIE's dSpark context rings (`v41_dspark_attention` reads FP8 only) are fixed FP8.
@@ -2682,8 +2681,8 @@ mod tests {
     #[test]
     fn kimi_and_hy4_integer_records_resolve_only_once_their_lane_serves_them() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, MlaKvLayout as Mla};
-        let on = K2Serving { kimi: true, hy4: true, hy4_flash: true };
-        let off = K2Serving { kimi: false, hy4: false, hy4_flash: false };
+        let on = K2Serving { glm: false, kimi: true, hy4: true, hy4_flash: true };
+        let off = K2Serving { glm: false, kimi: false, hy4: false, hy4_flash: false };
         let hy4_only = K2Serving { hy4: true, ..off };
         let error = |family: &str, config: &[(&str, &str)], serving| format!("{:#}",
             resolved_kv_with(family, config, serving).err().unwrap_or_else(|| panic!("{family} {config:?} must refuse")));
@@ -2803,6 +2802,40 @@ mod tests {
         assert_eq!(explicit.kv.qwen, ServingRow::Fp8);
     }
 
+    /// With the GLM switch on, the target and ML4's drafter resolve separately. With it off,
+    /// only FP8 does. GLM 5.3's DFlash2 formats don't follow the switch.
+    #[test]
+    fn glm_and_ml4_records_resolve_only_once_their_lane_serves_them() {
+        use cuteafd_core::{GqaPlaneKvLayout, MlaKvLayout as Mla};
+        let off = K2Serving { glm: false, ..K2Serving::BUILD };
+        let on = K2Serving { glm: true, ..K2Serving::BUILD };
+        for family in ["glm5", "mistral_large4"] {
+            for (value, record) in [("fp8", Mla::Fp8), ("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:i8", Mla::I8RopeI8),
+                ("i4", Mla::I4), ("i4:i8", Mla::I4RopeI8)] {
+                let config = [("MLA_KV_CACHE", value)];
+                let resolved = resolved_kv_with(family, &config, on).unwrap().kv;
+                assert_eq!((resolved.mla, resolved.ml4_draft), (record, Mla::Fp8), "{family} {value}");
+                assert_eq!(resolved_kv_with(family, &config, off).is_ok(), record == Mla::Fp8, "{family} {value}");
+            }
+        }
+        for (value, record) in [("fp8", Mla::Fp8), ("bf16", Mla::Bf16), ("i8", Mla::I8)] {
+            let config = [("DRAFT_KV_CACHE", value)];
+            let resolved = resolved_kv_with("mistral_large4", &config, on).unwrap().kv;
+            assert_eq!((resolved.mla, resolved.ml4_draft), (Mla::Fp8, record), "{value}");
+            match resolved_kv_with("mistral_large4", &config, off) {
+                Ok(resolved) => assert_eq!((record, resolved.kv.ml4_draft), (Mla::Fp8, Mla::Fp8)),
+                Err(error) => assert!(record != Mla::Fp8 && format!("{error:#}").contains("isn't available yet"), "{value}: {error:#}"),
+            }
+        }
+        for serving in [off, on] {
+            assert!(resolved_kv_with("mistral_large4", &[("DRAFT_KV_CACHE", "i4")], serving).is_err());
+            for (value, plane) in [("fp8", GqaPlaneKvLayout::Fp8), ("bf16", GqaPlaneKvLayout::Bf16)] {
+                assert_eq!(resolved_kv_with("glm5", &[("DRAFT_KV_CACHE", value)], serving).unwrap().draft_kv_cache, plane);
+            }
+            assert!(resolved_kv_with("glm5", &[("DRAFT_KV_CACHE", "i8")], serving).is_err());
+        }
+    }
+
     #[test]
     fn kv_cache_keys_refuse_wrong_kinds_fixed_formats_and_values_without_a_layout() {
         use cuteafd_core::MlaKvLayout as Mla;
@@ -2834,7 +2867,10 @@ mod tests {
             for family in ["glm5", "mistral_large4"] {
                 for value in ["bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] { k2(family, &[("MLA_KV_CACHE", value)]); }
             }
-            for value in ["bf16", "i8"] { k2("mistral_large4", &[("DRAFT_KV_CACHE", value)]); }
+            for value in ["bf16", "i8"] {
+                let error = refused("mistral_large4", &[("DRAFT_KV_CACHE", value)]);
+                assert!(error.contains(&format!("drafter {value} KV isn't available yet")) && error.contains("mistral_large4"), "{error}");
+            }
         }
         assert_eq!(resolved_kv("glm5_flash", &[]).unwrap().mla, Mla::Fp8);
         for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:bf16", Mla::I8), ("i4", Mla::I4), ("i4:bf16", Mla::I4)] {

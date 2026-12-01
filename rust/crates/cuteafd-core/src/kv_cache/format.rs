@@ -97,6 +97,9 @@ pub enum KvFormatError {
     #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2) and \
         {family}'s serving path for them, which this build does not serve; {family} stores {served} until then")]
     NeedsK2Kernels { family: String, choice: String, served: &'static str },
+    /// A format this build has the programs for but doesn't serve yet.
+    #[error("{family} {choice} KV isn't available yet: this build serves only {served}")]
+    NotAvailableYet { family: &'static str, choice: &'static str, served: &'static str },
     /// A record gated behind an unfinished K3/K4 serving phase (e.g. P3-D).
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 {phase}); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String, phase: &'static str },
@@ -578,6 +581,21 @@ impl MlaKvLayout {
             _ if k2_kernels => Ok(self),
             _ => Err(KvFormatError::NeedsK2Kernels { family: family.into(), choice: self.label().into(), served: "fp8" }),
         }
+    }
+
+    /// The record of ML4's `mtp_dspark` rings (`DRAFT_KV_CACHE`, default FP8). The plan (which
+    /// the launcher asks), serve and golden all use this check, so they can't disagree. The
+    /// rings are windowed, so there is no `i4`. FP8 always serves. BF16 and `i8` serve with
+    /// [`K2_MLA_KV_SERVING`], whatever the target's record is.
+    pub fn ml4_draft(named: Option<KvPrecision>) -> Result<Self, KvFormatError> {
+        Self::ml4_draft_with(named, K2_MLA_KV_SERVING)
+    }
+
+    /// [`Self::ml4_draft`] with the switch given.
+    pub fn ml4_draft_with(named: Option<KvPrecision>, k2_kernels: bool) -> Result<Self, KvFormatError> {
+        let record = KvFormatSet { draft: named, ..Default::default() }.draft_mla(Self::Fp8, super::DraftRing::Windowed)?;
+        if record == Self::Fp8 || k2_kernels { return Ok(record); }
+        Err(KvFormatError::NotAvailableYet { family: "Mistral Large 4 mtp_dspark drafter", choice: record.label(), served: "fp8" })
     }
 
     /// This layout for a family that serves BF16 and FP8 records today and whose v1 integer
@@ -1359,6 +1377,20 @@ mod tests {
         }
         assert_eq!(MlaKvLayout::Fp8.glm("glm5"), Ok(MlaKvLayout::Fp8));
         assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_SERVING);
+        // ML4's drafter: FP8 always, BF16 and i8 with the switch, and never i4.
+        for (named, record) in [(None, MlaKvLayout::Fp8), (Some(KvPrecision::Fp8), MlaKvLayout::Fp8),
+            (Some(KvPrecision::Bf16), MlaKvLayout::Bf16), (Some(KvPrecision::I8), MlaKvLayout::I8)] {
+            assert_eq!(MlaKvLayout::ml4_draft_with(named, true), Ok(record));
+            let off = MlaKvLayout::ml4_draft_with(named, false);
+            if record == MlaKvLayout::Fp8 { assert_eq!(off, Ok(record)); continue; }
+            let error = off.unwrap_err().to_string();
+            assert_eq!(error, format!("Mistral Large 4 mtp_dspark drafter {record} KV isn't available yet: \
+                this build serves only fp8"));
+        }
+        for on in [false, true] {
+            assert!(MlaKvLayout::ml4_draft_with(Some(KvPrecision::I4), on).unwrap_err().to_string().contains("windowed drafter"));
+        }
+        assert_eq!(MlaKvLayout::ml4_draft(Some(KvPrecision::Bf16)).is_ok(), K2_MLA_KV_SERVING);
         // GLM Flash reads only its own switch, and never takes a RoPE component.
         assert_eq!(MlaKvLayout::Fp8.glm_flash(), Ok(MlaKvLayout::Fp8));
         for layout in [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I4] {

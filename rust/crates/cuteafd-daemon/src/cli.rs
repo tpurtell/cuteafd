@@ -1170,8 +1170,11 @@ mod tests {
             };
             assert_eq!(args.draft_kv_cache, expected);
         }
+        // ML4's drafter has an i8 ring, so GLM's serve and golden parse i8, then check it against
+        // the model before they load any weights (families::glm5::check_records).
         for command in ["serve-qwen35", "qwen35-golden", "serve-minimax", "serve-glm"] {
             for bad in ["int8", "i8", "i4", "fp8:fp8", "bf16:bf16"] {
+                if (command, bad) == ("serve-glm", "i8") { continue; }
                 assert!(super::Cli::try_parse_from([
                     "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--draft-kv-cache", bad
