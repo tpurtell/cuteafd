@@ -1515,7 +1515,8 @@ def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch
         monkeypatch.setenv(name, _made_up_key())
     env = _launch_environment(tmp_path, {"PATH": "/usr/bin:/bin", "HF_HOME": str(tmp_path / "hf"), "STUB_MADE_UP": "added"})
     assert env["STUB_MADE_UP"] == "added"
-    assert sorted(name for name, value in env.items() if value == _made_up_key()) == []
+    taken = sorted(name for name, value in env.items() if value == _made_up_key())
+    assert not taken, f"the launch took settings it doesn't need: {taken}"
     assert sorted(set(env) - LAUNCH_SETTINGS) == ["HF_HOME", "HOME", "LANG", "PATH", "STUB_MADE_UP", "TMPDIR"]
 
 
