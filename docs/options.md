@@ -1371,14 +1371,16 @@ Speculator (`SPECULATOR`):
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ (default unless the target is K3.1) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (default with a bundled or configured drafter) | ✗ | ✗ | ✓ | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ |
+| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ | ✗ | ✓ | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ |
 | `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) |
 | `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ |
 
-Defaults that use the checkpoint's own drafter become `off` when it has none:
-V4, Qwen4, Hy4 and Hy4-flash (DFly2 needs `dfly_num_hidden_layers` set to 5).
-MiMo also uses `off` when no drafter is bundled or configured. If an external
+Launcher defaults that use the checkpoint's own drafter become `off` when it has none:
+V4, MiMo, Qwen4, Hy4 and Hy4-flash (DFly2 needs `dfly_num_hidden_layers` set to 5).
+For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`.
+With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
+`--drafter-snapshot`, or `SPECULATOR_MODEL_ID` or `DRAFT_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
 dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini.
 
@@ -1689,8 +1691,8 @@ explicit device capacity and estimated runtime owners. The plan
 capacity. Explicit weight ceilings override that derivation.
 
 Kimi DFlash2 planning resolves the configured external drafter snapshot and
-defaults its weights to FP8, as the launcher does. MiMo defaults DFlash2 when
-the checkpoint bundles a `dflash/` drafter or one is configured, including MC
+defaults its weights to FP8, as the launcher does. MiMo defaults to DFlash2 when
+the checkpoint bundles a `dflash/` drafter (or, in direct planning only, one is configured), including MC
 views and renamed snapshots; otherwise it defaults off. Drafter packing validates
 actual FP8 matrix alignment, not the target family name. Explicit MTP defaults
 to one stage. These settings
