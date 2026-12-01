@@ -1166,7 +1166,8 @@ def test_no_ref_revision_parity_between_scope_and_launcher(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='HF_HUB_OFFLINE'):
         aot.config_scopes({'FAMILY': 'glm5_flash', 'MODEL_ID': repo, 'SPARK_COUNT': '2', 'RTX_GPUS': '1'})
     # The online half needs huggingface_hub, so run_launcher_function makes `python3` the
-    # interpreter running this test, whatever python3 or gate venv the host has.
+    # interpreter running this test. A host python3 without the package falls back to a venv
+    # found through the checkout's Git layout, such as a main checkout's .venv.
     offline_launcher = run_launcher_function(
         tmp_path, 'RELEASE_MODEL_ID="$1"; RELEASE_MODEL_REVISION=""; AUDIO=off; release_resolve_local_model_revision "$2"',
         repo, hf_home, HF_HUB_OFFLINE='1')
@@ -1253,7 +1254,7 @@ def test_launcher_never_runs_a_checkout_venv(tmp_path, monkeypatch, layout, conf
         assert (result.returncode, result.stdout) == (0, sha + '\n'), result.stderr
     else:
         assert (result.returncode, result.stdout) == (2, '')
-        assert 'huggingface_hub is unavailable in ' in result.stderr
+        assert "No module named 'huggingface_hub'" in result.stderr
 
 
 def _revision_snapshot(tmp_path, sha, ref=False):
@@ -1267,8 +1268,9 @@ def _revision_snapshot(tmp_path, sha, ref=False):
 def test_launcher_reports_missing_hub_package_not_missing_ref(tmp_path):
     result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON)
     assert result.returncode == 2
-    assert f'cannot resolve the revision of {REVISION_REPO} (exit 2): WIP AOT: huggingface_hub is unavailable in ' in result.stderr
-    assert 'set CUTEAFD_TEST_PYTHON' in result.stderr
+    assert (f"cannot resolve the revision of {REVISION_REPO} (exit 2): WIP AOT: ModuleNotFoundError: "
+            "No module named 'huggingface_hub'") in result.stderr
+    assert 'a Hub lookup needs huggingface_hub in python3 or in ' in result.stderr
     assert 'set MODEL_REVISION' in result.stderr
     assert 'refs/main' not in result.stderr
 
@@ -1285,7 +1287,7 @@ def test_launcher_says_no_local_ref_only_when_the_helper_found_none(tmp_path):
     result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, HF_HUB_OFFLINE='1')
     assert result.returncode == 2
     assert f'WIP AOT: no local refs/main for {REVISION_REPO} and HF_HUB_OFFLINE is enabled' in result.stderr
-    assert 'huggingface_hub is unavailable' not in result.stderr
+    assert 'ModuleNotFoundError' not in result.stderr
 
 
 def test_launcher_resolves_pinned_and_local_refs_without_the_hub_package(tmp_path):
@@ -1327,6 +1329,25 @@ def test_no_launcher_discards_the_revision_helper_error():
     for name in ('scripts/lib/release-common.sh', 'scripts/launch/run-family.sh'):
         calls = [line for line in (ROOT / name).read_text().splitlines() if '$(release_resolve_model_revision ' in line]
         assert calls and not [line for line in calls if '/dev/null' in line], name
+
+
+@pytest.mark.parametrize('gate_venv', [True, False])
+def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, gate_venv):
+    # Unnamed, the helper could pick a checkout's .venv; see test_launcher_never_runs_a_checkout_venv.
+    named = tmp_path / 'named-python'
+    gate_python = tmp_path / 'gate-venv/bin/python'
+    if gate_venv:
+        gate_python.parent.mkdir(parents=True)
+        gate_python.write_text('#!/bin/sh\nexit 1\n')
+    python3 = (f'case "$*" in *"wip_aot_scopes.py --config"*) printf %s "${{CUTEAFD_TEST_PYTHON-unset}}" > '
+               f'{shlex.quote(str(named))}; exit 3;; esac\n' + TEST_PYTHON)
+    config = config_file(tmp_path, 'deepseek_v4', 'DeepSeek-V4-Flash', 2)
+    result = run_launcher_function(
+        tmp_path, 'exec "$1" --config "$2" --role coordinator --dry-run', ROOT / 'wip.sh', config,
+        python3=python3, HF_HUB_OFFLINE='1', CUTEAFD_GATE_VENV=str(gate_python.parent.parent))
+    assert result.returncode == 2
+    assert 'could not derive WIP AOT scopes' in result.stderr
+    assert named.read_text() == str(gate_python if gate_venv else tmp_path / 'launcher-bin/python3')
 
 
 def test_launcher_probes_never_see_or_report_this_process_environment(tmp_path, monkeypatch):

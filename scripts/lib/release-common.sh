@@ -1295,24 +1295,43 @@ release_redact_error() {
   printf '%s' "${text:-no error output}"
 }
 
+# The Python for Hub lookups when python3 lacks huggingface_hub: CUTEAFD_TEST_PYTHON,
+# else the gate venv (CUTEAFD_GATE_VENV or <cache root>/gate-venv), else python3 itself,
+# whose import error is then the answer. Never a checkout's .venv.
+release_hub_python() {
+  local python
+  for python in "${CUTEAFD_TEST_PYTHON:-}" "${CUTEAFD_GATE_VENV:-$(cuteafd_cache_root)/gate-venv}/bin/python"; do
+    [[ -z "$python" || ! -f "$python" ]] || { printf '%s\n' "$python"; return 0; }
+  done
+  type -P python3
+}
+
 # Print MODEL's revision. A failure prints the helper's own error (redacted) and
 # returns its status, so callers must not discard stderr: only the helper knows
 # whether there is no local refs/main or it could not run. Success prints no warnings.
 #
 # An explicit revision or local refs/main needs only the standard library. Asking the
-# Hub for main needs huggingface_hub: wip_aot_scopes.py uses python3's own, else that of
-# CUTEAFD_TEST_PYTHON or the gate venv (_hub_helper_python), never a checkout's .venv.
+# Hub for main needs huggingface_hub: the helper uses python3's own, else
+# release_hub_python. That is always an existing file, and the helper tries
+# CUTEAFD_TEST_PYTHON first, so it never reaches its checkout and main-checkout .venv
+# candidates (maxq's main .venv is the quant venv).
 release_resolve_model_revision() {
-  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error status=0
+  local model="$1" explicit="${2:-}" hf_home="${3:-}" helper error status=0 hub_python
   helper="$(dirname "${BASH_SOURCE[0]}")/wip_aot_scopes.py"
   if [[ -f "$helper" ]]; then
-    local -a cmd=(python3 "$helper" --resolve-revision --model "$model")
+    hub_python="$(release_hub_python)" || {
+      echo "cuteafd release: cannot resolve the revision of $model: python3 is missing" >&2
+      return 127
+    }
+    local -a cmd=(env "CUTEAFD_TEST_PYTHON=$hub_python" python3 "$helper" --resolve-revision --model "$model")
     [[ -z "$explicit" ]] || cmd+=(--revision "$explicit")
     [[ -z "$hf_home" ]] || cmd+=(--hf-home "$hf_home")
     { error="$("${cmd[@]}" 2>&1 >&3)"; } 3>&1 || status=$?
     ((status != 0)) || return 0
     printf 'cuteafd release: cannot resolve the revision of %s (exit %s): %s\n' \
       "$model" "$status" "$(release_redact_error "$error")" >&2
+    printf 'cuteafd release: a Hub lookup needs huggingface_hub in python3 or in %s\n' \
+      "$(release_redact_error "$hub_python")" >&2
     return "$status"
   fi
   if [[ -n "$explicit" ]]; then
