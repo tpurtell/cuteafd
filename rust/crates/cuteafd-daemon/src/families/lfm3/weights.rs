@@ -126,3 +126,86 @@ impl<'a> Weights<'a> {
         Ok(Self { arena })
     }
 }
+
+pub enum Operator<'a> {
+    Conv {
+        projection: Allocation<'a>,
+        taps: Allocation<'a>,
+        output: Allocation<'a>,
+    },
+    Gqa {
+        sliding: bool,
+        q: Allocation<'a>,
+        k: Allocation<'a>,
+        v: Allocation<'a>,
+        q_norm: Allocation<'a>,
+        k_norm: Allocation<'a>,
+        gate: Allocation<'a>,
+        output: Allocation<'a>,
+    },
+}
+pub struct Block<'a> {
+    pub operator: Operator<'a>,
+    pub pre: Allocation<'a>,
+    pub post: Allocation<'a>,
+    pub ffn_pre: Allocation<'a>,
+    pub ffn_post: Allocation<'a>,
+    pub ffn: [Allocation<'a>; 6],
+}
+pub struct Target<'a> {
+    pub embed: Allocation<'a>,
+    pub final_norm: Allocation<'a>,
+    pub blocks: Vec<Block<'a>>,
+}
+impl<'a> Weights<'a> {
+    /// The resolved views retain their shared device backing independently.
+    pub fn target(&self, cfg: &Config) -> Result<Target<'a>> {
+        use cuteafd_loader::families::lfm3::Layer;
+        let mut blocks = Vec::with_capacity(cfg.layer_types.len());
+        for (index, kind) in cfg.layer_types.iter().enumerate() {
+            let get = |name: &str| self.get(&format!("model.layers.{index}.{name}.weight"));
+            let scale = |name: &str| {
+                self.get(&format!(
+                    "model.layers.{index}.feed_forward.{name}.weight_scale"
+                ))
+            };
+            let operator = match kind {
+                Layer::Conv => Operator::Conv {
+                    projection: get("conv.in_proj")?,
+                    taps: get("conv.conv")?,
+                    output: get("conv.out_proj")?,
+                },
+                _ => Operator::Gqa {
+                    sliding: *kind == Layer::SlidingAttention,
+                    q: get("self_attn.q_proj")?,
+                    k: get("self_attn.k_proj")?,
+                    v: get("self_attn.v_proj")?,
+                    q_norm: get("self_attn.q_norm")?,
+                    k_norm: get("self_attn.k_norm")?,
+                    gate: get("self_attn.gate_proj")?,
+                    output: get("self_attn.o_proj")?,
+                },
+            };
+            blocks.push(Block {
+                operator,
+                pre: get("operator_norm")?,
+                post: get("post_operator_norm")?,
+                ffn_pre: get("ffn_norm")?,
+                ffn_post: get("post_ffn_norm")?,
+                ffn: [
+                    get("feed_forward.w1")?,
+                    scale("w1")?,
+                    get("feed_forward.w3")?,
+                    scale("w3")?,
+                    get("feed_forward.w2")?,
+                    scale("w2")?,
+                ],
+            });
+        }
+        Ok(Target {
+            embed: self.get("model.embed_tokens.weight")?,
+            final_norm: self.get("model.embedding_norm.weight")?,
+            blocks,
+        })
+    }
+}
