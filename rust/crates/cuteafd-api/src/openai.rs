@@ -1505,7 +1505,13 @@ impl Submitter {
 /// them. Families whose media expand past the API
 /// (encoder-prepared images and audio) refuse rather than undercount.
 pub(crate) async fn count_prompt(state: &NativeState, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
-    count_built(&state.images, built, snapshot).await
+    count_built(&state.images, v41_image_marker(&state.profile), built, snapshot).await
+}
+
+/// Only V4.1 prompts carry `V41_IMAGE_TOKEN_ID` as an image marker that
+/// expands to the image's span; in any other vocabulary that id is text.
+fn v41_image_marker(profile: &ModelProfile) -> bool {
+    matches!(profile.encoding, ModelEncoding::DeepseekV41)
 }
 
 /// The benchmark's exact chat count, served beside `/v1/chat/completions`
@@ -1518,6 +1524,10 @@ pub const BENCH_COUNT_PATH: &str = "/v1/bench/count_tokens";
 /// scheduler encodes with. Independent of the gateway; enables no Messages
 /// behavior. Without the serving tokenizer it refuses rather than estimate.
 async fn bench_count(State(state): State<NativeState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    // A probe is single-use and overrides prompt ids: never claim it for a count.
+    if headers.contains_key(probe::HEADER) {
+        return Rejection::bad("exact chat count does not take a probe").into_response();
+    }
     let Some(snapshot) = state.profile.tokenizer_snapshot.clone() else {
         return Rejection::bad("exact chat count needs the serving snapshot tokenizer; refusing an estimated count").into_response();
     };
@@ -1525,15 +1535,16 @@ async fn bench_count(State(state): State<NativeState>, headers: axum::http::Head
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };
-    match count_built(&state.images, built, snapshot).await {
+    match count_built(&state.images, v41_image_marker(&state.profile), built, snapshot).await {
         Ok(tokens) => Json(json!({"input_tokens": tokens, "exact_token_count": true})).into_response(),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
+async fn count_built(decoder: &images::ImageDecoder, v41_images: bool, built: Built, snapshot: std::path::PathBuf)
+    -> Result<u32, Rejection> {
     let Built { prompt, literal_spans, work, .. } = built;
-    if !work.media.is_empty() || !work.audio.is_empty() {
+    if !work.media.is_empty() || !work.audio.is_empty() || (!v41_images && !work.images.is_empty()) {
         return Err(Rejection::bad("count_tokens with image or audio input is not supported for this model yet (its media rows are counted by the encoder)"));
     }
     let images = if work.images.is_empty() { Vec::new() } else {
@@ -1549,6 +1560,9 @@ async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std
     let ids = tokio::task::spawn_blocking(move || cuteafd_loader::encode_tokenizer_prompt(&snapshot, &prompt, &literal_spans))
         .await.map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, format!("token counting failed: {e:#}")))?;
+    if !v41_images {
+        return u32::try_from(ids.len()).map_err(|_| Rejection::bad("prompt too long"));
+    }
     // Each placeholder becomes the image's full span (`V41VisionPrompt::expand`).
     let placeholders = ids.iter().filter(|&&id| id == cuteafd_loader::V41_IMAGE_TOKEN_ID).count();
     if placeholders != images.len() { return Err(Rejection::bad("image placeholder count differs from supplied images")); }
