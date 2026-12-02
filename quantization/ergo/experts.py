@@ -11,6 +11,15 @@ from hy4_flash.storage import HostExpertStaging
 from inkling2 import numerical
 from .routing import collect_routes
 from . import norm_objective, recipe
+from .row_objective import add_native_row_objective
+
+
+ORDINARY_RECIPE = "ergo-routed-k4-v2"
+ROW_RECIPE = "ergo-routed-k4-native-row-v1"
+
+
+class OrdinaryDownFailure(ValueError):
+    """A finite ordinary down gate above its bar, eligible for one source-row fit."""
 
 
 GROUP_SIZE = 8
@@ -96,16 +105,11 @@ class ExpertFit:
         _, hidden, intermediate = mlp.experts.up_proj.shape
         self.buffers = ProjectionBuffers(chunk_rows, hidden, intermediate, device)
 
-    def score(self, expert, native, restored, metrics):
-        rows, gamma = self.held.expert(expert)
-        natural = len(rows)
-        if not natural:
-            end = len(self.held.latent)
-            rows = torch.arange(max(0, end - 128), end)
+    def measure(self, expert, native, restored, bank, rows, gamma):
         buf = self.buffers
         buf.energy.zero_()
         offset = 0
-        for chunk in self.held_bank.select(rows)(len(rows)):
+        for chunk in bank.select(rows)(len(rows)):
             n = len(chunk)
             x = buf.inputs[:n].copy_(chunk)
             ref_up, quant_up = buf.reference_up[:n], buf.quantized_up[:n]
@@ -117,17 +121,30 @@ class ExpertFit:
             ref, quant = buf.reference_down[:n], buf.quantized_down[:n]
             torch.mm(active, native[1], out=ref)
             torch.mm(active, restored[1], out=quant)
-            gain = buf.gain[:n].copy_(gamma[offset:offset+n, None]) if natural else None
+            gain = buf.gain[:n].copy_(gamma[offset:offset+n, None]) if gamma is not None else None
             buf.add_energy(2, quant, ref, gain)
             scale = self.norm.weight[expert]
             buf.rms.normalize_(ref, scale, self.norm.eps)
             buf.rms.normalize_(quant, scale, self.norm.eps)
             buf.add_energy(1, quant, ref, gain)
             offset += n
-        up_sum, down_sum, raw_sum = buf.energy.tolist()
-        for metric, (error, energy) in zip(metrics, (up_sum, down_sum), strict=True):
+        return buf.energy.tolist()
+
+    def score(self, expert, native, restored, metrics):
+        rows, gamma = self.held.expert(expert)
+        natural = len(rows)
+        if not natural:
+            end = len(self.held.latent)
+            rows = torch.arange(max(0, end - 128), end)
+            gamma = None
+        up_sum, down_sum, raw_sum = self.measure(expert, native, restored, self.held_bank, rows, gamma)
+        for i, (metric, (error, energy)) in enumerate(zip(metrics, (up_sum, down_sum), strict=True)):
             if not (math.isfinite(error) and math.isfinite(energy) and energy > 0 and error / energy <= .01):
-                raise ValueError(f"Ergo K4 held-out gate failed for {metric['module']}: error={error}, energy={energy}")
+                failure = ValueError
+                if (i == 1 and math.isfinite(error) and math.isfinite(energy) and energy > 0
+                        and all(map(math.isfinite, raw_sum)) and raw_sum[1] > 0):
+                    failure = OrdinaryDownFailure
+                raise failure(f"Ergo K4 held-out gate failed for {metric['module']}: error={error}, energy={energy}")
             metric.update(heldout_nmse=error / energy, heldout_bar=.01, heldout_passed=True,
                           heldout_reference_energy=energy, heldout_rows=len(rows), heldout_natural_rows=natural,
                           heldout_selection="natural" if natural else "heldout-tail-no-natural-route")
@@ -151,11 +168,35 @@ class ExpertFit:
         up_values, up, up_metric = fit_projection(names[0], native[0], raw, evidence)
         del raw
         down_values, down, down_metric = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks)
+        up_metric["recipe_version"] = ORDINARY_RECIPE
+        down_metric["recipe_version"] = ORDINARY_RECIPE
         metrics = [up_metric, down_metric]
-        self.score(expert, native, (up, down), metrics)
-        return up_values | down_values, metrics
+        try:
+            self.score(expert, native, (up, down), metrics)
+        except OrdinaryDownFailure:
+            baseline = self.buffers.energy.tolist()[1]
+        else:
+            return up_values | down_values, metrics
 
-    def fit_down(self, name, native_down, up, rows, gamma, evidence, chunks):
+        # Only a finite ordinary down failure reaches this point. No retry loop:
+        # a failed candidate propagates to the producer before any record seals.
+        if not names[1].endswith(".down_proj") or not len(rows):
+            raise ValueError("native-row fallback requires a routed down projection and actual calibration rows")
+        values, restored, metric = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks,
+                                                 ordinary=down)
+        calibration = self.measure(expert, native, (up, restored), self.train_bank, rows, gamma)[1]
+        error, energy = calibration
+        if not (math.isfinite(error) and math.isfinite(energy) and energy > 0 and error / energy <= .01):
+            raise ValueError(f"Ergo native-row calibration gate failed for {names[1]}: {calibration}")
+        metric.update(recipe_version=ROW_RECIPE, ordinary_heldout_error=baseline[0],
+                      ordinary_heldout_energy=baseline[1], fallback_calibration_rows=len(rows),
+                      fallback_calibration_error=error, fallback_calibration_energy=energy,
+                      fallback_calibration_nmse=error / energy)
+        metrics[1] = metric
+        self.score(expert, native, (up, restored), metrics)
+        return up_values | values, metrics
+
+    def fit_down(self, name, native_down, up, rows, gamma, evidence, chunks, *, ordinary=None):
         """Use only routed calibration rows and the native pre-norm down output."""
         buf = self.buffers
         acc = numerical.covariance_accumulator(native_down.shape[0], native_down.device)
@@ -176,7 +217,9 @@ class ExpertFit:
                 offset += n
         raw = recovered_covariance(acc, evidence)
         del acc
+        extra = {} if ordinary is None else add_native_row_objective(raw, native_down, ordinary)
         down_values, down, down_metric = fit_projection(name, native_down, raw, evidence)
+        down_metric.update(extra)
         del raw
         down_metric.update(hessian_row_weight=recipe.DOWN_SENSITIVITY, hessian_route_gamma=True,
                            post_expert_rms_eps=self.norm.eps)
