@@ -2534,7 +2534,7 @@ VALID_GEOMETRIES = frozenset((
     "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply",
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
-    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f",
+    "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f", "lfm3",
 ))
 
 
@@ -2632,6 +2632,13 @@ def build_worklist(args, props):
     }
     work = []
     for name in geometries:
+        if name == "lfm3":
+            if (props.major, props.minor) != (12, 0):
+                raise ValueError("LFM3 requires the SM120 RTX coordinator")
+            from lfm3_programs import programs as lfm3_programs
+            manifest["families"][name] = {"decode_rows": args.decode_rows, "prefill_rows": args.prefill_rows}
+            work += [(name, *item) for item in lfm3_programs(args.decode_rows, args.prefill_rows)]
+            continue
         if name == "ernie55f":
             continue  # append target standalone ops after existing families
         if name == "native_experts":

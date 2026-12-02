@@ -49,13 +49,18 @@ fn published_checkpoint_headers_roles_and_pages() -> Result<()> {
                 rank * bytes / 2..(rank + 1) * bytes / 2
             );
         }
+        let scales = "model.layers.0.feed_forward.w3.weight_scale";
         assert_eq!(
-            rank_weights
-                .arena
-                .view("model.layers.0.feed_forward.w3.input_scale")
-                .unwrap()
-                .bytes(),
-            4
+            rank_weights.arena.view(scales).unwrap().bytes(),
+            3840 * 128 + 8
+        );
+        assert_eq!(
+            rank_weights.sources[scales],
+            [
+                scales,
+                "model.layers.0.feed_forward.w3.weight_scale_2",
+                "model.layers.0.feed_forward.w3.input_scale"
+            ]
         );
         assert_eq!(
             rank_weights
