@@ -11,6 +11,7 @@ from pathlib import Path
 import resource
 import re
 import socket
+import shlex
 import subprocess
 import sys
 
@@ -72,9 +73,23 @@ def unit_teardown():
     output = subprocess.check_output(['systemctl','--user','show',unit,'-p','KillMode','-p','SendSIGKILL',
                                       '-p','TimeoutStopUSec','-p','LoadState'],text=True)
     properties = dict(line.split('=',1) for line in output.splitlines())
+    # Query the D-Bus integer. systemctl formats the same value as e.g.
+    # "1min" for remote fenced units or "1min 30s" for direct CPU units.
+    bus = ['busctl','--user']
+    systemd = 'org.freedesktop.systemd1'
+    path = shlex.split(subprocess.check_output(
+        [*bus,'call',systemd,'/org/freedesktop/systemd1',systemd+'.Manager','GetUnit','s',unit],text=True))
+    if len(path) != 2 or path[0] != 'o':
+        raise ValueError('cannot resolve the running systemd unit')
+    raw = subprocess.check_output([*bus,'get-property',systemd,path[1],systemd+'.Service','TimeoutStopUSec'],
+                                  text=True).split()
+    if len(raw) != 2 or raw[0] != 't':
+        raise ValueError('missing native systemd stop timeout')
+    timeout_us = int(raw[1])
+    properties['stop_timeout_microseconds'] = timeout_us
     if (properties['LoadState'] != 'loaded' or properties['KillMode'] != 'control-group'
-            or properties['SendSIGKILL'] != 'yes' or properties['TimeoutStopUSec'] not in ('1min 30s','90s')):
-        raise ValueError('durable MaxQ unit needs control-group cleanup with the 90-second stop timeout')
+            or properties['SendSIGKILL'] != 'yes' or not 0 < timeout_us <= 90_000_000):
+        raise ValueError(f'unsafe durable MaxQ teardown policy for {unit}: {properties}')
     return dict(unit=unit, **properties)
 
 
