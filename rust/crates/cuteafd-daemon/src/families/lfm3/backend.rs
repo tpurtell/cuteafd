@@ -1,0 +1,494 @@
+//! Target-only backend for the common request, sampling, scoring and prefix scheduler.
+use super::{
+    batch::{Placement as Address, Tables},
+    engine::Engine,
+    prefix::{Placement, Prefix},
+    storage::Plane,
+};
+use crate::shared::{
+    memory::device::Allocation,
+    prefill_packing::{Limits, MemberOutcome},
+    prefill_pipeline::UnitSegment,
+    prefix::{view, CudaCopyEngine, PrefixArgs, Toggle},
+    probe,
+    qwen::{
+        scheduler::{self, Backend},
+        Encoder,
+    },
+    speculation_trace::Deferred,
+    token_io::{DeviceLogits, TokenSelector},
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_core::memory_layout::Tag;
+use cuteafd_engine::{
+    media::{EmbeddingCache, EncodeJob, MediaKeys, RequestMedia},
+    prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
+};
+use cuteafd_ffi::NativeLibrary;
+use std::{cell::RefCell, collections::HashSet, path::Path, rc::Rc};
+
+#[derive(Default)]
+pub struct TargetOnly;
+impl scheduler::DraftState for TargetOnly {
+    fn pending_rows(&self) -> usize {
+        0
+    }
+    fn close(&mut self, _: u32) {}
+}
+
+struct RecurrentBackup<'a> {
+    memory: Allocation<'a>,
+    bytes_per_slot: usize,
+}
+pub struct Runtime<'a> {
+    pub engine: Engine<'a>,
+    decode_rows: usize,
+    profile: RefCell<[f64; 2]>,
+    backups: Vec<RecurrentBackup<'a>>,
+    pending: RefCell<Vec<Placement>>,
+}
+impl<'a> Runtime<'a> {
+    /// History proposals use only target tokens. Prior conv bytes are saved;
+    /// ring slack already protects the committed window against one append.
+    pub fn new(engine: Engine<'a>, decode_rows: usize, history: bool) -> Result<Self> {
+        ensure!(
+            decode_rows > 0
+                && engine
+                    .ranks
+                    .iter()
+                    .all(|r| decode_rows <= r.work.capacity && decode_rows <= r.work.head_rows),
+            "LFM3 decode head capacity"
+        );
+        let mut backups = Vec::new();
+        if history {
+            for rank in &engine.ranks {
+                let per = rank
+                    .cache
+                    .layout
+                    .layers
+                    .iter()
+                    .filter_map(|p| match p {
+                        Plane::Conv { bytes, .. } => Some(*bytes),
+                        _ => None,
+                    })
+                    .sum::<usize>();
+                let bytes = per
+                    .checked_mul(rank.cache.layout.slots)
+                    .context("LFM3 verify-state capacity overflow")?;
+                backups.push(RecurrentBackup {
+                    memory: Allocation::new(
+                        rank.stream.device,
+                        bytes,
+                        Tag::workspace("lfm3/verify-conv"),
+                    )?,
+                    bytes_per_slot: per,
+                });
+            }
+        }
+        Ok(Self {
+            engine,
+            decode_rows,
+            profile: RefCell::new([0.0; 2]),
+            backups,
+            pending: RefCell::default(),
+        })
+    }
+
+    fn recurrent(&self, placements: &[Placement], capture: bool) -> Result<()> {
+        ensure!(
+            self.backups.len() == self.engine.ranks.len(),
+            "LFM3 history verification lacks a retained convolution workspace"
+        );
+        for (rank, backup) in self.engine.ranks.iter().zip(&self.backups) {
+            rank.stream.device.run(|| {
+                for seq in placements {
+                    ensure!(
+                        seq.slot < rank.cache.layout.slots,
+                        "invalid LFM3 proposal slot"
+                    );
+                    let mut to = seq.slot * backup.bytes_per_slot;
+                    for plane in &rank.cache.layout.layers {
+                        if let Plane::Conv { start, bytes, .. } = *plane {
+                            let live =
+                                view(rank.cache.live.buffer, start + seq.slot * bytes, bytes)?;
+                            let saved = view(backup.memory.buffer, to, bytes)?;
+                            let (dst, src) = if capture {
+                                (saved, live)
+                            } else {
+                                (live, saved)
+                            };
+                            // SAFETY: distinct admitted backings on the stream's own GPU survive every proposal.
+                            unsafe {
+                                rank.stream.device.library.copy_d2d_async(
+                                    dst,
+                                    src,
+                                    bytes,
+                                    rank.stream.raw,
+                                )?
+                            };
+                            to += bytes;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+    fn packed(
+        &self,
+        members: &[(&Placement, &[u32])],
+        pool: Option<&RefPagePool>,
+    ) -> Result<(usize, Vec<UnitSegment>)> {
+        let base = &self.engine.ranks[0];
+        let cap = &base.cache.layout;
+        let mut segments = Vec::with_capacity(members.len());
+        let mut tokens = Vec::new();
+        let mut written = HashSet::new();
+        for (id, (p, input)) in members.iter().enumerate() {
+            let start = tokens.len();
+            let end = p
+                .len
+                .checked_add(input.len())
+                .context("LFM3 sequence overflow")?;
+            ensure!(
+                !input.is_empty() && end <= base.work.context,
+                "invalid LFM3 append"
+            );
+            let writes = p
+                .pages
+                .get(p.len / 64..end.div_ceil(64))
+                .context("LFM3 append lacks pages")?;
+            for &page in writes {
+                ensure!(
+                    (page as usize) < cap.pages && written.insert(page),
+                    "LFM3 writes overlap across packed members"
+                );
+                if let Some(pool) = pool {
+                    ensure!(
+                        (page as usize) < pool.capacity() && pool.refs(page) == 1,
+                        "LFM3 append needs private writable pages"
+                    )
+                }
+            }
+            tokens.extend_from_slice(input);
+            segments.push(UnitSegment {
+                sequence: id,
+                rows: start..tokens.len(),
+                tokens: p.len..end,
+                prompt_end: false,
+                snapshot: false,
+                head: false,
+            });
+        }
+        let tables = Tables::new(
+            &segments,
+            tokens.len(),
+            base.work.context,
+            cap.ring,
+            cap.pages,
+            cap.slots,
+            |id| {
+                Ok(Address {
+                    slot: members[id].0.slot,
+                    pages: &members[id].0.pages,
+                })
+            },
+        )?;
+        self.engine.forward(&tables, &tokens, &segments)?;
+        Ok((tokens.len(), segments))
+    }
+    fn head(&self, range: std::ops::Range<usize>, live: usize) -> Result<DeviceLogits> {
+        let rows = range.len();
+        let buffer = self.engine.head(range, live)?;
+        Ok(DeviceLogits {
+            ptr: buffer.ptr,
+            rows,
+            vocab: 128000,
+            stride: 128000,
+            stream: self.engine.ranks[0].stream.raw,
+            greedy: None,
+        })
+    }
+    fn verify(
+        &self,
+        members: &mut [(&mut Placement, &[u32])],
+        speculative: bool,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            self.pending.borrow().is_empty(),
+            "LFM3 verify must retire its previous proposal"
+        );
+        if speculative {
+            let snapshots = members
+                .iter()
+                .map(|(p, _)| (**p).clone())
+                .collect::<Vec<_>>();
+            self.recurrent(&snapshots, true)?;
+            *self.pending.borrow_mut() = snapshots;
+        }
+        let (count, _) = self.packed(
+            &members.iter().map(|(p, i)| (&**p, *i)).collect::<Vec<_>>(),
+            Some(pool),
+        )?;
+        let logits = self.head(0..count, count)?;
+        if !speculative {
+            for (p, tokens) in members {
+                p.len += tokens.len()
+            }
+        }
+        Ok(Some(logits))
+    }
+}
+
+impl<'a> Backend<'a> for Runtime<'a> {
+    type Placement = Placement;
+    type Draft = TargetOnly;
+    type History = ();
+    type Coordinates = ();
+    type Encoder = Encoder;
+    type Meta = ();
+    type Prefix = Prefix<'a>;
+    fn geometry(&self) -> scheduler::Geometry {
+        let r = &self.engine.ranks[0];
+        scheduler::Geometry {
+            family: "lfm3",
+            vocab_size: 128000,
+            max_context: r.work.context,
+            slots: r.cache.layout.slots,
+            prefill_rows: r.work.capacity,
+            decode_rows: self.decode_rows,
+        }
+    }
+    fn library(&self) -> &'a NativeLibrary {
+        self.engine.ranks[0].stream.device.library
+    }
+    fn profile(&self) -> &RefCell<[f64; 2]> {
+        &self.profile
+    }
+    fn prefix_cache(
+        &self,
+        args: &PrefixArgs,
+        _lanes: usize,
+    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
+        ensure!(
+            args.prefix_partial == Toggle::Off,
+            "LFM3 convolution requires exact prefix marks"
+        );
+        let family = self.engine.prefix()?;
+        let layout = family.layout();
+        let shape = self.geometry();
+        let args = args.with_scoring(shape.decode_rows, shape.prefill_rows, shape.vocab_size)?;
+        let host = args
+            .host_config(layout, shape.max_context, shape.slots)?
+            .map(|config| {
+                let owners = self
+                    .engine
+                    .ranks
+                    .iter()
+                    .flat_map(|r| {
+                        std::iter::once(r.cache.paged.clone())
+                            .chain(r.cache.marks.iter().map(Rc::clone))
+                    })
+                    .collect();
+                CudaCopyEngine::registered_owned(self.library(), owners).map(|copy| (config, copy))
+            })
+            .transpose()?;
+        let conf = PrefixConfig {
+            entries: args.prefix_cache_entries,
+            mark_slots: self.engine.ranks[0].cache.mark_slots,
+            keep_logits: true,
+            min_tokens: args.prefix_cache_min_tokens,
+        };
+        Ok((family, PrefixCache::new(layout, conf, host)?))
+    }
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+    ) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        ensure!(job.media.is_empty(), "LFM3 checkpoint accepts text");
+        let keys = MediaKeys::new(&tokens, 128000, &[])?;
+        let media = RequestMedia::new(Vec::new(), 2048, tokens.len())?;
+        Ok((scheduler::Prompt { job, tokens, keys }, media, Vec::new()))
+    }
+    fn probe_features(
+        &self,
+        _: &scheduler::Prompt,
+        media: &mut RequestMedia,
+        _: &mut EmbeddingCache,
+        _: &Path,
+    ) -> Result<()> {
+        ensure!(media.spans().is_empty(), "LFM3 has no media embeddings");
+        Ok(())
+    }
+    fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> {
+        Ok(())
+    }
+    fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
+        Placement {
+            pages,
+            slot: slot as usize,
+            len: 0,
+        }
+    }
+    fn bind_request(
+        &self,
+        p: &mut Placement,
+        _: (),
+        _: RequestMedia,
+        _: &[u32],
+        resume: usize,
+    ) -> Result<()> {
+        ensure!(p.len == resume, "LFM3 restored frontier mismatch");
+        Ok(())
+    }
+    fn history(&self, _: &Placement) {}
+    fn require_live(&self) -> Result<()> {
+        self.engine.require_live()?;
+        let pending = self.pending.take();
+        if !pending.is_empty() {
+            self.recurrent(&pending, false)?;
+        }
+        Ok(())
+    }
+    fn log_table_stats(&self, _: &str) {}
+    fn prefill_device(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            logit_rows <= tokens.len(),
+            "invalid LFM3 prefill logit range"
+        );
+        let (n, _) = self.packed(&[(p, tokens)], Some(pool))?;
+        let logits = (logit_rows > 0)
+            .then(|| self.head(n - logit_rows..n, n))
+            .transpose()?;
+        p.len += n;
+        Ok(logits)
+    }
+    fn packed_limits(&self) -> Option<Limits> {
+        let s = self.geometry();
+        Some(Limits {
+            rows: s.prefill_rows,
+            chunk_rows: s.prefill_rows,
+            max_context: s.max_context,
+            taps: None,
+        })
+    }
+    fn prefill_packed(
+        &self,
+        sequences: &mut [scheduler::PrefillSeq<'_, Placement, TargetOnly>],
+        pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        ensure!(
+            sequences
+                .iter()
+                .all(|s| s.start == s.placement.len && !s.neural),
+            "invalid LFM3 packed member frontier or drafter"
+        );
+        let (count, segments) = self.packed(
+            &sequences
+                .iter()
+                .map(|s| (&*s.placement, s.tokens))
+                .collect::<Vec<_>>(),
+            Some(pool),
+        )?;
+        for (s, span) in sequences.iter_mut().zip(&segments) {
+            s.placement.len = span.tokens.end;
+        }
+        crate::shared::prefill_packing::finish_members(
+            sequences.len(),
+            |i| {
+                let end = segments[i].rows.end;
+                self.head(end - 1..end, count)
+            },
+            on_logits,
+        )
+    }
+    fn verify_device(
+        &self,
+        s: &mut [(&mut Placement, &[u32])],
+        speculative: bool,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        self.verify(s, speculative, pool)
+    }
+    fn score_device(
+        &self,
+        s: &mut [(&mut Placement, &[u32])],
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        self.verify(s, false, pool)
+    }
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
+        rows
+    }
+    fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> Deferred {
+        let contexts = contexts.to_vec();
+        Deferred::new(
+            move || serde_json::json!({"kind":"lfm3_gqa","rows":rows,"contexts":contexts}),
+        )
+    }
+    fn prefill_draft(
+        &self,
+        _: &Placement,
+        _: usize,
+        _: &[u32],
+        _: Option<u32>,
+        _: &mut TargetOnly,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn draft(
+        &self,
+        _: &mut [scheduler::DraftSeq<'_, Placement, TargetOnly>],
+        _: &mut scheduler::DraftTiming,
+        _: &mut TokenSelector<'_>,
+    ) -> Result<Vec<Vec<u32>>> {
+        bail!("the LFM3 target checkpoint contains no neural drafter")
+    }
+    fn accept(
+        &self,
+        v: &mut [scheduler::Verified<'_, Placement, TargetOnly, ()>],
+        speculative: bool,
+    ) -> Result<()> {
+        if !speculative {
+            return Ok(());
+        }
+        let saved = self.pending.take();
+        ensure!(v.len() == saved.len(), "unmatched LFM3 proposal count");
+        let mut rollback = Vec::new();
+        let mut replay = Vec::new();
+        for (s, p) in v.iter().zip(&saved) {
+            let keep = s.kept.map_or(0, |(n, _)| n);
+            ensure!(
+                s.placement.slot == p.slot && s.start == p.len && keep <= s.rows.len(),
+                "LFM3 proposal frontier mismatch"
+            );
+            if keep < s.rows.len() {
+                rollback.push(p.clone());
+                if keep > 0 {
+                    replay.push((p, &s.rows[..keep]));
+                }
+            }
+        }
+        if !rollback.is_empty() {
+            self.recurrent(&rollback, false)?;
+        }
+        if !replay.is_empty() {
+            self.packed(&replay, None)?;
+        }
+        for (s, p) in v.iter_mut().zip(saved) {
+            s.placement.len = p.len + s.kept.map_or(0, |(n, _)| n);
+        }
+        Ok(())
+    }
+}
