@@ -175,10 +175,13 @@ impl Client {
     /// for these bodies.
     pub fn count_chat_tokens(&self, body: &Value) -> Result<u64> {
         crate::request::validate(&self.configuration, body)?;
+        // The body the chat request sends: the served model id, as `chat` sets it.
+        let mut chat = body.clone();
+        chat["model"] = json!(self.model);
         let mut request = self.authorize(self.agent.post(&format!("{}/v1/bench/count_tokens", self.base)));
         if let Some(token) = &self.token { request = request.set(BENCH_HEADER, token); }
         self.check()?;
-        let reply: Value = match request.send_json(body) {
+        let reply: Value = match request.send_json(chat) {
             Ok(response) => response.into_json()?,
             Err(ureq::Error::Status(404, _)) => return self.count_messages_tokens(body),
             Err(error) => return Err(anyhow::Error::new(error).context("exact chat count /v1/bench/count_tokens")),
@@ -528,6 +531,9 @@ mod tests {
                         }
                     }
                     let mut body = vec![0; length]; reader.read_exact(&mut body).unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    // Both counts name the served model, as the chat request does.
+                    assert_eq!(body["model"], "served-model", "{path}");
                     let status = if path == "/v1/bench/count_tokens" { code } else { 200 };
                     let reply = json!({"input_tokens": if path == "/v1/bench/count_tokens" { 8192 } else { 8191 },
                         "exact_token_count": true}).to_string();
@@ -537,7 +543,8 @@ mod tests {
                 }
                 paths
             });
-            let client = Client::new(&format!("http://{address}"), None, Arc::new(AtomicBool::new(false)));
+            let mut client = Client::new(&format!("http://{address}"), None, Arc::new(AtomicBool::new(false)));
+            client.model = "served-model".into();
             let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":1,"temperature":0});
             let counted = client.count_chat_tokens(&body);
             let paths = worker.join().unwrap();
