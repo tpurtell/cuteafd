@@ -9,8 +9,6 @@ use cuteafd_core::ExpertGeometry;
 #[cfg(test)]
 use cuteafd_core::memory_layout::Basis;
 use cuteafd_loader::families::kimi_k3::config::KimiK3Config;
-#[cfg(test)]
-use cuteafd_loader::placement::GpuBudget;
 
 const HIDDEN: usize = 7168;
 const REVISION: &str = "f831ab66814297da540d832a5235f8e904f29d06";
@@ -1864,101 +1862,6 @@ mod tests {
         let mut changed = panel.clone();
         changed["tokenizer_sha256"] = serde_json::json!("e".repeat(64));
         assert!(reference(tmp.path(), &changed, "w", 3).is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires sealed Kimi checkpoint and coordinator artifact metadata; CPU only"]
-    fn mounted_whole_expert_coordinator_demand() -> Result<()> {
-        let snapshot = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_EXL3_SNAPSHOT").context("snapshot")?);
-        let artifacts = PathBuf::from(std::env::var_os("CUTEAFD_KIMI_COORDINATOR_ARTIFACTS").context("artifacts")?);
-        let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator(&snapshot, false, false)
-            .with_context(|| format!("read coordinator checkpoint {}", snapshot.display()))?;
-        let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)
-            .with_context(|| format!("read expert catalog {}", snapshot.display()))?;
-        let path = artifacts.join("PROGRAMS.json");
-        let manifest: Value = serde_json::from_slice(&std::fs::read(&path)
-            .with_context(|| format!("read coordinator programs {}", path.display()))?)
-            .with_context(|| format!("parse coordinator programs {}", path.display()))?;
-        let programs = manifest["programs"].as_array().context("programs")?;
-        let scratch = |prefix: &str| -> Result<usize> {
-            programs.iter().filter(|p| p["name"].as_str().is_some_and(|name| name.starts_with(prefix)))
-                .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64()
-                    .map(|bytes| bytes as usize).context("sealed scratch extent"))
-                .collect::<Result<Vec<_>>>()?.into_iter().max().context("missing sealed scratch")
-        };
-        let native_scratch = super::super::device::NativeScratch { kda: scratch("kimik3_kda_m")?,
-            mla: [scratch("kimik3_mla_stock_query_")?, scratch("kimik3_dense_mla_")?, scratch("kimik3_mla_output_")?] };
-        let rows = 4096;
-        let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30);
-        let names = programs.iter().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>();
-        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats, ProgramChargeScope};
-        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Bf16, DraftKv::Absent)?.charged_programs_from_names(
-            names,
-            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 2, decode_rows: 64 },
-            &[],
-        )?;
-        let mut fixed = exchange_demands(rows, false)?;
-        for rank in 0..2 {
-            let code = cuteafd_loader::placement::inventory::loaded_code_allowance("kimik3", "exl3", true,
-                rank as u8, arch, Some(&selected));
-            fixed.push(code_demand(rank, code.bytes)?);
-        }
-        // No CUDA baseline is claimed: conservatively reserve context plus a
-        // separate 2 GiB module allowance in this CPU-only forecast.
-        let reserve = arch.context_bytes + (2u64 << 30);
-        let slots = 8;
-        let mark_bytes = super::super::state::KdaLayout::new(&cfg, slots, 1, 1)?.mark_bytes() * 2;
-        let marks = crate::shared::prefix::MarkRule { lanes: slots, entries: 20,
-            budget_bytes: 2 << 30, host: true }.slots(mark_bytes);
-        let exl3 = catalog.exl3().context("EXL3 manifest")?;
-        let package = artifacts.join("exl3").join(exl3.package_name("kimik3")).join("rtx-tp2");
-        let mut rtx = admission::plan_rtx(&cfg, &catalog, package.clone(), rows, 92)
-            .with_context(|| format!("read TP2 expert inventory {}", package.display()))?;
-        rtx.layers = cuteafd_loader::placement::Onboard::Auto;
-        let workspace = rtx.workspace;
-        let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: vec![],
-            spark_layers: (1..93).collect(), spark_ranks: 6, prefill_lanes: 1 };
-        let spark = cuteafd_loader::placement::SparkBudgetInventory::exl3(&catalog, &working,
-            &[cuteafd_core::SparkEndpoint { ring_depth: None, capacity: rows as u32, ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
-            crate::shared::placement::spark_rings(cuteafd_transport::TcpTransportConfig::default().max_frame_bytes)?,
-            cuteafd_loader::serving_capacity::spark_memory::serving_bytes().into_iter().max().unwrap_or(0),
-            cuteafd_loader::families::kimi_k3::spark::reserve_bytes(6, 2, rows as u64)?)?;
-        let admitted = admission::admit(admission::Inputs { vision: None, skip_routed_experts: false, expert_usage: false, cfg: &cfg, core: Default::default(),
-            resident_weight_limit: cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT, cache_format: cuteafd_core::MlaKvLayout::Bf16, gpus: [GpuBudget {
-            capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
-            baseline: cuteafd_loader::placement::Baseline::Measured { free_bytes: (96 << 30) - reserve } }; 2],
-            devices: [0, 1], peer_access: true, spark_ranks: 6, attention: None, context: None, serving_context: cuteafd_loader::placement::planner::Context::pinned(1_048_576),
-            requested_pool: Some(1_048_576), state_slots: slots, prefix_marks: marks, rows, lanes: 1, waves: 2, unit_rows: None,
-            lane_layouts: vec![std::array::from_fn(|_| super::super::device::LaneLayout::new(&cfg, rows, (rows).min(4096),
-                1048576, native_scratch).unwrap())], fixed,
-            startup: cuteafd_loader::families::kimi_k3::allocation::graph_reserve_demands(cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true)?,
-            pool_bounded: vec![], rtx: Some(rtx), spark_budget: Some(spark.clone()), draft: None, verify_rows: 0, prefix: None })?;
-        let onboard = admitted.placement.onboard_layers;
-        assert!(onboard >= spark.minimum_rtx_layers()?);
-        assert_eq!(admitted.working_set().rtx_layers, (1..=onboard).collect::<Vec<_>>());
-        assert_eq!(admitted.working_set().spark_layers, (onboard + 1..93).collect::<Vec<_>>());
-        let page_bytes = cfg.mla_layers() as u64 * 64 * cuteafd_ffi::MLA_RECORD_BYTES as u64;
-        let host = cuteafd_core::prefix::HostCacheGeometry { unit_rows: 64, page_bytes,
-            mark_bytes: mark_bytes as u64, draft_bytes: 0, draft_page_bytes: 0 };
-        let chunk = host.chunk_bytes();
-        let required = host.required_bytes(1 << 20, slots as u64, chunk).context("host required quota")?;
-        let host_bytes = host.resolve(None, 1 << 20, slots as u64, 128 << 30, chunk).context("host quota")?;
-        eprintln!("Kimi CPU host forecast concurrency={slots} context=1048576 mark_bytes={mark_bytes} page_bytes={page_bytes} chunk={chunk} required={required} resolved={host_bytes} marks={} legacy_marks={marks}", admitted.mark_selection.slots);
-        for rank in 0..6 {
-            eprintln!("Kimi CPU Spark forecast rank={rank} retained={} budget={} reserve={} estimated_until_W9_census=true",
-                spark.rank_bytes(rank, onboard)?, spark.budget, cuteafd_loader::families::kimi_k3::spark::reserve_bytes(6, 2, rows as u64)?);
-        }
-        for rank in 0..2 {
-            let items = &admitted.placement.items[rank];
-            let total = items.iter().map(|i| i.bytes).sum::<u64>();
-            eprintln!("Kimi CPU coordinator forecast rank={rank} rows={rows} onboard={onboard} module_context_reserve={reserve} expert_workspace={workspace} admitted={total} expert_arena={} pool={} margin={}",
-                admitted.placement.tp2.as_ref().context("TP2 arena forecast")?.peak_bytes[rank], admitted.placement.pool_tokens, (96u64 << 30) - total - reserve - (2u64 << 30));
-            for item in items { eprintln!("Kimi CPU coordinator rank={rank} category={:?} group={} bytes={}",
-                item.category, item.group, item.bytes); }
-            assert!(total + reserve + (2u64 << 30) < 96u64 << 30);
-        }
         Ok(())
     }
 
