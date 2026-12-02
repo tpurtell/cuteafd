@@ -6,6 +6,7 @@ use super::{
     storage::Plane,
 };
 use crate::shared::{
+    decode_graph::device::Cycle,
     memory::device::Allocation,
     prefill_packing::{Limits, MemberOutcome},
     prefill_pipeline::UnitSegment,
@@ -44,6 +45,8 @@ struct RecurrentBackup<'a> {
 pub struct Runtime<'a> {
     pub engine: Engine<'a>,
     decode_rows: usize,
+    served_context: usize,
+    host: Option<cuteafd_hostcache::config::Config>,
     profile: RefCell<[f64; 2]>,
     backups: Vec<RecurrentBackup<'a>>,
     pending: RefCell<Vec<Placement>>,
@@ -51,7 +54,13 @@ pub struct Runtime<'a> {
 impl<'a> Runtime<'a> {
     /// History proposals use only target tokens. Prior conv bytes are saved;
     /// ring slack already protects the committed window against one append.
-    pub fn new(engine: Engine<'a>, decode_rows: usize, history: bool) -> Result<Self> {
+    pub fn new(
+        engine: Engine<'a>,
+        decode_rows: usize,
+        served_context: usize,
+        host: Option<cuteafd_hostcache::config::Config>,
+        history: bool,
+    ) -> Result<Self> {
         ensure!(
             decode_rows > 0
                 && engine
@@ -59,6 +68,10 @@ impl<'a> Runtime<'a> {
                     .iter()
                     .all(|r| decode_rows <= r.work.capacity && decode_rows <= r.work.head_rows),
             "LFM3 decode head capacity"
+        );
+        ensure!(
+            served_context > 0 && served_context <= engine.ranks[0].work.context,
+            "LFM3 served context differs from admission"
         );
         let mut backups = Vec::new();
         if history {
@@ -89,6 +102,8 @@ impl<'a> Runtime<'a> {
         Ok(Self {
             engine,
             decode_rows,
+            served_context,
+            host,
             profile: RefCell::new([0.0; 2]),
             backups,
             pending: RefCell::default(),
@@ -140,6 +155,7 @@ impl<'a> Runtime<'a> {
         &self,
         members: &[(&Placement, &[u32])],
         pool: Option<&RefPagePool>,
+        cycle: Option<Cycle>,
     ) -> Result<(usize, Vec<UnitSegment>)> {
         let base = &self.engine.ranks[0];
         let cap = &base.cache.layout;
@@ -153,7 +169,7 @@ impl<'a> Runtime<'a> {
                 .checked_add(input.len())
                 .context("LFM3 sequence overflow")?;
             ensure!(
-                !input.is_empty() && end <= base.work.context,
+                !input.is_empty() && end <= self.served_context,
                 "invalid LFM3 append"
             );
             let writes = p
@@ -182,7 +198,7 @@ impl<'a> Runtime<'a> {
                 head: false,
             });
         }
-        let tables = Tables::new(
+        let mut tables = Tables::new(
             &segments,
             tokens.len(),
             base.work.context,
@@ -196,7 +212,11 @@ impl<'a> Runtime<'a> {
                 })
             },
         )?;
-        self.engine.forward(&tables, &tokens, &segments)?;
+        if cycle.is_some() {
+            tables.decode_stride(cap.pages, base.work.context)?;
+        }
+        self.engine
+            .forward_mode(&tables, &tokens, &segments, cycle)?;
         Ok((tokens.len(), segments))
     }
     fn head(&self, range: std::ops::Range<usize>, live: usize) -> Result<DeviceLogits> {
@@ -216,6 +236,7 @@ impl<'a> Runtime<'a> {
         members: &mut [(&mut Placement, &[u32])],
         speculative: bool,
         pool: &RefPagePool,
+        cycle: Option<Cycle>,
     ) -> Result<Option<DeviceLogits>> {
         ensure!(
             self.pending.borrow().is_empty(),
@@ -232,6 +253,7 @@ impl<'a> Runtime<'a> {
         let (count, _) = self.packed(
             &members.iter().map(|(p, i)| (&**p, *i)).collect::<Vec<_>>(),
             Some(pool),
+            cycle,
         )?;
         let logits = self.head(0..count, count)?;
         if !speculative {
@@ -256,7 +278,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         scheduler::Geometry {
             family: "lfm3",
             vocab_size: 128000,
-            max_context: r.work.context,
+            max_context: self.served_context,
             slots: r.cache.layout.slots,
             prefill_rows: r.work.capacity,
             decode_rows: self.decode_rows,
@@ -264,6 +286,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
     }
     fn library(&self) -> &'a NativeLibrary {
         self.engine.ranks[0].stream.device.library
+    }
+    fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
+        selector.reserve_sampler()
     }
     fn profile(&self) -> &RefCell<[f64; 2]> {
         &self.profile
@@ -279,10 +304,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
         );
         let family = self.engine.prefix()?;
         let layout = family.layout();
-        let shape = self.geometry();
-        let args = args.with_scoring(shape.decode_rows, shape.prefill_rows, shape.vocab_size)?;
-        let host = args
-            .host_config(layout, shape.max_context, shape.slots)?
+        let host = self
+            .host
+            .clone()
             .map(|config| {
                 let owners = self
                     .engine
@@ -348,9 +372,10 @@ impl<'a> Backend<'a> for Runtime<'a> {
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> {
         self.engine.require_live()?;
-        let pending = self.pending.take();
+        let mut pending = self.pending.borrow_mut();
         if !pending.is_empty() {
             self.recurrent(&pending, false)?;
+            pending.clear();
         }
         Ok(())
     }
@@ -366,13 +391,47 @@ impl<'a> Backend<'a> for Runtime<'a> {
             logit_rows <= tokens.len(),
             "invalid LFM3 prefill logit range"
         );
-        let (n, _) = self.packed(&[(p, tokens)], Some(pool))?;
+        let (n, _) = self.packed(&[(p, tokens)], Some(pool), None)?;
         let logits = (logit_rows > 0)
             .then(|| self.head(n - logit_rows..n, n))
             .transpose()?;
         p.len += n;
         Ok(logits)
     }
+    fn streamed_prefill_scoring(&self) -> bool {
+        true
+    }
+
+    fn prefill_scoring(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        position: usize,
+        probe: &probe::ProbeRef,
+        pool: &RefPagePool,
+    ) -> Result<Option<probe::ScoreLogits>> {
+        ensure!(
+            logit_rows <= tokens.len(),
+            "invalid LFM3 scored prefill range"
+        );
+        let (live, _) = self.packed(&[(p, tokens)], Some(pool), None)?;
+        p.len += live;
+        if logit_rows == 0 {
+            return Ok(None);
+        }
+        let first = live - logit_rows;
+        let scoring = probe::ScoringRows {
+            consumer: probe,
+            position,
+        };
+        for span in probe::head_spans(logit_rows, self.engine.ranks[0].work.head_rows)? {
+            let logits = self.head(first + span.start..first + span.end, live)?;
+            scoring.record(self.library(), span.start, &logits)?;
+        }
+        Ok(Some(probe::ScoreLogits::Recorded))
+    }
+
     fn packed_limits(&self) -> Option<Limits> {
         let s = self.geometry();
         Some(Limits {
@@ -400,6 +459,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
                 .map(|s| (&*s.placement, s.tokens))
                 .collect::<Vec<_>>(),
             Some(pool),
+            None,
         )?;
         for (s, span) in sequences.iter_mut().zip(&segments) {
             s.placement.len = span.tokens.end;
@@ -419,14 +479,23 @@ impl<'a> Backend<'a> for Runtime<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.verify(s, speculative, pool)
+        self.verify(
+            s,
+            speculative,
+            pool,
+            Some(if speculative {
+                Cycle::Verify
+            } else {
+                Cycle::Decode
+            }),
+        )
     }
     fn score_device(
         &self,
         s: &mut [(&mut Placement, &[u32])],
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.verify(s, false, pool)
+        self.verify(s, false, pool, None)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         rows
@@ -463,11 +532,11 @@ impl<'a> Backend<'a> for Runtime<'a> {
         if !speculative {
             return Ok(());
         }
-        let saved = self.pending.take();
+        let mut saved = self.pending.borrow_mut();
         ensure!(v.len() == saved.len(), "unmatched LFM3 proposal count");
         let mut rollback = Vec::new();
         let mut replay = Vec::new();
-        for (s, p) in v.iter().zip(&saved) {
+        for (s, p) in v.iter().zip(saved.iter()) {
             let keep = s.kept.map_or(0, |(n, _)| n);
             ensure!(
                 s.placement.slot == p.slot && s.start == p.len && keep <= s.rows.len(),
@@ -484,10 +553,20 @@ impl<'a> Backend<'a> for Runtime<'a> {
             self.recurrent(&rollback, false)?;
         }
         if !replay.is_empty() {
-            self.packed(&replay, None)?;
+            self.packed(&replay, None, None)?;
         }
-        for (s, p) in v.iter_mut().zip(saved) {
+        for (s, p) in v.iter_mut().zip(saved.iter()) {
             s.placement.len = p.len + s.kept.map_or(0, |(n, _)| n);
+        }
+        saved.clear();
+        Ok(())
+    }
+
+    fn cancel(&self, placement: &Placement) -> Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        if let Some(index) = pending.iter().position(|p| p.slot == placement.slot) {
+            self.recurrent(std::slice::from_ref(&pending[index]), false)?;
+            pending.swap_remove(index);
         }
         Ok(())
     }

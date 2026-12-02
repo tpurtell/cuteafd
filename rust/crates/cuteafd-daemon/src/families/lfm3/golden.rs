@@ -1,13 +1,9 @@
 //! Score generated positions on an exact schema-2 vendor token window through the native target.
 use super::{
-    batch::{Placement as Address, Tables},
     engine::{Capacity, Engine},
     prefix::Placement,
 };
-use crate::shared::{
-    golden_scores::{DenseRowMetrics, ReferenceRows},
-    prefill_pipeline::UnitSegment,
-};
+use crate::shared::golden_scores::{DenseRowMetrics, ReferenceRows};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{GqaKvFormat, KvPrecision};
 use cuteafd_engine::prefix::PrefixFamily;
@@ -41,6 +37,9 @@ pub(crate) struct Args {
     /// One row exercises the cached decode route. Larger chunks exercise packed prefill.
     #[arg(long, default_value_t = 64)]
     prefill_chunk: usize,
+    /// Check that an independent restored slot and its copied partial page reproduce the source exactly.
+    #[arg(long)]
+    prefix_check_at: Option<usize>,
     #[arg(long, default_value = "fp8")]
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
@@ -158,16 +157,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
     .context("missing LFM3 reference rows")?;
     let formats = KvFormats::resolve(Some(args.gqa_kv_cache), Some(args.swa_kv_cache))?;
     let checkpoint = Checkpoint::open(&args.snapshot)?;
-    let manifest: serde_json::Value = read(&args.manifest)?;
-    ensure!(
-        manifest["capability"] == serde_json::json!([12, 0])
-            && manifest["sparkinfer_revision"]
-                .as_str()
-                .is_some_and(|s| s.len() == 40),
-        "invalid LFM3 native SM120 manifest"
-    );
+    let manifest = super::programs::manifest(&args.manifest)?;
     // SAFETY: explicitly selected native coordinator library from the reviewed development build.
     let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
+    library.cuda_set_device(args.device)?;
     let programs = library.programs()?.with_manifest_value(manifest.clone())?;
     let mut devices = vec![args.device];
     devices.extend(args.split_device);
@@ -175,16 +168,20 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let chunk = args.prefill_chunk.min(context);
     let cap = Capacity {
         rows: chunk,
-        pages: context.div_ceil(64),
-        sequences: 1,
-        marks: 0,
+        pages: context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
+        sequences: if args.prefix_check_at.is_some() { 2 } else { 1 },
+        marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
         context,
         head_rows: 1,
     };
     let engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
     let prefix = engine.prefix()?;
+    let prefix_check = args
+        .prefix_check_at
+        .map(|n| super::prefix_probe::check(&engine, &prefix, &win.tokens[..context], n, chunk))
+        .transpose()?;
     let mut placement = Placement {
-        pages: (0..cap.pages)
+        pages: (0..context.div_ceil(64))
             .map(u32::try_from)
             .collect::<Result<_, _>>()?,
         slot: 0,
@@ -198,34 +195,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let mut host = vec![0u8; meta.vocab * 4];
     for first in (0..context).step_by(chunk) {
         let end = (first + chunk).min(context);
-        let unit = UnitSegment {
-            sequence: 0,
-            rows: 0..end - first,
-            tokens: first..end,
-            prompt_end: end == context,
-            snapshot: false,
-            head: false,
-        };
-        let tables = Tables::new(
-            std::slice::from_ref(&unit),
-            end - first,
-            context,
-            engine.ranks[0].cache.layout.ring,
-            cap.pages,
-            1,
-            |_| {
-                Ok(Address {
-                    pages: &placement.pages,
-                    slot: placement.slot,
-                })
-            },
-        )?;
-        engine.forward(
-            &tables,
-            &win.tokens[first..end],
-            std::slice::from_ref(&unit),
-        )?;
-        placement.len = end;
+        super::prefix_probe::append(&engine, &mut placement, &win.tokens[first..end])?;
         while let Some(&(raw_idx, pos)) = wanted.peek() {
             // Vendor rows predict the token at pos from the hidden state at pos-1.
             if pos > end {
@@ -258,7 +228,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
-        "source":manifest["sparkinfer_revision"],"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "source":manifest["sparkinfer_revision"],"prefix_check":prefix_check,"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
         "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
         "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
     );

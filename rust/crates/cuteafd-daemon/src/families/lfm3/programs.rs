@@ -4,6 +4,17 @@ use cuteafd_ffi::programs::{BoundProgram, ProgramSpec, Programs};
 use cuteafd_loader::families::lfm3::cache::{KvFormats, PAGE_ROWS};
 use serde_json::{json, Value};
 
+/// The private SM120 development package is frozen independently of the v8 pin.
+pub(super) fn manifest(path: &std::path::Path) -> Result<Value> {
+    let value: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+    ensure!(
+        value["capability"] == json!([12, 0])
+            && value["sparkinfer_revision"] == "f128dbbfd2d52bb579139b8f0e51ca70c524b9d5",
+        "LFM3 requires the pinned private native SM120 package"
+    );
+    Ok(value)
+}
+
 pub struct Contract {
     name: String,
     pointers: &'static [&'static str],
