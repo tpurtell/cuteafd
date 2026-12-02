@@ -73,18 +73,25 @@ impl Policy {
     /// cover every active request in verifier order. Returns how many of each
     /// request's tokens are the drafter's own; the rest are a history copy.
     pub fn shape(&mut self, proposals: &mut [Proposal<'_>], rows: usize) -> Vec<usize> {
-        self.shape_with_padding(proposals, rows, |_| None)
+        self.shape_with_padding(proposals, rows, None, |_| None)
     }
 
+    /// [`Self::shape`] with a per-sequence row cap and the verifier's padded
+    /// shapes. `per_sequence` counts the anchor, so a request keeps at most
+    /// `per_sequence - 1` drafted plus copied tokens; the cap applies to the
+    /// drafter's tokens and the copy extension before the `rows` budget fit.
+    /// `None` leaves only the batched `rows` budget.
     pub fn shape_with_padding(&mut self, proposals: &mut [Proposal<'_>], rows: usize,
-        bucket: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+        per_sequence: Option<usize>, bucket: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+        let most = drafts_per_sequence(per_sequence);
         let mut neural = Vec::with_capacity(proposals.len());
         for proposal in proposals.iter_mut() {
-            let kept = self.history.refine(proposal.id, proposal.tokens.len(), proposal.head);
+            let kept = self.history.refine(proposal.id, proposal.tokens.len().min(most), proposal.head);
             proposal.tokens.truncate(kept);
             if kept > 0 && self.history.spec().copy > 0 {
                 if let Some(tail) = copy::continuation(proposal.history, proposal.tokens, proposal.greedy) {
-                    let extension = self.history.extend_copy(proposal.id, tail.len());
+                    let room = most.saturating_sub(proposal.tokens.len());
+                    let extension = self.history.extend_copy(proposal.id, tail.len().min(room));
                     proposal.tokens.extend_from_slice(&tail[..extension]);
                 }
             }
@@ -94,6 +101,7 @@ impl Policy {
         for ((proposal, length), neural) in proposals.iter_mut().zip(self.history.settle_with_padding(&ids, rows, bucket)).zip(&mut neural) {
             proposal.tokens.truncate(length);
             *neural = (*neural).min(length);
+            debug_assert!(proposal.tokens.len() <= most, "verify rows exceed the per-sequence cap");
         }
         neural
     }
@@ -244,6 +252,12 @@ pub(crate) fn replay_trace() -> Option<&'static Trace> {
 /// One request's verified round. `rows` is the verifier rows executed and
 /// `accepted` the accepted inputs, both with the anchor; `censored` when
 /// verification stopped for a reason other than a miss.
+/// Drafted plus copied tokens one request may verify under a per-sequence
+/// row cap that counts its anchor; `None` is unlimited.
+pub(crate) fn drafts_per_sequence(per_sequence: Option<usize>) -> usize {
+    per_sequence.map_or(usize::MAX, |rows| rows.saturating_sub(1))
+}
+
 pub(crate) fn outcome(id: u64, rows: usize, accepted: usize, censored: bool) -> DraftOutcome {
     DraftOutcome { id, proposed: rows.saturating_sub(1), accepted: accepted.saturating_sub(1), censored }
 }
@@ -290,6 +304,49 @@ mod tests {
             Proposal { id: 1, tokens: &mut first, head: None, history: &history, greedy: false },
             Proposal { id: 2, tokens: &mut second, head: None, history: &history, greedy: true }], 7);
         assert_eq!((neural, first.len(), second.len()), (vec![3, 2], 3, 2));
+    }
+
+    /// One agreeing request with a 7-token block and a long history copy.
+    fn copy_round(per_sequence: Option<usize>, room: usize, rows: usize) -> (Vec<usize>, Vec<u32>) {
+        let mut policy = Policy::new(length(None), 7, HeadScore::None);
+        let mut history: Vec<u32> = (0..8).collect();
+        history.extend(100..160);
+        history.extend(50..60);
+        history.extend(0..8);
+        assert_eq!(policy.plan(&[(1, room)], rows), [7]);
+        let mut tokens: Vec<u32> = (100..107).collect();
+        // Warm the copy track so it keeps more than its cold explore.
+        for _ in 0..8 {
+            let mut warm = tokens.clone();
+            let shaped = policy.shape_with_padding(&mut [Proposal { id: 1, tokens: &mut warm, head: None,
+                history: &history, greedy: true }], rows, per_sequence, |_| None);
+            policy.observe(&[outcome(1, warm.len() + 1, warm.len() + 1, false)]);
+            assert_eq!(shaped, [7]);
+            policy.plan(&[(1, room)], rows);
+        }
+        let neural = policy.shape_with_padding(&mut [Proposal { id: 1, tokens: &mut tokens, head: None,
+            history: &history, greedy: true }], rows, per_sequence, |_| None);
+        (neural, tokens)
+    }
+
+    #[test]
+    fn a_per_sequence_cap_bounds_the_copy_extension_and_none_leaves_it_unchanged() {
+        // Uncapped: the copy extends the 7 drafts past one ERNIE wave (anchor + 7 = 8 rows).
+        let (neural, tokens) = copy_round(None, 56, 64);
+        assert_eq!(neural, [7]);
+        assert!(tokens.len() + 1 > 8, "uncapped copy rows {}", tokens.len() + 1);
+        assert_eq!(&tokens[..7], &(100..107).collect::<Vec<u32>>()[..]);
+        // Capped at 8 rows (the scheduler also caps the plan's room): 7 tokens, no copy.
+        let (neural, tokens) = copy_round(Some(8), drafts_per_sequence(Some(8)), 64);
+        assert_eq!((neural, tokens.len() + 1), (vec![7], 8));
+        // A cap above the drafts keeps the copy up to the cap, before the budget fit.
+        let (neural, tokens) = copy_round(Some(12), drafts_per_sequence(Some(12)), 64);
+        assert_eq!((neural, tokens.len() + 1), (vec![7], 12));
+        assert_eq!(tokens, (100..111).collect::<Vec<u32>>());
+        // The policy-side cap holds even if a caller passes the uncapped room.
+        let (_, tokens) = copy_round(Some(8), 56, 64);
+        assert_eq!(tokens.len() + 1, 8);
+        assert_eq!((drafts_per_sequence(None), drafts_per_sequence(Some(1))), (usize::MAX, 0));
     }
 
     #[test]

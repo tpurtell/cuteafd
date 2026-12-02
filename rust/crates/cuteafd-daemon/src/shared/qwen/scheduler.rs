@@ -109,6 +109,11 @@ pub(crate) trait Backend<'a> {
     /// SWA rollback ring allows fewer rows than the batched `decode_rows`
     /// budget override this without reducing batched `decode_rows`.
     fn scoring_verify_capacity(&self) -> usize { self.geometry().decode_rows }
+    /// Most verify rows one sequence may carry in a speculative round: its
+    /// anchor plus drafted and history-copied tokens. `None` (the default)
+    /// bounds a sequence only by the batched `decode_rows` budget; families
+    /// whose verify waves hold fewer rows per sequence return their limit.
+    fn max_verify_rows_per_sequence(&self) -> Option<usize> { None }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
@@ -510,6 +515,16 @@ mod verify_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn per_sequence_verify_cap_bounds_each_requests_draft_room() {
+        // Default: only the batch's spare rows bound a request.
+        assert_eq!(super::draft_room(56, None), 56);
+        // An 8-row cap counts the anchor: 7 drafts, and never more than the batch can spare.
+        assert_eq!(super::draft_room(56, Some(8)), 7);
+        assert_eq!(super::draft_room(3, Some(8)), 3);
+        assert_eq!(super::draft_room(56, Some(1)), 0);
     }
 
     #[test]
@@ -1492,6 +1507,12 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
 /// One round of lane 0: draft, verify, select, emit and commit. `None` when
 /// the step failed and its requests were released.
 #[allow(clippy::too_many_arguments)]
+/// Drafts one request may plan in a round: the batch's spare verify rows,
+/// capped by the family's per-sequence verify rows (anchor included).
+fn draft_room(room: usize, per_sequence: Option<usize>) -> usize {
+    room.min(history::drafts_per_sequence(per_sequence))
+}
+
 async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geometry: &Geometry, drafts: Drafts,
     lane: &mut DecodeLane, active: &mut Vec<Active<'_, B::Placement, B::Draft>>,
     shared: &mut Option<Policy>, selector: &mut TokenSelector<'_>,
@@ -1503,8 +1524,10 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let (steps_before, draft_s_before) = (lane.timing.steps, lane.timing.seconds);
     // Each sequence verifies its next token plus its drafts within the decode programs' rows.
     let room = geometry.decode_rows.saturating_sub(active.len());
+    let per_sequence = engine.max_verify_rows_per_sequence();
     let limits: Vec<usize> = active.iter().map(|a| if probe::no_speculation(&a.job.probe) { 0 } else {
-        room.min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len() - 1)
+        draft_room(room, per_sequence)
+            .min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len() - 1)
             .min(reserved_drafts(a.placement.len(), a.placement.units().len(), cache.pool().page_rows())) }).collect();
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
@@ -1534,7 +1557,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).map(|(a, tokens)| Proposal {
                 id: a.ticket.id(), tokens, head: engine.draft_head(&a.draft), history: &a.history,
                 greedy: a.job.sampling.is_greedy() }).collect();
-            policy.shape_with_padding(&mut shaped, geometry.decode_rows, |rows|
+            policy.shape_with_padding(&mut shaped, geometry.decode_rows, per_sequence, |rows|
                 engine.verify_explore_bucket(rows))
         }
         None => vec![0; active.len()],

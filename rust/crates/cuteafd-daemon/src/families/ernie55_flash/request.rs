@@ -478,9 +478,23 @@ pub(super) struct VerifyWave {
 }
 
 impl SpecVerify {
+    /// Verify rows per sequence (anchor plus drafts and history copy) one
+    /// wave admits. The scheduler caps proposals to it through
+    /// `Backend::max_verify_rows_per_sequence`.
+    pub(crate) const MAX_ROWS_PER_SEQ: usize = 8;
+    /// Verify rows one round admits across all sequences: ERNIE's fixed
+    /// 64-row decode budget (`DecodeRowSupport::fixed(64)`, the scheduler's `decode_rows`).
+    pub(crate) const MAX_ROWS: usize = 64;
+
     pub fn new(sequences: &mut [(&mut Placement, &[u32])], limits: BatchLimits, pool: &RefPagePool) -> Result<Self> {
-        ensure!(sequences.iter().all(|(_, s)| (1..=8).contains(&s.len()))
-            && sequences.iter().map(|(_,s)| s.len()).sum::<usize>() <= 64, "ERNIE draft verify exceeds admitted wave rows");
+        let rows: Vec<usize> = sequences.iter().map(|(_, s)| s.len()).collect();
+        let total = rows.iter().sum::<usize>();
+        ensure!(rows.iter().all(|r| (1..=Self::MAX_ROWS_PER_SEQ).contains(r)),
+            "ERNIE draft verify exceeds admitted wave rows: per-sequence rows {rows:?} outside 1..={} (total {total}, at most {}, head rows {})",
+            Self::MAX_ROWS_PER_SEQ, Self::MAX_ROWS, limits.head_rows);
+        ensure!(total <= Self::MAX_ROWS,
+            "ERNIE draft verify exceeds admitted wave rows: total {total} above {} (per-sequence rows {rows:?}, head rows {})",
+            Self::MAX_ROWS, limits.head_rows);
         Ok(Self { append: DecodeAppend::new(sequences, limits, pool, true)? })
     }
 
@@ -600,6 +614,32 @@ mod tests {
             vocab: 201216,
             layers: 43,
         }
+    }
+
+    #[test]
+    fn ernie_verify_admits_the_per_sequence_cap_and_refuses_one_row_more() -> Result<()> {
+        // C8 with a history-copy extension once sent 9+ rows for one sequence (#28).
+        for (rows, admitted) in [(SpecVerify::MAX_ROWS_PER_SEQ, true), (SpecVerify::MAX_ROWS_PER_SEQ + 1, false)] {
+            let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
+            let mut placements = (0..8).map(|slot| Ok::<_, anyhow::Error>(Placement {
+                units: pool.alloc(2)?, slot: 63-slot, len: 254, state_len: 254, pending: false
+            })).collect::<Result<Vec<_>>>()?;
+            let tokens = (0..8).map(|i| vec![11+i as u32; if i == 3 { rows } else { 1 }]).collect::<Vec<_>>();
+            let mut seq = placements.iter_mut().zip(&tokens).map(|(p,t)| (p,t.as_slice())).collect::<Vec<_>>();
+            assert_eq!(SpecVerify::new(&mut seq, BatchLimits {pages:128,slots:64,..limits()}, &pool).is_ok(), admitted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_scheduler_cap_is_the_verify_wave_limit() {
+        // The backend hook must hand the scheduler this exact constant.
+        let backend = include_str!("executor/backend.rs");
+        let hook = backend.split("fn max_verify_rows_per_sequence(&self) -> Option<usize> {").nth(1)
+            .expect("ERNIE overrides max_verify_rows_per_sequence");
+        assert!(hook.split('}').next().unwrap().trim() == "Some(super::super::request::SpecVerify::MAX_ROWS_PER_SEQ)");
+        // The round total equals the planned decode budget the scheduler fits to.
+        assert_eq!(SpecVerify::MAX_ROWS, cuteafd_loader::plan::families::ernie55_flash::DECODE_ROWS as usize);
     }
 
     #[test]

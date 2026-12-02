@@ -479,6 +479,9 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         rows
     }
+    fn max_verify_rows_per_sequence(&self) -> Option<usize> {
+        Some(super::super::request::SpecVerify::MAX_ROWS_PER_SEQ)
+    }
     fn verify_attention_trace(
         &self,
         _: &[Vec<usize>],

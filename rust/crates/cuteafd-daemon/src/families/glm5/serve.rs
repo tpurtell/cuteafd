@@ -1310,7 +1310,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
             id: a.ticket.id(), tokens, head: d.as_ref().map(|d| d.confidence.as_slice()), history: &a.history, greedy: a.job.sampling.is_greedy() }).collect();
         let min_end = active.iter().map(|a| a.placement.len + 1).max().unwrap_or(1);
         let max_end = active.iter().zip(&limits).map(|(a, &room)| a.placement.len + room + 1).max().unwrap_or(min_end);
-        policy.shape_with_padding(&mut shaped, DECODE_ROWS, |rows|
+        policy.shape_with_padding(&mut shaped, DECODE_ROWS, None, |rows|
             Some(engine.verify_explore_bucket(rows, min_end, max_end)));
     }
     let sequences: Vec<Vec<u32>> = active.iter().zip(&proposals).map(|(a, proposal)| {
