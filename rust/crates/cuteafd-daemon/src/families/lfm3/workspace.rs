@@ -7,7 +7,10 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{arena_class::ReadWrite, ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer as B;
-use cuteafd_loader::{families::lfm3::cache::KvFormats, serving_capacity::WeightArenaLayout};
+use cuteafd_loader::families::lfm3::{
+    cache::KvFormats,
+    workspace::{workspace_layout, ORDERED_UPLOADS},
+};
 
 pub struct Workspace<'a> {
     _arena: DeviceArena<'a, ReadWrite>,
@@ -41,83 +44,7 @@ pub struct Workspace<'a> {
     pub logits: B,
 }
 
-/// One pinned source per stable destination and stream, retained by NativeLibrary.
-pub(crate) const ORDERED_UPLOADS: [&str; 9] = [
-    "tokens",
-    "positions",
-    "full_slots",
-    "ring_slots",
-    "step_slots",
-    "state_slots",
-    "first",
-    "pages",
-    "probabilities",
-];
-
 impl<'a> Workspace<'a> {
-    pub fn layout(
-        name: &str,
-        ranks: usize,
-        rows: usize,
-        context: usize,
-        head_rows: usize,
-        formats: KvFormats,
-        scratch: usize,
-    ) -> Result<WeightArenaLayout> {
-        ensure!(
-            matches!(ranks, 1 | 2)
-                && rows > 0
-                && head_rows > 0
-                && head_rows <= rows
-                && context > 0
-                && context <= 262144
-                && scratch > 0,
-            "invalid LFM3 workspace geometry"
-        );
-        let bytes = |rows: usize, width: usize, element: usize| {
-            rows.checked_mul(width)
-                .and_then(|n| n.checked_mul(element))
-                .context("LFM3 workspace extent overflow")
-        };
-        let (channels, heads, kv_heads) = (2048 / ranks, 16 / ranks, 4 / ranks);
-        let h = bytes(rows, 2048, 2)?;
-        let table = bytes(context, 64, 2)?;
-        let i32s = bytes(rows, 1, 4)?;
-        let i64s = bytes(rows, 1, 8)?;
-        WeightArenaLayout::new(
-            name,
-            [
-                ("hidden", h),
-                ("norm", h),
-                ("projection", bytes(rows, 3 * channels, 2)?),
-                ("operator", bytes(rows, channels, 2)?),
-                ("delta", h),
-                ("gate", bytes(rows, heads, 2)?),
-                (
-                    "step",
-                    bytes(rows, formats.sliding().record_bytes(kv_heads, 128), 1)?,
-                ),
-                ("scratch", scratch),
-                ("expert_ids", i32s),
-                ("probabilities", i32s),
-                ("global_cos", table),
-                ("global_sin", table),
-                ("sliding_cos", table),
-                ("sliding_sin", table),
-                ("tokens", i32s),
-                ("positions", i64s),
-                ("full_slots", i64s),
-                ("ring_slots", i64s),
-                ("state_slots", i32s),
-                ("first", i32s),
-                ("pages", bytes(rows, context.div_ceil(64), 4)?),
-                ("step_slots", i64s),
-                ("logits", bytes(head_rows, 128000 / ranks, 2)?),
-            ]
-            .map(|(name, n)| (name.to_owned(), n)),
-        )
-    }
-
     pub fn new(
         stream: &Stream<'a>,
         lane: usize,
@@ -128,7 +55,7 @@ impl<'a> Workspace<'a> {
         formats: KvFormats,
         scratch: usize,
     ) -> Result<Self> {
-        let layout = Self::layout(
+        let layout = workspace_layout(
             &format!("lfm3.workspace.gpu{}.lane{lane}", stream.device.id),
             ranks,
             rows,

@@ -2,6 +2,8 @@
 use crate::families::lfm3::{Config, Layer, ModelWeights};
 use crate::plan::{checkpoint::Checkpoint, family::*, format, names::indexed, spec::*};
 
+mod placement;
+
 pub struct Lfm3;
 pub static LFM3: Lfm3 = Lfm3;
 
@@ -140,6 +142,18 @@ impl Family for Lfm3 {
 }
 
 impl FamilyModel for Model {
+    fn contract_admission(&self) -> bool {
+        true
+    }
+    fn placement(
+        &self,
+        input: &crate::plan::PlanInput,
+        report: &mut crate::plan::PlanReport,
+        options: &mut crate::plan::layout::LayoutOptions,
+        requested: crate::plan::ExpertPlacement,
+    ) -> Option<anyhow::Result<cuteafd_core::memory_layout::MemoryLayout>> {
+        Some(placement::layout(self, input, report, options, requested))
+    }
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }

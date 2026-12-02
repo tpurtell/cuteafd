@@ -1,0 +1,331 @@
+//! One target allocation recipe for offline planning and RTX startup.
+use super::{cache::KvFormats, Config, ModelWeights};
+use crate::{
+    placement::{self, planner as p, FfnMode, LayerMode},
+    plan::Checkpoint,
+    serving_capacity::PeerStorageLayout,
+    shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES},
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::{Category, MemoryKind};
+pub struct Settings<'a> {
+    pub formats: KvFormats,
+    pub context: p::Context,
+    pub pool: Option<u64>,
+    pub target: Option<u64>,
+    pub slots: usize,
+    pub rows: usize,
+    pub head_rows: usize,
+    pub mark_slots: usize,
+    pub device_sampling: bool,
+    pub peer_diagnostics: bool,
+    pub weight_limit: placement::ResidentWeights,
+    pub host_prefix: Option<(u64, u64)>,
+    pub graphs: &'a [placement::graph_reserve::Resolved],
+}
+struct Prepared(p::Contract);
+impl p::Recipe for Prepared {
+    fn prepare(&self, _: &p::Request) -> Result<p::Contract, p::Refusal> {
+        Ok(self.0.clone())
+    }
+}
+
+pub fn solve(
+    checkpoint: &Checkpoint,
+    s: Settings<'_>,
+    budgets: Vec<p::Budget>,
+    scratch: usize,
+) -> Result<p::ResolvedPlan> {
+    let world = s.graphs.len();
+    let cfg = Config::parse(checkpoint)?;
+    let weights = ModelWeights::open(&cfg, checkpoint)?;
+    let context = usize::try_from(s.context.maximum)?;
+    ensure!(
+        matches!(world, 1 | 2)
+            && budgets.len() == world + 1
+            && context <= cfg.max_position_embeddings
+            && s.slots > 0
+            && s.head_rows >= s.slots
+            && s.rows >= s.head_rows,
+        "invalid LFM3 serving extent"
+    );
+    let geometry = cfg.cache_geometry(s.formats, world, s.rows as u64)?;
+    let record = &geometry.ranks[0];
+    let page_bytes = usize::try_from(record.persistent_unit_bytes)?;
+    let mark_bytes = usize::try_from(record.retained_mark_bytes)?;
+    let active = usize::try_from(record.active_state_per_sequence_bytes)?
+        .checked_mul(s.slots)
+        .context("active state size overflow")?;
+    let mut pf = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), 64);
+    pf.encoding_limit = Some(u32::MAX as u64);
+    pf.target = s.target;
+    for (rank, gpu) in budgets[..world].iter().enumerate() {
+        ensure!(
+            gpu.locations == [p::Location::coordinator(rank as u8)],
+            "LFM3 misplaced rank budget"
+        );
+        pf.memory.push(placement::PoolMemory {
+            available_bytes: gpu.available()?,
+            bytes_per_unit: page_bytes as u64,
+        });
+    }
+    let pool = placement::prepare_pool(pf)?;
+    let maximum = pool.maximum_tokens() / 64;
+    let prefill = p::PrefillShape {
+        rows: s.rows as u64,
+        waves: 1,
+    };
+    let req = p::Request {
+        context: s.context,
+        pool: s
+            .pool
+            .filter(|&n| n > 0)
+            .map_or(p::Pin::Auto, p::Pin::Exact),
+        onboard: p::Pin::Auto,
+        prefill: p::Pin::Exact(prefill),
+        operation: p::Operation::Serving,
+        resident_weight_limit: Some(s.weight_limit),
+        spark_reply_formats: Default::default(),
+    };
+    // All physical arenas exist by the time the final rank's target is mounted.
+    let life = p::Lifetime::RESIDENT;
+    let select = p::serving::SelectorOwners {
+        location: p::Location::coordinator(0),
+        capacity: s.head_rows,
+        vocab: cfg.vocab_size,
+        device_sampling: s.device_sampling,
+    };
+    let mut allocs = select.allocations("selector", p::serving::ServingOwners::LIFETIME)?;
+    if let Some((quota, chunk)) = s.host_prefix {
+        allocs.extend(
+            p::serving::HostPrefixOwners {
+                quota_bytes: quota,
+                chunk_bytes: chunk,
+            }
+            .allocations("lfm3.host-prefix", p::serving::ServingOwners::LIFETIME)?,
+        );
+    }
+    let mut arenas = Vec::new();
+    let mut mount = MountLoad::default();
+    for rank in 0..world {
+        let gpu = p::Location::coordinator(rank as u8);
+        let native = weights.rank_weights(checkpoint, rank, world)?;
+        for span in native.slices.values().flatten() {
+            mount.merge(MountLoad::read(ReadBatch::new(
+                span.rows.len(),
+                span.stride,
+                span.columns.len(),
+                STEP_BYTES,
+            )?));
+        }
+        arenas.extend(p::weight_arena_components(
+            &native.arena,
+            gpu,
+            life,
+            maximum,
+            MemoryKind::Weights,
+        )?);
+        let add = |as_list: &mut Vec<_>, name: &str, where_, bytes: usize, category, group| {
+            if bytes > 0 {
+                as_list.push(p::Allocation::buffer(
+                    format!("lfm3.r{rank}.{name}"),
+                    where_,
+                    bytes as u64,
+                    life,
+                    category,
+                    group,
+                ));
+            }
+        };
+        let work = super::workspace::workspace_layout(
+            "lfm3.workspace",
+            world,
+            s.rows,
+            context,
+            s.head_rows,
+            s.formats,
+            scratch,
+        )?;
+        add(
+            &mut allocs,
+            "workspace",
+            gpu,
+            work.bytes(),
+            Category::Workspace,
+            "target workspace",
+        );
+        for name in super::workspace::ORDERED_UPLOADS {
+            add(
+                &mut allocs,
+                &format!("upload.{name}"),
+                p::Location::PINNED,
+                work.view(name).context("missing upload view")?.bytes(),
+                Category::Staging,
+                "ordered H2D",
+            );
+        }
+        add(
+            &mut allocs,
+            "full",
+            gpu,
+            page_bytes,
+            Category::Kv,
+            "paged KV",
+        );
+        add(
+            &mut allocs,
+            "active",
+            gpu,
+            active,
+            Category::Kv,
+            "convolution and SWA",
+        );
+        add(
+            &mut allocs,
+            "marks",
+            gpu,
+            mark_bytes
+                .checked_mul(s.mark_slots)
+                .context("mark extent overflow")?,
+            Category::Prefix,
+            "device prefix marks",
+        );
+        if world == 2 {
+            let peer = PeerStorageLayout::new(1, s.rows * 4096, s.peer_diagnostics)?;
+            for (name, bytes) in [
+                ("recv", peer.receive_bytes),
+                ("control", peer.control_bytes),
+                ("progress", peer.progress_bytes),
+                ("abort", 256),
+            ] {
+                add(
+                    &mut allocs,
+                    &format!("peer.{name}"),
+                    gpu,
+                    bytes,
+                    Category::Transport,
+                    "shared peer exchange",
+                );
+            }
+        }
+        if rank == 0 {
+            add(
+                &mut allocs,
+                "f32-logits",
+                gpu,
+                s.head_rows * cfg.vocab_size * 4,
+                Category::Workspace,
+                "target vocabulary",
+            );
+            if world == 2 {
+                add(
+                    &mut allocs,
+                    "gathered-logits",
+                    gpu,
+                    s.head_rows * cfg.vocab_size * 2,
+                    Category::Workspace,
+                    "target vocabulary",
+                );
+            }
+        }
+    }
+    allocs.extend(mount.allocations("lfm3.mount"));
+    // Scoring downloads only one streamed vocabulary tile at a time.
+    let scoring = cuteafd_core::memory_layout::host_logits_bytes(
+        s.head_rows as u64,
+        s.head_rows as u64,
+        cfg.vocab_size as u64,
+    )
+    .context("LFM3 host scoring extent overflow")?;
+    // DeviceLogits::download creates an ordinary Vec only when a probe or host
+    // selector requests logits. Charge its peak through the served phases.
+    let score_host = p::Allocation::buffer(
+        "lfm3.scoring-host",
+        p::Location::HOST,
+        scoring,
+        p::serving::ServingOwners::LIFETIME,
+        Category::Workspace,
+        "streamed host scoring logits",
+    );
+    let mut contract = p::Contract::fixed(
+        64,
+        maximum,
+        world,
+        p::Facts {
+            phase_order: p::PhaseOrder::TARGET_THEN_DRAFT,
+            allocations: allocs,
+            resident_weights: vec![],
+            deferred: vec![score_host],
+            sequential: vec![],
+            reservations: vec![],
+            allowances: s
+                .graphs
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.bytes > 0)
+                .map(|(i, v)| p::Allowance {
+                    location: p::Location::coordinator(i as u8),
+                    bytes: v.bytes,
+                    lifetime: p::Lifetime {
+                        first: p::Phase::Warmup,
+                        last: p::Phase::Growth,
+                    },
+                    source: placement::graph_reserve::source(&format!("lfm3.graphs.{i}")),
+                    assumed: false,
+                })
+                .collect(),
+            driver_page_tables: vec![],
+            allocation_granularity: vec![],
+        },
+    );
+    contract.components.extend(arenas);
+    let mode = if world == 2 {
+        LayerMode::HeadSplit
+    } else {
+        LayerMode::Whole {
+            gpu: 0,
+            ffn: FfnMode::Owner,
+        }
+    };
+    contract.variables = vec![
+        p::Variable::AttentionProfiles {
+            layers: (0..cfg.layer_types.len()).collect(),
+            values: vec![vec![mode; cfg.layer_types.len()]],
+        },
+        p::Variable::Prefill(vec![prefill]),
+        p::Variable::Lanes(vec![1]),
+    ];
+    let unit = page_bytes as u64;
+    let first_large = p::first_independent_pages(unit, 0)?;
+    let mut pieces = vec![];
+    if first_large > 1 {
+        pieces.push(p::BytePiece {
+            first: 1,
+            last: (first_large - 1).min(maximum),
+            bytes_at_first: unit,
+            bytes_per_page: unit,
+            granularity: 1,
+            backings: 1,
+        });
+    }
+    if first_large <= maximum {
+        pieces.push(p::BytePiece {
+            first: first_large,
+            last: maximum,
+            bytes_at_first: first_large * unit,
+            bytes_per_page: unit,
+            granularity: p::SM120_ALLOCATION_GRANULARITY_BYTES,
+            backings: 1,
+        });
+    }
+    for rank in 0..world {
+        contract.set_byte_extent(&format!("lfm3.r{rank}.full"), p::ByteCurve(pieces.clone()))?;
+    }
+    p::fixed_request_tails(
+        &mut contract.components,
+        maximum,
+        &["weight arena", "paged KV"],
+    )?;
+    let plan = p::solve_prepared(req, budgets, &Prepared(contract), &pool)?;
+    Ok(plan)
+}

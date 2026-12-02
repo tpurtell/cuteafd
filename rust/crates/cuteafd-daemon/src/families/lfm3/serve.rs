@@ -115,13 +115,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
             let metadata = programs.family_metadata("lfm3")?;
-            let capacity = |name: &str| -> Result<usize> {
-                Ok(usize::try_from(
-                    metadata[name].as_u64().context("missing LFM3 row extent")?,
-                )?)
-            };
-            let rows = capacity("prefill_rows")?;
-            let heads = capacity("decode_rows")?;
+            let (rows, heads) = programs::capacities(metadata)?;
             let mut scratch = 0;
             let mut samples = Vec::new();
             for &id in &devices {
