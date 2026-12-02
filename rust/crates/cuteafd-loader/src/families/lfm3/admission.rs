@@ -8,6 +8,18 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
+const SINGLE_RTX: LayerMode = LayerMode::Whole {
+    gpu: 0,
+    ffn: FfnMode::Owner,
+};
+
+pub const EXECUTOR: placement::ExecutorModes = placement::ExecutorModes {
+    family: "lfm3",
+    modes: &[SINGLE_RTX, LayerMode::HeadSplit],
+    hops: false,
+    attention: placement::AttentionPlacement::Heads,
+};
+
 pub struct Settings<'a> {
     pub formats: KvFormats,
     pub context: p::Context,
@@ -282,10 +294,7 @@ pub fn solve(
     let mode = if world == 2 {
         LayerMode::HeadSplit
     } else {
-        LayerMode::Whole {
-            gpu: 0,
-            ffn: FfnMode::Owner,
-        }
+        SINGLE_RTX
     };
     contract.variables = vec![
         p::Variable::AttentionProfiles {
