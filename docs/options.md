@@ -9,6 +9,8 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+The private LFM3 RTX development build uses `CUTEAFD_WIP_LFM3_AOT=ON` (default off). Its offline plan accepts `GQA_KV_CACHE=bf16|fp8|i8|i8:i4|i4` for full attention and independently accepts `SWA_KV_CACHE=bf16|fp8|i8` for the 256-token window. Both plan defaults are `fp8`. Runtime qualification is tracked under #199.
+
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they
 select ERNIE, and WIP builds keep `CUTEAFD_WIP_ERNIE55F_AOT` off unless selected.

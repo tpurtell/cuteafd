@@ -13,7 +13,7 @@
 # epilogue `expert_partial` for families listed in CUTEAFD_PARTIAL_REPLY_FAMILIES).
 set(CUTEAFD_FAMILY_PROGRAMS OFF)
 if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
-   CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
+   CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
    CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR
    CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT)
   set(CUTEAFD_FAMILY_PROGRAMS ON)
@@ -217,6 +217,10 @@ if(CUTEAFD_ENABLE_HY4_AOT)
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
   endif()
 endif()
+if(CUTEAFD_ENABLE_LFM3_AOT)
+  string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",lfm3")
+  string(REGEX REPLACE "^," "" CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY}")
+endif()
 if(CUTEAFD_ENABLE_ERNIE55F_AOT)
   # Explicit staging scope: only target programs and native K6/K8 core.
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES ernie55f)
@@ -240,8 +244,8 @@ if(NOT context_split_aot MATCHES "^(off|on|only)$")
   message(FATAL_ERROR "CUTEAFD_CONTEXT_SPLIT_AOT must be OFF, ON or ONLY")
 endif()
 if(context_split_aot STREQUAL "only")
-  if(CUTEAFD_ENABLE_ERNIE55F_AOT)
-    message(FATAL_ERROR "ERNIE target programs cannot be exported with context-split ONLY")
+  if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT)
+    message(FATAL_ERROR "LFM3 and ERNIE target programs cannot be exported with context-split ONLY")
   endif()
   # ONLY has no family/TP2/native companions; the exporter accepts K1 bases.
   string(REPLACE "," ";" context_geometries "${CUTEAFD_PROGRAM_GEOMETRY}")
@@ -306,6 +310,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ernie55_aot.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/lfm3_programs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
