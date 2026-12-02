@@ -10,7 +10,7 @@ use crate::shared::{
     memory::device::Stream,
 };
 use anyhow::{ensure, Result};
-use cuteafd_loader::placement::graph_reserve::Resolved;
+use cuteafd_loader::placement::graph_reserve::{Resolved, GRAPH_CHUNK};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
@@ -72,8 +72,8 @@ impl<'a> Graphs<'a> {
                     name: SITE,
                     cycle: Cycle::Other,
                     preference: Preference::Adaptive,
-                    // Until the first physical observation, the cache knows only its explicitly admitted byte budget.
-                    bootstrap: 0,
+                    // The first ticket needs one native heap chunk. Subsequent tickets use observed class growth.
+                    bootstrap: GRAPH_CHUNK,
                     basis: Basis::Bytes,
                     spans_devices: sites::spans(SITES, SITE, false),
                 },
