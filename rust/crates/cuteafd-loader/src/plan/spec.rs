@@ -20,6 +20,8 @@ pub enum AttentionKind {
     Mla { rope: bool, output_gate: bool },
     /// Kimi Delta Attention (linear recurrent).
     Kda,
+    /// Gated causal depthwise convolution.
+    ShortConv { width: usize },
     /// Gated DeltaNet (linear recurrent).
     GatedDeltaNet,
 }

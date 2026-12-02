@@ -12,6 +12,7 @@ pub mod hy4_flash;
 pub mod hy4_records;
 pub mod inkling2;
 pub mod inkling2_mini;
+pub mod lfm3;
 pub mod kimi_k3;
 pub mod mimo_v2;
 pub mod minimax_m3;

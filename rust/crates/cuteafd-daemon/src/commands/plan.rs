@@ -24,6 +24,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
     let mut options = PlanOptions {
+        lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
         decode_lanes: args.decode_lanes,
         decode_rows: args.decode_rows.as_option(),
@@ -776,6 +777,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 /// [`resolve_kv_config`] resolves the launch's KV cache keys for the detected family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanKv {
+    pub(crate) lfm3: cuteafd_loader::families::lfm3::cache::KvFormats,
     pub(crate) mla: cuteafd_core::MlaKvLayout,
     pub(crate) ernie_mla: cuteafd_core::MlaKvLayout,
     pub(crate) ernie_draft: cuteafd_core::DsparkRingKvLayout,
@@ -800,7 +802,7 @@ pub(crate) struct PlanKv {
 impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
-        Self { mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, ernie_draft: layout.ernie_draft_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
+        Self { lfm3: Default::default(), mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, ernie_draft: layout.ernie_draft_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
@@ -828,7 +830,7 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" | "ergo" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
     }
@@ -957,6 +959,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 }
                 kv.hy4_flash = formats;
             }
+            "lfm3" => kv.lfm3 = cuteafd_loader::families::lfm3::cache::KvFormats::resolve(set.gqa, set.swa)?,
             "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
             "minimax_m3" => kv.minimax = set.gqa.map(cuteafd_ffi::minimax_m3::KvLayout::resolve).transpose()?.unwrap_or(kv.minimax),

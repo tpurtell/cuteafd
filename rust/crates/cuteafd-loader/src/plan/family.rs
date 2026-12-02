@@ -248,6 +248,7 @@ static REGISTRY: [&dyn Family; 20] = [
     &super::families::mimo::MIMO_V2,
     &super::families::qwen::QWEN4,
     &super::families::qwen35::QWEN35,
+    &super::families::lfm3::LFM3,
     &super::families::step5::STEP5,
     &super::families::kimi::KIMI_K3,
     &super::families::muse_spark::MUSE_SPARK,
