@@ -40,6 +40,9 @@ pub(crate) struct Args {
     /// Check that an independent restored slot and its copied partial page reproduce the source exactly.
     #[arg(long)]
     prefix_check_at: Option<usize>,
+    /// Replay the restored continuation through decode graphs and require real cache hits on every rank.
+    #[arg(long, requires = "prefix_check_at")]
+    check_decode_graphs: bool,
     #[arg(long, default_value = "fp8")]
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
@@ -174,11 +177,28 @@ pub(crate) fn run(args: Args) -> Result<()> {
         context,
         head_rows: 1,
     };
-    let engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
+    let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
+    if args.check_decode_graphs {
+        let policy = super::graphs::reserve(devices.len())?;
+        ensure!(
+            policy.iter().all(|p| p.bytes > 0),
+            "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
+        );
+        engine.enable_graphs(&policy)?;
+    }
     let prefix = engine.prefix()?;
     let prefix_check = args
         .prefix_check_at
-        .map(|n| super::prefix_probe::check(&engine, &prefix, &win.tokens[..context], n, chunk))
+        .map(|n| {
+            super::prefix_probe::check(
+                &engine,
+                &prefix,
+                &win.tokens[..context],
+                n,
+                chunk,
+                args.check_decode_graphs,
+            )
+        })
         .transpose()?;
     let mut placement = Placement {
         pages: (0..context.div_ceil(64))

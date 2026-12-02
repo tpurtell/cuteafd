@@ -161,9 +161,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             }
             // No LFM3 working-set census exists yet. Use the common explicit per-rank
             // reserve during qualification. Zero is the measured-data-free eager baseline.
-            let graph_policy = (0..devices.len())
-                .map(|i| cuteafd_loader::placement::graph_reserve::current(i, false, 0, 0))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let graph_policy = super::graphs::reserve(devices.len())?;
             let admitted = admission::solve(
                 &checkpoint,
                 admission::Settings {

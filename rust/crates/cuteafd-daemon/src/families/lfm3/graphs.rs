@@ -38,6 +38,12 @@ pub struct Key {
     pub runs: Vec<(Range<usize>, i32)>,
 }
 
+pub(super) fn reserve(ranks: usize) -> Result<Vec<Resolved>> {
+    Ok((0..ranks)
+        .map(|index| cuteafd_loader::placement::graph_reserve::current(index, false, 0, 0))
+        .collect::<std::result::Result<_, _>>()?)
+}
+
 pub struct Graphs<'a> {
     banks: Vec<RefCell<GraphBank<Key, GraphOwner<'a, ()>>>>,
     cycles: RefCell<EventCycles<'a>>,

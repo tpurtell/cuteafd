@@ -16,8 +16,9 @@ local `--snapshot`, `--device`, and optional `--split-device`. Full attention us
 `--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. The offline planner uses the
 corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
 `lfm3-golden --prefix-check-at N` compares retained state and continuation logits
-on a supplied vendor token window. Graph calibration uses the shared
-`CUTEAFD_GPU_GRAPH_RESERVE` override. RTX qualification is tracked under #199.
+on a supplied vendor token window. Add `--check-decode-graphs` to compare
+eager and graph-replayed decode on those IDs. This requires an explicit
+`CUTEAFD_GPU_GRAPH_RESERVE` on each selected rank. RTX qualification is tracked under #199.
 
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they
