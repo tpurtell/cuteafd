@@ -64,8 +64,8 @@ def descriptors(pid, production):
 
 def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESERVE, interval=2):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if hard != resource.RLIM_INFINITY and hard < limit:
-        raise ValueError('hard descriptor limit below the established quant launcher budget')
+    if soft != resource.RLIM_INFINITY and soft < limit:
+        raise ValueError('service descriptor limit below the established quant launcher budget')
     if not 0 < reserve < limit:
         raise ValueError('invalid descriptor emergency headroom')
     evidence.mkdir(mode=0o700, exist_ok=False)
@@ -79,18 +79,11 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                 os.fsync(log.fileno())
                 print(json.dumps(row, sort_keys=True), flush=True)
 
-        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
-        try:
-            actual = resource.getrlimit(resource.RLIMIT_NOFILE)
-            if actual != (limit, hard):
-                raise ValueError('descriptor budget was not installed')
-            record('admitted', durable=True, before=[soft,hard], effective=actual, stop_at=limit-reserve,
-                   sample_interval_seconds=interval, producer=REVISION, identity=IDENTITY)
-            child = subprocess.Popen(command)
-        finally:
-            # The supervisor retains its independent fd table and initial limits.
-            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-
+        # MaxQ's persistent user-manager policy establishes the limit. Verify
+        # the inherited service budget before the immutable producer opens CUDA.
+        record('admitted', durable=True, inherited=[soft,hard], budget=limit, stop_at=limit-reserve,
+               sample_interval_seconds=interval, producer=REVISION, identity=IDENTITY)
+        child = subprocess.Popen(command)
         maximum = 0
         reason = 'producer_exit'
         try:

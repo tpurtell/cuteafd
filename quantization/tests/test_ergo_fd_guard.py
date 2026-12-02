@@ -15,11 +15,15 @@ def run_child(root, code, interval):
     (production/'events.jsonl').touch()
     evidence = root/'guard'
     original = resource.getrlimit(resource.RLIMIT_NOFILE)
-    result = fd_guard.supervise([sys.executable, '-c', code, str(production)], production, evidence,
-                                limit=64, reserve=12, interval=interval)
-    assert resource.getrlimit(resource.RLIMIT_NOFILE) == original
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, original[1]))
+    try:
+        result = fd_guard.supervise([sys.executable, '-c', code, str(production)], production, evidence,
+                                    limit=64, reserve=12, interval=interval)
+        assert resource.getrlimit(resource.RLIMIT_NOFILE) == (64, original[1])
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, original)
     rows = [json.loads(s) for s in (evidence/'events.jsonl').read_text().splitlines()]
-    assert rows[0]['effective'][0] == 64 and rows[-1]['event'] == 'terminal'
+    assert rows[0]['inherited'][0] == 64 and rows[-1]['event'] == 'terminal'
     return result, rows
 
 
