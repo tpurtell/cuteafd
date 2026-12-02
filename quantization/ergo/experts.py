@@ -142,7 +142,7 @@ class ExpertFit:
             if not (math.isfinite(error) and math.isfinite(energy) and energy > 0 and error / energy <= .01):
                 failure = ValueError
                 if (i == 1 and math.isfinite(error) and math.isfinite(energy) and energy > 0
-                        and all(map(math.isfinite, raw_sum)) and raw_sum[1] > 0):
+                        and math.isfinite(error / energy) and all(map(math.isfinite, raw_sum)) and raw_sum[1] > 0):
                     failure = OrdinaryDownFailure
                 raise failure(f"Ergo K4 held-out gate failed for {metric['module']}: error={error}, energy={energy}")
             metric.update(heldout_nmse=error / energy, heldout_bar=.01, heldout_passed=True,
