@@ -41,6 +41,19 @@ pub struct Workspace<'a> {
     pub logits: B,
 }
 
+/// One pinned source per stable destination and stream, retained by NativeLibrary.
+pub(crate) const ORDERED_UPLOADS: [&str; 9] = [
+    "tokens",
+    "positions",
+    "full_slots",
+    "ring_slots",
+    "step_slots",
+    "state_slots",
+    "first",
+    "pages",
+    "probabilities",
+];
+
 impl<'a> Workspace<'a> {
     pub fn layout(
         name: &str,
@@ -136,6 +149,16 @@ impl<'a> Workspace<'a> {
         let ids = plane("expert_ids")?;
         let probabilities = plane("probabilities")?;
         stream.device.run(|| {
+            for name in ORDERED_UPLOADS {
+                let destination = plane(name)?;
+                // SAFETY: the admitted arena and this stream outlive every ordered upload.
+                unsafe {
+                    stream
+                        .device
+                        .library
+                        .reserve_h2d_ordered(destination, stream.raw)?;
+                }
+            }
             // SAFETY: these immutable constants occupy distinct admitted device planes. The ordered copies
             // finish consuming their temporary host inputs before returning.
             unsafe {
@@ -219,7 +242,7 @@ impl<'a> Workspace<'a> {
                     stream
                         .device
                         .library
-                        .copy_h2d_ordered(dst, &bytes, stream.raw)?
+                        .copy_h2d_reserved(dst, &bytes, stream.raw)?
                 };
             }
             Ok(())

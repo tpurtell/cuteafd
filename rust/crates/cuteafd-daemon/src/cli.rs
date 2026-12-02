@@ -253,6 +253,9 @@ pub(crate) enum Commands {
     /// Run GLM 5.x layers through the exported programs and compare with golden.py outputs.
     #[command(hide = true)]
     GlmGolden(crate::families::glm5::GoldenArgs),
+    /// Run the private LFM3 RTX development coordinator.
+    #[command(hide = true)]
+    Lfm3Serve(crate::families::lfm3::serve::Args),
     /// Score a private LFM3 RTX target on exact vendor-generated positions.
     #[command(hide = true)]
     Lfm3Golden(crate::families::lfm3::golden::Args),

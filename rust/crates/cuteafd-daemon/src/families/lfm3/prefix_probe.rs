@@ -1,0 +1,146 @@
+//! Hardware qualification on checkpoint token IDs, including the production COW tail and retained marks.
+use super::{
+    batch::{Placement as Address, Tables},
+    engine::Engine,
+    prefix::{Placement, Prefix},
+};
+use crate::shared::prefill_pipeline::UnitSegment;
+use anyhow::{ensure, Result};
+use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
+use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use sha2::{Digest, Sha256};
+
+pub(super) fn append(engine: &Engine<'_>, p: &mut Placement, tokens: &[u32]) -> Result<()> {
+    let r = &engine.ranks[0];
+    let end = p.len + tokens.len();
+    let unit = UnitSegment {
+        sequence: 0,
+        rows: 0..tokens.len(),
+        tokens: p.len..end,
+        prompt_end: false,
+        snapshot: false,
+        head: false,
+    };
+    let tables = Tables::new(
+        std::slice::from_ref(&unit),
+        tokens.len(),
+        r.work.context,
+        r.cache.layout.ring,
+        r.cache.layout.pages,
+        r.cache.layout.slots,
+        |_| {
+            Ok(Address {
+                pages: &p.pages,
+                slot: p.slot,
+            })
+        },
+    )?;
+    engine.forward(&tables, tokens, std::slice::from_ref(&unit))?;
+    p.len = end;
+    Ok(())
+}
+fn bytes(engine: &Engine<'_>, rank: usize, buf: Buffer) -> Result<Vec<u8>> {
+    let stream = &engine.ranks[rank].stream;
+    let mut host = vec![0; buf.bytes];
+    // SAFETY: the destination exactly covers this retained view, the issuing stream joins its last writer.
+    stream
+        .device
+        .run(|| unsafe { stream.device.library.copy_d2h(&mut host, buf, stream.raw) })?;
+    Ok(host)
+}
+
+pub(super) fn check(
+    engine: &Engine<'_>,
+    prefix: &Prefix<'_>,
+    tokens: &[u32],
+    frontier: usize,
+    chunk: usize,
+) -> Result<serde_json::Value> {
+    ensure!(
+        frontier > 0 && frontier < tokens.len() && chunk > 0,
+        "prefix check needs a nonempty prefix and continuation"
+    );
+    let seq_pages = tokens.len().div_ceil(64);
+    let mut pool = RefPagePool::new(engine.ranks[0].cache.layout.pages, 64);
+    let mut source = Placement {
+        pages: pool.alloc_for(0..seq_pages)?,
+        slot: 0,
+        len: 0,
+    };
+    prefix
+        .bind(&mut source)
+        .map_err(anyhow::Error::from_boxed)?;
+    for input in tokens[..frontier].chunks(chunk) {
+        append(engine, &mut source, input)?;
+    }
+    prefix
+        .capture(MarkSlot(0), &source, frontier)
+        .map_err(anyhow::Error::from_boxed)?;
+    let fork = pool.fork(&source.pages, frontier, seq_pages)?;
+    let copied = fork
+        .copy
+        .map(|copy| {
+            let n = copy.rows;
+            prefix.copy_rows(copy).map_err(anyhow::Error::from_boxed)?;
+            Ok::<_, anyhow::Error>(n)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let mut restored = Placement {
+        pages: fork.pages,
+        slot: 1,
+        len: 0,
+    };
+    prefix
+        .bind(&mut restored)
+        .map_err(anyhow::Error::from_boxed)?;
+    prefix
+        .restore(Some(MarkSlot(0)), &mut restored, frontier)
+        .map_err(anyhow::Error::from_boxed)?;
+    let compare_marks = |left: &Placement, right: &Placement| {
+        prefix
+            .capture(MarkSlot(0), left, left.len)
+            .map_err(anyhow::Error::from_boxed)?;
+        prefix
+            .capture(MarkSlot(1), right, right.len)
+            .map_err(anyhow::Error::from_boxed)?;
+        let mut hash = Sha256::new();
+        for (i, r) in engine.ranks.iter().enumerate() {
+            let a = bytes(engine, i, r.cache.mark(0)?)?;
+            let b = bytes(engine, i, r.cache.mark(1)?)?;
+            ensure!(
+                a == b,
+                "LFM3 restored mark differs at rank {i}, frontier {}",
+                left.len
+            );
+            hash.update(a);
+        }
+        Ok::<_, anyhow::Error>(format!("{:x}", hash.finalize()))
+    };
+    let before = compare_marks(&source, &restored)?;
+    let continuation = &tokens[frontier..tokens.len().min(frontier + 64)];
+    let mut digest = Sha256::new();
+    for input in continuation.chunks(chunk) {
+        append(engine, &mut source, input)?;
+        let mut direct = Vec::with_capacity(input.len());
+        for i in 0..input.len() {
+            direct.push(bytes(engine, 0, engine.head(i..i + 1, input.len())?)?);
+        }
+        append(engine, &mut restored, input)?;
+        for (i, expected) in direct.iter().enumerate() {
+            let resumed = bytes(engine, 0, engine.head(i..i + 1, input.len())?)?;
+            ensure!(
+                &resumed == expected,
+                "LFM3 prefix continuation differs at predictor {}",
+                source.len - input.len() + i
+            );
+            digest.update(expected);
+        }
+    }
+    let after = compare_marks(&source, &restored)?;
+    prefix.drain().map_err(anyhow::Error::from_boxed)?;
+    Ok(
+        serde_json::json!({"frontier":frontier,"tail_copied_rows":copied,"continued_rows":continuation.len(),
+        "mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
+    )
+}

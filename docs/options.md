@@ -9,7 +9,15 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
-The private LFM3 RTX development build uses `CUTEAFD_WIP_LFM3_AOT=ON` (default off). Its offline plan accepts `GQA_KV_CACHE=bf16|fp8|i8|i8:i4|i4` for full attention and independently accepts `SWA_KV_CACHE=bf16|fp8|i8` for the 256-token window. Both plan defaults are `fp8`. Runtime qualification is tracked under #199.
+The private LFM3 RTX development build uses `CUTEAFD_WIP_LFM3_AOT=ON` (default off).
+Its `lfm3-serve` command listens on `127.0.0.1:8000` by default and accepts a
+local `--snapshot`, `--device`, and optional `--split-device`. Full attention uses
+`--gqa-kv-cache bf16|fp8|i8|i8:i4|i4` and the 256-token window independently uses
+`--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. The offline planner uses the
+corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
+`lfm3-golden --prefix-check-at N` compares retained state and continuation logits
+on a supplied vendor token window. Graph calibration uses the shared
+`CUTEAFD_GPU_GRAPH_RESERVE` override. RTX qualification is tracked under #199.
 
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they

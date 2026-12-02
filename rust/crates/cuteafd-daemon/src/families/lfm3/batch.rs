@@ -23,6 +23,31 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// Stable short-context graph strides. Broadcast singleton tables retain stride zero.
+    pub fn decode_stride(&mut self, pool_pages: usize, context: usize) -> Result<()> {
+        if self.table_stride == 0 {
+            return Ok(());
+        }
+        let old = self.table_stride;
+        let new =
+            crate::shared::decode_graph::decode_page_stride(old, pool_pages, context.div_ceil(64));
+        ensure!(new >= old, "LFM3 decode table exceeds admitted page width");
+        if new != old {
+            let rows = self.positions.len();
+            self.pages.resize(
+                rows.checked_mul(new)
+                    .context("LFM3 decode stride overflow")?,
+                -1,
+            );
+            for row in (0..rows).rev() {
+                self.pages
+                    .copy_within(row * old..(row + 1) * old, row * new);
+                self.pages[row * new + old..(row + 1) * new].fill(-1);
+            }
+            self.table_stride = new;
+        }
+        Ok(())
+    }
     pub fn new<'a>(
         segments: &[UnitSegment],
         padded_rows: usize,
@@ -179,7 +204,7 @@ mod tests {
         let ring = cuteafd_core::prefix::swa_ring(256, 64, 64).unwrap();
         let a = [12, 11, 10, 9, 8, 7];
         let b = [2, 1];
-        let table = Tables::new(&units, 8, 1024, ring, 13, 2, |id| {
+        let mut table = Tables::new(&units, 8, 1024, ring, 13, 2, |id| {
             Ok(Placement {
                 slot: id,
                 pages: if id == 0 { &a } else { &b },
@@ -193,9 +218,20 @@ mod tests {
         assert_eq!(table.step_slots, [0, 1, 2, 3, 4, -1, -1, -1]);
         assert_eq!(table.table_stride, 6);
         assert_eq!(&table.pages[18..24], &[2, 1, -1, -1, -1, -1]);
-        let single = Tables::new(&units[..1], 3, 1024, ring, 13, 2, |_| {
+        let old_pages = table.pages.clone();
+        table.decode_stride(13, 1024)?;
+        assert!(table.table_stride > 6);
+        for (before, after) in old_pages
+            .chunks_exact(6)
+            .zip(table.pages.chunks_exact(table.table_stride))
+        {
+            assert_eq!(before, &after[..6]);
+            assert!(after[6..].iter().all(|&page| page == -1));
+        }
+        let mut single = Tables::new(&units[..1], 3, 1024, ring, 13, 2, |_| {
             Ok(Placement { slot: 1, pages: &a })
         })?;
+        single.decode_stride(13, 1024)?;
         assert_eq!(single.table_stride, 0);
         assert_eq!(single.pages, a.map(|v| v as i32));
         assert!(Tables::new(&units, 8, 1024, ring, 13, 2, |_| Ok(Placement {

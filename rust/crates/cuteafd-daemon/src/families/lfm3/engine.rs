@@ -1,6 +1,7 @@
 //! Private RTX target execution over packed units with one shared two-rank exchange.
 use super::{
-    batch::Tables,
+    batch::{attention_runs, Tables},
+    graphs::{Graphs, Key, Part},
     prefix::Prefix,
     programs::RankPrograms,
     rank::Rank,
@@ -35,6 +36,7 @@ pub struct Capacity {
 pub struct Engine<'a> {
     // Exchange shutdown precedes retirement of streams and buffers referenced by its queues.
     failed: Cell<bool>,
+    graphs: Option<Graphs<'a>>,
     exchange: Option<PeerExchange<'a>>,
     gathered: Option<Allocation<'a>>,
     logits: Allocation<'a>,
@@ -136,6 +138,7 @@ impl<'a> Engine<'a> {
         let logits = Allocation::new(device, bytes * 4, Tag::workspace("lfm3/f32-logits"))?;
         Ok(Self {
             failed: Cell::new(false),
+            graphs: None,
             exchange,
             gathered,
             logits,
@@ -206,11 +209,22 @@ impl<'a> Engine<'a> {
     }
 
     pub fn forward(&self, tables: &Tables, tokens: &[u32], segments: &[UnitSegment]) -> Result<()> {
-        let mut step = Step {
-            engine: self,
-            tables,
-            tokens,
-        };
+        self.forward_mode(tables, tokens, segments, None)
+    }
+    pub fn enable_graphs(
+        &mut self,
+        policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    ) -> Result<()> {
+        self.graphs = Graphs::new(&self.ranks, policy)?;
+        Ok(())
+    }
+    pub fn forward_mode(
+        &self,
+        tables: &Tables,
+        tokens: &[u32],
+        segments: &[UnitSegment],
+        cycle: Option<crate::shared::decode_graph::device::Cycle>,
+    ) -> Result<()> {
         let unit = Unit {
             index: 0,
             sequence: 0,
@@ -220,7 +234,37 @@ impl<'a> Engine<'a> {
             slot: 0,
             barrier: false,
         };
-        self.execute(|| prefill_pipeline::run_prefill_units(&mut step, &[unit], 1))
+        self.execute(|| {
+            for r in &self.ranks {
+                r.work.upload(&r.stream, tables, tokens)?;
+            }
+            let pipeline = |graphs| {
+                let mut step = Step {
+                    engine: self,
+                    tables,
+                    graphs,
+                };
+                prefill_pipeline::run_prefill_units(&mut step, std::slice::from_ref(&unit), 1)
+            };
+            let Some((bank, cycle)) = self.graphs.as_ref().zip(cycle) else {
+                return pipeline(None);
+            };
+            bank.cycle(&self.ranks, cycle, || {
+                if self.ranks.len() == 1 {
+                    let rank = &self.ranks[0];
+                    let runs = attention_runs(&tables.positions, rank.work.capacity.max(32))?;
+                    let key = Key {
+                        part: Part::Target,
+                        rows: tokens.len(),
+                        table_stride: tables.table_stride,
+                        runs,
+                    };
+                    bank.run(0, &rank.stream, key, || pipeline(None))
+                } else {
+                    pipeline(Some(bank))
+                }
+            })
+        })
     }
 
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
@@ -288,7 +332,7 @@ impl<'a> Engine<'a> {
 struct Step<'e, 'a> {
     engine: &'e Engine<'a>,
     tables: &'e Tables,
-    tokens: &'e [u32],
+    graphs: Option<&'e Graphs<'a>>,
 }
 impl PrefillHooks for Step<'_, '_> {
     type Ticket = std::convert::Infallible;
@@ -299,7 +343,6 @@ impl PrefillHooks for Step<'_, '_> {
         let e = self.engine;
         let rows = unit.rows.len();
         for rank in &e.ranks {
-            rank.work.upload(&rank.stream, self.tables, self.tokens)?;
             rank.embed(
                 rows,
                 if e.exchange.is_some() {
@@ -313,7 +356,34 @@ impl PrefillHooks for Step<'_, '_> {
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         for rank in &self.engine.ranks {
-            rank.operator_partial(layer, self.tables)?;
+            let work = || rank.operator_partial(layer, self.tables);
+            if let Some(bank) = self.graphs {
+                let full = matches!(
+                    rank.weights.blocks[layer].operator,
+                    super::weights::Operator::Gqa { sliding: false, .. }
+                );
+                let (stride, runs) = if full {
+                    (
+                        self.tables.table_stride,
+                        attention_runs(&self.tables.positions, rank.work.capacity.max(32))?,
+                    )
+                } else {
+                    (0, Vec::new())
+                };
+                bank.run(
+                    rank.index,
+                    &rank.stream,
+                    Key {
+                        part: Part::Operator(layer),
+                        rows: unit.rows.len(),
+                        table_stride: stride,
+                        runs,
+                    },
+                    work,
+                )?;
+            } else {
+                work()?;
+            }
         }
         self.engine.reduce(unit.rows.len(), false)
     }
@@ -328,7 +398,22 @@ impl PrefillHooks for Step<'_, '_> {
             }
         };
         for r in &e.ranks {
-            r.ffn_partial(layer, rows, sum(r))?;
+            let work = || r.ffn_partial(layer, rows, sum(r));
+            if let Some(bank) = self.graphs {
+                bank.run(
+                    r.index,
+                    &r.stream,
+                    Key {
+                        part: Part::Ffn(layer),
+                        rows,
+                        table_stride: 0,
+                        runs: Vec::new(),
+                    },
+                    work,
+                )?;
+            } else {
+                work()?;
+            }
         }
         e.reduce(rows, false)?;
         for r in &e.ranks {
@@ -357,8 +442,6 @@ impl Drop for Engine<'_> {
                 let _ = x.publish_abort();
             }
         }
-        if let Err(e) = self.drain() {
-            tracing::error!(%e,"draining LFM3 RTX streams");
-        }
+        crate::shared::decode_graph::fatal_drain(self.drain(), "LFM3 RTX engine");
     }
 }
