@@ -76,11 +76,12 @@ pub struct Auth {
 /// `/v1` routes the API key never guards: the live console's reads (open to
 /// anyone on the port, as before keys existed; token text inside them still
 /// needs the console cookie) and the benchmark controls, which the console
-/// cookie guards instead (`cuteafd_bench::http`).
+/// cookie guards instead (`cuteafd_bench::http`). The benchmark's exact chat
+/// count is served by the chat router and keeps the chat route's key guard.
 pub fn key_exempt(method: &axum::http::Method, path: &str) -> bool {
     (method == axum::http::Method::GET
         && matches!(path, "/v1/console" | "/v1/console/events" | "/v1/console/snapshot" | "/v1/fabric" | "/v1/stats" | "/v1/thermal"))
-        || path.starts_with("/v1/bench/")
+        || (path.starts_with("/v1/bench/") && path != super::BENCH_COUNT_PATH)
 }
 pub async fn require_key(axum::extract::State(auth): axum::extract::State<Auth>,
     request: Request, next: Next) -> Response {

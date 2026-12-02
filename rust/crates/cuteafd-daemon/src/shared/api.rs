@@ -159,7 +159,8 @@ impl ApiPolicy {
             bench.set_console_gate(self_.gate.clone());
             let witness = bench.clone();
             let internal: Arc<dyn Fn(&str, &axum::http::HeaderMap) -> bool + Send + Sync> = Arc::new(move |path, headers| {
-                matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/models" | "/v1/stats")
+                matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/models" | "/v1/stats"
+                    | cuteafd_api::openai::BENCH_COUNT_PATH)
                     && cuteafd_api::openai::auth::bearer(headers).is_some_and(|token| witness.accepts_internal(token))
             });
             let verify = bench.clone();
