@@ -4,13 +4,25 @@ use super::{
     engine::Engine,
     prefix::{Placement, Prefix},
 };
-use crate::shared::prefill_pipeline::UnitSegment;
+use crate::shared::{
+    decode_graph::device::{self, Cycle},
+    prefill_pipeline::UnitSegment,
+};
 use anyhow::{ensure, Result};
 use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use sha2::{Digest, Sha256};
 
 pub(super) fn append(engine: &Engine<'_>, p: &mut Placement, tokens: &[u32]) -> Result<()> {
+    append_with_cycle(engine, p, tokens, None)
+}
+
+fn append_with_cycle(
+    engine: &Engine<'_>,
+    p: &mut Placement,
+    tokens: &[u32],
+    cycle: Option<Cycle>,
+) -> Result<()> {
     let r = &engine.ranks[0];
     let end = p.len + tokens.len();
     let unit = UnitSegment {
@@ -35,7 +47,7 @@ pub(super) fn append(engine: &Engine<'_>, p: &mut Placement, tokens: &[u32]) -> 
             })
         },
     )?;
-    engine.forward(&tables, tokens, std::slice::from_ref(&unit))?;
+    engine.forward_mode(&tables, tokens, std::slice::from_ref(&unit), cycle)?;
     p.len = end;
     Ok(())
 }
@@ -55,6 +67,7 @@ pub(super) fn check(
     tokens: &[u32],
     frontier: usize,
     chunk: usize,
+    check_graphs: bool,
 ) -> Result<serde_json::Value> {
     ensure!(
         frontier > 0 && frontier < tokens.len() && chunk > 0,
@@ -120,13 +133,25 @@ pub(super) fn check(
     let before = compare_marks(&source, &restored)?;
     let continuation = &tokens[frontier..tokens.len().min(frontier + 64)];
     let mut digest = Sha256::new();
-    for input in continuation.chunks(chunk) {
+    let step = if check_graphs { 1 } else { chunk };
+    if check_graphs {
+        ensure!(
+            continuation.len() >= 4,
+            "graph qualification needs at least four continuation tokens"
+        );
+    }
+    for input in continuation.chunks(step) {
         append(engine, &mut source, input)?;
         let mut direct = Vec::with_capacity(input.len());
         for i in 0..input.len() {
             direct.push(bytes(engine, 0, engine.head(i..i + 1, input.len())?)?);
         }
-        append(engine, &mut restored, input)?;
+        append_with_cycle(
+            engine,
+            &mut restored,
+            input,
+            check_graphs.then_some(Cycle::Decode),
+        )?;
         for (i, expected) in direct.iter().enumerate() {
             let resumed = bytes(engine, 0, engine.head(i..i + 1, input.len())?)?;
             ensure!(
@@ -137,10 +162,29 @@ pub(super) fn check(
             digest.update(expected);
         }
     }
+    let mut graph_counts = Vec::new();
+    if check_graphs {
+        let stats = device::snapshots();
+        for rank in &engine.ranks {
+            let gpu = rank.stream.device.id;
+            let counts = stats
+                .iter()
+                .find(|s| s.device == gpu)
+                .and_then(|s| s.cycles.get(&Cycle::Decode));
+            let Some(counts) = counts else {
+                anyhow::bail!("missing LFM3 decode graph telemetry for device {gpu}")
+            };
+            ensure!(
+                counts.hits > 0 && counts.segments_launched > 0,
+                "no decode graph replay on device {gpu}"
+            );
+            graph_counts.push(serde_json::json!({"device":gpu,"hits":counts.hits,"captures":counts.captures,"launches":counts.segments_launched}));
+        }
+    }
     let after = compare_marks(&source, &restored)?;
     prefix.drain().map_err(anyhow::Error::from_boxed)?;
     Ok(
         serde_json::json!({"frontier":frontier,"tail_copied_rows":copied,"continued_rows":continuation.len(),
-        "mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
+        "decode_graphs":graph_counts,"mark_sha256":before,"continued_mark_sha256":after,"logits_sha256":format!("{:x}",digest.finalize())}),
     )
 }
