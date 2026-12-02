@@ -122,3 +122,25 @@ time.sleep(10)
     result,rows=run_child(tmp_path,code,.005,validate)
     assert result==(0 if receipt_ok else 75) and rows[-1]['returncode']==0
     assert rows[-1]['reason']==('producer_exit' if receipt_ok else 'invalid_completion')
+
+
+def test_fresh_child_owns_journal_and_records_versioned_identity(tmp_path):
+    production = tmp_path / 'new'
+    evidence = tmp_path / 'guard'
+    child = """import json,sys,time
+from pathlib import Path
+root=Path(sys.argv[1])
+assert not root.exists()
+root.mkdir()
+time.sleep(.06)
+(root/'events.jsonl').write_text(json.dumps(dict(event='resumed',layer=4))+'\\n')
+time.sleep(.15)
+"""
+    result = fd_guard.supervise([sys.executable, '-c', child, str(production)], production, evidence,
+                                new_root=True, producer_revision='reviewed', producer_identity='new-identity',
+                                interval=.01, limit=64, reserve=8, validate_success=lambda: None)
+    events = [json.loads(line) for line in (evidence/'events.jsonl').read_text().splitlines()]
+    assert result == 0
+    assert (events[0]['producer'], events[0]['identity']) == ('reviewed', 'new-identity')
+    assert [{'event':'resumed','layer':4}] in [e.get('observed_boundaries') for e in events]
+    assert events[-1]['reason'] == 'producer_exit' and events[-1]['returncode'] == 0

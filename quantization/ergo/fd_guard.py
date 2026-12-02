@@ -1,6 +1,7 @@
 """Supervise the immutable first-two-layer producer after MaxQ's dxg EMFILE."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -94,15 +95,20 @@ def unit_teardown(slug='ergo192-fd-resume'):
 
 
 def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESERVE, interval=2,
-              termination_timeout=20, unit_policy=None, validate_success=None):
+              termination_timeout=20, unit_policy=None, validate_success=None,
+              new_root=False, producer_revision=REVISION, producer_identity=IDENTITY):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < limit:
         raise ValueError('service descriptor limit below the established quant launcher budget')
     if not 0 < reserve < limit:
         raise ValueError('invalid descriptor emergency headroom')
     evidence.mkdir(mode=0o700, exist_ok=False)
-    with (evidence/'events.jsonl').open('x', buffering=1) as log, (production/'events.jsonl').open() as phases:
-        phases.seek(0, os.SEEK_END)
+    phase_file = production / 'events.jsonl'
+    with (evidence/'events.jsonl').open('x', buffering=1) as log, ExitStack() as files:
+        phases = None
+        if not new_root:
+            phases = files.enter_context(phase_file.open())
+            phases.seek(0, os.SEEK_END)
 
         def record(event, *, durable=False, **fields):
             row = dict(event=event, time=datetime.now(timezone.utc).isoformat(), **fields)
@@ -114,7 +120,7 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
         # MaxQ's persistent user-manager policy establishes the limit. Verify
         # the inherited service budget before the immutable producer opens CUDA.
         record('admitted', durable=True, inherited=[soft,hard], budget=limit, stop_at=limit-reserve,
-               sample_interval_seconds=interval, producer=REVISION, identity=IDENTITY, unit_policy=unit_policy)
+               sample_interval_seconds=interval, producer=producer_revision, identity=producer_identity, unit_policy=unit_policy)
         child = subprocess.Popen(command)
         maximum = 0
         reason = 'producer_exit'
@@ -139,7 +145,9 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                 # An event written after the last sample binds this fd census to
                 # the most recently observed allocator/module/group boundary.
                 boundaries = []
-                while True:
+                if phases is None and phase_file.exists():
+                    phases = files.enter_context(phase_file.open())
+                while phases is not None:
                     position = phases.tell()
                     line = phases.readline()
                     if not line.endswith('\n'):
