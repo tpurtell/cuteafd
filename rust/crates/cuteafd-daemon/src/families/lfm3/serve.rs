@@ -191,6 +191,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             cuteafd_bench::context::ResolvedSettings::default()
                 .value("prefill-rows", rows)
                 .value("max-context-tokens", admitted.served_context)
+                .value("pool-tokens", admitted.plan.pool_tokens)
                 .publish();
             scheduler::schedule(
                 &backend,
