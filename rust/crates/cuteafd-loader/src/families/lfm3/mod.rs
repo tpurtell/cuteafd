@@ -109,11 +109,10 @@ impl Config {
             "unsupported LFM3 native operator geometry"
         );
         ensure!(
-            cfg.vocab_size > 0
-                && cfg.sliding_window > 0
+            cfg.vocab_size == 128000
+                && cfg.sliding_window == 256
                 && cfg.max_position_embeddings >= cfg.sliding_window
-                && (cfg.norm_eps as f32).is_finite()
-                && cfg.norm_eps as f32 > 0.0,
+                && cfg.norm_eps as f32 == 1e-5f32,
             "invalid context, vocabulary or RMS epsilon"
         );
         for entry in [
@@ -130,8 +129,9 @@ impl Config {
             );
         }
         ensure!(
-            cfg.rope_parameters.sliding_attention.partial_rotary_factor == 1.0,
-            "sliding RoPE must rotate all pairs"
+            cfg.rope_parameters.sliding_attention.partial_rotary_factor == 1.0
+                && cfg.rope_parameters.full_attention.partial_rotary_factor == 0.5,
+            "LFM3 requires full-attention half-pair and sliding all-pair RoPE"
         );
         Ok(cfg)
     }

@@ -17,6 +17,9 @@ pub struct SourceSlice {
 
 /// All spans for a tensor concatenate, in listed order, to one arena view.
 pub struct RankWeights {
+    /// For each arena view, checkpoint sources in byte landing order. W4A4
+    /// packs E4M3 scales, weight_scale_2 and input_scale into a single view.
+    pub sources: BTreeMap<String, Vec<String>>,
     pub slices: BTreeMap<String, Vec<SourceSlice>>,
     pub arena: WeightArenaLayout,
 }
@@ -39,7 +42,7 @@ impl ModelWeights {
             "LFM3 residency requires all target headers"
         );
         let mut slices = BTreeMap::new();
-        let mut requests = Vec::new();
+        let mut extents = BTreeMap::new();
         let part = |n: usize| -> Result<Range<usize>> {
             ensure!(
                 n % world == 0,
@@ -55,7 +58,11 @@ impl ModelWeights {
                 "unvalidated LFM3 operand {stem}"
             );
             let bytes = usize::try_from(meta.byte_length)?;
-            let rows = meta.shape.first().copied().unwrap_or(1);
+            let rows = if meta.shape.len() < 2 {
+                1
+            } else {
+                meta.shape[0]
+            };
             ensure!(
                 rows > 0 && bytes % rows == 0,
                 "{}: invalid row size",
@@ -111,10 +118,37 @@ impl ModelWeights {
                     n.checked_add(span.rows.len().checked_mul(span.columns.len())?)
                 })
                 .context("LFM3 arena extent overflow")?;
-            requests.push((meta.name.clone(), extent));
+            extents.insert(meta.name.clone(), extent);
             slices.insert(meta.name.clone(), spans);
         }
+        let mut sources = BTreeMap::new();
+        let mut requests = Vec::new();
+        for (name, &extent) in &extents {
+            let (stem, suffix) = split_stem(name);
+            if matches!(suffix, "weight_scale_2" | "input_scale") {
+                continue;
+            }
+            let mut members = vec![name.clone()];
+            let mut bytes = extent;
+            if suffix == "weight_scale" {
+                for scalar in ["weight_scale_2", "input_scale"] {
+                    let tail = format!("{stem}.{scalar}");
+                    ensure!(
+                        extents.get(&tail) == Some(&4),
+                        "{tail}: expected one F32 value"
+                    );
+                    members.push(tail);
+                }
+                bytes = bytes.checked_add(8).context("LFM3 scalar tail overflow")?;
+            }
+            sources.insert(name.clone(), members);
+            requests.push((name.clone(), bytes));
+        }
         let arena = WeightArenaLayout::new(format!("lfm3/target/rtx{rank}"), requests)?;
-        Ok(RankWeights { slices, arena })
+        Ok(RankWeights {
+            sources,
+            slices,
+            arena,
+        })
     }
 }
