@@ -128,7 +128,9 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                     # /proc can disappear or deny access during process exit.
                     # Only waitpid on this Popen child establishes its status.
                     try:
-                        child.wait(timeout=interval)
+                        # Driver teardown can exceed a sample interval after the
+                        # producer has closed its validated numerical frontier.
+                        child.wait(timeout=termination_timeout)
                     except subprocess.TimeoutExpired:
                         reason = 'observer_unavailable'
                         record(reason, durable=True, child_pid=child.pid)
@@ -173,9 +175,12 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                         code = None  # An uninterruptible driver call awaits unit teardown.
             else:
                 code = child.wait()
-            if reason == 'producer_exit' and code == 0 and validate_success is not None:
+            if code == 0 and reason in ('producer_exit','observer_unavailable') and validate_success is not None:
                 try:
                     validate_success()
+                    if reason == 'observer_unavailable':
+                        record('verified_exit_after_observer_stop', durable=True)
+                        reason = 'producer_exit'
                 except Exception as exc:
                     reason = 'invalid_completion'
                     record(reason, durable=True, detail=str(exc))

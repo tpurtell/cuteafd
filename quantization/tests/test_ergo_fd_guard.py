@@ -95,3 +95,30 @@ def test_live_unobservable_child_is_stopped(tmp_path,monkeypatch):
     result,rows=run_child(tmp_path,'import time;time.sleep(10)',.1)
     assert result==75 and rows[-1]['reason']=='observer_unavailable'
     assert rows[-1]['returncode']==-signal.SIGTERM
+
+
+def test_delayed_exit_during_unobservable_teardown_uses_grace(tmp_path,monkeypatch):
+    monkeypatch.setattr(fd_guard,'descriptors',lambda *_: None)
+    result,rows=run_child(tmp_path,'import time;time.sleep(.035)',.005,lambda:None)
+    assert result==0 and rows[-1]['reason']=='producer_exit'
+    assert not any(r['event']=='observer_unavailable' for r in rows)
+
+
+@pytest.mark.parametrize('receipt_ok',[True,False])
+def test_zero_exit_after_observer_stop_still_requires_sealed_receipt(tmp_path,monkeypatch,receipt_ok):
+    monkeypatch.setattr(fd_guard,'descriptors',lambda *_: None)
+    code = """import signal, sys, time
+from pathlib import Path
+def stop(*_):
+    Path(sys.argv[1],'closed').touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM,stop)
+time.sleep(10)
+"""
+    def validate():
+        assert (tmp_path/'production/closed').is_file()
+        if not receipt_ok:
+            raise ValueError('invalid completion')
+    result,rows=run_child(tmp_path,code,.005,validate)
+    assert result==(0 if receipt_ok else 75) and rows[-1]['returncode']==0
+    assert rows[-1]['reason']==('producer_exit' if receipt_ok else 'invalid_completion')
