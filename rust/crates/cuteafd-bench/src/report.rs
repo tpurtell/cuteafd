@@ -549,6 +549,9 @@ pub struct Configuration {
     /// Renderer capability; absent preserves requests to older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_thinking_off: Option<bool>,
+    /// Declared tool support (`/v1/models` `supports_tools`); absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
     #[serde(default)]
     pub snapshot: Option<String>,
     /// Storage formats per tensor group (from `cuteafd plan`).
@@ -570,7 +573,7 @@ fn adaptive_draft() -> String { "adaptive".into() }
 
 impl Default for Configuration {
     fn default() -> Self {
-        Self { draft: adaptive_draft(), supports_thinking_off: None, snapshot: None, quant: Vec::new(),
+        Self { draft: adaptive_draft(), supports_thinking_off: None, supports_tools: None, snapshot: None, quant: Vec::new(),
             speculator: None, layout: None, mapped_placement: None, settings: Vec::new() }
     }
 }

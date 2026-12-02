@@ -114,9 +114,66 @@ fn ernie_refuses_unqualified_surfaces_and_stops_only_on_answer() {
     assert!(parser.stop().is_none());
     assert!(parser.push("OPtail").is_empty());
     assert!(matches!(parser.stop(), Some(GlmStop::Sequence(s)) if s == "STOP"));
+    // Other generated protocol markers stay errors.
     let mut parser = ErnieOutputParser::new(false, vec![]);
-    parser.push("<ernie:tool_call>");
+    parser.push("answer<|ernie:im_start|>");
     assert!(parser.error().is_some());
+    let mut parser = ErnieOutputParser::new(true, vec![]);
+    parser.push("reasoning<|ernie:im_end|>");
+    assert!(parser.error().is_some());
+}
+
+/// With no tools declared the engine stops at either call marker; the parser's
+/// clean stop below is the backstop (e.g. a marker split across chunks).
+#[test]
+fn ernie_stop_ids_add_the_call_markers_when_no_tools_are_declared() {
+    let (eos, calls) = ([2u32, 8], [11u32, 12]);
+    assert_eq!(super::stop_token_ids(&eos, calls, false), vec![2, 8, 11, 12]);
+    assert_eq!(super::stop_token_ids(&eos, calls, true), vec![2, 8]);
+}
+
+/// Text-only serving: a generated call marker ends the turn as a plain stop,
+/// keeping the text before it and dropping the marker and everything after.
+#[test]
+fn ernie_generated_call_markers_end_a_text_only_turn() {
+    let collect = |thinking: bool, chunks: &[&str]| {
+        let mut parser = ErnieOutputParser::new(thinking, vec![]);
+        let mut out: Vec<OutputChunk> = chunks.iter().flat_map(|chunk| parser.push(chunk)).collect();
+        out.extend(parser.finish());
+        let (mut reasoning, mut answer) = (String::new(), String::new());
+        for chunk in out {
+            match chunk {
+                OutputChunk::Reasoning { content } => reasoning.push_str(&content),
+                OutputChunk::Raw { content } => answer.push_str(&content),
+                _ => panic!("unexpected text parser output"),
+            }
+        }
+        (reasoning, answer, parser.stop().cloned(), parser.error(), parser.tool_calls())
+    };
+    for marker in ["<ernie:tool_call>", "</ernie:tool_call>"] {
+        let (head, tail) = marker.split_at(7);
+        for chunks in [
+            vec!["visible ", marker, "{\"name\":\"f\"}"],
+            vec!["visible ", head, tail, "trailing"],
+            vec![&format!("visible {marker}trailing text")[..]],
+        ] {
+            let (reasoning, answer, stop, error, calls) = collect(false, &chunks);
+            assert_eq!((reasoning.as_str(), answer.as_str(), error, calls), ("", "visible ", None, 0), "{chunks:?}");
+            assert!(matches!(stop, Some(GlmStop::Marker(ref m)) if m == marker), "{chunks:?}");
+        }
+        // In reasoning, before any visible text.
+        let (reasoning, answer, stop, error, calls) = collect(true, &["thought ", head, tail, " after"]);
+        assert_eq!((reasoning.as_str(), answer.as_str(), error, calls), ("thought ", "", None, 0));
+        assert!(matches!(stop, Some(GlmStop::Marker(ref m)) if m == marker));
+        // After reasoning ended, in the visible answer.
+        let (reasoning, answer, stop, error, _) = collect(true, &["thought</ernie:think>", "answer", marker, "x"]);
+        assert_eq!((reasoning.as_str(), answer.as_str(), error), ("thought", "answer", None));
+        assert!(matches!(stop, Some(GlmStop::Marker(ref m)) if m == marker));
+    }
+    // A normal end is unchanged.
+    let (reasoning, answer, stop, error, _) = collect(true, &["thought</ernie:think>answer<|ernie:im_end|>"]);
+    assert_eq!((reasoning.as_str(), answer.as_str(), error), ("thought", "answer", None));
+    assert!(matches!(stop, Some(GlmStop::Marker(ref m)) if m == "<|ernie:im_end|>"));
 }
 
 /// Actual official checkpoint token identity, including injected marker
@@ -130,6 +187,9 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
     for body in [
         json!({"model":"ernie-test","messages":[{"role":"user","content":"A"}],"reasoning_effort":"none"}),
         json!({"model":"ernie-test","messages":[{"role":"user","content":"A"}],"functions":[{"name":"legacy"}]}),
+        // Declared text-only (`supports_tools`): a tool request is still refused.
+        json!({"model":"ernie-test","messages":[{"role":"user","content":"A"}],"tools":[{"type":"function",
+            "function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}]}),
     ] {
         let error = match build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body) {
             Ok(_) => anyhow::bail!("unsupported ERNIE request accepted"),
@@ -137,6 +197,7 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
         };
         assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
     }
+    assert!(!profile.encoding.supports_tools());
     let cases = goldens();
     assert_eq!(json!(encoding.eos_token_ids()), cases["eos"]);
     for case in cases["cases"].as_array().unwrap() {
@@ -146,7 +207,10 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
         assert_eq!(built.prompt(), case["prompt"].as_str().unwrap(), "{}", case["name"]);
         let ids = cuteafd_loader::encode_tokenizer_prompt(&snapshot, built.prompt(), &built.literal_spans)?;
         assert_eq!(json!(ids), case["ids"], "{}", case["name"]);
-        assert_eq!(json!(built.stop_token_ids), cases["eos"]);
+        // Text-only: EOS plus both tool-call markers, which end the turn.
+        assert_eq!(built.stop_token_ids, encoding.stop_token_ids(false));
+        let eos: Vec<u32> = serde_json::from_value(cases["eos"].clone())?;
+        assert!(eos.iter().all(|id| built.stop_token_ids.contains(id)) && built.stop_token_ids.len() == eos.len() + 2);
         assert!(built.constraint.is_none() && !built.has_media());
     }
     Ok(())

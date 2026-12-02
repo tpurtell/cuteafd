@@ -207,6 +207,7 @@ pub fn configuration(context: &ServerContext, hardware: &Hardware) -> Configurat
         draft: if speculator(context.family.as_deref(), &settings).is_none() { "no speculation" }
             else { context.draft_mode() }.into(),
         supports_thinking_off: context.supports_thinking_off,
+        supports_tools: None,
         snapshot: context.snapshot.as_ref().map(|p| p.display().to_string()),
         quant,
         speculator: speculator(context.family.as_deref(), &settings),

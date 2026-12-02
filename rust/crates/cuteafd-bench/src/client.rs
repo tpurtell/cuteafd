@@ -150,6 +150,7 @@ impl Client {
         let models = self.get("/v1/models")?;
         let record = models["data"].get(0).cloned().context("/v1/models lists no model")?;
         self.configuration.supports_thinking_off = record["supports_thinking_off"].as_bool();
+        self.configuration.supports_tools = record["supports_tools"].as_bool();
         self.model = record["id"].as_str().context("model id")?.to_string();
         Ok(record)
     }
@@ -479,6 +480,29 @@ fn merge_tool_calls(calls: &mut Vec<Value>, deltas: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discover_reads_the_declared_tool_support() {
+        use std::io::Write;
+        for (record, expected) in [(r#"{"id":"m","supports_tools":false}"#, Some(false)),
+            (r#"{"id":"m","supports_tools":true}"#, Some(true)), (r#"{"id":"m"}"#, None)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let body = format!(r#"{{"data":[{record}]}}"#);
+            let worker = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 { line.clear(); }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).unwrap();
+            });
+            let mut client = Client::new(&format!("http://{address}"), None, Arc::new(AtomicBool::new(false)));
+            client.discover().unwrap();
+            worker.join().unwrap();
+            assert_eq!(client.configuration.supports_tools, expected, "{record}");
+        }
+    }
 
     #[test]
     fn matched_prelude_replays_the_server_sequence_only_on_endpoint_not_found() {

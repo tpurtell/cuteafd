@@ -935,6 +935,9 @@ fn template(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
         "description": "Current weather for a city.",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"},
             "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}]);
+    if run.client.configuration.supports_tools == Some(false) {
+        return text_template(run, check, tools);
+    }
     let question = format!("[{}] What is the weather in Paris right now? Use the get_weather tool.", nonce());
     let mut body = json!({"messages": messages(&question), "tools": tools, "max_tokens": 600, "temperature": 0,
         "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
@@ -989,6 +992,66 @@ fn template(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
         _ => CheckStatus::Info,
     };
     check.summary = format!("tool call parsed · {} · re-render {}", if thought { "reasoning kept" } else { "no reasoning" },
+        if exact { format!("identical ({} tokens, {} cached)", expected.len(), b.cached_tokens) }
+        else { format!("differs at token {common} of {}", expected.len()) });
+    Ok(())
+}
+
+/// The template round trip for a family that declares no tool support
+/// (`/v1/models` `supports_tools: false`): a tool request must still be
+/// refused, and a reasoning-plus-answer turn is rendered back as history.
+fn text_template(run: &mut Run<'_>, check: &mut Check, tools: Value) -> Result<()> {
+    let question = format!("[{}] In one sentence, why is the sky blue?", nonce());
+    let refused = match run.client.chat(json!({"messages": messages(&question), "tools": tools, "max_tokens": 16,
+        "temperature": 0}), Some(quality_diagnostic_probe())) {
+        Ok(_) => false,
+        Err(error) => match error.downcast_ref::<crate::client::UpstreamHttpError>() {
+            Some(rejection) if rejection.code == 400 => true,
+            _ => return Err(error),
+        },
+    };
+    check.set("tools_refused", refused as u64);
+    if !refused {
+        check.status = CheckStatus::Fail;
+        check.summary = "declares no tool support but accepted a tool request".into();
+        return Ok(());
+    }
+    let body = json!({"messages": messages(&question), "max_tokens": 600, "temperature": 0,
+        "thinking": {"type": "enabled"}, "reasoning_effort": "low"});
+    let first = run.client.chat(body.clone(), Some(quality_diagnostic_probe()))?;
+    check.set("reasoning_chars", first.reasoning.chars().count() as u64);
+    // Second turn: the assistant turn (reasoning and answer) rendered back.
+    let mut history = messages(&question);
+    let history_list = history.as_array_mut().expect("array");
+    history_list.push(json!({"role": "assistant", "content": first.content, "reasoning_content": first.reasoning}));
+    history_list.push(json!({"role": "user", "content": "Thanks."}));
+    let mut body = body;
+    body["messages"] = history;
+    body["max_tokens"] = json!(1);
+    let second = run.client.chat(body, Some(common::output_dependent()))?;
+    let (Some(a), Some(b)) = (first.probe.as_ref(), second.probe.as_ref()) else {
+        anyhow::bail!("no probe records");
+    };
+    let thought = !first.reasoning.trim().is_empty();
+    if !honoured(a) || !honoured(b) {
+        check.status = if thought { CheckStatus::Pass } else { CheckStatus::Info };
+        check.summary = format!("tools refused (text-only) · {}; re-render not checked (no probes)",
+            if thought { "reasoning returned" } else { "no reasoning returned" });
+        return Ok(());
+    }
+    let mut expected = a.prompt_ids.clone();
+    expected.extend(&a.generated);
+    let common = expected.iter().zip(&b.prompt_ids).take_while(|(x, y)| x == y).count();
+    let exact = common + 1 >= expected.len();
+    check.set("rendered_prefix", common as u64);
+    check.set("turn_tokens", expected.len() as u64);
+    check.set("cached_tokens", b.cached_tokens as u64);
+    check.status = match (thought, exact) {
+        (true, true) => CheckStatus::Pass,
+        _ => CheckStatus::Info,
+    };
+    check.summary = format!("tools refused (text-only) · {} · re-render {}",
+        if thought { "reasoning kept" } else { "no reasoning" },
         if exact { format!("identical ({} tokens, {} cached)", expected.len(), b.cached_tokens) }
         else { format!("differs at token {common} of {}", expected.len()) });
     Ok(())

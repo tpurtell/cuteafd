@@ -925,3 +925,16 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
         }
     }
 }
+
+/// `/v1/models` declares tool support, so the benchmark need not infer it.
+#[tokio::test]
+async fn models_declare_tool_support() {
+    let (app, _) = serve(ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))),
+        None, vec![], false);
+    let request = axum::http::Request::get("/v1/models").body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let models: Value = serde_json::from_slice(&bytes).unwrap();
+    let record = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "test-qwen").unwrap();
+    assert_eq!(record["supports_tools"], true);
+}

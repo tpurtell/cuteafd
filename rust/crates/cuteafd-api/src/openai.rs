@@ -76,6 +76,13 @@ impl ModelEncoding {
         }
     }
 
+    /// Whether chat accepts tool definitions. ERNIE serves text-only and
+    /// refuses tools (`ernie55_flash::validate_text_request`); advertised on
+    /// `/v1/models` so clients need not infer it from a rejection.
+    pub fn supports_tools(&self) -> bool {
+        !matches!(self, Self::Ernie55Flash(_))
+    }
+
     /// The checkpoint's end-of-sequence token ids.
     pub fn eos_token_ids(&self) -> Vec<u32> {
         match self {
@@ -254,7 +261,7 @@ impl ModelProfile {
                 ids
             }
             ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) => self.eos_token_ids.clone(),
-            ModelEncoding::Ernie55Flash(encoding) => encoding.eos_token_ids(),
+            ModelEncoding::Ernie55Flash(encoding) => encoding.stop_token_ids(tools_declared),
         }
     }
 }
@@ -498,6 +505,7 @@ pub(crate) fn model_record(state: &NativeState) -> Value {
     let owner = state.profile.id.split_once('/').map_or("cuteafd", |(owner, _)| owner);
     let mut model = json!({"id":state.profile.id,"object":"model","owned_by":owner,
         "supports_thinking_off":state.profile.encoding.supports_thinking_off(),
+        "supports_tools":state.profile.encoding.supports_tools(),
         "capabilities":state.profile.capabilities,"max_context_tokens":state.limits.context(),"max_output_tokens":state.limits.output()});
     if let ModelEncoding::Glm(encoding) = &state.profile.encoding {
         if let Some(provenance) = encoding.template_provenance() {

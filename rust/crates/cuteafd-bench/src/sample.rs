@@ -24,6 +24,7 @@ pub fn report(failed: bool) -> Report {
     let configuration = Configuration {
         draft: "adaptive".into(),
         supports_thinking_off: None,
+        supports_tools: None,
         snapshot: Some("/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/dba1be0a40aa".into()),
         quant: vec![QuantGroup { group: "attention".into(), formats: vec!["fp8_block".into()] },
             QuantGroup { group: "routed expert".into(), formats: vec!["mxfp4".into()] },

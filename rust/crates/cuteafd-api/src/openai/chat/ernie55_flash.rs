@@ -32,6 +32,8 @@ const SOURCES: &[(&str, &str)] = &[
 pub struct ErnieEncoding {
     eos: Vec<u32>,
     think_close: u32,
+    /// `<ernie:tool_call>`, `</ernie:tool_call>`: end the turn when no tools are declared.
+    tool_call: [u32; 2],
     literal_tokens: Arc<LiteralTokens>,
 }
 
@@ -56,11 +58,18 @@ impl ErnieEncoding {
         };
         ensure!(eos == [id(MASK)?, id(END)?] && eos == [2, 8], "ERNIE EOS contract");
         let think_close = id(THINK_END)?;
-        Ok(Self { eos, think_close, literal_tokens: Arc::new(LiteralTokens::new(
+        let tool_call = [id(CALL)?, id(CALL_END)?];
+        Ok(Self { eos, think_close, tool_call, literal_tokens: Arc::new(LiteralTokens::new(
             added.iter().filter_map(|t| t["content"].as_str().map(str::to_owned)))) })
     }
 
     pub fn eos_token_ids(&self) -> Vec<u32> { self.eos.clone() }
+
+    /// Token ids that end generation: EOS, and the tool-call markers when the
+    /// request declares no tools (text-only ERNIE always refuses tools).
+    pub fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {
+        stop_token_ids(&self.eos, self.tool_call, tools_declared)
+    }
     pub fn think_close_token_id(&self) -> u32 { self.think_close }
 
     /// The ordinary BPE run is uninterrupted by renderer boundaries, even if
@@ -291,6 +300,14 @@ impl ErnieOutputParser {
                     if !self.pending.trim().is_empty() {
                         self.error = Some("ERNIE unexpected text after assistant end".into());
                     }
+                } else if matches!(marker.as_str(), CALL | CALL_END) {
+                    // Text-only serving policy, not tool-decoding parity: tools
+                    // are refused on input, so a generated call marker ends the
+                    // turn as a plain stop. Text before it is kept; the marker
+                    // and everything after it are dropped, never parsed or sent
+                    // as tool_calls.
+                    self.stop = Some(GlmStop::Marker(marker));
+                    self.pending.clear();
                 } else {
                     self.error = Some(format!("ERNIE unexpected generated protocol marker {marker}"));
                 }
@@ -307,6 +324,14 @@ impl ErnieOutputParser {
         }
         out
     }
+}
+
+fn stop_token_ids(eos: &[u32], tool_call: [u32; 2], tools_declared: bool) -> Vec<u32> {
+    let mut ids = eos.to_vec();
+    if !tools_declared { ids.extend(tool_call); }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 impl TextParser for ErnieOutputParser {
