@@ -8,12 +8,13 @@ use super::{
     weights::Weights,
     workspace::Workspace,
 };
+use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::{
     memory::device::{Allocation, Device, Stream},
     peer_split::{PeerExchange, RankDevice, DIRECT},
     prefix::view,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{peer_exchange::PeerPlane, programs::Programs, CuteafdDeviceBuffer as B};
 use cuteafd_loader::{
@@ -196,33 +197,22 @@ impl<'a> Engine<'a> {
         result
     }
 
-    pub fn forward(&self, tables: &Tables, tokens: &[u32]) -> Result<()> {
-        self.execute(|| self.forward_inner(tables, tokens))
-    }
-
-    fn forward_inner(&self, tables: &Tables, tokens: &[u32]) -> Result<()> {
-        let rows = tokens.len();
-        let two = self.exchange.is_some();
-        let sum = |r: &Rank<'_>| if two { r.work.norm } else { r.work.delta };
-        for r in &self.ranks {
-            r.work.upload(&r.stream, tables, tokens)?;
-            r.embed(rows, if two { r.work.delta } else { r.work.hidden })?;
-        }
-        self.reduce(rows, true)?;
-        for index in 0..self.ranks[0].weights.blocks.len() {
-            for r in &self.ranks {
-                r.operator_partial(index, tables)?
-            }
-            self.reduce(rows, false)?;
-            for r in &self.ranks {
-                r.ffn_partial(index, rows, sum(r))?
-            }
-            self.reduce(rows, false)?;
-            for r in &self.ranks {
-                r.finish_block(index, rows, sum(r))?
-            }
-        }
-        Ok(())
+    pub fn forward(&self, tables: &Tables, tokens: &[u32], segments: &[UnitSegment]) -> Result<()> {
+        let mut step = Step {
+            engine: self,
+            tables,
+            tokens,
+        };
+        let unit = Unit {
+            index: 0,
+            sequence: 0,
+            segments: segments.to_vec(),
+            rows: 0..tokens.len(),
+            layers: 0..self.ranks[0].weights.blocks.len(),
+            slot: 0,
+            barrier: false,
+        };
+        self.execute(|| prefill_pipeline::run_prefill_units(&mut step, &[unit], 1))
     }
 
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
@@ -281,6 +271,73 @@ impl<'a> Engine<'a> {
         for r in &self.ranks {
             r.stream.drain()?
         }
+        Ok(())
+    }
+}
+
+/// The target has one local dense lane. Every packed member retains its own
+/// page table and state slot throughout the shared unit's layer walk.
+struct Step<'e, 'a> {
+    engine: &'e Engine<'a>,
+    tables: &'e Tables,
+    tokens: &'e [u32],
+}
+impl PrefillHooks for Step<'_, '_> {
+    type Ticket = std::convert::Infallible;
+    fn route(&self, _: usize) -> FfnRoute {
+        FfnRoute::Local
+    }
+    fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        let e = self.engine;
+        let rows = unit.rows.len();
+        for rank in &e.ranks {
+            rank.work.upload(&rank.stream, self.tables, self.tokens)?;
+            rank.embed(
+                rows,
+                if e.exchange.is_some() {
+                    rank.work.delta
+                } else {
+                    rank.work.hidden
+                },
+            )?;
+        }
+        e.reduce(rows, true)
+    }
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        for rank in &self.engine.ranks {
+            rank.operator_partial(layer, self.tables)?;
+        }
+        self.engine.reduce(unit.rows.len(), false)
+    }
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let e = self.engine;
+        let rows = unit.rows.len();
+        let sum = |r: &Rank<'_>| {
+            if e.exchange.is_some() {
+                r.work.norm
+            } else {
+                r.work.delta
+            }
+        };
+        for r in &e.ranks {
+            r.ffn_partial(layer, rows, sum(r))?;
+        }
+        e.reduce(rows, false)?;
+        for r in &e.ranks {
+            r.finish_block(layer, rows, sum(r))?;
+        }
+        Ok(())
+    }
+    fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
+        bail!("LFM3 uses only its resident RTX FFN")
+    }
+    fn land_experts(&mut self, _: usize, _: &Unit, ticket: Self::Ticket) -> Result<()> {
+        match ticket {}
+    }
+    fn end_unit(&mut self, _: &Unit) -> Result<()> {
+        Ok(())
+    }
+    fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
     }
 }

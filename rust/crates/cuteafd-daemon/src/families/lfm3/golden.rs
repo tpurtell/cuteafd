@@ -1,0 +1,307 @@
+//! Score generated positions on an exact schema-2 vendor token window through the native target.
+use super::{
+    batch::{Placement as Address, Tables},
+    engine::{Capacity, Engine},
+    prefix::Placement,
+};
+use crate::shared::{
+    golden_scores::{DenseRowMetrics, ReferenceRows},
+    prefill_pipeline::UnitSegment,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{GqaKvFormat, KvPrecision};
+use cuteafd_engine::prefix::PrefixFamily;
+use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader::{families::lfm3::cache::KvFormats, plan::Checkpoint};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct Args {
+    #[arg(long)]
+    snapshot: PathBuf,
+    /// Private own-text-v2 set containing windows.json and full vendor logits.
+    #[arg(long)]
+    golden: PathBuf,
+    #[arg(long)]
+    window: String,
+    #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
+    manifest: PathBuf,
+    #[arg(
+        long,
+        env = "CUTEAFD_NATIVE_LIB",
+        default_value = "/opt/cuteafd/lib/libcuteafd_native.so"
+    )]
+    native_lib: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    device: i32,
+    #[arg(long)]
+    split_device: Option<i32>,
+    /// One row exercises the cached decode route. Larger chunks exercise packed prefill.
+    #[arg(long, default_value_t = 64)]
+    prefill_chunk: usize,
+    #[arg(long, default_value = "fp8")]
+    gqa_kv_cache: GqaKvFormat,
+    #[arg(long, default_value = "fp8")]
+    swa_kv_cache: KvPrecision,
+}
+#[derive(Deserialize)]
+struct Set {
+    family: String,
+    checkpoint: String,
+    reference_snapshot: Source,
+    tokenizer_sha256: String,
+    set_sha256: String,
+    windows: Vec<Window>,
+}
+#[derive(Deserialize)]
+struct Source {
+    checkpoint: String,
+    snapshot_revision: String,
+    tokenizer_sha256: String,
+}
+#[derive(Deserialize)]
+struct Window {
+    id: String,
+    tokens: Vec<u32>,
+    roles: Vec<String>,
+    score_from: usize,
+}
+#[derive(Deserialize)]
+struct Meta {
+    id: String,
+    positions: Vec<usize>,
+    vocab: usize,
+}
+
+fn scored(window: &Window, meta: &Meta) -> Result<Vec<(usize, usize)>> {
+    ensure!(
+        meta.id == window.id
+            && meta.vocab == 128000
+            && meta.positions.windows(2).all(|p| p[0] < p[1])
+            && window.roles.len() == window.tokens.len()
+            && window.tokens.iter().all(|&t| t < 128000)
+            && window
+                .roles
+                .iter()
+                .all(|s| matches!(s.as_str(), "gen" | "ctx"))
+            && window.score_from > 0
+            && window.score_from < window.tokens.len()
+            && !meta.positions.is_empty()
+            && meta
+                .positions
+                .iter()
+                .all(|&pos| pos >= window.score_from && pos < window.tokens.len()),
+        "invalid LFM3 window IDs, roles or predictor positions"
+    );
+    Ok(meta
+        .positions
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &pos)| (window.roles[pos] == "gen").then_some((row, pos)))
+        .collect())
+}
+fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
+    Ok(serde_json::from_reader(
+        std::fs::File::open(p).with_context(|| p.display().to_string())?,
+    )?)
+}
+
+pub(crate) fn run(args: Args) -> Result<()> {
+    ensure!(
+        args.prefill_chunk > 0 && args.prefill_chunk <= 262144,
+        "invalid LFM3 step size"
+    );
+    ensure!(
+        !args.window.is_empty()
+            && args
+                .window
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "invalid window ID"
+    );
+    let set: Set = read(&args.golden.join("windows.json"))?;
+    ensure!(
+        set.family == "lfm3"
+            && set.checkpoint == "LiquidAI/LFM3-1.7B"
+            && set.reference_snapshot.checkpoint == set.checkpoint
+            && set.reference_snapshot.tokenizer_sha256 == set.tokenizer_sha256,
+        "requires a labeled vendor BF16 reference"
+    );
+    let tokenizer = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(args.snapshot.join("tokenizer.json"))?)
+    );
+    ensure!(
+        set.tokenizer_sha256 == tokenizer,
+        "target tokenizer does not match the vendor window"
+    );
+    let win = set
+        .windows
+        .iter()
+        .find(|w| w.id == args.window)
+        .context("unknown LFM3 reference window")?;
+    let root = args.golden.join("golden/windows").join(&win.id);
+    let meta: Meta = read(&root.join("meta.json"))?;
+    let generated = scored(win, &meta)?;
+    ensure!(
+        !generated.is_empty(),
+        "selected LFM3 window has no scored generated positions"
+    );
+    let raw = ReferenceRows::open(
+        &root.join("logits.bin"),
+        meta.positions.len(),
+        meta.vocab,
+        false,
+    )?
+    .context("missing LFM3 reference rows")?;
+    let formats = KvFormats::resolve(Some(args.gqa_kv_cache), Some(args.swa_kv_cache))?;
+    let checkpoint = Checkpoint::open(&args.snapshot)?;
+    let manifest: serde_json::Value = read(&args.manifest)?;
+    ensure!(
+        manifest["capability"] == serde_json::json!([12, 0])
+            && manifest["sparkinfer_revision"]
+                .as_str()
+                .is_some_and(|s| s.len() == 40),
+        "invalid LFM3 native SM120 manifest"
+    );
+    // SAFETY: explicitly selected native coordinator library from the reviewed development build.
+    let library = unsafe { NativeLibrary::load(&args.native_lib) }?;
+    let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+    let mut devices = vec![args.device];
+    devices.extend(args.split_device);
+    let context = *meta.positions.last().unwrap();
+    let chunk = args.prefill_chunk.min(context);
+    let cap = Capacity {
+        rows: chunk,
+        pages: context.div_ceil(64),
+        sequences: 1,
+        marks: 0,
+        context,
+        head_rows: 1,
+    };
+    let engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
+    let prefix = engine.prefix()?;
+    let mut placement = Placement {
+        pages: (0..cap.pages)
+            .map(u32::try_from)
+            .collect::<Result<_, _>>()?,
+        slot: 0,
+        len: 0,
+    };
+    prefix
+        .bind(&mut placement)
+        .map_err(anyhow::Error::from_boxed)?;
+    let mut score = DenseRowMetrics::default();
+    let mut wanted = generated.iter().copied().peekable();
+    let mut host = vec![0u8; meta.vocab * 4];
+    for first in (0..context).step_by(chunk) {
+        let end = (first + chunk).min(context);
+        let unit = UnitSegment {
+            sequence: 0,
+            rows: 0..end - first,
+            tokens: first..end,
+            prompt_end: end == context,
+            snapshot: false,
+            head: false,
+        };
+        let tables = Tables::new(
+            std::slice::from_ref(&unit),
+            end - first,
+            context,
+            engine.ranks[0].cache.layout.ring,
+            cap.pages,
+            1,
+            |_| {
+                Ok(Address {
+                    pages: &placement.pages,
+                    slot: placement.slot,
+                })
+            },
+        )?;
+        engine.forward(
+            &tables,
+            &win.tokens[first..end],
+            std::slice::from_ref(&unit),
+        )?;
+        placement.len = end;
+        while let Some(&(raw_idx, pos)) = wanted.peek() {
+            // Vendor rows predict the token at pos from the hidden state at pos-1.
+            if pos > end {
+                break;
+            }
+            ensure!(
+                pos > first,
+                "reference row does not belong to the current chunk"
+            );
+            let idx = pos - 1 - first;
+            let out = engine.head(idx..idx + 1, end - first)?;
+            let lead = &engine.ranks[0].stream;
+            // SAFETY: out is the lead's F32 vocabulary row, ordered after its TP join and retained through the copy.
+            lead.device
+                .run(|| unsafe { library.copy_d2h(&mut host, out, lead.raw) })?;
+            let ours = host
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            score.push(&ours, &raw.row(raw_idx)?, win.tokens[pos])?;
+            wanted.next();
+        }
+    }
+    ensure!(
+        score.rows == generated.len() && wanted.next().is_none(),
+        "missing generated LFM3 score rows"
+    );
+    engine.drain()?;
+    let n = score.rows as f64;
+    println!(
+        "{}",
+        serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
+        "source":manifest["sparkinfer_revision"],"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
+        "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the sealed LFM3 vendor own-text set"]
+    fn accepts_native_set_and_all_real_generated_coordinates() -> Result<()> {
+        let root = PathBuf::from(std::env::var("LFM3_TEST_REFERENCE")?);
+        let set: Set = read(&root.join("windows.json"))?;
+        ensure!(
+            set.reference_snapshot.snapshot_revision == "1da06bec6a819da10b54c67e5c90972b46d81871"
+                && set.windows.len() == 64,
+            "unexpected source"
+        );
+        let mut count = 0;
+        for window in &set.windows {
+            let meta: Meta = read(
+                &root
+                    .join("golden/windows")
+                    .join(&window.id)
+                    .join("meta.json"),
+            )?;
+            let positions = scored(window, &meta)?;
+            count += positions.len();
+            for (idx, pos) in positions {
+                ensure!(
+                    meta.positions[idx] == pos
+                        && window.roles[pos] == "gen"
+                        && pos > 0
+                        && pos < window.tokens.len(),
+                    "misaligned predicted-token role"
+                );
+            }
+        }
+        ensure!(
+            count == 12163 + 11140,
+            "incomplete generated reference positions: {count}"
+        );
+        Ok(())
+    }
+}
