@@ -64,11 +64,11 @@ def descriptors(pid, production):
     return dict(counts)
 
 
-def unit_teardown():
+def unit_teardown(slug='ergo192-fd-resume'):
     group = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
                  if line.startswith('0::'))
     unit = Path(group).name
-    if not re.fullmatch(r'peerswarm-cuteafd-ergo192-fd-resume-[0-9]{8}-[0-9]{6}[.]service', unit):
+    if not re.fullmatch(r'peerswarm-cuteafd-' + re.escape(slug) + r'-[0-9]{8}-[0-9]{6}[.]service', unit):
         raise ValueError('FD guard requires its dedicated durable MaxQ unit')
     output = subprocess.check_output(['systemctl','--user','show',unit,'-p','KillMode','-p','SendSIGKILL',
                                       '-p','TimeoutStopUSec','-p','LoadState'],text=True)
@@ -174,26 +174,48 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                 child.terminate()  # The owning systemd unit also uses KillMode=control-group.
 
 
+def qualified_frontier(production, receipt_hash):
+    raw = (production/'initial-layers-complete.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt_hash:
+        raise ValueError('initial qualification receipt differs from the approved result')
+    receipt = json.loads(raw)
+    current = json.loads((production/'frontier.json').read_bytes())
+    expected = dict(phase='layers', next_layer=2, stage='boundary-002', retire=[], identity_sha256=IDENTITY)
+    attempt = json.loads((production/'attempt.json').read_bytes())
+    if (current != expected or receipt.get('frontier') != current or receipt.get('measured_operations') != 528
+            or (attempt.get('id'),attempt.get('identity_sha256'),attempt.get('status'))
+            != ('a77d8d88438b42599ae4d374fb5b09ee', IDENTITY, 'closed')):
+        raise ValueError('continuation requires the closed qualified production frontier')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--diagnosis', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--diagnosis', type=Path)
+    mode.add_argument('--continue-qualified', metavar='RECEIPT_SHA256',
+                      help='Continue the exact closed two-layer production qualification from layer 2')
     args = parser.parse_args()
     if socket.gethostname().split('.')[0] != 'maxq':
         raise ValueError('the reviewed Ergo FD guard runs only on MaxQ')
     if CHECKOUT.resolve() != CHECKOUT or subprocess.check_output(
             ['git','-C',str(CHECKOUT),'rev-parse','HEAD'],text=True).strip()!=REVISION:
         raise ValueError('frozen producer checkout revision differs')
-    if hashlib.sha256(args.diagnosis.read_bytes()).hexdigest() != DIAGNOSIS:
-        raise ValueError('the exact #3277 diagnostic is required')
-    prior = json.loads((PRODUCTION/'attempt.json').read_bytes())
-    if (prior['id'], prior['identity_sha256'], prior['status']) != (FAILED_ID, IDENTITY, 'running'):
-        raise ValueError('different prior producer attempt')
     subprocess.run([sys.executable,'-P','-s','-c',
                     'from ergo.provenance import verify; from pathlib import Path; import sys; '
                     'verify(Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],sys.argv[5])',
                     str(CHECKOUT),str(PRODUCTION),str(RUN/'fresh-producer-code-attestation.json'),ATTESTATION,IDENTITY],
                    env=dict(os.environ,PYTHONPATH=str(CHECKOUT/'quantization'),PYTHONDONTWRITEBYTECODE='1'),check=True)
-    cmd = [str(CHECKOUT/'quantization/ergo/run-maxq.sh'), '--qualify-first-two-layers',
+    launcher = str(CHECKOUT/'quantization/ergo/run-maxq.sh')
+    if args.continue_qualified is not None:
+        qualified_frontier(PRODUCTION, args.continue_qualified)
+        return supervise([launcher], PRODUCTION, RUN/'fd-guard-full-002',
+                         unit_policy=unit_teardown('ergo192-full-production'))
+    if hashlib.sha256(args.diagnosis.read_bytes()).hexdigest() != DIAGNOSIS:
+        raise ValueError('the exact #3277 diagnostic is required')
+    prior = json.loads((PRODUCTION/'attempt.json').read_bytes())
+    if (prior['id'], prior['identity_sha256'], prior['status']) != (FAILED_ID, IDENTITY, 'running'):
+        raise ValueError('different prior producer attempt')
+    cmd = [launcher, '--qualify-first-two-layers',
            '--diagnosis', str(args.diagnosis.resolve(strict=True))]
     return supervise(cmd,PRODUCTION,RUN/'fd-guard-3277',unit_policy=unit_teardown())
 
