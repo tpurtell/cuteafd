@@ -35,9 +35,20 @@ def test_relative_row_choice_and_equal_normalized_losses(operands):
     assert scaled_H == 2 * delta and scaled_W == delta
 
 
+def test_tie_selects_lowest_native_row(operands):
+    W = operands[:12, :16].contiguous()
+    decoded = W.clone()
+    decoded[3:5].neg_()
+    X = operands[:18, :12].float()
+    proof = add_native_row_objective(dict(H=X.T @ X, finalized=False, count=len(X)), W, decoded)
+    assert proof["fallback_row_index"] == 3
+    assert proof["ordinary_source_row_nmse"] == 4.
+
+
 def test_reject_nonfinite_degenerate_or_finalized_input(operands):
     W = operands[:12, :16].contiguous()
-    H = torch.eye(len(W))
+    X = operands[:18, :len(W)].float()
+    H = X.T @ X
     raw = dict(H=H, count=100, finalized=False)
     with pytest.raises(ValueError, match="no nonzero"):
         add_native_row_objective(raw, W, W)
