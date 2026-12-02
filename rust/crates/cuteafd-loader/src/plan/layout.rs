@@ -24,6 +24,7 @@ const GLM_FLASH_ENCODER_SCRATCH_BYTES: u64 = 791_907_584;
 /// The hardware and serving shape to lay out.
 #[derive(Debug, Clone)]
 pub struct LayoutOptions {
+    pub lfm3_kv: crate::families::lfm3::cache::KvFormats,
     /// Charge shared route telemetry on the canonical coordinator rank.
     pub expert_usage: bool,
     /// Qualified MiniMax split-wire selection; explicit None remains a typed refusal.
@@ -328,6 +329,7 @@ impl LayoutOptions {
 impl Default for LayoutOptions {
     fn default() -> Self {
         Self {
+            lfm3_kv: Default::default(),
             expert_usage: false,
             minimax_split_wire: Some(crate::families::minimax_m3::execution::WirePrecision::DEFAULT),
             host_cache_bytes: None,

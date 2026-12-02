@@ -7,7 +7,7 @@ pub(crate) mod golden;
 pub(crate) mod graphs;
 pub(crate) mod prefix;
 mod prefix_probe;
-pub(crate) mod programs;
+pub(crate) use cuteafd_loader::families::lfm3::programs;
 pub(crate) mod rank;
 pub(crate) mod serve;
 pub(crate) mod storage;

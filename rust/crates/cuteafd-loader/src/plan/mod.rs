@@ -1474,6 +1474,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     place(&mut report, options, spec, model, &census.routed_operands);
     if let Some(layout_options) = &options.layout {
         let mut layout_options = layout_options.clone();
+        layout_options.lfm3_kv = options.lfm3_kv;
         if !ownership.uses_checkpoint() { layout_options.native_mtp_layers = 0; }
         if matches!(family.id(), "hy4" | "hy4_flash") {
             layout_options.hy4_dfly2 = ownership == spec::DraftOwnership::BundledDfly2;

@@ -1,18 +1,23 @@
 //! Bind only the selected RTX rank geometry and physical cache records.
+use super::cache::{KvFormats, PAGE_ROWS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{BoundProgram, ProgramSpec, Programs};
-use cuteafd_loader::families::lfm3::cache::{KvFormats, PAGE_ROWS};
 use serde_json::{json, Value};
 
 /// The private SM120 development package is frozen independently of the v8 pin.
-pub(super) fn manifest(path: &std::path::Path) -> Result<Value> {
+pub fn manifest(path: &std::path::Path) -> Result<Value> {
     let value: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+    validate_package(&value)?;
+    Ok(value)
+}
+
+fn validate_package(value: &Value) -> Result<()> {
     ensure!(
         value["capability"] == json!([12, 0])
             && value["sparkinfer_revision"] == "f128dbbfd2d52bb579139b8f0e51ca70c524b9d5",
         "LFM3 requires the pinned private native SM120 package"
     );
-    Ok(value)
+    Ok(())
 }
 
 pub struct Contract {
@@ -35,6 +40,23 @@ impl Contract {
             scalars,
             geometry,
         }
+    }
+
+    fn scratch(&self, spec: &ProgramSpec) -> Result<usize> {
+        if let Some(&bytes) = spec.scratch.get("scratch") {
+            ensure!(
+                spec.scratch.len() == 1 && bytes > 0 && self.pointers.contains(&"scratch"),
+                "{}: invalid native scratch",
+                self.name
+            );
+            return Ok(usize::try_from(bytes)?);
+        }
+        ensure!(
+            spec.scratch.is_empty() && !self.pointers.contains(&"scratch"),
+            "{}: missing native scratch",
+            self.name
+        );
+        Ok(0)
     }
 
     fn validate(&self, spec: &ProgramSpec, rows: usize) -> Result<()> {
@@ -264,13 +286,8 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
     ) -> Result<(Self, usize)> {
         programs.capacities().require_context("lfm3", max_context)?;
         let metadata = programs.family_metadata("lfm3")?;
-        let compiled = |field: &str| {
-            metadata[field]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .context("LFM3 missing program row capacity")
-        };
-        let capacity = compiled("decode_rows")?.max(compiled("prefill_rows")?);
+        let (prefill, decode) = capacities(metadata)?;
+        let capacity = prefill.max(decode);
         ensure!(
             rows > 0 && rows <= capacity,
             "requested LFM3 row capacity exceeds the export"
@@ -279,25 +296,88 @@ impl<'a> RankPrograms<BoundProgram<'a>> {
         let rank = Self::resolve(world, formats, capacity, |contract| {
             let spec = programs.spec(&contract.name)?;
             contract.validate(spec, rows)?;
-            match spec.scratch.get("scratch") {
-                Some(&bytes) => {
-                    ensure!(
-                        spec.scratch.len() == 1 && bytes > 0,
-                        "{}: invalid scratch",
-                        contract.name
-                    );
-                    scratch_bytes = scratch_bytes.max(usize::try_from(bytes)?);
-                }
-                None => ensure!(
-                    spec.scratch.is_empty() && !contract.pointers.contains(&"scratch"),
-                    "{}: missing native scratch extent",
-                    contract.name
-                ),
-            }
+            scratch_bytes = scratch_bytes.max(contract.scratch(spec)?);
             programs.bound(&contract.name, contract.pointers)
         })?;
         Ok((rank, scratch_bytes))
     }
+}
+
+pub fn capacities(metadata: &Value) -> Result<(usize, usize)> {
+    let compiled = |field: &str| -> Result<usize> {
+        usize::try_from(
+            metadata[field]
+                .as_u64()
+                .with_context(|| format!("missing LFM3 {field}"))?,
+        )
+        .map_err(Into::into)
+    };
+    let rows = compiled("prefill_rows")?;
+    let heads = compiled("decode_rows")?;
+    ensure!(
+        heads > 0 && rows >= heads,
+        "invalid LFM3 native row capacities"
+    );
+    Ok((rows, heads))
+}
+
+pub struct Inventory {
+    pub rows: usize,
+    pub head_rows: usize,
+    pub scratch_bytes: usize,
+    pub programs: crate::placement::ProgramSet,
+}
+
+/// Offline selection uses the same pointer, scalar, capacity and scratch checks as the device binder.
+pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
+    use crate::placement::inventory::ProgramEntry;
+    use std::collections::BTreeMap;
+    validate_package(manifest)?;
+    let (rows, heads) = capacities(&manifest["families"]["lfm3"])?;
+    let mut entries = BTreeMap::new();
+    for e in manifest["programs"]
+        .as_array()
+        .context("missing LFM3 program list")?
+    {
+        let name = e["name"].as_str().context("missing program name")?;
+        if name.starts_with("lfm3_") {
+            ensure!(
+                entries
+                    .insert(name, ProgramEntry::from_manifest(e)?)
+                    .is_none(),
+                "duplicate {name}"
+            );
+        }
+    }
+    let mut selected = BTreeMap::new();
+    RankPrograms::resolve(world, formats, rows, |contract| {
+        let entry = entries
+            .get(contract.name.as_str())
+            .with_context(|| format!("missing native program {}", contract.name))?;
+        contract.validate(&entry.spec, rows)?;
+        selected.insert(contract.name.clone(), contract.scratch(&entry.spec)?);
+        Ok(())
+    })?;
+    let scratch_bytes = selected
+        .values()
+        .copied()
+        .max()
+        .context("missing selected LFM3 programs")?;
+    let programs = crate::placement::ProgramSet {
+        families: vec!["lfm3".into()],
+        names: selected.keys().cloned().collect(),
+        scratch: selected
+            .into_iter()
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(name, bytes)| (name, bytes as u64))
+            .collect(),
+    };
+    Ok(Inventory {
+        rows,
+        head_rows: heads,
+        scratch_bytes,
+        programs,
+    })
 }
 
 #[cfg(test)]
@@ -330,32 +410,8 @@ mod tests {
                             .iter()
                             .find(|e| e["name"] == c.name)
                             .with_context(|| c.name.clone())?;
-                        let spec = ProgramSpec {
-                            name: c.name.clone(),
-                            pointers: e["pointers"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|p| p["name"].as_str().unwrap().to_owned())
-                                .collect(),
-                            scalar_kinds: e["scalars"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|s| match s["type"].as_str() {
-                                    Some("int32") => b'i',
-                                    Some("int64") => b'l',
-                                    Some("float32") => b'f',
-                                    _ => 0,
-                                })
-                                .collect(),
-                            scratch: serde_json::from_value(
-                                e["scratch_bytes_at_capacity"].clone(),
-                            )?,
-                            capacity_rows: u32::try_from(e["capacity_rows"].as_u64().unwrap())?,
-                            geometry: e["geometry"].clone(),
-                        };
-                        c.validate(&spec, cap)?;
+                        let entry = crate::placement::inventory::ProgramEntry::from_manifest(e)?;
+                        c.validate(&entry.spec, cap)?;
                         covered.insert(c.name);
                         Ok(())
                     })?;
