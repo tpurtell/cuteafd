@@ -200,6 +200,9 @@ struct MissingPlacementExecutor {
 }
 
 fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::placement::ExecutorModes, MissingPlacementExecutor> {
+    if family == "lfm3" {
+        return Ok(cuteafd_loader::families::lfm3::admission::EXECUTOR);
+    }
     cuteafd_loader::placement::families::executor(family)
         .ok_or_else(|| MissingPlacementExecutor { family: family.to_owned() })
 }
@@ -442,6 +445,22 @@ mod tests {
         let bench = BenchArgs::from_arg_matches(parsed.subcommand().unwrap().1).unwrap();
         assert_eq!(bench.run.panel_config[0].0, "decode_content");
         assert_eq!(bench.run.panel_config[0].1["seed"], 42);
+    }
+
+    #[test]
+    fn lfm3_private_bench_captures_snapshot_and_native_cache_formats() {
+        for split in [false, true] {
+            let mut argv = vec!["cuteafd", "lfm3-serve", "--snapshot", "/private/target",
+                "--gqa-kv-cache", "i8:i4", "--swa-kv-cache", "i8"];
+            if split { argv.extend(["--split-device", "1"]); }
+            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+            let context = serve_context(&matches, None).unwrap().unwrap();
+            assert_eq!(context.snapshot.as_deref(), Some(std::path::Path::new("/private/target")));
+            for (name, value) in [("gqa-kv-cache", "i8:i4"), ("swa-kv-cache", "i8"), ("attention-placement", "heads")] {
+                assert!(context.settings.iter().any(|s| s.name == name && s.value.as_deref() == Some(value)), "{name}");
+            }
+        }
+        assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "lfm3"));
     }
 
     #[test]
