@@ -39,8 +39,22 @@ impl TargetCacheGeometry {
     }
     /// A single retained frontier holds the HCA and enabled draft state on every coordinator.
     pub fn total_mark_bytes(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
-        (0..ranks).map(|rank| KvAdmission::new(cfg, rank, ranks, draft, formats).slot_bytes()
-            + if draft { Self::DRAFT_CURSOR_BYTES as u64 } else { 0 }).sum()
+        (0..ranks).map(|rank| Self::rank_mark_bytes(cfg, rank, ranks, draft, formats)).sum()
+    }
+
+    /// The bytes one retained frontier charges against the mark budget. Every
+    /// coordinator holds a full replica of the mark state (HCA rings, both
+    /// pending planes and the draft rings), so a two-rank frontier retains no
+    /// more state than a one-rank one: the budget counts one replica, and each
+    /// device's arena holds the admitted slots of its own replica. Counting
+    /// every replica would halve the slots on two RTX below the lane floor.
+    pub fn budget_mark_bytes(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
+        (0..ranks).map(|rank| Self::rank_mark_bytes(cfg, rank, ranks, draft, formats)).max().unwrap_or(0)
+    }
+
+    fn rank_mark_bytes(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
+        KvAdmission::new(cfg, rank, ranks, draft, formats).slot_bytes()
+            + if draft { Self::DRAFT_CURSOR_BYTES as u64 } else { 0 }
     }
 
     /// Exact four slab classes of the shared host tier. The MLA layers

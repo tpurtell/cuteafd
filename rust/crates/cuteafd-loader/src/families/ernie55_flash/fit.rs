@@ -375,7 +375,7 @@ impl FitRequest {
         ensure!(self.prefill_waves == 1 && self.stage_rows >= self.decode_rows as usize
             && self.stage_rows.is_multiple_of(64) && self.stage_rows as u64 <= limits.max_unit_rows,
             "ERNIE eager serving requires one page-aligned intake unit up to {} rows", limits.max_unit_rows);
-        let mark_bytes = super::execution::TargetCacheGeometry::total_mark_bytes(
+        let mark_bytes = super::execution::TargetCacheGeometry::budget_mark_bytes(
             cfg, self.gpu_bytes.len(), self.drafter, self.formats);
         let marks = cuteafd_core::prefix::mark_slots_with_host(options.concurrency,
             options.prefix_entries, mark_bytes, options.prefix_mark_budget, self.host_cache_enabled);
@@ -1060,6 +1060,44 @@ fn measured_preweight_replaces_not_duplicates_context_and_modules() -> Result<()
     assert!(sample.owners(29).is_err());
     assert!(Preweight { total: 100, free: 101, modules: 0 }.owners(100).is_err());
     assert!(Preweight { modules: 31, ..sample }.owners(100).is_err());
+    Ok(())
+}
+
+/// Max (2 RTX + 0 Sparks) retains as many frontiers as min under the same
+/// mark budget: each rank holds a full mark replica, so the budget counts one.
+/// Counting both replicas gave 25 slots (the 2 GiB default), below the
+/// 2 x 16 + 2 lane floor, and a 16-wide wave of prompt and turn captures
+/// evicted the shared prefix it had just restored.
+#[test]
+fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
+    use super::execution::TargetCacheGeometry;
+    let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
+    let min = FitRequest {
+        gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
+        drafter: true, formats: KvFormats::DEFAULT,
+        pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+        onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
+    };
+    let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], ..min.clone() };
+    let one = TargetCacheGeometry::budget_mark_bytes(&cfg, 1, true, KvFormats::DEFAULT);
+    assert_eq!(TargetCacheGeometry::budget_mark_bytes(&cfg, 2, true, KvFormats::DEFAULT), one);
+    assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, true, KvFormats::DEFAULT), 2 * one);
+    for budget in [2u64 << 30, 768 << 20, 64 << 20] {
+        let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: budget,
+            explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };
+        let (min, max) = (min.clone().for_eager_serving(&cfg, CoreView::Original, opts)?,
+            max.clone().for_eager_serving(&cfg, CoreView::Original, opts)?);
+        assert_eq!(max.prefix_mark_slots, min.prefix_mark_slots, "budget {budget}");
+        // Still bounded: each device's arena of its own replica fits the budget.
+        assert!(max.prefix_mark_slots as u64 * one <= budget, "budget {budget}");
+        if budget == 2 << 30 {
+            // Both prompt and turn banks of 20 plus two, above the 2 x 16 + 2 lane floor.
+            assert_eq!(max.prefix_mark_slots, 42);
+        } else {
+            assert_eq!(max.prefix_mark_slots as u64, budget / one);
+        }
+    }
     Ok(())
 }
 
