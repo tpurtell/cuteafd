@@ -138,7 +138,22 @@ def combine_writers(root, writer, *, parent=None, rows=None):
     writer.state['groups'] = groups
 
 
-def assets(directory, rows, audit, identity):
+def assets(directory, rows, audit, identity, *, prefix_seals=None):
+    if 'continuation' in identity:
+        seals = transfer.prefix_seals(prefix_seals or {})
+        # The CSV is a derived report. Keep the historical records untouched
+        # and identify the exact sealed group for each inherited K4 fit.
+        published = []
+        for row in rows:
+            if row['bits'] == 4 and 'recipe_version' not in row:
+                layer, expert = map(int, re.fullmatch(
+                    r'layers[.](\d+)[.]feed_forward[.]experts[.](\d+)[.](?:up_proj|down_proj)', row['module']).groups())
+                start = expert // 8 * 8
+                label = f'layer-{layer:03}-experts-{start:03}-{start+8:03}'
+                row = dict(row, recipe_version=transfer.ORDINARY, original_group_sha256=seals[label])
+            published.append(row)
+        rows = published
+
     directory.mkdir(exist_ok=True)
     errors = directory / 'per-module-errors.csv'
     temporary = directory / 'per-module-errors.partial'
@@ -311,7 +326,7 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
         writer.prefix_seals = seals
         writer.state['groups'] = rolling.state['groups']
         transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
-        result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity))
+        result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity, prefix_seals=seals))
         mapping = load(output / 'model.safetensors.index.json')['weight_map']
         discovery = verify_original_discovery(output, mapping, model_type=source.config['model_type'],
                                               reference_revision=recipe.SOURCE_REVISION)

@@ -1,13 +1,16 @@
 """Read-only inheritance and prospective recipe seals over the existing transfer fixture."""
+from contextlib import contextmanager
 from copy import deepcopy
+import csv
 from io import BytesIO
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ergo import run, transfer as t
+from ergo import finish, run, transfer as t
 from hy4_flash.storage import Stages
 from kimi_k3.uniform_k2.storage import assemble_shard, atomic_json, read_header
 from test_ergo_finish import k4
@@ -110,6 +113,53 @@ def test_continuation_receiver_seals_recipes_and_preserves_parent(tmp_path, monk
     assert push(m, path.read_bytes())['expert_recipes'] == evidence
     child = root / t.digest(identity) / LABEL
     assert t.verified(child, m)['manifest'] == t.digest(m)
+    # Restore from the actual receiver and request its original manifest for
+    # each group, including after interruption between restore and state commit.
+    @contextmanager
+    def local_remote(action, checkout, directory):
+        reply = BytesIO()
+        if action == 'inspect':
+            received = run.read(directory / 'group.json')
+            t.verified(directory, received)
+            t.send(reply, received)
+            reply.seek(0)
+            yield None, reply
+        else:
+            assert action == 'fetch'
+
+            class Request(BytesIO):
+                def close(self):
+                    if not self.closed:
+                        self.seek(0)
+                        t.fetch(directory, self, reply)
+                        reply.seek(0)
+                    super().close()
+
+            yield Request(), reply
+
+    monkeypatch.setattr(t, 'remote', local_remote)
+    output = tmp_path / 'adopted'
+    output.mkdir()
+    dest = SimpleNamespace(identity=identity, output=output, state_path=output / 'state.json',
+                           prefix_seals={label: t.digest(original)}, state={'groups': {}})
+    for source in (original, m):
+        dest.state['groups'][source['label']] = deepcopy(source['group'])
+    t.restore_groups(dest, remote_checkout=tmp_path, remote_root=root)
+    t.restore_groups(dest, remote_checkout=tmp_path, remote_root=root)
+    files = {}
+    for source in (original, m):
+        for item in source['group']['shards']:
+            name, receipt = item['filename'], item['receipt']
+            restored = run.read(output / (name + '.receipt.json'))
+            assert restored['restored_from'] == dict(group_manifest_sha256=t.digest(source),
+                                                     producer_receipt_sha256=t.digest(receipt))
+            assert run.sha256_file(output / name) == receipt['sha256']
+            files[name] = dict(sha256=receipt['sha256'], hub_oid=receipt['sha256'], bytes=receipt['file_identity']['bytes'])
+    revision = dict(repo_id=t.TARGET_REPO, revision='b' * 40, manifest_sha256=t.manifest_digest(files))
+    publication = dict(revision, schema='cuteafd-ergo-publication-complete-v1', status='passed',
+                       identity=identity, files=files)
+    handoff = dict(schema='cuteafd-ergo-handoff-complete-v2', status='passed', one_fabric_copy_per_file=True,
+                   identity=revision)
     tampered = deepcopy(m)
     tampered['group']['expert_recipes'][1]['prior_group_sha256'] = '0' * 64
     with pytest.raises(ValueError, match='parent group seal'):
@@ -118,4 +168,27 @@ def test_continuation_receiver_seals_recipes_and_preserves_parent(tmp_path, monk
     atomic_json(child / 'ack.json', dict(old_ack, expert_recipes=[]))
     with pytest.raises(ValueError, match='differs'):
         t.verified(child, m)
+    atomic_json(child / 'ack.json', old_ack)
+    t.clean_groups(root, publication, handoff)
+    assert not (child / path.name).exists()
     assert {p: p.read_bytes() for p in old_files} == old_files
+
+
+def test_published_csv_identifies_original_recipe_without_changing_gate(tmp_path, monkeypatch):
+    prior = 'layer-001-experts-000-008'
+    seals = {prior: t.CONTINUATION['prior_group_sha256']}
+    monkeypatch.setattr(t, 'PARENT_GROUPS', {prior})
+    monkeypatch.setattr(t, 'LAST_PARENT_GROUP', prior)
+    monkeypatch.setitem(t.CONTINUATION, 'parent_manifests_sha256', t.digest(seals))
+    identity = dict(continuation=t.CONTINUATION, dataset=dict(repo_id=finish.V3_PANEL.repo_id,
+                    revision=finish.V3_PANEL.revision), component_order=list(finish.V3_PANEL.components),
+                    components={k: dict(tokens=1) for k in finish.V3_PANEL.components})
+    original = k4()
+    members = finish.assets(tmp_path, [original, measurements()[1]], {'indexed_payload_bytes':
+                            dict.fromkeys(('original', 'k8-compact', 'k6-compact'), 1)}, identity,
+                            prefix_seals=seals)
+    with members['per-module-errors.csv'].open() as f:
+        inherited, corrected = csv.DictReader(f)
+    assert 'recipe_version' not in original
+    assert inherited['recipe_version'] == t.ORDINARY and inherited['original_group_sha256'] == seals[prior]
+    assert corrected['recipe_version'] == t.FALLBACK and corrected['prior_group_sha256'] == seals[prior]

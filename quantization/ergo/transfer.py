@@ -519,6 +519,9 @@ def local_receipt(writer, manifest, shard, identity):
     receipt = deepcopy(shard['receipt'])
     if identity.keys() != receipt['file_identity'].keys() or identity['bytes'] != receipt['file_identity']['bytes']:
         raise ValueError('local shard identity or size differs from producer seal')
+    if 'continuation' in getattr(writer, 'identity', {}):
+        receipt['restored_from'] = dict(group_manifest_sha256=digest(manifest),
+                                        producer_receipt_sha256=digest(shard['receipt']))
     receipt['file_identity'] = identity
     for name, proof in receipt.get('original_tensor_proofs', {}).items():
         location = writer.source_inventory['locations'][name]
