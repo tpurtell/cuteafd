@@ -17,6 +17,24 @@ fn validate_package(value: &Value) -> Result<()> {
             && value["sparkinfer_revision"] == "f128dbbfd2d52bb579139b8f0e51ca70c524b9d5",
         "LFM3 requires the pinned private native SM120 package"
     );
+    let residual = value["programs"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|e| e["name"] == "lfm3_residual"))
+        .context("LFM3 package lacks residual add")?;
+    let operands = [("a", "in"), ("b", "in"), ("out", "out")];
+    ensure!(
+        residual["pointers"]
+            .as_array()
+            .is_some_and(|pp| pp.len() == operands.len()
+                && pp
+                    .iter()
+                    .zip(operands)
+                    .all(|(p, (name, role))| p["name"] == name
+                        && p["dtype"] == "bfloat16"
+                        && p["shape"] == "[rows,2048]"
+                        && p["role"] == role)),
+        "LFM3 residual inputs and output must each be BF16 [rows,2048]"
+    );
     Ok(())
 }
 
@@ -238,7 +256,7 @@ impl<K> RankPrograms<K> {
             rms: bind(norm(2048, 1))?,
             residual: bind(Contract::new(
                 "residual",
-                &["residual", "delta", "out"],
+                &["a", "b", "out"],
                 b"i",
                 json!({"width":2048}),
             ))?,
@@ -394,6 +412,19 @@ mod tests {
         ensure!(
             manifest["capability"] == json!([12, 0]),
             "invalid coordinator capability"
+        );
+        validate_package(&manifest)?;
+        let mut bad = manifest.clone();
+        let residual = bad["programs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "lfm3_residual")
+            .unwrap();
+        residual["pointers"][2]["dtype"] = json!("float32");
+        ensure!(
+            validate_package(&bad).is_err(),
+            "accepted F32 output into BF16 residual arena"
         );
         let entries = manifest["programs"]
             .as_array()

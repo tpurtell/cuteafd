@@ -195,6 +195,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
         engine.enable_graphs(&policy)?;
     }
     let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
+    if let Some(result) = &ffn {
+        eprintln!("LFM3 FFN control {result}");
+    }
     let prefix = engine.prefix()?;
     let prefix_check = args
         .prefix_check_at
@@ -244,7 +247,9 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect::<Vec<_>>();
-            score.push(&ours, &raw.row(raw_idx)?, win.tokens[pos])?;
+            score.push(&ours, &raw.row(raw_idx)?, win.tokens[pos]).with_context(|| {
+                format!("LFM3 dense score at token {pos}, reference row {raw_idx}, first nonfinite native logit {:?}", ours.iter().position(|v| !v.is_finite()))
+            })?;
             wanted.next();
         }
     }
