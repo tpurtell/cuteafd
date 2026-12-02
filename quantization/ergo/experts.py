@@ -167,7 +167,14 @@ class ExpertFit:
         del acc
         up_values, up, up_metric = fit_projection(names[0], native[0], raw, evidence)
         del raw
-        down_values, down, down_metric = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks)
+        ordinary = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks)
+        down_values, metrics = self.gate_down(expert, native, up, up_metric, ordinary)
+        return up_values | down_values, metrics
+
+    def gate_down(self, expert, native, up, up_metric, ordinary):
+        """Gate one ordinary packed down result and at most one versioned corrective fit."""
+        down_values, down, down_metric = ordinary
+        name = down_metric["module"]
         up_metric["recipe_version"] = ORDINARY_RECIPE
         down_metric["recipe_version"] = ORDINARY_RECIPE
         metrics = [up_metric, down_metric]
@@ -176,25 +183,26 @@ class ExpertFit:
         except OrdinaryDownFailure:
             baseline = self.buffers.energy.tolist()[1]
         else:
-            return up_values | down_values, metrics
+            return down_values, metrics
 
         # Only a finite ordinary down failure reaches this point. No retry loop:
         # a failed candidate propagates to the producer before any record seals.
-        if not names[1].endswith(".down_proj") or not len(rows):
+        rows, gamma, evidence = self.train.calibration(expert)
+        if not name.endswith(".down_proj") or not len(rows):
             raise ValueError("native-row fallback requires a routed down projection and actual calibration rows")
-        values, restored, metric = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks,
-                                                 ordinary=down)
+        chunks = self.train_bank.select(rows)
+        values, restored, metric = self.fit_down(name, native[1], up, rows, gamma, evidence, chunks, ordinary=down)
         calibration = self.measure(expert, native, (up, restored), self.train_bank, rows, gamma)[1]
         error, energy = calibration
         if not (math.isfinite(error) and math.isfinite(energy) and energy > 0 and error / energy <= .01):
-            raise ValueError(f"Ergo native-row calibration gate failed for {names[1]}: {calibration}")
+            raise ValueError(f"Ergo native-row calibration gate failed for {name}: {calibration}")
         metric.update(recipe_version=ROW_RECIPE, ordinary_heldout_error=baseline[0],
                       ordinary_heldout_energy=baseline[1], fallback_calibration_rows=len(rows),
                       fallback_calibration_error=error, fallback_calibration_energy=energy,
                       fallback_calibration_nmse=error / energy)
         metrics[1] = metric
         self.score(expert, native, (up, restored), metrics)
-        return up_values | values, metrics
+        return values, metrics
 
     def fit_down(self, name, native_down, up, rows, gamma, evidence, chunks, *, ordinary=None):
         """Use only routed calibration rows and the native pre-norm down output."""
