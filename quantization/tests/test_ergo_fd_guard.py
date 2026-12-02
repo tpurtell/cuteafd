@@ -2,7 +2,10 @@
 import json
 from pathlib import Path
 import resource
+import signal
 import sys
+
+import pytest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,7 +21,7 @@ def run_child(root, code, interval):
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, original[1]))
     try:
         result = fd_guard.supervise([sys.executable, '-c', code, str(production)], production, evidence,
-                                    limit=64, reserve=12, interval=interval)
+                                    limit=64, reserve=12, interval=interval, termination_timeout=.1)
         assert resource.getrlimit(resource.RLIMIT_NOFILE) == (64, original[1])
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, original)
@@ -27,15 +30,22 @@ def run_child(root, code, interval):
     return result, rows
 
 
-def test_stops_actual_child_at_headroom_and_keeps_outer_receipt(tmp_path):
-    code = """import os, sys, time
+@pytest.mark.parametrize('ignore_term', [False, True])
+def test_stops_actual_child_at_headroom_and_keeps_outer_receipt(tmp_path, ignore_term):
+    code = f"""import os, signal, sys, time
 from pathlib import Path
+if {ignore_term}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 root=Path(sys.argv[1])
 files=[open(root/'events.jsonl','rb') for _ in range(52)]
 time.sleep(10)
 """
     result, rows = run_child(tmp_path, code, .02)
     assert result == 75 and rows[-1]['reason'] == 'descriptor_stop'
+    assert rows[-2]['event'] == 'descriptor_stop'
+    assert rows[-1]['escalated'] is ignore_term
+    assert rows[-1]['returncode'] == -(signal.SIGKILL if ignore_term else signal.SIGTERM)
+    assert rows[-1]['unit_cleanup_required'] is False
     assert 52 <= rows[-1]['sampled_peak'] < 64
     assert any(r.get('classes', {}).get('production', 0) >= 52 for r in rows)
 

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import socket
 import subprocess
 import sys
@@ -62,7 +63,23 @@ def descriptors(pid, production):
     return dict(counts)
 
 
-def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESERVE, interval=2):
+def unit_teardown():
+    group = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
+                 if line.startswith('0::'))
+    unit = Path(group).name
+    if not re.fullmatch(r'peerswarm-cuteafd-ergo192-fd-resume-[0-9]{8}-[0-9]{6}[.]service', unit):
+        raise ValueError('FD guard requires its dedicated durable MaxQ unit')
+    output = subprocess.check_output(['systemctl','--user','show',unit,'-p','KillMode','-p','SendSIGKILL',
+                                      '-p','TimeoutStopUSec','-p','LoadState'],text=True)
+    properties = dict(line.split('=',1) for line in output.splitlines())
+    if (properties['LoadState'] != 'loaded' or properties['KillMode'] != 'control-group'
+            or properties['SendSIGKILL'] != 'yes' or properties['TimeoutStopUSec'] not in ('1min 30s','90s')):
+        raise ValueError('durable MaxQ unit needs control-group cleanup with the 90-second stop timeout')
+    return dict(unit=unit, **properties)
+
+
+def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESERVE, interval=2,
+              termination_timeout=20, unit_policy=None):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < limit:
         raise ValueError('service descriptor limit below the established quant launcher budget')
@@ -82,7 +99,7 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
         # MaxQ's persistent user-manager policy establishes the limit. Verify
         # the inherited service budget before the immutable producer opens CUDA.
         record('admitted', durable=True, inherited=[soft,hard], budget=limit, stop_at=limit-reserve,
-               sample_interval_seconds=interval, producer=REVISION, identity=IDENTITY)
+               sample_interval_seconds=interval, producer=REVISION, identity=IDENTITY, unit_policy=unit_policy)
         child = subprocess.Popen(command)
         maximum = 0
         reason = 'producer_exit'
@@ -108,14 +125,30 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                        observed_boundaries=boundaries, sampled_peak=maximum)
                 if count >= limit-reserve:
                     reason = 'descriptor_stop'
+                    record('descriptor_stop', durable=True, used=count, classes=counts, child_pid=child.pid)
                     child.terminate()
                     break
                 try:
                     child.wait(timeout=interval)
                 except subprocess.TimeoutExpired:
                     pass
-            code = child.wait(timeout=30)
-            record('terminal', durable=True, reason=reason, returncode=code, sampled_peak=maximum)
+            escalated = False
+            if reason == 'descriptor_stop':
+                try:
+                    code = child.wait(timeout=termination_timeout)
+                except subprocess.TimeoutExpired:
+                    # Popen owns this exact unreaped child throughout. The
+                    # previously verified systemd policy also covers descendants.
+                    escalated = True
+                    child.kill()
+                    try:
+                        code = child.wait(timeout=termination_timeout)
+                    except subprocess.TimeoutExpired:
+                        code = None  # An uninterruptible driver call awaits unit teardown.
+            else:
+                code = child.wait()
+            record('terminal', durable=True, reason=reason, returncode=code, sampled_peak=maximum,
+                   escalated=escalated, unit_cleanup_required=code is None)
             return 75 if reason == 'descriptor_stop' else (code if code >= 0 else 128-code)
         except BaseException as exc:
             record('supervisor_failure', durable=True, error=type(exc).__name__, detail=str(exc),
@@ -147,7 +180,7 @@ def main():
                    env=dict(os.environ,PYTHONPATH=str(CHECKOUT/'quantization'),PYTHONDONTWRITEBYTECODE='1'),check=True)
     cmd = [str(CHECKOUT/'quantization/ergo/run-maxq.sh'), '--qualify-first-two-layers',
            '--diagnosis', str(args.diagnosis.resolve(strict=True))]
-    return supervise(cmd,PRODUCTION,RUN/'fd-guard-3277')
+    return supervise(cmd,PRODUCTION,RUN/'fd-guard-3277',unit_policy=unit_teardown())
 
 
 if __name__ == '__main__':
