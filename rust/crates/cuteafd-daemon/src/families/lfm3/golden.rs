@@ -37,6 +37,9 @@ pub(crate) struct Args {
     /// One row exercises the cached decode route. Larger chunks exercise packed prefill.
     #[arg(long, default_value_t = 64)]
     prefill_chunk: usize,
+    /// Compare the first native W4A4 FFN with a pinned CPU ModelOpt layer control and verify exact rebatching.
+    #[arg(long)]
+    ffn_control: Option<PathBuf>,
     /// Check that an independent restored slot and its copied partial page reproduce the source exactly.
     #[arg(long)]
     prefix_check_at: Option<usize>,
@@ -144,6 +147,11 @@ pub(crate) fn run(args: Args) -> Result<()> {
         .iter()
         .find(|w| w.id == args.window)
         .context("unknown LFM3 reference window")?;
+    let control = args
+        .ffn_control
+        .as_deref()
+        .map(|dir| super::ffn_control::Control::open(dir, &set.set_sha256, &win.id, &win.tokens))
+        .transpose()?;
     let root = args.golden.join("golden/windows").join(&win.id);
     let meta: Meta = read(&root.join("meta.json"))?;
     let generated = scored(win, &meta)?;
@@ -170,7 +178,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let context = *meta.positions.last().unwrap();
     let chunk = args.prefill_chunk.min(context);
     let cap = Capacity {
-        rows: chunk,
+        rows: chunk.max(control.as_ref().map_or(0, |c| c.rows())),
         pages: context.div_ceil(64) * if args.prefix_check_at.is_some() { 2 } else { 1 },
         sequences: if args.prefix_check_at.is_some() { 2 } else { 1 },
         marks: if args.prefix_check_at.is_some() { 2 } else { 0 },
@@ -186,6 +194,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         );
         engine.enable_graphs(&policy)?;
     }
+    let ffn = control.as_ref().map(|c| c.compare(&engine)).transpose()?;
     let prefix = engine.prefix()?;
     let prefix_check = args
         .prefix_check_at
@@ -248,7 +257,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({"window":win.id,"set_sha256":set.set_sha256,"reference":set.checkpoint,"reference_revision":set.reference_snapshot.snapshot_revision,
-        "source":manifest["sparkinfer_revision"],"prefix_check":prefix_check,"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
+        "source":manifest["sparkinfer_revision"],"ffn_control":ffn,"prefix_check":prefix_check,"prefill_chunk":chunk,"ranks":devices.len(),"gqa_kv_cache":formats.full.label(),
         "swa_kv_cache":formats.sliding().label(),"generated_rows":score.rows,"full_vocab_kl":score.kl/n,
         "max_kl":score.max_kl,"top1":score.agree as f64/n,"nll":score.nll/n,"reference_nll":score.reference_nll/n})
     );
@@ -258,6 +267,28 @@ pub(crate) fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires the sealed target ModelOpt FFN fixture and vendor token window"]
+    fn independent_ffn_control_matches_actual_vendor_ids() -> Result<()> {
+        let dir = PathBuf::from(std::env::var("LFM3_TEST_FFN_CONTROL")?);
+        let root = PathBuf::from(std::env::var("LFM3_TEST_REFERENCE")?);
+        let set: Set = read(&root.join("windows.json"))?;
+        let win = set
+            .windows
+            .iter()
+            .find(|w| w.id == "a00")
+            .context("missing control window")?;
+        let open = |ids: &[u32]| {
+            super::super::ffn_control::Control::open(&dir, &set.set_sha256, &win.id, ids)
+        };
+        ensure!(open(&win.tokens)?.rows() == 64, "incomplete real FFN panel");
+        ensure!(
+            open(&win.tokens[1..]).is_err(),
+            "shifted coordinates accepted"
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the sealed LFM3 vendor own-text set"]
     fn accepts_native_set_and_all_real_generated_coordinates() -> Result<()> {
