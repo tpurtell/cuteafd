@@ -4,7 +4,7 @@ use super::{
     batch::{attention_runs, Tables},
     programs::RankPrograms,
     storage::Cache,
-    weights::{Operator, Target},
+    weights::{Block, Operator, Target},
     workspace::Workspace,
 };
 use crate::shared::{memory::device::Stream, prefix::view};
@@ -246,6 +246,11 @@ impl Rank<'_> {
             w.norm,
             rows,
         )?;
+        self.ffn(block, rows)
+    }
+
+    pub(super) fn ffn(&self, block: &Block<'_>, rows: usize) -> Result<()> {
+        let w = &self.work;
         let [w1, s1, w3, s3, w2, s2] = &block.ffn;
         self.launch(
             &self.programs.ffn,

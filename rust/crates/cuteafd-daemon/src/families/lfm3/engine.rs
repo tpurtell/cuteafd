@@ -267,6 +267,45 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Run the same first-layer W4A4 program and TP reduction as the full target on reference activations.
+    pub(super) fn first_ffn(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let lead = &self.ranks[0];
+        let rows = input.len() / 4096;
+        ensure!(
+            rows > 0 && rows <= lead.work.capacity && input.len() == rows * 4096,
+            "invalid LFM3 qualification input"
+        );
+        self.execute(|| {
+            // The qualification input uses the existing loader's blocking staging window. Complete
+            // queued consumers on both ranks before replacing these shared work views.
+            self.drain()?;
+            for r in &self.ranks {
+                r.stream
+                    .device
+                    .run(|| r.stream.device.library.copy_h2d(r.work.norm, input))?;
+            }
+            for r in &self.ranks {
+                r.ffn(&r.weights.blocks[0], rows)?;
+            }
+            self.reduce(rows, false)?;
+            let sum = if self.exchange.is_some() {
+                lead.work.norm
+            } else {
+                lead.work.delta
+            };
+            let src = view(sum, 0, input.len())?;
+            let mut out = vec![0; input.len()];
+            // SAFETY: the lead stream joins the partial sums before this bounded, blocking read.
+            lead.stream.device.run(|| unsafe {
+                lead.stream
+                    .device
+                    .library
+                    .copy_d2h(&mut out, src, lead.stream.raw)
+            })?;
+            Ok(out)
+        })
+    }
+
     pub fn head(&self, rows: Range<usize>, live: usize) -> Result<B> {
         self.execute(|| self.head_inner(rows, live))
     }

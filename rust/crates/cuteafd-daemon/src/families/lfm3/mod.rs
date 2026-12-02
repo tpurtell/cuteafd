@@ -3,6 +3,7 @@ pub(crate) mod admission;
 pub(crate) mod backend;
 pub(crate) mod batch;
 pub(crate) mod engine;
+mod ffn_control;
 pub(crate) mod golden;
 pub(crate) mod graphs;
 pub(crate) mod prefix;
