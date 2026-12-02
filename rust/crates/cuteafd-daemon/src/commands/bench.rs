@@ -207,6 +207,7 @@ fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::place
 /// Serve commands and their family ids.
 fn family_of(command: &str) -> Option<&'static str> {
     // Internal HTTP qualification, not generic family dispatch.
+    if command == "lfm3-serve" { return Some("lfm3"); }
     if command == "serve-ernie55f" { return Some("ernie55_flash"); }
     crate::commands::family::FAMILIES.iter().find(|(_, serve, _)| *serve == command).map(|(id, _, _)| *id)
 }
