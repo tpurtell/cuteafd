@@ -184,6 +184,14 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    pub fn require_live(&self) -> Result<()> {
+        ensure!(!self.failed.get(), "LFM3 execution has terminated");
+        if let Some(x) = &self.exchange {
+            x.require_live()?;
+        }
+        Ok(())
+    }
+
     fn execute<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         ensure!(!self.failed.get(), "LFM3 execution has already terminated");
         let result = work();
