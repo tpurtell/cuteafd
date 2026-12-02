@@ -94,7 +94,7 @@ def unit_teardown(slug='ergo192-fd-resume'):
 
 
 def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESERVE, interval=2,
-              termination_timeout=20, unit_policy=None):
+              termination_timeout=20, unit_policy=None, validate_success=None):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < limit:
         raise ValueError('service descriptor limit below the established quant launcher budget')
@@ -120,8 +120,19 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
         reason = 'producer_exit'
         try:
             while child.poll() is None:
-                counts = descriptors(child.pid, production)
+                try:
+                    counts = descriptors(child.pid, production)
+                except PermissionError:
+                    counts = None
                 if counts is None:
+                    # /proc can disappear or deny access during process exit.
+                    # Only waitpid on this Popen child establishes its status.
+                    try:
+                        child.wait(timeout=interval)
+                    except subprocess.TimeoutExpired:
+                        reason = 'observer_unavailable'
+                        record(reason, durable=True, child_pid=child.pid)
+                        child.terminate()
                     break
                 # An event written after the last sample binds this fd census to
                 # the most recently observed allocator/module/group boundary.
@@ -148,7 +159,7 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                 except subprocess.TimeoutExpired:
                     pass
             escalated = False
-            if reason == 'descriptor_stop':
+            if reason != 'producer_exit':
                 try:
                     code = child.wait(timeout=termination_timeout)
                 except subprocess.TimeoutExpired:
@@ -162,9 +173,15 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                         code = None  # An uninterruptible driver call awaits unit teardown.
             else:
                 code = child.wait()
+            if reason == 'producer_exit' and code == 0 and validate_success is not None:
+                try:
+                    validate_success()
+                except Exception as exc:
+                    reason = 'invalid_completion'
+                    record(reason, durable=True, detail=str(exc))
             record('terminal', durable=True, reason=reason, returncode=code, sampled_peak=maximum,
                    escalated=escalated, unit_cleanup_required=code is None)
-            return 75 if reason == 'descriptor_stop' else (code if code >= 0 else 128-code)
+            return 75 if reason != 'producer_exit' else (code if code >= 0 else 128-code)
         except BaseException as exc:
             record('supervisor_failure', durable=True, error=type(exc).__name__, detail=str(exc),
                    sampled_peak=maximum)
@@ -174,18 +191,28 @@ def supervise(command, production, evidence, *, limit=FD_LIMIT, reserve=FD_RESER
                 child.terminate()  # The owning systemd unit also uses KillMode=control-group.
 
 
-def qualified_frontier(production, receipt_hash):
+def qualified_frontier(production, receipt_hash=None):
     raw = (production/'initial-layers-complete.json').read_bytes()
-    if hashlib.sha256(raw).hexdigest() != receipt_hash:
+    if receipt_hash is not None and hashlib.sha256(raw).hexdigest() != receipt_hash:
         raise ValueError('initial qualification receipt differs from the approved result')
     receipt = json.loads(raw)
     current = json.loads((production/'frontier.json').read_bytes())
     expected = dict(phase='layers', next_layer=2, stage='boundary-002', retire=[], identity_sha256=IDENTITY)
     attempt = json.loads((production/'attempt.json').read_bytes())
     if (current != expected or receipt.get('frontier') != current or receipt.get('measured_operations') != 528
-            or (attempt.get('id'),attempt.get('identity_sha256'),attempt.get('status'))
-            != ('a77d8d88438b42599ae4d374fb5b09ee', IDENTITY, 'closed')):
+            or (attempt.get('identity_sha256'),attempt.get('status')) != (IDENTITY, 'closed')
+            or (receipt_hash is not None and attempt.get('id') != 'a77d8d88438b42599ae4d374fb5b09ee')):
         raise ValueError('continuation requires the closed qualified production frontier')
+
+
+def full_completion():
+    attempt = json.loads((PRODUCTION/'attempt.json').read_bytes())
+    if (attempt.get('status'),attempt.get('identity_sha256')) != ('closed',IDENTITY):
+        raise ValueError('missing closed full production attempt')
+    subprocess.run([sys.executable,'-P','-s','-c',
+                    'from ergo.finish import load,validate_completion; from pathlib import Path; import sys; '
+                    'p=Path(sys.argv[1]); validate_completion(p,load(p/"identity.json"))',str(PRODUCTION)],
+                   env=dict(os.environ,PYTHONPATH=str(CHECKOUT/'quantization'),PYTHONDONTWRITEBYTECODE='1'),check=True)
 
 
 def main():
@@ -209,7 +236,7 @@ def main():
     if args.continue_qualified is not None:
         qualified_frontier(PRODUCTION, args.continue_qualified)
         return supervise([launcher], PRODUCTION, RUN/'fd-guard-full-002',
-                         unit_policy=unit_teardown('ergo192-full-production'))
+                         unit_policy=unit_teardown('ergo192-full-production'), validate_success=full_completion)
     if hashlib.sha256(args.diagnosis.read_bytes()).hexdigest() != DIAGNOSIS:
         raise ValueError('the exact #3277 diagnostic is required')
     prior = json.loads((PRODUCTION/'attempt.json').read_bytes())
@@ -217,7 +244,8 @@ def main():
         raise ValueError('different prior producer attempt')
     cmd = [launcher, '--qualify-first-two-layers',
            '--diagnosis', str(args.diagnosis.resolve(strict=True))]
-    return supervise(cmd,PRODUCTION,RUN/'fd-guard-3277',unit_policy=unit_teardown())
+    return supervise(cmd,PRODUCTION,RUN/'fd-guard-3277',unit_policy=unit_teardown(),
+                     validate_success=lambda: qualified_frontier(PRODUCTION))
 
 
 if __name__ == '__main__':

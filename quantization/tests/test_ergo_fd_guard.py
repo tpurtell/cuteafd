@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ergo import fd_guard
 
 
-def run_child(root, code, interval):
+def run_child(root, code, interval, validate_success=None):
     production = root/'production'
     production.mkdir()
     (production/'events.jsonl').touch()
@@ -21,7 +21,8 @@ def run_child(root, code, interval):
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, original[1]))
     try:
         result = fd_guard.supervise([sys.executable, '-c', code, str(production)], production, evidence,
-                                    limit=64, reserve=12, interval=interval, termination_timeout=.1)
+                                    limit=64, reserve=12, interval=interval, termination_timeout=.1,
+                                    validate_success=validate_success)
         assert resource.getrlimit(resource.RLIMIT_NOFILE) == (64, original[1])
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, original)
@@ -68,3 +69,29 @@ except OSError as exc:
     result, rows = run_child(tmp_path, code, 1)
     assert result == 24 and rows[-1]['reason'] == 'producer_exit'
     assert not (tmp_path/'production/child-receipt.json').exists()
+
+
+@pytest.mark.parametrize('unavailable', ['missing', 'denied'])
+@pytest.mark.parametrize('exit_code,receipt_ok,expected', [(0,True,0),(17,True,17),(0,False,75)])
+def test_exit_time_fd_race_requires_reaped_status_and_receipt(tmp_path,monkeypatch,unavailable,
+                                                              exit_code,receipt_ok,expected):
+    def no_access(*_):
+        if unavailable == 'missing':
+            return None
+        raise PermissionError
+    monkeypatch.setattr(fd_guard,'descriptors',no_access)
+    checked = []
+    def validate():
+        checked.append(True)
+        if not receipt_ok:
+            raise ValueError('missing receipt')
+    result,rows=run_child(tmp_path,f'import sys;sys.exit({exit_code})',1,validate)
+    assert result==expected and rows[-1]['returncode']==exit_code
+    assert bool(checked)==(exit_code==0)
+
+
+def test_live_unobservable_child_is_stopped(tmp_path,monkeypatch):
+    monkeypatch.setattr(fd_guard,'descriptors',lambda *_: None)
+    result,rows=run_child(tmp_path,'import time;time.sleep(10)',.1)
+    assert result==75 and rows[-1]['reason']=='observer_unavailable'
+    assert rows[-1]['returncode']==-signal.SIGTERM
