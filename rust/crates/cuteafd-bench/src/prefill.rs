@@ -218,7 +218,7 @@ mod tests {
                 let mut reader = BufReader::new(&mut socket);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with("POST /v1/messages/count_tokens "));
+                assert!(line.starts_with("POST /v1/bench/count_tokens "));
                 let mut length = 0;
                 loop {
                     line.clear(); reader.read_line(&mut line).unwrap();

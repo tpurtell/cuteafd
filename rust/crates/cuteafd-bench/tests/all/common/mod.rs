@@ -25,7 +25,9 @@ pub fn with_fake_token_count(router: axum::Router) -> axum::Router {
         axum::Json(serde_json::json!({"input_tokens": overhead + body["messages"][0]["content"].as_str().unwrap().chars().count(),
             "exact_token_count": true}))
     }
-    axum::Router::new().route("/v1/messages/count_tokens", axum::routing::post(count)).fallback_service(router)
+    // Stands in for the server's exact chat count, which needs a tokenizer
+    // snapshot these routers do not load.
+    axum::Router::new().route("/v1/bench/count_tokens", axum::routing::post(count)).fallback_service(router)
 }
 
 /// A worker that streams 2 ms tokens and honours probes with fake rows.
