@@ -447,6 +447,13 @@ def test_glm_stage_cross_sm_groups(geometry):
     assert job == (name, "export_b12x_dsv4_aot.py", ["--geometry", geometry])
 
 
+def test_ernie55f_target_group_matches_placement_job():
+    job, = (job for job in compare_sm.jobs("all") if job[0] == "ernie55f-target")
+    placement = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["ernie55f_target"]
+    _, exporter, args = next(entry for entry in placement if entry[0] == "programs")
+    assert job == ("ernie55f-target", exporter, args)
+
+
 def test_kimik3_package_and_route_registry_are_both_sm_gated(monkeypatch):
     jobs = compare_sm.jobs("all")
     for name, exporter, extra in [

@@ -489,6 +489,9 @@ def jobs(scope):
             "--omit-program", "vision_gelu_h4096"]),
         ("hy4f", "export_b12x_dsv4_aot.py", ["--geometry", "hy4f", "--decode-rows", "64", "--prefill-rows", "4096"]),
         ("hy4f2", "export_b12x_dsv4_aot.py", ["--geometry", "hy4f2", "--decode-rows", "64", "--prefill-rows", "4096"]),
+        # ERNIE target programs (MLA-DSA, HCA, compressor, dense K6/K8), as placement-jobs.json ernie55f_target.
+        ("ernie55f-target", "export_b12x_dsv4_aot.py", ["--geometry", "ernie55f,dense_trellis_k6", "--max-context", "1048576",
+            "--decode-rows", "64", "--prefill-rows", "4096", "--dense-trellis-families", "ernie55f"]),
         ("audio-pcm", "export_b12x_audio_aot.py", ["--capability", "120", "--group", "pcm"]),
     ])
     for name, _, args in result:
