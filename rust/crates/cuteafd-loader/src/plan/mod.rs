@@ -481,6 +481,7 @@ impl PlanReport {
 
 #[derive(Debug, Clone)]
 pub struct PlanOptions {
+    pub lfm3_kv: crate::families::lfm3::cache::KvFormats,
     /// Test-support fact for inventory-only plans; never a CLI/config key.
     #[cfg(any(test, feature = "test-support"))]
     pub inventory_host_memory: Option<(u64, u64)>,
@@ -523,6 +524,7 @@ pub struct PlanOptions {
 impl Default for PlanOptions {
     fn default() -> Self {
         Self {
+            lfm3_kv: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             inventory_host_memory: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1354,7 +1356,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             .filter(|shard| !needed.contains(*shard)).cloned().collect();
         report.missing_shards.retain(|shard| needed.contains(shard));
     }
-    match crate::serving_capacity::cache_requirements(model, &checkpoint.config) {
+    let cache_options = crate::serving_capacity::CacheOptions { lfm3_kv: options.lfm3_kv, ..Default::default() };
+    match crate::serving_capacity::cache_requirements_with(model, &checkpoint.config, cache_options) {
         Ok(requirements) => report.cache_requirements = requirements,
         Err(error) => report.hints.push(Hint {
             what: format!("cache capacity cannot be described: {error}"),
@@ -2023,6 +2026,7 @@ pub fn render(report: &PlanReport) -> String {
                     AttentionKind::Kda => "kda".into(),
                     AttentionKind::Mla { rope, output_gate } => format!("mla{}{}",
                         if *rope { "" } else { " nope" }, if *output_gate { "+gate" } else { "" }),
+                    AttentionKind::ShortConv { width } => format!("short-conv-{width}"),
                     AttentionKind::GatedDeltaNet => "gated-deltanet".into(),
                 };
                 *kinds.entry(label).or_default() += 1;

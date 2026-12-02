@@ -163,6 +163,7 @@ pub struct CacheOptions {
     pub dense_qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub qwen_kv: GqaRowServingLayout,
     pub step5_kv: step5::Step5KvFormats,
+    pub lfm3_kv: crate::families::lfm3::cache::KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
     /// Hy4-flash DSA and SWA-512 ring records (`MLA_KV_CACHE` and `SWA_KV_CACHE`, default `i8`/`i8`).
@@ -194,6 +195,7 @@ impl Default for CacheOptions {
             dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,
             qwen_kv: GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
+            lfm3_kv: Default::default(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             hy4_flash_kv: crate::families::hy4_flash::records::DEFAULT_KV,
@@ -230,12 +232,20 @@ pub fn cache_requirements(
     model: &dyn crate::plan::FamilyModel,
     checkpoint: &Value,
 ) -> Result<Option<CacheRequirements>, CacheGeometryError> {
+    cache_requirements_with(model, checkpoint, CacheOptions::default())
+}
+
+pub(crate) fn cache_requirements_with(
+    model: &dyn crate::plan::FamilyModel,
+    checkpoint: &Value,
+    options: CacheOptions,
+) -> Result<Option<CacheRequirements>, CacheGeometryError> {
     let mut layouts = Vec::new();
     let mut failures = Vec::new();
     for coordinator_ranks in [1, 2] {
         match model.cache_geometry(CacheOptions {
             coordinator_ranks,
-            ..Default::default()
+            ..options
         }) {
             Ok(Some(layout)) => layouts.push(layout),
             Ok(None) => return Ok(None),
