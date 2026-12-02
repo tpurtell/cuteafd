@@ -1,4 +1,5 @@
 //! Native RTX LFM3 coordinator.
+pub(crate) mod backend;
 pub(crate) mod batch;
 pub(crate) mod engine;
 pub(crate) mod golden;
