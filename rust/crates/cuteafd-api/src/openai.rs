@@ -152,6 +152,9 @@ pub struct ModelProfile {
     pub gateway: Option<Arc<GatewayMount>>,
     /// V4.1 thinking-history rule, chosen from the served checkpoint's lineage.
     pub v41_turns: V41Turns,
+    /// The serving snapshot whose tokenizer `with_tokenizer` loaded: the exact
+    /// chat count (`BENCH_COUNT_PATH`) encodes with it, gateway on or off.
+    pub tokenizer_snapshot: Option<std::path::PathBuf>,
 }
 
 /// How the serving router mounts the gateway front ends over its engine.
@@ -181,7 +184,7 @@ impl ModelProfile {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false };
         Self { stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, vision_health: None,
-            audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(),
+            audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
             literal_tokens: Arc::new(cuteafd_loader::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
                 "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>",
@@ -194,6 +197,7 @@ impl ModelProfile {
     /// markers. Serving installs this independently of gateway availability.
     pub fn with_tokenizer(mut self, snapshot: &std::path::Path) -> anyhow::Result<Self> {
         self.literal_tokens = Arc::new(cuteafd_loader::LiteralTokens::from_snapshot(snapshot)?);
+        self.tokenizer_snapshot = Some(snapshot.to_path_buf());
         Ok(self)
     }
 
@@ -476,7 +480,8 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
             let _ = tokio::task::spawn_blocking(move || cuteafd_transport::traffic::publish_phase(phase)).await;
             StatusCode::NO_CONTENT
         }).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
-        .route("/v1/chat/completions", post(chat));
+        .route("/v1/chat/completions", post(chat))
+        .route(BENCH_COUNT_PATH, post(bench_count));
     // With the gateway mounted, its listing (OpenAI and Anthropic fields,
     // official aliases) owns /v1/models; the served model's entry keeps the
     // chat route's fields, so existing readers see the same record first.
@@ -1500,14 +1505,41 @@ impl Submitter {
 /// them. Families whose media expand past the API
 /// (encoder-prepared images and audio) refuse rather than undercount.
 pub(crate) async fn count_prompt(state: &NativeState, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
+    count_built(&state.images, built, snapshot).await
+}
+
+/// The benchmark's exact chat count, served beside `/v1/chat/completions`
+/// with the same API-key guard (`auth::key_exempt` leaves it guarded).
+pub const BENCH_COUNT_PATH: &str = "/v1/bench/count_tokens";
+
+/// Exact prompt tokens of a Chat Completions body, prepared as this route's
+/// own `/v1/chat/completions` prepares it: the same `build` (profile, chat
+/// template, literal spans, limits) and the serving snapshot's tokenizer the
+/// scheduler encodes with. Independent of the gateway; enables no Messages
+/// behavior. Without the serving tokenizer it refuses rather than estimate.
+async fn bench_count(State(state): State<NativeState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
+    let Some(snapshot) = state.profile.tokenizer_snapshot.clone() else {
+        return Rejection::bad("exact chat count needs the serving snapshot tokenizer; refusing an estimated count").into_response();
+    };
+    let built = match build(&state.profile, state.limits, &headers, body) {
+        Ok(built) => built,
+        Err(rejection) => return rejection.into_response(),
+    };
+    match count_built(&state.images, built, snapshot).await {
+        Ok(tokens) => Json(json!({"input_tokens": tokens, "exact_token_count": true})).into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
     let Built { prompt, literal_spans, work, .. } = built;
     if !work.media.is_empty() || !work.audio.is_empty() {
         return Err(Rejection::bad("count_tokens with image or audio input is not supported for this model yet (its media rows are counted by the encoder)"));
     }
     let images = if work.images.is_empty() { Vec::new() } else {
-        let slot = state.images.slots.clone().acquire_owned().await
+        let slot = decoder.slots.clone().acquire_owned().await
             .map_err(|_| Rejection::unavailable("image preparation is closed"))?;
-        let decoder = state.images.clone();
+        let decoder = decoder.clone();
         match tokio::task::spawn_blocking(move || { let _slot = slot; decoder.decode(work.images) }).await {
             Ok(Ok(images)) => images,
             Ok(Err(e)) => return Err(Rejection::bad(format!("{e:#}"))),

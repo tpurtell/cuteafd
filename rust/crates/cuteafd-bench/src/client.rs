@@ -65,6 +65,13 @@ pub struct UpstreamHttpError {
     pub body: String,
 }
 
+/// `input_tokens` from a count reply that vouches for an exact count.
+fn exact_count(reply: &Value) -> Result<u64> {
+    anyhow::ensure!(reply["exact_token_count"].as_bool() == Some(true),
+        "exact prefill requires an exact token count; count endpoint returned an estimated or unverified count");
+    reply["input_tokens"].as_u64().context("count endpoint omitted input_tokens")
+}
+
 impl Client {
     pub fn new(base: &str, token: Option<String>, cancel: Arc<AtomicBool>) -> Self {
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10))
@@ -161,10 +168,27 @@ impl Client {
             .cloned().context("served model is no longer advertised")
     }
 
-    /// Single-user benchmark bodies map identically to Messages, including
-    /// thinking. Reject other shapes rather than losing template fields.
+    /// Exact prompt tokens of `body` as the served chat route will prepare it:
+    /// the server's own chat count (`/v1/bench/count_tokens`), gateway on or
+    /// off. A server from before that route answers 404; only then fall back
+    /// to the gateway's Messages count, whose single-user mapping is exact
+    /// for these bodies.
     pub fn count_chat_tokens(&self, body: &Value) -> Result<u64> {
         crate::request::validate(&self.configuration, body)?;
+        let mut request = self.authorize(self.agent.post(&format!("{}/v1/bench/count_tokens", self.base)));
+        if let Some(token) = &self.token { request = request.set(BENCH_HEADER, token); }
+        self.check()?;
+        let reply: Value = match request.send_json(body) {
+            Ok(response) => response.into_json()?,
+            Err(ureq::Error::Status(404, _)) => return self.count_messages_tokens(body),
+            Err(error) => return Err(anyhow::Error::new(error).context("exact chat count /v1/bench/count_tokens")),
+        };
+        exact_count(&reply)
+    }
+
+    /// Single-user benchmark bodies map identically to Messages, including
+    /// thinking. Reject other shapes rather than losing template fields.
+    fn count_messages_tokens(&self, body: &Value) -> Result<u64> {
         let messages = body["messages"].as_array().context("count requires messages")?;
         anyhow::ensure!(messages.len() == 1 && messages[0]["role"] == "user"
             && messages[0]["content"].is_string(), "exact count only supports a single text user message");
@@ -179,9 +203,7 @@ impl Client {
         self.check()?;
         let reply: Value = request.send_json(count).context("exact count endpoint /v1/messages/count_tokens")?
             .into_json()?;
-        anyhow::ensure!(reply["exact_token_count"].as_bool() == Some(true),
-            "exact prefill requires an exact token count; count endpoint returned an estimated or unverified count");
-        reply["input_tokens"].as_u64().context("count endpoint omitted input_tokens")
+        exact_count(&reply)
     }
 
     pub fn prefill_unit_rows(&self) -> Result<u64> {
@@ -479,6 +501,54 @@ fn merge_tool_calls(calls: &mut Vec<Value>, deltas: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chat count goes to the server's own route; only a server from
+    /// before it (404) is counted through the gateway's Messages route.
+    #[test]
+    fn chat_count_uses_the_bench_route_and_falls_back_only_on_not_found() {
+        use std::io::Write;
+        for (code, fallback) in [(200u16, false), (404, true), (500, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut paths = Vec::new();
+                for _ in 0..if fallback { 2 } else { 1 } {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_string();
+                    let mut length = 0;
+                    loop {
+                        line.clear(); reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" { break; }
+                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length]; reader.read_exact(&mut body).unwrap();
+                    let status = if path == "/v1/bench/count_tokens" { code } else { 200 };
+                    let reply = json!({"input_tokens": if path == "/v1/bench/count_tokens" { 8192 } else { 8191 },
+                        "exact_token_count": true}).to_string();
+                    write!(socket, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()).unwrap();
+                    paths.push(path);
+                }
+                paths
+            });
+            let client = Client::new(&format!("http://{address}"), None, Arc::new(AtomicBool::new(false)));
+            let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":1,"temperature":0});
+            let counted = client.count_chat_tokens(&body);
+            let paths = worker.join().unwrap();
+            match code {
+                200 => assert_eq!((counted.unwrap(), paths), (8192, vec!["/v1/bench/count_tokens".to_string()])),
+                404 => assert_eq!((counted.unwrap(), paths),
+                    (8191, vec!["/v1/bench/count_tokens".to_string(), "/v1/messages/count_tokens".to_string()])),
+                _ => assert!(counted.is_err() && paths == ["/v1/bench/count_tokens"]),
+            }
+        }
+    }
 
     #[test]
     fn matched_prelude_replays_the_server_sequence_only_on_endpoint_not_found() {

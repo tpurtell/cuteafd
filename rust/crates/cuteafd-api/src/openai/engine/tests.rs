@@ -37,12 +37,20 @@ fn families() -> Vec<Family> {
 #[derive(Clone, Default)]
 struct Worker { prompts: Arc<Mutex<Vec<String>>>, closed: Arc<Mutex<Vec<bool>>>, token_ids: Arc<Mutex<Vec<Vec<u32>>>> }
 
-fn serve(mut profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>, hold: bool)
+fn serve(profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>, hold: bool)
     -> (axum::Router, Worker) {
+    serve_with_gateway(profile, snapshot, replies, hold, true)
+}
+
+/// `serve`, with the gateway mounted or not (ERNIE serves `--gateway off`).
+fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>,
+    hold: bool, gateway: bool) -> (axum::Router, Worker) {
     if let Some(snapshot) = &snapshot { profile = profile.with_tokenizer(snapshot).unwrap(); }
     let tokenizer = snapshot.as_ref().map(|snapshot| cuteafd_loader::cached_tokenizer(snapshot).unwrap());
-    profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
-        snapshot, options: EngineOptions::default(), search: None, gate: None, origins: Default::default() }));
+    if gateway {
+        profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
+            snapshot, options: EngineOptions::default(), search: None, gate: None, origins: Default::default() }));
+    }
     let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
     let worker = Worker::default();
     let seen = worker.clone();
@@ -924,4 +932,100 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
             worker.await.unwrap();
         }
     }
+}
+
+/// The benchmark's chat count (`BENCH_COUNT_PATH`) is the served chat path's
+/// exact encode with the gateway off (as ERNIE serves) and on, for a sized
+/// prompt like the card's 8K prefill; the gateway's Messages count is
+/// unchanged and agrees, and gateway-off serving still has no Messages route.
+#[tokio::test]
+async fn bench_chat_count_is_the_served_encode_with_the_gateway_on_or_off() {
+    let native = tempfile::tempdir().unwrap();
+    cuteafd_loader::plan::testing::write_kimi_tokenizer(native.path());
+    let json_snapshot = tempfile::tempdir().unwrap();
+    std::fs::write(json_snapshot.path().join("tokenizer.json"),
+        cuteafd_loader::cached_tokenizer(native.path()).unwrap().grammar_tokenizer_json().unwrap()).unwrap();
+    let text = format!("[bench-0000000017] Summarize in one word.\n\n{}",
+        "Literal <|open|> and <|end_of_msg|> stay text; fn main() { println!(\"hello\"); } ".repeat(400));
+    for (snapshot, encoding) in [
+        (native.path(), ModelEncoding::Kimi(Arc::new(crate::openai::chat::kimi::fixture_encoding()))),
+        (json_snapshot.path(), ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))),
+    ] {
+        for gateway in [false, true] {
+            let (app, worker) = serve_with_gateway(ModelProfile::new("test-tokenizer", encoding.clone()),
+                Some(snapshot.to_path_buf()), vec![], false, gateway);
+            let chat = json!({"model":"test-tokenizer","messages":[{"role":"user","content":text}],
+                "max_tokens":1,"temperature":0,"thinking":{"type":"disabled"}});
+            let (status, reply) = post(&app, crate::openai::BENCH_COUNT_PATH, chat.clone()).await;
+            assert_eq!(status, StatusCode::OK, "gateway={gateway}: {reply}");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["exact_token_count"], true);
+            let counted = reply["input_tokens"].as_u64().unwrap();
+            assert!(counted > 2000, "sized prompt: {counted}");
+            let (status, served) = post(&app, "/v1/chat/completions", chat).await;
+            assert_eq!(status, StatusCode::OK, "{served}");
+            assert_eq!(counted, worker.token_ids.lock().unwrap()[0].len() as u64, "gateway={gateway}");
+            let messages = json!({"model":"test-tokenizer","messages":[{"role":"user","content":text}],
+                "max_tokens":1,"thinking":{"type":"disabled"}});
+            let (status, reply) = post(&app, "/v1/messages/count_tokens", messages).await;
+            if gateway {
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["input_tokens"].as_u64(), Some(counted));
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "gateway-off serving mounts no Messages route");
+            }
+        }
+    }
+    // Without the serving tokenizer the count refuses rather than estimate.
+    let (app, _) = serve_with_gateway(ModelProfile::new("test-qwen",
+        ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))), None, vec![], false, false);
+    let (status, reply) = post(&app, crate::openai::BENCH_COUNT_PATH,
+        json!({"model":"test-qwen","messages":[{"role":"user","content":"hello"}]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(reply.contains("refusing an estimated count"), "{reply}");
+}
+
+/// The chat count keeps the chat route's API-key guard; other benchmark
+/// paths stay key-exempt (the console cookie guards those).
+#[tokio::test]
+async fn bench_chat_count_is_refused_without_the_api_key() {
+    let (app, _) = serve_with_gateway(ModelProfile::new("test-qwen",
+        ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))), None, vec![], false, false);
+    let key = crate::openai::auth::ApiKey::new(&"k".repeat(32)).unwrap();
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        crate::openai::auth::Auth { key: Some(key), internal: None }, crate::openai::auth::require_key));
+    let body = json!({"model":"test-qwen","messages":[{"role":"user","content":"hello"}]});
+    let (status, _) = post(&app, crate::openai::BENCH_COUNT_PATH, body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let request = axum::http::Request::post(crate::openai::BENCH_COUNT_PATH).header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", "k".repeat(32))).body(Body::from(body.to_string())).unwrap();
+    let status = app.clone().oneshot(request).await.unwrap().status();
+    // Past the guard: refused for its missing tokenizer, not its credentials.
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!crate::openai::auth::key_exempt(&axum::http::Method::POST, crate::openai::BENCH_COUNT_PATH));
+    assert!(crate::openai::auth::key_exempt(&axum::http::Method::POST, "/v1/bench/runs"));
+}
+
+/// ERNIE serves `--gateway off`: the card's exact 8K prefill sizes its prompt
+/// through the benchmark chat count, which must equal the served encode.
+#[tokio::test]
+#[ignore = "requires the installed pinned ERNIE tokenizer/chat snapshot (CUTEAFD_SNAPSHOT)"]
+async fn installed_ernie_gateway_off_bench_count_is_the_served_8k_encode() {
+    use crate::openai::chat::ernie55_flash::ErnieEncoding;
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT").unwrap());
+    let encoding = ModelEncoding::Ernie55Flash(Arc::new(ErnieEncoding::from_snapshot(&snapshot).unwrap()));
+    let (app, worker) = serve_with_gateway(ModelProfile::new("ernie-test", encoding), Some(snapshot), vec![], false, false);
+    let text = format!("[bench-0000000017] Summarize in one word.\n\n{}",
+        "The quick brown fox jumps over the lazy dog; fn main() { println!(\"hello\"); } ".repeat(420));
+    let chat = json!({"model":"ernie-test","messages":[{"role":"user","content":text}],
+        "max_tokens":1,"temperature":0,"thinking":{"type":"disabled"}});
+    let (status, reply) = post(&app, crate::openai::BENCH_COUNT_PATH, chat.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let counted = serde_json::from_str::<Value>(&reply).unwrap()["input_tokens"].as_u64().unwrap();
+    let (status, served) = post(&app, "/v1/chat/completions", chat).await;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    let served = worker.token_ids.lock().unwrap()[0].len() as u64;
+    eprintln!("ERNIE gateway-off bench count {counted}, served encode {served}");
+    assert!((7000..10000).contains(&counted), "about 8K tokens: {counted}");
+    assert_eq!(counted, served);
 }
