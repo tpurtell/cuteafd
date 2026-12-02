@@ -45,12 +45,13 @@ impl QwenTokenIds {
 pub struct QwenEncoding {
     template: ChatTemplate,
     tokens: QwenTokenIds,
+    bos_token: Option<String>,
 }
 
 impl QwenEncoding {
     pub fn new(template_source: impl Into<String>, tokens: QwenTokenIds) -> Result<Self> {
         let template = ChatTemplate::new(template_source).context("compile Qwen chat template")?;
-        Ok(Self { template, tokens })
+        Ok(Self { template, tokens, bos_token: None })
     }
 
     /// Load `chat_template.jinja` (or `tokenizer_config.json`'s
@@ -92,14 +93,26 @@ impl QwenEncoding {
             turn_markers: ["<|im_start|>", "<tool_response>", "</tool_response>"]
                 .into_iter().filter_map(|marker| id(marker).ok()).collect(),
         };
-        Self::new(template, tokens)
+        let mut encoding = Self::new(template, tokens)?;
+        if let Some(bos) = generation["bos_token_id"].as_u64() {
+            encoding.bos_token = added.iter().find(|token| token["id"].as_u64() == Some(bos))
+                .and_then(|token| token["content"].as_str()).map(str::to_owned);
+        }
+        Ok(encoding)
     }
 
     pub fn tokens(&self) -> &QwenTokenIds { &self.tokens }
 
     /// Render the prompt for an OpenAI chat request body.
     pub fn render(&self, body: &Value, options: &QwenPromptOptions) -> Result<String, String> {
-        let context = template_context(body, options)?;
+        let mut context = template_context(body, options)?;
+        if let Some(token) = &self.bos_token {
+            context["bos_token"] = Value::String(token.clone());
+        }
+        if let Some(preserve) = body.pointer("/chat_template_kwargs/preserve_thinking") {
+            context["preserve_thinking"] = Value::Bool(preserve.as_bool()
+                .ok_or("chat_template_kwargs.preserve_thinking must be a boolean")?);
+        }
         self.template.render(&context).map_err(|error| format!("chat template: {error:#}"))
     }
 

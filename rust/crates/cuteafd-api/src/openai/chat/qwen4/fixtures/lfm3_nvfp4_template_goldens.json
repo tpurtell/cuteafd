@@ -1,0 +1,112 @@
+[
+  {
+    "name": "trim",
+    "body": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "  Brief.  "
+        },
+        {
+          "role": "user",
+          "content": "  Where?  "
+        }
+      ],
+      "chat_template_kwargs": {},
+      "tools": []
+    },
+    "expected": "<|startoftext|><|im_start|>system\nBrief.<|im_end|>\n<|im_start|>user\nWhere?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+    "name": "preserve",
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Where?  "
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "lookup",
+          "content": "Here."
+        },
+        {
+          "role": "user",
+          "content": "Again?"
+        }
+      ],
+      "chat_template_kwargs": {
+        "preserve_thinking": true
+      },
+      "tools": []
+    },
+    "expected": "<|startoftext|><|im_start|>user\nWhere?<|im_end|>\n<|im_start|>assistant\n<think>lookup</think>Here.<|im_end|>\n<|im_start|>user\nAgain?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+    "name": "no_thinking",
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Where?  "
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "lookup",
+          "content": "Here."
+        },
+        {
+          "role": "user",
+          "content": "Again?"
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "tools": []
+    },
+    "expected": "<|startoftext|><|im_start|>user\nWhere?<|im_end|>\n<|im_start|>assistant\n<think></think>Here.<|im_end|>\n<|im_start|>user\nAgain?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+    "name": "tool",
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Where?  "
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "lookup",
+                "arguments": "{\"place\": \"Taipei\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "Town"
+        }
+      ],
+      "chat_template_kwargs": {},
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup",
+            "description": "Place lookup",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    "expected": "<|startoftext|><|im_start|>system\n<tools>\n{\"name\": \"lookup\", \"description\": \"Place lookup\", \"parameters\": {\"type\": \"object\"}}\n</tools><|im_end|>\n<|im_start|>user\nWhere?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=lookup>\n<parameter=place>\nTaipei\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n<tool_response>\nTown\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>"
+  }
+]
