@@ -316,6 +316,7 @@ def render_long_context_record(
     *,
     chat_kwargs: Mapping[str, Any] | None = None,
     max_context: int | None = None,
+    exact_native_length: int | None = None,
 ) -> tuple[list[int], dict[str, Any]]:
     """Render one multi-turn ``long_context`` record in one pass; fail closed."""
     meta = validate_long_context_record(record)
@@ -353,7 +354,9 @@ def render_long_context_record(
         reasoning_stats = {"history_reasoning_preserved": None, "final_reasoning_preserved": None}
 
     low, high = LONG_CONTEXT_LENGTH_BOUNDS[meta["length_class"]]
-    if not low <= len(raw) <= high:
+    if exact_native_length is not None and len(raw) != exact_native_length:
+        raise ValueError(f"{rid}: rendered length {len(raw)} differs from exact native length {exact_native_length}")
+    if exact_native_length is None and not low <= len(raw) <= high:
         raise ValueError(f"{rid}: rendered length {len(raw)} outside declared {meta['length_class']!r} bounds [{low}, {high}]")
     if max_context is not None and (type(max_context) is not int or max_context <= 0 or len(raw) > max_context):
         raise ValueError(f"{rid}: rendered length {len(raw)} exceeds model max_context {max_context}")
@@ -390,13 +393,16 @@ def tokenize_long_context_rows(
     chat_kwargs: Mapping[str, Any] | None = None,
     max_context: int | None = None,
     mode: LongContextMode = "windowed",
+    exact_native_lengths: Mapping[str, int] | None = None,
 ) -> tuple[array, list[int], dict[str, Any]]:
     """Render each record once; emit full records or their 2,048-token windows."""
     _check_long_context_mode(mode)
     flat, offsets, records, seqs, sources, seen = array("q"), [0], [], [], [], set()
     stream, by_class = hashlib.sha256(), {}
     for row in rows:
-        ids, entry = render_long_context_record(row, tokenizer, chat_kwargs=chat_kwargs, max_context=max_context)
+        ids, entry = render_long_context_record(
+            row, tokenizer, chat_kwargs=chat_kwargs, max_context=max_context,
+            exact_native_length=(exact_native_lengths or {}).get(row["id"]))
         if entry["id"] in seen:
             raise ValueError(f"duplicate long_context record id: {entry['id']}")
         seen.add(entry["id"])
@@ -598,6 +604,7 @@ def prepare_panel_corpus(
     panel_sha256sums: str | None = None,
     tokenizer: Any = None,
     long_context_mode: LongContextMode = "windowed",
+    exact_native_lengths: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Prepare and attest a 2- or 3-component calibration corpus on disk.
 
@@ -630,6 +637,12 @@ def prepare_panel_corpus(
             **({"long_context_window_tokens": LONG_CONTEXT_WINDOW_TOKENS} if long_context_mode == "windowed" else {})}
            if "long_context" in active else {}),
     )
+    if exact_native_lengths:
+        native_ids = {row["id"] for rows in panel["long_context_rows"].values() for row in rows}
+        if (not set(exact_native_lengths) <= native_ids or
+                any(type(n) is not int or n <= 0 for n in exact_native_lengths.values())):
+            raise ValueError("invalid record or native length for this panel")
+        contract_dict["exact_native_lengths"] = dict(exact_native_lengths)
     manifest: dict[str, Any] = dict(
         schema=schema, status="passed", contract=contract_dict, dataset=panel["dataset"],
         component_order=list(active), calibration_mode="full" if full else "subset", components={},
@@ -660,7 +673,7 @@ def prepare_panel_corpus(
             if "long_context" in active and split in LONG_CONTEXT_SPLITS:
                 lc_ids, lc_off, lc_rep = tokenize_long_context_rows(
                     panel["long_context_rows"][split], tokenizer, chat_kwargs=chat_kwargs, max_context=max_context,
-                    mode=long_context_mode)
+                    mode=long_context_mode, exact_native_lengths=exact_native_lengths)
                 lc_seqs = [lc_ids[lc_off[i]:lc_off[i + 1]].tolist() for i in range(len(lc_rep["records"]))]
                 _append_to_split(ids, offsets, report, lc_rep["records"], lc_seqs)
                 summary = {k: lc_rep[k] for k in (

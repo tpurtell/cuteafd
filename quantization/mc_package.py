@@ -817,12 +817,14 @@ def validate(output, *, verification='full'):
     if state['identity']['schema'] != 'cuteafd-core-package-v1':
         raise ValueError('unsupported package receipt')
     family = state['identity']['family']
+    direct_mul1 = family in DIRECT_MUL1_FAMILIES or (
+        family == 'inkling2' and state['identity'].get('codebook') == 'mul1')
     if verification == 'streaming-receipts' and (family not in DIRECT_MUL1_FAMILIES | {'inkling2'}
             or 'direct_expected_specs' not in state or state.get('copies') != {}):
         raise ValueError('streaming receipts require an independent direct package')
     if verification == 'streaming-receipts':
         source_names = set(state['core_tensors']['original'])
-        if family in DIRECT_MUL1_FAMILIES:
+        if direct_mul1:
             expert_prefix = '.block_sparse_moe.experts.' if family == 'ernie55_flash' else '.mlp.experts.'
             source_names.update(n for n in state['direct_expected_specs']['original']
                                 if expert_prefix not in n)
@@ -841,7 +843,7 @@ def validate(output, *, verification='full'):
     if family != 'ml4':
         manifest = mc_manifest.validate(load_json(output / mc_manifest.MANIFEST), output)
         _validate_direct_engram(output, manifest, state)
-    if family in DIRECT_MUL1_FAMILIES and (state['identity'].get('codebook') != 'mul1'
+    if direct_mul1 and (state['identity'].get('codebook') != 'mul1'
             or state['identity'].get('codebook_multiplier') != MUL1
             or manifest.get('exl3_codebook') != dict(name='mul1', multiplier=MUL1)):
         raise ValueError('MC package, manifest and producer must agree on MUL1')
@@ -866,7 +868,7 @@ def validate(output, *, verification='full'):
                         or q.get('meta', {}).get('upstream_activations') != 'k8-compact'):
                     raise ValueError('GLM Flash per-view declarations differ')
             markers = (_direct_mul1_markers(inv, q, config_document, selected, view)
-                       if family in DIRECT_MUL1_FAMILIES else {})
+                       if direct_mul1 else {})
             for module, geometry in selected.items():
                 if view == 'original':
                     if module in q['tensor_storage']:

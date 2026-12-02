@@ -184,6 +184,14 @@ def test_renderer_one_pass_and_fail_closed():
         pc.render_long_context_record(dict(t16, length_class="32k"), tok, chat_kwargs=chat)
     with pytest.raises(ValueError, match="outside declared '16k'"):
         pc.render_long_context_record(dict(t32, length_class="16k"), tok, chat_kwargs=chat)
+    reclassified = dict(t16, length_class="32k")
+    verified, evidence = pc.render_long_context_record(
+        reclassified, tok, chat_kwargs=chat, exact_native_length=len(ids))
+    assert verified == ids and evidence["length_class"] == "32k"
+    with pytest.raises(ValueError, match="differs from exact native length"):
+        pc.render_long_context_record(reclassified, tok, chat_kwargs=chat, exact_native_length=len(ids) + 1)
+    with pytest.raises(ValueError, match="exceeds model max_context"):
+        pc.render_long_context_record(reclassified, tok, chat_kwargs=chat, exact_native_length=len(ids), max_context=8192)
     with pytest.raises(ValueError, match="exceeds model max_context"):
         pc.render_long_context_record(t16, tok, chat_kwargs=chat, max_context=8192)
     with pytest.raises(ValueError, match="must not store token IDs"):
