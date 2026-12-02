@@ -3,7 +3,7 @@ from functools import partial
 
 
 def programs(decode_rows, prefill_rows):
-    from b12x.integration.cuteafd import lfm3, pointwise, rope
+    from b12x.integration.cuteafd import lfm3, media, pointwise, rope
     from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, compile_fp8_moe_aot
     import torch
 
@@ -16,7 +16,7 @@ def programs(decode_rows, prefill_rows):
     add("rope_tables", "rope_tables", rope.compile_rope_tables_aot, rotary_span=128)
     add("rms", "rms_norm", pointwise.compile_affine_norm_aot, width=2048, eps=1e-5,
         input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, round_normalized_before_weight=True)
-    add("residual", "residual", pointwise.compile_residual_add_aot, width=2048)
+    add("residual", "residual", media.compile_bf16_residual_add_aot, width=2048)
     projections = set()
     head_norms = set()
     for world in (1, 2):
