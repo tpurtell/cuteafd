@@ -17,13 +17,13 @@ import uuid
 
 import torch
 
-from ergo import forward, recipe
+from ergo import forward, recipe, transfer
 from ergo.experts import fit_experts
 from ergo.dataflow import InputBank, ExpertSource, SlotReplay, load_core_layer
 from ergo.routing import collect_routes
 from ergo.export import DirectMCWriter, Source
 from ergo.production_core import fit_core
-from ergo.transfer import push_group, receiver_ssh
+from ergo.transfer import push_group
 from ernie55_flash.identity import SHARED_FILES, check_diagnosis, committed_files, digest, fork_identity, read
 from hy4_flash.storage import Stages
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
@@ -36,7 +36,7 @@ SPLITS = ("calibration", "heldout")
 NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
     ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
-     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish", "dataflow", "norm_objective")
+     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish", "dataflow", "norm_objective", "row_objective", "finish")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
@@ -74,7 +74,7 @@ def frozen_identity(args):
             or extension["fork"] != fork["revision"] or sha256_file(library) != extension["sha256"]):
         raise ValueError("prebuilt EXL3 library differs from the committed fork, runtime or SM120 target")
     torch.ops.load_library(str(library))
-    return dict(source_repo=recipe.SOURCE_REPO, source_revision=recipe.SOURCE_REVISION,
+    identity = dict(source_repo=recipe.SOURCE_REPO, source_revision=recipe.SOURCE_REVISION,
                 corpus_sha256=CORPUS_SHA, dataset=corpus["dataset"], components=corpus["components"],
                 component_order=corpus["component_order"], contract=corpus["contract"],
                 splits={s: {k: corpus["splits"][s][k] for k in ("count", "tokens", "token_stream_sha256")}
@@ -89,6 +89,110 @@ def frozen_identity(args):
                                     routed_heldout=recipe.DOWN_GATE, shared_heldout="native-shared-post-rmsnorm",
                                     raw_nmse="diagnostic", limits={"4": .01, "6": .001, "8": .0001}),
                 upstream_activations="k8-compact", core_bits=[8, 6], expert_bits=4)
+
+    parent = read(args.parent_root / "identity.json")
+    transfer.validate_lineage(identity, parent)
+    return dict(identity, continuation=transfer.CONTINUATION)
+
+
+def parent_records(parent):
+    paths = [*parent.glob("stages/*/manifest.json"), *parent.glob("metrics/*.json"),
+             *parent.glob("timing/*.json"), parent / "frontier.json", parent / "attempt.json"]
+    hashes = {str(p.relative_to(parent)): sha256_file(transfer.regular(p)) for p in paths}
+    if transfer.digest(hashes) != transfer.CONTINUATION["parent_records_sha256"]:
+        raise ValueError("immutable parent stage, gate or failed frontier differs")
+    return hashes
+
+
+def producer_prefix(parent):
+    seals = {}
+    for directory in (parent / "writers").iterdir():
+        state = read(transfer.regular(directory / "direct-write-state.json"))
+        if transfer.digest(state["identity"]) != transfer.PARENT_WRITER:
+            raise ValueError("frozen writer differs from parent")
+        for label, group in state["groups"].items():
+            manifest = read(transfer.regular(directory / ".transfer-manifests" / (label + ".json")))
+            transfer.validate_manifest(manifest)
+            if (label in seals or label[:9] != directory.name or manifest["label"] != label
+                    or manifest["identity"] != state["identity"] or manifest["group"] != group):
+                raise ValueError("original writer differs from sealed group")
+            for shard in group["shards"]:
+                if read(transfer.regular(directory / (shard["filename"] + ".receipt.json"))) != shard["receipt"]:
+                    raise ValueError("original shard receipt differs from its frozen group")
+            seals[label] = transfer.digest(manifest)
+    return transfer.prefix_seals(seals)
+
+
+class ContinuationStages(Stages):
+    """Read old stages through their original identity. Only child stages can be written or retired."""
+    def __init__(self, root, identity, parent, records):
+        super().__init__(root, identity)
+        self.parent = Stages(parent / "stages", transfer.PARENT_KEY)
+        self.inherited = {Path(p).parent.name for p in records if p.startswith("stages/")}
+
+    def directory(self, name):
+        if name in self.inherited:
+            return self.parent.directory(name)
+        return super().directory(name)
+
+    def load(self, name, *, checksum=False):
+        if name in self.inherited:
+            manifest = self.parent.load(name, checksum=checksum)
+            if manifest is None:
+                raise ValueError("missing immutable parent stage " + name)
+            self._manifests[name] = manifest
+            return manifest
+        return super().load(name, checksum=checksum)
+
+    def write_activations(self, name, batches, count, **kwargs):
+        if name in self.inherited:
+            m = self.load(name)
+            if len(m["entries"]) != count:
+                raise ValueError("immutable activation count differs")
+            return m
+        return super().write_activations(name, batches, count, **kwargs)
+
+    def write_batches(self, name, batches, metadata=None, **kwargs):
+        if name in self.inherited:
+            raise ValueError("cannot replace a frozen parent stage")
+        return super().write_batches(name, batches, metadata, **kwargs)
+
+    def commit(self, name, entries, metadata=None):
+        if name in self.inherited:
+            raise ValueError("cannot commit into a frozen parent stage")
+        return super().commit(name, entries, metadata)
+
+    def retire(self, *names):
+        return super().retire(*(n for n in names if n not in self.inherited))
+
+
+def start_continuation(root, parent, identity, records):
+    descriptor = dict(parent_root=str(parent), parent_identity_sha256=transfer.PARENT_KEY)
+    stamp = root / "parent.json"
+    if stamp.exists() and read(transfer.regular(stamp)) != descriptor:
+        raise ValueError("continuation uses another parent root")
+    if not stamp.exists():
+        atomic_json(stamp, descriptor)
+    # The existing progress observer reads the four original timings. Preserve
+    # exact bytes for metrics and timings in the child's own directory.
+    for name, checksum in records.items():
+        if not name.startswith(("metrics/", "timing/")):
+            continue
+        target = root / name
+        if not target.exists():
+            atomic_json(target, read(parent / name))
+        if sha256_file(transfer.regular(target)) != checksum:
+            raise ValueError("child copy of original metric or timing differs")
+    point = root / "frontier.json"
+    if not point.exists():
+        atomic_json(point, dict(read(parent / "frontier.json"), identity_sha256=digest(identity)))
+    frontier = read(transfer.regular(point))
+    n = frontier["next_layer"]
+    if (frontier["identity_sha256"] != digest(identity) or type(n) is not int or not 4 <= n <= recipe.LAYERS
+            or (n < recipe.LAYERS and (frontier["phase"] != "layers" or frontier["stage"] != f"boundary-{n:03}"))
+            or (n == recipe.LAYERS and (frontier["phase"], frontier["stage"]) not in
+                (("head", f"boundary-{n:03}"), ("encoded", None)))):
+        raise ValueError("invalid continuation frontier")
 
 
 @contextmanager
@@ -141,7 +245,7 @@ class Wavefront:
         torch.cuda.set_per_process_memory_fraction(self.cuda_budget / total)
         self.event("device_admission", torch_budget_bytes=self.cuda_budget,
                    driver_available_bytes=free, driver_total_bytes=total)
-        self.stages = Stages(args.root / "stages", self.key)
+        self.stages = ContinuationStages(args.root / "stages", self.key, args.parent_root, args.parent_records)
         self.family = forward.load_family(args.reference, args.snapshot, "cuda:0")
         self.source = Source(args.snapshot)
         self.rows = {s: load_token_records(args.corpus, s, full=True) for s in SPLITS}
@@ -343,7 +447,17 @@ class Wavefront:
         if index:
             def commit_experts(layer, start, stop, packed, measured):
                 group = f"layer-{layer:03d}-experts-{start:03d}-{stop:03d}"
-                self.send(writer, group, lambda: writer.write_experts(layer, start, stop, packed))
+                if group in transfer.PARENT_GROUPS:
+                    # The old group's exact manifest and ACK were checked at admission.
+                    # Its packed stage is reused by causal replay, without resealing.
+                    metrics.extend(measured)
+                    return
+                measured = [dict(m, prior_group_sha256=transfer.CONTINUATION["prior_group_sha256"]) for m in measured]
+                if writer.state["groups"].get(group, {}).get("complete"):
+                    writer.seal_expert_recipes(group, measured)
+                else:
+                    writer.write_experts(layer, start, stop, packed, metrics=measured)
+                push_group(writer, group, remote_root=self.args.remote_root, remote_checkout=self.args.remote_checkout)
                 metrics.extend(measured)
                 self.event("expert_group", layer=layer, first=start, stop=stop, **self.memory())
             with ExpertSource(self.family, index) as source:
@@ -440,19 +554,32 @@ def main():
     parser.add_argument("--qualify-first-two-layers", action="store_true",
                         help="Seal the first dense and routed layers, retaining the resumable production frontier")
     parser.add_argument("--diagnosis", type=Path)
+    parser.add_argument("--parent-root", type=Path, required=True)
     args = parser.parse_args()
-    subprocess.run(receiver_ssh(args.remote_checkout, ['true']), check=True)
-    identity = frozen_identity(args)
-    with session(args, identity):
-        runner = Wavefront(args, identity)
-        try:
-            runner.run()
-        except Exception:
+    args.parent_root = args.parent_root.resolve(strict=True)
+    root = args.root.resolve()
+    if (root == args.parent_root or root in args.parent_root.parents or args.parent_root in root.parents
+            or args.qualify_first_two_layers):
+        parser.error("continuation requires a disjoint new production root at boundary 004")
+    with (args.parent_root / "producer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        args.parent_records = parent_records(args.parent_root)
+        seals = producer_prefix(args.parent_root)
+        with transfer.remote("prefix", args.remote_checkout, args.remote_root) as (_, reply):
+            if transfer.read(reply) != seals:
+                raise ValueError("receiver and producer frozen prefixes differ")
+        identity = frozen_identity(args)
+        with session(args, identity):
+            start_continuation(root, args.parent_root, identity, args.parent_records)
+            runner = Wavefront(args, identity)
             try:
-                runner.event("failure_memory", **runner.memory())
-            except (OSError, RuntimeError):
-                pass  # Keep the original numerical, CUDA or I/O failure.
-            raise
+                runner.run()
+            except Exception:
+                try:
+                    runner.event("failure_memory", **runner.memory())
+                except (OSError, RuntimeError):
+                    pass  # Keep the original numerical, CUDA or I/O failure.
+                raise
 
 
 if __name__ == "__main__":

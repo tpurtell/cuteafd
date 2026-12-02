@@ -6,7 +6,8 @@ import struct
 import mc_package as mc
 from core_export import packed_specs
 from inkling2.export import DirectMCWriter as BaseWriter, VIEWS, load_source_inventory
-from . import recipe
+from . import recipe, transfer
+from kimi_k3.uniform_k2.storage import atomic_json
 
 
 SOURCE_ASSETS = ("LICENSE.md", "generation_config.json", "tokenizer_config.json",
@@ -129,7 +130,17 @@ class DirectMCWriter(BaseWriter):
         super().__init__(output, self.header.path, recipe.SOURCE_REPO, recipe.SOURCE_REVISION,
                          frozen, self.header.inventory, **kwargs)
 
-    def write_experts(self, layer, start, stop, packed_refs):
+    def seal_expert_recipes(self, label, metrics):
+        recipes = transfer.expert_recipes(label, metrics)
+        group = self.state["groups"][label]
+        if "expert_recipes" in group:
+            if group["expert_recipes"] != recipes:
+                raise ValueError("sealed expert recipe evidence changed")
+        else:
+            group["expert_recipes"] = recipes
+            atomic_json(self.state_path, self.state)
+
+    def write_experts(self, layer, start, stop, packed_refs, *, metrics=None):
         """Seal a half-open batch of routed experts directly in shared K4 shards."""
         roles = self.header.block(layer)
         if (layer is None or layer == 0 or type(start) is not int or type(stop) is not int
@@ -137,15 +148,24 @@ class DirectMCWriter(BaseWriter):
             raise ValueError("invalid Ergo expert batch")
         _, experts = projections(roles, range(start, stop))
         label = f"layer-{layer:03d}-experts-{start:03d}-{stop:03d}"
+        if "continuation" in self.identity:
+            transfer.expert_recipes(label, metrics or [])
+        elif metrics is not None:
+            raise ValueError("prospective evidence requires a versioned writer")
         if not self.group_complete(label):
             verify_packed_refs(packed_inventory(experts, 4), packed_refs)
-        return self.write_group(label, shared=packed_refs)
+        group = self.write_group(label, shared=packed_refs)
+        if metrics is not None:
+            self.seal_expert_recipes(label, metrics)
+        return group
 
     def write_block(self, layer, *, k4, k8, k6):
         """Seal source/core operands and, optionally, an entire layer of routed experts."""
         roles = self.header.block(layer)
         core, experts = projections(roles)
         label = "outer" if layer is None else f"layer-{layer:03d}"
+        if "continuation" in self.identity and (label in transfer.PARENT_GROUPS or k4):
+            raise ValueError("continuation writer requires prospective core and separate K4 groups")
         if not self.group_complete(label):
             verify_packed_refs(packed_inventory(core, 8), k8)
             verify_packed_refs(packed_inventory(core, 6), k6)

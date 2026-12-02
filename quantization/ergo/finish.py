@@ -92,27 +92,46 @@ def metric_rows(root, source):
     return rows
 
 
-def combine_writers(root, writer):
+def combine_writers(root, writer, *, parent=None, rows=None):
     groups, names = {}, set()
-    for label in BLOCKS:
-        directory = root / 'writers' / label
+    sources = [(root / 'writers' / label, label, False) for label in BLOCKS]
+    if parent is not None:
+        sources = [(parent / 'writers' / label, label, True) for label in BLOCKS[:5]] + sources[4:]
+        by_module = {r['module']: r for r in rows if r['bits'] == 4}
+    for directory, label, inherited in sources:
         state = load(directory / 'direct-write-state.json')
-        if (any(state[k] != writer.state[k] for k in ('schema', 'identity', 'source_snapshot',
-                                                       'source_inventory', 'shard_target'))
-                or label not in state['groups'] or any(directory.glob('*.safetensors'))):
+        identity = state['identity']
+        if (any(state[k] != writer.state[k] for k in ('schema', 'source_snapshot', 'source_inventory', 'shard_target'))
+                or (transfer.digest(identity) != transfer.PARENT_WRITER if inherited else identity != writer.identity)
+                or (label not in state['groups'] and not (inherited and label == 'layer-004'))
+                or any(directory.glob('*.safetensors'))):
             raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
         for key, group in state['groups'].items():
             if (key in groups or (key != label and not key.startswith(label + '-experts-'))
-                    or not group.get('complete')):
+                    or not group.get('complete') or (parent is not None and (key in transfer.PARENT_GROUPS) != inherited)):
                 raise ValueError('foreign, duplicate or partial writer group in ' + label)
-            manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=writer.identity, label=key, group=group)
+            if parent is None:
+                manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=identity, label=key, group=group)
+            else:
+                manifest = load(directory / '.transfer-manifests' / (key + '.json'))
             transfer.validate_manifest(manifest)
+            if manifest['group'] != group or manifest['label'] != key or manifest['identity'] != identity:
+                raise ValueError('rolling writer differs from its acknowledged original manifest')
+            if parent is not None and not inherited and '-experts-' in key:
+                data = group['expert_recipes']
+                if transfer.expert_recipes(key, [by_module[m['module']] for m in data]) != data:
+                    raise ValueError('final numerical measurements differ from sealed recipe evidence')
             for shard in group['shards']:
                 name = shard['filename']
                 if name in names or load(directory / (name + '.receipt.json')) != shard['receipt']:
                     raise ValueError('duplicate shard or altered rolling producer receipt')
                 names.add(name)
             groups[key] = group
+    if parent is not None:
+        expected = set(BLOCKS) | {f'layer-{layer:03}-experts-{i:03}-{i+8:03}'
+                                  for layer in range(1, recipe.LAYERS) for i in range(0, recipe.EXPERTS, 8)}
+        if groups.keys() != expected:
+            raise ValueError('missing full layered group inventory')
     payload = sum(s['receipt']['payload_bytes'] for g in groups.values() for s in g['shards'])
     if payload != writer.header.audit['package_payload_bytes']:
         raise ValueError('sealed payload differs from complete audited checkpoint geometry')
@@ -143,6 +162,15 @@ def assets(directory, rows, audit, identity):
         raise ValueError('incomplete v3 calibration component evidence')
     counts = ', '.join(f"{name} {components[name]['tokens']:,}" for name in order)
     size = audit['indexed_payload_bytes']
+    addendum = ""
+    if 'continuation' in identity:
+        corrected = sum(r.get('recipe_version') == transfer.FALLBACK for r in rows)
+        addendum = (f"\nThe versioned continuation preserved the original 2,072 passing measurements. "
+                    f"After an ordinary K4 routed down projection failed its gate, {corrected} projections "
+                    "used one additional fit with a diagonal calibration Hessian term for the native row "
+                    "with the largest relative reconstruction error. Each accepted retry passed the "
+                    "0.01 calibration and held-out NMSE limits. The CSV records each prospective expert's "
+                    "recipe, its prior group seal and the measured source-row evidence.\n")
     card.write_text(f"""---
 library_name: cuteafd
 license: other
@@ -185,6 +213,7 @@ The encoder used the BF16 checkpoint at revision `{recipe.SOURCE_REVISION}`. Cal
 
 For routed down projections the calibration row weight is the native route coefficient divided by the RMS of the source down output, including the model epsilon. Shared down projections use the reciprocal RMS with a unit coefficient. This scalar sensitivity approximates the normalization during Hessian fitting. The held-out check applies the complete learned normalization to each source and reconstructed output, then weights routed errors by the native route coefficient. The CSV also reports raw down-projection NMSE.
 
+{addendum}
 The per-module CSV records the measured error and scale-inclusive bits per weight for all {len(rows):,} encodes.
 
 ## Running it
@@ -245,11 +274,31 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
             return proof
         source = Source(snapshot)
         rows = metric_rows(root, source)
-        # Audit the existing producer states before creating any adoption data.
+        parent = None
+        seals = {}
         first = root / 'writers' / BLOCKS[0]
+        if 'continuation' in identity:
+            from .run import parent_records, producer_prefix
+            if identity['continuation'] != transfer.CONTINUATION:
+                raise ValueError('unknown Ergo continuation')
+            parent = Path(load(root / 'parent.json')['parent_root']).resolve(strict=True)
+            transfer.validate_lineage({k: v for k, v in identity.items() if k != 'continuation'}, load(parent / 'identity.json'))
+            records = parent_records(parent)
+            seals = producer_prefix(parent)
+            for path, checksum in records.items():
+                if path.startswith('metrics/') and sha256_file(regular(root / path)) != checksum:
+                    raise ValueError('original block metrics changed')
+            # Layer 4 combines old core and expert stages with the new group.
+            # Check the original 504 measurements byte-for-byte by canonical JSON.
+            by_key = {(r['module'], r['bits']): r for r in rows}
+            original = [r for path in records if path.startswith(('stages/fit-', 'stages/ergo-l04-experts-'))
+                        for r in load(parent / path)['metadata']['metrics']]
+            if len(original) != 504 or any(by_key[(r['module'], r['bits'])] != r for r in original):
+                raise ValueError('inherited layer-004 measurements differ from original parent receipts')
+            first = root / 'writers' / BLOCKS[4]
         regular(first / 'direct-write-state.json')
         rolling = DirectMCWriter(first, source, identity)
-        combine_writers(root, rolling)
+        combine_writers(root, rolling, parent=parent, rows=rows)
         required = sum(s['receipt']['file_identity']['bytes'] for g in rolling.state['groups'].values()
                        for s in g['shards'] if not (output / s['filename']).is_file())
         # restore_groups rechecks exact free space after reclaiming its own
@@ -259,6 +308,7 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
         claim_adoption(adoption_root, root, identity)
         transfer.private(publication)
         writer = DirectMCWriter(output, source, identity)
+        writer.prefix_seals = seals
         writer.state['groups'] = rolling.state['groups']
         transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
         result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity))

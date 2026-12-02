@@ -7,6 +7,8 @@ from copy import deepcopy
 import fcntl
 import hashlib
 import json
+import math
+import struct
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,108 @@ HEX = r'[a-f0-9]{64}'
 
 def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+# Original stopped production run, including the exact 131 acknowledged seals
+# and the 51 remaining stage, gate, timing, frontier and attempt records.
+PARENT_KEY = '1d0aaf4f8c52749f72e660bb11bd47bf06586b8f1806bfd28d4105ab1bb07122'
+PARENT_WRITER = 'b4c5ac4bea5d3eabf3b820b086919cdbf16595102c1268f2c351113da226bfd1'
+LAST_PARENT_GROUP = 'layer-004-experts-240-248'
+CONTINUATION = dict(schema='ergo-native-row-continuation-v1', parent_identity_sha256=PARENT_KEY,
+                    parent_revision='92331c215d29d86d2af19b848e570117dd8aac3e',
+                    parent_manifests_sha256='62370db648ded66f9c82b1b08ba2fd4170e40a405d5387db831859c6333968b1',
+                    parent_records_sha256='21dbc7e087b6de3a5530b4aa5dc3a8603505eda71497f9e4eaf2460a7767a38d',
+                    prior_group_sha256='82306b3bb6ec3b42e647e85ed1839593add92ddc75c3a33030cb40345eab04f8')
+PARENT_GROUPS = ({f'layer-{layer:03}' for layer in range(4)} |
+                 {f'layer-{layer:03}-experts-{i:03}-{i+8:03}'
+                  for layer in range(1, 5) for i in range(0, 248 if layer == 4 else 256, 8)})
+ORDINARY = 'ergo-routed-k4-v2'
+FALLBACK = 'ergo-routed-k4-native-row-v1'
+ROW_FIELDS = ('fallback_row_index', 'ordinary_source_row_nmse', 'native_row_energy', 'calibration_reference',
+              'coefficient', 'diagonal_before', 'diagonal_after', 'ordinary_heldout_error', 'ordinary_heldout_energy',
+              'fallback_calibration_rows', 'fallback_calibration_error', 'fallback_calibration_energy',
+              'fallback_calibration_nmse')
+
+
+def validate_lineage(identity, parent):
+    if digest(parent) not in (PARENT_KEY, PARENT_WRITER):
+        raise ValueError("unexpected original Ergo numerical identity")
+    allowed = {"quantization/ergo/" + f + ".py" for f in
+               ("experts", "row_objective", "run", "transfer", "export", "finish")}
+    added = {"quantization/ergo/row_objective.py", "quantization/ergo/finish.py"}
+    if (identity.keys() != parent.keys() or identity["code"].keys() != parent["code"].keys() | added
+            or any(identity[k] != v for k, v in parent.items() if k != "code")
+            or any(identity["code"][k] != v for k, v in parent["code"].items() if k not in allowed)):
+        raise ValueError("continuation changed source, corpus, runtime or unrelated producer code")
+
+
+def prefix_seals(seals):
+    if (seals.keys() != PARENT_GROUPS or digest(seals) != CONTINUATION['parent_manifests_sha256']
+            or seals[LAST_PARENT_GROUP] != CONTINUATION['prior_group_sha256']):
+        raise ValueError('original Ergo group inventory differs from the frozen prefix')
+    return seals
+
+
+def f32(value):
+    return struct.unpack('f', struct.pack('f', value))[0]
+
+
+def expert_recipes(label, metrics):
+    """Extract the reviewed per-module evidence bound into both producer and receiver seals."""
+    match = re.fullmatch(r'layer-(\d{3})-experts-(\d{3})-(\d{3})', label)
+    if not match or label in PARENT_GROUPS:
+        raise ValueError('native-row recipe requires a prospective expert group')
+    layer, start, stop = map(int, match.groups())
+    expected = [f'layers.{layer}.feed_forward.experts.{i}.{leaf}' for i in range(start, stop)
+                for leaf in ('up_proj', 'down_proj')]
+    if (not 4 <= layer < 64 or start % 8 or stop != start + 8 or stop > 256
+            or [m['module'] for m in metrics] != expected):
+        raise ValueError('invalid expert recipe inventory')
+    result = []
+    for m in metrics:
+        recipe = m.get('recipe_version')
+        row = {k: m[k] for k in ('module', 'recipe_version', 'bits', 'heldout_nmse', 'heldout_bar',
+                                  'heldout_passed', 'heldout_reference_energy', 'natural_rows', 'augmented_rows',
+                                  'prior_group_sha256', *ROW_FIELDS) if k in m}
+        if (m['bits'] != 4 or m['heldout_bar'] != .01 or m['heldout_passed'] is not True
+                or not 0 <= m['heldout_nmse'] <= .01 or m.get('prior_group_sha256') != CONTINUATION['prior_group_sha256']):
+            raise ValueError('invalid prospective K4 gate or parent group seal')
+        if recipe == ORDINARY:
+            if any(k in row for k in ROW_FIELDS):
+                raise ValueError('ordinary K4 row carries exceptional evidence')
+        elif recipe == FALLBACK and m['module'].endswith('.down_proj'):
+            if any(k not in row or type(row[k]) not in (float, int) or not math.isfinite(row[k]) for k in ROW_FIELDS):
+                raise ValueError('missing finite source, calibration or ordinary gate evidence')
+            if (type(m['fallback_row_index']) is not int or not 0 <= m['fallback_row_index'] < 4096
+                    or type(m['fallback_calibration_rows']) is not int or m['fallback_calibration_rows'] < 1
+                    or m['fallback_calibration_rows'] != m['natural_rows'] + m['augmented_rows']
+                    or m['heldout_reference_energy'] != m['ordinary_heldout_energy']
+                    or min(m[k] for k in ('ordinary_source_row_nmse', 'native_row_energy', 'calibration_reference',
+                                          'coefficient', 'ordinary_heldout_energy', 'fallback_calibration_energy')) <= 0
+                    or m['coefficient'] != m['calibration_reference'] / m['native_row_energy']
+                    or m['diagonal_before'] < 0 or m['diagonal_after'] != f32(m['diagonal_before'] + f32(m['coefficient']))
+                    or m['ordinary_heldout_error'] / m['ordinary_heldout_energy'] <= .01
+                    or not 0 <= m['fallback_calibration_nmse'] <= .01
+                    or m['fallback_calibration_nmse'] != m['fallback_calibration_error'] / m['fallback_calibration_energy']):
+                raise ValueError('inconsistent native-row source or calibration gate evidence')
+        else:
+            raise ValueError('unapproved K4 recipe or projection')
+        result.append(row)
+    return result
+
+
+def receiver_prefix(root):
+    """Only read the original directory and its immutable ACKs."""
+    directory = root / PARENT_WRITER
+    seals = {}
+    for child in directory.iterdir():
+        if re.fullmatch(LABEL, child.name):
+            m = json.loads(regular(child / 'group.json').read_bytes())
+            validate_manifest(m)
+            if m['label'] != child.name or digest(m['identity']) != PARENT_WRITER:
+                raise ValueError('original receiver label or writer differs')
+            seals[child.name] = verified(child, m)['manifest']
+    return prefix_seals(seals)
 
 
 def send(pipe, value):
@@ -55,7 +159,23 @@ def private(path):
 
 def validate_manifest(manifest):
     label, group, identity = (manifest[k] for k in ('label', 'group', 'identity'))
-    if (manifest['schema'] != 'cuteafd-ergo-sealed-group-v1' or not re.fullmatch(LABEL, label)
+    layered = 'continuation' in identity
+    if layered:
+        if identity['continuation'] != CONTINUATION or label in PARENT_GROUPS:
+            raise ValueError('invalid continuation or attempt to replace a prior group')
+        if '-experts-' in label:
+            evidence = group.get('expert_recipes', [])
+            tensors = {m['module'] + '.' + suffix for m in evidence for suffix in ('trellis', 'suh', 'svh', 'mul1')}
+            names = [n for shard in group['shards'] for n in shard['names']]
+            if (expert_recipes(label, evidence) != evidence or tensors != set(names) or len(names) != len(tensors)
+                    or any(shard['kind'] != 'shared' for shard in group['shards'])):
+                raise ValueError('invalid sealed recipe evidence')
+        elif 'expert_recipes' in group:
+            raise ValueError('unexpected recipes for core group')
+    elif 'expert_recipes' in group or 'quantization/ergo/row_objective.py' in identity.get('code', {}):
+        raise ValueError('native-row producer requires a versioned continuation')
+    schema = 'cuteafd-ergo-sealed-group-v2' if layered else 'cuteafd-ergo-sealed-group-v1'
+    if (manifest['schema'] != schema or not re.fullmatch(LABEL, label)
             or identity.get('family') != 'ergo' or identity.get('source_repo') != SOURCE_REPO
             or identity.get('source_revision') != SOURCE_REVISION or group.get('complete') is not True
             or not group['shards']):
@@ -88,7 +208,13 @@ def source_oid(snapshot, filename):
 
 def manifest_for(writer, label):
     group = writer.state['groups'][label]
-    manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=writer.identity, label=label,
+    identity = writer.identity
+    if 'continuation' in identity and label in PARENT_GROUPS:
+        identity = group['shards'][0]['receipt']['identity']['producer']
+        if digest(identity) != PARENT_WRITER:
+            raise ValueError('inherited group has a foreign original producer')
+    schema = 'cuteafd-ergo-sealed-group-v2' if 'continuation' in identity else 'cuteafd-ergo-sealed-group-v1'
+    manifest = dict(schema=schema, identity=identity, label=label,
                     group=group, source_oids={})
     validate_manifest(manifest)
     for shard in group['shards']:
@@ -139,7 +265,8 @@ def copy_shard(stream, target, shard, group):
 
 def verified(directory, manifest):
     ack = json.loads(regular(directory / 'ack.json').read_bytes())
-    if (ack['manifest'] != digest(manifest) or json.loads(regular(directory / 'group.json').read_bytes()) != manifest
+    if (ack.get('expert_recipes') != manifest['group'].get('expert_recipes')
+            or ack['manifest'] != digest(manifest) or json.loads(regular(directory / 'group.json').read_bytes()) != manifest
             or set(ack['files']) != {s['filename'] for s in manifest['group']['shards']}):
         raise ValueError('stored group differs from requested seal')
     for shard in manifest['group']['shards']:
@@ -153,6 +280,17 @@ def receive(root, stream, reply):
     manifest = read(stream)
     validate_manifest(manifest)
     group, label = manifest['group'], manifest['label']
+    if digest(manifest['identity']) == PARENT_WRITER:
+        if label not in PARENT_GROUPS:
+            raise ValueError('old producer namespace is frozen')
+        send(reply, verified(root / PARENT_WRITER / label, manifest))
+        return
+    if 'continuation' in manifest['identity']:
+        anchor = root / PARENT_WRITER / LAST_PARENT_GROUP
+        prior = json.loads(regular(anchor / 'group.json').read_bytes())
+        validate_lineage({k: v for k, v in manifest['identity'].items() if k != 'continuation'}, prior['identity'])
+        if verified(anchor, prior)['manifest'] != CONTINUATION['prior_group_sha256']:
+            raise ValueError('receiver lacks the immutable prior group')
     run = private(private(root) / digest(manifest['identity']))
     final = run / label
     with (run / (label + '.lock')).open('a') as lock:
@@ -198,6 +336,8 @@ def receive(root, stream, reply):
             if stream.read(1):
                 raise ValueError('trailing group payload')
             ack = dict(manifest=seal, files=files)
+            if 'expert_recipes' in group:
+                ack['expert_recipes'] = group['expert_recipes']
             atomic_json(temp / 'ack.json', ack)
             temp.rename(final)
             fsync_directory(run)
@@ -314,12 +454,17 @@ def producer_manifest(writer, label, remote_checkout, remote_root):
     if path.exists():
         original = json.loads(regular(path).read_bytes())
     else:
-        directory = Path(remote_root) / digest(writer.identity) / label
+        directory = Path(remote_root) / digest(current['identity']) / label
         with remote('inspect', remote_checkout, directory) as (_, reply):
             original = read(reply)
         if original is None:
+            if 'continuation' in writer.identity and label in PARENT_GROUPS:
+                raise ValueError('original sealed group is missing')
             return current  # First push. Pin this manifest once raptor acknowledges it.
     validate_manifest(original)
+    if 'continuation' in writer.identity and label in PARENT_GROUPS:
+        if digest(original) != writer.prefix_seals[label]:
+            raise ValueError('inherited manifest differs from the verified original prefix')
     if original != current:
         expected = deepcopy(original)
         for shard, local in zip(expected['group']['shards'], current['group']['shards'], strict=True):
@@ -333,6 +478,8 @@ def producer_manifest(writer, label, remote_checkout, remote_root):
 
 def push_group(writer, label, *, remote_checkout, remote_root):
     """Call after write_group. A retry checks raptor before retiring any remaining local shard."""
+    if 'continuation' in writer.identity and label in PARENT_GROUPS:
+        raise ValueError('cannot push inherited groups from a continuation writer')
     manifest = producer_manifest(writer, label, remote_checkout, remote_root)
     seal = digest(manifest)
     shards = manifest['group']['shards']
@@ -353,7 +500,8 @@ def push_group(writer, label, *, remote_checkout, remote_root):
                     shutil.copyfileobj(source, stream, CHUNK)
             stream.close()
             ack = read(reply)
-        if (ack['manifest'] != seal or ack['files'].keys() != {s['filename'] for s in shards}
+        if (ack.get('expert_recipes') != manifest['group'].get('expert_recipes')
+                or ack['manifest'] != seal or ack['files'].keys() != {s['filename'] for s in shards}
                 or any(ack['files'][s['filename']]['bytes'] != s['receipt']['file_identity']['bytes'] for s in shards)):
             raise ValueError('receiver did not acknowledge this complete group')
     # Preserve the acknowledged producer manifest before unlinking any local inode.
@@ -391,12 +539,20 @@ def rebound(writer, manifest, shard, destination):
 def assemble(writer, remote_root):
     """On raptor, link verified groups into a fresh writer on the staging filesystem."""
     run = private(private(remote_root) / digest(writer.identity))
-    for directory in sorted(run.iterdir()):
+    directories = sorted(run.iterdir())
+    if 'continuation' in writer.identity:
+        writer.prefix_seals = receiver_prefix(remote_root)
+        directories = [remote_root / PARENT_WRITER / k for k in sorted(writer.prefix_seals)] + directories
+    for directory in directories:
         if not re.fullmatch(LABEL, directory.name):
             continue
         manifest = json.loads(regular(directory / 'group.json').read_bytes())
         validate_manifest(manifest)
-        if manifest['identity'] != writer.identity or manifest['label'] != directory.name:
+        if directory.parent == run:
+            owner = manifest['identity'] == writer.identity
+        else:
+            owner = digest(manifest) == writer.prefix_seals[directory.name]
+        if not owner or manifest['label'] != directory.name:
             raise ValueError('received group belongs to another producer')
         verified(directory, manifest)
         remember(writer, manifest)
@@ -448,7 +604,7 @@ def _restore_groups(writer, *, remote_checkout, remote_root):
         if absent:
             with remote('fetch', remote_checkout, remote_root) as (stream, reply):
                 seal = digest(manifest)
-                send(stream, dict(run=digest(writer.identity), label=label, seal=seal, files=list(absent)))
+                send(stream, dict(run=digest(manifest['identity']), label=label, seal=seal, files=list(absent)))
                 stream.close()
                 if read(reply) != {'seal': seal}:
                     raise ValueError('remote restore seal differs')
@@ -488,13 +644,23 @@ def clean_groups(root, publication, handoff):
         raise ValueError('matching Ergo publication and verified placement required for scratch retirement')
     run = private(private(root) / digest(publication['identity']))
     directories = sorted(d for d in run.iterdir() if re.fullmatch(LABEL, d.name))
+    inherited = {}
+    if 'continuation' in publication['identity']:
+        if publication['identity']['continuation'] != CONTINUATION:
+            raise ValueError('unrecognized continuation at retirement')
+        inherited = receiver_prefix(root)
+        directories += [root / PARENT_WRITER / k for k in sorted(inherited)]
+    if digest(publication['identity']) == PARENT_WRITER:
+        raise ValueError('original Ergo prefix is immutable')
     weights = {n: r for n, r in publication['files'].items() if n.endswith('.safetensors')}
     seen = set()
     pending = []
     for directory in directories:
         manifest = json.loads(regular(directory / 'group.json').read_bytes())
         validate_manifest(manifest)
-        if manifest['identity'] != publication['identity'] or manifest['label'] != directory.name:
+        owned = directory.parent == run
+        if ((manifest['identity'] != publication['identity'] if owned else digest(manifest) != inherited[directory.name])
+                or manifest['label'] != directory.name):
             raise ValueError('unowned group in transfer staging')
         ack = json.loads(regular(directory / 'ack.json').read_bytes())
         if ack['manifest'] != digest(manifest):
@@ -506,7 +672,8 @@ def clean_groups(root, publication, handoff):
                     or row['bytes'] != receipt['file_identity']['bytes']):
                 raise ValueError('transfer payload differs from published weight')
             seen.add(name)
-            pending.append((directory / name, ack['files'][name]))
+            if owned:
+                pending.append((directory / name, ack['files'][name]))
     if not seen or seen != weights.keys():
         raise ValueError('staged and published weight inventories differ')
     marker = run / 'retirement.json'
@@ -524,18 +691,21 @@ def clean_groups(root, publication, handoff):
                 raise ValueError('refusing to retire replaced payload')
             path.unlink()
     for directory in directories:
-        fsync_directory(directory)
+        if directory.parent == run:
+            fsync_directory(directory)
     return identity
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('receive', 'fetch', 'cleanup'))
+    parser.add_argument('action', choices=('receive', 'fetch', 'cleanup', 'prefix'))
     parser.add_argument('root', type=Path)
     parser.add_argument('--publication', type=Path)
     parser.add_argument('--handoff', type=Path)
     args = parser.parse_args()
-    if args.action == 'cleanup':
+    if args.action == 'prefix':
+        send(sys.stdout.buffer, receiver_prefix(args.root))
+    elif args.action == 'cleanup':
         if not args.publication or not args.handoff:
             parser.error('cleanup requires --publication and --handoff')
         print(json.dumps(clean_groups(args.root, json.loads(regular(args.publication).read_bytes()),
