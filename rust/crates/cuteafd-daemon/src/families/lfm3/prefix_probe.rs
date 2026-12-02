@@ -176,7 +176,7 @@ pub(super) fn check(
             };
             ensure!(
                 counts.hits > 0 && counts.segments_launched > 0,
-                "no decode graph replay on device {gpu}"
+                "no decode graph replay on device {gpu}: {counts:?}"
             );
             graph_counts.push(serde_json::json!({"device":gpu,"hits":counts.hits,"captures":counts.captures,"launches":counts.segments_launched}));
         }
