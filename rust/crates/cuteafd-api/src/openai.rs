@@ -1505,13 +1505,7 @@ impl Submitter {
 /// them. Families whose media expand past the API
 /// (encoder-prepared images and audio) refuse rather than undercount.
 pub(crate) async fn count_prompt(state: &NativeState, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
-    count_built(&state.images, v41_image_marker(&state.profile), built, snapshot).await
-}
-
-/// Only V4.1 prompts carry `V41_IMAGE_TOKEN_ID` as an image marker that
-/// expands to the image's span; in any other vocabulary that id is text.
-fn v41_image_marker(profile: &ModelProfile) -> bool {
-    matches!(profile.encoding, ModelEncoding::DeepseekV41)
+    count_built(&state.images, built, snapshot).await
 }
 
 /// The benchmark's exact chat count, served beside `/v1/chat/completions`
@@ -1535,16 +1529,15 @@ async fn bench_count(State(state): State<NativeState>, headers: axum::http::Head
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };
-    match count_built(&state.images, v41_image_marker(&state.profile), built, snapshot).await {
+    match count_built(&state.images, built, snapshot).await {
         Ok(tokens) => Json(json!({"input_tokens": tokens, "exact_token_count": true})).into_response(),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn count_built(decoder: &images::ImageDecoder, v41_images: bool, built: Built, snapshot: std::path::PathBuf)
-    -> Result<u32, Rejection> {
+async fn count_built(decoder: &images::ImageDecoder, built: Built, snapshot: std::path::PathBuf) -> Result<u32, Rejection> {
     let Built { prompt, literal_spans, work, .. } = built;
-    if !work.media.is_empty() || !work.audio.is_empty() || (!v41_images && !work.images.is_empty()) {
+    if !work.media.is_empty() || !work.audio.is_empty() {
         return Err(Rejection::bad("count_tokens with image or audio input is not supported for this model yet (its media rows are counted by the encoder)"));
     }
     let images = if work.images.is_empty() { Vec::new() } else {
@@ -1560,7 +1553,9 @@ async fn count_built(decoder: &images::ImageDecoder, v41_images: bool, built: Bu
     let ids = tokio::task::spawn_blocking(move || cuteafd_loader::encode_tokenizer_prompt(&snapshot, &prompt, &literal_spans))
         .await.map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, format!("token counting failed: {e:#}")))?;
-    if !v41_images {
+    // Without images every id is text (as the scheduler, which expands only
+    // supplied images); `V41_IMAGE_TOKEN_ID` is ordinary text in other vocabularies.
+    if images.is_empty() {
         return u32::try_from(ids.len()).map_err(|_| Rejection::bad("prompt too long"));
     }
     // Each placeholder becomes the image's full span (`V41VisionPrompt::expand`).

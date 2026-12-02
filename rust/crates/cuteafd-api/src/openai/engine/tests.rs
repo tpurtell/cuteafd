@@ -985,9 +985,9 @@ async fn bench_chat_count_is_the_served_encode_with_the_gateway_on_or_off() {
     assert!(reply.contains("refusing an estimated count"), "{reply}");
 }
 
-/// V4.1's image marker id is ordinary text in other vocabularies: a count
-/// containing it is that text's tokens, as served; V4.1 still treats it as
-/// an image marker. A probe header is refused before it is claimed.
+/// V4.1's image marker id is ordinary text in other vocabularies: without
+/// images a count is the served encode's length (the scheduler expands only
+/// supplied images). A probe header is refused before it is claimed.
 #[tokio::test]
 async fn bench_chat_count_reads_the_v41_marker_id_as_text_outside_v41_and_refuses_probes() {
     let snapshot = tempfile::tempdir().unwrap();
@@ -1008,14 +1008,14 @@ async fn bench_chat_count_reads_the_v41_marker_id_as_text_outside_v41_and_refuse
     let ids = worker.token_ids.lock().unwrap()[0].clone();
     assert_eq!(ids.iter().filter(|&&id| id == marker).count(), 1, "the id is one ordinary text token");
     assert_eq!(counted, ids.len() as u64);
-    // V4.1 is unchanged: there the id is an image marker, and none was supplied.
-    let (v41, _) = serve_with_gateway(ModelProfile::new("deepseek-ai/DeepSeek-V4.1-Flash", ModelEncoding::DeepseekV41),
-        Some(snapshot.path().to_path_buf()), vec![], false, false);
-    let mut v41_chat = chat.clone();
-    v41_chat["model"] = json!("deepseek-ai/DeepSeek-V4.1-Flash");
-    let (status, reply) = post(&v41, crate::openai::BENCH_COUNT_PATH, v41_chat).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
-    assert!(reply.contains("image placeholder count differs"), "{reply}");
+    // The gateway's Messages count shares count_built: the text id counts, not refuses.
+    // (Its Messages thinking default renders a different prompt, so only the outcome is compared.)
+    let (gateway, _) = serve_with_gateway(ModelProfile::new("test-tokenizer",
+        ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))), Some(snapshot.path().to_path_buf()), vec![], false, true);
+    let (status, reply) = post(&gateway, "/v1/messages/count_tokens",
+        json!({"model":"test-tokenizer","messages":[{"role":"user","content":"hello marker hello"}],"max_tokens":1})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["exact_token_count"], true);
     // A probe is single-use: the count refuses it and leaves it unclaimed.
     let (id, _) = crate::openai::probe::registry().register(crate::openai::probe::ProbeSpec::default());
     let request = axum::http::Request::post(crate::openai::BENCH_COUNT_PATH).header("content-type", "application/json")
