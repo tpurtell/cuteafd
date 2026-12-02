@@ -561,7 +561,7 @@ async fn run() -> Result<()> {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeMimo(_)
             | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -618,6 +618,7 @@ async fn run() -> Result<()> {
         Commands::Inkling2MiniGolden(args) => families::inkling2_mini::golden::run_golden(args).await,
         Commands::Hy4fGolden(args) => families::hy4_flash::golden::run_golden(args).await,
         Commands::ServeHy4f(args) => families::hy4_flash::serve::run(args).await,
+        Commands::Lfm3Golden(args) => families::lfm3::golden::run(args),
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,

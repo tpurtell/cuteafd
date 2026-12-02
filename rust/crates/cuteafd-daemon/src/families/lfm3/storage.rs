@@ -248,3 +248,86 @@ impl<'a> Cache<'a> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader::plan::Checkpoint;
+    use std::{collections::HashSet, path::PathBuf};
+
+    #[test]
+    #[ignore = "requires actual LFM3 checkpoint headers"]
+    fn retained_regions_cover_wrapped_windows_and_every_convolution_byte() -> Result<()> {
+        let ckpt = Checkpoint::open(&PathBuf::from(std::env::var("LFM3_TEST_SNAPSHOT")?))?;
+        let cfg = Config::parse(&ckpt)?;
+        for world in [1, 2] {
+            let geom = CacheLayout::new(&cfg, KvFormats::default(), world, 64, 12, 3)?;
+            let seq = 2;
+            for len in [0, 1, 6, 7, 255, 256, 319, 320, 321, 641] {
+                let mut regions = geom.mark_copies(seq, len)?;
+                regions.sort_by_key(|(_, dst)| dst.start);
+                ensure!(
+                    regions.windows(2).all(|r| r[0].1.end <= r[1].1.start),
+                    "mark overlap"
+                );
+                ensure!(
+                    regions.iter().all(|(from, to)| from.end <= geom.active
+                        && to.end <= geom.mark_bytes
+                        && from.len() == to.len()),
+                    "mark extent mismatch"
+                );
+                let retained = regions.iter().map(|(_, range)| range.len()).sum::<usize>();
+                let mut expected = 0;
+                for layer in &geom.layers {
+                    match *layer {
+                        Plane::Conv { start, mark, bytes } => {
+                            let span = start + seq * bytes;
+                            ensure!(
+                                regions
+                                    .iter()
+                                    .any(|(live, saved)| *live == (span..span + bytes)
+                                        && *saved == (mark..mark + bytes)),
+                                "missing recurrent bytes"
+                            );
+                            expected += bytes;
+                        }
+                        Plane::Sliding {
+                            start,
+                            mark,
+                            record,
+                        } => {
+                            let mut positions = HashSet::new();
+                            for (live, saved) in &regions {
+                                if saved.start < mark
+                                    || saved.start >= mark + cfg.sliding_window * record
+                                {
+                                    continue;
+                                }
+                                for off in (0..saved.len()).step_by(record) {
+                                    let logical = len.saturating_sub(cfg.sliding_window)
+                                        + (saved.start - mark + off) / record;
+                                    let physical = start
+                                        + (seq * geom.ring.rows as usize
+                                            + logical % geom.ring.rows as usize)
+                                            * record;
+                                    ensure!(
+                                        live.start + off == physical && positions.insert(logical),
+                                        "wrong saved SWA row"
+                                    );
+                                }
+                            }
+                            ensure!(
+                                positions.len() == len.min(cfg.sliding_window),
+                                "incomplete SWA history"
+                            );
+                            expected += positions.len() * record;
+                        }
+                        Plane::Paged { .. } => {}
+                    }
+                }
+                ensure!(retained == expected, "unexpected retained bytes");
+            }
+        }
+        Ok(())
+    }
+}
