@@ -18,7 +18,9 @@ corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
 `lfm3-golden --prefix-check-at N` compares retained state and continuation logits
 on a supplied vendor token window. Add `--check-decode-graphs` to compare
 eager and graph-replayed decode on those IDs. This requires an explicit
-`CUTEAFD_GPU_GRAPH_RESERVE` on each selected rank. RTX qualification is tracked under #199.
+`CUTEAFD_GPU_GRAPH_RESERVE` on each selected rank. Use `--ffn-control DIR` with the matching vendor window to
+compare the first native W4A4 FFN's packed and single-row outputs bitwise and
+measure its difference from the checkpoint producer's CPU ModelOpt control. RTX qualification is tracked under #199.
 
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they
