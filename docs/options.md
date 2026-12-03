@@ -122,8 +122,13 @@ servers. Greedy and sampled figures must be compared separately.
 ### ERNIE graph admission
 
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
-and one 128-row intake unit use the measured C1 working set for the two
-supported topologies. Both have 84 MiB live graph heap per coordinator rank,
+and a measured intake shape use the measured C1 working set for the two
+supported topologies. The measured shapes are the C-stage 128 x 1 unit and
+each topology's automatic prefill: 1024 x 1 on 2 RTX + 0 Sparks, three
+2752-row waves on 1 RTX + 2 Sparks. Matched graphs-on censuses at 128 and at
+the automatic shape captured the same decode/verify graph geometry and the
+same capture, hit, miss and charged counts: graphs hold only decode and verify
+sections, whatever the prefill unit. Both have 84 MiB live graph heap per coordinator rank,
 14 MiB largest completed-cycle growth; single native capture growth was
 4 MiB on 1 RTX + 2 Sparks and 2 MiB on each rank of 2 RTX + 0 Sparks.
 The shared working-set resolver gives soft 180 MiB, hard 188 MiB (min)

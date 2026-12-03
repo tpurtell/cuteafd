@@ -402,7 +402,8 @@ mod tests {
             vec!["--mla-kv-cache", "i8"],
             vec!["--decode-rows", "32"],
             vec!["--prefill-rows", "64"],
-            vec!["--prefill-rows", "1024"],
+            vec!["--prefill-rows", "2048"],
+            vec!["--prefill-rows", "2752"],
             vec!["--max-sequences", "65"],
             vec!["--max-sequences", "64", "--decode-rows", "32"],
         ] {
@@ -414,12 +415,18 @@ mod tests {
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
         // The C1 working set covers the same per-row keys at any valid sequence
-        // limit sharing the measured 64-row decode and one 128-row intake.
+        // limit sharing the measured 64-row decode, at the automatic 1024-row
+        // intake and the C-stage 128-row one.
         for c in ["8", "16"] {
-            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
-            let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
-                vec![], Default::default())?;
-            assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+            for rows in [None, Some("128")] {
+                let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c];
+                extra.extend(rows.map(|rows| ["--prefill-rows", rows]).into_iter().flatten());
+                let args = args(&extra)?;
+                let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                    vec![], Default::default())?;
+                assert_eq!(prefill.unit_rows, if rows.is_some() { 128 } else { 1024 });
+                assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+            }
         }
         // An eager wider dSpark intake unit is admitted without graphs.
         for rows in ["512", "1024", "4096"] {

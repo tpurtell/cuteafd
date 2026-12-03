@@ -163,6 +163,10 @@ pub const DRAFT_EXPERT_ROWS: usize = 8 * 7;
 pub const DRAFT_TAP_ROWS: usize = 128;
 /// Widest single intake unit (native EXL3, tap, write and KV kernels).
 pub const MAX_UNIT_ROWS: usize = 4096;
+/// Automatic dSpark intake unit without Sparks (2 RTX). Measured 8K prefill
+/// (128/512/1024/2048/2752/4096, interleaved): 1024 has the full gain
+/// (6.04 s -> 3.97 s) with the tightest spread for 7.7% of the pool.
+pub const TP2_DRAFT_UNIT_ROWS: usize = 1024;
 pub const DRAFT_VERIFY_ROWS: usize = 8 * 8;
 pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
 
@@ -337,8 +341,8 @@ impl Preweight {
 /// With Sparks the target runs the shared prefill contract: the fixed depth
 /// of units cut from the reserve, each wave owning an ordinary slot, a return
 /// slot and (with the drafter) a tap slot. Without Sparks it holds one
-/// serialized unit: with the drafter the automatic unit stays the qualified
-/// 128 rows, and an explicit page-aligned PREFILL_ROWS up to 4096 widens it.
+/// serialized unit: with the drafter the automatic unit is the measured
+/// 1024 rows, and an explicit page-aligned PREFILL_ROWS up to 4096 pins it.
 /// The tap staging is charged at the admitted unit. EXL3's covering package
 /// may be wider than a logical page-aligned unit (e.g. 128 -> m256).
 pub fn serving_prefill_limits(drafter: bool, sparks: usize) -> crate::serving_capacity::prefill_waves::PrefillLimits {
@@ -347,7 +351,7 @@ pub fn serving_prefill_limits(drafter: bool, sparks: usize) -> crate::serving_ca
         PrefillLimits { max_unit_rows: MAX_UNIT_ROWS as u64, ..Default::default() }
     } else if drafter {
         PrefillLimits { max_unit_rows: MAX_UNIT_ROWS as u64, max_span_rows: MAX_UNIT_ROWS as u64,
-            max_waves: 1, capacities: &[64, DRAFT_TAP_ROWS as u32], ..Default::default() }
+            max_waves: 1, capacities: &[64, DRAFT_TAP_ROWS as u32, TP2_DRAFT_UNIT_ROWS as u32], ..Default::default() }
     } else {
         PrefillLimits { max_waves: 1, ..Default::default() }
     }
@@ -359,9 +363,22 @@ pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
     matches!((gpus, sparks), (1, 2) | (2, 0))
 }
 
+/// The intake shapes (unit rows, waves) the graph census was measured at, per
+/// qualified topology: the C-stage 128 x 1 unit, and the shipping defaults.
+/// Matched graphs-on censuses (128 vs the default, bring-up reserve, native
+/// capture records) captured the same decode/verify graph geometry and the
+/// same capture, hit, miss and charged counts at every sample: graphs hold
+/// only decode and verify sections, whatever the prefill unit.
+pub const MEASURED_GRAPH_SHAPES: &[(usize, usize, usize, usize)] = &[
+    // (gpus, sparks, unit rows, waves)
+    (2, 0, 128, 1), (2, 0, TP2_DRAFT_UNIT_ROWS, 1),
+    (1, 2, 128, 1), (1, 2, 2752, 3),
+];
+
 /// Measured K8/FP8/bundled dSpark graph charge for the two qualified
 /// topologies only. The caller must also check the actual checkpoint and
-/// execution geometry, as FitRequest::graph_working_set does.
+/// execution geometry (including a measured intake shape), as
+/// FitRequest::graph_working_set does.
 pub(crate) fn measured_k8_graph_working_set(gpus: usize, sparks: usize)
     -> Option<crate::placement::graph_reserve::WorkingSet> {
     serving_topology(gpus, sparks).then_some(crate::placement::graph_reserve::WorkingSet {
@@ -433,14 +450,16 @@ impl FitRequest {
     /// C-stage native graph census: #3323 max and #3380 min.
     /// Both have all 672 section keys (42 layers x 8 widths x 2 sites).
     /// Min single-capture growth was 4 MiB; max each rank 2 MiB.
-    /// Measured at one 128-row intake unit only; a wider unit or more waves
-    /// need their own census or an explicit per-rank GPU_GRAPH_RESERVE.
+    /// Admitted only at a measured intake shape (MEASURED_GRAPH_SHAPES); any
+    /// other unit or depth needs its own census or an explicit per-rank
+    /// GPU_GRAPH_RESERVE.
     fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::placement::graph_reserve::WorkingSet> {
         let gpus = self.gpu_bytes.len();
         if !serving_topology(gpus, self.spark_bytes.len())
             || view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
-            || !self.drafter || self.decode_rows != 64 || self.stage_rows != 128 || self.prefill_waves != 1
+            || !self.drafter || self.decode_rows != 64
+            || !MEASURED_GRAPH_SHAPES.contains(&(gpus, self.spark_bytes.len(), self.stage_rows, self.prefill_waves as usize))
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
@@ -1096,7 +1115,7 @@ fn prefill_is_three_waves_with_sparks_and_draft_taps_are_per_slot() -> Result<()
         let max = serving_prefill_limits(drafter, 0);
         let shape = prefill_shape(0, max, Default::default())?;
         assert_eq!((shape.waves, shape.unit_rows, shape.span_rows),
-            if drafter { (1, 128, 128) } else { (1, 4096, 4096) });
+            if drafter { (1, TP2_DRAFT_UNIT_ROWS as u64, TP2_DRAFT_UNIT_ROWS as u64) } else { (1, 4096, 4096) });
         assert!(prefill_shape(0, max, PrefillOverrides { waves: Some(2), ..Default::default() }).is_err());
         for rows in [64, 128, 256, 512, 1024, 2048, 2752, 4096] {
             let pinned = prefill_shape(0, max, PrefillOverrides { unit_rows: Some(rows), ..Default::default() })?;
@@ -1283,15 +1302,21 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
-        // The census was measured at the 128-row intake unit only.
-        for rows in [512, 1024, 2048, 4096] {
+        // The same census is admitted at exactly the measured shipping shape of
+        // this topology; every other unit or depth stays unmeasured.
+        let shipping = if sparks > 0 { (3u64, 2752usize) } else { (1, TP2_DRAFT_UNIT_ROWS) };
+        let default = FitRequest { prefill_waves: shipping.0, stage_rows: shipping.1, ..measured.clone() };
+        assert_eq!(default.graph_working_set(&cfg, CoreView::K8Compact), Some(census));
+        let admitted = default.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
+        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        for rows in [512, 1024, 2048, 2752, 4096].into_iter().filter(|&rows| sparks > 0 || rows != TP2_DRAFT_UNIT_ROWS) {
             let wide = FitRequest { stage_rows: rows, ..measured.clone() };
-            assert_eq!(wide.graph_working_set(&cfg, CoreView::K8Compact), None);
+            assert_eq!(wide.graph_working_set(&cfg, CoreView::K8Compact), None, "{rows}x1");
             assert!(wide.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         }
-        // And at one wave: three slots of the measured unit are a different shape.
+        // With Sparks, three slots of the 128-row unit are a different shape.
         if sparks > 0 {
-            for (waves, rows) in [(3, 128), (3, 2752)] {
+            for (waves, rows) in [(3, 128), (3, 1024), (2, 2752)] {
                 let waved = FitRequest { prefill_waves: waves, stage_rows: rows, ..measured.clone() };
                 assert_eq!(waved.graph_working_set(&cfg, CoreView::K8Compact), None);
                 assert!(waved.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
