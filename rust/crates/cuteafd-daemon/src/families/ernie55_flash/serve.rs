@@ -1,7 +1,7 @@
 //! ERNIE serving through the ordinary shared scheduler and the shared API
 //! (chat, tools, constrained decoding and the gateway routes).
 use super::executor::startup::{self, Topology};
-use crate::shared::{prefix::{HostBudget, PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
+use crate::shared::{console, prefix::{HostBudget, PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader::{
     families::ernie55_flash::{Ernie55FlashConfig, fit, kv::KvFormats},
@@ -43,6 +43,7 @@ pub(crate) struct ServeArgs {
     #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     #[command(flatten)] pub token_io: TokenIoArgs,
     #[command(flatten)] pub api: crate::shared::api::ApiArgs,
+    #[command(flatten)] pub console: console::ConsoleArgs,
 }
 
 pub(crate) fn resolve_attention(requested: &str) -> Result<AttentionPlacement> {
@@ -149,7 +150,9 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         cuteafd_core::concurrency::queue_depth(args.max_sequences as u64) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let worker_stats = stats.clone();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<usize>>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(usize, console::Layout)>>();
+    let console_model = profile.id.clone();
+    let console_eos = eos.clone();
     let worker_args = args.clone();
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut ready = Some(ready_tx);
@@ -209,7 +212,9 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                     cuteafd_bench::context::set_resolved("draft-mode", &draft_mode);
                     tracing::info!(fit = %serde_json::to_string(&fit.devices)?, pool_tokens = fit.pool_tokens,
                         onboarded = fit.onboarded, "ERNIE allocating fit");
-                    let _ = ready.take().context("ERNIE duplicate readiness")?.send(Ok(served));
+                    let console_layout = console_layout(&worker_args, console_model, console_eos, &cfg,
+                        ConsolePlacement::from_fit(fit));
+                    let _ = ready.take().context("ERNIE duplicate readiness")?.send(Ok((served, console_layout)));
                     Ok(())
                 }) }
         })();
@@ -217,11 +222,10 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
             ready.take().expect("pending readiness").send(Err(error)).map_err(|result| match result {
                 Err(error) => error, Ok(_) => unreachable!("sent error") }))
     });
-    let context = ready_rx.await.context("ERNIE worker exited before readiness")??;
+    let (context, console_layout) = ready_rx.await.context("ERNIE worker exited before readiness")??;
     let limits = args.prefix.reserve.limits(context)?;
     let snapshot = args.snapshot;
-    let hub = crate::shared::console::hub(false, || Ok(crate::shared::console::Layout::new(
-        "ernie55_flash", profile.id.clone(), snapshot.clone())));
+    let hub = console::hub(args.console.console_text, || Ok(console_layout));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats,
         std::time::Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -234,6 +238,85 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     }
     crate::shared::api::finish_scheduler(&mut worker, "ernie55_flash").await?;
     Ok(())
+}
+
+/// Read-only summary of the allocating fit. Never infer onboarding or draft
+/// ownership from the operator's requested settings (in particular Auto).
+struct ConsolePlacement {
+    rtx: usize,
+    sparks: usize,
+    rtx_layers: Vec<usize>,
+    spark_layers: Vec<usize>,
+    draft_ranks: usize,
+}
+
+impl ConsolePlacement {
+    fn from_fit(fit: &fit::Fit) -> Self {
+        Self {
+            rtx: fit.target_ranks.len(),
+            sparks: fit.spark.as_ref().map_or(0, |spark| spark.working.spark_ranks),
+            rtx_layers: fit.resident_experts.first().map_or_else(Vec::new, |rank| rank.layers.clone()),
+            spark_layers: fit.spark.as_ref().map_or_else(Vec::new, |spark| spark.working.spark_layers.clone()),
+            draft_ranks: fit.draft_ranks.len(),
+        }
+    }
+}
+
+fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>, cfg: &Ernie55FlashConfig,
+    placement: ConsolePlacement) -> console::Layout {
+    use console::{Color::*, StepGroup};
+    let mut layout = console::Layout::new("ernie55_flash", model, args.snapshot.clone());
+    layout.hardware = console::hardware(placement.rtx, placement.sparks, !placement.rtx_layers.is_empty());
+    layout.split = (placement.rtx == 2).then(|| "MLA-DSA layer ownership; HCA heads split + replicated KV".into());
+    layout.lanes = 1;
+    layout.concurrency = args.max_sequences;
+    layout.eos = eos;
+    let draft_placement = match placement.draft_ranks {
+        0 => "off",
+        1 => "whole on rank 0",
+        _ => "TP2 split",
+    };
+    let positions = args.draft_length.effective(cfg.dspark_block);
+    if placement.draft_ranks > 0 && positions > 0 {
+        layout.speculator = Some(console::Speculator {
+            name: format!("dSpark ({draft_placement})"),
+            positions,
+            policy: args.draft_length.label(cfg.dspark_block),
+        });
+    }
+    // Only the shared scheduler's measured stages. ERNIE does not yet emit
+    // separate GPU/exchange or per-layer timings, so don't claim those.
+    layout.steps = vec![
+        StepGroup::new("Decode step", "host clock", &[
+            ("round.cycle", "step", Target), ("draft", "draft + proposal plan", Accepted),
+            ("verify", "verify pass + token selection", Target), ("emit", "accept + stream", Ink),
+            ("commit", "accepted state + draft context", Accepted),
+        ]),
+        StepGroup::admission(false),
+    ];
+    let mut layers = console::Layers::host_clock();
+    layers.title = "Layer ownership · per-layer timings not instrumented".into();
+    layers.class = (0..cfg.layers).map(|layer|
+        console::layer_class(layer < cfg.first_dense, placement.spark_layers.contains(&layer))).collect();
+    layout.layers = Some(layers);
+    let mla_by_rank: Vec<Vec<usize>> = (0..placement.rtx).map(|rank| {
+        cfg.mla_layers().into_iter().filter(|&layer| cfg.mla_owner(layer, placement.rtx) == Some(rank)).collect()
+    }).collect();
+    layout.extra = serde_json::json!({
+        "attention": {
+            "mla_dsa_layers_by_rank": mla_by_rank,
+            "hca_layers": cfg.hca_layers(),
+            "hca_placement": if placement.rtx == 2 { "head split, replicated KV" } else { "whole" },
+        },
+        "experts": {
+            "rtx_layers": placement.rtx_layers,
+            "spark_layers": placement.spark_layers,
+            "rtx_placement": if placement.rtx == 2 { "balanced TP2" } else { "whole" },
+            "spark_ranks": placement.sparks,
+        },
+        "draft": { "placement": draft_placement, "ranks": placement.draft_ranks },
+    });
+    layout
 }
 
 fn publish_drafter(fit: &fit::Fit, devices: &[i32]) -> Result<()> {
@@ -274,6 +357,76 @@ mod tests {
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
             else { anyhow::bail!("hidden ERNIE command was not parsed") };
         Ok(args)
+    }
+
+    #[test]
+    fn console_layout_reports_admitted_ownership() -> Result<()> {
+        let cfg = cfg()?;
+        let routed = cfg.routed_layers();
+        // Exercise min, max, mixed, no onboard, and no drafter. CLI
+        // defaults are deliberately not the source of the admitted placement.
+        for (rtx, sparks, onboarded, draft_ranks, hardware, draft_label) in [
+            (1, 2, 19, 1, "1×RTX + 2 Spark", "whole on rank 0"),
+            (2, 0, routed.len(), 2, "2×RTX, local experts", "TP2 split"),
+            (2, 4, 12, 1, "2×RTX + 4 Spark", "whole on rank 0"),
+            (1, 4, 0, 0, "1×RTX + 4 Spark", "off"),
+        ] {
+            let args = args(&["--max-sequences", "16", "--console-text=false", "--draft-length", "3"])?;
+            let settings = ConsolePlacement { rtx, sparks, rtx_layers: routed[..onboarded].to_vec(),
+                spark_layers: routed[onboarded..].to_vec(), draft_ranks };
+            let eos = vec![42, 43];
+            let layout = console_layout(&args, "ernie-test".into(), eos, &cfg, settings);
+            assert_eq!(layout.eos, vec![42, 43]); // text view receives the same EOS IDs as serving
+            let value = layout.json(args.console.console_text);
+            assert_eq!(value["family"], "ernie55_flash");
+            assert_eq!(value["model"], "ernie-test");
+            assert_eq!(value["layout"], hardware);
+            assert_eq!(value["lanes"], 1);
+            assert_eq!(value["concurrency"], 16);
+            assert_eq!(value["text"], false);
+            assert_eq!(!value["split"].is_null(), rtx == 2);
+            assert_eq!(value["extra"]["attention"]["hca_layers"], serde_json::json!(cfg.hca_layers()));
+            assert_eq!(value["extra"]["attention"]["hca_placement"],
+                if rtx == 2 { "head split, replicated KV" } else { "whole" });
+            let mla = cfg.mla_layers();
+            let owners: Vec<Vec<usize>> = (0..rtx).map(|rank|
+                mla.iter().copied().skip(rank).step_by(rtx).collect()).collect();
+            assert_eq!(value["extra"]["attention"]["mla_dsa_layers_by_rank"], serde_json::json!(owners));
+            assert_eq!(value["extra"]["experts"]["rtx_layers"], serde_json::json!(&routed[..onboarded]));
+            assert_eq!(value["extra"]["experts"]["spark_layers"], serde_json::json!(&routed[onboarded..]));
+            assert_eq!(value["extra"]["experts"]["spark_ranks"], sparks);
+            assert_eq!(value["extra"]["experts"]["rtx_placement"], if rtx == 2 { "balanced TP2" } else { "whole" });
+            assert_eq!(value["extra"]["draft"]["placement"], draft_label);
+            assert_eq!(value["extra"]["draft"]["ranks"], draft_ranks);
+            if draft_ranks > 0 {
+                assert_eq!(value["speculator"]["name"], format!("dSpark ({draft_label})"));
+                assert_eq!(value["speculator"]["positions"], 3.min(cfg.dspark_block));
+                assert_eq!(value["speculator"]["policy"], format!("fixed {}", 3.min(cfg.dspark_block)));
+            } else {
+                assert!(value["speculator"].is_null());
+            }
+            let classes: Vec<u8> = (0..cfg.layers).map(|layer| if layer < cfg.first_dense { 0 }
+                else if layer < cfg.first_dense + onboarded { 2 } else { 1 }).collect();
+            assert_eq!(value["layers"]["class"], serde_json::json!(classes));
+            let steps: Vec<&str> = layout.steps.iter().flat_map(|group| group.rows.iter().map(|row| row.0.as_str())).collect();
+            assert_eq!(steps, ["round.cycle", "draft", "verify", "emit", "commit",
+                "prefill.chunk", "prefill.short", "prefill.restore"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn console_text_and_off_policy_are_independent_of_allocated_drafter() -> Result<()> {
+        let cfg = cfg()?;
+        let args = args(&["--console-text=true", "--draft-policy", "off"])?;
+        let layout = console_layout(&args, "ernie-test".into(), vec![42], &cfg, ConsolePlacement {
+            rtx: 2, sparks: 0, rtx_layers: cfg.routed_layers(), spark_layers: vec![], draft_ranks: 2,
+        });
+        let value = layout.json(args.console.console_text);
+        assert_eq!(value["text"], true);
+        assert!(value["speculator"].is_null());
+        assert_eq!(value["extra"]["draft"]["placement"], "TP2 split");
+        Ok(())
     }
 
     #[test]
