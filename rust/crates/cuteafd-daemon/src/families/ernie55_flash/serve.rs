@@ -401,6 +401,20 @@ mod tests {
                 }
             }
         }
+        // The automatic shapes (max 1024 x 1, min 2752 x 3) take the same measured reserve.
+        for (shape, gpus, sparks, hard_mib, unit, waves) in [
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 188, 2752, 3),
+            (vec!["--split-device", "1"], 2, 0, 184, 1024, 1),
+        ] {
+            let mut extra = shape;
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64"]);
+            let args = args(&extra)?;
+            let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
+                vec![115 << 30; sparks], Default::default())?;
+            assert_eq!((prefill.unit_rows, prefill.waves), (unit, waves));
+            assert!(request.graph_reserve.iter().all(|policy| policy.source == "working-set reserve"
+                && policy.bytes == hard_mib << 20));
+        }
         Ok(())
     }
 
@@ -495,11 +509,12 @@ mod tests {
             vec!["--split-device", "1", "--prefill-rows", "4160"],
             vec!["--split-device", "1", "--prefill-rows", "2048", "--prefill-span-rows", "4096"],
             // Min: waves beyond the exchange, three units beyond the reserve, and
-            // graphs at the automatic three waves without a measured working set.
+            // graphs at unmeasured shapes (128 x 3, 2752 x 1).
             vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-waves", "5"],
             vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-rows", "4096", "--prefill-waves", "3"],
-            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64"],
             vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"],
+            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64",
+                "--prefill-rows", "2752", "--prefill-waves", "1"],
         ] {
             let args = args(&bad)?;
             assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],

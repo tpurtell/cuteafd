@@ -2142,8 +2142,8 @@ shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qw
 waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family == "ernie55_flash") or ranks == 0 else 3)
 if family == "mimo_v2":
     waves = 3
-# ERNIE without Sparks keeps the qualified 128-row dSpark unit; with Sparks it cuts the shared reserve.
-unit = int(value("--prefill-rows", "0")) or (128 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
+# ERNIE without Sparks takes the measured 1024-row dSpark unit; with Sparks it cuts the shared reserve.
+unit = int(value("--prefill-rows", "0")) or (1024 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
 span = int(value("--prefill-span-rows", "0")) or (16384 if family == "mimo_v2" else unit * waves)
 default_lanes = ("2" if gpus >= 2 else "1") if family == "deepseek_v41" else "1"
 decode_lanes = int(value("--decode-lanes", default_lanes))
