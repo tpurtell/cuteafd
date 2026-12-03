@@ -317,7 +317,7 @@ impl<'a> Fp8Layer<'a> {
     /// Device bytes of rank `rank`'s slice of one layer under `slicing`.
     pub fn bytes_for(tensors: &Fp8ExpertTensors, tp: usize, rank: usize, slicing: Slicing) -> Result<usize> {
         let experts = tensors.shape().experts;
-        Fp8Projection::ALL.iter().try_fold(0usize, |total, &p| {
+        tensors.projections().iter().try_fold(0usize, |total, &p| {
             let (w, _) = tensors.slice_bytes_with(p, tp, rank, slicing)?;
             Ok(total + experts * w + tensors.scale_region_bytes_with(p, tp, rank, slicing)?)
         })
@@ -341,11 +341,14 @@ impl<'a> Fp8Layer<'a> {
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         ensure!(tensors.has_layer(layer), "layer {layer} has no routed FP8 experts");
+        let layer_tensors = tensors.for_layer_metadata(layer)?;
+        let tensors = &layer_tensors;
         let experts = tensors.shape().experts;
-        let mut regions = Vec::with_capacity(6);
+        let projections = tensors.projections();
+        let mut regions = Vec::with_capacity(projections.len() * 2);
         // NVFP4 gate and up input scales, checked once both are read.
         let mut gate_inputs = Vec::new();
-        for projection in Fp8Projection::ALL {
+        for &projection in projections {
             let (w_bytes, s_bytes) = tensors.slice_bytes_with(projection, tp, rank, slicing)?;
             let load = tensors.projection_load(layer, projection, tp, rank, slicing)?;
             let mut weights = vec![0u8; load.weights];
@@ -383,7 +386,7 @@ impl<'a> Fp8Layer<'a> {
                 }
                 Ok(())
             })?;
-            if nvfp4 {
+            if nvfp4 && tensors.is_gated() {
                 // The W4A4 FC1 kernel quantizes with the gate projection's
                 // input_scale and dequantizes the up half with the up
                 // projection's; refuse a load whose two differ. Every NVFP4
@@ -404,12 +407,22 @@ impl<'a> Fp8Layer<'a> {
                 regions.push(region);
             }
         }
-        // Regions in [w1, s1, w3, s3, w2, s2] order (gate, up, down).
+        // Regions in `tensors.projections()` weight/scale pairs: `[w1, s1, w3, s3, w2, s2]` when gated, `[w3, s3, w2, s2]` when ungated.
         Ok(Self { layer, slice: Self::loaded_slice(tensors, layer, tp, rank, slicing)?, regions })
     }
 
     fn pointers(&self) -> [*mut c_void; 6] {
-        std::array::from_fn(|i| self.regions[i].as_ref().map_or(std::ptr::null_mut(), |region| region.buffer.ptr))
+        let ptr = |slot: usize| {
+            self.regions[slot]
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |region| region.buffer.ptr)
+        };
+        match self.regions.len() {
+            6 => std::array::from_fn(ptr),
+            // Ungated checkpoints omit gate (w1/s1) regions and store [w3, s3, w2, s2].
+            4 => [std::ptr::null_mut(), std::ptr::null_mut(), ptr(0), ptr(1), ptr(2), ptr(3)],
+            other => unreachable!("FP8 expert layer must own 4 (ungated) or 6 (gated) regions, found {other}"),
+        }
     }
 }
 
@@ -525,6 +538,12 @@ impl<'a> Fp8Weights<'a> {
         let slicing = tensors.slicing_for_directory(directory, tp);
         ensure!(pushed.len() == layers.len(), "pushed FP8-family inventory length differs from admission");
         for (weight, &layer) in pushed.iter().zip(layers) {
+            let expected_regions = tensors.for_layer_metadata(layer)?.projections().len() * 2;
+            ensure!(
+                weight.regions.len() == expected_regions,
+                "pushed FP8-family layer {layer} has {} regions, expected {expected_regions}",
+                weight.regions.len()
+            );
             weight.validate_ownership(tensors, layer, tp, rank, slicing)?;
         }
         weights.layers = pushed;
@@ -601,7 +620,11 @@ impl<'a> Fp8Weights<'a> {
         }).transpose()?;
         let layer_bytes = Fp8Layer::bytes_for(tensors, tp, rank, slicing)?;
         let weight_read_bytes = tensors.weight_read_bytes_with(tp, rank, slicing)?;
-        let replicated_reads = if tensors.dynamic_nvfp4() { (shape.experts - 1) * 4 * 3 } else { 0 };
+        let replicated_reads = if tensors.dynamic_nvfp4() {
+            (shape.experts - 1) * 4 * tensors.projections().len()
+        } else {
+            0
+        };
         ensure!(weight_read_bytes > 0 && weight_read_bytes.checked_mul(shape.experts)
             == layer_bytes.checked_add(replicated_reads),
             "FP8 layer read extent disagrees with expert payload and replicated globals");
@@ -647,11 +670,12 @@ impl<'a> Fp8Weights<'a> {
         let arenas = layouts.into_iter().enumerate().map(|(rank, layout)|
             crate::shared::memory::weight_arena::DeviceWeightArena::new(devices[rank], layout, ArenaTag::experts("experts/fp8-pair")))
             .collect::<Result<Vec<_>>>()?;
+        let projections = tensors.projections();
         for &layer in layers {
             for rank in 0..2 {
                 devices[rank].run(|| {
-                    let mut regions = Vec::with_capacity(6);
-                    for projection in Fp8Projection::ALL {
+                    let mut regions = Vec::with_capacity(projections.len() * 2);
+                    for &projection in projections {
                         let (weights, _) = tensors.slice_bytes_with(projection, 2, rank, slicing[rank])?;
                         for bytes in [weights * tensors.shape().experts,
                             tensors.scale_region_bytes_with(projection, 2, rank, slicing[rank])?] {
@@ -664,11 +688,11 @@ impl<'a> Fp8Weights<'a> {
                 })?;
             }
         }
-        let sizes = Fp8Projection::ALL.map(|p| tensors.projection_bytes(p));
-        let mut offsets = [0; 3];
+        let sizes: Vec<_> = projections.iter().map(|&p| tensors.projection_bytes(p)).collect();
+        let mut offsets = vec![0; projections.len()];
         let mut full_bytes = 0;
         let mut zero_bytes = 0;
-        for (slot, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+        for (slot, &projection) in projections.iter().enumerate() {
             offsets[slot] = full_bytes;
             full_bytes += sizes[slot].0 + sizes[slot].1;
             for rank in 0..2 {
@@ -731,10 +755,10 @@ impl<'a> Fp8Weights<'a> {
                 bank_wait_seconds += wait.elapsed().as_secs_f64();
                 paired_load::trace_overlap(&streams, "read_start", layer, first)?;
                 let read_started = std::time::Instant::now();
-                let mut jobs = Vec::with_capacity(count * 3);
+                let mut jobs = Vec::with_capacity(count * projections.len());
                 for (lane, host) in hosts[bank][..count].iter_mut().enumerate() {
                     let mut bytes = &mut host.bytes_mut()[..full_bytes];
-                    for (slot, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+                    for (slot, &projection) in projections.iter().enumerate() {
                         let (source, rest) = bytes.split_at_mut(sizes[slot].0 + sizes[slot].1);
                         let (weight, scale) = source.split_at_mut(sizes[slot].0);
                         jobs.push((first + lane, projection, weight, scale));
@@ -745,7 +769,7 @@ impl<'a> Fp8Weights<'a> {
                 storage_bytes_read += paired_load::read_jobs(jobs, READERS * 2,
                     |(expert, projection, weight, scale)| tensors.read_projection_once(layer, expert, projection,
                         weight, scale))?;
-                if tensors.format() == ExpertFormat::Nvfp4 {
+                if tensors.format() == ExpertFormat::Nvfp4 && tensors.is_gated() {
                     for (lane, host) in hosts[bank][..count].iter().enumerate() {
                         let bytes = host.bytes();
                         let gate = offsets[0] + sizes[0].0 + sizes[0].1 - 4;
@@ -759,7 +783,7 @@ impl<'a> Fp8Weights<'a> {
                 for rank in 0..2 {
                     for (lane, host) in hosts[bank][..count].iter().enumerate() {
                         let expert = first + lane;
-                        for (slot, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+                        for (slot, &projection) in projections.iter().enumerate() {
                             let windows = tensors.projection_slices(projection, 2, rank, slicing[rank])?;
                             let regions = &owners[rank].layers[index].regions;
                             upload(devices[rank], host.buffer, offsets[slot], regions[2 * slot].as_ref().unwrap().buffer,
@@ -1058,7 +1082,7 @@ mod tests {
                         super::super::weight_layout::assert_receipts(&inventory.receipts, &[layout])?;
                         for layer in &layers {
                             let tensors = tensors.for_layer_metadata(layer.layer)?;
-                            for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+                            for (index, &projection) in tensors.projections().iter().enumerate() {
                                 let (w, s) = tensors.slice_bytes_with(projection, world, rank, slicing)?;
                                 let mut actual = [Vec::new(), Vec::new()];
                                 for (slot, bytes) in actual.iter_mut().enumerate() {
@@ -1086,6 +1110,138 @@ mod tests {
                         drop(layers);
                     }
                 }
+            }
+        }
+        assert_eq!(native.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ungated_ergo_mxfp4_mount_and_push_produce_four_planes_and_canonical_pointers() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::memory::{device::Device, push_fp8::RankPlan, weight_arena::{ExpectedCoverage, LoadingArena}, push_initialize, receipts::Inventory};
+        use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
+        use cuteafd_loader::plan::testing::{ergo_config, t, write_snapshot};
+        use std::os::unix::fs::FileExt;
+        let native = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = native.load()?;
+        native.immediate_copies(&library)?;
+        native.strict_device_free(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir()?;
+        let mut cfg = ergo_config();
+        cfg["hidden_size"] = 128.into();
+        cfg["intermediate_size"] = 640.into();
+        cfg["moe_intermediate_size"] = 640.into();
+        cfg["first_dense_intermediate_size"] = 640.into();
+        cfg["shared_intermediate_size"] = 128.into();
+        cfg["num_experts"] = 4.into();
+        cfg["num_experts_per_tok"] = 2.into();
+        cfg["num_hidden_layers"] = 3.into();
+        cfg["num_dense_blocks"] = 1.into();
+        cfg["num_attention_heads"] = 4.into();
+        cfg["num_key_value_heads"] = 2.into();
+        cfg["vocab_size"] = 256.into();
+        let mut headers = Vec::new();
+        for layer in [1, 2] {
+            let b = format!("layers.{layer}.feed_forward");
+            headers.push(t(format!("{b}.up_proj"), "U8", &[4, 640, 64]));
+            headers.push(t(format!("{b}.up_proj_scale"), "U8", &[4, 640, 4]));
+            headers.push(t(format!("{b}.down_proj"), "U8", &[4, 128, 320]));
+            headers.push(t(format!("{b}.down_proj_scale"), "U8", &[4, 128, 20]));
+        }
+        write_snapshot(root.path(), &cfg, &headers, None);
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let tensors = catalog.fp8().unwrap().for_layer_metadata(1)?;
+        assert!(!tensors.is_gated());
+        for layer in [1, 2] {
+            for expert in 0..4 {
+                for &proj in tensors.projections() {
+                    for name in tensors.projection_source_names(layer, expert, proj) {
+                        let (source, _) = tensors.push_source(&name)?;
+                        let image: Vec<u8> = (0..source.bytes)
+                            .map(|i| {
+                                ((i.wrapping_mul(19)
+                                    + layer as u64 * 13
+                                    + expert as u64 * 7
+                                    + name.len() as u64)
+                                    & 0xff) as u8
+                            })
+                            .collect();
+                        std::fs::File::options()
+                            .write(true)
+                            .open(source.path)?
+                            .write_all_at(&image, source.offset)?;
+                    }
+                }
+            }
+        }
+        for world in [1, 2, 6] {
+            for rank in 0..world {
+                let slicing = tensors.exact_slicing(world);
+                let regions_spec = cuteafd_loader::serving_capacity::fp8_expert_regions(&tensors, &[1, 2], world, rank, slicing)?;
+                assert_eq!(regions_spec.len(), 8);
+                let arena = super::super::weight_layout::arena(device, "fp8", regions_spec)?;
+                let layout = arena.layout().clone();
+                let mounted = device.run(|| [1, 2].into_iter().map(|layer|
+                    Fp8Layer::load_into(&library, &tensors.for_layer(layer)?, layer, world, rank, slicing, &arena)).collect::<Result<Vec<_>>>())?;
+                for layer in &mounted {
+                    assert_eq!(layer.regions.len(), 4);
+                    let ptrs = layer.pointers();
+                    assert!(ptrs[0].is_null() && ptrs[1].is_null(), "gate pointers must be null for ungated Relu2");
+                    assert!(!ptrs[2].is_null() && !ptrs[3].is_null(), "up pointers missing");
+                    assert!(!ptrs[4].is_null() && !ptrs[5].is_null(), "down pointers missing");
+                }
+
+                let plan = RankPlan::from_tensors(&tensors, &[(1, slicing), (2, slicing)], world, rank, usize::MAX)?;
+                assert!(plan.layers.iter().all(|l| l.planes.len() == 4));
+                let checked = plan.checked(&catalog, root.path(), world, rank)?;
+                let mut loading = LoadingArena::new(device, plan.arena_layout(device.id)?,
+                    ExpectedCoverage::from_plan(&checked, rank as u32)?, cuteafd_core::memory_layout::ArenaTag::experts("experts/fixture"))?;
+                for entry in &checked.plan.entries {
+                    let source = std::fs::File::open(root.path().join(&checked.plan.files[entry.file as usize]))?;
+                    let pattern = &checked.plan.patterns[entry.pattern as usize];
+                    let mut bytes = vec![0; pattern.run as usize];
+                    for (offset, destination) in pattern.runs() {
+                        source.read_exact_at(&mut bytes, entry.src_base + offset)?;
+                        let destination = entry.dst_base + destination;
+                        library.copy_h2d(loading.destination(destination as usize, bytes.len())?, &bytes)?;
+                        loading.copied(destination, bytes.len() as u64)?;
+                    }
+                }
+                let initializers = plan.layers.iter().map(|l| match &l.initialize {
+                    push_initialize::Layer::Fp8 { widen, scalars, scalar_convention, inputs, expand } =>
+                        push_initialize::Layer::Fp8 {
+                            widen: widen.clone(), scalars: scalars.clone(),
+                            scalar_convention: *scalar_convention, inputs: inputs.clone(), expand: expand.clone(),
+                        },
+                    _ => unreachable!("native planner emits FP8 initializers"),
+                }).collect::<Vec<_>>();
+                let ready = Rc::new(push_initialize::initialize(loading.done()?, &initializers, None, 0)?);
+                let pushed = plan.layers.iter().enumerate().map(|(i, l)|
+                    Fp8Layer::from_push(ready.clone(), i, l, plan.layout.region(i)?.start)).collect::<Result<Vec<_>>>()?;
+                let mut inventory = Inventory::new(CoordinatorDevices::new(&[1])?, "fixture", Lifetime::TARGET,
+                    cuteafd_core::memory_layout::Category::Experts, "expert fixture");
+                for layer in &pushed {
+                    assert_eq!(layer.regions.len(), 4);
+                    layer.allocation_receipts(&mut inventory, &format!("layer.{}", layer.layer))?;
+                }
+                super::super::weight_layout::assert_receipts(&inventory.receipts, &[layout])?;
+                for (mount, push) in mounted.iter().zip(&pushed) {
+                    for (mount, push) in mount.regions.iter().zip(&push.regions) {
+                        assert_eq!(mount.is_some(), push.is_some());
+                        if let (Some(mount), Some(push)) = (mount, push) {
+                            let mut expected = vec![0; mount.buffer.bytes];
+                            let mut actual = vec![0; push.buffer.bytes];
+                            device.run(|| {
+                                library.copy_d2h_quiescent(&mut expected, mount.buffer)?;
+                                library.copy_d2h_quiescent(&mut actual, push.buffer)
+                            })?;
+                            assert_eq!(actual, expected, "ungated Ergo MXFP4 TP{world} rank {rank} mount vs push mismatch");
+                        }
+                    }
+                }
+                drop((mounted, pushed, arena));
             }
         }
         assert_eq!(native.device_free_mismatch(&library)?.0, 0);

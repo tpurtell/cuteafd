@@ -2218,8 +2218,8 @@ pub fn ergo_common_and_core_tensors() -> Vec<Tensor> {
         } else {
             out.push(t(format!("{b}.feed_forward.gate_kernel"), "BF16", &[h, e]));
             out.push(t(format!("{b}.feed_forward.router_bias"), "F32", &[e]));
-            out.push(t(format!("{b}.feed_forward.shared_up_proj"), "BF16", &[is, h]));
-            out.push(t(format!("{b}.feed_forward.shared_down_proj"), "BF16", &[h, is]));
+            out.push(t(format!("{b}.feed_forward.shared_up_proj"), "BF16", &[h, is]));
+            out.push(t(format!("{b}.feed_forward.shared_down_proj"), "BF16", &[is, h]));
             out.push(t(format!("{b}.feed_forward.shared_expert_output_norm.scale"), "F32", &[h]));
             out.push(t(format!("{b}.feed_forward.expert_output_norm.scale"), "F32", &[e, h]));
         }
@@ -2315,7 +2315,11 @@ fn write_ergo_mc_snapshot_uncached(dir: &Path) {
         for (name, shape) in &core_shapes {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             if bits == 16 {
-                core_tensors.push(t(name, "BF16", shape));
+                core_tensors.push(t(
+                    name,
+                    "BF16",
+                    &crate::families::ergo::core::checkpoint_shape(stem, [shape[0], shape[1]]),
+                ));
             } else {
                 core_tensors.extend(exl3_mul1(stem, shape[0], shape[1], bits));
                 core_projections.push((stem.to_owned(), bits, shape[1], shape[0]));

@@ -186,6 +186,31 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
 
 use cuteafd_core::tp_units::package_width_keys;
 
+/// Central pre-export Spark slicing/world contract for Ergo (`ergo:mxfp4` TP2..=8 K32,
+/// `ergo:exl3` TP1..=8 K128) used only when `spark-package-ranges.json` does not yet carry an
+/// exported Ergo entry. Shared with header-only exact slicing in `formats::fp8_experts`.
+pub(crate) fn pre_export_ergo_policy(mxfp4: bool) -> (cuteafd_core::tp_units::NativeLayout, Vec<usize>, usize) {
+    let unit = if mxfp4 { 32 } else { 128 };
+    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { (1..=8).collect() };
+    let policy = cuteafd_core::tp_units::NativeLayout {
+        unit_columns: unit,
+        legacy_unit_columns: unit,
+        coverage_unit_columns: unit,
+        storage_alignment: unit,
+        exact_worlds: exact_worlds.clone(),
+    };
+    (policy, exact_worlds, 4096)
+}
+
+/// Whether `package` (`family:format`) is backed by an exported entry in
+/// `scripts/build/spark-package-ranges.json` rather than a pre-export layout policy.
+pub fn has_exported_spark_package(package: &str) -> bool {
+    let key = package.split_whitespace().next().unwrap_or(package);
+    let Some((family, format)) = key.split_once(':') else { return false; };
+    let normalized = if format.starts_with("exl3-") { "exl3" } else if format == "nvfp4a4" { "nvfp4" } else { format };
+    !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
+}
+
 /// Registered recipes only: optional installation checks cannot widen this set.
 /// Step-5 TP6 geometry is registered for qualification; its hardware gate is pending.
 /// Package availability is separate from the CPU-qualified transport range.
@@ -235,17 +260,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         let packaged_intermediate = coverage["intermediate"].as_u64().unwrap_or(0) as usize;
         (policy, worlds, packaged_intermediate)
     } else if family == "ergo" {
-        let unit = if mxfp4 { 32 } else { 128 };
-        let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { (1..=8).collect() };
-        let worlds = exact_worlds.clone();
-        let policy = cuteafd_core::tp_units::NativeLayout {
-            unit_columns: unit,
-            legacy_unit_columns: unit,
-            coverage_unit_columns: unit,
-            storage_alignment: unit,
-            exact_worlds,
-        };
-        (policy, worlds, 4096)
+        pre_export_ergo_policy(mxfp4)
     } else {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     };
@@ -340,6 +355,32 @@ mod tests {
             assert!(matches!(spark_recipe(wrong, 2048, 8), Err(SparkRecipeRefusal::UnknownPackage(_))));
         }
         assert!(spark_recipe(package, 2048, 9).is_err());
+    }
+
+    #[test]
+    fn ergo_pre_export_policy_stays_explicit_and_shared_without_claiming_exported_registry() {
+        use crate::formats::fp8_experts::Slicing;
+        assert!(!has_exported_spark_package("ergo:mxfp4"));
+        assert!(!has_exported_spark_package("ergo:exl3-k45-mul1"));
+        assert!(has_exported_spark_package("muse:exl3-k45"));
+
+        let (mxfp4_policy, mxfp4_worlds, intermediate) = pre_export_ergo_policy(true);
+        assert_eq!(intermediate, 4096);
+        assert_eq!(mxfp4_worlds, vec![2, 3, 4, 5, 6, 7, 8]);
+        assert!(spark_recipe("ergo:mxfp4", 4096, 1).is_err());
+        for world in mxfp4_worlds {
+            assert!(mxfp4_policy.exact_storage(world));
+            let recipe = spark_recipe("ergo:mxfp4", 4096, world).unwrap();
+            assert_eq!(recipe.slicing, Slicing::Blocks(32));
+        }
+
+        let (exl3_policy, exl3_worlds, _) = pre_export_ergo_policy(false);
+        assert_eq!(exl3_worlds, (1..=8).collect::<Vec<_>>());
+        for world in exl3_worlds {
+            assert!(exl3_policy.exact_storage(world));
+            let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
+            assert_eq!(recipe.slicing, Slicing::Blocks(128));
+        }
     }
 
     #[test]

@@ -208,16 +208,21 @@ pub fn combine_tables_bytes(capacity: usize) -> usize {
 pub enum LocalPackage {
     Installed(u64),
     Missing(String),
-    Unknown,
+    /// Offline planning without `PROGRAMS.json`: carries a conservative
+    /// workspace upper bound so onboarded layers never charge zero workspace.
+    Unknown(u64),
 }
 
 impl LocalPackage {
     pub fn workspace(&self) -> u64 {
-        if let Self::Installed(bytes) = self {
-            *bytes
-        } else {
-            0
+        match self {
+            Self::Installed(bytes) | Self::Unknown(bytes) => *bytes,
+            Self::Missing(_) => 0,
         }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown(_))
     }
 
     fn refusal(package: &str) -> String {
@@ -234,6 +239,40 @@ impl LocalPackage {
             );
         }
         Ok(())
+    }
+}
+
+/// Conservative upper-bound workspace estimate for offline planning when
+/// `PROGRAMS.json` is absent. Keeps onboarded RTX placements sound until
+/// installed package manifests measure exact allocations.
+pub fn conservative_local_workspace(
+    catalog: &crate::OfficialV41Catalog,
+    gpus: usize,
+    rows: u64,
+) -> Result<u64> {
+    ensure!(
+        [1, 2].contains(&gpus) && (1..=4096).contains(&rows),
+        "invalid Ergo local package geometry"
+    );
+    let shape = catalog.routed_experts();
+    let hidden = u64::try_from(shape.hidden)?;
+    let width = u64::try_from(shape.intermediate / gpus)?;
+    let topk = u64::try_from(shape.topk)?;
+    let compiled = cuteafd_core::EXL3_CAPACITIES
+        .into_iter()
+        .map(u64::from)
+        .find(|&c| c >= rows)
+        .context("Ergo onboarded rows beyond EXL3 capacities")?;
+    let common_tables = 3 * rows * 4 + combine_tables_bytes(usize::try_from(rows)?) as u64;
+    if catalog.exl3().is_some() {
+        let rotation = compiled * topk * hidden * 2;
+        let fc1_act = compiled * topk * width * 4;
+        let wire_and_scratch = compiled * (hidden * 2 + 16384);
+        let partial_output = compiled * hidden * 4;
+        Ok(rotation + fc1_act + wire_and_scratch + partial_output + common_tables)
+    } else {
+        let mxfp4_scratch = compiled * topk * (hidden * 2 + width * 2) + 32 * 1024 * 1024;
+        Ok(mxfp4_scratch + common_tables)
     }
 }
 
@@ -337,7 +376,9 @@ pub fn local_workspace(
     unit_rows: u64,
 ) -> Result<LocalPackage> {
     let Some(manifest) = manifest else {
-        return Ok(LocalPackage::Unknown);
+        return Ok(LocalPackage::Unknown(conservative_local_workspace(
+            catalog, gpus, unit_rows,
+        )?));
     };
     match local_package(catalog, manifest, gpus, unit_rows) {
         Ok((_, workspace)) => Ok(LocalPackage::Installed(workspace)),

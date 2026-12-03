@@ -49,7 +49,7 @@ impl RegionLayout {
         slicing: Slicing,
     ) -> Result<Self> {
         let mut sizes = Vec::new();
-        for projection in Fp8Projection::ALL {
+        for &projection in tensors.projections() {
             let (weight, _) = tensors.slice_bytes_with(projection, tp, rank, slicing)?;
             sizes.push(
                 weight
@@ -353,6 +353,31 @@ mod tests {
                 offset += bytes;
             }
             assert_eq!(addresses.len(), if nvfp4 { 8 } else { 4 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ungated_ergo_mxfp4_views_produce_four_regions_matching_storage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let tensors = catalog.fp8().unwrap().for_layer_metadata(1)?;
+        assert!(!tensors.is_gated());
+        assert_eq!(tensors.projections(), &[Fp8Projection::Up, Fp8Projection::Down]);
+        for world in [2, 4, 6] {
+            for rank in 0..world {
+                let slicing = tensors.exact_slicing(world);
+                let layout = RegionLayout::fp8(&tensors, world, rank, slicing)?;
+                assert_eq!(layout.regions.len(), 4);
+                let expected = cuteafd_loader::serving_capacity::fp8_expert_regions(
+                    &tensors, &[1], world, rank, slicing,
+                )?;
+                assert_eq!(expected.len(), 4);
+                for (view, (_, bytes)) in layout.regions.iter().zip(&expected) {
+                    assert_eq!(view.1, *bytes);
+                }
+            }
         }
         Ok(())
     }

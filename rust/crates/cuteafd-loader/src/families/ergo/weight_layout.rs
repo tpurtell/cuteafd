@@ -242,19 +242,36 @@ pub fn native_mount_load<'a>(
     let mut mount = MountLoad::default();
     for layout in layouts {
         let [n, k] = layout.shape;
-        let source_k = k
-            .checked_mul(if layout.split == CoreSplit::Input {
-                layout.ranks
-            } else {
-                1
-            })
-            .context("Ergo native source width overflow")?;
-        let batch = ReadBatch::new(
-            n,
-            source_k.checked_mul(2).context("Ergo native row overflow")?,
-            k.checked_mul(2).context("Ergo native packed row overflow")?,
-            STEP_BYTES,
-        )?;
+        let input_major = super::core::source_input_major(&layout.stem);
+        let batch = if input_major {
+            let source_n = n
+                .checked_mul(if layout.split == CoreSplit::Output {
+                    layout.ranks
+                } else {
+                    1
+                })
+                .context("Ergo input-major native source width overflow")?;
+            ReadBatch::new(
+                k,
+                source_n.checked_mul(2).context("Ergo native row overflow")?,
+                n.checked_mul(2).context("Ergo native packed row overflow")?,
+                STEP_BYTES,
+            )?
+        } else {
+            let source_k = k
+                .checked_mul(if layout.split == CoreSplit::Input {
+                    layout.ranks
+                } else {
+                    1
+                })
+                .context("Ergo native source width overflow")?;
+            ReadBatch::new(
+                n,
+                source_k.checked_mul(2).context("Ergo native row overflow")?,
+                k.checked_mul(2).context("Ergo native packed row overflow")?,
+                STEP_BYTES,
+            )?
+        };
         let mut load = MountLoad::read(batch);
         if layout.fp8 {
             load.pinned_tables = cuteafd_ffi::programs::fp8_load_table_bytes(batch.rows, 1)? as u64;
@@ -262,6 +279,60 @@ pub fn native_mount_load<'a>(
         mount.merge(load);
     }
     Ok(mount)
+}
+
+/// Shard and orient a 2-byte-per-element (`BF16`) source matrix into canonical
+/// output-major `[n_local, k_local]` row-major order. When `source_input_major`
+/// is true (`[K_full, N_full]` on disk), slicing selects `[rank]` along the
+/// output axis (`split == Output`) or input axis (`split == Input`) and
+/// transposes into `[n_local, k_local]`.
+pub fn shard_and_transpose_bf16(
+    src: &[u8],
+    file_rows: usize,
+    file_cols: usize,
+    source_input_major: bool,
+    split: CoreSplit,
+    rank: usize,
+    ranks: usize,
+) -> Result<Vec<u8>> {
+    ensure!(matches!(ranks, 1 | 2) && rank < ranks, "invalid Ergo shard rank {rank} of {ranks}");
+    let expected = file_rows
+        .checked_mul(file_cols)
+        .and_then(|n| n.checked_mul(2))
+        .context("BF16 source matrix extent overflow")?;
+    ensure!(src.len() == expected, "BF16 source matrix length {} != expected {expected}", src.len());
+    let (n_full, k_full) = if source_input_major {
+        (file_cols, file_rows)
+    } else {
+        (file_rows, file_cols)
+    };
+    let (n_local, n_off, k_local, k_off) = match split {
+        CoreSplit::Whole => (n_full, 0, k_full, 0),
+        CoreSplit::Output => {
+            ensure!(n_full % ranks == 0, "output dim {n_full} does not divide TP{ranks}");
+            let w = n_full / ranks;
+            (w, rank * w, k_full, 0)
+        }
+        CoreSplit::Input => {
+            ensure!(k_full % ranks == 0, "input dim {k_full} does not divide TP{ranks}");
+            let w = k_full / ranks;
+            (n_full, 0, w, rank * w)
+        }
+    };
+    let mut dst = vec![0u8; n_local * k_local * 2];
+    for row in 0..n_local {
+        for col in 0..k_local {
+            let (fr, fc) = if source_input_major {
+                (k_off + col, n_off + row)
+            } else {
+                (n_off + row, k_off + col)
+            };
+            let s = (fr * file_cols + fc) * 2;
+            let d = (row * k_local + col) * 2;
+            dst[d..d + 2].copy_from_slice(&src[s..s + 2]);
+        }
+    }
+    Ok(dst)
 }
 
 /// Global weights: F32 tok_embeddings (`8.000 GiB`), F32 final norm, and the BF16/FP8/EXL3 head.
@@ -350,6 +421,7 @@ pub fn projection_key(layout: &CoreWeightLayout) -> ProjectionKey {
 pub struct NativeRequest {
     pub layout: NativeLayout,
     pub output: ProjectionOutput,
+    pub source_input_major: bool,
 }
 
 impl NativeRequest {
@@ -359,7 +431,12 @@ impl NativeRequest {
         } else {
             ProjectionOutput::Bf16
         };
-        Self { layout, output }
+        let source_input_major = super::core::source_input_major(&layout.stem);
+        Self {
+            layout,
+            output,
+            source_input_major,
+        }
     }
 }
 
@@ -516,4 +593,87 @@ pub fn projections_with_manifest(
         rank.scratch = merged;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn input_major_shared_weights_shard_and_transpose_exact_on_nonsquare_shapes() -> Result<()> {
+        // Non-square geometry: H = 128, I_s = 256 -> shared_up [128, 256], shared_down [256, 128].
+        let h = 128usize;
+        let is = 256usize;
+        let encode = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * cols * 2);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = ((r * 257 + c * 17 + 1) & 0xffff) as u16;
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        };
+        let check_tp = |src: &[u8], file_rows: usize, file_cols: usize, split: CoreSplit, ranks: usize| -> Result<()> {
+            for rank in 0..ranks {
+                let got = shard_and_transpose_bf16(src, file_rows, file_cols, true, split, rank, ranks)?;
+                let (n_local, n_off, k_local, k_off) = match split {
+                    CoreSplit::Whole => (file_cols, 0, file_rows, 0),
+                    CoreSplit::Output => (file_cols / ranks, rank * (file_cols / ranks), file_rows, 0),
+                    CoreSplit::Input => (file_cols, 0, file_rows / ranks, rank * (file_rows / ranks)),
+                };
+                assert_eq!(got.len(), n_local * k_local * 2);
+                for n in 0..n_local {
+                    for k in 0..k_local {
+                        let s_idx = ((k_off + k) * file_cols + (n_off + n)) * 2;
+                        let g_idx = (n * k_local + k) * 2;
+                        assert_eq!(got[g_idx..g_idx + 2], src[s_idx..s_idx + 2], "rank={rank} ({n},{k})");
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let up_src = encode(h, is);
+        check_tp(&up_src, h, is, CoreSplit::Output, 1)?;
+        check_tp(&up_src, h, is, CoreSplit::Output, 2)?;
+
+        let down_src = encode(is, h);
+        check_tp(&down_src, is, h, CoreSplit::Input, 1)?;
+        check_tp(&down_src, is, h, CoreSplit::Input, 2)?;
+
+        let gate_src = encode(h, 16);
+        check_tp(&gate_src, h, 16, CoreSplit::Whole, 1)?;
+
+        // native_mount_load reads columns on input-major Output split and rows on Input split.
+        let mut up_layout = NativeLayout {
+            stem: "layers.1.feed_forward.shared_up_proj".into(),
+            shape: [is / 2, h],
+            fp8: false,
+            rank: 0,
+            ranks: 2,
+            split: CoreSplit::Output,
+        };
+        let up_mount = native_mount_load([&up_layout])?;
+        assert_eq!(
+            up_mount,
+            crate::shared::dense_read::MountLoad::read(
+                crate::shared::dense_read::ReadBatch::new(h, is * 2, is, crate::shared::dense_read::STEP_BYTES)?
+            )
+        );
+
+        up_layout.stem = "layers.1.feed_forward.shared_down_proj".into();
+        up_layout.shape = [h, is / 2];
+        up_layout.split = CoreSplit::Input;
+        let down_mount = native_mount_load([&up_layout])?;
+        assert_eq!(
+            down_mount,
+            crate::shared::dense_read::MountLoad::read(
+                crate::shared::dense_read::ReadBatch::new(is / 2, h * 2, h * 2, crate::shared::dense_read::STEP_BYTES)?
+            )
+        );
+        let _ = BTreeSet::<String>::new();
+        Ok(())
+    }
 }

@@ -6,7 +6,16 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::{OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 
-const JOBS_PER_EXPERT: usize = 9;
+const GATED_JOBS_PER_EXPERT: usize = 9;
+const UNGATED_JOBS_PER_EXPERT: usize = 6;
+
+fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
+    if plan.buffers.iter().any(|buffer| buffer.name == "gate_suh") {
+        GATED_JOBS_PER_EXPERT
+    } else {
+        UNGATED_JOBS_PER_EXPERT
+    }
+}
 const BANKS: usize = 2;
 pub(crate) mod execution;
 pub(crate) mod partial;
@@ -143,13 +152,14 @@ pub(crate) fn planned_residency(catalog: &OfficialV41Catalog, layer: ExpertLayer
 }
 
 fn budget(catalog: &OfficialV41Catalog, plan: &V41Exl3Residency) -> Result<ExpertLoadBudget> {
+    let per_expert = jobs_per_expert(plan);
     ensure!(
-        plan.loads.len() == plan.experts * JOBS_PER_EXPERT,
+        plan.loads.len() == plan.experts * per_expert,
         "EXL3 staging inventory mismatch"
     );
     let staging = plan
         .loads
-        .chunks(JOBS_PER_EXPERT)
+        .chunks(per_expert)
         .map(|jobs| jobs.iter().map(|j| j.bytes).sum::<usize>())
         .max()
         .unwrap_or(0);
@@ -272,7 +282,7 @@ impl<'a> Exl3Weights<'a> {
                 ensure!(budget.peak_device_bytes()? <= remaining[rank], "paired EXL3 admission exceeded");
                 remaining[rank] -= budget.resident_bytes;
                 pinned += budget.pinned_host_bytes;
-                for jobs in plan.loads.chunks(JOBS_PER_EXPERT) {
+                for jobs in plan.loads.chunks(jobs_per_expert(&plan)) {
                     let bytes = jobs.iter().try_fold(0usize, |total, job|
                         Ok::<_, anyhow::Error>(total + usize::try_from(catalog.tensor(&job.tensor)?.metadata.byte_length)?))?;
                     full_bytes = full_bytes.max(bytes);
@@ -361,12 +371,14 @@ impl<'a> Exl3Weights<'a> {
                 fences.reuse(bank)?;
                 bank_wait_seconds += wait_started.elapsed().as_secs_f64();
                 let count = EXPERT_READ_LANES.min(experts - first);
+                let per_expert = jobs_per_expert(&weights[0][index].layout);
                 let plans = (first..first + count).map(|expert| {
                     let mut offset = 0;
-                    (expert * JOBS_PER_EXPERT..(expert + 1) * JOBS_PER_EXPERT).map(|job| {
+                    (expert * per_expert..(expert + 1) * per_expert).map(|job| {
                         let name = &weights[0][index].layout.loads[job].tensor;
                         ensure!(*name == weights[1][index].layout.loads[job].tensor
-                            && weights[0][index].layout.codebook == weights[1][index].layout.codebook,
+                            && weights[0][index].layout.codebook == weights[1][index].layout.codebook
+                            && weights[0][index].layout.loads.len() == weights[1][index].layout.loads.len(),
                             "paired EXL3 projection mismatch");
                         let projection = Projection::new(catalog, name.clone(),
                             weights[0][index].layout.codebook, offset,
@@ -384,7 +396,7 @@ impl<'a> Exl3Weights<'a> {
                     for (lane, jobs) in plans.iter().enumerate() {
                         for (slot, projection) in jobs.iter().enumerate() {
                             let weight = &weights[rank][index];
-                            let job = &weight.layout.loads[(first + lane) * JOBS_PER_EXPERT + slot];
+                            let job = &weight.layout.loads[(first + lane) * per_expert + slot];
                             ensure!(job.bytes == projection.slices[rank].bytes(), "paired EXL3 slice size mismatch");
                             for &(buffer, offset) in &job.destinations {
                                 let mut destination = weight.buffers[buffer].buffer;
@@ -500,6 +512,7 @@ impl<'a> Exl3Weights<'a> {
         }
         let load_started = std::time::Instant::now();
         let mut storage_bytes_read = 0;
+        let per_expert = jobs_per_expert(&layout);
         for (group, first) in (0..layout.experts).step_by(EXPERT_READ_LANES).enumerate() {
             let bank = group % BANKS;
             let count = (layout.experts - first).min(EXPERT_READ_LANES);
@@ -520,7 +533,7 @@ impl<'a> Exl3Weights<'a> {
                     readers.push(scope.spawn(move || OfficialV41Catalog::count_storage_reads(|| {
                         let mut offset = 0;
                         for job in
-                            (first + lane) * JOBS_PER_EXPERT..(first + lane + 1) * JOBS_PER_EXPERT
+                            (first + lane) * per_expert..(first + lane + 1) * per_expert
                         {
                             let size = plan.loads[job].bytes;
                             plan.read_into(
@@ -544,7 +557,7 @@ impl<'a> Exl3Weights<'a> {
             for (lane, host) in hosts[bank].iter().take(count).enumerate() {
                 let mut source_offset = 0;
                 for job in &layout.loads
-                    [(first + lane) * JOBS_PER_EXPERT..(first + lane + 1) * JOBS_PER_EXPERT]
+                    [(first + lane) * per_expert..(first + lane + 1) * per_expert]
                 {
                     for &(buffer, offset) in &job.destinations {
                         ensure!(
@@ -678,7 +691,8 @@ mod tests {
             let plan = planned_residency(&catalog,
                 ExpertLayer::BackboneExl3Tp { layer: 0, rank, world: 2 })?;
             let actual = budget(&catalog, &plan)?;
-            let staging = plan.loads.chunks(JOBS_PER_EXPERT)
+            let per_expert = jobs_per_expert(&plan);
+            let staging = plan.loads.chunks(per_expert)
                 .map(|jobs| jobs.iter().map(|job| job.bytes).sum::<usize>()).max().unwrap_or(0);
             let init = plan.buffers.iter().map(|buffer| buffer.initial_words.len() * 4).max().unwrap_or(0);
             assert_eq!(actual.resident_bytes, arena_layout(&plan)?.1);
@@ -688,6 +702,21 @@ mod tests {
             assert_eq!(actual.read_scratch_bytes,
                 previous.max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES * EXPERT_READ_LANES * BANKS));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ungated_ergo_exl3_residency_plans_six_loads_per_expert() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_ergo_mc_snapshot(root.path());
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let layer = ExpertLayer::BackboneExl3Tp { layer: 1, rank: 0, world: 6 };
+        let residency = planned_residency(&catalog, layer)?;
+        assert_eq!(jobs_per_expert(&residency), 6);
+        assert_eq!(residency.loads.len(), residency.experts * 6);
+        assert!(residency.buffers.iter().all(|b| b.name != "gate_suh"));
+        let b = Exl3Weights::plan(&catalog, layer)?;
+        assert_eq!(b.resident_bytes, arena_layout(&residency)?.1);
         Ok(())
     }
 
@@ -767,9 +796,10 @@ mod tests {
         let mut staging = vec![0; owned.layout.staging_bytes()];
         let mut scratch = vec![0; owned.layout.scratch_bytes(&catalog)? * 64];
         let mut checked = 0;
+        let per_expert = jobs_per_expert(&owned.layout);
         // Sample first/middle/last experts, all projections, all duplicated destinations.
         for expert in [0, owned.layout.experts / 2, owned.layout.experts - 1] {
-            for index in expert * JOBS_PER_EXPERT..(expert + 1) * JOBS_PER_EXPERT {
+            for index in expert * per_expert..(expert + 1) * per_expert {
                 let size = owned
                     .layout
                     .read_into(&catalog, index, &mut staging, &mut scratch)?;

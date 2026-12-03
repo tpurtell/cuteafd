@@ -678,13 +678,7 @@ impl Fp8ExpertTensors {
             return policy.exact_storage(tp).then_some(policy);
         }
         if family == "ergo" && self.format == ExpertFormat::Mxfp4 {
-            let policy = cuteafd_core::tp_units::NativeLayout {
-                unit_columns: 32,
-                legacy_unit_columns: 32,
-                coverage_unit_columns: 32,
-                storage_alignment: 32,
-                exact_worlds: vec![2, 3, 4, 5, 6, 7, 8],
-            };
+            let (policy, _, _) = crate::plan::experts::pre_export_ergo_policy(true);
             return policy.exact_storage(tp).then_some(policy);
         }
         None

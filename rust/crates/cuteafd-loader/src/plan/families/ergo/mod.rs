@@ -136,12 +136,12 @@ impl Model {
                 );
                 add(
                     format!("{b}.feed_forward.shared_up_proj"),
-                    vec![cfg.shared_intermediate, h],
+                    vec![h, cfg.shared_intermediate],
                     DType::Bf16,
                 );
                 add(
                     format!("{b}.feed_forward.shared_down_proj"),
-                    vec![h, cfg.shared_intermediate],
+                    vec![cfg.shared_intermediate, h],
                     DType::Bf16,
                 );
                 add(
@@ -520,10 +520,12 @@ impl FamilyModel for Model {
             let expected = if stem == HEAD {
                 vec![self.cfg.vocab_size, self.cfg.hidden]
             } else {
-                projection.shape.to_vec()
+                crate::families::ergo::core::checkpoint_shape(stem, projection.shape)
             };
+            let valid_shape = operand.logical == expected
+                || (stem == HEAD && operand.logical == projection.shape);
             return super::require(
-                operand.logical == expected
+                valid_shape
                     && (operand.is_plain(&[format::Encoding::Bf16])
                         || operand.is_fp8_block(128, &[format::ScaleEncoding::F32]))
                     && operand.input_scale.is_none()
@@ -531,8 +533,7 @@ impl FamilyModel for Model {
                     && operand.companions.is_empty(),
                 || {
                     format!(
-                        "{stem}: expected selected native BF16 or E4M3/F32 block128 {:?}, found {}",
-                        projection.shape,
+                        "{stem}: expected selected native BF16 or E4M3/F32 block128 {expected:?}, found {}",
                         super::describe(operand)
                     )
                 },

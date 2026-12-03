@@ -15,6 +15,32 @@ use std::collections::BTreeMap;
 pub const PREFIX: &str = "layers.";
 pub const HEAD: &str = "output";
 
+/// Official native Ergo checkpoints (`Amazon-FMR/Ergo` and `CORE_VIEW=original` /
+/// `fp8-compact`) store `gate_kernel`, `shared_up_proj`, and `shared_down_proj`
+/// in input-major `[in, out]` order rather than canonical `[out, in]`.
+pub fn source_input_major(stem: &str) -> bool {
+    let stem = stem.strip_suffix(".weight").unwrap_or(stem);
+    stem.strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(_, leaf)| {
+            matches!(
+                leaf,
+                "feed_forward.gate_kernel"
+                    | "feed_forward.shared_up_proj"
+                    | "feed_forward.shared_down_proj"
+            )
+        })
+}
+
+/// Expected checkpoint matrix shape for a native tensor from canonical `[out, in]`.
+pub fn checkpoint_shape(name: &str, canonical_out_in: [usize; 2]) -> Vec<usize> {
+    if source_input_major(name) {
+        vec![canonical_out_in[1], canonical_out_in[0]]
+    } else {
+        vec![canonical_out_in[0], canonical_out_in[1]]
+    }
+}
+
 /// TP2 ownership split of every eligible Ergo dense matrix.
 pub fn split(cfg: &ErgoConfig, stem: &str) -> Option<CoreSplit> {
     if stem == HEAD {
@@ -73,6 +99,9 @@ pub fn expected(cfg: &ErgoConfig) -> BTreeMap<String, Vec<usize>> {
 pub struct CoreInventory {
     pub projections: BTreeMap<String, CoreProjection>,
     pub native: BTreeMap<String, NativeProjection>,
+    /// Native projection stems whose checkpoint safetensors matrix is stored in
+    /// input-major `[in, out]` order and must be transposed when mounted/sharded.
+    pub input_major: std::collections::BTreeSet<String>,
 }
 
 pub fn fp8_role(cfg: &ErgoConfig, name: &str) -> crate::formats::native_attention::Fp8Role {
@@ -139,22 +168,31 @@ impl CoreInventory {
                     .find(|meta| meta.name == name)
                     .context("Ergo selected native head header is missing")?
             };
+            let padded_vocab = fp8_role(cfg, &name)
+                .stored_shape([cfg.vocab_size, cfg.hidden])?[0];
+            let valid_bf16 = header.dtype == cuteafd_core::DType::Bf16
+                && header.shape == [cfg.vocab_size, cfg.hidden];
+            let valid_fp8 = header.dtype == cuteafd_core::DType::F8E4M3
+                && (header.shape == [cfg.vocab_size, cfg.hidden]
+                    || header.shape == [padded_vocab, cfg.hidden]);
             ensure!(
-                header.dtype == cuteafd_core::DType::Bf16
-                    && header.shape == [cfg.vocab_size, cfg.hidden],
-                "Ergo {HEAD}: selected native target head must be BF16 [{}, {}]",
+                valid_bf16 || valid_fp8,
+                "Ergo {HEAD}: selected native target head must be BF16 [{0}, {1}] or E4M3 [{0}, {1}] / [{padded_vocab}, {1}], found {2:?} {3:?}",
                 cfg.vocab_size,
-                cfg.hidden
+                cfg.hidden,
+                header.dtype,
+                header.shape
             );
         }
         let mut inventory = Self {
             projections,
             native: BTreeMap::new(),
+            input_major: std::collections::BTreeSet::new(),
         };
         for (name, shape) in expected(cfg) {
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
             let converted = checkpoint.converts_to_fp8(&name);
-            if (stem == HEAD && !converted) || !checkpoint.contains_tensor(&name) {
+            if !checkpoint.contains_tensor(&name) {
                 continue;
             }
             let selected = checkpoint.projection(stem)?;
@@ -165,9 +203,22 @@ impl CoreInventory {
             else {
                 continue;
             };
+            if stem == HEAD && !converted && *dtype != cuteafd_core::DType::F8E4M3 {
+                continue;
+            }
+            let input_major = source_input_major(stem);
+            let padded_head = if stem == HEAD {
+                Some(fp8_role(cfg, &name).stored_shape([shape[0], shape[1]])?.to_vec())
+            } else {
+                None
+            };
+            let expected_source = checkpoint_shape(stem, [shape[0], shape[1]]);
+            let valid_shape = *actual == expected_source
+                || (*dtype == cuteafd_core::DType::F8E4M3
+                    && padded_head.as_ref().is_some_and(|padded| actual == padded));
             ensure!(
-                *actual == shape,
-                "{stem}: native Ergo projection shape {actual:?}, expected {shape:?}"
+                valid_shape,
+                "{stem}: native Ergo projection shape {actual:?}, expected {expected_source:?}"
             );
             ensure!(
                 matches!(dtype, cuteafd_core::DType::Bf16 | cuteafd_core::DType::F8E4M3),
@@ -183,11 +234,14 @@ impl CoreInventory {
                 }
                 crate::formats::native_attention::fp8_scale(&selected, stem)?;
             }
-            let stored = if converted {
+            let stored = if converted || (*dtype == cuteafd_core::DType::F8E4M3 && stem == HEAD) {
                 fp8_role(cfg, &name).stored_shape([shape[0], shape[1]])?
             } else {
                 [shape[0], shape[1]]
             };
+            if input_major {
+                inventory.input_major.insert(stem.into());
+            }
             inventory.native.insert(
                 stem.into(),
                 NativeProjection {
@@ -228,6 +282,10 @@ impl CoreInventory {
         self.projections.get(name.strip_suffix(".weight").unwrap_or(name))
     }
 
+    pub fn is_source_input_major(&self, stem: &str) -> bool {
+        self.input_major.contains(stem)
+    }
+
     pub fn head_outputs(&self, cfg: &ErgoConfig) -> usize {
         self.get_weight(HEAD)
             .map(|head| head.stored_outputs)
@@ -264,7 +322,9 @@ mod tests {
         let shapes = expected(&cfg);
         let native_tensors: Vec<_> = shapes
             .iter()
-            .map(|(name, shape)| testing::t(name, "BF16", shape))
+            .map(|(name, shape)| {
+                testing::t(name, "BF16", &checkpoint_shape(name, [shape[0], shape[1]]))
+            })
             .collect();
 
         // Native BF16 original
@@ -274,6 +334,75 @@ mod tests {
         assert!(!orig.complete(&cfg));
         assert!(orig.native.contains_key("layers.1.feed_forward.shared_up_proj"));
         assert!(orig.native.contains_key("layers.1.feed_forward.shared_down_proj"));
+        assert!(orig.is_source_input_major("layers.1.feed_forward.shared_up_proj"));
+        assert!(orig.is_source_input_major("layers.1.feed_forward.shared_down_proj"));
+        assert!(!orig.is_source_input_major("layers.1.attention.wqkv"));
+
+        // Non-square shared FFN orientation: native BF16 & fp8-compact take [in, out]
+        // while K6/K8 EXL3 trellis take canonical [out, in].
+        let mut nonsq_cfg_val = config.clone();
+        nonsq_cfg_val["num_hidden_layers"] = 2.into();
+        nonsq_cfg_val["layer_types"] = serde_json::json!(["sliding_attention", "sliding_attention"]);
+        nonsq_cfg_val["mlp_layer_types"] = serde_json::json!(["dense", "sparse"]);
+        nonsq_cfg_val["hidden_size"] = 128.into();
+        nonsq_cfg_val["num_attention_heads"] = 2.into();
+        nonsq_cfg_val["num_key_value_heads"] = 2.into();
+        nonsq_cfg_val["first_dense_intermediate_size"] = 256.into();
+        nonsq_cfg_val["moe_intermediate_size"] = 128.into();
+        nonsq_cfg_val["intermediate_size"] = 128.into();
+        nonsq_cfg_val["shared_intermediate_size"] = 256.into();
+        nonsq_cfg_val["vocab_size"] = 256.into();
+        let nonsq_cfg = ErgoConfig::from_hf(&nonsq_cfg_val)?;
+        let nonsq_shapes = expected(&nonsq_cfg);
+        let nonsq_native: Vec<_> = nonsq_shapes
+            .iter()
+            .map(|(name, shape)| {
+                testing::t(name, "BF16", &checkpoint_shape(name, [shape[0], shape[1]]))
+            })
+            .collect();
+        let nonsq_selected: BTreeMap<String, Vec<usize>> = nonsq_shapes
+            .iter()
+            .map(|(name, shape)| (name.clone(), checkpoint_shape(name, [shape[0], shape[1]])))
+            .collect();
+        let nonsq_dir = tempfile::tempdir()?;
+        testing::write_mc_snapshot(nonsq_dir.path(), &nonsq_cfg_val, &nonsq_native, &nonsq_selected);
+        let nonsq_fp8 = Checkpoint::open_view(&CheckpointView::select(nonsq_dir.path(), CoreView::Fp8Compact)?)?;
+        let nonsq_inv = CoreInventory::from_checkpoint(&nonsq_cfg, &nonsq_fp8)?;
+        assert_eq!(
+            nonsq_inv.native["layers.1.feed_forward.shared_up_proj"].shape,
+            [256, 128]
+        );
+        assert_eq!(
+            nonsq_inv.native["layers.1.feed_forward.shared_down_proj"].shape,
+            [128, 256]
+        );
+        assert!(nonsq_inv.is_source_input_major("layers.1.feed_forward.shared_up_proj"));
+        assert!(nonsq_inv.is_source_input_major("layers.1.feed_forward.shared_down_proj"));
+
+        // Native F8E4M3 target head (unconverted) must validate block-128 F32 scale and enter CoreInventory::native.
+        let e4m3_head_tensors: Vec<_> = nonsq_shapes
+            .iter()
+            .flat_map(|(name, shape)| {
+                if name == "output.weight" {
+                    vec![
+                        testing::t(name, "F8_E4M3", shape),
+                        testing::t("output.weight_scale_inv", "F32", &[shape[0] / 128, shape[1] / 128]),
+                    ]
+                } else {
+                    vec![testing::t(
+                        name,
+                        "BF16",
+                        &checkpoint_shape(name, [shape[0], shape[1]]),
+                    )]
+                }
+            })
+            .collect();
+        let e4m3_dir = tempfile::tempdir()?;
+        testing::write_snapshot(e4m3_dir.path(), &nonsq_cfg_val, &e4m3_head_tensors, None);
+        let e4m3_inv = CoreInventory::from_checkpoint(&nonsq_cfg, &Checkpoint::open(e4m3_dir.path())?)?;
+        assert!(e4m3_inv.native[HEAD].fp8);
+        assert_eq!(e4m3_inv.native[HEAD].shape, [256, 128]);
+        assert_eq!(e4m3_inv.head_outputs(&nonsq_cfg), 256);
 
         // MC views: fp8-compact (bare-stem shared projections + .weight core), plus K8/K6 MUL1 EXL3
         let fp8_dir = tempfile::tempdir()?;

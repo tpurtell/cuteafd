@@ -181,7 +181,7 @@ fn native_projections(catalog: &OfficialV41Catalog, layer: usize, id: usize)
     if let Some(tensors) = catalog.fp8() {
         let tensors = tensors.for_layer(layer)?;
         let mut projections = Vec::new();
-        for projection in Fp8Projection::ALL {
+        for &projection in tensors.projections() {
             let (w, s) = tensors.projection_bytes(projection);
             let (mut weights, mut scales) = (vec![0; w], vec![0; s]);
             tensors.read_projection_once(layer, id, projection, &mut weights, &mut scales)?;
@@ -207,19 +207,34 @@ fn native_expert(catalog: &OfficialV41Catalog, geometry: ExpertGeometry, layer: 
     let (h, i) = (geometry.hidden as usize, geometry.intermediate as usize);
     let activation = catalog.fp8().and_then(|t| t.activation(layer)).unwrap_or(geometry.activation());
     let mut hidden = vec![0.; i];
-    for (col, hidden) in hidden.iter_mut().enumerate() {
-        let mut gu = [0.; 2];
-        for projection in 0..2 {
-            for &(index, value) in input {
-                gu[projection] += element(format, &projections[projection].0,
-                    &projections[projection].1, h, col, index)? * value;
+    let down = if activation.is_gated() {
+        ensure!(projections.len() == 3, "gated native expert expects 3 projections");
+        for (col, hidden) in hidden.iter_mut().enumerate() {
+            let mut gu = [0.; 2];
+            for projection in 0..2 {
+                for &(index, value) in input {
+                    gu[projection] += element(format, &projections[projection].0,
+                        &projections[projection].1, h, col, index)? * value;
+                }
             }
+            *hidden = f64::from(activation.evaluate(bf16(gu[0]) as f32, bf16(gu[1]) as f32));
         }
-        *hidden = f64::from(activation.evaluate(bf16(gu[0]) as f32, bf16(gu[1]) as f32));
-    }
+        &projections[2]
+    } else {
+        ensure!(projections.len() == 2, "ungated native expert expects 2 projections");
+        for (col, hidden) in hidden.iter_mut().enumerate() {
+            let mut up = 0.;
+            for &(index, value) in input {
+                up += element(format, &projections[0].0,
+                    &projections[0].1, h, col, index)? * value;
+            }
+            *hidden = f64::from(activation.evaluate_ungated(bf16(up) as f32));
+        }
+        &projections[1]
+    };
     columns.iter().map(|&column| {
         hidden.iter().enumerate().try_fold(0., |sum, (col, &value)|
-            Ok(sum + element(format, &projections[2].0, &projections[2].1, i, column, col)? * value))
+            Ok(sum + element(format, &down.0, &down.1, i, column, col)? * value))
     }).collect()
 }
 
@@ -327,15 +342,21 @@ fn exl3_expert(catalog: &OfficialV41Catalog, geometry: ExpertGeometry, layer: us
     let name = |kind| manifest.naming.projection(false, layer, id, kind);
     let mut x = vec![0.; geometry.hidden as usize];
     for &(column, value) in input { x[column] += value; }
-    let gate = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Gate), &x, None)?;
-    let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up), &x, None)?;
     // EXL3 is compared to the unrounded mathematical source oracle, including
     // normalized rotations, rather than the candidate's staged BF16 tensors.
-    let hidden: Vec<_> = gate.into_iter().zip(up).map(|(gate, up)| {
-        let (gate, up) = geometry.swiglu_limit().map_or((gate, up), |limit|
-            (gate.min(f64::from(limit)), up.clamp(-f64::from(limit), f64::from(limit))));
-        gate / (1. + (-gate).exp()) * up
-    }).collect();
+    let activation = geometry.activation();
+    let hidden: Vec<_> = if activation.is_gated() {
+        let gate = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Gate), &x, None)?;
+        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up), &x, None)?;
+        gate.into_iter().zip(up).map(|(gate, up)| {
+            let (gate, up) = geometry.swiglu_limit().map_or((gate, up), |limit|
+                (gate.min(f64::from(limit)), up.clamp(-f64::from(limit), f64::from(limit))));
+            gate / (1. + (-gate).exp()) * up
+        }).collect()
+    } else {
+        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up), &x, None)?;
+        up.into_iter().map(|up| f64::from(activation.evaluate_ungated(up as f32))).collect()
+    };
     let out = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Down), &hidden, Some(columns))?;
     Ok(columns.iter().map(|&column| out[column]).collect())
 }

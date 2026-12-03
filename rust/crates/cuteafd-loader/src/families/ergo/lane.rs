@@ -160,7 +160,8 @@ impl LanePlanes {
             ("route_ids", rows * k * 4),
             ("route_weights", f32(k)),
             ("expert_wire", rows * wire),
-            ("shared_up", bf16(cfg.shared_intermediate / ranks)),
+            // Reused by layer-0 dense FFN (I=32768) and layers 1..63 shared experts (I=8192).
+            ("shared_up", bf16(cfg.dense_intermediate.max(cfg.shared_intermediate) / ranks)),
             ("shared_out", bf16(h)),
             ("routed_out", bf16(h)),
             ("moe", bf16(h)),
@@ -190,5 +191,26 @@ impl LanePlanes {
             .values()
             .try_fold(0usize, |n, b| n.checked_add(b.next_multiple_of(ALIGN)))
             .context("Ergo lane bytes overflow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_up_intermediate_plane_covers_dense_and_shared_ffn_widths() {
+        let cfg = ErgoConfig::from_hf(&crate::plan::testing::ergo_config()).unwrap();
+        assert_eq!(cfg.dense_intermediate, 32768);
+        assert_eq!(cfg.shared_intermediate, 8192);
+        let rows = 1024;
+        for ranks in [1, 2] {
+            let planes = LanePlanes::new(&cfg, ranks, rows).unwrap();
+            assert_eq!(
+                planes.planes["shared_up"],
+                rows * (cfg.dense_intermediate / ranks) * 2,
+                "TP{ranks} shared_up must accommodate layer-0 dense FFN width"
+            );
+        }
     }
 }

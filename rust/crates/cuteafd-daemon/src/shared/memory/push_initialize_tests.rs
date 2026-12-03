@@ -572,7 +572,7 @@ fn fp8_header_plans_widen_pad_and_validate_like_mount() -> Result<()> {
                 2,
                 rank,
                 Slicing::Padded,
-                scales.clone().try_into().unwrap(),
+                &scales,
             )?;
             let mut builder = Builder::new(directory.path(), vec![cursor as u64]);
             let mut expected = vec![0; cursor];
@@ -726,4 +726,70 @@ fn reference_mxfp4(raw: &[u8], plane: usize, width: usize, padded: usize, bytes:
         }
     }
     output
+}
+
+#[test]
+fn ungated_ergo_layer_fp8_accepts_two_scales_and_rejects_three() -> Result<()> {
+    use cuteafd_loader::{
+        formats::fp8_experts::{Fp8ExpertTensors, Fp8Projection, Slicing},
+        plan::testing::{ergo_config, t, write_snapshot},
+        RoutedExpertShape,
+    };
+    let ergo_dir = tempfile::tempdir()?;
+    let mut cfg = ergo_config();
+    cfg["hidden_size"] = 128.into();
+    cfg["intermediate_size"] = 640.into();
+    cfg["moe_intermediate_size"] = 640.into();
+    cfg["first_dense_intermediate_size"] = 640.into();
+    cfg["shared_intermediate_size"] = 128.into();
+    cfg["num_experts"] = 2.into();
+    cfg["num_experts_per_tok"] = 1.into();
+    cfg["num_hidden_layers"] = 2.into();
+    cfg["num_dense_blocks"] = 1.into();
+    cfg["num_attention_heads"] = 4.into();
+    cfg["num_key_value_heads"] = 2.into();
+    cfg["vocab_size"] = 256.into();
+    let headers = [
+        t("layers.1.feed_forward.up_proj", "U8", &[2, 640, 64]),
+        t("layers.1.feed_forward.up_proj_scale", "U8", &[2, 640, 4]),
+        t("layers.1.feed_forward.down_proj", "U8", &[2, 128, 320]),
+        t("layers.1.feed_forward.down_proj_scale", "U8", &[2, 128, 20]),
+    ];
+    write_snapshot(ergo_dir.path(), &cfg, &headers, None);
+    let ergo_tensors = Fp8ExpertTensors::read(
+        ergo_dir.path(),
+        RoutedExpertShape {
+            layers: 2,
+            first_layer: 1,
+            experts: 2,
+            topk: 1,
+            hidden: 128,
+            intermediate: 640,
+            draft_stages: 0,
+            draft_experts: 0,
+            activation: cuteafd_core::ExpertActivation::Relu2,
+        },
+    )?;
+    let (_, up_s) = ergo_tensors.slice_bytes_with(Fp8Projection::Up, 2, 0, Slicing::Padded)?;
+    let (_, down_s) = ergo_tensors.slice_bytes_with(Fp8Projection::Down, 2, 0, Slicing::Padded)?;
+    Layer::fp8(
+        &ergo_tensors,
+        1,
+        0,
+        2,
+        0,
+        Slicing::Padded,
+        &[0..up_s, up_s..up_s + down_s],
+    )?;
+    assert!(Layer::fp8(
+        &ergo_tensors,
+        1,
+        0,
+        2,
+        0,
+        Slicing::Padded,
+        &[0..up_s, 0..up_s, 0..down_s],
+    )
+    .is_err());
+    Ok(())
 }

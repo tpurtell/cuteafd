@@ -441,3 +441,218 @@ fn amazon_fmr_ergo_snapshot_headers_match_loader_and_solve() {
         report.hints
     );
 }
+
+#[test]
+fn partial_spark_placement_charges_transport_and_partial_planes() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut partial = with_cluster(2, 4, &manifest);
+    partial.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&partial).unwrap();
+    assert!(
+        report.fits && report.placement_supported && report.onboard_layers.unwrap() < 63,
+        "partial 2x+4x Ergo plan failed: {:?}",
+        report.hints
+    );
+    let partial_host = &report.host_ledger.as_ref().unwrap().items;
+    for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+        assert!(
+            partial_host.iter().any(|item| item.group == group && item.bytes > 0),
+            "partial Spark placement must charge {group}"
+        );
+    }
+    assert!(report
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .filter(|d| d.kind == DeviceKind::Rtx)
+        .any(|d| d
+            .items
+            .iter()
+            .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0)));
+}
+
+#[test]
+fn offline_plan_without_manifest_charges_code_and_qualified_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_ergo_mxfp4_snapshot(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut offline = testing::SimCluster::rtx_pro(2, 4)
+        .host_gib(512, 512)
+        .plan_options();
+    {
+        let layout = offline.layout.as_mut().unwrap();
+        layout.host_cache_bytes = Some(0);
+        layout.concurrency = 0;
+        layout.context_tokens = 262_144;
+        layout.workspace_manifest = None;
+    }
+    let report = input.plan(&offline).unwrap();
+    assert!(
+        report.fits && report.placement_supported,
+        "offline 2x+4x MXFP4 plan failed: {:?}",
+        report.hints
+    );
+    assert!(report.onboard_layers.unwrap() > 0);
+    let mem = report.memory_layout.as_ref().unwrap();
+    for dev in mem.devices.iter().filter(|d| d.kind == DeviceKind::Rtx) {
+        assert!(
+            dev.items
+                .iter()
+                .any(|item| item.category == Category::Workspace
+                    && item.group == "Ergo future loaded code"
+                    && item.bytes == 34 * 1024 * 1024),
+            "offline plan must charge fallback loaded-code allowance on GPU{}",
+            dev.index
+        );
+        assert!(
+            dev.items
+                .iter()
+                .any(|item| item.category == Category::Workspace
+                    && item.group.contains("conservative estimate")
+                    && item.bytes > 0),
+            "offline onboarded plan must charge conservative expert workspace on GPU{}: items={:?}, notes={:?}",
+            dev.index,
+            dev.items,
+            mem.notes
+        );
+    }
+    assert!(
+        mem.notes
+            .iter()
+            .any(|n| n.contains("PROGRAMS.json absent; onboarded plan is qualified")),
+        "offline onboarded plan must qualify conservative workspace note: {:?}",
+        mem.notes
+    );
+}
+
+#[test]
+fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors: Vec<_> = testing::ergo_common_and_core_tensors()
+        .into_iter()
+        .filter(|tensor| tensor.0 != "output.weight")
+        .collect();
+    tensors.push(testing::t("output.weight", "F8_E4M3", &[262_144, 8192]));
+    tensors.push(testing::t("output.weight_scale_inv", "F32", &[2048, 64]));
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        tensors.push(testing::t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+        tensors.push(testing::t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+        tensors.push(testing::t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+        tensors.push(testing::t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+    }
+    testing::write_snapshot(dir.path(), &testing::ergo_config(), &tensors, Some(1));
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(
+        report.unclassified.is_empty(),
+        "E4M3 head unclassified: {:?}",
+        report.unclassified
+    );
+    assert!(
+        report.components.iter().all(|c| c.rejected == 0),
+        "E4M3 head rejected: {:?}",
+        report.hints
+    );
+    assert!(
+        report.fits && report.placement_supported && report.wip_launchable(),
+        "E4M3 head 2x+4x plan failed: {:?}",
+        report.hints
+    );
+    let head = report
+        .components
+        .iter()
+        .find(|c| c.component == Component::LmHead)
+        .unwrap();
+    assert!(
+        head.formats
+            .iter()
+            .any(|(f, _)| f.contains("f8_e4m3") || f.contains("fp8")),
+        "expected FP8 head format in classification, got {:?}",
+        head.formats
+    );
+}
+
+#[test]
+fn missing_local_package_restricts_auto_to_zero_onboard_and_refuses_explicit_local() {
+    let (dir, _) = mxfp4_snapshot();
+    // Valid PROGRAMS.json (native core programs present) with NO fp8-ergo package -> LocalPackage::Missing.
+    let empty_share = tempfile::tempdir().unwrap();
+    let empty_manifest = testing::write_ergo_installed_inventory(empty_share.path());
+    std::fs::remove_dir_all(empty_share.path().join("share/fp8")).unwrap();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    // Auto onboarding with 6 Sparks succeeds by pinning count == 0 (all-Spark).
+    let mut auto_opts = with_cluster(2, 6, &empty_manifest);
+    auto_opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let auto_report = input.plan(&auto_opts).unwrap();
+    assert!(
+        auto_report.fits && auto_report.placement_supported,
+        "Auto with missing local package + 6 Sparks should admit all-Spark: {:?}",
+        auto_report.hints
+    );
+    assert_eq!(auto_report.onboard_layers, Some(0));
+    assert_eq!(auto_report.spark_expert_layers().len(), 63);
+
+    // Explicit onboard=1 or 0 Sparks fails upfront with missing local package refusal.
+    let mut pin_opts = auto_opts.clone();
+    pin_opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+    assert!(!input.plan(&pin_opts).unwrap().fits);
+
+    let mut no_spark = with_cluster(2, 0, &empty_manifest);
+    no_spark.layout.as_mut().unwrap().context_tokens = 131_072;
+    assert!(!input.plan(&no_spark).unwrap().fits);
+}
+
+#[test]
+fn incremental_exl3_residency_matches_individual_layer_sum() {
+    let (dir, manifest) = mc_snapshot();
+    let selected =
+        crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::K8Compact)
+            .unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(8));
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits, "k8-compact pin=8 failed: {:?}", report.hints);
+    assert_eq!(report.onboard_layers, Some(8));
+    let mem = report.memory_layout.as_ref().unwrap();
+    let manifest_exl3 = catalog.exl3().unwrap();
+    for gpu in 0..2 {
+        let dev = mem
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Rtx && d.index == gpu as u32)
+            .unwrap();
+        let actual_expert_bytes: u64 = dev
+            .items
+            .iter()
+            .filter(|i| i.category == Category::Experts)
+            .map(|i| i.bytes)
+            .sum();
+        let expected_layers: u64 = (1..=8)
+            .map(|layer| {
+                manifest_exl3
+                    .residency(crate::V41Exl3Layer::Backbone(layer), 2, gpu)
+                    .unwrap()
+                    .device_arena_layout()
+                    .unwrap()
+                    .1 as u64
+            })
+            .sum();
+        // Device expert arena includes per-GPU partial planes + onboarded layers.
+        assert!(
+            actual_expert_bytes >= expected_layers,
+            "GPU{gpu}: {actual_expert_bytes} < {expected_layers}"
+        );
+    }
+}

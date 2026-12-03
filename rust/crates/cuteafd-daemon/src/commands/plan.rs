@@ -63,6 +63,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 step5_kv: args.kv.step5,
                 inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
                 muse_kv: args.kv.muse,
+                ergo_kv: args.kv.ergo,
                 mla_kv: args.kv.mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
                     fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
@@ -787,6 +788,7 @@ pub(crate) struct PlanKv {
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
+    pub(crate) ergo: cuteafd_loader::families::ergo::cache::ErgoKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo_draft: cuteafd_core::WindowedPlaneKvLayout,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -800,6 +802,7 @@ impl Default for PlanKv {
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
+            ergo: layout.ergo_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo_draft: layout.mimo_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
@@ -822,7 +825,7 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" | "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
     }
@@ -961,6 +964,10 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "muse_spark" => {
                 kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
+            }
+            "ergo" => {
+                kv.ergo = cuteafd_loader::families::ergo::cache::ErgoKvFormats::resolve(
+                    kv.ergo, set.gqa, set.swa)?;
             }
             "inkling2" | "inkling2_mini" => {
                 kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
@@ -2896,8 +2903,8 @@ mod tests {
         // Muse, Hy4-flash, dense Qwen and Inkling (Small and Mini) default to i8, MiMo to signed I8 (DFlash2 draft i8), dense Qwen external dSpark to i8, and MiniMax drafter to BF16.
         assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.mimo_draft, default.minimax_draft, default.ml4_draft),
             (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::I8, cuteafd_core::WindowedPlaneKvLayout::I8, Plane::Bf16, Mla::Fp8));
-        assert_eq!((default.step5, default.inkling, default.inkling_swa, default.muse, default.mimo.full, default.mimo.sliding),
-            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
+        assert_eq!((default.step5, default.inkling, default.inkling_swa, default.muse, default.ergo, default.mimo.full, default.mimo.sliding),
+            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, cuteafd_loader::families::ergo::cache::ErgoKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2915,6 +2922,10 @@ mod tests {
         assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8.into());
+        assert_eq!(resolved_kv("ergo", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "i8")]).unwrap().ergo,
+            cuteafd_loader::families::ergo::cache::ErgoKvFormats { full: ServingRow::Bf16, sliding: ServingRow::I8 });
+        assert_eq!(resolved_kv("ergo", &[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().ergo,
+            cuteafd_loader::families::ergo::cache::ErgoKvFormats { full: ServingRow::I8, sliding: ServingRow::Bf16 });
         for family in ["inkling2", "inkling2_mini"] {
             assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
         }
@@ -2978,7 +2989,7 @@ mod tests {
             ("kimi_k3", "GQA_KV_CACHE"), ("kimi_k3", "SWA_KV_CACHE"), ("hy4", "SWA_KV_CACHE"), ("hy4", "DRAFT_KV_CACHE"),
             ("hy4_flash", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"), ("qwen4", "SWA_KV_CACHE"), ("qwen4", "DRAFT_KV_CACHE"),
             ("qwen3_5", "SWA_KV_CACHE"), ("minimax_m3", "SWA_KV_CACHE"), ("minimax_m3", "MLA_KV_CACHE"),
-            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
+            ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("ergo", "MLA_KV_CACHE"), ("ergo", "DRAFT_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
             ("inkling2", "MLA_KV_CACHE"), ("mimo_v2", "MLA_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE"),
             ("deepseek_v41", "GQA_KV_CACHE"), ("deepseek_v41", "DRAFT_KV_CACHE")] {
             let error = refused(family, &[(key, "fp8")]);
@@ -4581,10 +4592,11 @@ mod tests {
             _ => false,
         };
         let families = ["glm5", "glm5_flash", "mistral_large4", "kimi_k3", "ernie55_flash", "hy4", "hy4_flash", "qwen4",
-            "qwen3_5", "minimax_m3", "step5", "muse_spark", "inkling2", "inkling2_mini", "mimo_v2", "deepseek_v4"];
+            "qwen3_5", "minimax_m3", "step5", "ergo", "muse_spark", "inkling2", "inkling2_mini", "mimo_v2", "deepseek_v4"];
         let p3c_selects = |family: &str, key: &str, label: &str| match (family, key) {
             ("mimo_v2" | "step5" | "muse_spark", GQA_KV_CACHE) => matches!(label, "i8" | "i8:i8" | "i8:i4" | "i4" | "i4:i4"),
-            ("mimo_v2" | "step5" | "muse_spark", SWA_KV_CACHE) => label == "i8",
+            ("ergo", GQA_KV_CACHE) => matches!(label, "i8" | "i8:i8"),
+            ("mimo_v2" | "step5" | "muse_spark" | "ergo", SWA_KV_CACHE) => label == "i8",
             ("mimo_v2" | "muse_spark", DRAFT_KV_CACHE) => label == "i8",
             _ => false,
         };
@@ -6584,6 +6596,42 @@ mod tests {
                 ..args(flash.path(), ranks, false) }).unwrap_err();
             assert!(matches!(error.downcast_ref::<PlanError>(), Some(PlanError::InvalidOption { .. })),
                 "{ranks} ranks, {budget} bytes: {error:#}");
+        }
+    }
+
+    #[test]
+    fn ergo_cli_layout_plan_resolves_gqa_and_swa_kv_caches_and_refuses_i4_or_foreign_keys() {
+        use clap::{CommandFactory, FromArgMatches};
+        let snapshot = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(snapshot.path());
+        let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(snapshot.path());
+        let model = snapshot.path().display().to_string();
+        let manifest_str = manifest.display().to_string();
+        let run_cli = |extra: &[&str]| {
+            let mut argv = vec![
+                "cuteafd", "plan", model.as_str(), "--layout",
+                "--rtx", "2", "--spark-ranks", "6",
+                "--workspace-manifest", manifest_str.as_str(),
+            ];
+            argv.extend_from_slice(extra);
+            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+            let crate::cli::Commands::Plan(mut args) = crate::cli::Cli::from_arg_matches(&matches).unwrap().command else {
+                panic!("plan")
+            };
+            args.explicit_settings = crate::cli::explicit_settings(matches.subcommand().unwrap().1);
+            args.test_host_memory = Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram);
+            run_plan(args)
+        };
+        run_cli(&["--gqa-kv-cache", "bf16", "--swa-kv-cache", "i8"]).unwrap();
+        run_cli(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "fp8"]).unwrap();
+        for bad in [
+            &["--gqa-kv-cache", "i4"][..],
+            &["--gqa-kv-cache", "i8:i4"][..],
+            &["--swa-kv-cache", "i4"][..],
+            &["--mla-kv-cache", "fp8"][..],
+            &["--draft-kv-cache", "fp8"][..],
+        ] {
+            assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
         }
     }
 }

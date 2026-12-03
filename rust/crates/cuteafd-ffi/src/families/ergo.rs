@@ -320,19 +320,31 @@ enum OperandAccess {
 struct OperandCheck {
     buf: Buffer,
     bytes: usize,
+    alias_bytes: usize,
     align: usize,
     access: OperandAccess,
 }
 
 impl OperandCheck {
     const fn read(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, align, access: OperandAccess::Read }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Read }
     }
     const fn write(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, align, access: OperandAccess::Write }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Write }
+    }
+    const fn write_or_exact_alias(buf: Buffer, bytes: usize, align: usize, target: usize) -> Self {
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::WriteOrExactAlias(target) }
     }
     const fn inout(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, align, access: OperandAccess::ReadWrite }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::ReadWrite }
+    }
+    /// Indirectly indexed backing (`cache`, `kv`, `ring`): validates at least
+    /// `min_bytes` is backed and checks the full allocation against writer aliases.
+    const fn dyn_read(buf: Buffer, min_bytes: usize, align: usize) -> Self {
+        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::Read }
+    }
+    const fn dyn_inout(buf: Buffer, min_bytes: usize, align: usize) -> Self {
+        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::ReadWrite }
     }
 }
 
@@ -346,14 +358,15 @@ fn validate_operands(label: &str, ops: &[OperandCheck]) -> Result<()> {
                 && op.buf.flags == 0
                 && !op.buf.ptr.is_null()
                 && (op.buf.ptr as usize).is_multiple_of(op.align)
-                && op.buf.bytes >= op.bytes,
+                && op.buf.bytes >= op.bytes
+                && op.alias_bytes >= op.bytes,
             "{label}: operand #{idx} fails device/flags/null/alignment(align={})/extent(need={}) check",
             op.align, op.bytes
         );
         let start = op.buf.ptr as usize;
         // Treat 0-byte ignored operands as occupying 1 byte at their base address so
         // accidentally passing a writer buffer into an ignored slot still trips alias checks.
-        let span = op.bytes.max(1);
+        let span = op.alias_bytes.max(1);
         let end = start.checked_add(span).context("Ergo FFI pointer extent overflow")?;
         ranges.push((start, end));
     }
@@ -663,24 +676,7 @@ impl<'a> QkvPost<'a> {
     }
 
     fn validate_launch(&self, b: &QkvPostBatch) -> Result<()> {
-        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_qkv_post: invalid rows {}", b.rows);
-        let qkv_cols = (self.heads + 2 * self.kv_heads) * HEAD_DIM;
-        let rotary_bytes = if self.kind == AttentionKind::Swa { ROTARY_PAIRS * 4 } else { 0 };
-        let qkv_bytes = b.rows.checked_mul(qkv_cols).and_then(|v| v.checked_mul(2)).context("qkv overflow")?;
-        let query_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("query overflow")?;
-        let idx_bytes = b.rows.checked_mul(8).context("index overflow")?;
-        let ops = [
-            OperandCheck::read(b.qkv, qkv_bytes, 16),
-            OperandCheck::read(b.q_weight, HEAD_DIM * 4, 16),
-            OperandCheck::read(b.k_weight, HEAD_DIM * 4, 16),
-            OperandCheck::read(b.positions, idx_bytes, 8),
-            OperandCheck::read(b.cos, rotary_bytes, 16),
-            OperandCheck::read(b.sin, rotary_bytes, 16),
-            OperandCheck::read(b.slots, idx_bytes, 8),
-            OperandCheck::write(b.query, query_bytes, 16),
-            OperandCheck::inout(b.cache, self.record_bytes, 16),
-        ];
-        validate_operands("ergo_qkv_post", &ops)
+        validate_qkv_post_launch(self.heads, self.kv_heads, self.kind, self.record_bytes, b)
     }
 
     /// # Safety
@@ -702,6 +698,9 @@ impl<'a> QkvPost<'a> {
 pub struct AttentionFullBatch {
     pub rows: usize,
     pub table_stride: usize,
+    /// True for single-sequence shared prefill page tables (`[1, table_stride]`);
+    /// false for batched decode tables (`[rows, table_stride]`).
+    pub shared_page_table: bool,
     pub q: Buffer,
     pub kv: Buffer,
     pub positions: Buffer,
@@ -745,21 +744,7 @@ impl<'a> AttentionFull<'a> {
     }
 
     fn validate_launch(&self, b: &AttentionFullBatch) -> Result<()> {
-        ensure!(
-            (1..=i32::MAX as usize).contains(&b.rows)
-                && (1..=i32::MAX as usize).contains(&b.table_stride),
-            "ergo_attention_full: invalid rows={} or table_stride={}", b.rows, b.table_stride
-        );
-        let q_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("q overflow")?;
-        let table_bytes = b.table_stride.checked_mul(4).context("page_table overflow")?;
-        let ops = [
-            OperandCheck::read(b.q, q_bytes, 16),
-            OperandCheck::read(b.kv, PAGE_ROWS * self.record_bytes, 16),
-            OperandCheck::read(b.positions, b.rows * 8, 8),
-            OperandCheck::read(b.page_table, table_bytes, 4),
-            OperandCheck::write(b.out, q_bytes, 16),
-        ];
-        validate_operands("ergo_attention_full", &ops)
+        validate_attention_full_launch(self.heads, self.record_bytes, b)
     }
 
     /// # Safety
@@ -822,19 +807,7 @@ impl<'a> AttentionSwa<'a> {
     }
 
     fn validate_launch(&self, b: &AttentionSwaBatch) -> Result<()> {
-        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_attention_swa: invalid rows {}", b.rows);
-        let q_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("q overflow")?;
-        let step_bytes = b.rows.checked_mul(self.record_bytes).context("kv_step overflow")?;
-        let ops = [
-            OperandCheck::read(b.q, q_bytes, 16),
-            OperandCheck::read(b.kv_step, step_bytes, 16),
-            OperandCheck::read(b.ring, SWA_RING_ROWS * self.record_bytes, 16),
-            OperandCheck::read(b.positions, b.rows * 8, 8),
-            OperandCheck::read(b.ring_slots, b.rows * 8, 8),
-            OperandCheck::read(b.seq_first, b.rows * 4, 4),
-            OperandCheck::write(b.out, q_bytes, 16),
-        ];
-        validate_operands("ergo_attention_swa", &ops)
+        validate_attention_swa_launch(self.heads, self.record_bytes, b)
     }
 
     /// # Safety
@@ -894,15 +867,7 @@ impl<'a> SwaCommit<'a> {
     }
 
     fn validate_launch(&self, b: &SwaCommitBatch) -> Result<()> {
-        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_swa_commit: invalid rows {}", b.rows);
-        let step_bytes = b.rows.checked_mul(self.record_bytes).context("kv_step overflow")?;
-        let ops = [
-            OperandCheck::read(b.kv_step, step_bytes, 16),
-            OperandCheck::inout(b.ring, SWA_RING_ROWS * self.record_bytes, 16),
-            OperandCheck::read(b.ring_slots, b.rows * 8, 8),
-            OperandCheck::read(b.seq_first, b.rows * 4, 4),
-        ];
-        validate_operands("ergo_swa_commit", &ops)
+        validate_swa_commit_launch(self.record_bytes, b)
     }
 
     /// # Safety
@@ -914,6 +879,96 @@ impl<'a> SwaCommit<'a> {
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
         unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
+}
+
+fn validate_qkv_post_launch(
+    heads: usize,
+    kv_heads: usize,
+    kind: AttentionKind,
+    record_bytes: usize,
+    b: &QkvPostBatch,
+) -> Result<()> {
+    ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_qkv_post: invalid rows {}", b.rows);
+    let qkv_cols = (heads + 2 * kv_heads) * HEAD_DIM;
+    let rotary_bytes = if kind == AttentionKind::Swa { ROTARY_PAIRS * 4 } else { 0 };
+    let qkv_bytes = b.rows.checked_mul(qkv_cols).and_then(|v| v.checked_mul(2)).context("qkv overflow")?;
+    let query_bytes = b.rows.checked_mul(heads * HEAD_DIM * 2).context("query overflow")?;
+    let idx_bytes = b.rows.checked_mul(8).context("index overflow")?;
+    let ops = [
+        OperandCheck::read(b.qkv, qkv_bytes, 16),
+        OperandCheck::read(b.q_weight, HEAD_DIM * 4, 16),
+        OperandCheck::read(b.k_weight, HEAD_DIM * 4, 16),
+        OperandCheck::read(b.positions, idx_bytes, 8),
+        OperandCheck::read(b.cos, rotary_bytes, 16),
+        OperandCheck::read(b.sin, rotary_bytes, 16),
+        OperandCheck::read(b.slots, idx_bytes, 8),
+        OperandCheck::write(b.query, query_bytes, 16),
+        OperandCheck::dyn_inout(b.cache, record_bytes, 16),
+    ];
+    validate_operands("ergo_qkv_post", &ops)
+}
+
+fn validate_attention_full_launch(
+    heads: usize,
+    record_bytes: usize,
+    b: &AttentionFullBatch,
+) -> Result<()> {
+    ensure!(
+        (1..=i32::MAX as usize).contains(&b.rows)
+            && (1..=i32::MAX as usize).contains(&b.table_stride),
+        "ergo_attention_full: invalid rows={} or table_stride={}", b.rows, b.table_stride
+    );
+    let q_bytes = b.rows.checked_mul(heads * HEAD_DIM * 2).context("q overflow")?;
+    let table_rows = if b.shared_page_table { 1 } else { b.rows };
+    let table_bytes = table_rows
+        .checked_mul(b.table_stride)
+        .and_then(|v| v.checked_mul(4))
+        .context("page_table overflow")?;
+    let pos_bytes = b.rows.checked_mul(8).context("positions overflow")?;
+    let ops = [
+        OperandCheck::read(b.q, q_bytes, 16),
+        OperandCheck::dyn_read(b.kv, PAGE_ROWS * record_bytes, 16),
+        OperandCheck::read(b.positions, pos_bytes, 8),
+        OperandCheck::read(b.page_table, table_bytes, 4),
+        OperandCheck::write(b.out, q_bytes, 16),
+    ];
+    validate_operands("ergo_attention_full", &ops)
+}
+
+fn validate_attention_swa_launch(
+    heads: usize,
+    record_bytes: usize,
+    b: &AttentionSwaBatch,
+) -> Result<()> {
+    ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_attention_swa: invalid rows {}", b.rows);
+    let q_bytes = b.rows.checked_mul(heads * HEAD_DIM * 2).context("q overflow")?;
+    let step_bytes = b.rows.checked_mul(record_bytes).context("kv_step overflow")?;
+    let idx_bytes = b.rows.checked_mul(8).context("index overflow")?;
+    let first_bytes = b.rows.checked_mul(4).context("seq_first overflow")?;
+    let ops = [
+        OperandCheck::read(b.q, q_bytes, 16),
+        OperandCheck::read(b.kv_step, step_bytes, 16),
+        OperandCheck::dyn_read(b.ring, SWA_RING_ROWS * record_bytes, 16),
+        OperandCheck::read(b.positions, idx_bytes, 8),
+        OperandCheck::read(b.ring_slots, idx_bytes, 8),
+        OperandCheck::read(b.seq_first, first_bytes, 4),
+        OperandCheck::write(b.out, q_bytes, 16),
+    ];
+    validate_operands("ergo_attention_swa", &ops)
+}
+
+fn validate_swa_commit_launch(record_bytes: usize, b: &SwaCommitBatch) -> Result<()> {
+    ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_swa_commit: invalid rows {}", b.rows);
+    let step_bytes = b.rows.checked_mul(record_bytes).context("kv_step overflow")?;
+    let idx_bytes = b.rows.checked_mul(8).context("ring_slots overflow")?;
+    let first_bytes = b.rows.checked_mul(4).context("seq_first overflow")?;
+    let ops = [
+        OperandCheck::read(b.kv_step, step_bytes, 16),
+        OperandCheck::dyn_inout(b.ring, SWA_RING_ROWS * record_bytes, 16),
+        OperandCheck::read(b.ring_slots, idx_bytes, 8),
+        OperandCheck::read(b.seq_first, first_bytes, 4),
+    ];
+    validate_operands("ergo_swa_commit", &ops)
 }
 
 /// Batch arguments for [`Norm::launch`].
@@ -1016,7 +1071,7 @@ impl<'a> ResidualGate<'a> {
             OperandCheck::read(b.b, HIDDEN * 4, 16),
             OperandCheck::read(b.r, HIDDEN * 4, 16),
             // Kernel allows in-place `out == residual` ONLY when pointer, device, and extent match.
-            OperandCheck { buf: b.out, bytes: row_bytes, align: 16, access: OperandAccess::WriteOrExactAlias(1) },
+            OperandCheck::write_or_exact_alias(b.out, row_bytes, 16, 1),
         ];
         validate_operands("ergo_residual_gate", &ops)
     }
@@ -1627,7 +1682,7 @@ mod tests {
             OperandCheck::read(residual, row_bytes, 16),
             OperandCheck::read(b, HIDDEN * 4, 16),
             OperandCheck::read(r, HIDDEN * 4, 16),
-            OperandCheck { buf: out, bytes: row_bytes, align: 16, access: OperandAccess::WriteOrExactAlias(1) },
+            OperandCheck::write_or_exact_alias(out, row_bytes, 16, 1),
         ];
         // Disjoint out succeeds.
         validate_operands("ergo_residual_gate", &build(out_disjoint)).unwrap();
@@ -1916,5 +1971,90 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn dynamic_kv_alias_checks_cover_full_backing_and_full_page_table_rows() {
+        let heads = 64usize;
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, KvLayout::Fp8).unwrap();
+        let rows = 4usize;
+
+        // 1. QkvPost: oversized cache backing catches query buffer placed past record_bytes.
+        let qkv_cols = (heads + 2 * kv_heads) * HEAD_DIM;
+        let cache = buf(0x100_0000, PAGE_ROWS * 4 * record_bytes);
+        let tail_query = buf(cache.ptr as usize + record_bytes * 2, rows * heads * HEAD_DIM * 2);
+        let disjoint_query = buf(0x200_0000, rows * heads * HEAD_DIM * 2);
+        let make_qkv_post = |query| QkvPostBatch {
+            rows,
+            qkv: buf(0x300_0000, rows * qkv_cols * 2),
+            q_weight: buf(0x320_0000, HEAD_DIM * 4),
+            k_weight: buf(0x330_0000, HEAD_DIM * 4),
+            positions: buf(0x340_0000, rows * 8),
+            cos: buf(0x350_0000, ROTARY_PAIRS * 4),
+            sin: buf(0x360_0000, ROTARY_PAIRS * 4),
+            slots: buf(0x370_0000, rows * 8),
+            query,
+            cache,
+        };
+        assert!(validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(tail_query)).is_err());
+        validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(disjoint_query)).unwrap();
+
+        // 2. AttentionFull: multi-row page_table extent + oversized kv pool alias check.
+        let kv_pool = buf(0x400_0000, PAGE_ROWS * 16 * record_bytes);
+        let tail_out = buf(kv_pool.ptr as usize + PAGE_ROWS * 2 * record_bytes, rows * heads * HEAD_DIM * 2);
+        let disjoint_out = buf(0x800_0000, rows * heads * HEAD_DIM * 2);
+        let stride = 8usize;
+        let page_table_1row = buf(0x600_0000, stride * 4);
+        let page_table_4rows = buf(0x610_0000, rows * stride * 4);
+        let make_full = |kv, page_table, out, shared_page_table| AttentionFullBatch {
+            rows,
+            table_stride: stride,
+            shared_page_table,
+            q: buf(0x500_0000, rows * heads * HEAD_DIM * 2),
+            kv,
+            positions: buf(0x520_0000, rows * 8),
+            page_table,
+            out,
+        };
+        // Tail KV pool alias rejected even when past PAGE_ROWS * record_bytes.
+        assert!(validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_4rows, tail_out, false)).is_err());
+        // Batched decode rejects 1-row page_table; shared prefill allows it.
+        assert!(validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_1row, disjoint_out, false)).is_err());
+        validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_1row, disjoint_out, true)).unwrap();
+        validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_4rows, disjoint_out, false)).unwrap();
+        // Multi-row page_table rejects writer alias into row > 0 during batched decode.
+        let page_table_row2_alias = buf(page_table_4rows.ptr as usize + 2 * stride * 4, rows * heads * HEAD_DIM * 2);
+        assert!(validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_4rows, page_table_row2_alias, false)).is_err());
+
+        // 3. AttentionSwa and SwaCommit: oversized ring backing catches aliases past first SWA ring.
+        let ring = buf(0x900_0000, 4 * SWA_RING_ROWS * record_bytes);
+        let swa_tail_out = buf(ring.ptr as usize + SWA_RING_ROWS * record_bytes, rows * heads * HEAD_DIM * 2);
+        let swa_bad = AttentionSwaBatch {
+            rows,
+            q: buf(0xa00_0000, rows * heads * HEAD_DIM * 2),
+            kv_step: buf(0xa10_0000, rows * record_bytes),
+            ring,
+            positions: buf(0xa20_0000, rows * 8),
+            ring_slots: buf(0xa30_0000, rows * 8),
+            seq_first: buf(0xa40_0000, rows * 4),
+            out: swa_tail_out,
+        };
+        assert!(validate_attention_swa_launch(heads, record_bytes, &swa_bad).is_err());
+        validate_attention_swa_launch(heads, record_bytes, &AttentionSwaBatch { out: disjoint_out, ..swa_bad }).unwrap();
+
+        let step_in_ring_tail = buf(ring.ptr as usize + SWA_RING_ROWS * record_bytes, rows * record_bytes);
+        let commit_bad = SwaCommitBatch {
+            rows,
+            kv_step: step_in_ring_tail,
+            ring,
+            ring_slots: buf(0xa30_0000, rows * 8),
+            seq_first: buf(0xa40_0000, rows * 4),
+        };
+        assert!(validate_swa_commit_launch(record_bytes, &commit_bad).is_err());
+        validate_swa_commit_launch(
+            record_bytes,
+            &SwaCommitBatch { kv_step: buf(0xa50_0000, rows * record_bytes), ..commit_bad },
+        )
+        .unwrap();
     }
 }

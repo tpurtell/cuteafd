@@ -149,7 +149,7 @@ fn compare_tensors(plan: &RankPlan, tensors: &Fp8ExpertTensors, world: usize, ra
     image: &[u8]) -> Result<()> {
     for layer in &plan.layers {
         let tensors = tensors.for_layer_metadata(layer.layer)?;
-        for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+        for (index, &projection) in tensors.projections().iter().enumerate() {
             let (w, s) = tensors.slice_bytes_with(projection, world, rank, layer.slicing)?;
             let mut weights = vec![0; w];
             let mut scales = vec![0; s];
@@ -799,6 +799,63 @@ fn mixed_tp4_native_admission_equals_physical_arena_with_scalar_tails() -> Resul
                 let view = layout.view(&format!("{}.{index}", layer.layer)).context("plane view")?;
                 assert_eq!((plane.start, plane.len()), (view.offset(), view.bytes()));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ungated_ergo_mxfp4_planar_rank_images_cover_tp2_tp4_tp6() -> Result<()> {
+    use cuteafd_loader::plan::testing::{ergo_config, t, write_snapshot};
+    let root = tempfile::tempdir()?;
+    let mut cfg = ergo_config();
+    cfg["hidden_size"] = 128.into();
+    cfg["intermediate_size"] = 640.into();
+    cfg["moe_intermediate_size"] = 640.into();
+    cfg["first_dense_intermediate_size"] = 640.into();
+    cfg["shared_intermediate_size"] = 128.into();
+    cfg["num_experts"] = 4.into();
+    cfg["num_experts_per_tok"] = 2.into();
+    cfg["num_hidden_layers"] = 3.into();
+    cfg["num_dense_blocks"] = 1.into();
+    cfg["num_attention_heads"] = 4.into();
+    cfg["num_key_value_heads"] = 2.into();
+    cfg["vocab_size"] = 256.into();
+    let headers = [
+        t("layers.1.feed_forward.up_proj", "U8", &[4, 640, 64]),
+        t("layers.1.feed_forward.up_proj_scale", "U8", &[4, 640, 4]),
+        t("layers.1.feed_forward.down_proj", "U8", &[4, 128, 320]),
+        t("layers.1.feed_forward.down_proj_scale", "U8", &[4, 128, 20]),
+    ];
+    write_snapshot(root.path(), &cfg, &headers, None);
+    let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    let tensors = catalog.fp8().unwrap().for_layer_metadata(1)?;
+    assert!(!tensors.is_gated());
+    for expert in 0..4 {
+        for &proj in tensors.projections() {
+            for name in tensors.projection_source_names(1, expert, proj) {
+                let (source, _) = tensors.push_source(&name)?;
+                let image: Vec<u8> = (0..source.bytes)
+                    .map(|i| {
+                        ((i.wrapping_mul(29) + expert as u64 * 11 + name.len() as u64) & 0xff) as u8
+                    })
+                    .collect();
+                File::options()
+                    .write(true)
+                    .open(source.path)?
+                    .write_all_at(&image, source.offset)?;
+            }
+        }
+    }
+    for world in [2, 4, 6] {
+        for rank in 0..world {
+            let slicing = tensors.exact_slicing(world);
+            let plan = RankPlan::new(&catalog, &[(1, slicing)], world, rank, usize::MAX)?;
+            assert_eq!(plan.layers[0].planes.len(), 4);
+            let checked = plan.checked(&catalog, root.path(), world, rank)?;
+            let mut image = landed(&checked, root.path(), rank)?;
+            spread_packed(&plan, &mut image);
+            compare(&plan, &catalog, world, rank, &image)?;
         }
     }
     Ok(())

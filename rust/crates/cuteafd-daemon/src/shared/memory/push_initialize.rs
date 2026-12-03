@@ -52,7 +52,8 @@ pub(crate) enum Layer<'a> {
 }
 
 impl Layer<'_> {
-    /// A single expert's projection destinations, in gate/up/down order, from
+    /// A single expert's projection destinations, in `tensors.projections()` order
+    /// (`[Gate, Up, Down]` when gated; `[Up, Down]` when ungated), from
     /// Builder::fp8_projection. No checkpoint reads are needed to derive work.
     pub fn fp8(
         tensors: &cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors,
@@ -61,14 +62,21 @@ impl Layer<'_> {
         world: usize,
         rank: usize,
         slicing: cuteafd_loader::formats::fp8_experts::Slicing,
-        scales: [Range<usize>; 3],
+        scales: &[Range<usize>],
     ) -> Result<Self> {
-        use cuteafd_loader::formats::fp8_experts::{ExpertFormat, Fp8Projection};
+        use cuteafd_loader::formats::fp8_experts::ExpertFormat;
         let tensors = tensors.for_layer_metadata(layer)?;
+        let projections = tensors.projections();
+        ensure!(
+            scales.len() == projections.len(),
+            "FP8 scale destination count {} disagrees with checkpoint projection count {}",
+            scales.len(),
+            projections.len()
+        );
         let mut widen = Vec::new();
         let mut scalars = Vec::new();
         let mut inputs = Vec::new();
-        for (projection, region) in Fp8Projection::ALL.into_iter().zip(scales) {
+        for (&projection, region) in projections.iter().zip(scales.iter().cloned()) {
             if tensors.format() == ExpertFormat::Bf16 {
                 continue;
             }
@@ -89,10 +97,11 @@ impl Layer<'_> {
                 inputs.push(region.start + bytes + 4..region.start + bytes + 8);
             }
         }
-        let inputs = if inputs.is_empty() {
-            None
-        } else {
+        let inputs = if tensors.is_gated() && !inputs.is_empty() {
+            ensure!(inputs.len() >= 2, "gated NVFP4 projection lacks gate/up input scales");
             Some((inputs[0].clone(), inputs[1].clone(), layer))
+        } else {
+            None
         };
         Ok(Self::Fp8 {
             widen,

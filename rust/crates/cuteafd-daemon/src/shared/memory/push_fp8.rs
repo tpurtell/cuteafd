@@ -21,7 +21,7 @@ pub(crate) struct LayerPlan {
     pub layer: usize,
     pub slicing: Slicing,
     pub slice: SparkSlice,
-    pub planes: [Range<usize>; 6],
+    pub planes: Vec<Range<usize>>,
     pub initialize: push_initialize::Layer<'static>,
 }
 pub(crate) struct RankPlan {
@@ -98,7 +98,7 @@ impl RankPlan {
             );
             let offsets = planes.addresses(256)?;
             let mut ranges = Vec::new();
-            for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+            for (index, &projection) in tensors.projections().iter().enumerate() {
                 let (w, _) = tensors.slice_bytes_with(projection, world, rank, slicing)?;
                 for (plane, bytes) in [
                     (
@@ -124,7 +124,7 @@ impl RankPlan {
                 layer,
                 slicing,
                 slice: slice(&tensors, layer, world, rank, slicing)?,
-                planes: ranges.try_into().unwrap(),
+                planes: ranges,
                 initialize: push_initialize::Layer::Fp8 {
                     widen: vec![],
                     scalars: vec![],
@@ -151,7 +151,7 @@ impl RankPlan {
             hash.update(format!("{:?}", plan.planes));
             // Seal all source headers, including replicated scalars, not only
             // the public rank width. No source payload is read here.
-            for projection in Fp8Projection::ALL {
+            for &projection in tensors.projections() {
                 hash.update(format!(
                     "{:?}",
                     tensors.projection_slices(projection, world, rank, plan.slicing)?
@@ -210,7 +210,7 @@ impl RankPlan {
         for layer in &self.layers {
             let tensors = tensors.for_layer_metadata(layer.layer)?;
             let experts = tensors.shape().experts;
-            for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+            for (index, &projection) in tensors.projections().iter().enumerate() {
                 let [weight, scale] =
                     tensors.projection_slices(projection, world, shard, layer.slicing)?;
                 let (w_bytes, s_bytes) =
@@ -343,7 +343,7 @@ fn initialize(
     let mut inputs = Vec::new();
     let mut expand = Vec::new();
     let experts = tensors.shape().experts;
-    for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+    for (index, &projection) in tensors.projections().iter().enumerate() {
         if tensors.format() == ExpertFormat::Bf16 {
             continue;
         }
@@ -373,7 +373,12 @@ fn initialize(
             if !tensors.dynamic_nvfp4() { inputs.push(start + experts * 4..plane.end); }
         }
     }
-    let inputs = (!inputs.is_empty()).then(|| (inputs[0].clone(), inputs[1].clone(), layer.layer));
+    let inputs = if tensors.is_gated() && !inputs.is_empty() {
+        ensure!(inputs.len() >= 2, "gated NVFP4 initialize lacks gate/up input scales");
+        Some((inputs[0].clone(), inputs[1].clone(), layer.layer))
+    } else {
+        None
+    };
     Ok(push_initialize::Layer::Fp8 {
         widen,
         scalars,

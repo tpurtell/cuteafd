@@ -42,6 +42,13 @@ impl ErgoKvFormats {
             .map(|p| GqaRowServingLayout::resolve(GqaKvFormat::uniform(p)))
             .transpose()?
             .unwrap_or(defaults.sliding);
+        if matches!(full, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+            return Err(cuteafd_core::KvFormatError::Unsupported {
+                cache: "Ergo full GQA",
+                choice: full.label().into(),
+                supported: "bf16, fp8, i8",
+            });
+        }
         if matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
             return Err(cuteafd_core::KvFormatError::Unsupported {
                 cache: "Ergo SWA (windowed)",
@@ -105,6 +112,9 @@ impl ErgoCacheLayout {
         full_format: GqaRowServingLayout,
         sliding_format: GqaRowServingLayout,
     ) -> Result<Self, CacheGeometryError> {
+        if matches!(full_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+            return Err(invalid("full-attention records may not contain i4"));
+        }
         if matches!(sliding_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
             return Err(invalid("sliding-window records may not contain i4"));
         }
@@ -321,5 +331,22 @@ mod tests {
             assert_eq!(state.active_bytes(), 48 * 2 * 576 * expected);
             assert_eq!(state.mark_bytes(), 48 * 512 * expected);
         }
+        for bad in [GqaRowServingLayout::I4, GqaRowServingLayout::I8I4] {
+            assert!(ErgoCacheLayout::with_formats(&cfg, 1, bad, GqaRowServingLayout::Fp8).is_err());
+            assert!(ErgoCacheLayout::with_formats(&cfg, 2, GqaRowServingLayout::Fp8, bad).is_err());
+        }
+        for bad in [
+            cuteafd_core::GqaKvFormat::uniform(cuteafd_core::KvPrecision::I4),
+            cuteafd_core::GqaKvFormat {
+                k: cuteafd_core::KvPrecision::I8,
+                v: cuteafd_core::KvPrecision::I4,
+            },
+        ] {
+            assert!(ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, Some(bad), None).is_err());
+        }
+        assert!(
+            ErgoKvFormats::resolve(ErgoKvFormats::DEFAULT, None, Some(cuteafd_core::KvPrecision::I4))
+                .is_err()
+        );
     }
 }

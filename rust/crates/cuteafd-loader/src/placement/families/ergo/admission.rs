@@ -609,6 +609,14 @@ impl<'a> ProductionInput<'a> {
         let (_, planes) =
             intake(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
                 .map_err(anyhow_refusal)?;
+        let transport = if spark_ranks > 0 {
+            Some(
+                host_transport(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
+                    .map_err(anyhow_refusal)?,
+            )
+        } else {
+            None
+        };
         let head_gpu = u8::try_from(gpus - 1).map_err(|_| Refusal::Overflow("Ergo GPUs"))?;
 
         let mut components = crate::placement::planner::serving::ServingOwners {
@@ -624,27 +632,6 @@ impl<'a> ProductionInput<'a> {
             },
         }
         .components(maximum_pages)?;
-
-        if spark_ranks > 0 {
-            let transport =
-                host_transport(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
-                    .map_err(anyhow_refusal)?;
-            for (id, group, bytes) in [
-                ("rings", "transport/rdma-rings", transport.rings),
-                ("egress", "transport/egress", transport.egress),
-                ("intake", "spark-intake", transport.intake),
-            ] {
-                components.extend(buffer(
-                    format!("ergo.host.{id}"),
-                    Location::PINNED,
-                    bytes,
-                    Lifetime::RESIDENT,
-                    Category::Staging,
-                    group,
-                    maximum_pages,
-                ));
-            }
-        }
 
         components.push(Component {
             activation: Activation::always(),
@@ -892,17 +879,6 @@ impl<'a> ProductionInput<'a> {
                 maximum_pages,
             ));
         }
-        if spark_ranks > 0 {
-            components.extend(buffer(
-                "ergo.partial_planes".into(),
-                Location::coordinator(0),
-                planes,
-                Lifetime::RESIDENT,
-                Category::Transport,
-                "Ergo Spark partial reply planes",
-                maximum_pages,
-            ));
-        }
         for (index, demand) in fixed.iter().enumerate() {
             if demand.bytes == 0 {
                 continue;
@@ -973,11 +949,13 @@ impl<'a> ProductionInput<'a> {
         // Spark inventory + coordinator expert arena cases per onboard count `0..=routed_count`.
         let is_exl3 = catalog.exl3().is_some();
         let tp2_partial = tp2_partial_bytes(cfg, unit_rows) as u64;
-        let base = if pair {
-            [tp2_partial + local.workspace(); 2]
+        let partial_base = if pair { [tp2_partial; 2] } else { [tp2_partial / 2, 0] };
+        let workspace_base = if pair {
+            [local.workspace(); 2]
         } else {
-            [tp2_partial / 2 + local.workspace(), 0]
+            [local.workspace(), 0]
         };
+        let workspace_assumed = local.is_unknown();
         let working = SparkWorkingSet {
             rtx_layers: vec![],
             spark_layers: (first_routed..cfg.layers).collect(),
@@ -1037,9 +1015,15 @@ impl<'a> ProductionInput<'a> {
         };
 
         let mut peaks = vec![[0u64; 2]; routed_count + 1];
-        for count in 0..=routed_count {
-            let mut sum = [0u64; 2];
-            for layer in first_routed..first_routed + count {
+        let max_case_count = if matches!(local, LocalPackage::Missing(_)) {
+            0
+        } else {
+            routed_count
+        };
+        let mut sum = [0u64; 2];
+        for count in 0..=max_case_count {
+            if count > 0 {
+                let layer = first_routed + count - 1;
                 for gpu in 0..gpus {
                     let bytes = coordinator_expert_cost(catalog, layer, gpus, gpu)?;
                     sum[gpu] = sum[gpu]
@@ -1072,14 +1056,17 @@ impl<'a> ProductionInput<'a> {
                         )),
                     }),
                 });
-                let bytes = if count == 0 {
+                let expert_arena = if count == 0 {
                     0
                 } else {
-                    base[gpu]
+                    partial_base[gpu]
                         .checked_add(sum[gpu])
                         .ok_or(Refusal::Overflow("Ergo expert arena"))?
                 };
-                peaks[count][gpu] = bytes;
+                let workspace_bytes = if count == 0 { 0 } else { workspace_base[gpu] };
+                peaks[count][gpu] = expert_arena
+                    .checked_add(workspace_bytes)
+                    .ok_or(Refusal::Overflow("Ergo expert arena"))?;
                 let end = first_routed + count;
                 let group = if pair {
                     format!("TP2 expert layer halves {first_routed}..{end}")
@@ -1089,12 +1076,58 @@ impl<'a> ProductionInput<'a> {
                 expert_components.extend(weights(
                     format!("ergo.experts.{gpu}.{count}"),
                     Location::coordinator(gpu as u8),
-                    bytes,
+                    expert_arena,
                     sum[gpu],
                     Category::Experts,
                     &group,
                     maximum_pages,
                 )?);
+                if workspace_bytes > 0 {
+                    let owner = Allocation::buffer(
+                        format!("ergo.experts.workspace.{gpu}.{count}"),
+                        Location::coordinator(gpu as u8),
+                        workspace_bytes,
+                        Lifetime::RESIDENT,
+                        Category::Workspace,
+                        if workspace_assumed {
+                            "Ergo coordinator expert workspace (conservative estimate; PROGRAMS.json absent)"
+                        } else {
+                            "Ergo coordinator expert workspace"
+                        },
+                    );
+                    expert_components.push(Component::allocation(
+                        owner,
+                        ByteCurve::fixed(workspace_bytes, maximum_pages),
+                        false,
+                        maximum_pages,
+                    ));
+                }
+            }
+            if let Some(transport) = transport.filter(|_| spark_ranks > 0 && count < routed_count) {
+                for (id, group, bytes) in [
+                    ("rings", "transport/rdma-rings", transport.rings),
+                    ("egress", "transport/egress", transport.egress),
+                    ("intake", "spark-intake", transport.intake),
+                ] {
+                    expert_components.extend(buffer(
+                        format!("ergo.host.{id}.{count}"),
+                        Location::PINNED,
+                        bytes,
+                        Lifetime::RESIDENT,
+                        Category::Staging,
+                        group,
+                        maximum_pages,
+                    ));
+                }
+                expert_components.extend(buffer(
+                    format!("ergo.partial_planes.{count}"),
+                    Location::coordinator(0),
+                    planes,
+                    Lifetime::RESIDENT,
+                    Category::Transport,
+                    "Ergo Spark partial reply planes",
+                    maximum_pages,
+                ));
             }
             for rank in 0..spark_ranks {
                 let location = Location {
@@ -1205,7 +1238,7 @@ impl<'a> ProductionInput<'a> {
 }
 
 struct Domains<'a> {
-    routed_count: usize,
+    onboard_counts: &'a [usize],
     embedding_homes: &'a [EmbeddingHome],
 }
 
@@ -1221,10 +1254,12 @@ impl Domains<'_> {
         for condition in when {
             let (variable, options): (usize, Vec<usize>) = match condition {
                 When::Onboard(count) => {
-                    if *count > self.routed_count {
-                        return Err(invalid("onboarding condition above the routed layer count"));
-                    }
-                    (onboard, vec![*count])
+                    let option = self
+                        .onboard_counts
+                        .iter()
+                        .position(|c| c == count)
+                        .ok_or_else(|| invalid("onboarding condition outside the routed domain"))?;
+                    (onboard, vec![option])
                 }
                 When::Embedding(home) => {
                     let option = self
@@ -1392,12 +1427,21 @@ impl ErgoRecipe<'_> {
 
 impl Recipe for ErgoRecipe<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        if let (LocalPackage::Missing(package), Pin::Exact(n)) = (&self.local, request.onboard) {
-            if n > 0 {
+        let missing_package = matches!(&self.local, LocalPackage::Missing(_));
+        if let LocalPackage::Missing(package) = &self.local {
+            if self.spark_ranks == 0 {
                 return Err(invalid(&format!(
-                    "{}; an explicit {n} RTX expert layers was requested",
+                    "{}; all-local placement requires an installed coordinator package",
                     LocalPackage::refusal(package)
                 )));
+            }
+            if let Pin::Exact(n) = request.onboard {
+                if n > 0 {
+                    return Err(invalid(&format!(
+                        "{}; an explicit {n} RTX expert layers was requested",
+                        LocalPackage::refusal(package)
+                    )));
+                }
             }
         }
         if !(1..=2).contains(&self.gpus)
@@ -1455,12 +1499,17 @@ impl Recipe for ErgoRecipe<'_> {
             .variables
             .push(Variable::Embedding(self.embedding_homes.clone()));
         let onboard = contract.variables.len();
+        let onboard_counts: Vec<usize> = if missing_package {
+            vec![0]
+        } else {
+            (0..=self.routed_count).collect()
+        };
         contract.variables.push(Variable::Onboard {
             layers: (self.first_routed..self.cfg.layers).collect(),
             destination: (0..self.gpus as u8).collect(),
-            counts: (0..=self.routed_count).collect(),
+            counts: onboard_counts.clone(),
         });
-        if self.spark_ranks == 0 {
+        if self.spark_ranks == 0 && !missing_package {
             for option in 0..self.routed_count {
                 contract.requires.push(Requires {
                     when: Choice {
@@ -1492,7 +1541,7 @@ impl Recipe for ErgoRecipe<'_> {
         )?);
 
         let domains = Domains {
-            routed_count: self.routed_count,
+            onboard_counts: &onboard_counts,
             embedding_homes: &self.embedding_homes,
         };
         for case in &self.cases {
@@ -1596,5 +1645,168 @@ impl PreparedErgo<'_> {
             solve_us,
             host,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{testing, PlanInput};
+
+    #[test]
+    fn all_local_placement_charges_zero_spark_transport_and_partial_planes() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = PlanInput::open(dir.path()).unwrap();
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let prefill = PrefillPlan {
+            unit_rows: 1024,
+            waves: 1,
+            span_rows: 1024,
+        };
+        let projections = crate::families::ergo::weight_layout::projections_with_manifest(
+            &cfg,
+            &core,
+            2,
+            prefill.unit_rows as usize,
+            None,
+        )
+        .unwrap();
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
+        let context = 262_144u64;
+        let mut pool_facts = crate::placement::PoolFacts::new(
+            Context::resolve(context, Some(context)),
+            None,
+            PAGE_ROWS,
+        );
+        pool_facts.memory = cache
+            .geometry
+            .ranks
+            .iter()
+            .map(|r| crate::placement::PoolMemory {
+                available_bytes: 512 * GIB,
+                bytes_per_unit: r.persistent_unit_bytes,
+            })
+            .collect();
+        let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+        let host = HostInput {
+            total: 512 * GIB,
+            available: 512 * GIB,
+            reserve: 8 << 30,
+            prefix_bytes: Some(0),
+            prefix_entries: 0,
+            device_sampling: true,
+        };
+        let spark_cap = 115 * GIB;
+        let make_budgets = || {
+            let mut b = (0..2)
+                .map(|gpu| {
+                    planned_budget(
+                        gpu,
+                        512 * GIB,
+                        512 * GIB,
+                        crate::placement::reserve::gpu("ergo"),
+                        crate::placement::ArchContext::for_device(
+                            "sm_120",
+                            crate::placement::inventory::PRO_TOTAL_BYTES,
+                        )
+                        .context_bytes,
+                    )
+                })
+                .collect::<Vec<_>>();
+            b.extend((0..4).map(|rank| spark_budget(rank, spark_cap)));
+            b
+        };
+        let run_case = |onboard: Onboard| {
+            let prepared = ProductionInput {
+                full_format: cache.full_format,
+                sliding_format: cache.sliding_format,
+                cfg: &cfg,
+                core: &core,
+                projections: projections.clone(),
+                catalog,
+                budgets: make_budgets(),
+                host,
+                prefill,
+                bf16_target_head: serving::BlasHead::Gemm,
+                embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
+                slots: 16,
+                decode_rows: 64,
+                mark_slots: 0,
+                context,
+                pool: pool.clone(),
+                partial_reply_formats: SparkReplyFormats::default(),
+                local: LocalPackage::Installed(134_283_968),
+                fixed: Vec::new(),
+                decode_graphs: true,
+            }
+            .prepare()
+            .unwrap();
+            prepared
+                .admit(production_request(
+                    Context::resolve(context, Some(context)),
+                    None,
+                    onboard,
+                    PrefillShape {
+                        rows: prefill.unit_rows,
+                        waves: prefill.waves,
+                    },
+                    Operation::Serving,
+                    Some(ResidentWeights(512 * GIB)),
+                    SparkReplyFormats::default(),
+                ))
+                .unwrap()
+        };
+
+        // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
+        // and charges zero Spark transport or partial-reply planes.
+        let local_only = run_case(Onboard::Auto);
+        assert_eq!(local_only.placement.onboard_layers, 63);
+        assert_eq!(local_only.spark.spark_ranks, 0);
+        assert!(local_only.spark.spark_layers.is_empty());
+        for loc in [Location::HOST, Location::PINNED] {
+            let host_items = local_only.solved.items(loc).unwrap();
+            for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+                assert!(
+                    !host_items.iter().any(|item| item.group == group),
+                    "all-local placement must not charge {group}"
+                );
+            }
+        }
+        assert!(
+            !local_only
+                .solved
+                .items(Location::coordinator(0))
+                .unwrap()
+                .iter()
+                .any(|item| item.group == "Ergo Spark partial reply planes"),
+            "all-local placement must not charge Spark partial reply planes"
+        );
+
+        // Contrasting partial Spark placement (12 local, 51 on Sparks) charges transport + partials.
+        let partial = run_case(Onboard::Layers(12));
+        assert_eq!(partial.placement.onboard_layers, 12);
+        assert_eq!(partial.spark.spark_ranks, 4);
+        assert_eq!(partial.spark.spark_layers.len(), 51);
+        let pinned_items = partial.solved.items(Location::PINNED).unwrap();
+        for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+            assert!(
+                pinned_items.iter().any(|item| item.group == group && item.bytes > 0),
+                "partial Spark placement must charge {group}"
+            );
+        }
+        assert!(
+            partial
+                .solved
+                .items(Location::coordinator(0))
+                .unwrap()
+                .iter()
+                .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0),
+            "partial Spark placement must charge Spark partial reply planes"
+        );
     }
 }

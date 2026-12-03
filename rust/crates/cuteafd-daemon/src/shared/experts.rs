@@ -253,7 +253,7 @@ mod load_order_tests {
                 let load = |layer| -> Result<(Vec<u8>, [usize; 3])> {
                     let budget = tensors.layer_load(layer, 6, rank, Slicing::Blocks(128))?;
                     let mut bytes = Vec::new();
-                    for expert in 0..shape.experts { for projection in Fp8Projection::ALL {
+                    for expert in 0..shape.experts { for &projection in tensors.projections() {
                         let (w, s) = tensors.slice_bytes_with(projection, 6, rank, Slicing::Blocks(128))?;
                         let (mut w, mut s) = (vec![0; w], vec![0; s]);
                         tensors.read_slice_with(layer, expert, projection, 6, rank, Slicing::Blocks(128),

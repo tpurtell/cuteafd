@@ -408,6 +408,13 @@ pub(super) fn layout(
         .insert("routed expert weights".into(), experts);
 
     let placed = admitted.placement;
+    if placed.onboard_layers > 0 {
+        if let shared::LocalPackage::Unknown(estimate) = admitted.local {
+            memory.notes.push(format!(
+                "Ergo coordinator expert workspace: {estimate} B conservative estimate (PROGRAMS.json absent; onboarded plan is qualified pending installed package manifest)"
+            ));
+        }
+    }
     let record = opts.ergo_kv.full.record_bytes(cfg.kv_heads, cfg.head_dim);
     let ring_bytes = shared::ring_rows(cfg).unwrap_or(0)
         * opts
@@ -537,12 +544,26 @@ fn planned_code(
     is_exl3: bool,
 ) -> anyhow::Result<Vec<Demand>> {
     let gpus = cards.len();
+    let expert_tag = if is_exl3 { "exl3" } else { "mxfp4" };
     let path = opts.workspace_manifest.as_deref().or_else(|| {
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
         path.is_file().then_some(path)
     });
     let Some(path) = path else {
-        return Ok(Vec::new());
+        return (0..gpus)
+            .map(|rank| {
+                let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
+                let code = crate::placement::inventory::loaded_code_allowance(
+                    "ergo",
+                    expert_tag,
+                    gpus == 2,
+                    rank as u8,
+                    arch,
+                    None,
+                );
+                shared::code_demand(rank, code.bytes)
+            })
+            .collect();
     };
     let manifest = input.manifest(path)?;
     let programs = shared::program_set_with_formats(
@@ -551,7 +572,6 @@ fn planned_code(
         opts.ergo_kv.full,
         opts.ergo_kv.sliding,
     );
-    let expert_tag = if is_exl3 { "exl3" } else { "mxfp4" };
     (0..gpus)
         .map(|rank| {
             let mut programs = programs.clone();

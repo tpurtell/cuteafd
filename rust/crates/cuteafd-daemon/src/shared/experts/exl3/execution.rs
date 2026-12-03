@@ -312,6 +312,9 @@ impl Manifest {
             Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
         }
     }
+    fn is_gated(&self) -> bool {
+        self.activation.as_deref() != Some("relu2")
+    }
     fn validate_native_contract(&self) -> Result<()> {
         self.codebook()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
@@ -348,6 +351,13 @@ impl Manifest {
             "EXL3 export/residency geometry mismatch");
         ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation()),
             "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
+        if !self.is_gated() {
+            ensure!(
+                layout.buffers.iter().all(|buffer| buffer.name != "gate_suh")
+                    && layout.projection_counts.iter().all(|counts| counts[0] == 0),
+                "ungated EXL3 residency may not carry gate_suh or gate experts"
+            );
+        }
         let topk = if matches!(layout.layer, cuteafd_loader::V41Exl3Layer::Dspark(_))
             && geometry.family() == Some("v41") { 3 } else { geometry.topk as usize };
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
@@ -463,6 +473,38 @@ impl<'a> Exl3Workspace<'a> {
         }
         Ok(())
     }
+}
+
+/// Bind per-layer rotation pointers according to the manifest's gatedness:
+/// gated exports require resident `gate_suh`, whereas ungated (`relu2`)
+/// residencies omit `gate_suh` cleanly and only bind an inert `gate_suh_ptr`
+/// slot if the compiled object declares one in `pointer_slots`.
+fn bind_suh_pointers(
+    gated: bool,
+    objects: &[Object],
+    pointers: &mut BTreeMap<String, CuteafdDeviceBuffer>,
+    up_suh: CuteafdDeviceBuffer,
+    gate_suh: Option<CuteafdDeviceBuffer>,
+) -> Result<()> {
+    pointers.insert("up_suh_ptr".into(), up_suh);
+    if gated {
+        pointers.insert(
+            "gate_suh_ptr".into(),
+            gate_suh.context("missing EXL3 device buffer gate_suh")?,
+        );
+    } else {
+        ensure!(
+            gate_suh.is_none(),
+            "ungated EXL3 residency unexpectedly contains gate_suh"
+        );
+        if objects
+            .iter()
+            .any(|object| object.pointer_slots.iter().any(|slot| slot == "gate_suh_ptr"))
+        {
+            pointers.insert("gate_suh_ptr".into(), up_suh);
+        }
+    }
+    Ok(())
 }
 
 /// Bind the per-layer pointers an epilogue's objects read: the sum object is
@@ -957,6 +999,7 @@ impl<'a> Exl3Execution<'a> {
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
         let mut layers = Vec::with_capacity(weights.len());
+        let gated = meta.is_gated();
         for weight in weights.iter() {
             let mut pointers = pointers.clone();
             for (target, source) in [
@@ -964,12 +1007,17 @@ impl<'a> Exl3Execution<'a> {
                 ("global_to_combined_ptr", "global_to_combined"),
                 ("expert_map_ptr", "global_to_combined"),
                 ("intermediate_rotations_ptr", "intermediate_rotations"),
-                ("gate_suh_ptr", "gate_suh"),
-                ("up_suh_ptr", "up_suh"),
                 ("svh_ptr", "down_svh"),
             ] {
                 pointers.insert(target.into(), weight.buffer(source)?);
             }
+            bind_suh_pointers(
+                gated,
+                &meta.objects,
+                &mut pointers,
+                weight.buffer("up_suh")?,
+                weight.buffer("gate_suh").ok(),
+            )?;
             let mut pointers = layer_pointers(epilogue, &pointers)?;
             let mut values = BTreeMap::from([
                 ("active_m".into(), 1),
@@ -1756,6 +1804,100 @@ mod tests {
             value["direct"] = direct.into();
             assert!(parse(value).group_rows().is_err());
         }
+    }
+
+    #[test]
+    fn ungated_relu2_exl3_residency_and_execution_bind_without_gate_suh() -> Result<()> {
+        use cuteafd_loader::{
+            plan::testing::write_ergo_mc_snapshot, Exl3Codebook, V41Exl3Layer, V41Exl3Residency,
+            V41Exl3ResidentBuffer,
+        };
+        let dir = tempfile::tempdir()?;
+        write_ergo_mc_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let ergo = cuteafd_core::ExpertGeometry::ERGO;
+        let residency = catalog.exl3().unwrap().balanced_residency(V41Exl3Layer::Backbone(1), 6, 0)?;
+        assert!(residency.buffers.iter().all(|b| b.name != "gate_suh"));
+        assert!(residency.projection_counts.iter().all(|c| c[0] == 0));
+        assert_eq!(residency.loads.len(), residency.experts * 6);
+
+        let manifest_json = |pointer_slots: &[&str]| serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "output_dtype": "bf16",
+            "sparkinfer_revision": "test",
+            "hidden": ergo.hidden,
+            "intermediate": residency.intermediate,
+            "experts": ergo.experts,
+            "capacity": 16,
+            "top_k": ergo.topk,
+            "bits": residency.tiers,
+            "codebook": if residency.codebook == Exl3Codebook::Mul1 { serde_json::json!("mul1") } else { serde_json::Value::Null },
+            "swiglu_limit": serde_json::Value::Null,
+            "activation": "relu2",
+            "direct": false,
+            "sms": 48,
+            "blocks_per_sm": 1,
+            "descriptor_rows": if residency.unit_map.is_some() { 7 } else { 3 },
+            "native_info_version": if residency.unit_map.is_some() { 3 } else { 2 },
+            "buffers": {},
+            "objects": [{
+                "label": "v41_exl3_core",
+                "pointer_slots": pointer_slots,
+                "scalar_slots": ["active_m"]
+            }],
+            "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}
+        });
+
+        let clean_meta: Manifest = serde_json::from_value(manifest_json(&["up_suh_ptr", "svh_ptr"]))?;
+        clean_meta.validate_residency(&residency, ergo)?;
+
+        let up = CuteafdDeviceBuffer { ptr: 0x2000usize as *mut c_void, bytes: 128, ..Default::default() };
+        let gate = CuteafdDeviceBuffer { ptr: 0x1000usize as *mut c_void, bytes: 128, ..Default::default() };
+        let svh = CuteafdDeviceBuffer { ptr: 0x3000usize as *mut c_void, bytes: 128, ..Default::default() };
+        let mut omitted = BTreeMap::from([("svh_ptr".to_string(), svh)]);
+        bind_suh_pointers(clean_meta.is_gated(), &clean_meta.objects, &mut omitted, up, None)?;
+        assert_eq!(omitted.get("up_suh_ptr").map(|b| b.ptr), Some(up.ptr));
+        assert!(!omitted.contains_key("gate_suh_ptr"));
+        let built = Table::build(&clean_meta.objects[0], &omitted, &BTreeMap::from([("active_m".into(), 4)]))?;
+        assert_eq!(built.pointers, vec![up.ptr, svh.ptr]);
+
+        // Shared core ABI carrying dead `gate_suh_ptr` slot binds without requiring `gate_suh` buffer.
+        let compat_meta: Manifest = serde_json::from_value(manifest_json(&["gate_suh_ptr", "up_suh_ptr", "svh_ptr"]))?;
+        let mut compat = BTreeMap::from([("svh_ptr".to_string(), svh)]);
+        bind_suh_pointers(compat_meta.is_gated(), &compat_meta.objects, &mut compat, up, None)?;
+        assert_eq!(compat.get("gate_suh_ptr").map(|b| b.ptr), Some(up.ptr));
+        let compat_built = Table::build(&compat_meta.objects[0], &compat, &BTreeMap::from([("active_m".into(), 1)]))?;
+        assert_eq!(compat_built.pointers, vec![up.ptr, up.ptr, svh.ptr]);
+
+        // Reject an unexpected `gate_suh` buffer on ungated residency, and reject missing `gate_suh` on gated.
+        assert!(bind_suh_pointers(false, &clean_meta.objects, &mut BTreeMap::new(), up, Some(gate)).is_err());
+        assert!(bind_suh_pointers(true, &clean_meta.objects, &mut BTreeMap::new(), up, None).is_err());
+        let bad_residency = V41Exl3Residency {
+            buffers: vec![
+                residency.buffers[0].name.clone(),
+            ]
+            .into_iter()
+            .zip(residency.buffers.iter().take(1))
+            .map(|(name, b)| V41Exl3ResidentBuffer { name, bytes: b.bytes, initial_words: b.initial_words.clone() })
+            .chain([V41Exl3ResidentBuffer { name: "gate_suh".into(), bytes: 64, initial_words: vec![] }])
+            .chain(residency.buffers.iter().skip(1).map(|b| V41Exl3ResidentBuffer {
+                name: b.name.clone(), bytes: b.bytes, initial_words: b.initial_words.clone(),
+            }))
+            .collect(),
+            projection_counts: vec![[1, 0, 0]],
+            loads: vec![],
+            unit_map: residency.unit_map.clone(),
+            layer: residency.layer,
+            world: residency.world,
+            rank: residency.rank,
+            codebook: residency.codebook,
+            intermediate_start: residency.intermediate_start,
+            experts: residency.experts,
+            intermediate: residency.intermediate,
+            tiers: residency.tiers.clone(),
+        };
+        assert!(clean_meta.validate_residency(&bad_residency, ergo).is_err());
+        Ok(())
     }
 
 }
