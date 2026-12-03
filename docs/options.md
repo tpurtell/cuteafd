@@ -627,8 +627,9 @@ than one is not a tool call. Constrained tool decoding (required or named
 `tool_choice`, strict tools, or decoding assistance) refuses with HTTP 400 a
 parameter that admits a string beside another JSON type (for example
 `["string","null"]` or a string|integer union) and root `patternProperties`
-that match a declared parameter. Any tool refuses `$id`, anchors and `$ref`
-other than local `#/$defs/...` or `#/definitions/...`. Use GPU embedding and
+that match a declared parameter. Any tool refuses `$id`, anchors, `$ref` other
+than root-level local `#/$defs/...` or `#/definitions/...`, nested definitions
+beside references, and the Draft 3/4 dialect. Use GPU embedding and
 device token selection; Spark expert replies are native FP32 (no format
 override).
 
