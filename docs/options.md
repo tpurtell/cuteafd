@@ -617,10 +617,20 @@ envelope (188 MiB per rank on 1 RTX, 282/280 MiB on ranks 0/1 of 2 RTX) as above
 `HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers and
 runs with decode graphs under the same graph reserve.
 The min layout requires current per-rank Spark memory samples.
-Text-only OpenAI-compatible serving uses `GATEWAY=off` and
-`ADDR=127.0.0.1:8000` by default; non-loopback requires API key authentication.
-Tool/media/schema requests are not qualified. Use GPU embedding and device
-token selection; Spark expert replies are native FP32 (no format override).
+Serving listens on `ADDR=127.0.0.1:8000` by default; non-loopback requires API
+key authentication. Chat tool calling, `developer`/`tool` roles, structured
+outputs (`response_format` JSON object, JSON schema and regex) and the gateway
+routes (`/v1/messages`, `/v1/responses`, `/v1/realtime`; `GATEWAY` defaults
+on) are supported; image and audio input are not. Arguments resolve as the
+checkpoint decoder does, so a call whose arguments match no reading or more
+than one is not a tool call. Constrained tool decoding (required or named
+`tool_choice`, strict tools, or decoding assistance) refuses with HTTP 400 a
+parameter that admits a string beside another JSON type (for example
+`["string","null"]` or a string|integer union) and root `patternProperties`
+that match a declared parameter. Any tool refuses `$id`, anchors and `$ref`
+other than local `#/$defs/...` or `#/definitions/...`. Use GPU embedding and
+device token selection; Spark expert replies are native FP32 (no format
+override).
 
 KV caches. On the six MLA-DSA layers, `MLA_KV_CACHE` selects `fp8` (default,
 656 B/token/layer), `bf16` (1,152 B), `i8` (672 B), `i8:i8` (608 B),

@@ -9,7 +9,11 @@
 //! schema, at most 256 combinations remain, and exactly one combination must
 //! satisfy the tool's whole parameter schema. No match and ambiguity are
 //! rejected, strict or not. Schemas use the decoder's dialect: the declared
-//! `$schema`, else Draft 2020-12, with `format` an annotation.
+//! `$schema`, else Draft 2020-12, with `format` an annotation. Parity holds
+//! for local `#/$defs/...` and `#/definitions/...` references only: a tool
+//! whose parameters use any other `$ref`, `$id` or anchor scoping is refused,
+//! since a detached property validator would not resolve it as the decoder's
+//! root-scoped `evolve` does.
 //!
 //! The shared engine emits text chunks, so generated marker-looking strings
 //! have the same interpretation as the checkpoint's string-completion parser
@@ -84,9 +88,34 @@ fn compile(schema: &Value, dialect: Option<&Value>) -> Result<jsonschema::JSONSc
     options.compile(schema).map_err(|error| error.to_string())
 }
 
+/// A reference layout the detached property validators cannot resolve as
+/// the root does: any `$ref` other than a local `$defs`/`definitions`
+/// pointer, and any `$id` or anchor (they change the resolution scope).
+/// Property-name maps and literal values are data, not schema keywords.
+pub(super) fn unsupported_reference(schema: &Value) -> Option<String> {
+    match schema {
+        Value::Array(items) => items.iter().find_map(unsupported_reference),
+        Value::Object(object) => object.iter().find_map(|(key, value)| match key.as_str() {
+            "$id" => Some(format!("$id {value}")),
+            "$anchor" | "$dynamicAnchor" | "$dynamicRef" | "$recursiveAnchor" | "$recursiveRef" => Some(key.clone()),
+            "$ref" => (!value.as_str().is_some_and(|r| r.starts_with("#/$defs/") || r.starts_with("#/definitions/")))
+                .then(|| format!("$ref {value}")),
+            "enum" | "const" | "default" | "examples" => None,
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" =>
+                value.as_object().and_then(|map| map.values().find_map(unsupported_reference)),
+            _ => unsupported_reference(value),
+        }),
+        _ => None,
+    }
+}
+
 impl Schema {
     fn new(tool: &ToolDefinition) -> Result<Self, String> {
         let root = &tool.parameters;
+        if let Some(found) = unsupported_reference(root) {
+            return Err(format!("ERNIE tool {} parameters use an unsupported reference layout ({found}); \
+                use local #/$defs/ or #/definitions/ references without $id or anchors", tool.name));
+        }
         let dialect = root.get("$schema");
         let invalid = |error: String| format!("ERNIE tool {} parameters are not a valid JSON schema: {error}", tool.name);
         let properties = root.get("properties").and_then(Value::as_object).into_iter().flatten()
