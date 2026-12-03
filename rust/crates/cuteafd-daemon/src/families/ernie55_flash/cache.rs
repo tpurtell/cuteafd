@@ -92,11 +92,11 @@ impl HcaBatch {
         Self::new(&spans, state_slots, table_stride)
     }
 
-    /// Crop complete request spans to an at-most-eight-member native wave.
+    /// Crop complete request spans to one native verify wave (up to 64 total rows).
     /// Compressor source rows and sequence numbers are local to the launch;
     /// transient SWA indices stay relative to the **whole** 64-row transaction.
     pub(super) fn verify_wave(&self, members: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> Result<Self> {
-        ensure!(!members.is_empty() && members.len() <= 8 && !rows.is_empty() && rows.end <= self.positions.len()
+        ensure!(!members.is_empty() && members.len() <= 64 && !rows.is_empty() && rows.end <= self.positions.len()
             && self.positions.len() <= 64 && self.swa_commit.len() == self.positions.len()
             && self.sequence_ids[rows.start] == members.start as i32 && self.sequence_ids[rows.end - 1] == members.end as i32 - 1
             && self.compressor[rows.start][2] == rows.start as i32 && self.compressor[rows.end - 1][3] == rows.end as i32,

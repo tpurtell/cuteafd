@@ -219,11 +219,15 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                 self.cancellation.check()?;
                 write.publish()?;
             }
-            let members = active.complete_members()?;
-            self.cancellation.check()?;
-            for (member, logits) in members {
+            if first.is_some() {
+                active.complete_async()?;
+            } else {
+                let members = active.complete_members()?;
                 self.cancellation.check()?;
-                consume(member, logits)?;
+                for (member, logits) in members {
+                    self.cancellation.check()?;
+                    consume(member, logits)?;
+                }
             }
             Ok(())
         })();
@@ -299,7 +303,6 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                 unsafe { self.unit_mode(&wave.input, ExpertV2SourceKind::Decode, Some(wave.first), &mut |_,_| Ok(()))?; }
             }
             unsafe { self.rank.project_draft()?; }
-            self.rank.stream.drain()?;
             self.healthy()?;
             let logits = super::transformed_view(self.rank.head_unit.buffer("transformed")?, pass.rows(), self.rank.cfg.vocab, &self.rank.stream)?;
             self.speculative = Some(pass);

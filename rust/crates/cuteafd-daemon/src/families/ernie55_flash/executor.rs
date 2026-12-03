@@ -391,7 +391,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             input,
             at: 0,
             flipped: false,
-            head_count: 0, head_first: 0,
+            head_count: 0, head_first: 0, drain_on_drop: true,
         };
         unit.embed()?;
         Ok(unit)
@@ -568,6 +568,7 @@ pub(crate) struct ActiveUnit<'r, 'w, 'a, 'i> {
     flipped: bool,
     head_count: usize,
     head_first: usize,
+    drain_on_drop: bool,
 }
 
 /// Decode borrows the append metadata while retaining its independent
@@ -773,13 +774,23 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
     pub fn complete_members(&self) -> Result<Vec<(usize, DeviceLogits)>> {
         Ok(member_logits(&self.input.get().heads, self.complete()?))
     }
+
+    /// Marks this unit complete without draining when the caller reads `transformed`
+    /// asynchronously on the same stream (or synchronizes it via `BlockingWait`).
+    pub fn complete_async(&mut self) -> Result<()> {
+        ensure!(self.next().is_none(), "ERNIE unit has incomplete stages");
+        self.drain_on_drop = false;
+        Ok(())
+    }
 }
 
 impl Drop for ActiveUnit<'_, '_, '_, '_> {
     fn drop(&mut self) {
-        self.owner
-            .stream
-            .drain_or_abort("ERNIE ordinary active unit teardown");
+        if self.drain_on_drop {
+            self.owner
+                .stream
+                .drain_or_abort("ERNIE ordinary active unit teardown");
+        }
     }
 }
 
@@ -1010,7 +1021,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let append = DecodeAppend::new_score(sequences, self.ranks[0].batch_limits(), pool)?;
         let logits = unsafe { self.execute_resident_unit(&append.input)? }
             .context("ERNIE decode produced no rank-0 logits")?;
-        append.publish_score(sequences, || self.require_live())?;
+        append.publish_score(sequences, || {
+            for r in &self.ranks {
+                r.stream.drain()?;
+            }
+            self.require_live()
+        })?;
         Ok(logits)
     }
 
@@ -1201,9 +1217,6 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             }
             Some(transformed_view(buffers.transformed, selected.len(), cfg.vocab, &a.stream)?)
         };
-        for r in &self.ranks {
-            r.stream.drain()?;
-        }
         self.require_live()?;
         Ok(logits)
     }

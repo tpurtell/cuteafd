@@ -462,13 +462,14 @@ fn installed_ernie55_draft_arena_and_workspace_owners() -> Result<()> {
                     expert_end += region.bytes();
                 }
                 let items = &solved.devices[rank].items;
+                let draft_rows = crate::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
                 let stages = crate::families::ernie55_flash::fit::draft_stage_arena(&cfg, rank, ranks)?;
-                assert_eq!(stages.view("query").unwrap().bytes(), 56 * 64 / ranks * 512 * 2);
-                assert_eq!(stages.view("ffn_gate").unwrap().bytes(), 56 * plan.linears["model.mtp.0.block_sparse_moe.shared_experts.w1"].shape[0] * 2);
+                assert_eq!(stages.view("query").unwrap().bytes(), draft_rows * 64 / ranks * 512 * 2);
+                assert_eq!(stages.view("ffn_gate").unwrap().bytes(), draft_rows * plan.linears["model.mtp.0.block_sparse_moe.shared_experts.w1"].shape[0] * 2);
                 assert_eq!(stages.view("latent_partial").is_some(), ranks == 2);
                 assert_eq!(items.iter().find(|i| i.group == "dSpark stage workspace").unwrap().bytes, stages.bytes() as u64);
                 let head = crate::families::ernie55_flash::fit::proposal_arena(rank, ranks)?;
-                assert_eq!(head.view("logits").unwrap().bytes(), 56 * 201216 / ranks * 4);
+                assert_eq!(head.view("logits").unwrap().bytes(), draft_rows * 201216 / ranks * 4);
                 assert_eq!(head.view("confidence").is_some(), rank == 0);
                 assert_eq!(head.view("peer_choices").is_some(), ranks == 2 && rank == 0);
                 assert_eq!(items.iter().find(|i| i.group == "dSpark proposal head").unwrap().bytes, head.bytes() as u64);

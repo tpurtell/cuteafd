@@ -24,8 +24,9 @@ int32_t cuteafd_v41_dspark_attention_initialize_width(int32_t width);
 int32_t cuteafd_v41_dspark_attention_fp8_width(const uint16_t* query, const uint8_t* ring,
     const uint16_t* draft, const float* sink, const cuteafd_v41_attention_window_t* windows,
     uint16_t* output, int32_t requests, int32_t slots, int32_t width, void* stream);
-// ERNIE width-seven dSpark uses fixed eight-request waves. first_row identifies
-// the oldest committed row in the physical 128-record ring; slot=-1 masks a member.
+// ERNIE width-seven dSpark supports up to 16-request waves (runtime members in
+// 1..=16). first_row identifies the oldest committed row in the physical
+// 128-record ring; slot=-1 masks a member.
 typedef struct cuteafd_ernie55_draft_window {
     int32_t slot;
     uint32_t first_row;
@@ -34,7 +35,7 @@ typedef struct cuteafd_ernie55_draft_window {
 int32_t cuteafd_ernie55_draft_attention_initialize(int32_t heads);
 int32_t cuteafd_ernie55_draft_attention(const uint16_t* query, const uint8_t* ring,
     const uint16_t* draft, const float* sink, const cuteafd_ernie55_draft_window_t* windows,
-    uint16_t* output, int32_t slots, int32_t heads, void* stream);
+    uint16_t* output, int32_t members, int32_t slots, int32_t heads, void* stream);
 #ifdef __cplusplus
 }
 #endif

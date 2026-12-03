@@ -27,7 +27,7 @@ impl Accepted {
         for (seq, &keep) in counts.iter().enumerate() {
             let span = batch.compressor.get(first).context("ERNIE missing verify span")?;
             let end = usize::try_from(span[3])?;
-            ensure!(first < end && end <= rows && end - first <= 8 && keep <= end - first,
+            ensure!(first < end && end <= rows && end - first <= MAX_ROWS && keep <= end - first,
                 "ERNIE deferred HCA accepted extent");
             let limit = i32::try_from(first + keep)?;
             for row in first..end {
@@ -81,6 +81,7 @@ pub(super) struct DeferredHca<'a> {
     stream: Rc<Stream<'a>>,
     arena: DeviceArena<'a, arena_class::ReadWrite>,
     upload: HostAllocation<'a>,
+    upload_fence: super::UploadFence<'a>,
     layers: Vec<usize>,
     active: Option<Progress>,
     poisoned: bool,
@@ -95,7 +96,8 @@ impl<'a> DeferredHca<'a> {
             let arena = workspace_arena(device.library, admitted.deferred.clone(),
                 ArenaTag::drafter_workspace("ernie55_flash/verify-hca"))?;
             let upload = HostAllocation::new(device.library, fit::VERIFY_META_BYTES, Tag::staging("ernie55_flash/verify-hca"))?;
-            Ok(Self { stream, arena, upload, layers, active: None, poisoned: false })
+            let upload_fence = super::UploadFence::new(device)?;
+            Ok(Self { stream, arena, upload, upload_fence, layers, active: None, poisoned: false })
         })
     }
 
@@ -131,6 +133,7 @@ impl<'a> DeferredHca<'a> {
 
     unsafe fn enqueue(&mut self, accepted: &Accepted, forward: &Forward<'_, 'a>, cache: &CacheRank<'a>) -> Result<()> {
         let device = self.stream.device;
+        self.upload_fence.wait_before_reuse()?;
         device.run(|| unsafe {
             let meta = self.arena.view("accepted", fit::VERIFY_META_BYTES)?.buffer;
             let bytes = accepted.compressor.len() * 5 * 4;
@@ -138,6 +141,7 @@ impl<'a> DeferredHca<'a> {
                 dest.copy_from_slice(&word.to_ne_bytes());
             }
             device.library.copy_h2d_async(meta, &self.upload.bytes()[..bytes], self.stream.raw)?;
+            self.upload_fence.record(&self.stream)?;
             for (ordinal, &layer) in self.layers.iter().enumerate() {
                 forward.commit_hca(layer, ordinal, self.planes(ordinal)?, meta, accepted.compressor.len(), &accepted.swa, cache, &self.stream)?;
             }
@@ -151,6 +155,7 @@ impl<'a> DeferredHca<'a> {
             self.poisoned = true;
             return Err(error);
         }
+        self.upload_fence.clear();
         self.active = None;
         Ok(())
     }
@@ -158,7 +163,8 @@ impl<'a> DeferredHca<'a> {
 
 /// # Safety
 /// The caller owns the producing rank(s), verified source spans and private
-/// pages. No SWA staging or receipt may be reused until this operation drains.
+/// pages on each rank's serialized stream. No host sync occurs on success; host
+/// staging is event-fenced against reuse and SWA staging stays exclusive on stream.
 pub(super) unsafe fn accept<'a>(ranks: &mut [(&mut DeferredHca<'a>, &Forward<'_, 'a>, &CacheRank<'a>)],
     accepted: &Accepted, check_health: impl Fn() -> Result<()>) -> Result<()> {
     ensure!(matches!(ranks.len(), 1 | 2), "ERNIE deferred HCA rank inventory");
@@ -166,13 +172,13 @@ pub(super) unsafe fn accept<'a>(ranks: &mut [(&mut DeferredHca<'a>, &Forward<'_,
     check_health()?;
     let result = (|| {
         for (rank, forward, cache) in ranks.iter_mut() { unsafe { rank.enqueue(accepted, forward, cache)?; } }
-        for (rank, _, _) in ranks.iter() { rank.stream.drain()?; }
         check_health()
     })();
     if let Err(error) = result {
         for (rank, _, _) in ranks.iter_mut() {
             rank.poisoned = true;
             rank.stream.drain_or_abort("ERNIE partially submitted HCA commit");
+            rank.upload_fence.clear();
         }
         return Err(error);
     }
@@ -193,29 +199,36 @@ mod tests {
     fn ernie_deferred_accept_matches_ordinary_commit_rows_at_group_and_page_boundaries() -> Result<()> {
         let pages_a = [19, 3];
         let pages_b = [41, 8];
-        let source = [Span { slot: 63, start: 126, rows: 7, pages: &pages_a },
-            Span { slot: 2, start: 254, rows: 8, pages: &pages_b }];
-        let batch = HcaBatch::new(&source, 64, 2)?;
-        for a in 0..=source[0].rows {
-            for b in 0..=source[1].rows {
-                let counts = [a,b];
-                let accept = Accepted::new(&batch, &counts)?;
-                let mut selected = Vec::new();
-                let mut swa = Vec::new();
-                for (seq, (&keep, s)) in counts.iter().zip(&source).enumerate() {
-                    if keep == 0 { continue; }
-                    let ordinary = HcaBatch::new(&[Span { rows: keep, slot: s.slot, start: s.start, pages: s.pages }], 64, 2)?;
-                    let offset = if seq == 0 {0} else {source[0].rows as i32};
-                    for meta in ordinary.compressor { selected.push([meta[0],meta[1],meta[4]]); }
-                    swa.extend(ordinary.swa_commit.iter().map(|&(src,dst)| (src+offset,dst)));
+        for source in [
+            [Span { slot: 63, start: 126, rows: 7, pages: &pages_a },
+                Span { slot: 2, start: 254, rows: 8, pages: &pages_b }],
+            [Span { slot: 63, start: 120, rows: 16, pages: &pages_a },
+                Span { slot: 2, start: 254, rows: 8, pages: &pages_b }],
+        ] {
+            let batch = HcaBatch::new(&source, 64, 2)?;
+            for a in 0..=source[0].rows {
+                for b in 0..=source[1].rows {
+                    let counts = [a, b];
+                    let accept = Accepted::new(&batch, &counts)?;
+                    let mut selected = Vec::new();
+                    let mut swa = Vec::new();
+                    for (seq, (&keep, s)) in counts.iter().zip(&source).enumerate() {
+                        if keep == 0 { continue; }
+                        let ordinary = HcaBatch::new(&[Span { rows: keep, slot: s.slot, start: s.start, pages: s.pages }], 64, 2)?;
+                        let offset = if seq == 0 {0} else {source[0].rows as i32};
+                        for meta in ordinary.compressor { selected.push([meta[0],meta[1],meta[4]]); }
+                        swa.extend(ordinary.swa_commit.iter().map(|&(src,dst)| (src+offset,dst)));
+                    }
+                    let active: Vec<_> = accept.compressor.iter().enumerate().filter(|(row, m)| (*row as i32) < m[3])
+                        .map(|(_,m)| [m[0],m[1],m[4]]).collect();
+                    assert_eq!(active, selected);
+                    assert_eq!(accept.swa, swa);
                 }
-                let active: Vec<_> = accept.compressor.iter().enumerate().filter(|(row, m)| (*row as i32) < m[3])
-                    .map(|(_,m)| [m[0],m[1],m[4]]).collect();
-                assert_eq!(active, selected);
-                assert_eq!(accept.swa, swa);
+            }
+            for invalid in [&[source[0].rows + 1, 0][..], &[0, source[1].rows + 1], &[1], &[]] {
+                assert!(Accepted::new(&batch, invalid).is_err());
             }
         }
-        for invalid in [&[8,0][..], &[0,9], &[1], &[]] { assert!(Accepted::new(&batch, invalid).is_err()); }
         Ok(())
     }
 }

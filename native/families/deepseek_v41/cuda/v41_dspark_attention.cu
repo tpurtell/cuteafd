@@ -198,8 +198,9 @@ extern "C" int32_t cuteafd_ernie55_draft_attention_initialize(int32_t heads) {
 }
 extern "C" int32_t cuteafd_ernie55_draft_attention(const uint16_t* query, const uint8_t* ring,
     const uint16_t* draft, const float* sink, const cuteafd_ernie55_draft_window_t* windows,
-    uint16_t* output, int32_t slots, int32_t heads, void* stream) {
-  if (heads == 32) return launch_attention<7,32>(query,ring,draft,sink,windows,output,8,slots,stream);
-  if (heads == 64) return launch_attention<7,64>(query,ring,draft,sink,windows,output,8,slots,stream);
+    uint16_t* output, int32_t members, int32_t slots, int32_t heads, void* stream) {
+  if (members < 1 || members > 16) return cudaErrorInvalidValue;
+  if (heads == 32) return launch_attention<7,32>(query,ring,draft,sink,windows,output,members,slots,stream);
+  if (heads == 64) return launch_attention<7,64>(query,ring,draft,sink,windows,output,members,slots,stream);
   return cudaErrorInvalidValue;
 }
