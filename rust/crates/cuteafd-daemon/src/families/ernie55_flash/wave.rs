@@ -266,7 +266,7 @@ mod tests {
         let stream = Stream::new(device)?;
         let cfg = ErnieConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
-        let dummy = draft_context_arena(0)?;
+        let dummy = draft_context_arena(0, 128)?;
         let admitted = DraftRank {
             context: dummy.clone(),
             rings: draft_ring_arena(0)?,

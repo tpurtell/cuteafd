@@ -411,6 +411,8 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         (1, 2, true, 32, 128, 5, 512),
         (2, 0, false, 32, 2048, 3, 1024),
         (2, 0, true, 16, 64, 9, 2048),
+        (1, 2, true, 64, 1024, 5, 512),
+        (2, 0, true, 64, 2752, 3, 1024),
     ] {
         let mut prefix = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off",
             "--prefix-cache-entries", &entries.to_string(), "--prefix-cache-mark-mib", &mark_mib.to_string()])?.prefix;

@@ -277,8 +277,7 @@ mod tests {
             (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2),
             (vec!["--split-device", "1"], 2, 0),
         ] {
-            for drafter in [false, true] {
-                let rows = if drafter { "128" } else { "1024" };
+            for (drafter, rows) in [(false, "1024"), (true, "128"), (true, "1024"), (true, "2752")] {
                 let mut extra = shape.clone();
                 extra.extend(["--decode-graphs", "false", "--dspark", if drafter { "true" } else { "false" }, "--decode-rows", "32",
                     "--prefill-rows", rows, "--prefill-waves", "1", "--prefix-cache-entries", "5",
@@ -412,7 +411,6 @@ mod tests {
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "i4"],
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "i4:i8"],
             vec!["--core-view", "k8-compact", "--decode-rows", "32"],
-            vec!["--core-view", "k8-compact", "--prefill-rows", "64"],
         ] {
             let mut argv = vec!["--split-device", "1"];
             argv.extend(extra.iter().copied());
@@ -440,15 +438,20 @@ mod tests {
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
         // The measured working set covers the same per-row keys at any valid sequence
-        // limit sharing the measured 64-row decode and one 128-row intake.
+        // limit sharing the measured 64-row decode; graphs capture only decode
+        // and verify sections, so any admitted single intake unit keeps it.
         for c in ["8", "16"] {
-            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
-            let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
-                vec![], Default::default())?;
-            assert_eq!(
-                request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
-                vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
-            );
+            for rows in ["64", "128", "1024", "4096"] {
+                let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c,
+                    "--prefill-rows", rows])?;
+                let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                    vec![], Default::default())?;
+                assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
+                assert_eq!(
+                    request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
+                    vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
+                );
+            }
         }
         Ok(())
     }
@@ -470,7 +473,9 @@ mod tests {
             vec!["--split-device", "1", "--draft-context-window", "64"],
             vec!["--split-device", "1", "--draft-kv-cache", "bf16"],
             vec!["--split-device", "1", "--prefill-waves", "2"],
-            vec!["--split-device", "1", "--prefill-rows", "256"],
+            vec!["--split-device", "1", "--prefill-rows", "96"],
+            vec!["--split-device", "1", "--prefill-rows", "4160"],
+            vec!["--split-device", "1", "--prefill-rows", "2048", "--prefill-span-rows", "4096"],
         ] {
             let args = args(&bad)?;
             assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],

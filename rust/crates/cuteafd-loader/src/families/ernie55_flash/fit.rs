@@ -152,9 +152,14 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
 
 use cuteafd_ffi::ernie55_flash::dspark::{MEMBERS as DRAFT_MEMBERS, WIDTH as DRAFT_WIDTH};
 
-/// One proposal wave up to 16 sequences at width 7. Tap projection also serves a full SWA-128 prefill tail.
+/// One proposal wave up to 16 sequences at width 7.
 pub const DRAFT_EXPERT_ROWS: usize = DRAFT_MEMBERS * DRAFT_WIDTH;
+/// The qualified dSpark intake unit: the automatic unit with the drafter.
+/// The tap staging covers the admitted unit (at least one SWA-128 window),
+/// so an explicit wider page-aligned unit charges wider taps.
 pub const DRAFT_TAP_ROWS: usize = 128;
+/// Widest single intake unit (native EXL3, tap, write and KV kernels).
+pub const MAX_UNIT_ROWS: usize = 4096;
 pub const DRAFT_VERIFY_ROWS: usize = 64;
 pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
 
@@ -180,9 +185,16 @@ pub fn wave_pinned(rank: usize) -> usize {
     }
 }
 
+/// Taps for the whole admitted intake unit: the ring keeps each span's final 128.
+pub fn draft_tap_rows(stage_rows: usize) -> Result<usize> {
+    ensure!(stage_rows > 0 && stage_rows.is_multiple_of(64) && stage_rows <= MAX_UNIT_ROWS,
+        "ERNIE dSpark tap unit must be page-aligned up to {MAX_UNIT_ROWS} rows");
+    Ok(stage_rows.max(DRAFT_TAP_ROWS))
+}
+
 /// One serialized tap projection and private BF16 KV windows for all three stages.
-pub fn draft_context_arena(rank: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
-    let rows = DRAFT_TAP_ROWS;
+pub fn draft_context_arena(rank: usize, rows: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!(rows >= DRAFT_TAP_ROWS && rows <= MAX_UNIT_ROWS && rows.is_multiple_of(64), "ERNIE dSpark tap rows");
     let mut planes = vec![("taps".to_owned(), rows * 3 * 4096 * 2), ("positions".into(), rows * 4),
         ("projection".into(), rows * 4096 * 2), ("main_x".into(), rows * 4096 * 2),
         ("kv_projection".into(), rows * 512 * 2),
@@ -241,6 +253,8 @@ pub fn proposal_arena(rank: usize, ranks: usize) -> Result<crate::serving_capaci
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRank {
     pub arena: crate::serving_capacity::WeightArenaLayout,
+    /// Target tap rows staged per intake unit (`draft_tap_rows`).
+    pub tap_rows: usize,
     pub projection_scratch: usize,
     pub expert_workspace: Vec<(String, u64)>,
     pub proposal: crate::serving_capacity::WeightArenaLayout,
@@ -311,13 +325,15 @@ impl Preweight {
 }
 
 /// The current target consumes one serialized unit slot. With the drafter
-/// enabled, target taps have exactly 128 rows. EXL3's covering package may
-/// be wider than a logical page-aligned unit (e.g. 128 -> m256).
+/// enabled the automatic unit stays the qualified 128 rows; an explicit
+/// page-aligned PREFILL_ROWS up to 4096 widens it, and the tap staging is
+/// charged at the admitted unit. EXL3's covering package may be wider than
+/// a logical page-aligned unit (e.g. 128 -> m256).
 pub fn serving_prefill_limits(drafter: bool) -> crate::serving_capacity::prefill_waves::PrefillLimits {
     use crate::serving_capacity::prefill_waves::PrefillLimits;
     if drafter {
-        PrefillLimits { max_unit_rows: DRAFT_TAP_ROWS as u64, max_span_rows: DRAFT_TAP_ROWS as u64,
-            max_waves: 1, capacities: &[64, 128], ..Default::default() }
+        PrefillLimits { max_unit_rows: MAX_UNIT_ROWS as u64, max_span_rows: MAX_UNIT_ROWS as u64,
+            max_waves: 1, capacities: &[64, DRAFT_TAP_ROWS as u32], ..Default::default() }
     } else {
         PrefillLimits { max_waves: 1, ..Default::default() }
     }
@@ -385,10 +401,12 @@ impl FitRequest {
         crate::placement::inventory::GraphSet::budget(&budgets).items(rank).into_iter().next()
     }
 
+    /// Graphs capture only decode/verify sections (at most `decode_rows`
+    /// wide), so the layout's census holds for any admitted prefill unit.
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
         if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
-            || !self.drafter || self.decode_rows != 64 || self.stage_rows != 128
+            || !self.drafter || self.decode_rows != 64
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
@@ -782,11 +800,12 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             DRAFT_EXPERT_ROWS as u64, gpus)?;
         for rank in 0..gpus {
             let plan = super::projections::WeightPlan::draft(cfg, checkpoint, rank, gpus, exl3)?;
-            let projection_scratch = plan.projection_scratch(DRAFT_TAP_ROWS)?
+            let tap_rows = draft_tap_rows(request.stage_rows)?;
+            let projection_scratch = plan.projection_scratch(tap_rows)?
                 .map(|scratch| scratch.packed_bytes()).transpose()?.unwrap_or(0);
             let rings = draft_ring_arena(rank)?;
             ensure!(rings.bytes() as u64 == SLOT_CAPACITY * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
-            draft_ranks.push(DraftRank { context: draft_context_arena(rank)?, rings, stages: draft_stage_arena(cfg, rank, gpus)?,
+            draft_ranks.push(DraftRank { tap_rows, context: draft_context_arena(rank, tap_rows)?, rings, stages: draft_stage_arena(cfg, rank, gpus)?,
                 deferred: deferred_hca_arena(rank, cfg.hca_layers().len())?,
                 write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, gpus)?,
                 expert_workspace: expert_workspace.clone() });
@@ -1040,20 +1059,39 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
 }
 
 #[test]
-fn eager_prefill_is_one_slot_and_draft_taps_are_the_cap() -> Result<()> {
-    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+fn eager_prefill_is_one_slot_and_draft_taps_cover_the_unit() -> Result<()> {
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillError};
     for ranks in [0, 2] {
         for drafter in [false, true] {
             let limits = serving_prefill_limits(drafter);
             let shape = prefill_shape(ranks, limits, Default::default())?;
+            // The automatic drafter unit stays the qualified 128 rows.
             assert_eq!((shape.waves, shape.unit_rows, shape.span_rows),
                 if drafter { (1, 128, 128) } else { (1, 4096, 4096) });
             assert!(prefill_shape(ranks, limits, PrefillOverrides { waves: Some(2), ..Default::default() }).is_err());
-            if drafter {
-                assert!(prefill_shape(ranks, limits, PrefillOverrides { unit_rows: Some(256), ..Default::default() }).is_err());
+            for rows in [64, 128, 256, 512, 1024, 2048, 2752, 4096] {
+                let pinned = prefill_shape(ranks, limits, PrefillOverrides { unit_rows: Some(rows), ..Default::default() })?;
+                assert_eq!((pinned.waves, pinned.unit_rows, pinned.span_rows), (1, rows, rows));
+            }
+            for rows in [96, 4160, 8192] {
+                assert!(matches!(prefill_shape(ranks, limits, PrefillOverrides { unit_rows: Some(rows), ..Default::default() }),
+                    Err(PrefillError::InvalidShape { .. } | PrefillError::ExecutorCapacity { .. })), "{rows}");
             }
         }
     }
+    // Taps cover the whole admitted unit, at least one SWA-128 window.
+    for (stage, taps) in [(64, 128), (128, 128), (512, 512), (2752, 2752), (4096, 4096)] {
+        assert_eq!(draft_tap_rows(stage)?, taps);
+        let arena = draft_context_arena(0, taps)?;
+        assert_eq!(arena.view("positions").unwrap().bytes(), taps * 4);
+        assert_eq!(arena.view("taps").unwrap().bytes(), taps * 3 * 4096 * 2);
+        for stage in 0..3 {
+            assert_eq!(arena.view(&format!("kv.{stage}")).unwrap().bytes(), taps * 512 * 2);
+        }
+    }
+    assert!(draft_context_arena(0, 2048)?.bytes() > draft_context_arena(0, 128)?.bytes() * 15);
+    for bad in [0, 96, 4160] { assert!(draft_tap_rows(bad).is_err(), "{bad}"); }
+    for bad in [64, 160, 4160] { assert!(draft_context_arena(0, bad).is_err(), "{bad}"); }
     Ok(())
 }
 
@@ -1137,9 +1175,15 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         FitRequest { spark_bytes: vec![], ..request.clone() },
         FitRequest { gpu_bytes: vec![100 << 30; 2], ..request.clone() },
         FitRequest { prefill_waves: 2, ..request.clone() },
-        FitRequest { stage_rows: 256, ..request.clone() },
+        FitRequest { stage_rows: 32, ..request.clone() },
+        FitRequest { stage_rows: 1000, ..request.clone() },
+        FitRequest { stage_rows: 4160, ..request.clone() },
     ] {
         assert!(wrong.for_eager_serving(&cfg, CoreView::Original, opts).is_err());
+    }
+    for rows in [256, 512, 1024, 2048, 2752, 4096] {
+        let wide = FitRequest { stage_rows: rows, ..request.clone() }.for_eager_serving(&cfg, CoreView::Original, opts)?;
+        assert_eq!(wide.stage_rows, rows);
     }
     assert!(request.clone().record_preweight(vec![]).is_err());
 
@@ -1249,6 +1293,12 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         if gpus == 2 {
             assert_eq!(admitted.graph_item(1).unwrap().bytes, 280 << 20);
+        }
+        // Graphs capture only decode/verify sections: a wider intake unit keeps the census.
+        for rows in [512, 1024, 2048, 4096] {
+            let wide = FitRequest { stage_rows: rows, ..measured.clone() };
+            assert_eq!(wide.graph_layout(&cfg, CoreView::K8Compact), layout);
+            assert!(wide.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }
         let explicit = FitRequest {
             graph_reserve: (0..gpus).map(|rank| {
