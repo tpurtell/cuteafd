@@ -633,8 +633,9 @@ envelope (188 MiB per rank on 1 RTX, 282/280 MiB on ranks 0/1 of 2 RTX) as above
 `HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers and
 runs with decode graphs under the same graph reserve.
 The min layout requires current per-rank Spark memory samples.
-Serving listens on `ADDR=127.0.0.1:8000` by default; non-loopback requires API
-key authentication. Chat tool calling, `developer`/`tool` roles, structured
+Serving listens on `ADDR=0.0.0.0:8000` by default; non-loopback requires a
+readable `API_KEY_FILE` for API key authentication. For local serving without
+API key authentication, explicitly set `ADDR=127.0.0.1:8000`. Chat tool calling, `developer`/`tool` roles, structured
 outputs (`response_format` JSON object, JSON schema and regex) and the gateway
 routes (`/v1/messages`, `/v1/responses`, `/v1/realtime`; `GATEWAY` defaults
 on) are supported; image and audio input are not. Arguments resolve as the

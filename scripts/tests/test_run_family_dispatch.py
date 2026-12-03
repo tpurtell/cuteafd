@@ -8348,7 +8348,9 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, waves, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
-    keys = _real_planner_keys(example.read_text()) + extra
+    key = tmp_path / "api-key"
+    key.write_text("fixture-key\n")
+    keys = _real_planner_keys(example.read_text()) + extra + f"API_KEY_FILE={key}\n"
     result = _family_launch_result(tmp_path, config, "test/ernie", keys, root_launcher=True)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
@@ -8362,7 +8364,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
-    assert "--gateway" not in serve and "--listen 127.0.0.1:8000" in serve
+    assert "--gateway" not in serve and "--listen 0.0.0.0:8000" in serve
+    assert "--api-key-file /run/cuteafd-api-key" in serve
     # The serve command takes the planner's admitted unit and waves.
     assert f"--prefill-rows {rows}" in serve and f"--prefill-waves {waves}" in serve
     assert ("--prefill-waves 1" in plan) == ("PREFILL_WAVES=1" in extra)
@@ -8383,7 +8386,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
 def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, layers, extra, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
-    keys = _real_planner_keys(example.read_text(), drop=("HOST_CACHE_BYTES", "POOL_TOKENS")) + extra.format(layers=layers)
+    keys = _real_planner_keys(example.read_text(), drop=("HOST_CACHE_BYTES", "POOL_TOKENS")) + extra.format(layers=layers) + "ADDR=127.0.0.1:8000\n"
     result = _family_launch_result(tmp_path, config, "test/ernie", keys, root_launcher=True)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
@@ -8408,7 +8411,7 @@ def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, la
 def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, message):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        "CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-ernie55f --snapshot" not in result.stderr
 
@@ -8425,7 +8428,7 @@ def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, messa
 def test_ernie_public_launch_admits_envelope_fallback_without_explicit_reserve(tmp_path, extra):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+        "ADDR=127.0.0.1:8000\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--decode-graphs true" in serve
@@ -8435,7 +8438,7 @@ def test_ernie_public_launch_admits_envelope_fallback_without_explicit_reserve(t
 def test_ernie_extra_tp1_spark_worlds(tmp_path, sparks):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        f"CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT={sparks}\n")
+        f"ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT={sparks}\n")
     assert result.returncode == 0, result.stderr
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
@@ -8449,7 +8452,7 @@ def test_ernie_extra_tp1_spark_worlds(tmp_path, sparks):
 def test_ernie_tp2_with_spark_worlds(tmp_path, sparks):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT={sparks}\nRTX_EXPERT_LAYERS=19\n")
+        f"ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT={sparks}\nRTX_EXPERT_LAYERS=19\n")
     assert result.returncode == 0, result.stderr
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
@@ -8463,7 +8466,7 @@ def test_ernie_tp2_with_spark_worlds(tmp_path, sparks):
 def test_ernie_whole_draft_placement_forwarded_to_both_paths(tmp_path, placement, flag):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        "CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=4\nDECODE_GRAPHS=off\n"
+        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=4\nDECODE_GRAPHS=off\n"
         f"TP2_DFLASH={placement}\n")
     assert result.returncode == 0, result.stderr
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
@@ -8479,9 +8482,29 @@ def test_ernie_whole_draft_placement_forwarded_to_both_paths(tmp_path, placement
 def test_ernie_whole_lead_graph_default(tmp_path, sparks, extra, expected):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     result = _family_launch_result(tmp_path, config, "test/ernie",
-        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT={sparks}\n" + extra)
+        f"ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT={sparks}\n" + extra)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     assert _kv_flag(serve, "--decode-graphs") == expected
     assert _kv_flag(plan, "--decode-graphs") == ("on" if expected == "true" else "off")
+
+
+@pytest.mark.parametrize("addr", ["", "ADDR=0.0.0.0:8000\n", "ADDR=[::]:8000\n"])
+def test_ernie_non_loopback_without_key_refuses_before_plan(tmp_path, addr):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\n" + addr)
+    assert result.returncode == 2 and "ERNIE non-loopback ADDR requires API_KEY_FILE" in result.stderr, result.stderr
+    assert "cuteafd plan" not in result.stderr and "serve-ernie55f --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("addr", ["127.0.0.1:8000", "[::1]:8000"])
+def test_ernie_explicit_loopback_without_key(tmp_path, addr):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR={addr}\n")
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert "--api-key-file" not in serve
+    assert addr in serve

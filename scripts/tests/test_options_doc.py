@@ -587,8 +587,8 @@ def test_ernie_qualification_selects_only_its_six_mla_layers():
 
 
 def test_ernie_api_surface_documents_tools_gateway_and_constrained_limits():
-    section = DOC.read_text().split("Serving listens on `ADDR=127.0.0.1:8000`", 1)[1].split("KV caches.", 1)[0]
-    for phrase in ["tool calling", "structured", "/v1/realtime", "image and audio input are not",
+    section = DOC.read_text().split("Serving listens on `ADDR=0.0.0.0:8000`", 1)[1].split("KV caches.", 1)[0]
+    for phrase in ["API_KEY_FILE", "ADDR=127.0.0.1:8000", "tool calling", "structured", "/v1/realtime", "image and audio input are not",
                    "`[\"string\",\"null\"]`", "patternProperties", "#/$defs/"]:
         assert phrase in section, phrase
     assert "GATEWAY=off" not in section and "not qualified" not in section

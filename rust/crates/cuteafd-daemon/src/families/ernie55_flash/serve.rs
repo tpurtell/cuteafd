@@ -35,7 +35,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
     #[arg(long, action=clap::ArgAction::Set)] pub decode_graphs: Option<bool>,
-    #[arg(long, default_value="127.0.0.1:8000")] pub listen: SocketAddr,
+    #[arg(long, default_value="0.0.0.0:8000")] pub listen: SocketAddr,
     #[arg(long)] pub model_id: Option<String>,
     #[command(flatten)] pub prefix: PrefixArgs,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
@@ -73,7 +73,7 @@ impl ServeArgs {
         ensure!(devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1])
             && self.peers.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == self.peers.len(), "ERNIE duplicate or invalid physical rank");
         ensure!(self.listen.ip().is_loopback() || self.api.api_key_file.is_some(),
-            "ERNIE non-loopback serving requires --api-key-file");
+            "ERNIE non-loopback serving requires --api-key-file (or use --listen 127.0.0.1:8000)");
         self.prefill_packing.require_unrestricted("ERNIE")?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
             "ERNIE requires GPU embedding and device token selection");
@@ -353,6 +353,7 @@ mod tests {
         let mut argv = vec!["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
             "--prefix-partial", "off"];
         if !extra.contains(&"--max-sequences") { argv.extend(["--max-sequences", "8"]); }
+        if !extra.contains(&"--listen") { argv.extend(["--listen", "127.0.0.1:8000"]); }
         argv.extend(extra);
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
             else { anyhow::bail!("hidden ERNIE command was not parsed") };
@@ -411,6 +412,26 @@ mod tests {
             let steps: Vec<&str> = layout.steps.iter().flat_map(|group| group.rows.iter().map(|row| row.0.as_str())).collect();
             assert_eq!(steps, ["round.cycle", "draft", "verify", "emit", "commit",
                 "prefill.chunk", "prefill.short", "prefill.restore"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_public_default_requires_api_key() -> Result<()> {
+        let argv = ["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
+            "--prefix-partial", "off", "--split-device", "1"];
+        let parse = |extra: &[&str]| -> Result<ServeArgs> {
+            let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(
+                argv.into_iter().chain(extra.iter().copied()))?.command
+                else { anyhow::bail!("ERNIE command was not parsed") };
+            Ok(args)
+        };
+        let public = parse(&[])?;
+        assert_eq!(public.listen, "0.0.0.0:8000".parse::<SocketAddr>()?);
+        assert!(public.validate().unwrap_err().to_string().contains("--api-key-file"));
+        parse(&["--api-key-file", "/fixture/key"])?.validate()?;
+        for addr in ["127.0.0.1:8000", "[::1]:8000"] {
+            parse(&["--listen", addr])?.validate()?;
         }
         Ok(())
     }
