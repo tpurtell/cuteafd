@@ -158,12 +158,46 @@ fn dataset_source_with<'a>(args: &'a RunArgs, publication: Option<(&'a str, &'a 
     Ok(Some((repo, commit, config)))
 }
 
-fn validate_served_reference(reference: &Reference, model: &str, dataset: bool) -> Result<()> {
-    let model_level = dataset && crate::fidelity_dataset::same_base_checkpoint(&reference.checkpoint, model);
+enum ReferenceSource<'a> {
+    Published,
+    Local { snapshot: Option<&'a std::path::Path>, digest: &'a str },
+}
+
+// Private BF16 vendor reference for the official NVFP4 derivative. Each digest
+// seals the declared teacher revision, model list, tokenizer, windows and logits.
+fn pinned_lfm3_vendor_reference(reference: &Reference, model: &str, snapshot: Option<&std::path::Path>,
+    digest: &str) -> Result<bool> {
+    const TARGET: &str = "LiquidAI/LFM3-1.7B-NVFP4";
+    const TEACHER: &str = "LiquidAI/LFM3-1.7B";
+    const REVISION: &str = "cfe4b5eabe33e828256f760f72c0af600ceff0ad";
+    const TOKENIZER: &str = "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701";
+    if model != TARGET || reference.checkpoint != TEACHER || reference.tokenizer_sha256.as_deref() != Some(TOKENIZER)
+        || !matches!(digest, "e6b644667fe3408e0aa1abf6fb083035b7dd2dc8c6053ab03ac6c7c0a9934437"
+            | "4daef0e58137522715da335a113ae544723460b55cee0d00f7e468ec334afe94") {
+        return Ok(false);
+    }
+    let Some(path) = snapshot.filter(|p| p.file_name().is_some_and(|name| name == REVISION))
+        .and_then(|p| crate::fidelity_match::served_snapshot_path(model, Some(p))) else { return Ok(false) };
+    for (file, hash) in [("config.json", "5185e01ebcdc0133a8ae3ad96a0eb429a4db6dcc1e9d30a2c85a89d96acefb25"),
+        ("tokenizer.json", TOKENIZER)] {
+        ensure!(format!("{:x}", Sha256::digest(std::fs::read(path.join(file))?)) == hash,
+            "served LFM3 {file} differs from the pinned reference target");
+    }
+    Ok(crate::fidelity_match::lineage(model, Some(&path)).iter().any(|parent| parent == TEACHER))
+}
+
+fn validate_served_reference(reference: &Reference, model: &str, source: ReferenceSource<'_>) -> Result<()> {
+    let model_level = matches!(source, ReferenceSource::Published)
+        && crate::fidelity_dataset::same_base_checkpoint(&reference.checkpoint, model);
     ensure!(model_level || reference.models.iter().any(|pattern| crate::reference::glob(pattern, model)),
         "reference does not match served model");
-    ensure!(model_level || reference.windows.is_empty() || reference.checkpoint == model,
-        "reference checkpoint differs from served checkpoint");
+    if !model_level && !reference.windows.is_empty() && reference.checkpoint != model {
+        let certified = match source {
+            ReferenceSource::Local { snapshot, digest } => pinned_lfm3_vendor_reference(reference, model, snapshot, digest)?,
+            ReferenceSource::Published => false,
+        };
+        ensure!(certified, "reference checkpoint differs from served checkpoint");
+    }
     Ok(())
 }
 
@@ -370,7 +404,11 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
     let ancestry_match = selection.as_ref().is_some_and(|s|
         dataset_identity.as_ref().is_some_and(|d| d["repository"] == crate::fidelity_dataset::REPOSITORY
             && d["config"] == s.config && d["revision"] == s.revision));
-    if !ancestry_match { validate_served_reference(&reference, model, dataset_identity.is_some())?; }
+    if !ancestry_match {
+        let source = if dataset_identity.is_some() { ReferenceSource::Published }
+            else { ReferenceSource::Local { snapshot, digest: &digest } };
+        validate_served_reference(&reference, model, source)?;
+    }
     if explicit {
         let root = dataset_identity.as_ref().and_then(|d| d["root_checkpoint"]["id"].as_str())
             .or_else(|| dataset_identity.as_ref().filter(|d| d["repository"] == crate::fidelity_dataset::REPOSITORY)
@@ -1513,10 +1551,28 @@ mod tests {
         let reference: Reference = serde_json::from_value(json!({"name":"test", "models":[model],
             "checkpoint":model, "vocab":129280, "expect":{"top1_min":0.94,"kl_max":0.04}})).unwrap();
         let quant = "wrldsuksgo2mars/DeepSeek-V4-Flash-0731-EXL3-K2-calibrated-v1";
-        assert!(validate_served_reference(&reference, quant, true).is_ok());
-        assert!(validate_served_reference(&reference, quant, false).is_err());
-        assert!(validate_served_reference(&reference, "deepseek-ai/DeepSeek-V4-Pro-0731", true).is_err());
-        assert!(validate_served_reference(&reference, "deepseek-ai/DeepSeek-V4.1-Flash", true).is_err());
+        assert!(validate_served_reference(&reference, quant, ReferenceSource::Published).is_ok());
+        assert!(validate_served_reference(&reference, quant, ReferenceSource::Local { snapshot: None, digest: "" }).is_err());
+        assert!(validate_served_reference(&reference, "deepseek-ai/DeepSeek-V4-Pro-0731", ReferenceSource::Published).is_err());
+        assert!(validate_served_reference(&reference, "deepseek-ai/DeepSeek-V4.1-Flash", ReferenceSource::Published).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires pinned LFM3 target and sealed BF16 reference"]
+    fn pinned_lfm3_reference_accepts_only_the_sealed_manifest_and_served_revision() {
+        let snapshot = PathBuf::from(std::env::var_os("LFM3_TEST_SNAPSHOT").unwrap());
+        let root = PathBuf::from(std::env::var_os("LFM3_TEST_REFERENCE").unwrap());
+        let target = "LiquidAI/LFM3-1.7B-NVFP4";
+        let bytes = std::fs::read(root.join("quick.json")).unwrap();
+        let reference: Reference = serde_json::from_slice(&bytes).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        for (path, hash, expected) in [(Some(snapshot.as_path()), digest.as_str(), true),
+            (Some(snapshot.as_path()), "changed", false), (None, digest.as_str(), false)] {
+            assert_eq!(validate_served_reference(&reference, target,
+                ReferenceSource::Local { snapshot: path, digest: hash }).is_ok(), expected);
+        }
+        assert!(validate_served_reference(&reference, "other/LFM3-1.7B-NVFP4",
+            ReferenceSource::Local { snapshot: Some(&snapshot), digest: &digest }).is_err());
     }
 
     #[test]
@@ -1525,14 +1581,14 @@ mod tests {
             "checkpoint":"Qwen/Qwen3.8-Flash-Next-FP8", "vocab":248320,
             "expect":{"top1_min":0.94,"kl_max":0.04}})).unwrap();
         let quant = "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1";
-        assert!(validate_served_reference(&qwen, quant, true).is_ok());
-        assert!(validate_served_reference(&qwen, quant, false).is_err());
-        assert!(validate_served_reference(&qwen, "zai-org/GLM-5.3-Flash", true).is_err());
+        assert!(validate_served_reference(&qwen, quant, ReferenceSource::Published).is_ok());
+        assert!(validate_served_reference(&qwen, quant, ReferenceSource::Local { snapshot: None, digest: "" }).is_err());
+        assert!(validate_served_reference(&qwen, "zai-org/GLM-5.3-Flash", ReferenceSource::Published).is_err());
         let glm: Reference = serde_json::from_value(json!({"name":"test", "models":["zai-org/GLM-5.3-Flash"],
             "checkpoint":"zai-org/GLM-5.3-Flash", "vocab":154880,
             "expect":{"top1_min":0.93,"kl_max":0.05}})).unwrap();
-        assert!(validate_served_reference(&glm, "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-Core-FP8", true).is_ok());
-        assert!(validate_served_reference(&glm, quant, true).is_err());
+        assert!(validate_served_reference(&glm, "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-Core-FP8", ReferenceSource::Published).is_ok());
+        assert!(validate_served_reference(&glm, quant, ReferenceSource::Published).is_err());
     }
 
     #[test]
