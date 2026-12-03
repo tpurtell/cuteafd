@@ -1483,6 +1483,21 @@ if [[ "$family" == hy4 ]]; then
   case "$audio" in auto|off) audio=off ;; *) release_die "Hy4 has no bundled audio execution owner" ;; esac
 fi
 if [[ "$family" == ernie55_flash ]]; then
+  # Match the daemon's authentication boundary before planning or starting workers.
+  ernie_api_key="$(get API_KEY_FILE "${API_KEY_FILE:-}")"
+  if [[ -n "$ernie_api_key" ]]; then
+    [[ -f "$ernie_api_key" && -r "$ernie_api_key" ]] || release_die "API_KEY_FILE must name a readable file"
+  elif ! python3 -c '
+import ipaddress, sys
+host, sep, port = sys.argv[1].rpartition(":")
+try:
+    loopback = bool(sep) and ipaddress.ip_address(host.removeprefix("[").removesuffix("]")).is_loopback
+except ValueError:
+    loopback = False
+sys.exit(not loopback)
+' "$(get ADDR 0.0.0.0:8000)"; then
+    release_die "ERNIE non-loopback ADDR requires API_KEY_FILE; set a readable key file or ADDR=127.0.0.1:8000"
+  fi
   case "$vision:$audio" in
     auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
     *) release_die "ERNIE has no media execution owner" ;;
@@ -2388,7 +2403,7 @@ shared_trace_args
 spark_image="$(get SPARK_EXPERT_DOCKER_INFERENCE)"
 [[ -z "$wip_slot" ]] || spark_image="$(get SPARK_EXPERT_DOCKER_DEV cuteafd-spark-expert-dev)"
 port="$(get EXPERT_PORT 19441)"
-if [[ "$family" == ernie55_flash ]]; then addr="$(get ADDR 127.0.0.1:8000)"; else addr="$(get ADDR 0.0.0.0:8000)"; fi
+addr="$(get ADDR 0.0.0.0:8000)"
 # Leave automatic weight/device budgets to the planner; an explicit
 # SPARK_MEMORY_CAP applies to the full device layout (plan and serve receive it
 # with the other memory policy flags) and is forwarded to every worker.
