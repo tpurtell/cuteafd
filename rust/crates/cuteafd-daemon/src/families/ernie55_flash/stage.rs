@@ -155,9 +155,9 @@ pub(super) unsafe fn run_one<'a>(w: &mut DraftWeights<'a>, ctx: &DraftContext<'a
 /// retain all sources through completion. Abort/drain both ranks before reuse after an error.
 /// Leaves the final stage's FFN finish deferred for fusion into `DraftPrepare`.
 pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&DraftContext<'a>; 2],
-    waves: [WaveOperands; 2], members: usize, mut input: [Buffer; 2], streams: [&Stream<'_>; 2],
+    waves: [WaveOperands; 2], members: usize, input: [Buffer; 2], streams: [&Stream<'_>; 2],
     peer: &PeerExchange<'_>, meet: &F32Meet<'_>, graphs: [&super::graphs::TargetGraphs<'a>; 2],
-    abort: &mut dyn FnMut()) -> Result<[Buffer; 2]> {
+    abort: &mut dyn FnMut()) -> Result<()> {
     use super::graphs::Section;
     ensure!((1..=MEMBERS).contains(&members), "ERNIE pair stage wave extent");
     peer.require_live()?;
@@ -178,7 +178,8 @@ pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&Dra
                 let ring = contexts[i].ring(stage)?;
                 graphs[i].draft_run(stage, members, Section::DraftAttend, prev_ffn, || {
                     if prev_ffn {
-                        input[i] = w[i].stages.finish(stage - 1, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?;
+                        let out = w[i].stages.finish(stage - 1, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?;
+                        debug_assert_eq!(out.ptr, input[i].ptr);
                     }
                     w[i].stages.attend(stage, members, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
                         ring, waves[i], streams[i])
@@ -200,7 +201,7 @@ pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&Dra
             sum(&w, Pair::LATENT, 2048, "latent_partial", "latent_sum")?;
         }
     }
-    Ok(input)
+    Ok(())
 }
 
 /// Complete stage 2's deferred FFN finish inside the rank-local proposal preparation graph.

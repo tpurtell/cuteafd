@@ -73,16 +73,31 @@ pub(crate) enum Section {
 }
 
 impl Section {
+    /// Maximum layer/step index for bundled dSpark sections (`None` for target sections).
+    pub(crate) const fn draft_max_layers(self) -> Option<usize> {
+        match self {
+            Self::DraftAttend | Self::DraftOutput | Self::DraftRoute => Some(3),
+            Self::DraftSelect => Some(WIDTH),
+            Self::DraftOne | Self::DraftPrepare => Some(1),
+            Self::HcaLocal
+            | Self::HcaSpark
+            | Self::HcaPre
+            | Self::HcaPostLocal
+            | Self::HcaPostSpark
+            | Self::HcaProduce
+            | Self::HcaFinish
+            | Self::HcaPostAndRoute
+            | Self::MlaPre
+            | Self::MlaPostLocal
+            | Self::MlaPostSpark
+            | Self::MlaPost
+            | Self::FfnLand
+            | Self::Tail => None,
+        }
+    }
+
     pub(crate) const fn is_draft(self) -> bool {
-        matches!(
-            self,
-            Self::DraftOne
-                | Self::DraftAttend
-                | Self::DraftOutput
-                | Self::DraftRoute
-                | Self::DraftPrepare
-                | Self::DraftSelect
-        )
+        self.draft_max_layers().is_some()
     }
 }
 
@@ -199,13 +214,7 @@ struct Limits {
 impl Limits {
     fn validate(self, key: Key) -> Result<()> {
         ensure!(self.slots == 1, "ERNIE graph bank expects single ordinary decode unit");
-        if key.section.is_draft() {
-            let max_layer = match key.section {
-                Section::DraftAttend | Section::DraftOutput | Section::DraftRoute => 3,
-                Section::DraftSelect => WIDTH,
-                Section::DraftOne | Section::DraftPrepare => 1,
-                _ => unreachable!(),
-            };
+        if let Some(max_layer) = key.section.draft_max_layers() {
             ensure!(
                 key.rows > 0 && key.rows <= MEMBERS && key.layer < max_layer,
                 "ERNIE draft graph section geometry"
@@ -452,7 +461,7 @@ impl<'a> TargetGraphs<'a> {
     }
 
     #[cfg(test)]
-    fn attach_for_test(&self, device: i32, reserve: u64) -> Result<()> {
+    pub(super) fn attach_for_test(&self, device: i32, reserve: u64) -> Result<()> {
         self.bank.borrow_mut().attach_device_for_test(
             device,
             reserve,
@@ -542,9 +551,72 @@ mod tests {
         assert_eq!(dspark_row_buckets(&[])?, vec![1, 2, 4, 8, 16]);
         assert_eq!(dspark_row_buckets(&[8, 16, 32, 48])?, vec![1, 2, 4, 6, 8, 16]);
         assert_eq!(dspark_row_buckets(&[16, 32, 64])?, vec![1, 2, 4, 8, 9, 16]);
-        // Key space check: TP1 K8 target (53 sections/bucket * 6 buckets) + 5 dSpark = 323 keys << 5,376.
-        let keys_tp1 = (1 + 36 + 6 * 2 + 3 + 1) * b.len() + dspark_row_buckets(&[])?.len();
-        assert_eq!(keys_tp1, 323);
+        // Key space check derived from the real ERNIE 5.5 Flash config & Section limits:
+        // enumerate every valid TP1 K8 key across target buckets + dSpark buckets and verify
+        // bucketing shrinks the 64-row unbucketed key space by >10x.
+        let cfg = cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::from_hf(
+            &serde_json::from_str(include_str!(
+                "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
+            ))?,
+        )?;
+        let limits = Limits { layers: cfg.layers, rows: 64, slots: 1 };
+        let spark_layers = 3usize;
+        let mut per_bucket = 0usize;
+        let mut bucketed_keys = HashSet::new();
+        for &rows in &b {
+            let mut count = 0usize;
+            for layer in 0..cfg.layers {
+                let is_spark = layer >= cfg.first_dense && layer < cfg.first_dense + spark_layers;
+                if cfg.mla_owner(layer, 1).is_some() {
+                    let pre = Key::new(layer, rows, Section::MlaPre, layer > 0);
+                    let post = Key::new(
+                        layer,
+                        rows,
+                        if is_spark { Section::MlaPostSpark } else { Section::MlaPostLocal },
+                        false,
+                    );
+                    limits.validate(pre)?;
+                    limits.validate(post)?;
+                    bucketed_keys.insert(pre);
+                    bucketed_keys.insert(post);
+                    count += 2;
+                } else {
+                    let sec = Key::new(
+                        layer,
+                        rows,
+                        if is_spark { Section::HcaSpark } else { Section::HcaLocal },
+                        layer > 0,
+                    );
+                    limits.validate(sec)?;
+                    bucketed_keys.insert(sec);
+                    count += 1;
+                }
+                if is_spark {
+                    let land = Key::new(layer, rows, Section::FfnLand, false);
+                    limits.validate(land)?;
+                    bucketed_keys.insert(land);
+                    count += 1;
+                }
+            }
+            let tail = Key::new(cfg.layers - 1, rows, Section::Tail, true);
+            limits.validate(tail)?;
+            bucketed_keys.insert(tail);
+            count += 1;
+            per_bucket = count;
+        }
+        let draft_buckets = dspark_row_buckets(&[])?;
+        for &m in &draft_buckets {
+            let k = Key::new(0, m, Section::DraftOne, false);
+            limits.validate(k)?;
+            bucketed_keys.insert(k);
+        }
+        let unbucketed_keys = per_bucket * 64 + MEMBERS;
+        assert_eq!(bucketed_keys.len(), per_bucket * b.len() + draft_buckets.len());
+        assert!(
+            bucketed_keys.len() * 10 < unbucketed_keys,
+            "expected >10x key reduction: bucketed={} vs unbucketed={unbucketed_keys}",
+            bucketed_keys.len(),
+        );
         Ok(())
     }
 

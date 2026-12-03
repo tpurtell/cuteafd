@@ -209,7 +209,7 @@ pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: 
         }
         handoff.barrier()?;
         let [w0, w1] = &mut weights;
-        let _ = stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], count, input, streams, exchange, meet, graphs, abort)?;
+        stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], count, input, streams, exchange, meet, graphs, abort)?;
         proposal::propose_pair([w0, w1], targets.map(|t| t.weights), anchors, count, handoff, graphs)?;
         let ids = w0.proposal.ids;
         let confidence = w0.proposal.confidence.context("ERNIE lead confidence")?;

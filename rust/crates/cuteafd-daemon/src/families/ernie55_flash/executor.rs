@@ -636,7 +636,23 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         consume: impl FnOnce(&[(usize, DeviceLogits)]) -> Result<()>,
     ) -> Result<()> {
         use super::graphs::{Key, Section};
+        struct GraphedUnitGuard<'a> {
+            stream: Rc<Stream<'a>>,
+            armed: bool,
+        }
+        impl Drop for GraphedUnitGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.stream
+                        .drain_or_abort("ERNIE ordinary graphed unit teardown");
+                }
+            }
+        }
         self.check_input(input)?;
+        let mut guard = GraphedUnitGuard {
+            stream: Rc::clone(&self.stream),
+            armed: true,
+        };
         let actual_rows = input.tokens.len();
         let bucket_rows = self.graphs.bucket_rows(actual_rows);
         let step = PreparedStep::new(input, bucket_rows, self.cache.page_count(), self.section.context())?;
@@ -699,7 +715,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             &self.stream,
         )?;
         let members = member_logits(&input.heads, Some(logits));
-        consume(&members)
+        consume(&members)?;
+        guard.armed = false;
+        Ok(())
     }
 }
 

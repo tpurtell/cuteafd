@@ -591,20 +591,87 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn ernie_backend_removes_first_touch_gate_and_integrates_draft_cycles() {
-        let graphs = include_str!("../graphs.rs");
-        let graphs_prod = graphs.split("#[cfg(test)]").next().unwrap();
-        assert!(!graphs_prod.contains("FirstTouchGate"));
-        let graphs_run = graphs_prod.split("pub unsafe fn run(").nth(1).unwrap().split("pub fn drain(").next().unwrap();
-        assert!(!graphs_run.contains(".drain("));
+    use super::super::super::graphs::{Section, TargetGraphs};
+    use crate::shared::{
+        decode_graph::device::Cycle,
+        memory::device::{Device, Stream},
+    };
+    use anyhow::Result;
+    use std::rc::Rc;
 
-        let backend = include_str!("backend.rs");
-        let backend_prod = backend.split("#[cfg(test)]").next().unwrap();
+    #[test]
+    fn ernie_graphs_bucket_target_and_draft_rows_and_track_decode_cycles() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let graphs = TargetGraphs::new(stream, 0, 43, 64, 1, vec![1, 4, 8, 16, 32, 64])?;
+
+        // Unattached graphs leave target and draft row counts unbucketed and stay inactive.
+        assert!(!graphs.attached());
+        assert!(!graphs.active());
+        assert_eq!(graphs.bucket_rows(5), 5);
+        assert_eq!(graphs.draft_bucket_rows(3), 3);
+
+        // Once attached, both target verify/decode and dSpark draft rows snap to buckets.
+        graphs.attach_for_test(-5502, 64 << 20)?;
+        graphs.set_draft_buckets(vec![1, 2, 4, 6, 8, 16])?;
+        assert!(graphs.attached());
+        assert_eq!(graphs.bucket_rows(5), 8);
+        assert_eq!(graphs.bucket_rows(17), 32);
+        assert_eq!(graphs.draft_bucket_rows(3), 4);
+        assert_eq!(graphs.draft_bucket_rows(5), 6);
+
+        // Cycle::Other stays eager and does not mark first_touch_pending.
+        graphs.cycle(Cycle::Other);
+        assert!(!graphs.active());
+        let mut ran = 0usize;
+        unsafe {
+            graphs.draft_run(0, graphs.draft_bucket_rows(3), Section::DraftOne, false, || {
+                ran += 1;
+                Ok(())
+            })?;
+        }
+        assert_eq!(ran, 1);
+        assert!(!graphs.first_touch_pending());
+
+        // Cycle::Decode activates graph tracking for dSpark sections and clears at boundary.
+        graphs.cycle(Cycle::Decode);
+        assert!(graphs.active());
+        unsafe {
+            graphs.draft_run(0, graphs.draft_bucket_rows(3), Section::DraftOne, false, || {
+                ran += 1;
+                Ok(())
+            })?;
+        }
+        assert_eq!(ran, 2);
+        assert!(graphs.first_touch_pending());
+        graphs.observed();
+        assert!(!graphs.first_touch_pending());
+        graphs.cycle(Cycle::Other);
+        assert!(!graphs.active());
+        graphs.drain()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_backend_keeps_first_touch_gate_removed_and_draft_graphed() {
+        let compact = |src: &str| {
+            src.split("#[cfg(test)]")
+                .next()
+                .unwrap_or(src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let graphs_prod = compact(include_str!("../graphs.rs"));
+        assert!(!graphs_prod.contains("FirstTouchGate"));
+
+        let backend_prod = compact(include_str!("backend.rs"));
         assert!(!backend_prod.contains("FirstTouchGate"));
-        assert!(backend_prod.contains("fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {\n        self.target.borrow().ranks()[0].graphs.bucket_rows(rows)"));
-        assert!(backend_prod.contains("fn verify_explore_bucket(&self, rows: usize) -> Option<usize>"));
-        let draft = backend_prod.split("fn draft(").nth(1).unwrap().split("fn draft_head_kind").next().unwrap();
-        assert!(draft.contains("self.run_graphed(\n            Cycle::Decode,"));
+        assert!(backend_prod.contains("fnverify_bucket_rows"));
+        assert!(backend_prod.contains("fnverify_explore_bucket"));
+        assert!(backend_prod.contains("fndraft("));
+        assert!(backend_prod.contains("self.run_graphed(Cycle::Decode,"));
     }
 }

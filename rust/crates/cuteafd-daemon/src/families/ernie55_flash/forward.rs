@@ -674,9 +674,15 @@ impl OrdinaryRank<'_, '_, '_> {
         }
     }
 
-    /// Finish a previously deferred dense or routed FFN layer (must be called
-    /// with `flipped == true`, i.e., reading `residual_next` -> `residual`).
+    /// Finish a previously deferred dense or routed FFN layer.
+    ///
+    /// # Safety
+    /// Must be called with `self.flipped == true` (so the residual stream is
+    /// read from `residual_next` and written into `residual`), after the
+    /// preceding layer's FFN partials (`sum` / `latent_sum` / `shared_output`)
+    /// have landed on `self.section.stream()`.
     pub(super) unsafe fn finish_deferred_ffn(&self, prev_layer: usize, dense: bool, rows: usize) -> Result<()> {
+        debug_assert!(self.flipped, "ERNIE finish_deferred_ffn requires flipped == true");
         let tp2 = self.forward.ranks == 2;
         let stream = self.section.stream();
         if dense {
