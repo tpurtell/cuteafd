@@ -4,11 +4,13 @@ use crate::shared::memory::{HostAllocation, Tag, device::{Device, Stream}, weigh
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, V41DsparkCache, V41KvWrite};
-use cuteafd_loader::{families::ernie55_flash::fit::DRAFT_TAP_ROWS, serving_capacity::WeightArenaLayout};
+use cuteafd_loader::serving_capacity::WeightArenaLayout;
 use std::{ops::Range, rc::Rc};
 
 const SLOTS: usize = 64;
 const STAGES: usize = 3;
+/// Rows each physical ring keeps per slot (the drafter's SWA window).
+const WINDOW: usize = 128;
 
 #[derive(Clone, Copy)]
 pub(super) struct Append {
@@ -23,8 +25,10 @@ struct Writes {
     next: [Option<u64>; SLOTS],
 }
 impl Writes {
-    fn plan(frontiers: &[Option<u64>; SLOTS], source_rows: usize, appends: &[Append]) -> Result<Self> {
-        ensure!((1..=DRAFT_TAP_ROWS).contains(&source_rows) && appends.len() <= SLOTS, "ERNIE tap write extent");
+    /// A span continues its slot's frontier, or (cold) starts at zero or
+    /// covers at least one full window; the writer keeps each span's last 128.
+    fn plan(frontiers: &[Option<u64>; SLOTS], capacity: usize, source_rows: usize, appends: &[Append]) -> Result<Self> {
+        ensure!((1..=capacity).contains(&source_rows) && appends.len() <= SLOTS, "ERNIE tap write extent");
         let mut next = *frontiers;
         let mut descriptors = [V41KvWrite::default(); SLOTS];
         let mut seen = 0u64;
@@ -35,7 +39,7 @@ impl Writes {
             let bit = 1u64 << a.slot;
             ensure!(seen & bit == 0, "ERNIE duplicate draft slot");
             seen |= bit;
-            ensure!(match next[a.slot] { Some(end) => a.start == end, None => a.start == 0 || a.rows == 128 },
+            ensure!(match next[a.slot] { Some(end) => a.start == end, None => a.start == 0 || a.rows >= WINDOW },
                 "ERNIE draft cache gap at slot {}", a.slot);
             next[a.slot] = Some(a.start.checked_add(a.rows as u64).context("ERNIE draft frontier overflow")?);
             descriptors[a.slot] = V41KvWrite { position: a.start, source_row: a.first as u32, token_count: a.rows as u32,
@@ -61,6 +65,8 @@ pub(super) struct DraftContext<'a> {
     stream: Rc<Stream<'a>>,
     scratch: DeviceArena<'a, arena_class::ReadWrite>,
     rings: DeviceArena<'a, arena_class::FixedPool>,
+    /// Admitted tap rows: one whole target intake unit.
+    capacity: usize,
     write_host: HostAllocation<'a>,
     upload_fence: super::UploadFence<'a>,
     writer: V41DsparkCache<'a>,
@@ -94,7 +100,8 @@ impl<'a> DraftContext<'a> {
     pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_layout: &WeightArenaLayout, descriptors: usize) -> Result<Self> {
         use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
         let device = stream.device;
-        ensure!(*ring_layout == draft_ring_arena(rank)? && *context == draft_context_arena(rank)?,
+        let capacity = context.view("positions").context("ERNIE tap positions plane")?.bytes() / 4;
+        ensure!(*ring_layout == draft_ring_arena(rank)? && *context == draft_context_arena(rank, capacity)?,
             "ERNIE tap/ring admission differs from its physical plan");
         device.run(|| {
             let scratch = workspace_arena(device.library, context.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-taps"))?;
@@ -103,7 +110,7 @@ impl<'a> DraftContext<'a> {
             ensure!(descriptors == cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, "ERNIE pinned descriptor size");
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
             let upload_fence = super::UploadFence::new(device)?;
-            let mut out = Self { device, stream, scratch, rings, write_host, upload_fence, writer, frontiers: [None; SLOTS], poisoned: false, flight: Flight::Idle };
+            let mut out = Self { device, stream, scratch, rings, capacity, write_host, upload_fence, writer, frontiers: [None; SLOTS], poisoned: false, flight: Flight::Idle };
             for stage in 0..STAGES {
                 let ring = out.ring(stage)?;
                 // SAFETY: cold and restored physical images include every byte, even invalid ring rows.
@@ -212,7 +219,7 @@ impl<'a> DraftContext<'a> {
     }
 
     pub fn begin(&mut self, rows: usize) -> Result<()> {
-        ensure!(!self.poisoned && matches!(self.flight, Flight::Idle) && (1..=DRAFT_TAP_ROWS).contains(&rows),
+        ensure!(!self.poisoned && matches!(self.flight, Flight::Idle) && (1..=self.capacity).contains(&rows),
             "ERNIE tap capacity or staging ownership");
         self.flight = Flight::Capturing { rows, next: [0; STAGES] };
         Ok(())
@@ -287,7 +294,7 @@ impl<'a> DraftContext<'a> {
     pub fn prepare(&mut self, appends: &[Append]) -> Result<Commit<'_, 'a>> {
         let Flight::Projected(rows) = self.flight else { anyhow::bail!("ERNIE draft KV has not been projected"); };
         ensure!(!self.poisoned, "ERNIE draft KV staging poisoned");
-        let writes = Writes::plan(&self.frontiers, rows, appends)?;
+        let writes = Writes::plan(&self.frontiers, self.capacity, rows, appends)?;
         Ok(Commit { ctx: self, rows, writes })
     }
 }
@@ -344,7 +351,7 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0)?,
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128)?,
             &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
         let payload = STAGES * V41DsparkCache::SLOT_BYTES;
         let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
@@ -383,7 +390,7 @@ mod tests {
         frontiers[2] = Some(254);
         let spans = [Append { slot: 63, start: 126, first: 0, rows: 2 },
             Append { slot: 2, start: 254, first: 8, rows: 3 }];
-        let w = Writes::plan(&frontiers, 16, &spans)?;
+        let w = Writes::plan(&frontiers, 128, 16, &spans)?;
         assert_eq!((w.next[63], w.next[2]), (Some(128), Some(257)));
         let mut bytes = [0u8; cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES];
         w.encode(&mut bytes)?;
@@ -396,13 +403,48 @@ mod tests {
             } else { assert!(chunk.iter().all(|b| *b == 0)); }
         }
         assert_eq!(frontiers[2], Some(254));
-        assert!(Writes::plan(&frontiers, 16, &[spans[0], spans[0]]).is_err());
-        assert!(Writes::plan(&frontiers, 16, &[Append { start: 127, ..spans[0] }]).is_err());
+        assert!(Writes::plan(&frontiers, 128, 16, &[spans[0], spans[0]]).is_err());
+        assert!(Writes::plan(&frontiers, 128, 16, &[Append { start: 127, ..spans[0] }]).is_err());
         let large = u32::MAX as u64 + 1024;
         let warm = Append { slot: 0, start: large, first: 0, rows: 128 };
-        assert_eq!(Writes::plan(&frontiers, 128, &[warm])?.next[0], Some(large + 128));
-        assert!(Writes::plan(&frontiers, 128, &[Append { rows: 127, ..warm }]).is_err());
-        assert!(Writes::plan(&frontiers, 128, &[Append { start: u64::MAX, ..warm }]).is_err());
+        assert_eq!(Writes::plan(&frontiers, 128, 128, &[warm])?.next[0], Some(large + 128));
+        assert!(Writes::plan(&frontiers, 128, 128, &[Append { rows: 127, ..warm }]).is_err());
+        assert!(Writes::plan(&frontiers, 128, 128, &[Append { start: u64::MAX, ..warm }]).is_err());
+        // Source rows never exceed the admitted unit.
+        assert!(Writes::plan(&frontiers, 128, 129, &[warm]).is_err());
+        Ok(())
+    }
+
+    /// A wider admitted unit stages taps for the whole unit. Each slot's span
+    /// continues its frontier exactly as consecutive 128-row units would, the
+    /// writer keeps only the final window, and a cold span needs a full window.
+    #[test]
+    fn wide_units_continue_frontiers_and_keep_the_final_window() -> Result<()> {
+        let mut frontiers = [None; SLOTS];
+        frontiers[5] = Some(1024);
+        let spans = [Append { slot: 0, start: 0, first: 0, rows: 1500 },
+            Append { slot: 5, start: 1024, first: 1500, rows: 548 }];
+        let w = Writes::plan(&frontiers, 2048, 2048, &spans)?;
+        assert_eq!((w.next[0], w.next[5]), (Some(1500), Some(1572)));
+        assert_eq!((w.descriptors[0].token_count, w.descriptors[5].source_row), (1500, 1500));
+        // The same prompt cut in 128-row units reaches the same frontiers.
+        let mut narrow = [None; SLOTS];
+        narrow[5] = Some(1024);
+        for unit in (0..2048).step_by(128) {
+            let appends = spans.iter().filter_map(|a| {
+                let (lo, hi) = (a.first.max(unit), (a.first + a.rows).min(unit + 128));
+                (lo < hi).then(|| Append { slot: a.slot, start: a.start + (lo - a.first) as u64, first: lo - unit, rows: hi - lo })
+            }).collect::<Vec<_>>();
+            narrow = Writes::plan(&narrow, 128, 128, &appends)?.next;
+        }
+        assert_eq!(narrow, w.next);
+        // A cold slot may start mid-sequence only with at least one full window.
+        let cold = Append { slot: 9, start: 4000, first: 0, rows: 300 };
+        assert_eq!(Writes::plan(&[None; SLOTS], 2048, 300, &[cold])?.next[9], Some(4300));
+        assert!(Writes::plan(&[None; SLOTS], 2048, 300, &[Append { rows: 127, ..cold }]).is_err());
+        // A gap after a live frontier is never accepted, even with a full window.
+        assert!(Writes::plan(&frontiers, 2048, 2048, &[Append { start: 1025, ..spans[1] }]).is_err());
+        assert!(Writes::plan(&frontiers, 2048, 2049, &spans).is_err());
         Ok(())
     }
 
@@ -412,7 +454,7 @@ mod tests {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0)?,
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128)?,
             &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
         let before_s = fixture.events()?.matches('S').count();
         let before_l = fixture.events()?.matches('L').count();

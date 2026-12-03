@@ -2261,7 +2261,7 @@ if [[ $family == ernie55_flash ]]; then
     release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
   if [[ "$decode_graphs" == on && -z "$(get GPU_GRAPH_RESERVE)" ]]; then
     [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
-       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS 128)" == 128 ]] ||
+       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ ]] ||
       release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
   fi
 fi

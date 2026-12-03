@@ -8329,11 +8329,13 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     assert "inkling2_mini_*_m256" in result.stderr
 
 
+@pytest.mark.parametrize("rows", [None, 1024])
 @pytest.mark.parametrize("topology,rtx,sparks", [("min", 1, 2), ("max", 2, 0)])
-def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
+def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, rows):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
-    result = _family_launch_result(tmp_path, config, "test/ernie", _real_planner_keys(example.read_text()), root_launcher=True)
+    keys = _real_planner_keys(example.read_text()) + (f"PREFILL_ROWS={rows}\n" if rows else "")
+    result = _family_launch_result(tmp_path, config, "test/ernie", keys, root_launcher=True)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
@@ -8345,7 +8347,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
     assert "--gateway off" in serve and "--listen 127.0.0.1:8000" in serve
-    assert "--prefill-rows 128" in serve and "--prefill-waves 1" in serve
+    # The measured decode graph census holds for a wider explicit intake unit.
+    assert f"--prefill-rows {rows or 128}" in serve and "--prefill-waves 1" in serve
     assert f"--rtx {rtx}" in plan and f"--spark-ranks {sparks}" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
     assert ("cuteafd expertd-native" in result.stderr) == (sparks > 0)

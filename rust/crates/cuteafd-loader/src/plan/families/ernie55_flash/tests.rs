@@ -621,3 +621,63 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
         }
     }
 }
+
+/// Wider single intake units with the bundled dSpark: every candidate fits
+/// min and max through the shared planner fit, charges taps for the whole
+/// unit, and a device sized for the 128-row unit refuses the wider ones.
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
+    use crate::placement::OnboardSetting;
+    let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact)?;
+    let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected)?);
+    let plan = |rtx: usize, sparks: usize, rows: u64, cap: Option<u64>, pinned: Option<(u64, usize)>| {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+        layout.host_cache_bytes = Some(0);
+        layout.decode_graphs = false;
+        layout.native_mtp_layers = 3;
+        layout.prefill_rows = rows;
+        if let Some(cap) = cap { layout.rtx_bytes = vec![cap; rtx]; }
+        if let Some((pool, layers)) = pinned {
+            layout.pool_tokens = Some(pool);
+            layout.onboard = Some(OnboardSetting::Layers(layers));
+        }
+        input.plan(&options).unwrap()
+    };
+    let item = |layout: &MemoryLayout, rank: usize, group: &str| layout.devices[rank].items.iter()
+        .filter(|i| i.group == group).map(|i| i.bytes).sum::<u64>();
+    for (rtx, sparks) in [(1, 2), (2, 0)] {
+        let mut narrow = None;
+        for rows in [128u64, 512, 1024, 2048, 2752, 4096] {
+            let report = plan(rtx, sparks, rows, None, None);
+            let layout = report.memory_layout.as_ref().unwrap();
+            assert!(!layout.devices.is_empty() && report.fits && report.placement_supported,
+                "{rtx}x{sparks} {rows}: {:?}", report.hints);
+            assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(rows), Some(1)));
+            let used = device_fit(layout);
+            for rank in 0..rtx {
+                assert_eq!(item(layout, rank, "dSpark tap and KV staging"),
+                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize)?.bytes() as u64);
+            }
+            eprintln!("ernie55 {rtx}x RTX + {sparks} Sparks k8 dSpark unit {rows}: pool {} onboarded {:?} taps {} swa {} {used:?}",
+                layout.pool_tokens, report.onboard_layers, item(layout, 0, "dSpark tap and KV staging"),
+                item(layout, 0, "HCA SWA unit staging"));
+            narrow.get_or_insert((layout.pool_tokens, report.onboard_layers.unwrap()));
+        }
+        // Fixed pool and layers: the cap that holds the 128-row unit refuses 4096.
+        let (pool, layers) = narrow.unwrap();
+        let fixed = plan(rtx, sparks, 128, None, Some((pool, layers)));
+        let fixed_layout = fixed.memory_layout.as_ref().unwrap();
+        let cap = fixed_layout.devices.iter().filter(|d| d.kind == DeviceKind::Rtx)
+            .map(|d| d.used_bytes()).max().unwrap() + (64 << 20);
+        let fits = plan(rtx, sparks, 128, Some(cap), Some((pool, layers)));
+        assert!(fits.fits && !fits.memory_layout.as_ref().unwrap().devices.is_empty(), "{:?}", fits.hints);
+        let wide = plan(rtx, sparks, 4096, Some(cap), Some((pool, layers)));
+        assert!(!wide.fits || wide.memory_layout.as_ref().unwrap().devices.is_empty(),
+            "{rtx}x{sparks}: 4096-row unit fit a 128-row cap");
+        eprintln!("ernie55 {rtx}x{sparks} refused 4096 at {cap} B: {:?}", wide.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+    }
+    Ok(())
+}
