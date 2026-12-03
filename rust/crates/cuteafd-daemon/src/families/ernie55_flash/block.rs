@@ -10,6 +10,48 @@ pub(super) fn load_query<'a>(device: Device<'a>, programs: &Programs<'a>, ranks:
     device.run(|| programs.bound(&contract.name, contract.pointers))
 }
 
+/// Where local output group `local` reads its 4096 input columns and writes
+/// its 1024 output columns. With one row both are already contiguous inside
+/// `mixed` and `grouped`, so the group projects in place; with more rows the
+/// columns are strided and go through the `group_in`/`group_out` scratch.
+struct GroupViews {
+    input: Buffer,
+    output: Buffer,
+    strided: bool,
+}
+
+fn group_views(rows: usize, count: usize, local: usize, b: &HcaOutput) -> Result<GroupViews> {
+    ensure!(rows > 0 && local < count, "ERNIE HCA group view");
+    if rows == 1 {
+        return Ok(GroupViews {
+            input: Buffer { bytes: 4096 * 2, ..view(b.mixed, local * 4096 * 2)? },
+            output: Buffer { bytes: 1024 * 2, ..view(b.grouped, local * 1024 * 2)? },
+            strided: false,
+        });
+    }
+    Ok(GroupViews { input: b.group_in, output: b.group_out, strided: true })
+}
+
+/// The grouped HCA output projection: each local group's columns of `mixed`
+/// projected into its columns of `grouped`. `copy(dst, dst_pitch, src,
+/// src_pitch, width)` is a 2-D copy over all rows; `project(local, input,
+/// output)` projects that group's contiguous rows. A single row needs no copy.
+fn grouped_projection(rows: usize, count: usize, b: &HcaOutput,
+    mut copy: impl FnMut(Buffer, usize, Buffer, usize, usize) -> Result<()>,
+    mut project: impl FnMut(usize, Buffer, Buffer) -> Result<()>) -> Result<()> {
+    for local in 0..count {
+        let views = group_views(rows, count, local, b)?;
+        if views.strided {
+            copy(b.group_in, 8192, view(b.mixed, local * 8192)?, count * 8192, 8192)?;
+        }
+        project(local, views.input, views.output)?;
+        if views.strided {
+            copy(view(b.grouped, local * 2048)?, count * 2048, b.group_out, 2048, 2048)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct BlockOps<'r, 'a> {
     pub weights: &'r RankProjections<'a>,
     pub native: &'r NativeTarget<'a>,
@@ -216,34 +258,19 @@ impl BlockOps<'_, '_> {
             "ERNIE HCA group views"
         );
         self.device.run(|| unsafe {
-            for local in 0..count {
-                let g = self.rank * count + local;
-                let stem = format!("{a}.linear_o_group_proj.groups.{g}");
-                ensure!(
-                    self.weights.layout(&stem)?.shape == [1024, 4096],
-                    "HCA group geometry"
-                );
-                self.device.library.copy_d2d_2d_async(
-                    b.group_in,
-                    8192,
-                    view(b.mixed, local * 8192)?,
-                    count * 8192,
-                    8192,
-                    rows,
-                    stream.raw,
-                )?;
-                self.weights
-                    .project(&stem, rows, b.group_in, b.group_out, scratch, stream)?;
-                self.device.library.copy_d2d_2d_async(
-                    view(b.grouped, local * 2048)?,
-                    count * 2048,
-                    b.group_out,
-                    2048,
-                    2048,
-                    rows,
-                    stream.raw,
-                )?;
-            }
+            grouped_projection(rows, count, b,
+                // SAFETY: retained strided views on this stream (caller contract).
+                |dst, dst_pitch, src, src_pitch, width| self.device.library.copy_d2d_2d_async(
+                    dst, dst_pitch, src, src_pitch, width, rows, stream.raw),
+                |local, input, output| {
+                    let g = self.rank * count + local;
+                    let stem = format!("{a}.linear_o_group_proj.groups.{g}");
+                    ensure!(
+                        self.weights.layout(&stem)?.shape == [1024, 4096],
+                        "HCA group geometry"
+                    );
+                    self.weights.project(&stem, rows, input, output, scratch, stream)
+                })?;
             self.weights.project(
                 &format!("{a}.gate_proj"),
                 rows,
@@ -407,5 +434,71 @@ impl BlockOps<'_, '_> {
                 stream,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(words: &mut [u16]) -> Buffer {
+        Buffer { ptr: words.as_mut_ptr().cast(), bytes: words.len() * 2, device_id: 0, flags: 0 }
+    }
+
+    /// Host stand-in for one group's projection: each output column mixes
+    /// low, middle and high input columns of its row, depending on the group.
+    fn project(group: usize, input: &[u16]) -> Vec<u16> {
+        (0..1024).map(|j| input[j].wrapping_mul(2 * group as u16 + 1)
+            ^ input[(j * 4 + 3 + group) % 4096].rotate_left(3) ^ input[4095 - j]).collect()
+    }
+
+    /// The grouped projection over host memory, through the same plan the
+    /// device path takes, against the definition (per row and group).
+    #[test]
+    fn single_row_groups_project_in_place_and_match_the_strided_path() -> Result<()> {
+        for (rows, count) in [(1, 4), (1, 8), (2, 4), (3, 8), (7, 4)] {
+            let mut mixed = (0..rows * count * 4096).map(|i| (i * 2654435761usize >> 7) as u16).collect::<Vec<_>>();
+            let mut grouped = vec![0xdeadu16; rows * count * 1024];
+            let mut group_in = vec![0u16; rows * 4096];
+            let mut group_out = vec![0u16; rows * 1024];
+            let b = HcaOutput { mixed: host(&mut mixed), q_latent: Buffer::default(), group_in: host(&mut group_in),
+                group_out: host(&mut group_out), grouped: host(&mut grouped), gate_logits: Buffer::default(),
+                gated: Buffer::default(), output: Buffer::default() };
+            let mut copies = 0;
+            let mut seen = Vec::new();
+            grouped_projection(rows, count, &b, |dst, dst_pitch, src, src_pitch, width| {
+                copies += 1;
+                assert!(dst.bytes >= (rows - 1) * dst_pitch + width && src.bytes >= (rows - 1) * src_pitch + width);
+                for r in 0..rows {
+                    // SAFETY: extents checked above; the host planes are disjoint.
+                    unsafe { std::ptr::copy_nonoverlapping(src.ptr.cast::<u8>().add(r * src_pitch),
+                        dst.ptr.cast::<u8>().add(r * dst_pitch), width) };
+                }
+                Ok(())
+            }, |local, input, output| {
+                assert!(input.bytes >= rows * 8192 && output.bytes >= rows * 2048);
+                seen.push((local, input.ptr as usize, output.ptr as usize));
+                // SAFETY: extents checked above; input and output never alias.
+                let x = unsafe { std::slice::from_raw_parts(input.ptr.cast::<u16>(), rows * 4096) }.to_vec();
+                let y = unsafe { std::slice::from_raw_parts_mut(output.ptr.cast::<u16>(), rows * 1024) };
+                for r in 0..rows { y[r * 1024..(r + 1) * 1024].copy_from_slice(&project(local, &x[r * 4096..(r + 1) * 4096])); }
+                Ok(())
+            })?;
+            assert_eq!(copies, if rows == 1 { 0 } else { 2 * count });
+            if rows == 1 {
+                // In place: group g reads mixed[g * 4096..] and writes grouped[g * 1024..].
+                for &(local, input, output) in &seen {
+                    assert_eq!(input, b.mixed.ptr as usize + local * 8192);
+                    assert_eq!(output, b.grouped.ptr as usize + local * 2048);
+                }
+            }
+            for r in 0..rows {
+                for g in 0..count {
+                    let row = &mixed[(r * count + g) * 4096..][..4096];
+                    assert_eq!(grouped[(r * count + g) * 1024..][..1024], project(g, row)[..], "rows {rows} group {g} row {r}");
+                }
+            }
+        }
+        Ok(())
     }
 }
