@@ -1231,7 +1231,7 @@ mod tests {
                     let capped = chats == 2;
                     let (any, clock, limit) = if capped { (1.4, 1800.0, 400.0) } else { (0.0, 2740.0, 520.0) };
                     json!({"now_s": 12.0, "available": true, "window": {"from_s": 10.0, "to_s": 11.4, "seconds": 1.4,
-                        "gpus": [{"index": 0, "interval": {"covered_s": 1.4, "sm_clock_mean_mhz": clock,
+                        "gpus": [{"index": 0, "interval": {"covered_s": 1.4, "reason_covered_s": 1.4, "sm_clock_mean_mhz": clock,
                             "power_limit_mean_w": limit,
                             "throttle_s": {"sw_power_cap": any, "sw_thermal": 0.0, "hw_thermal": 0.0, "hw_power_brake": 0.0, "any": any}}}]}})
                         .to_string()
@@ -1269,11 +1269,12 @@ mod tests {
     #[test]
     fn each_card_decode_records_its_own_throttle_window() {
         let decode = content_fixture(true, true);
-        let flags: Vec<_> = decode.iter().map(|d| d.throttle.as_ref().map(|t| t.throttled)).collect();
-        assert_eq!(flags, [Some(false), Some(true), Some(false)]);
+        let flags: Vec<_> = decode.iter().map(|d| d.throttle.as_ref().map(|t| t.verdict)).collect();
+        use crate::throttle::Verdict;
+        assert_eq!(flags, [Some(Verdict::Clean), Some(Verdict::Throttled), Some(Verdict::Clean)]);
         let prose = decode[1].throttle.as_ref().unwrap();
         assert_eq!((prose.throttle_s, prose.sm_clock_mean_mhz, prose.power_limit_mean_w), (1.4, Some(1800.0), Some(400.0)));
-        assert_eq!(serde_json::to_value(&decode[1]).unwrap()["throttle"]["throttled"], true);
+        assert_eq!(serde_json::to_value(&decode[1]).unwrap()["throttle"]["verdict"], "throttled");
         // No sampler: nothing is claimed either way.
         assert!(content_fixture(true, false).iter().all(|d| d.throttle.is_none()));
     }

@@ -858,14 +858,22 @@ impl BasicCard {
 }
 
 impl ContentRate {
-    /// Whether this request is known to have run throttled (`crate::throttle`).
-    pub fn throttled(&self) -> bool {
-        crate::throttle::throttled(self.throttle.as_ref())
+    /// ` · throttled` (or ` · throttle unknown`) after a rate shown on a card, else nothing.
+    pub fn throttle_mark(&self) -> &'static str {
+        match self.throttle.as_ref().map(|t| t.verdict) {
+            Some(crate::throttle::Verdict::Throttled) => " · throttled",
+            Some(crate::throttle::Verdict::Unknown) => " · throttle unknown",
+            _ => "",
+        }
     }
 
-    /// ` · throttled` after a rate shown on a card, else nothing.
-    pub fn throttle_mark(&self) -> &'static str {
-        if self.throttled() { " · throttled" } else { "" }
+    /// The same mark leading a headline sub-label, so fitting never cuts it off.
+    pub fn headline_mark(&self) -> &'static str {
+        match self.throttle.as_ref().map(|t| t.verdict) {
+            Some(crate::throttle::Verdict::Throttled) => "throttled · ",
+            Some(crate::throttle::Verdict::Unknown) => "throttle unknown · ",
+            _ => "",
+        }
     }
 }
 

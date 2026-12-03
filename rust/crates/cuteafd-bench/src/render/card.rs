@@ -140,7 +140,7 @@ pub fn card_svg(report: &Report) -> String {
         doc.text(pad, 386.0 + shift, Font::new(15.0, t.muted), "Planner-only qualification; no performance measured");
     } else {
         // First, so fitting a long sub-label never cuts it off.
-        let code_mark = if baseline.and_then(|b| b.card.decode_of("code")).is_some_and(|d| d.throttled()) { "throttled · " } else { "" };
+        let code_mark = baseline.and_then(|b| b.card.decode_of("code")).map_or("", |d| d.headline_mark());
         huge(&mut doc, pad, "C1 CODE DECODE", &rate(code), &format!("{code_mark}{} · one request", c.thinking_label()), t.series[0]);
         bodies::decode_scaling(&mut doc, &t, r, pad + column_width + gap, METRIC_BASELINE + shift, column_width - 60.0, 1.0);
         let prefill_x = pad + 2.0 * (column_width + gap);

@@ -622,17 +622,17 @@ def test_summary_pairs_decode_metrics_only_on_matched_prompts(tmp_path):
         return made
     rows = [row('base', 1, 100.0, 'h'), row('cand', 1, 110.0, 'h'),     # both arms sent the same fixed prompt
             row('base', 2, 100.0, None), row('cand', 2, 150.0, 'h'),    # one arm predates fixed prompts
-            row('base', 3, 100.0, None), row('cand', 3, 120.0, None)]   # both earlier builds: paired as before
+            row('base', 3, 100.0, None), row('cand', 3, 120.0, None)]   # both earlier builds: unverifiable
     _medians, paired = cards.summary_math(rows, ['base', 'cand'], ('C1', '8K'))
     c1 = next(p for p in paired if p['metric'] == 'C1')
-    assert c1['pairs'] == 2 and c1['unmatched_prompt_repeats'] == [2]
-    assert c1['median_percent'] == pytest.approx(15.0)
+    assert c1['pairs'] == 1 and c1['unmatched_prompt_repeats'] == [2] and c1['unverifiable_prompt_repeats'] == [3]
+    assert c1['median_percent'] == pytest.approx(10.0)
     other = next(p for p in paired if p['metric'] == '8K')
-    assert other['pairs'] == 3 and 'unmatched_prompt_repeats' not in other
+    assert other['pairs'] == 3 and 'unmatched_prompt_repeats' not in other and 'unverifiable_prompt_repeats' not in other
     # A changed prompt set is unmatched too, never a speed change.
     rows[1]['prompt_identity'] = {'C1': 'h2'}
     c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
-    assert c1['pairs'] == 1 and c1['unmatched_prompt_repeats'] == [1, 2]
+    assert c1['pairs'] == 0 and c1['unmatched_prompt_repeats'] == [1, 2]
     rows[1]['prompt_identity'] = {'C1': 'h'}
     cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
     text = (tmp_path / 'summary.md').read_text()
@@ -694,48 +694,80 @@ def test_summary_ratio_is_unmatched_when_one_arm_mixes_prompt_identities(tmp_pat
     assert c1['pairs'] == 1 and c1['unmatched_prompt_repeats'] == [1] and c1['unmatched_medians'] is True
     cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
     assert '| c | C1 | 100 | 155 | unmatched | 10 | 1 |' in (tmp_path / 'summary.md').read_text()
-    # Legacy rows on both sides (no identity anywhere) keep their ratio.
+    # Legacy rows on both sides (no identity anywhere): random per-launch nonces,
+    # so nothing shows the arms decoded the same text. No pair and no ratio.
     for r in rows:
         r.pop('prompt_identity', None)
     c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
     assert 'unmatched_medians' not in c1 and 'unmatched_prompt_repeats' not in c1
+    assert c1['pairs'] == 0 and c1['unverifiable_prompt_repeats'] == [1, 2] and c1['unverifiable_medians'] is True
+
+
+def test_summary_legacy_decode_rows_are_unverifiable_but_other_metrics_still_pair(tmp_path):
+    # Two builds that both predate fixed decode prompts: equal (missing) identities
+    # prove nothing, so C1 gets no Ratio or Paired %; 8K has no prompt identity
+    # and keeps its pairing.
+    rows = [dict(card='c', arm=arm, repeat=r, status='pass', simulated=False, C1=c1, **{'8K': k, 'sweep C1': c1})
+            for arm, r, c1, k in [('base', 1, 100.0, 1000.0), ('cand', 1, 120.0, 1100.0),
+                                  ('base', 2, 100.0, 1000.0), ('cand', 2, 120.0, 1100.0)]]
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | C1 | 100 | 120 | unverifiable |  | 0 |' in text
+    assert '| c | sweep C1 | 100 | 120 | unverifiable |  | 0 |' in text
+    assert '| c | 8K | 1000 | 1100 | 1.1 | 10 | 2 |' in text
+    assert 'Unverifiable decode prompts, left out of Paired % and Ratio: c C1 cand/base, c sweep C1 cand/base.' in text
+    # Fixed identities on both arms restore the pair.
+    for r in rows:
+        r['prompt_identity'] = {'C1': 'h', 'sweep C1': 's'}
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | C1 | 100 | 120 | 1.2 | 20 | 2 |' in text and 'Unverifiable' not in text
 
 
 def test_summary_records_each_decode_cells_throttle(entry, tmp_path):
     job = make(entry, tmp_path)
     report_dir = Path(job['state']) / 'reports' / 'one'
     report_dir.mkdir(parents=True)
-    capped = {'covered_s': 1.4, 'throttle_s': 1.4, 'fraction': 1.0, 'throttled': True, 'reasons': ['sw_power_cap'],
-              'sm_clock_mean_mhz': 1800.0, 'power_limit_mean_w': 400.0}
-    free = {'covered_s': 2.0, 'throttle_s': 0.0, 'fraction': 0.0, 'throttled': False}
+    capped = {'verdict': 'throttled', 'covered_s': 1.4, 'reason_covered_s': 1.4, 'throttle_s': 1.4, 'fraction': 1.0,
+              'reasons': ['sw_power_cap'], 'sm_clock_mean_mhz': 1800.0, 'power_limit_mean_w': 400.0}
+    free = {'verdict': 'clean', 'covered_s': 2.0, 'reason_covered_s': 2.0, 'throttle_s': 0.0, 'fraction': 0.0}
     card = {'decode': [{'content': 'code', 'tok_s': 160.0, 'throttle': capped}],
             'concurrency': [{'width': 8, 'aggregate_tok_s': 420.0, 'throttle': free}]}
     (report_dir / 'report.json').write_text(json.dumps({'baseline': {'card': card}}))
     row = cards.summarize_job(job, 0)
     assert row['throttle'] == {'C1': capped, 'C8': free}
     assert cards.throttled(row, 'C1') and not cards.throttled(row, 'C8') and not cards.throttled(row, '8K')
+    # A cell whose interval was partly unread is unknown: not clean either.
+    row['throttle']['C8'] = {**free, 'verdict': 'unknown', 'reason_covered_s': 0.5}
+    assert cards.throttled(row, 'C8') and cards.metric_value(row, 'C8') is None
+    row['throttle']['C8'] = free
     assert cards.metric_value(row, 'C1') is None and cards.metric_value(row, 'C8') == 420.0
     state = tmp_path / 'sweep'
     (state / 'reports' / 'd').mkdir(parents=True)
     points = [{'c': 1, 'phase': 'levels', 'aggregate_tok_s': 155.4, 'throttle': capped},
-              {'c': 8, 'phase': 'levels', 'aggregate_tok_s': 600.0, 'throttle': free}]
+              {'c': 8, 'phase': 'levels', 'aggregate_tok_s': 600.0, 'throttle': free},
+              {'c': 4, 'phase': 'sustained', 'aggregate_tok_s': 300.0, 'throttle': free,
+               'sustained': {'pool_sha256': 'pool4'}}]
     (state / 'reports' / 'd' / 'sweep.json').write_text(json.dumps({'points': points, 'prefill': []}))
     row = cards.summarize_job(dict(card='c', arm='a', repeat=1, simulated=False, state=str(state),
                                    entry=dict(name='d', profile='panels:', levels=[1, 8], set={}, sparks=[])), 0)
-    assert row['throttle'] == {'sweep C1': capped, 'sweep C8': free}
+    assert row['throttle'] == {'sweep C1': capped, 'sweep C8': free, 'sustained C4': free}
+    # The sustained pool's digest is its prompt identity.
+    assert row['prompt_identity'] == {'sustained C4': 'pool4'}
 
 
 def test_summary_leaves_throttled_cells_out_of_medians_and_pairs_with_counts(tmp_path):
-    capped = {'throttle_s': 1.4, 'fraction': 1.0, 'throttled': True, 'reasons': ['sw_power_cap'],
+    capped = {'verdict': 'throttled', 'throttle_s': 1.4, 'fraction': 1.0, 'reasons': ['sw_power_cap'],
               'sm_clock_mean_mhz': 1807.0, 'power_limit_mean_w': 400.0}
     def row(arm, repeat, c1, sweep, throttle=None):
-        made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1, **{'sweep C1': sweep})
+        made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1, **{'sweep C1': sweep},
+                    prompt_identity={'C1': 'h', 'sweep C1': 's'})
         if throttle:
             made['throttle'] = throttle
         return made
     rows = [row('a', 1, 200.0, 207.8), row('b', 1, 202.0, 204.6),
             row('a', 2, 240.0, 155.4, {'sweep C1': capped}), row('b', 2, 238.0, 198.0),
-            row('a', 3, 220.0, 200.0), row('b', 3, 222.0, 202.0, {'C1': {'throttled': False}})]
+            row('a', 3, 220.0, 200.0), row('b', 3, 222.0, 202.0, {'C1': {'verdict': 'clean'}})]
     medians, paired = cards.summary_math(rows, ['a', 'b'], ('C1', 'sweep C1'))
     a = next(m for m in medians if m['arm'] == 'a')
     # a's capped r2 sweep C1 (155.4) is out of its median: median(207.8, 200.0).
@@ -747,15 +779,40 @@ def test_summary_leaves_throttled_cells_out_of_medians_and_pairs_with_counts(tmp
     assert c1['pairs'] == 3 and 'throttle_excluded_repeats' not in c1
     cards.write_summary(tmp_path, rows, {'a': {}, 'b': {}})
     text = (tmp_path / 'summary.md').read_text()
-    assert '| c | sweep C1 | 203.9 | 202 |' in text and '| 2 (+1 throttled) |' in text
+    # The medians stand; the Ratio uses repeats eligible in both arms (r1, r3):
+    # median(204.6, 202.0) / median(207.8, 200.0).
+    assert '| c | sweep C1 | 203.9 | 202 | 0.9971 |' in text and '| 2 (+1 throttle-excluded) |' in text
     assert '## Throttled Decode Cells' in text and 'c sweep C1 b/a: 1 pair(s)' in text
-    assert '| c | a | 2 | sweep C1 | 155.4 | 1.4 | 1 | sw_power_cap | 1807 | 400 |' in text
+    assert '| c | a | 2 | sweep C1 | 155.4 | throttled | 1.4 | 1 | sw_power_cap | 1807 | 400 |' in text
     # Nothing throttled: no section and plain pair counts.
     for r in rows:
         r.pop('throttle', None)
     cards.write_summary(tmp_path, rows, {'a': {}, 'b': {}})
     text = (tmp_path / 'summary.md').read_text()
-    assert 'Throttled' not in text and 'throttled)' not in text
+    assert 'Throttled' not in text and 'throttle-excluded' not in text
+
+
+def test_summary_ratio_uses_the_same_eligible_repeats_in_both_arms(tmp_path):
+    # Base r2 ran throttled. Both clean pairs are -10%, but the arms' medians
+    # (100 vs median(90, 180) = 135) would read 1.35.
+    capped = {'verdict': 'throttled', 'throttle_s': 1.4, 'fraction': 1.0, 'reasons': ['sw_power_cap']}
+    rows = [dict(card='c', arm=arm, repeat=r, status='pass', simulated=False, C1=v, prompt_identity={'C1': 'h'})
+            for arm, r, v in [('base', 1, 100.0), ('cand', 1, 90.0), ('base', 2, 200.0), ('cand', 2, 180.0)]]
+    rows[2]['throttle'] = {'C1': capped}
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['matched_ratio'] == pytest.approx(0.9) and c1['median_percent'] == pytest.approx(-10.0)
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | C1 | 100 | 135 | 0.9 | -10 | 1 (+1 throttle-excluded) |' in text and '1.35' not in text
+    # An unknown cell is excluded the same way.
+    rows[2]['throttle'] = {'C1': {'verdict': 'unknown'}}
+    assert next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])['matched_ratio'] == pytest.approx(0.9)
+    # No repeat eligible in both arms: no Ratio at all.
+    rows[1]['throttle'] = {'C1': capped}
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['matched_ratio'] is None and c1['pairs'] == 0
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    assert '| c | C1 | 100 | 180 | n/a |  | 0 (+2 throttle-excluded) |' in (tmp_path / 'summary.md').read_text()
 
 
 def test_matched_prompts_mixed_old_new_pair_fails_whole_not_per_metric(tmp_path):
@@ -1387,7 +1444,8 @@ def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_cl
 
 
 def test_summary_medians_paired_not_ratio_of_medians():
-    rows = [dict(card='c', arm=arm, repeat=i, status='pass', simulated=False, C1=v) for i, values in enumerate(((10, 20), (100, 110), (20, 40)), 1) for arm, v in zip(('base', 'candidate'), values)]
+    rows = [dict(card='c', arm=arm, repeat=i, status='pass', simulated=False, C1=v, prompt_identity={'C1': 'h'})
+            for i, values in enumerate(((10, 20), (100, 110), (20, 40)), 1) for arm, v in zip(('base', 'candidate'), values)]
     medians, paired = cards.summary_math(rows, ['base', 'candidate'])
     assert medians[0]['C1'] == 20
     assert medians[1]['C1'] == 40
@@ -2512,7 +2570,8 @@ def test_arm_pairs_match_lane_tags_and_fall_back_to_the_first_arm():
 
 def test_summary_md_ratios_pair_each_lane_with_its_own_baseline(tmp_path):
     values = dict(base1=100.0, cand1=110.0, base2=200.0, cand2=180.0)
-    rows = [dict(card='c', arm=arm, repeat=1, status='pass', simulated=False, C1=v) for arm, v in values.items()]
+    rows = [dict(card='c', arm=arm, repeat=1, status='pass', simulated=False, C1=v, prompt_identity={'C1': 'h'})
+            for arm, v in values.items()]
     medians, paired = cards.summary_math(rows, list(values))
     by = {(p['candidate'], p['baseline']): p['median_percent'] for p in paired if p['metric'] == 'C1'}
     assert by == {('cand1', 'base1'): pytest.approx(10.0), ('cand2', 'base2'): pytest.approx(-10.0)}
@@ -2523,7 +2582,9 @@ def test_summary_md_ratios_pair_each_lane_with_its_own_baseline(tmp_path):
 
 
 def test_summary_md_has_before_after_ratios_and_failures(tmp_path):
-    rows = [dict(card='c', arm=arm, repeat=r, status='pass', simulated=False, C1=c1, **{'sweep C16': c16, 'post-load C1': p})
+    identity = {'C1': 'h', 'sweep C16': 's16', 'post-load C1': 'p1'}
+    rows = [dict(card='c', arm=arm, repeat=r, status='pass', simulated=False, C1=c1, **{'sweep C16': c16, 'post-load C1': p},
+                 prompt_identity=identity)
             for r, (arm, c1, c16, p) in enumerate([('base', 100.0, 800.0, 95.0), ('cand', 110.0, 880.0, 100.0)], 1)]
     rows[1]['repeat'] = 1
     rows.append(dict(card='d', arm='cand', repeat=1, status='failed', simulated=False, error='undefined symbol: x', failure_kind='launch'))

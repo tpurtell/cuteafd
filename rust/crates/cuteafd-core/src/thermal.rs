@@ -248,13 +248,19 @@ fn holds(times: &[f64]) -> Vec<f64> {
 /// that overlap alone. At [`SAMPLE_HZ`] a one-second request may hold no sample of
 /// its own, so the sample-membership summary can miss it while this cannot.
 /// `throttle_s.any` counts seconds with any listed reason active (reasons overlap).
+/// `reason_covered_s` counts only seconds whose sample carried a reason mask: a
+/// reading without one is unknown, never unthrottled, so a reader compares
+/// throttle seconds with it and treats `reason_covered_s < covered_s` as incomplete.
 fn interval_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
     let samples = &gpu.samples;
     let start = samples.partition_point(|s| s.t < from).saturating_sub(1);
     let end = samples.partition_point(|s| s.t <= to);
+    // Holds need the sample after the window too: the last one inside holds
+    // until it (up to MAX_HOLD_S), not one period, when it already exists.
+    let times: Vec<f64> = samples.range(start..(end + 1).min(samples.len())).map(|s| s.t).collect();
+    let hold = holds(&times);
     let window: Vec<&Sample> = samples.range(start..end).collect();
-    let hold = holds(&window.iter().map(|s| s.t).collect::<Vec<_>>());
-    let (mut covered, mut any) = (0.0f64, 0.0f64);
+    let (mut covered, mut any, mut reason_covered) = (0.0f64, 0.0f64, 0.0f64);
     let mut reason_seconds = [0.0f64; 4];
     let (mut clock_sum, mut clock_w, mut limit_sum, mut limit_w) = (0.0, 0.0, 0.0, 0.0);
     let mut reasons_seen = false;
@@ -265,6 +271,7 @@ fn interval_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
         let r = &sample.reading;
         if let Some(bits) = r.reasons {
             reasons_seen = true;
+            reason_covered += overlap;
             let mut active = false;
             for (index, (_, bit)) in REASONS.iter().enumerate() {
                 if bits & bit != 0 { reason_seconds[index] += overlap; active = true; }
@@ -280,7 +287,7 @@ fn interval_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
         out.insert("any".into(), round3(Some(any)));
         Value::Object(out)
     };
-    json!({"covered_s": round3(Some(covered)), "throttle_s": throttle_s,
+    json!({"covered_s": round3(Some(covered)), "reason_covered_s": round3(Some(reason_covered)), "throttle_s": throttle_s,
         "sm_clock_mean_mhz": round1((clock_w > 0.0).then(|| clock_sum / clock_w)),
         "power_limit_mean_w": round1((limit_w > 0.0).then(|| limit_sum / limit_w))})
 }
@@ -527,6 +534,29 @@ mod tests {
         let i = &summarize_gpu(&timeline(), 100.0, 101.0)["interval"];
         assert_eq!(i["covered_s"], 0.0);
         assert!(i["throttle_s"].is_null() && i["sm_clock_mean_mhz"].is_null());
+    }
+
+    #[test]
+    fn readings_without_a_reason_mask_are_unknown_not_unthrottled() {
+        // 1 s capped, then 10 s of readings whose reason mask failed to read.
+        let mut samples = vec![(0.0, capped(1800, 400))];
+        samples.extend((1..11).map(|i| (f64::from(i), Reading { reasons: None, ..free(2700, 520) })));
+        let i = &summarize_gpu(&gpu(&samples), 0.0, 11.0)["interval"];
+        assert_eq!(i["covered_s"], 11.0);
+        assert_eq!(i["reason_covered_s"], 1.0);
+        assert_eq!(i["throttle_s"]["any"], 1.0);
+    }
+
+    #[test]
+    fn the_last_sample_in_a_window_holds_until_the_next_one_already_taken() {
+        // Samples at 0 and 2 s: 1.2..1.8 s is the first sample's hold (MAX_HOLD_S 2.5 s).
+        let g = gpu(&[(0.0, capped(1800, 400)), (2.0, free(2700, 520))]);
+        let i = &summarize_gpu(&g, 1.2, 1.8)["interval"];
+        assert_eq!(i["covered_s"], 0.6);
+        assert_eq!(i["throttle_s"]["any"], 0.6);
+        // With no later sample the newest still holds one period only.
+        let i = &summarize_gpu(&gpu(&[(0.0, capped(1800, 400))]), 1.2, 1.8)["interval"];
+        assert_eq!(i["covered_s"], 0.0);
     }
 
     #[test]
