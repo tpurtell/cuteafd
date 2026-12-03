@@ -84,10 +84,7 @@ impl PairExecutor<'_, '_> {
         // The one required completion point of a submission: both rank
         // streams and every ordered draft commit, before any frontier moves.
         submission.publish(placements, || {
-            for rank in &guard.owner.ranks {
-                rank.stream.drain()?;
-                rank.settle_draft()?;
-            }
+            for rank in &guard.owner.ranks { rank.drain_settled()?; }
             guard.owner.require_live()
         })?;
         guard.complete = true;

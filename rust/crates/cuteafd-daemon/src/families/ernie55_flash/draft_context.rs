@@ -307,8 +307,16 @@ impl<'a> DraftContext<'a> {
     pub fn settle(&mut self) -> Result<()> {
         ensure!(!self.poisoned, "ERNIE draft staging poisoned");
         if !self.unsettled { return Ok(()); }
-        let result = self.stream.drain();
-        self.finish_copy(result)?;
+        let drained = self.stream.drain();
+        self.settled(drained)
+    }
+
+    /// Record a drain of this context's stream that its owner already
+    /// observed, instead of draining it again: every ordered commit queued
+    /// before that drain completed with it, or failed with it and poisons.
+    pub fn settled(&mut self, drained: Result<()>) -> Result<()> {
+        ensure!(!self.poisoned, "ERNIE draft staging poisoned");
+        self.finish_copy(drained)?;
         self.unsettled = false;
         Ok(())
     }
