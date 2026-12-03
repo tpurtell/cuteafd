@@ -328,15 +328,23 @@ impl Checkpoint {
                 continue;
             }
             let headers = match read_safetensors_metadata(&path) {
-                Ok(headers) => headers,
-                Err(_) => {
+                Ok(headers)
+                    if validate_index_headers(
+                        &shard,
+                        &names.iter().map(String::as_str).collect(),
+                        &headers,
+                    )
+                    .is_ok() =>
+                {
+                    headers
+                }
+                _ => {
                     if !checkpoint.missing_shards.contains(&shard) {
                         checkpoint.missing_shards.push(shard);
                     }
                     continue;
                 }
             };
-            validate_index_headers(&shard, &names.iter().map(String::as_str).collect(), &headers)?;
             for meta in headers {
                 if names.contains(&meta.name) {
                     let tensor = CheckpointTensor { shard: shard.clone(), meta };
@@ -472,8 +480,14 @@ impl Checkpoint {
                 validate_index_headers(shard, &names, &headers)?;
             }
             if let Some(role) = role {
+                if !role_needs_shard
+                    && validate_index_headers(shard, &names, &headers).is_err()
+                {
+                    missing_shards.push(shard.clone());
+                    continue;
+                }
                 let header_names: BTreeSet<_> = headers.iter().map(|meta| meta.name.as_str()).collect();
-                for name in &names {
+                for name in names.iter().filter(|name| needed(name)) {
                     ensure!(header_names.contains(name),
                         "role {role} needs tensor {name} in shard {shard} at snapshot {}: header is missing",
                         snapshot.display());
@@ -1355,6 +1369,22 @@ mod sliced_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("shared.safetensors"), "{err}");
+
+        // A valid safetensors classification shard missing an indexed tensor also defers for Spark.
+        crate::plan::testing::write_safetensors(
+            &dir.path().join("shared.safetensors"),
+            &[t("unrelated.tensor", "BF16", &[2])],
+        );
+        let inv_missing_header = Checkpoint::inventory_view(&view).unwrap();
+        assert_eq!(inv_missing_header.missing_shards, vec!["shared.safetensors".to_string()]);
+        assert!(!open_role_view(&view, ReadRole::Spark { rank: 0, world: 4 }).unwrap().tensors.is_empty());
+        let coord_err = open_role_view(
+            &view,
+            ReadRole::Coordinator { local_experts: false, speculator: false },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(coord_err.contains("shared.safetensors"), "{coord_err}");
     }
 }
 

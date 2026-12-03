@@ -698,7 +698,7 @@ pub(super) fn native_slot_io_bytes(info: &cuteafd_ffi::fp8_moe::Fp8MoeInfo,
 pub(super) fn validate_fp8_recipe(package: &str, intermediate: usize, world: usize,
     directory: &std::path::Path, rank: usize,
     slicing: cuteafd_loader::formats::fp8_experts::Slicing, width: usize) -> Result<()> {
-    let recipe = cuteafd_loader::plan::experts::spark_recipe(package, intermediate, world)?;
+    let recipe = cuteafd_loader::plan::experts::spark_serving_recipe(package, intermediate, world)?;
     let root = directory.parent().context("Spark package layout has no package root")?;
     recipe.validate_installed(root, rank, slicing, width)
         .context("installed Spark packages do not match the planner recipe; padded fallback cannot widen rank storage")

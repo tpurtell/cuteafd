@@ -296,7 +296,9 @@ impl ErgoStateLayout {
             return Err(invalid("sequence slot outside the admitted rings"));
         }
         let overflow = || CacheGeometryError::Overflow("Ergo mark copy");
-        let base = slot.checked_mul(self.mark_bytes()?).ok_or_else(overflow)?;
+        let mark_bytes = self.mark_bytes()?;
+        let base = slot.checked_mul(mark_bytes).ok_or_else(overflow)?;
+        base.checked_add(mark_bytes).ok_or_else(overflow)?;
         let mut copies = Vec::new();
         for index in 0..self.sliding.len() {
             let ring = self.ring_offset(index, sequence)?;
@@ -306,9 +308,20 @@ impl ErgoStateLayout {
                 .ok_or_else(overflow)?;
             let mark = base.checked_add(layer_mark).ok_or_else(overflow)?;
             for run in self.ring.visible(frontier) {
-                let at_ring = StateAt::Ring(ring + run.slot * self.row_bytes);
-                let at_mark = StateAt::Mark(mark + run.offset * self.row_bytes);
-                let bytes = run.rows * self.row_bytes;
+                let ring_delta = run
+                    .slot
+                    .checked_mul(self.row_bytes)
+                    .ok_or_else(overflow)?;
+                let mark_delta = run
+                    .offset
+                    .checked_mul(self.row_bytes)
+                    .ok_or_else(overflow)?;
+                let bytes = run
+                    .rows
+                    .checked_mul(self.row_bytes)
+                    .ok_or_else(overflow)?;
+                let at_ring = StateAt::Ring(ring.checked_add(ring_delta).ok_or_else(overflow)?);
+                let at_mark = StateAt::Mark(mark.checked_add(mark_delta).ok_or_else(overflow)?);
                 copies.push(if restore {
                     StateCopy {
                         source: at_mark,
@@ -374,6 +387,17 @@ mod tests {
             mutated.ring_offset(1, 0),
             Err(CacheGeometryError::Overflow(_))
         ));
+        let good = ErgoStateLayout::new(&cfg, &cache, 2).unwrap();
+        let boundary_slot = u64::MAX / good.mark_bytes().unwrap();
+        assert!(matches!(
+            good.capture(0, 64, boundary_slot),
+            Err(CacheGeometryError::Overflow(_))
+        ));
+        assert!(matches!(
+            good.restore(0, 64, boundary_slot),
+            Err(CacheGeometryError::Overflow(_))
+        ));
+        assert!(good.capture(0, 64, boundary_slot - 1).is_ok());
         for bad in [GqaRowServingLayout::I4, GqaRowServingLayout::I8I4] {
             assert!(ErgoCacheLayout::with_formats(&cfg, 1, bad, GqaRowServingLayout::Fp8).is_err());
             assert!(ErgoCacheLayout::with_formats(&cfg, 2, GqaRowServingLayout::Fp8, bad).is_err());

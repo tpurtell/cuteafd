@@ -59,7 +59,7 @@ impl Fp8Group {
             let format = fp8::recipe_format(family, tensors.format());
             super::backend::validate_fp8_recipe(&format!("{family}:{format}"), tensors.shape().intermediate,
                 config.world, &directory,
-                cuteafd_loader::plan::experts::spark_recipe(&format!("{family}:{format}"),
+                cuteafd_loader::plan::experts::spark_serving_recipe(&format!("{family}:{format}"),
                     tensors.shape().intermediate, config.world)?.rank_for_layer(config.rank, layer), slicing,
                 tensors.rank_width(config.world, config.rank, slicing)?)?;
             fp8::validate_reply_exports(&directory, tensors.format())?;
@@ -315,19 +315,25 @@ mod tests {
             audio_encoder: None,
         };
 
-        let groups = super::Fp8Group::plan(&catalog, &config)?;
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].layers, vec![1]);
-        assert_eq!(groups[0].directory, tp4_w1024);
-        assert_eq!(
-            groups[0].slicing,
-            cuteafd_loader::formats::fp8_experts::Slicing::Blocks(32)
+        // Exact package selection + metadata contract checks validate `fp8-ergo/tp4-w1024` and ReLU^2,
+        // while `Fp8Group::plan` refuses serving admission until `ergo:mxfp4` is exported.
+        let layer_tensors = catalog.fp8().context("Ergo MXFP4 tensors")?.for_layer(1)?;
+        let default_dir = super::fp8::package_directory(&config.library, 4, layer_tensors.format());
+        let (selected_dir, slicing) = super::fp8::exact_layout(&default_dir, &layer_tensors, 4, 0);
+        assert_eq!(selected_dir, tp4_w1024);
+        assert_eq!(slicing, cuteafd_loader::formats::fp8_experts::Slicing::Blocks(32));
+        super::fp8::package_metadata(&tp4_w1024, &layer_tensors, &[1], 4, 0, slicing)?;
+
+        let plan_err = format!("{:#}", super::Fp8Group::plan(&catalog, &config).err().context("unexported ergo:mxfp4 must fail serving plan")?);
+        assert!(
+            plan_err.contains("missing Spark package recipe") && plan_err.contains("ergo:mxfp4"),
+            "expected unexported ergo:mxfp4 serving recipe refusal, got {plan_err}"
         );
 
-        // Incompatible package activation (SiLU instead of ReLU^2) must be rejected.
+        // Incompatible package activation (SiLU instead of ReLU^2) must be rejected by metadata check.
         words[0] = 6 | (2 << 8) | (1 << 16) | (1 << 24);
         fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
-        assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+        assert!(super::fp8::package_metadata(&tp4_w1024, &layer_tensors, &[1], 4, 0, slicing).is_err());
 
         // Worker module startup fails closed for partial-reply Ergo until MXFP4 partial replies exist.
         words[0] = 6 | (2 << 8) | (5 << 16) | (1 << 24);

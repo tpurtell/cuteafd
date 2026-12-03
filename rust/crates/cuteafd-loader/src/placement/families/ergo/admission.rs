@@ -508,12 +508,6 @@ impl<'a> ProductionInput<'a> {
             ));
         }
         let maximum_pool_tokens = pool.maximum_tokens();
-        if maximum_pool_tokens < context {
-            return Err(Refusal::PoolBelowContext {
-                tokens: maximum_pool_tokens,
-                context,
-            });
-        }
         if slots == 0 || context == 0 || context > cfg.max_position as u64 {
             return Err(invalid(&format!(
                 "slots {slots} / context {context} outside 1..={}",
@@ -1637,6 +1631,13 @@ fn solve_sampled(
 
 impl PreparedErgo<'_> {
     pub fn admit(self, request: Request) -> Result<AdmittedErgo, Refusal> {
+        let maximum_pool_tokens = self.pool.maximum_tokens();
+        if maximum_pool_tokens < request.context.required() {
+            return Err(Refusal::PoolBelowContext {
+                tokens: maximum_pool_tokens,
+                context: request.context.required(),
+            });
+        }
         let PreparedErgo {
             pool,
             cache,

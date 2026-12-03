@@ -1254,7 +1254,7 @@ fn read_ergo_expert_catalog(
     let shape = ergo_expert_shape(config)?;
     match config["quantization_config"]["quant_method"].as_str() {
         Some("mxfp4") => {
-            let catalog = fp8_catalog(snapshot, shape)?;
+            let catalog = fp8_catalog_with_checkpoint(snapshot, shape, checkpoint)?;
             ensure_ergo_mxfp4_format(&catalog)?;
             Ok(catalog)
         }
@@ -1483,15 +1483,29 @@ fn nvfp4_catalog(snapshot: &Path, config: &serde_json::Value, shape: RoutedExper
 }
 
 fn fp8_catalog(snapshot: &Path, shape: RoutedExpertShape) -> Result<OfficialV41Catalog> {
-    let fp8 = crate::formats::fp8_experts::Fp8ExpertTensors::read(snapshot, shape)?;
+    fp8_catalog_with_checkpoint(snapshot, shape, None)
+}
+
+fn fp8_catalog_with_checkpoint(
+    snapshot: &Path,
+    shape: RoutedExpertShape,
+    checkpoint: Option<&crate::plan::Checkpoint>,
+) -> Result<OfficialV41Catalog> {
+    let owned;
+    let cp = match checkpoint {
+        Some(checkpoint) => checkpoint,
+        None => {
+            let view = crate::plan::checkpoint::CheckpointView::select(
+                snapshot,
+                crate::plan::checkpoint::CoreView::Original,
+            )?;
+            owned = crate::plan::Checkpoint::open_metadata_view(&view)?;
+            &owned
+        }
+    };
+    let fp8 = crate::formats::fp8_experts::Fp8ExpertTensors::read_with_checkpoint(shape, cp)?;
     // The coordinator's tensors (serve-glm reads its weights through the catalog):
     // everything but the backbone's routed experts, which Fp8ExpertTensors serves.
-    #[derive(Deserialize)]
-    struct Index {
-        weight_map: BTreeMap<String, String>,
-    }
-    let index: Index = crate::families::deepseek_v41::v41_exl3::read_json(&crate::plan::checkpoint::index_path(snapshot)?,
-        64 * 1024 * 1024).and_then(|value| Ok(serde_json::from_value(value)?))?;
     let is_routed = |name: &str| {
         name.contains(".mlp.experts.")
             || name.contains(".block_sparse_moe.experts.")
@@ -1499,13 +1513,27 @@ fn fp8_catalog(snapshot: &Path, shape: RoutedExpertShape) -> Result<OfficialV41C
                 matches!(leaf, "up_proj" | "up_proj_scale" | "down_proj" | "down_proj_scale")
             })
     };
-    let mut coordinator: Vec<V41Tensor> = read_index_headers(snapshot, &index.weight_map)?.into_iter()
+    let raw_headers: Vec<(String, SafetensorsTensorMetadata)> =
+        if !cp.tensors.is_empty() && cp.missing_shards.is_empty() && cp.tensors.len() == cp.weight_map.len() {
+            cp.tensors
+                .iter()
+                .map(|tensor| (tensor.shard.clone(), tensor.meta.clone()))
+                .collect()
+        } else {
+            read_index_headers(snapshot, &cp.weight_map)?
+        };
+    let mut coordinator: Vec<V41Tensor> = raw_headers
+        .into_iter()
         .filter(|(_, tensor)| !(is_routed(&tensor.name)
             && hf_layer(&tensor.name).is_some_and(|layer| (shape.first_layer..shape.layers).contains(&layer))))
         .map(|(shard, metadata)| V41Tensor { shard, metadata, placement: V41TensorPlacement::CoordinatorRtx })
         .collect();
     coordinator.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-    Ok(OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+    Ok(OfficialV41Catalog {
+        source: cp.view.clone().map_or(CatalogSource::Legacy, CatalogSource::Selected),
+        reader: Default::default(),
+        exl3_arena_bytes: Default::default(),
+        format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
         config: None,
         experts: shape,
         snapshot: snapshot.to_path_buf(),

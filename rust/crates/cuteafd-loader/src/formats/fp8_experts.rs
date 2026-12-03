@@ -402,6 +402,27 @@ impl Fp8ExpertTensors {
         Self::read_selected(snapshot, shape, Some(layers))
     }
 
+    /// Open routed-expert shards using `checkpoint`'s already-selected config,
+    /// quantization metadata, and `weight_map` (honoring `transformers_weights`
+    /// and non-default views without reopening `model.safetensors.index.json`).
+    pub(crate) fn read_with_checkpoint(
+        shape: RoutedExpertShape,
+        checkpoint: &crate::plan::checkpoint::Checkpoint,
+    ) -> Result<Self> {
+        ensure!(
+            !checkpoint.weight_map.is_empty(),
+            "{} has no weight_map index for Spark experts",
+            checkpoint.snapshot.display()
+        );
+        Self::read_selected_with_checkpoint(
+            &checkpoint.snapshot,
+            shape,
+            None,
+            checkpoint.weight_map.clone(),
+            checkpoint,
+        )
+    }
+
     /// Open only routed-expert shards for the selected `CheckpointView`, without
     /// opening or probing coordinator core shards.
     pub(crate) fn read_ergo_spark_view(
@@ -409,18 +430,7 @@ impl Fp8ExpertTensors {
         shape: RoutedExpertShape,
     ) -> Result<Self> {
         let checkpoint = crate::plan::checkpoint::Checkpoint::open_metadata_view(view)?;
-        ensure!(
-            !checkpoint.weight_map.is_empty(),
-            "{} has no weight_map index for Spark experts",
-            view.snapshot().display()
-        );
-        Self::read_selected_with_checkpoint(
-            view.snapshot(),
-            shape,
-            None,
-            checkpoint.weight_map.clone(),
-            &checkpoint,
-        )
+        Self::read_with_checkpoint(shape, &checkpoint)
     }
 
     fn read_selected(snapshot: &Path, shape: RoutedExpertShape, layers: Option<&std::collections::BTreeSet<usize>>) -> Result<Self> {

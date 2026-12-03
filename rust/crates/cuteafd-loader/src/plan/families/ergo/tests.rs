@@ -1497,3 +1497,198 @@ fn ergo_mxfp4_catalog_rejects_consistent_non_mxfp4_routed_tensors() {
         report.hints
     );
 }
+
+#[test]
+fn all_local_onboard_skips_spark_recipe_and_inventory_when_spark_world_unsupported() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    // 1. MXFP4 with 1 otherwise-unused Spark (TP1 has no MXFP4 recipe):
+    //    `All` skips Spark recipe & Spark inventory checks; partial `Layers(62)` still refuses TP1.
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut partial = with_cluster(2, 1, &manifest);
+    partial.layout.as_mut().unwrap().context_tokens = 262_144;
+    partial.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(62));
+    let partial_report = input.plan(&partial).unwrap();
+    assert!(!partial_report.fits);
+    assert!(
+        partial_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP1 refused")),
+        "partial onboard with TP1 Spark must refuse TP1 recipe: {:?}",
+        partial_report.hints
+    );
+
+    let mut all_local = with_cluster(2, 1, &manifest);
+    all_local.layout.as_mut().unwrap().context_tokens = 262_144;
+    all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+    let all_local_report = input.plan(&all_local).unwrap();
+    assert!(!all_local_report.fits);
+    assert!(
+        !all_local_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP1 refused")),
+        "all-local onboarding must not check MXFP4 TP1 Spark recipe: {:?}",
+        all_local_report.hints
+    );
+    assert!(
+        all_local_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("memory budget 'rtx0'")),
+        "all-local should reach coordinator capacity solver: {:?}",
+        all_local_report.hints
+    );
+
+    // 2. EXL3 K8Compact with 3 otherwise-unused Sparks (TP3 has no EXL3 recipe).
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let mc_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
+    let mut mc_all_local = with_cluster(2, 3, &mc_manifest);
+    mc_all_local.layout.as_mut().unwrap().context_tokens = 262_144;
+    mc_all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+    let mc_report = mc_input.plan(&mc_all_local).unwrap();
+    assert!(!mc_report.fits);
+    assert!(
+        !mc_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP3 refused")),
+        "all-local onboarding must not check EXL3 TP3 Spark recipe: {:?}",
+        mc_report.hints
+    );
+}
+
+#[test]
+fn sizing_refuses_rejected_companion_and_unclassified_tensors() {
+    // 1. Adding `output.bias` causes LM head `accepts` rejection (`components[*].rejected > 0`).
+    let dir_bias = tempfile::tempdir().unwrap();
+    let mut tensors_bias = mxfp4_fixture_tensors();
+    tensors_bias.push(testing::t("output.bias", "BF16", &[262_144]));
+    testing::write_snapshot(dir_bias.path(), &testing::ergo_config(), &tensors_bias, Some(1));
+    let manifest_bias = testing::write_ergo_installed_inventory(dir_bias.path());
+    let input_bias = testing::BudgetedPlanInput::open(dir_bias.path()).unwrap();
+    let mut opts_bias = with_cluster(2, 4, &manifest_bias);
+    opts_bias.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_bias = input_bias.plan(&opts_bias).unwrap();
+    assert!(!report_bias.fits && !report_bias.placement_supported);
+    assert!(!report_bias.sizing_admitted);
+    assert!(
+        report_bias.components.iter().any(|c| c.rejected > 0),
+        "{:?}",
+        report_bias.components
+    );
+
+    // 2. Adding an unclassified tensor also prevents sizing admission.
+    let dir_unclass = tempfile::tempdir().unwrap();
+    let mut tensors_unclass = mxfp4_fixture_tensors();
+    tensors_unclass.push(testing::t("unexpected.extra.weight", "BF16", &[8]));
+    testing::write_snapshot(
+        dir_unclass.path(),
+        &testing::ergo_config(),
+        &tensors_unclass,
+        Some(1),
+    );
+    let manifest_unclass = testing::write_ergo_installed_inventory(dir_unclass.path());
+    let input_unclass = testing::BudgetedPlanInput::open(dir_unclass.path()).unwrap();
+    let mut opts_unclass = with_cluster(2, 4, &manifest_unclass);
+    opts_unclass.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_unclass = input_unclass.plan(&opts_unclass).unwrap();
+    assert!(!report_unclass.fits && !report_unclass.placement_supported);
+    assert!(!report_unclass.sizing_admitted);
+    assert!(!report_unclass.unclassified.is_empty());
+}
+
+#[test]
+fn automatic_context_shrinks_to_explicit_pool_while_pinned_context_enforces_floor() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    // Omitted `--max-context-tokens` (`context_tokens = 0`) + explicit 262,144-token pool admits cleanly.
+    let mut auto_ctx = with_cluster(2, 4, &manifest);
+    auto_ctx.layout.as_mut().unwrap().context_tokens = 0;
+    auto_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let auto_report = input.plan(&auto_ctx).unwrap();
+    assert!(
+        auto_report.fits && auto_report.placement_supported && auto_report.sizing_admitted,
+        "automatic context with explicit 262144 pool failed: {:?}",
+        auto_report.hints
+    );
+    assert_eq!(
+        auto_report.memory_layout.as_ref().unwrap().pool_tokens,
+        262_144
+    );
+
+    // Explicit `--max-context-tokens 524288` + 262,144-token pool must refuse PoolBelowContext.
+    let mut pinned_ctx = with_cluster(2, 4, &manifest);
+    pinned_ctx.layout.as_mut().unwrap().context_tokens = 524_288;
+    pinned_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let pinned_report = input.plan(&pinned_ctx).unwrap();
+    assert!(!pinned_report.fits && !pinned_report.placement_supported);
+    assert!(
+        pinned_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("262144") && h.what.contains("524288")),
+        "expected PoolBelowContext refusal, got {:?}",
+        pinned_report.hints
+    );
+}
+
+#[test]
+fn ergo_mxfp4_honors_transformers_weights_index_without_default_index() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = mxfp4_fixture_tensors();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in tensors {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        testing::write_safetensors(&dir.path().join(shard), list);
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    let mut config = testing::ergo_config();
+    config["transformers_weights"] = serde_json::json!("ergo.custom.index.json");
+    std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("ergo.custom.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    // Poison default index filename to confirm `transformers_weights` is honored instead.
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "weight_map": { "layers.1.feed_forward.up_proj": "nonexistent.safetensors" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let full_cat = crate::read_expert_catalog(dir.path()).unwrap();
+    assert!(full_cat.fp8().is_some());
+
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let spark_cat = crate::read_ergo_spark_catalog_view(&view, 0, 4).unwrap();
+    assert_eq!(spark_cat.fp8().unwrap().for_layer(1).unwrap().slice(4).unwrap(), 1024);
+
+    let input = testing::BudgetedPlanInput::open_view(&view).unwrap();
+    let manifest_dir = tempfile::tempdir().unwrap();
+    let manifest = testing::write_ergo_installed_inventory(manifest_dir.path());
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.sizing_admitted, "{:?}", report.hints);
+}

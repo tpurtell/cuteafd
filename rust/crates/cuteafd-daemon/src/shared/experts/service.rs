@@ -1442,6 +1442,29 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(budget.reserve(planned_endpoint).is_ok());
     }
+
+    #[test]
+    fn validate_topology_refuses_unexported_ergo_exl3_serving_package() {
+        let dir = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir.path());
+        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+            dir.path(),
+            cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
+        )
+        .unwrap();
+        let catalog = cuteafd_loader::read_ergo_spark_catalog_view(&view, 0, 6).unwrap();
+        let mut cfg = config(6, 0);
+        cfg.snapshot = dir.path().to_path_buf();
+        cfg.selected_layers = Some((1..64).collect());
+        let err = format!(
+            "{:#}",
+            super::validate_topology(&cfg, &catalog).unwrap_err()
+        );
+        assert!(
+            err.contains("missing Spark package recipe") && err.contains("ergo:exl3-k45-mul1"),
+            "expected unexported Ergo Spark refusal, got {err}"
+        );
+    }
 }
 
 /// Validate format support and exact physical rank identity before allocation.

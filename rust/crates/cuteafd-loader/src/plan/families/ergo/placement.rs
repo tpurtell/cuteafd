@@ -49,19 +49,23 @@ pub(super) fn layout(
         vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned]
     };
 
+    let cfg = model.cfg();
+    let ranks = requested.spark_ranks();
+    let routed_layers = cfg.routed_layers();
+    let onboard = opts.resolve_onboard(routed_layers).unwrap_or(Onboard::Auto);
+    let all_local = matches!(onboard, Onboard::Layers(n) if n == routed_layers);
+    let effective_ranks = if all_local { 0 } else { ranks };
     let limits = crate::plan::Family::prefill_limits(&super::ERGO);
     let prefill = match crate::plan::layout::resolve_prefill(
         input,
         report,
         opts,
-        requested.spark_ranks(),
+        effective_ranks,
         limits,
     ) {
         Ok(prefill) => prefill,
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
-    let cfg = model.cfg();
-    let ranks = requested.spark_ranks();
     let gpus = opts.rtx_bytes.len();
     let mut memory = MemoryLayout {
         devices: Vec::new(),
@@ -96,6 +100,23 @@ pub(super) fn layout(
             "Place every shard's header locally or plan from a complete snapshot.",
         );
     }
+    let has_rejected = report
+        .components
+        .iter()
+        .any(|component| component.status != crate::plan::Status::Disabled && component.rejected > 0);
+    let has_unclassified = !report.unclassified.is_empty();
+    let has_missing_required = !report.missing_shards.is_empty()
+        || report
+            .role_readiness
+            .iter()
+            .any(|role| !role.unavailable.is_empty());
+    if !opts.inventory && (has_rejected || has_unclassified || has_missing_required) {
+        return refused(
+            report,
+            "Ergo placement refused: checkpoint has rejected, unclassified, or missing required tensors".into(),
+            "Fix failing tensor contracts or provide the complete checkpoint before sizing.",
+        );
+    }
     if !(1..=2).contains(&gpus) || (gpus == 2 && !opts.head_split) {
         return refused(
             report,
@@ -115,16 +136,18 @@ pub(super) fn layout(
         }
     };
     let is_exl3 = catalog.exl3().is_some();
-    if ranks > 0 {
+    if effective_ranks > 0 {
         let package = if is_exl3 {
             super::PACKAGE_EXL3
         } else {
             super::PACKAGE_MXFP4
         };
-        if let Err(error) = crate::plan::experts::spark_recipe(package, cfg.moe_intermediate, ranks) {
+        if let Err(error) =
+            crate::plan::experts::spark_recipe(package, cfg.moe_intermediate, effective_ranks)
+        {
             return refused(
                 report,
-                format!("Ergo Spark TP{ranks} refused: {error}"),
+                format!("Ergo Spark TP{effective_ranks} refused: {error}"),
                 if is_exl3 {
                     "Use an exported Ergo EXL3 Spark world (1, 2, 4, 6, 7, or 8)."
                 } else {
@@ -159,9 +182,6 @@ pub(super) fn layout(
         ));
     }
 
-    let onboard = opts
-        .resolve_onboard(catalog.routed_experts().routed_layers())
-        .unwrap_or(Onboard::Auto);
     let manifest_path = opts.workspace_manifest.as_deref().or_else(|| {
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
         path.is_file().then_some(path)
@@ -235,7 +255,9 @@ pub(super) fn layout(
             )
         })
         .collect::<Vec<_>>();
-    budgets.extend((0..ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))));
+    budgets.extend(
+        (0..effective_ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))),
+    );
 
     let card_bytes = cards.iter().map(|card| card.logical_bytes).collect::<Vec<_>>();
     let cache = match crate::families::ergo::cache::ErgoCacheLayout::with_formats(
@@ -457,10 +479,10 @@ pub(super) fn layout(
     }
 
     let onboarded = placed.onboard_layers;
-    let active_sparks = if ranks == 0 || onboarded >= cfg.routed_layers() {
+    let active_sparks = if effective_ranks == 0 || onboarded >= cfg.routed_layers() {
         0
     } else {
-        ranks
+        effective_ranks
     };
     let spark_layers = if active_sparks == 0 {
         Vec::new()
@@ -542,7 +564,13 @@ pub(super) fn layout(
             experts as f64 / GIB as f64
         ));
     }
-    if !opts.inventory && report.fits && report.placement_supported {
+    if !opts.inventory
+        && report.fits
+        && report.placement_supported
+        && !has_rejected
+        && !has_unclassified
+        && !has_missing_required
+    {
         report.sizing_admitted = true;
         let serving_recipe_ready = if active_sparks == 0 {
             true

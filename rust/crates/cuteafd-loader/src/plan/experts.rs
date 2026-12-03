@@ -175,7 +175,7 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
             .with_context(|| format!("Spark admission tensor {stem}"))?;
         let contract = model.experts(&operand)
             .with_context(|| format!("Spark admission tensor {stem}: no package for {}", operand.label()))?;
-        let recipe = spark_recipe(&contract.package, intermediate, world)
+        let recipe = spark_serving_recipe(&contract.package, intermediate, world)
             .with_context(|| format!("Spark admission tensor {stem}"))?;
         ensure!(selected.as_ref().is_none_or(|(previous_pkg, previous)| {
             previous.same_ownership(&recipe)
@@ -431,6 +431,29 @@ mod tests {
             ));
             assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
             assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
+        }
+
+        // Checkpoint/worker serving admission must also reject unexported Ergo packages.
+        for (is_exl3, world, pkg) in [
+            (false, 4, "ergo:mxfp4"),
+            (true, 6, "ergo:exl3-k45-mul1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            if is_exl3 {
+                crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+            } else {
+                crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+            }
+            let headers = crate::plan::files::open_role(
+                dir.path(),
+                crate::plan::files::ReadRole::Spark { rank: 0, world },
+            )
+            .unwrap();
+            let err = format!(
+                "{:#}",
+                super::checkpoint_spark_recipe(&headers, world, &[1]).unwrap_err()
+            );
+            assert!(err.contains(pkg), "expected {pkg} refusal, got {err}");
         }
     }
 
