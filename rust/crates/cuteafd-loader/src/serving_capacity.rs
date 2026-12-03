@@ -165,6 +165,7 @@ pub struct CacheOptions {
     pub qwen_kv: GqaRowServingLayout,
     pub step5_kv: step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
+    pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
     /// Hy4-flash DSA and SWA-512 ring records (`MLA_KV_CACHE` and `SWA_KV_CACHE`, default `i8`/`i8`).
     pub hy4_flash_kv: crate::families::hy4_flash::records::KvFormats,
@@ -196,6 +197,7 @@ impl Default for CacheOptions {
             qwen_kv: GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
+            ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             hy4_flash_kv: crate::families::hy4_flash::records::DEFAULT_KV,
             prefill_rows: 4096,

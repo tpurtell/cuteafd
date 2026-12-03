@@ -314,6 +314,18 @@ pub enum ExpertActivation {
     SwigluOai7,
     /// SiTU (`beta=4.0, linear_beta=Some(25.0)`).
     Situ4_25,
+    /// Ungated squared ReLU (`Relu2`, two-projection `up` -> `down`).
+    Relu2,
+}
+
+impl ExpertActivation {
+    pub const fn is_gated(self) -> bool {
+        !matches!(self, Self::Relu2)
+    }
+
+    pub const fn projection_count(self) -> usize {
+        if self.is_gated() { 3 } else { 2 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -381,6 +393,9 @@ impl ExpertGeometry {
     /// `fc1_latent_proj` stream (not the 4096 residual); routed layers 1..43
     /// (42 layers, layer 0 dense), sigmoid top-10 of 512, SiTU (4/25).
     pub const ERNIE55_FLASH: Self = Self { hidden: 2048, experts: 512, topk: 10, intermediate: 2048, layers: 43, activation: ExpertActivation::Situ4_25 };
+    /// Ergo (`ergo`): 64 layers (layer 0 dense, layers 1..63 routed), 256 experts top-8,
+    /// intermediate 4096, two-projection ReLU^2, per-expert output RMS norm before weights.
+    pub const ERGO: Self = Self { hidden: 8192, experts: 256, topk: 8, intermediate: 4096, layers: 64, activation: ExpertActivation::Relu2 };
 
     /// Construct a geometry from legacy 5-tuple wire dimensions (such as
     /// `WorkerIdentity`'s fixed `[u32; 5]` field, where the checkpoint digest
@@ -398,6 +413,7 @@ impl ExpertGeometry {
             (4096, 352, 8, 1536) => ExpertActivation::SiluPostClamp7,
             (6144, 128, 4, 3072) => ExpertActivation::SwigluOai7,
             (3584, 896, 16, 3072) | (4608, 384, 8, 2304) | (2304, 128, 8, 1152) | (2048, 512, 10, 2048) => ExpertActivation::Situ4_25,
+            (8192, 256, 8, 4096) => ExpertActivation::Relu2,
             _ => ExpertActivation::SiluClamp10,
         };
         Self { hidden, experts, topk, intermediate, layers, activation }
@@ -502,15 +518,21 @@ impl ExpertGeometry {
             (Self::HY4_FLASH, "hy4f"),
             (Self::HY4, "hy4"),
             (Self::ERNIE55_FLASH, "ernie55f"),
+            (Self::ERGO, "ergo"),
         ]
         .into_iter()
         .find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
     }
 
+    /// Whether each routed expert's output is RMS-normalized before the routing weight.
+    pub fn per_expert_output_norm(&self) -> bool {
+        self.same_shape(&Self::MUSE_SPARK) || self.same_shape(&Self::ERGO)
+    }
+
     /// Whether this geometry's Spark replies are per-expert partials
     /// (`EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES`: a per-expert output norm the
     /// coordinator applies), not the weighted top-k sum.
-    pub fn partial_replies(&self) -> bool { self.same_shape(&Self::MUSE_SPARK) }
+    pub fn partial_replies(&self) -> bool { self.per_expert_output_norm() }
 
     /// Upper bound of one rank's partial reply payload at `capacity` rows: every
     /// routed (row, expert) as a BF16 record (the widest reply format). The
@@ -522,12 +544,12 @@ impl ExpertGeometry {
 
     /// Routed-expert SwiGLU clamp derived from the explicit [`Self::activation`]
     /// field: DeepSeek, GLM 5.3 Flash, Hy4-flash, and Hy4 clamp gate/up at 10;
-    /// Step-5 and MiniMax clamp at 7; unclamped SiLU and SiTU families return `None`.
+    /// Step-5 and MiniMax clamp at 7; unclamped SiLU, SiTU, and ReLU2 families return `None`.
     pub const fn swiglu_limit(&self) -> Option<f32> {
         match self.activation {
             ExpertActivation::SiluClamp10 => Some(10.0),
             ExpertActivation::SiluPostClamp7 | ExpertActivation::SwigluOai7 => Some(7.0),
-            ExpertActivation::SiluUnclamped | ExpertActivation::Situ4_25 => None,
+            ExpertActivation::SiluUnclamped | ExpertActivation::Situ4_25 | ExpertActivation::Relu2 => None,
         }
     }
 
@@ -539,6 +561,7 @@ impl ExpertGeometry {
             ExpertActivation::SiluPostClamp7 => crate::FfnActivation::SiluPostClampFp32Product { limit: 7.0 },
             ExpertActivation::SwigluOai7 => crate::FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 },
             ExpertActivation::Situ4_25 => crate::FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) },
+            ExpertActivation::Relu2 => crate::FfnActivation::Relu2,
         }
     }
 
@@ -921,12 +944,16 @@ mod tests {
             (ExpertGeometry::HY4_FLASH, "hy4f", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
             (ExpertGeometry::HY4, "hy4", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
             (ExpertGeometry::ERNIE55_FLASH, "ernie55f", None, FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) }, false),
+            (ExpertGeometry::ERGO, "ergo", None, FfnActivation::Relu2, true),
         ];
         for (i, &(g, fam, limit, act, partial)) in expected.iter().enumerate() {
             assert_eq!(g.family(), Some(fam), "family mismatch for {fam}");
             assert_eq!(g.swiglu_limit(), limit, "swiglu_limit mismatch for {fam}");
             assert_eq!(g.activation(), act, "activation mismatch for {fam}");
             assert_eq!(g.partial_replies(), partial, "partial_replies mismatch for {fam}");
+            assert_eq!(g.per_expert_output_norm(), partial, "per_expert_output_norm mismatch for {fam}");
+            assert_eq!(g.activation.is_gated(), fam != "ergo");
+            assert_eq!(g.activation.projection_count(), if fam == "ergo" { 2 } else { 3 });
             assert!(g.same_shape(&g), "self same_shape failed for {fam}");
             for (j, &(other, other_fam, ..)) in expected.iter().enumerate() {
                 if i != j {
@@ -934,6 +961,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(ExpertGeometry::from_wire_dims(8192, 256, 8, 4096, 64), ExpertGeometry::ERGO);
+        assert_eq!(ExpertGeometry::ERGO.partial_reply_bound(1), Some(8 * 8192 * 2));
     }
 
     #[test]

@@ -36,6 +36,7 @@ FAMILIES = {
     "kimi_k3": "kimi_k3",
     "kimi_k31": "kimi_k3",
     "muse_spark": "muse_spark",
+    "ergo": "ergo",
     "mistral_large4": "mistral_large4",
     "minimax_m3_vl": "minimax_m3",
     "inkling2": "inkling2",
@@ -100,8 +101,8 @@ def describe(config: dict) -> tuple[str, str, int, int]:
     if family is None:
         raise SystemExit(f"unsupported model_type {kind!r}; known: {', '.join(sorted(FAMILIES))}")
     first, last = 0, -1
-    if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "muse_spark", "mistral_large4",
-                  "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
+    if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
+                  "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -144,6 +145,14 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         # Every decoder layer is a MoE (mlp_layer_types all sparse).
         if _pattern(text, layers, {"mlp_layer_types": {"sparse": False}}) is None:
             raise SystemExit("config lacks mlp_layer_types")
+        last = layers - 1
+    elif family == "ergo":
+        first = text.get("num_dense_blocks")
+        if type(first) is not int or not 0 <= first < layers:
+            raise SystemExit("ergo needs integer 0 <= num_dense_blocks < num_hidden_layers")
+        dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False}})
+        if dense is not None and dense != [layer < first for layer in range(layers)]:
+            raise SystemExit("mlp_layer_types and num_dense_blocks disagree")
         last = layers - 1
     elif family == "mistral_large4":
         if text.get("model_type") != "mistral_large4_text":
@@ -210,7 +219,7 @@ def routed_layers(config: dict) -> int | None:
     if family == "glm5_flash":
         # Reuse the runtime-equivalent pattern checks, including agreement.
         describe(config)
-    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
+    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo"):
         _, _, first, last = describe(config)
         return last - first + 1
     dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False},

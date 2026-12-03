@@ -16,9 +16,15 @@ pub enum FfnActivation {
     /// `beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)`,
     /// rounded once to BF16. `linear_beta` absent leaves `up` unbounded.
     Situ { beta: f32, linear_beta: Option<f32> },
+    /// Ergo: ungated two-projection squared ReLU (`bf16(max(bf16(up), 0)^2)`).
+    Relu2,
 }
 
 impl FfnActivation {
+    pub const fn is_gated(self) -> bool {
+        !matches!(self, Self::Relu2)
+    }
+
     pub fn validate(self) -> Result<Self, &'static str> {
         let bad = |value: f32| !value.is_finite() || value <= 0.0;
         match self {
@@ -55,6 +61,18 @@ impl FfnActivation {
                 let up = linear_beta.map_or(up, |b| b * (up / b).tanh());
                 bf16(gate * up)
             }
+            Self::Relu2 => self.evaluate_ungated(up),
+        }
+    }
+
+    /// CPU oracle for ungated two-projection activations (single projection input `up`).
+    pub fn evaluate_ungated(self, up: f32) -> f32 {
+        match self {
+            Self::Relu2 => {
+                let r = bf16(up).max(0.0);
+                bf16(r * r)
+            }
+            _ => self.evaluate(up, up),
         }
     }
 }
@@ -155,5 +173,21 @@ mod tests {
         assert_eq!(situ.evaluate(80.0, 1000.0), bf16(100.0));
         // Distinct from plain SiLU product.
         assert_ne!(situ.evaluate(9.0, 60.0), FfnActivation::SiluBf16Product { limit: None }.evaluate(9.0, 60.0));
+    }
+
+    #[test]
+    fn relu2_is_ungated_and_squares_bf16_relu() {
+        let act = FfnActivation::Relu2;
+        assert!(!act.is_gated());
+        assert!(FfnActivation::SiluBf16Product { limit: None }.is_gated());
+        assert!(act.validate().is_ok());
+        for up in [-12.5f32, -1.0, -0.001, 0.0, 0.25, 1.5, 3.14, 17.0] {
+            let r = bf16(up).max(0.0);
+            let expected = bf16(r * r);
+            assert_eq!(act.evaluate_ungated(up).to_bits(), expected.to_bits(), "up={up}");
+            assert_eq!(act.evaluate(-99.0, up).to_bits(), expected.to_bits(), "up={up}");
+        }
+        assert_eq!(act.evaluate_ungated(-3.0), 0.0);
+        assert_eq!(act.evaluate_ungated(3.0), 9.0);
     }
 }

@@ -375,6 +375,9 @@ pub fn split_stem(name: &str) -> (&str, &str) {
         if SUFFIXES.contains(&suffix) || (suffix.strip_prefix("strided_").is_some_and(|part| part.len() == 5 && part.bytes().all(|b| b.is_ascii_digit())) && stem.ends_with(".engram.embed")) {
             return (stem, suffix);
         }
+        if matches!(suffix, "up_proj_scale" | "down_proj_scale") {
+            return (&name[..name.len() - "_scale".len()], "weight_scale");
+        }
         if let Some((projection, member)) = suffix.split_once('_') {
             if matches!(projection, "w13" | "w2") && FUSED_SUFFIXES.contains(&member) {
                 return (&name[..name.len() - member.len() - 1], member);
@@ -460,7 +463,11 @@ pub fn detect(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOper
     if ["weight_packed", "weight_global_scale", "input_global_scale"].iter().any(|s| members.contains_key(*s)) {
         return compressed_nvfp4(members);
     }
-    let weight = match get("weight") {
+    if members.contains_key("weight") && members.contains_key("") {
+        let first = members.values().next().map_or(String::new(), |t| t.meta.name.clone());
+        return Err(malformed(&first, "members contain both weight and bare stem".into()));
+    }
+    let weight = match get("weight").or_else(|| get("")) {
         Some(weight) => weight,
         // A group without `weight`: one tensor named by its own stem, or a lone
         // scale (a table-wide scale shared by sharded weights).
@@ -703,5 +710,36 @@ mod fused_stem_tests {
         assert_eq!(split_stem("model.layers.0.mlp.experts.4.w2.weight"), ("model.layers.0.mlp.experts.4.w2", "weight"));
         assert_eq!(split_stem("model.layers.0.attn.k_sconv.static_w"), ("model.layers.0.attn.k_sconv.static_w", ""));
         assert_eq!(split_stem("model.layers.0.w13_other"), ("model.layers.0.w13_other", ""));
+        assert_eq!(split_stem("layers.1.feed_forward.up_proj"), ("layers.1.feed_forward.up_proj", ""));
+        assert_eq!(split_stem("layers.1.feed_forward.up_proj_scale"), ("layers.1.feed_forward.up_proj", "weight_scale"));
+        assert_eq!(split_stem("layers.1.feed_forward.down_proj_scale"), ("layers.1.feed_forward.down_proj", "weight_scale"));
+    }
+
+    #[test]
+    fn bare_stem_stacked_mxfp4_detects_uniform_expert_grid() {
+        use cuteafd_core::DType;
+        use super::super::checkpoint::CheckpointTensor;
+        use super::{detect, group_by_stem, Encoding, ScaleEncoding};
+        let tensor = |name: &str, dtype: DType, shape: Vec<usize>| CheckpointTensor {
+            shard: "shard.safetensors".into(),
+            meta: crate::SafetensorsTensorMetadata {
+                name: name.into(), dtype, shape, byte_offset: 0, byte_length: 0,
+            },
+        };
+        let tensors = [
+            tensor("layers.1.feed_forward.up_proj", DType::U8, vec![4, 128, 64]),
+            tensor("layers.1.feed_forward.up_proj_scale", DType::U8, vec![4, 128, 4]),
+            tensor("layers.1.feed_forward.down_proj", DType::U8, vec![4, 128, 64]),
+            tensor("layers.1.feed_forward.down_proj_scale", DType::U8, vec![4, 128, 4]),
+        ];
+        let groups = group_by_stem(&tensors);
+        for stem in ["layers.1.feed_forward.up_proj", "layers.1.feed_forward.down_proj"] {
+            let operand = detect(&groups[stem]).unwrap();
+            assert_eq!(operand.encoding, Encoding::E2m1);
+            assert_eq!(operand.logical, vec![4, 128, 128]);
+            assert_eq!(operand.stored, vec![4, 128, 64]);
+            assert!(operand.is_mxfp4(32));
+            assert_eq!(operand.scale.as_ref().unwrap().encoding, ScaleEncoding::Ue8m0);
+        }
     }
 }

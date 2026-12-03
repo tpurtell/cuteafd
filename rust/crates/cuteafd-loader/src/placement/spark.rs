@@ -661,7 +661,7 @@ impl SparkAssignment {
                     slice.width = u32::try_from(width)?;
                     slice.stored_width = u32::try_from(tensors.rank_width(world, rank, slicing)?)?;
                     let mut planes = Vec::new();
-                    for projection in crate::formats::fp8_experts::Fp8Projection::ALL {
+                    for &projection in tensors.projections() {
                         let (weights, _) = tensors.slice_bytes_with(projection, world, rank, slicing)?;
                         planes.push(weights.checked_mul(tensors.shape().experts)
                             .context("Spark FP8 resident overflow")?);
@@ -779,6 +779,36 @@ impl SparkBudgetInventory {
         for &layer in &working.spark_layers {
             for (costs, bytes) in resident.iter_mut().zip(catalog.exl3_spark_arena_bytes(layer, working.spark_ranks)?) {
                 costs.push(bytes);
+            }
+        }
+        let mut overhead = Vec::new();
+        for rank in 0..working.spark_ranks {
+            let io = working.rank_endpoints_io(rank, catalog.routed_experts().geometry()?, endpoints, rings)?;
+            let bytes = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings,
+                io.endpoint_staging, estimated_reserve].into_iter().try_fold(0u64, |sum, bytes|
+                    sum.checked_add(bytes).context("Spark estimated overhead overflow"))?;
+            overhead.push(bytes);
+        }
+        Ok(Self { layers: working.spark_layers.clone(), resident, overhead, budget, rank_budgets: Vec::new() })
+    }
+
+    /// Exact per-rank Spark ceiling for fp8-family / MXFP4 catalogs (e.g. Ergo native MXFP4),
+    /// matching [`SparkAssignment::resident_from_catalog`] with zero disk reads.
+    pub fn mxfp4(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
+        endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
+        budget: u64, estimated_reserve: u64) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let fp8 = catalog.fp8().context("MXFP4 Spark inventory requires routed expert headers")?;
+        let mut resident = vec![Vec::with_capacity(working.spark_layers.len()); working.spark_ranks];
+        for &layer in &working.spark_layers {
+            let view = fp8.for_layer_metadata(layer)?;
+            let slicing = view.exact_slicing(working.spark_ranks);
+            for (rank, costs) in resident.iter_mut().enumerate() {
+                let regions = crate::serving_capacity::fp8_expert_regions(
+                    &view, &[layer], working.spark_ranks, rank, slicing)?;
+                let packed = crate::serving_capacity::PackedWeightRegions::new(
+                    regions.into_iter().map(|(_, bytes)| bytes))?;
+                costs.push(u64::try_from(packed.bytes)?);
             }
         }
         let mut overhead = Vec::new();

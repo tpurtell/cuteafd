@@ -164,8 +164,11 @@ impl Checkpoint {
 
     /// Push conversion is selected per tensor, not by a family's global view mode.
     pub fn projection_view(&self, stem: &str) -> CoreView {
-        if self.converts_to_fp8(&format!("{stem}.weight")) { CoreView::Fp8Compact }
-        else { CoreView::Original }
+        if self.converts_to_fp8(&format!("{stem}.weight")) || self.converts_to_fp8(stem) {
+            CoreView::Fp8Compact
+        } else {
+            CoreView::Original
+        }
     }
 
     /// Families declare executable roles, never a second conversion selection.
@@ -218,11 +221,25 @@ impl Checkpoint {
                 .filter(|tensor| !tensor.meta.name[prefix.len()..].contains('.')
                     && self.contains_tensor(&tensor.meta.name)).cloned());
         }
-        let weight = tensors.iter().find(|tensor| tensor.meta.name == format!("{stem}.weight"));
+        let mut bare = None;
+        if self.contains_tensor(stem) {
+            for headers in [self.tensors.as_slice(), self.classification_headers()] {
+                if let Ok(at) = headers.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(stem)) {
+                    bare = Some(headers[at].clone());
+                    break;
+                }
+            }
+        }
+        let named_weight = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.weight"));
         let packed = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.weight_packed"));
         let trellis = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.trellis"));
-        ensure!(usize::from(weight.is_some()) + usize::from(packed) + usize::from(trellis) <= 1,
+        ensure!(usize::from(named_weight) + usize::from(bare.is_some()) + usize::from(packed) + usize::from(trellis) <= 1,
             "{stem}: checkpoint contains conflicting native, packed or EXL3 storage");
+        if let Some(ref bare_tensor) = bare {
+            tensors.push(bare_tensor.clone());
+        }
+        let weight = tensors.iter().find(|tensor| tensor.meta.name == format!("{stem}.weight"))
+            .or(bare.as_ref());
         let storage = if packed {
             let members = tensors.iter().map(|tensor|
                 (tensor.meta.name[prefix.len()..].to_owned(), tensor)).collect();

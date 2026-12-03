@@ -184,10 +184,13 @@ impl ArchContext {
     }
 }
 
-/// Canonical family of a program prefix (`dsv4f`, `mimop2`, ...).
+/// Canonical family of a program prefix (`dsv4f`, `mimop2`, `ergo_attention`, ...).
 pub fn loaded_code_family(program_family: &str) -> &str {
     let base = program_family.trim_end_matches('2');
-    if base.starts_with("mimo") { "mimo" } else if base.starts_with("dsv4") { "dsv4" } else { base }
+    if base.starts_with("mimo") { "mimo" }
+    else if base.starts_with("dsv4") { "dsv4" }
+    else if base.starts_with("ergo") { "ergo" }
+    else { base }
 }
 
 /// Ready code beyond the CUDA context, shared by offline and live admission.
@@ -213,7 +216,7 @@ impl CodeAllowance {
 pub fn loaded_code_allowance(program_family: &str, _experts: &str, split: bool, _rank: u8,
     arch: &ArchContext, programs: Option<&ProgramSet>) -> CodeAllowance {
     // Migrated families keep BLAS and driver storage in disjoint typed owners.
-    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "kimik3" | "qwen4" | "mimo" | "muse" | "step5" | "dsv4") {
+    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "kimik3" | "qwen4" | "mimo" | "muse" | "step5" | "dsv4" | "ergo") {
         return CodeAllowance { bytes: if loaded_code_family(program_family) == "step5" {
             programs.map_or(32 * MIB, ProgramSet::module_bytes)
         } else {
@@ -829,10 +832,12 @@ pub fn fp8moe_scratch_bytes(manifest: &Value, layout: &str, rows: u64)
         Some("swigluoai") if matches!(weights, Some("nvfp4" | "nvfp4a4")) && alpha > 0.0 && limit > 0.0 => (),
         Some("situ") if matches!(weights, Some("mxfp8" | "nvfp4" | "nvfp4a4"))
             && alpha == 1.0 && beta == 0.0 && limit == 0.0 => (),
+        Some("relu2") if matches!(weights, Some("mxfp4" | "fp8" | "nvfp4" | "nvfp4a4" | "bf16"))
+            && alpha == 1.0 && beta == 0.0 && limit == 0.0 => (),
         _ => return Err(invalid("unsupported activation or inconsistent alpha/beta/limit")),
     }
-    if weights == Some("mxfp4") && activation != Some("silu_bf16_product") {
-        return Err(invalid("MXFP4 requires silu_bf16_product"));
+    if weights == Some("mxfp4") && !matches!(activation, Some("silu_bf16_product" | "relu2")) {
+        return Err(invalid("MXFP4 requires silu_bf16_product or relu2"));
     }
     let capacities = info["capacities"].as_array().ok_or_else(|| invalid("missing capacities"))?;
     let mut scratch = None;
@@ -1548,5 +1553,26 @@ mod tests {
         assert_eq!(pro.sms, 188);
         assert_eq!(ArchContext::coordinator(32 << 30, Some(pro)).sms, 188);
         assert_eq!(ArchContext::coordinator(32 << 30, None).sms, 170);
+    }
+
+    #[test]
+    fn ergo_relu2_mxfp4_manifest_and_code_allowance_are_admitted() {
+        let manifest = json!({"layouts":{"tp2":{"abi_version":6,"weights":"mxfp4",
+            "projection":"bf16","activation":"relu2","swiglu_limit":0.0,
+            "swiglu_alpha":1.0,"swiglu_beta":0.0,
+            "capacities":[{"capacity":64,"scratch_bytes":8192},{"capacity":2048,"scratch_bytes":65536}]}}});
+        assert_eq!(fp8moe_scratch_bytes(&manifest, "tp2", 64).unwrap(), Some(8192));
+        assert_eq!(fp8moe_scratch_bytes(&manifest, "tp2", 2048).unwrap(), Some(65536));
+        let mut wrong = manifest.clone();
+        wrong["layouts"]["tp2"]["swiglu_limit"] = json!(1.0);
+        assert!(fp8moe_scratch_bytes(&wrong, "tp2", 64).is_err());
+
+        let arch = &ARCH_CONTEXTS[1];
+        let programs = ProgramSet::from_names(&["ergo_attention", "ergo_tp", "ergo_mxfp4"],
+            ["ergo_attention_norm_pre", "ergo_tp_combine_bf16", "ergo_mxfp4_fp8_w2048_partials_nvfp4"]);
+        let code = loaded_code_allowance("ergo_mxfp4", "mxfp4", true, 0, arch, Some(&programs));
+        assert_eq!(code.basis, Basis::Estimated);
+        assert_eq!(code.bytes, programs.module_bytes());
+        assert_eq!(code.pending(u64::MAX, arch.context_bytes), 0);
     }
 }

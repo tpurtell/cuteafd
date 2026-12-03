@@ -209,6 +209,7 @@ pub struct LayoutOptions {
     pub qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
+    pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
@@ -420,6 +421,7 @@ impl Default for LayoutOptions {
             qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
+            ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
@@ -473,7 +475,7 @@ pub fn spark_endpoints(family: &str, lanes: u64) -> usize {
         "mimo_v2" => 2,
         "qwen4" => 1,
         // One persistent endpoint: decode, verify and the prefill waves share its QP.
-        "muse_spark" => 1,
+        "muse_spark" | "ergo" => 1,
         _ => 0,
     }
 }
@@ -1667,7 +1669,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         native_mtp_layers: if matches!(id, "deepseek_v4" | "qwen4") { shape.native_layers } else { 0 },
         mimo_kv: crate::families::mimo_v2::MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
         minimax_kv: options.minimax_kv, dense_qwen_kv: options.dense_qwen_kv, qwen_kv: options.qwen_kv, mla_kv: options.mla_kv,
-        hy4_flash_kv: options.hy4_flash_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv,
+        hy4_flash_kv: options.hy4_flash_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv, ergo_kv: options.ergo_kv,
         prefill_rows: report.prefill_unit_rows.unwrap_or(admitted_rows.unwrap_or(shape.prefill_rows)),
         prefill_span_rows: admitted_rows.unwrap_or(0),
         glmf_index: options.glmf_index, kda_state_bytes: options.glmf_kda_state.bytes(),

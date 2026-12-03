@@ -77,6 +77,8 @@ pub enum Fp8MoeActivation {
     SwigluOai = 3,
     /// Uncapped-gate sigmoid, tanh softcaps 4/25, route weight before down QDQ.
     Situ = 4,
+    /// Ungated two-projection squared ReLU (`relu(up)^2`).
+    Relu2 = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +119,8 @@ impl Fp8MoeInfo {
         ensure!(version == FP8_MOE_ABI,
             "unsupported FP8 expert package ABI {version}; expected ABI{FP8_MOE_ABI} (re-export package)");
         ensure!(matches!(format, 1 | 2 | 4 | 5 | 6 | 7 | 8)
-            && matches!(activation, 1 | 2 | 3 | 4) && !(format == 2 && activation != 1)
+            && matches!(activation, 1 | 2 | 3 | 4 | 5)
+            && !(format == 2 && !matches!(activation, 1 | 5))
             && (activation != 3 || matches!(format, 4 | 8))
             && (matches!(format, 6 | 7) == (activation == 4)) && projection == 1
             && matches!(words[7], 1 | 7 | 8) && (1..=6).contains(&count),
@@ -138,7 +141,8 @@ impl Fp8MoeInfo {
                 1 => Fp8MoeActivation::SiluBf16Product,
                 2 => Fp8MoeActivation::SiluPostClampFp32Product,
                 3 => Fp8MoeActivation::SwigluOai,
-                _ => Fp8MoeActivation::Situ,
+                4 => Fp8MoeActivation::Situ,
+                _ => Fp8MoeActivation::Relu2,
             },
             projection: Fp8MoeProjection::Bf16,
             capacities: words[10..10 + count].iter().map(|&c| c as usize).collect(),
@@ -176,7 +180,10 @@ impl Fp8MoeInfo {
         ensure!(info.swiglu_alpha.is_finite() && info.swiglu_beta.is_finite()
             && if info.activation == Fp8MoeActivation::SwigluOai {
                 info.swiglu_alpha > 0.0 && info.swiglu_limit > 0.0
-            } else { info.swiglu_alpha == 1.0 && info.swiglu_beta == 0.0 },
+            } else {
+                info.swiglu_alpha == 1.0 && info.swiglu_beta == 0.0
+                    && (info.activation != Fp8MoeActivation::Relu2 || info.swiglu_limit == 0.0)
+            },
             "inconsistent FP8 expert activation parameters {info:?}");
         Ok(info)
     }
@@ -204,6 +211,7 @@ impl Fp8MoeInfo {
             FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) } =>
                 (Fp8MoeActivation::Situ, 0.0, 1.0, 0.0),
             FfnActivation::Situ { .. } => anyhow::bail!("native SiTU packages require gate/up softcaps 4/25"),
+            FfnActivation::Relu2 => (Fp8MoeActivation::Relu2, 0.0, 1.0, 0.0),
         };
         ensure!(self.activation == activation && self.swiglu_limit == limit
             && self.swiglu_alpha == alpha && self.swiglu_beta == beta && self.projection == projection,
@@ -970,5 +978,24 @@ mod inkling_tests {
         for storage in [1, 2, 4, 5, 8] {
             assert!(Fp8MoeInfo::from_words(native(storage, false)).is_err());
         }
+    }
+
+    #[test]
+    fn mxfp4_accepts_relu2_without_gate_or_limit() {
+        let mut w = [6 | 2 << 8 | 5 << 16 | 1 << 24, 8192, 672, 256, 8, 4096, 6, 7,
+            0, 2, 16, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0];
+        let info = Fp8MoeInfo::from_words(w).unwrap();
+        assert_eq!(info.activation, Fp8MoeActivation::Relu2);
+        assert_eq!(info.weights, Fp8MoeWeights::Mxfp4);
+        assert_eq!(info.slice, 672);
+        info.validate_activation(cuteafd_core::FfnActivation::Relu2, Fp8MoeProjection::Bf16).unwrap();
+        assert!(info.validate_activation(cuteafd_core::FfnActivation::SiluBf16Product { limit: None },
+            Fp8MoeProjection::Bf16).is_err());
+        // Nonzero limits and unsupported non-MXFP4/SiLU combinations are still refused.
+        w[8] = 10.0f32.to_bits();
+        assert!(Fp8MoeInfo::from_words(w).is_err());
+        w[8] = 0;
+        w[0] = 6 | 2 << 8 | 2 << 16 | 1 << 24;
+        assert!(Fp8MoeInfo::from_words(w).is_err());
     }
 }

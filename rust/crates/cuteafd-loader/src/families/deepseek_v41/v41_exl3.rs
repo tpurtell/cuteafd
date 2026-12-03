@@ -26,6 +26,23 @@ pub enum V41Exl3ProjectionKind {
     Down,
 }
 
+impl V41Exl3ProjectionKind {
+    pub const ALL: [Self; 3] = [Self::Gate, Self::Up, Self::Down];
+    pub const UNGATED: [Self; 2] = [Self::Up, Self::Down];
+
+    pub const fn for_gated(gated: bool) -> &'static [Self] {
+        if gated { &Self::ALL } else { &Self::UNGATED }
+    }
+
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Gate => 0,
+            Self::Up => 1,
+            Self::Down => 2,
+        }
+    }
+}
+
 /// One projection's on-disk contract, before conversion into native kernel tiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V41Exl3Projection {
@@ -138,6 +155,8 @@ pub enum V41Exl3Naming {
     /// Prefix, routed module (empty for Mistral's `layers.L.experts.E.w1`) and
     /// gate/up/down stems discovered from tensor names.
     HeaderDerived { prefix: String, module: String, stems: [String; 3] },
+    /// Prefix, routed module, and up/down stems for 2-projection ungated MoE (`ReLU^2`).
+    HeaderDerivedUngated { prefix: String, module: String, stems: [String; 2] },
 }
 
 impl V41Exl3Naming {
@@ -186,13 +205,19 @@ impl V41Exl3Naming {
                 format!("{prefix}.layers.{layer}.mlp.experts.{expert}.{stem}")
             }
             Self::HeaderDerived { prefix, module, stems } => {
-                let stem = &stems[match kind {
-                    V41Exl3ProjectionKind::Gate => 0,
-                    V41Exl3ProjectionKind::Up => 1,
-                    V41Exl3ProjectionKind::Down => 2,
-                }];
+                let stem = &stems[kind.slot()];
                 let prefix = if draft { "mtp" } else { prefix.as_str() };
                 // Mistral consolidated naming has no module segment (`layers.L.experts.E.w1`).
+                if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
+                else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
+            }
+            Self::HeaderDerivedUngated { prefix, module, stems } => {
+                let stem = match kind {
+                    V41Exl3ProjectionKind::Up => &stems[0],
+                    V41Exl3ProjectionKind::Down => &stems[1],
+                    V41Exl3ProjectionKind::Gate => panic!("ungated EXL3 naming has no gate projection"),
+                };
+                let prefix = if draft { "mtp" } else { prefix.as_str() };
                 if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
                 else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
             }
@@ -298,7 +323,7 @@ fn is_routed_module(name: &str) -> bool {
         tail.split_once('.').is_some_and(|(expert, _)| expert.parse::<usize>().is_ok()))
 }
 
-fn header_naming(routed: &BTreeMap<&str, &Exl3Module>) -> Result<V41Exl3Naming> {
+fn header_naming(routed: &BTreeMap<&str, &Exl3Module>, gated: bool) -> Result<V41Exl3Naming> {
     let mut layouts = BTreeSet::new();
     let mut stems = BTreeSet::new();
     for name in routed.keys().filter(|name| !name.starts_with("mtp.")) {
@@ -315,11 +340,17 @@ fn header_naming(routed: &BTreeMap<&str, &Exl3Module>) -> Result<V41Exl3Naming> 
         stems.insert(name.rsplit_once('.').context("EXL3 projection stem absent")?.1);
     }
     ensure!(layouts.len() == 1, "EXL3 headers must identify one backbone layer prefix/module: {layouts:?}");
+    let (prefix, module) = layouts.into_iter().next().unwrap();
+    if !gated {
+        let roles = [["up_proj", "down_proj"], ["w3", "w2"]]
+            .into_iter().find(|roles| roles.iter().copied().collect::<BTreeSet<_>>() == stems)
+            .with_context(|| format!("EXL3 headers have unsupported or mixed ungated projection stems: {stems:?}"))?;
+        return Ok(V41Exl3Naming::HeaderDerivedUngated { prefix, module, stems: roles.map(str::to_owned) });
+    }
     // Gate and up have identical shapes; their standard naming convention fixes the roles.
     let roles = [["gate_proj", "up_proj", "down_proj"], ["w1", "w3", "w2"]]
         .into_iter().find(|roles| roles.iter().copied().collect::<BTreeSet<_>>() == stems)
         .with_context(|| format!("EXL3 headers have unsupported or mixed projection stems: {stems:?}"))?;
-    let (prefix, module) = layouts.into_iter().next().unwrap();
     Ok(V41Exl3Naming::HeaderDerived { prefix, module, stems: roles.map(str::to_owned) })
 }
 
@@ -462,17 +493,18 @@ fn build_deepseek_v4_manifest(
     ensure!(!routed.is_empty(), "the checkpoint has no routed EXL3 experts (*.mlp.experts.*.trellis)");
     let language_model = routed.keys().any(|name| name.starts_with("model.language_model.layers."));
     let mtp_layers = language_model && routed.keys().any(|name| name.starts_with("mtp.layers."));
+    let gated = backbone.activation.is_gated();
     let naming = if ernie {
         V41Exl3Naming::Ernie55Flash
     } else if mtp_layers {
         V41Exl3Naming::HfLanguageModelMtp
     } else if language_model {
         V41Exl3Naming::HfLanguageModel { layers: backbone.layers }
-    } else if routed.keys().filter(|name| !name.starts_with("mtp."))
+    } else if gated && routed.keys().filter(|name| !name.starts_with("mtp."))
         .all(|name| name.starts_with("model.layers.") && name.contains(".mlp.experts.")) {
         V41Exl3Naming::HfMlp
     } else {
-        header_naming(&routed)?
+        header_naming(&routed, gated)?
     };
     // Draft stages use a separate MTP prefix or layers past the backbone.
     let stage_of = |name: &str| -> Option<usize> {
@@ -490,8 +522,9 @@ fn build_deepseek_v4_manifest(
         (backbone.draft_stages, backbone.draft_experts)
     } else {
         let stages = routed.keys().filter_map(|name| stage_of(name)).max().map_or(0, |stage| stage + 1);
+        let first_suffix = if gated { ".gate_proj" } else { ".up_proj" };
         let experts = routed.keys().filter(|name| stage_of(name) == Some(0)
-            && name.contains(".mlp.experts.") && name.ends_with(".gate_proj")).count();
+            && name.contains(".mlp.experts.") && name.ends_with(first_suffix)).count();
         (stages, experts)
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
@@ -503,11 +536,7 @@ fn build_deepseek_v4_manifest(
     ] {
         for layer in layers {
             for expert in 0..experts {
-                for kind in [
-                    V41Exl3ProjectionKind::Gate,
-                    V41Exl3ProjectionKind::Up,
-                    V41Exl3ProjectionKind::Down,
-                ] {
+                for &kind in V41Exl3ProjectionKind::for_gated(gated) {
                     let name = naming.projection(draft, layer, expert, kind);
                     let module = routed.get(name.as_str()).with_context(|| format!("missing projection {name}"))?;
                     if ernie {

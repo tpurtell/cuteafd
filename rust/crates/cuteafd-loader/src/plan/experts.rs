@@ -214,34 +214,52 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
             || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
             // K4 checkpoint uses the two-tier K4/K5 MUL1 AOT package.
             // This is placement-only, not a serving-readiness switch.
-            || (family == "ernie55f" && format == "exl3-k45-mul1"));
+            || (family == "ernie55f" && format == "exl3-k45-mul1")
+            || (family == "ergo" && matches!(format, "exl3-k45-mul1" | "exl3-k4-mul1")));
     let nvfp4 = (matches!(format, "nvfp4" | "nvfp4a4") && matches!(family, "v41" | "glm" | "glmf" | "qwen4" | "minimax" | "inkling2"))
         || (family == "step5" && format == "nvfp4");
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
     let mxfp8 = format == "mxfp8" && family == "inkling2";
-    let mxfp4 = (format == "mxfp4" && native) || (format == "fp8" && matches!(family, "mimof" | "mimop"));
+    let mxfp4 = (format == "mxfp4" && (native || family == "ergo")) || (format == "fp8" && matches!(family, "mimof" | "mimop"));
     let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5");
     let bf16 = family == "step5" && format == "bf16";
     if !(exl3 || nvfp4 || mxfp4 || fp8 || bf16 || mxfp8) {
         return Err(SparkRecipeRefusal::UnknownPackage(package.into()));
     }
-    let policy = cuteafd_core::tp_units::native_layout(family, format);
+    let coverage_key = format!("{family}:{}", if exl3 { "exl3" } else if nvfp4 { "nvfp4" } else { format });
+    let coverage = cuteafd_core::tp_units::spark_package_entry(&coverage_key);
+    let (policy, worlds, packaged_intermediate) = if !coverage["native_layout"].is_null() {
+        let policy = cuteafd_core::tp_units::native_layout(family, format);
+        let worlds = coverage["worlds"].as_array().map(|values| values.iter()
+            .filter_map(|value| value.as_u64().map(|value| value as usize)).collect::<Vec<_>>()).unwrap_or_default();
+        let packaged_intermediate = coverage["intermediate"].as_u64().unwrap_or(0) as usize;
+        (policy, worlds, packaged_intermediate)
+    } else if family == "ergo" {
+        let unit = if mxfp4 { 32 } else { 128 };
+        let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { (1..=8).collect() };
+        let worlds = exact_worlds.clone();
+        let policy = cuteafd_core::tp_units::NativeLayout {
+            unit_columns: unit,
+            legacy_unit_columns: unit,
+            coverage_unit_columns: unit,
+            storage_alignment: unit,
+            exact_worlds,
+        };
+        (policy, worlds, 4096)
+    } else {
+        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    };
     let block = if native && mxfp4 {
         cuteafd_core::mxfp4_layouts::ownership_unit(intermediate, world)
     } else { policy.ownership_unit(intermediate, world) };
     if !(1..=8).contains(&world) || intermediate == 0 || intermediate % block != 0 || intermediate / block < world {
         return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block });
     }
-    let coverage_key = format!("{family}:{}", if exl3 { "exl3" } else if nvfp4 { "nvfp4" } else { format });
-    let coverage = cuteafd_core::tp_units::spark_package_entry(&coverage_key);
-    let worlds = coverage["worlds"].as_array().map(|values| values.iter()
-        .filter_map(|value| value.as_u64().map(|value| value as usize)).collect::<Vec<_>>()).unwrap_or_default();
     // Retired packages cannot acquire new aliases without a rebuild. Their
     // exported worlds, not historical fidelity/card admission, remain usable.
     if coverage["deprecated"].as_bool() == Some(true) && !worlds.contains(&world) {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    let packaged_intermediate = coverage["intermediate"].as_u64().unwrap_or(0) as usize;
     let required = package_width_keys(intermediate, block, world, exl3, native, nvfp4 && !policy.exact_storage(world));
     let available = worlds.iter().flat_map(|&count|
         package_width_keys(packaged_intermediate, if native && mxfp4 { block } else { policy.ownership_unit(packaged_intermediate, count) },
@@ -275,7 +293,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         if !native_artifacts.is_empty() {
             native_artifacts.iter().find(|artifact| artifact.logical == logical).expect("derived artifact").stored
         } else if mxfp4 {
-            let hidden = if family == "mimop" { 6144 } else { 4096 };
+            let hidden = match family {
+                "mimop" => 6144,
+                "ergo" => 8192,
+                _ => 4096,
+            };
             cuteafd_core::mxfp4_layouts::generic_stored_width(hidden, logical)
         } else { logical }
     }).collect();

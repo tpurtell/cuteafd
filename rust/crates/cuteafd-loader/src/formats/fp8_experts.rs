@@ -51,6 +51,11 @@ pub enum Fp8Projection {
 
 impl Fp8Projection {
     pub const ALL: [Self; 3] = [Self::Gate, Self::Up, Self::Down];
+    pub const UNGATED: [Self; 2] = [Self::Up, Self::Down];
+
+    pub const fn for_gated(gated: bool) -> &'static [Self] {
+        if gated { &Self::ALL } else { &Self::UNGATED }
+    }
 
     fn stem(self) -> &'static str {
         match self {
@@ -272,6 +277,16 @@ pub struct Fp8MatrixSlice {
 
 fn stacked_projection<'a>(name: &'a str, prefix: &str) -> Option<(usize, Fp8Projection, &'a str)> {
     let (layer, rest) = name.strip_prefix(prefix)?.strip_prefix("layers.")?.split_once('.')?;
+    if let Some(leaf) = rest.strip_prefix("feed_forward.") {
+        let (projection, suffix) = match leaf {
+            "up_proj" => (Fp8Projection::Up, "weight"),
+            "up_proj_scale" => (Fp8Projection::Up, "weight_scale"),
+            "down_proj" => (Fp8Projection::Down, "weight"),
+            "down_proj_scale" => (Fp8Projection::Down, "weight_scale"),
+            _ => return None,
+        };
+        return Some((layer.parse().ok()?, projection, suffix));
+    }
     let (projection, suffix) = rest.strip_prefix("moe.")?.split_once('.')?;
     let projection = Fp8Projection::ALL.into_iter().find(|p| p.stem() == projection)?;
     ["weight", "weight_scale_inv", "weight_scale", "weight_scale_2", "input_scale"].contains(&suffix)
@@ -408,6 +423,8 @@ impl Fp8ExpertTensors {
             "language_model.model."
         } else if weight_map.keys().any(|name| name.starts_with("model.language_model.layers.")) {
             "model.language_model."
+        } else if weight_map.keys().any(|name| name.starts_with("layers.") && name.contains(".feed_forward.")) {
+            ""
         } else {
             "model."
         };
@@ -531,6 +548,10 @@ impl Fp8ExpertTensors {
                 vec![cuteafd_core::FfnActivation::Situ { beta: cfg.text.gate_softcap as f32,
                     linear_beta: Some(cfg.text.up_softcap as f32) }; cfg.text.layers]
             }
+            Some(family) if family.id() == "ergo" => {
+                let cfg = crate::families::ergo::ErgoConfig::from_hf(&checkpoint.config)?;
+                vec![cuteafd_core::FfnActivation::Relu2; cfg.layers]
+            }
             _ => Vec::new(),
         };
         let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, dynamic_nvfp4: false,
@@ -538,7 +559,7 @@ impl Fp8ExpertTensors {
             tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations,
             slice_layer: first_selected_layer(shape, layers), coordinator: false };
         let first_layer = layers.and_then(|selected| selected.first().copied()).unwrap_or(shape.first_layer);
-        let first = catalog.name(first_layer, 0, Fp8Projection::Gate);
+        let first = catalog.name(first_layer, 0, catalog.first_projection());
         if catalog.located(&first)?.dtype == DType::Bf16 {
             catalog.format = ExpertFormat::Bf16;
         } else if catalog.located(&first)?.dtype == DType::F8E4M3
@@ -577,7 +598,7 @@ impl Fp8ExpertTensors {
             }
         }
         // One expert of the first routed layer fixes the format contract.
-        for projection in Fp8Projection::ALL {
+        for &projection in catalog.projections() {
             catalog.check(first_layer, 0, projection)?;
             if compressed_nvfp4 {
                 let name = catalog.activation_scale_name(&catalog.name(first_layer, 0, projection));
@@ -590,6 +611,22 @@ impl Fp8ExpertTensors {
 
     pub fn shape(&self) -> &RoutedExpertShape {
         &self.shape
+    }
+
+    pub fn is_gated(&self) -> bool {
+        self.shape.activation.is_gated()
+    }
+
+    pub fn projections(&self) -> &'static [Fp8Projection] {
+        Fp8Projection::for_gated(self.is_gated())
+    }
+
+    fn first_projection(&self) -> Fp8Projection {
+        self.projections()[0]
+    }
+
+    fn mxfp4_scale_cols(&self, cols: usize) -> usize {
+        if self.package_family == Some("ergo") { cols / 32 } else { (cols / 32).div_ceil(4) * 4 }
     }
 
     /// Family-declared arithmetic, when it differs from the process geometry's legacy default.
@@ -637,8 +674,20 @@ impl Fp8ExpertTensors {
             ExpertFormat::Mxfp4 => "mxfp4", ExpertFormat::Mxfp8 => "mxfp8", ExpertFormat::Nvfp4 => "nvfp4",
         };
         let entry = cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{format}"));
-        serde_json::from_value::<cuteafd_core::tp_units::NativeLayout>(entry["native_layout"].clone()).ok()
-            .filter(|policy| policy.exact_storage(tp))
+        if let Some(policy) = serde_json::from_value::<cuteafd_core::tp_units::NativeLayout>(entry["native_layout"].clone()).ok() {
+            return policy.exact_storage(tp).then_some(policy);
+        }
+        if family == "ergo" && self.format == ExpertFormat::Mxfp4 {
+            let policy = cuteafd_core::tp_units::NativeLayout {
+                unit_columns: 32,
+                legacy_unit_columns: 32,
+                coverage_unit_columns: 32,
+                storage_alignment: 32,
+                exact_worlds: vec![2, 3, 4, 5, 6, 7, 8],
+            };
+            return policy.exact_storage(tp).then_some(policy);
+        }
+        None
     }
 
     pub fn exact_slicing(&self, tp: usize) -> Slicing {
@@ -675,7 +724,7 @@ impl Fp8ExpertTensors {
     /// layers. This only inspects headers; validate_layer checks the full
     /// layer against the selected package before any weight is loaded.
     pub fn layer_format(&self, layer: usize) -> Result<ExpertFormat> {
-        let first = self.name(layer, 0, Fp8Projection::Gate);
+        let first = self.name(layer, 0, self.first_projection());
         match &self.located(&first)?.dtype {
             DType::F8E4M3 => Ok(if self.tensors.get(&format!("{first}_scale"))
                 .is_some_and(|scale| scale.dtype == DType::U8) { ExpertFormat::Mxfp8 }
@@ -706,7 +755,7 @@ impl Fp8ExpertTensors {
     pub fn for_layer_metadata(&self, layer: usize) -> Result<Self> {
         let mut view = self.clone();
         view.format = self.layer_format(layer)?;
-        view.dynamic_nvfp4 = self.tensors.contains_key(&format!("{}_amax", self.name(layer, 0, Fp8Projection::Gate)));
+        view.dynamic_nvfp4 = self.tensors.contains_key(&format!("{}_amax", self.name(layer, 0, self.first_projection())));
         view.slice_layer = layer;
         Ok(view)
     }
@@ -733,7 +782,7 @@ impl Fp8ExpertTensors {
 
     /// Whether `layer` has routed FP8 experts in this snapshot.
     pub fn has_layer(&self, layer: usize) -> bool {
-        self.tensors.contains_key(&self.name(layer, 0, Fp8Projection::Gate))
+        self.tensors.contains_key(&self.name(layer, 0, self.first_projection()))
     }
 
     /// Check every requested expert's tensor headers before committing device
@@ -741,7 +790,7 @@ impl Fp8ExpertTensors {
     /// a different format from the backbone; one package cannot run both.
     pub fn validate_layer(&self, layer: usize) -> Result<()> {
         for expert in 0..self.shape.experts {
-            for projection in Fp8Projection::ALL {
+            for &projection in self.projections() {
                 self.check(layer, expert, projection)?;
                 if self.format == ExpertFormat::Nvfp4 {
                     let name = self.activation_scale_name(&self.name(layer, expert, projection));
@@ -839,10 +888,10 @@ impl Fp8ExpertTensors {
         let source_unit = self.format.group();
         ensure!(g > 0 && g % source_unit == 0,
             "{}: unsupported ownership unit {g} for {:?}: checkpoint source_unit={source_unit}; ownership must combine whole native scale/storage units (TP{tp} rank={rank} layer={})",
-            self.name(self.slice_layer, 0, Fp8Projection::Gate), self.format, self.slice_layer);
+            self.name(self.slice_layer, 0, self.first_projection()), self.format, self.slice_layer);
         ensure!(i % g == 0 && i / g >= tp,
             "{}: intermediate {i} does not split into whole {g}-row blocks over {tp} ranks: source_unit={source_unit} rank={rank} layer={} format={:?}",
-            self.name(self.slice_layer, 0, Fp8Projection::Gate), self.slice_layer, self.format);
+            self.name(self.slice_layer, 0, self.first_projection()), self.slice_layer, self.format);
         let rule = self.slice_rule(i / g, tp);
         let map = cuteafd_core::tp_units::RankUnits::new(rule, 1, i, g, self.slice_layer, tp, rank)?;
         let ranges = map.column_ranges(0)?;
@@ -859,7 +908,7 @@ impl Fp8ExpertTensors {
         if self.format == ExpertFormat::Bf16 { return Ok((rows * cols * 2, 0)); }
         if self.format == ExpertFormat::Mxfp8 { return Ok((rows * cols, rows * ((cols / 32).div_ceil(4) * 4))); }
         if self.format.packed_fp4() {
-            let scale_cols = if self.format == ExpertFormat::Mxfp4 { (cols / 32).div_ceil(4) * 4 }
+            let scale_cols = if self.format == ExpertFormat::Mxfp4 { self.mxfp4_scale_cols(cols) }
                 else { cols / self.format.group() };
             return Ok((rows * cols / 2, rows * scale_cols));
         }
@@ -918,7 +967,7 @@ impl Fp8ExpertTensors {
     pub fn layer_load(&self, layer: usize, tp: usize, rank: usize,
         slicing: Slicing) -> Result<Fp8LayerLoad> {
         let mut load = Fp8LayerLoad::default();
-        for projection in Fp8Projection::ALL {
+        for &projection in self.projections() {
             let plan = self.projection_load(layer, projection, tp, rank, slicing)?;
             load.resident = load.resident.checked_add(plan.weights)
                 .and_then(|bytes| bytes.checked_add(plan.scales))
@@ -933,7 +982,7 @@ impl Fp8ExpertTensors {
     pub fn weight_read_bytes_with(&self, tp: usize, rank: usize, slicing: Slicing) -> Result<usize> {
         let experts = self.shape.experts;
         ensure!(experts > 0, "expert read extent needs a positive expert count");
-        Fp8Projection::ALL.iter().try_fold(0usize, |total, &projection| {
+        self.projections().iter().try_fold(0usize, |total, &projection| {
             let (weights, _) = self.slice_bytes_with(projection, tp, rank, slicing)?;
             let region = self.scale_region_bytes_with(projection, tp, rank, slicing)?;
             let per_expert = if self.dynamic_nvfp4 {
@@ -985,7 +1034,7 @@ impl Fp8ExpertTensors {
         if self.format == ExpertFormat::Bf16 { return Ok((rows * cols * 2, 0)); }
         if self.format == ExpertFormat::Mxfp8 { return Ok((rows * cols, rows * ((cols / 32).div_ceil(4) * 4))); }
         if self.format.packed_fp4() {
-            let scale_cols = if self.format == ExpertFormat::Mxfp4 { (cols / 32).div_ceil(4) * 4 }
+            let scale_cols = if self.format == ExpertFormat::Mxfp4 { self.mxfp4_scale_cols(cols) }
                 else { cols / self.format.group() };
             return Ok((rows * cols / 2, rows * scale_cols));
         }
@@ -1169,7 +1218,7 @@ impl Fp8ExpertTensors {
         } else if self.format.packed_fp4() {
             let mut scale = matrix(1, self.format.group(), 1, bytes.1);
             if self.format == ExpertFormat::Mxfp4 && projection == Fp8Projection::Down {
-                scale.destination_pitch = (stored / 32).div_ceil(4) * 4;
+                scale.destination_pitch = self.mxfp4_scale_cols(stored);
             }
             [matrix(1, 2, 1, bytes.0), scale]
         } else {
@@ -1235,7 +1284,7 @@ impl Fp8ExpertTensors {
             for (located, file, out, per) in [(w, &w_file, &mut *weight, 2usize), (s, &s_file, &mut *scale, group)] {
                 staging.resize(located.bytes as usize, 0);
                 file.read_exact_at(staging, located.offset).with_context(|| format!("reading {name}"))?;
-                let row_out = if per == 32 { (slice / per).div_ceil(4) * 4 } else { slice / per };
+                let row_out = if per == 32 { self.mxfp4_scale_cols(slice) } else { slice / per };
                 let (row_in, take) = (cols / per, len / per);
                 for (row, out) in out.chunks_exact_mut(row_out).enumerate().take(rows) {
                     out[..take].copy_from_slice(&staging[row * row_in + first / per..][..take]);

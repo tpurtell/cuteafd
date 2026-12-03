@@ -368,8 +368,6 @@ pub struct LayerPolicy {
 pub enum ExpertOwnership {
     #[default]
     Contiguous,
-    /// Alternate complete routed layers by routed ordinal, starting on GPU 0.
-    AlternatingWhole,
 }
 
 impl LayerPolicy {

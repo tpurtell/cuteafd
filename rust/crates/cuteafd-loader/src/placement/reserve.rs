@@ -79,6 +79,8 @@ pub const DEEPSEEK_V41: u64 = 0;
 /// post-ready growth beyond the 570 MiB measured runtime figure; the 64 MiB
 /// probe stays a named component. Placeholder for measurement.
 pub const MIMO_V2: u64 = 0;
+/// Ergo. Zero placeholder constant until full runtime serving memory is measured.
+pub const ERGO: u64 = 0;
 
 /// The family's `FAMILY_RESERVE` constant by family id.
 pub fn family_constant(family: &str) -> u64 {
@@ -93,6 +95,7 @@ pub fn family_constant(family: &str) -> u64 {
         "deepseek_v4" => DEEPSEEK_V4,
         "deepseek_v41" => DEEPSEEK_V41,
         "mimo_v2" => MIMO_V2,
+        "ergo" => ERGO,
         _ => 0,
     }
 }

@@ -290,6 +290,7 @@ pub fn read_projections(
         if !members.contains_key("trellis") { continue; }
         let contract = contract(&stem).with_context(|| format!("{stem}: native keep-list forbids core quantization"))?;
         let shape = expected.get(&format!("{stem}.weight"))
+            .or_else(|| expected.get(&stem))
             .with_context(|| format!("{stem}: outside the family core tensor geometry"))?;
         ensure!(shape.len() == 2, "{stem}: core projection must be a matrix");
         let suffixes = members.keys().map(String::as_str).collect::<Vec<_>>();
@@ -308,7 +309,9 @@ pub fn read_projections(
             "{stem}: core header shape [{},{}], expected {shape:?} (only explicit N128 padding is allowed)",
             module.output_features, module.input_features);
         ensure!(!checkpoint.weight_map.contains_key(&format!("{stem}.weight"))
-            && !checkpoint.contains_tensor(&format!("{stem}.weight")),
+            && !checkpoint.contains_tensor(&format!("{stem}.weight"))
+            && !checkpoint.weight_map.contains_key(&stem)
+            && !checkpoint.contains_tensor(&stem),
             "{stem}: checkpoint contains both native and EXL3 storage");
         let projection = CoreProjection { stem: stem.clone(), bits: module.bits, codebook: module.codebook,
             shape: [shape[0], shape[1]], stored_outputs: module.output_features, split: contract.split,

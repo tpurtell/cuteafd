@@ -93,6 +93,12 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(config)?;
             ("muse_spark", 0, Some(cfg.layers - 1))
         }
+        // Ergo: dense prefix (layer 0), then ungated MoE layers 1..=63.
+        "ergo" => {
+            let cfg = crate::families::ergo::ErgoConfig::from_hf(config)?;
+            let first = cfg.dense.iter().position(|dense| !dense).unwrap_or(cfg.layers);
+            ("ergo", first, Some(cfg.layers - 1))
+        }
         // Hy4: dense prefix (layer 0), then direct MoE layers 1..=77; DFly2 drafter is dense.
         "hy_v4_vl" => {
             let cfg = crate::families::hy4::Hy4Config::from_hf(config)?;

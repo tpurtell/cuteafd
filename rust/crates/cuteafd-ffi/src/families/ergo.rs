@@ -1,0 +1,1920 @@
+//! Typed coordinator and Spark FFI bindings for Ergo.
+//!
+//! Binds the exported CuTe programs for MXFP4 TP partial replies, coordinator
+//! normalized combine, GQA QKV post-processing / paged full / sliding-window ring
+//! attention, learned FP32 RMSNorm + residual gates, and compact H128 EXL3 rank
+//! execution. Validates every manifest geometry, alignment, device identity,
+//! byte extent, and writer aliasing contract before launching.
+
+use crate::{
+    programs::{Program, ProgramSpec, Programs, Scalar},
+    CuteafdDeviceBuffer as Buffer,
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{GqaRowServingLayout as KvLayout, SparkReplyFormat};
+use std::ffi::c_void;
+
+pub const HIDDEN: usize = 8192;
+pub const INTERMEDIATE: usize = 4096;
+pub const EXPERTS: usize = 256;
+pub const TOPK: usize = 8;
+pub const HEAD_DIM: usize = 128;
+pub const PAGE_ROWS: usize = 64;
+pub const SWA_RING_ROWS: usize = 576;
+pub const SWA_WINDOW: usize = 512;
+pub const NORM_EPS: f64 = 1e-12;
+pub const MAX_ROWS: usize = 4096;
+pub const MAX_RANKS: usize = 8;
+pub const ROTARY_PAIRS: usize = HEAD_DIM / 2;
+
+pub const MXFP4_TILE_ROWS: usize = 16;
+pub const MXFP4_META_HEAD: usize = 4;
+
+pub const EXL3_BITS: usize = 4;
+pub const EXL3_UNIT: usize = 128;
+pub const EXL3_MUL1_MULTIPLIER: u32 = 0x83DC_D12D;
+pub const EXL3_DEFAULT_MAX_ROWS: usize = 2048;
+pub const EXL3_WIDTHS: [usize; 6] = [512, 640, 768, 1024, 2048, 4096];
+
+const MXFP4_PARTIALS_POINTERS: &[&str] = &[
+    "x",
+    "ids",
+    "up",
+    "up_scale",
+    "down",
+    "down_scale",
+    "row_map",
+    "out",
+    "scratch",
+];
+const TP_COMBINE_POINTERS: &[&str] = &[
+    "rank_regions",
+    "row_map",
+    "ids",
+    "weights",
+    "scale",
+    "out",
+];
+const QKV_POST_POINTERS: &[&str] = &[
+    "qkv",
+    "q_weight",
+    "k_weight",
+    "positions",
+    "cos",
+    "sin",
+    "slots",
+    "query",
+    "cache",
+];
+const ATTENTION_FULL_POINTERS: &[&str] = &["q", "kv", "positions", "page_table", "out"];
+const ATTENTION_SWA_POINTERS: &[&str] = &[
+    "q",
+    "kv_step",
+    "ring",
+    "positions",
+    "ring_slots",
+    "seq_first",
+    "out",
+];
+const SWA_COMMIT_POINTERS: &[&str] = &["kv_step", "ring", "ring_slots", "seq_first"];
+const NORM_POINTERS: &[&str] = &["x", "weight", "out"];
+const RESIDUAL_GATE_POINTERS: &[&str] = &["branch", "residual", "b", "r", "out"];
+const EXL3_RANK_POINTERS: &[&str] = &[
+    "x",
+    "up_trellis",
+    "up_suh",
+    "up_svh",
+    "down_trellis",
+    "down_suh",
+    "down_svh",
+    "up_rotated",
+    "down_rotated",
+    "rotation_table",
+    "up_scales",
+    "down_scales",
+    "partial",
+    "up_accum",
+    "activation",
+    "down_accum",
+    "output",
+];
+const EXL3_ROUTE_POINTERS: &[&str] = &["source", "slots", "output"];
+const EXL3_PARTIAL_POINTERS: &[&str] = &["fc2", "svh", "ids", "expert_map", "row_map", "out"];
+
+/// Partial reply wire format emitted by an expert rank (`PartialWriter(8192, format)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PartialFormat {
+    Bf16,
+    Nvfp4,
+    Fp8,
+}
+
+impl PartialFormat {
+    pub const ALL: [Self; 3] = [Self::Bf16, Self::Nvfp4, Self::Fp8];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Nvfp4 => "nvfp4",
+            Self::Fp8 => "fp8",
+        }
+    }
+
+    pub const fn row_bytes(self) -> usize {
+        match self {
+            Self::Bf16 => HIDDEN * 2,
+            Self::Nvfp4 => HIDDEN / 2 + HIDDEN / 16,
+            Self::Fp8 => HIDDEN + HIDDEN / 32,
+        }
+    }
+
+    pub const fn from_reply_format(format: SparkReplyFormat) -> Result<Self> {
+        match format {
+            SparkReplyFormat::Bf16 => Ok(Self::Bf16),
+            SparkReplyFormat::Nvfp4 => Ok(Self::Nvfp4),
+            SparkReplyFormat::Fp8 => Ok(Self::Fp8),
+        }
+    }
+}
+
+/// Activation wire format consumed by `ergo_mxfp4_*_partials_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mxfp4InputFormat {
+    Bf16,
+    Fp8,
+}
+
+impl Mxfp4InputFormat {
+    pub const ALL: [Self; 2] = [Self::Bf16, Self::Fp8];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+        }
+    }
+
+    pub const fn row_bytes(self) -> usize {
+        match self {
+            Self::Bf16 => HIDDEN * 2,
+            Self::Fp8 => HIDDEN + HIDDEN / 32,
+        }
+    }
+}
+
+/// Attention layer kind: 3 sliding-window layers per 1 full NoPE layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionKind {
+    Swa,
+    Full,
+}
+
+impl AttentionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Swa => "swa",
+            Self::Full => "full",
+        }
+    }
+
+    pub const fn window(self) -> usize {
+        match self {
+            Self::Swa => SWA_WINDOW,
+            Self::Full => 0,
+        }
+    }
+}
+
+/// RMSNorm placement relative to a BF16 branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NormKind {
+    /// F32 residual stream -> BF16 branch input (`eps = 1e-12`).
+    Pre,
+    /// BF16 branch output -> F32 residual gate input (`eps = 1e-12`).
+    Post,
+}
+
+impl NormKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pre => "pre",
+            Self::Post => "post",
+        }
+    }
+
+    pub const fn input_elem_bytes(self) -> usize {
+        match self {
+            Self::Pre => 4,
+            Self::Post => 2,
+        }
+    }
+
+    pub const fn output_elem_bytes(self) -> usize {
+        match self {
+            Self::Pre => 2,
+            Self::Post => 4,
+        }
+    }
+}
+
+/// EXL3 compact route transfer direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Exl3RouteKind {
+    /// Gather BF16 `[region_rows, 8192]` -> `[rows, 8192]` grouped by expert.
+    Gather,
+    /// Scatter F32 `[rows, 8192]` -> `[region_rows, 8, 8192]` unweighted rank partials.
+    Scatter,
+}
+
+impl Exl3RouteKind {
+    pub const fn program_name(self) -> &'static str {
+        match self {
+            Self::Gather => "ergo_exl3_gather",
+            Self::Scatter => "ergo_exl3_scatter",
+        }
+    }
+}
+
+/// Validate rank-local attention geometry and return `(kv_heads, record_bytes)`.
+pub fn attention_record_bytes(heads: usize, kv: KvLayout) -> Result<(usize, usize)> {
+    ensure!(matches!(heads, 32 | 64), "Ergo attention requires 32 or 64 query heads, got {heads}");
+    ensure!(matches!(kv, KvLayout::Bf16 | KvLayout::Fp8 | KvLayout::I8),
+        "Ergo KV cache supports bf16, fp8, or i8, got {kv:?}");
+    let kv_heads = heads / 8;
+    Ok((kv_heads, kv.record_bytes(kv_heads, HEAD_DIM)))
+}
+
+/// Exact scratch extent required by `ergo_mxfp4_*_partials_*` for `rows` active region rows.
+pub fn mxfp4_partials_scratch_bytes(slice_width: usize, rows: usize) -> Result<usize> {
+    ensure!((32..=INTERMEDIATE).contains(&slice_width) && slice_width.is_multiple_of(32),
+        "Ergo MXFP4 slice width {slice_width} must be a positive multiple of 32 within {INTERMEDIATE}");
+    ensure!((1..=MAX_ROWS).contains(&rows), "Ergo MXFP4 row count {rows} must be in 1..={MAX_ROWS}");
+    let pairs = rows.checked_mul(TOPK).context("MXFP4 pair count overflow")?;
+    let groups = pairs.min(EXPERTS);
+    let tiles = groups + (pairs - groups) / MXFP4_TILE_ROWS;
+    let meta_words = MXFP4_META_HEAD + 3 * EXPERTS + tiles;
+    let regions = [
+        meta_words * 4,
+        pairs * 4,
+        pairs * 4,
+        rows * (HIDDEN / 2),
+        rows * (HIDDEN / 32),
+        pairs * (slice_width / 2),
+        pairs * (slice_width / 32),
+    ];
+    regions.into_iter().try_fold(0usize, |acc, n| {
+        let aligned = n.checked_add(15).map(|v| (v / 16) * 16)?;
+        acc.checked_add(aligned)
+    }).context("Ergo MXFP4 scratch overflow")
+}
+
+/// K-split partial buffer stride (`max(8*width, ceil(width/1024)*8192)`) for an H128 EXL3 slice width.
+pub fn exl3_rank_partial_stride_for_width(width: usize) -> Result<usize> {
+    ensure!(
+        (EXL3_UNIT..=INTERMEDIATE).contains(&width) && width.is_multiple_of(EXL3_UNIT),
+        "Ergo EXL3 width {width} must be an H128 multiple in {EXL3_UNIT}..={INTERMEDIATE}"
+    );
+    Ok((8 * width).max(width.div_ceil(1024) * HIDDEN))
+}
+
+/// K-split partial buffer stride (`max(8*width, ceil(width/1024)*8192)`) for exported `ergo_exl3_rank` widths.
+pub fn exl3_rank_partial_stride(width: usize) -> Result<usize> {
+    ensure!(EXL3_WIDTHS.contains(&width), "Ergo EXL3 width {width} must be one of {EXL3_WIDTHS:?}");
+    exl3_rank_partial_stride_for_width(width)
+}
+
+/// Exact scratch sizes `[up_rotated, down_rotated, rotation_table, up_scales, down_scales, partial, up_accum, activation, down_accum]`
+/// for any H128 EXL3 slice `width` at live/max `rows`.
+pub fn exl3_rank_scratch_extents_for_width(width: usize, rows: usize) -> Result<[usize; 9]> {
+    ensure!((1..=MAX_ROWS).contains(&rows), "Ergo EXL3 rank rows {rows} must be in 1..={MAX_ROWS}");
+    let stride = exl3_rank_partial_stride_for_width(width)?;
+    Ok([
+        rows.checked_mul(HIDDEN * 2).context("up_rotated overflow")?,
+        rows.checked_mul(width * 2).context("down_rotated overflow")?,
+        16,
+        (HIDDEN / EXL3_UNIT) * 2,
+        (width / EXL3_UNIT) * 2,
+        rows.checked_mul(stride).and_then(|v| v.checked_mul(4)).context("partial overflow")?,
+        rows.checked_mul(width).and_then(|v| v.checked_mul(4)).context("up_accum overflow")?,
+        rows.checked_mul(width).and_then(|v| v.checked_mul(2)).context("activation overflow")?,
+        rows.checked_mul(HIDDEN).and_then(|v| v.checked_mul(4)).context("down_accum overflow")?,
+    ])
+}
+
+/// Exact scratch sizes `[up_rotated, down_rotated, rotation_table, up_scales, down_scales, partial, up_accum, activation, down_accum]`
+/// for exported `ergo_exl3_rank` widths at live/max `rows`.
+pub fn exl3_rank_scratch_extents(width: usize, rows: usize) -> Result<[usize; 9]> {
+    ensure!(EXL3_WIDTHS.contains(&width), "Ergo EXL3 width {width} must be one of {EXL3_WIDTHS:?}");
+    exl3_rank_scratch_extents_for_width(width, rows)
+}
+
+#[derive(Clone, Copy)]
+enum OperandAccess {
+    Read,
+    Write,
+    ReadWrite,
+    /// Writer that must equal `exact_alias_index` identically if overlapping it; disjoint otherwise.
+    WriteOrExactAlias(usize),
+}
+
+struct OperandCheck {
+    buf: Buffer,
+    bytes: usize,
+    align: usize,
+    access: OperandAccess,
+}
+
+impl OperandCheck {
+    const fn read(buf: Buffer, bytes: usize, align: usize) -> Self {
+        Self { buf, bytes, align, access: OperandAccess::Read }
+    }
+    const fn write(buf: Buffer, bytes: usize, align: usize) -> Self {
+        Self { buf, bytes, align, access: OperandAccess::Write }
+    }
+    const fn inout(buf: Buffer, bytes: usize, align: usize) -> Self {
+        Self { buf, bytes, align, access: OperandAccess::ReadWrite }
+    }
+}
+
+fn validate_operands(label: &str, ops: &[OperandCheck]) -> Result<()> {
+    let device = ops.first().context("empty operand list")?.buf.device_id;
+    ensure!(device >= 0, "{label}: operands require device storage");
+    let mut ranges = Vec::with_capacity(ops.len());
+    for (idx, op) in ops.iter().enumerate() {
+        ensure!(
+            op.buf.device_id == device
+                && op.buf.flags == 0
+                && !op.buf.ptr.is_null()
+                && (op.buf.ptr as usize).is_multiple_of(op.align)
+                && op.buf.bytes >= op.bytes,
+            "{label}: operand #{idx} fails device/flags/null/alignment(align={})/extent(need={}) check",
+            op.align, op.bytes
+        );
+        let start = op.buf.ptr as usize;
+        // Treat 0-byte ignored operands as occupying 1 byte at their base address so
+        // accidentally passing a writer buffer into an ignored slot still trips alias checks.
+        let span = op.bytes.max(1);
+        let end = start.checked_add(span).context("Ergo FFI pointer extent overflow")?;
+        ranges.push((start, end));
+    }
+    for (i, op) in ops.iter().enumerate() {
+        let alias_target = match op.access {
+            OperandAccess::Read => continue,
+            OperandAccess::Write | OperandAccess::ReadWrite => None,
+            OperandAccess::WriteOrExactAlias(target) => Some(target),
+        };
+        let (a_start, a_end) = ranges[i];
+        for (j, &(b_start, b_end)) in ranges.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if alias_target == Some(j)
+                && op.buf.ptr == ops[j].buf.ptr
+                && op.buf.device_id == ops[j].buf.device_id
+                && op.buf.bytes == ops[j].buf.bytes
+            {
+                continue;
+            }
+            ensure!(
+                a_end <= b_start || b_end <= a_start,
+                "{label}: writable operand #{i} aliases operand #{j}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_program_abi(spec: &ProgramSpec, expected_name: &str, pointers: &[&str], scalar_kinds: &[u8]) -> Result<()> {
+    ensure!(
+        spec.name == expected_name
+            && spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
+            && spec.scalar_kinds == scalar_kinds,
+        "{expected_name}: export ABI mismatch (got name={} pointers={:?} scalars={:?})",
+        spec.name, spec.pointers, spec.scalar_kinds
+    );
+    Ok(())
+}
+
+fn ensure_f64_approx(actual: Option<f64>, expected: f64, key: &str, program: &str) -> Result<()> {
+    let val = actual.with_context(|| format!("{program}: missing float geometry {key}"))?;
+    ensure!((val - expected).abs() <= 1e-18, "{program}: geometry {key}={val} != {expected}");
+    Ok(())
+}
+
+fn validate_kv_abi(spec: &ProgramSpec, heads: usize, kv_heads: usize, kind: AttentionKind,
+    kv: KvLayout, record_bytes: usize, program: &str) -> Result<()> {
+    let g = &spec.geometry;
+    for (key, value) in [
+        ("heads", heads as u64),
+        ("kv_heads", kv_heads as u64),
+        ("head_dim", HEAD_DIM as u64),
+        ("window", kind.window() as u64),
+        ("record_bytes", record_bytes as u64),
+    ] {
+        ensure!(g[key].as_u64() == Some(value), "{program}: geometry {key} differs");
+    }
+    ensure!(g["kind"].as_str() == Some(kind.label()) && g["kv_cache"].as_str() == Some(kv.label()),
+        "{program}: geometry kind/kv_cache differs");
+    match kv {
+        KvLayout::Bf16 => {}
+        KvLayout::Fp8 => ensure!(g["kv_group"].as_u64() == Some(0), "{program}: fp8 kv_group != 0"),
+        KvLayout::I8 => {
+            ensure!(
+                g["kv_group"].as_u64() == Some(64)
+                    && g["kv_layout_version"].as_u64() == Some(1)
+                    && g["k_format"].as_str() == Some("i8")
+                    && g["v_format"].as_str() == Some("i8"),
+                "{program}: i8 metadata differs"
+            );
+        }
+        other => anyhow::bail!("{program}: unsupported Ergo KV layout {other:?}"),
+    }
+    Ok(())
+}
+
+/// Batch arguments for [`Mxfp4Partials::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Mxfp4PartialsBatch {
+    pub region_rows: usize,
+    pub rows: usize,
+    pub x: Buffer,
+    pub ids: Buffer,
+    pub up: Buffer,
+    pub up_scale: Buffer,
+    pub down: Buffer,
+    pub down_scale: Buffer,
+    pub row_map: Buffer,
+    pub out: Buffer,
+    pub scratch: Buffer,
+}
+
+/// Bound `ergo_mxfp4_{input}_w{width}_partials_{format}` program.
+pub struct Mxfp4Partials<'a> {
+    program: Program<'a>,
+    slice_width: usize,
+    input: Mxfp4InputFormat,
+    output: PartialFormat,
+    max_rows: usize,
+    scratch_at_capacity: usize,
+}
+
+impl<'a> Mxfp4Partials<'a> {
+    pub fn load(programs: &'a Programs<'a>, slice_width: usize, input: Mxfp4InputFormat,
+        output: PartialFormat, max_rows: usize) -> Result<Self> {
+        let scratch_at_capacity = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
+        let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
+        let program = programs.program(&name, MXFP4_PARTIALS_POINTERS)?;
+        Self::validate_manifest(program.spec(), slice_width, input, output, max_rows)?;
+        Ok(Self { program, slice_width, input, output, max_rows, scratch_at_capacity })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, slice_width: usize, input: Mxfp4InputFormat,
+        output: PartialFormat, max_rows: usize) -> Result<()> {
+        let scratch_bytes = mxfp4_partials_scratch_bytes(slice_width, max_rows)?;
+        let name = format!("ergo_mxfp4_{}_w{slice_width}_partials_{}", input.label(), output.label());
+        check_program_abi(spec, &name, MXFP4_PARTIALS_POINTERS, b"ii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let g = &spec.geometry;
+        for (key, value) in [
+            ("hidden", HIDDEN as u64),
+            ("intermediate", INTERMEDIATE as u64),
+            ("slice", slice_width as u64),
+            ("experts", EXPERTS as u64),
+            ("top_k", TOPK as u64),
+            ("max_rows", max_rows as u64),
+            ("row_bytes", output.row_bytes() as u64),
+        ] {
+            ensure!(g[key].as_u64() == Some(value), "{name}: geometry {key} differs");
+        }
+        for (key, expected) in [
+            ("weights", "mxfp4"),
+            ("activations", "a4"),
+            ("activation", "relu2"),
+            ("input_format", input.label()),
+            ("partial_format", output.label()),
+        ] {
+            ensure!(g[key].as_str() == Some(expected), "{name}: geometry {key} differs");
+        }
+        ensure!(spec.scratch.len() == 1 && spec.scratch.get("scratch") == Some(&(scratch_bytes as u64)),
+            "{name}: scratch manifest disagrees with shared formula");
+        Ok(())
+    }
+
+    pub fn max_rows(&self) -> usize { self.max_rows }
+    pub fn scratch_bytes(&self) -> usize { self.scratch_at_capacity }
+
+    fn validate_launch(&self, b: &Mxfp4PartialsBatch) -> Result<()> {
+        ensure!((1..=self.max_rows).contains(&b.rows) && b.region_rows <= self.max_rows && b.region_rows <= b.rows,
+            "ergo_mxfp4: rows={} region_rows={} outside capacity {}", b.rows, b.region_rows, self.max_rows);
+        let scratch_needed = if b.region_rows == 0 { 0 } else {
+            mxfp4_partials_scratch_bytes(self.slice_width, b.region_rows)?
+        };
+        let ops = [
+            OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.up, EXPERTS * self.slice_width * (HIDDEN / 2), 16),
+            OperandCheck::read(b.up_scale, EXPERTS * self.slice_width * (HIDDEN / 32), 16),
+            OperandCheck::read(b.down, EXPERTS * HIDDEN * (self.slice_width / 2), 16),
+            // Kernel indexes down_scale at [E, HIDDEN, width/32] with unpadded align=1 stride.
+            OperandCheck::read(b.down_scale, EXPERTS * HIDDEN * (self.slice_width / 32), 1),
+            OperandCheck::read(b.row_map, b.region_rows * 4, 4),
+            OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16),
+            OperandCheck::write(b.scratch, scratch_needed, 16),
+        ];
+        validate_operands("ergo_mxfp4_partials", &ops)
+    }
+
+    /// # Safety
+    /// All buffers must reside on one CUDA device and stay valid until queued work on `stream` completes.
+    pub unsafe fn launch(&self, b: &Mxfp4PartialsBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.x.ptr, b.ids.ptr, b.up.ptr, b.up_scale.ptr,
+            b.down.ptr, b.down_scale.ptr, b.row_map.ptr, b.out.ptr, b.scratch.ptr,
+        ];
+        let scalars = [Scalar::I32(b.region_rows as i32), Scalar::I32(b.rows as i32)];
+        // SAFETY: pointer count, order, scalar types, alignments, extents, and writer disjointness checked above.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`TpCombine::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct TpCombineBatch {
+    pub ranks: usize,
+    pub region_rows: usize,
+    pub rows: usize,
+    pub rank_regions: Buffer,
+    pub row_map: Buffer,
+    pub ids: Buffer,
+    pub weights: Buffer,
+    pub scale: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_tp_combine_{format}` program.
+pub struct TpCombine<'a> {
+    program: Program<'a>,
+    format: PartialFormat,
+}
+
+impl<'a> TpCombine<'a> {
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat) -> Result<Self> {
+        let name = format!("ergo_tp_combine_{}", format.label());
+        let program = programs.program(&name, TP_COMBINE_POINTERS)?;
+        Self::validate_manifest(program.spec(), format)?;
+        Ok(Self { program, format })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat) -> Result<()> {
+        let name = format!("ergo_tp_combine_{}", format.label());
+        check_program_abi(spec, &name, TP_COMBINE_POINTERS, b"iii")?;
+        let g = &spec.geometry;
+        ensure!(
+            g["width"].as_u64() == Some(HIDDEN as u64)
+                && g["topk"].as_u64() == Some(TOPK as u64)
+                && g["format"].as_str() == Some(format.label()),
+            "{name}: geometry differs"
+        );
+        ensure_f64_approx(g["eps"].as_f64(), NORM_EPS, "eps", &name)?;
+        ensure!(spec.scratch.is_empty(), "{name}: expects zero scratch");
+        Ok(())
+    }
+
+    pub fn format(&self) -> PartialFormat { self.format }
+
+    fn validate_launch(&self, b: &TpCombineBatch) -> Result<()> {
+        ensure!((1..=MAX_RANKS).contains(&b.ranks), "ergo_tp_combine: ranks {} outside 1..={MAX_RANKS}", b.ranks);
+        ensure!((1..=MAX_ROWS).contains(&b.rows) && b.region_rows <= b.rows,
+            "ergo_tp_combine: rows={} region_rows={} invalid", b.rows, b.region_rows);
+        let ops = [
+            OperandCheck::read(b.rank_regions, b.ranks * 8, 8),
+            OperandCheck::read(b.row_map, b.region_rows * 4, 4),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.weights, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.scale, EXPERTS * HIDDEN * 4, 16),
+            OperandCheck::write(b.out, b.rows * HIDDEN * 2, 16),
+        ];
+        validate_operands("ergo_tp_combine", &ops)
+    }
+
+    /// # Safety
+    /// Device pointers inside `rank_regions` must point to valid partial reply planes owned by the caller.
+    pub unsafe fn launch(&self, b: &TpCombineBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.rank_regions.ptr, b.row_map.ptr, b.ids.ptr,
+            b.weights.ptr, b.scale.ptr, b.out.ptr,
+        ];
+        let scalars = [
+            Scalar::I32(b.ranks as i32),
+            Scalar::I32(b.region_rows as i32),
+            Scalar::I32(b.rows as i32),
+        ];
+        // SAFETY: pointer order, scalar types, alignments, extents, and writer disjointness checked above.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`QkvPost::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct QkvPostBatch {
+    pub rows: usize,
+    pub qkv: Buffer,
+    pub q_weight: Buffer,
+    pub k_weight: Buffer,
+    pub positions: Buffer,
+    pub cos: Buffer,
+    pub sin: Buffer,
+    pub slots: Buffer,
+    pub query: Buffer,
+    pub cache: Buffer,
+}
+
+/// Bound `ergo_attention_qkv_post_h{heads}_{kind}_{kv}` program.
+pub struct QkvPost<'a> {
+    program: Program<'a>,
+    heads: usize,
+    kv_heads: usize,
+    kind: AttentionKind,
+    record_bytes: usize,
+}
+
+impl<'a> QkvPost<'a> {
+    pub fn program_name(heads: usize, kind: AttentionKind, kv: KvLayout) -> String {
+        format!("ergo_attention_qkv_post_h{heads}_{}_{}", kind.label(), kv.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, heads: usize, kind: AttentionKind, kv: KvLayout) -> Result<Self> {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kind, kv);
+        let program = programs.program(&name, QKV_POST_POINTERS)?;
+        Self::validate_manifest(program.spec(), heads, kind, kv)?;
+        Ok(Self { program, heads, kv_heads, kind, record_bytes })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kind: AttentionKind, kv: KvLayout) -> Result<()> {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kind, kv);
+        check_program_abi(spec, &name, QKV_POST_POINTERS, b"i")?;
+        validate_kv_abi(spec, heads, kv_heads, kind, kv, record_bytes, &name)?;
+        ensure!(spec.scratch.is_empty(), "{name}: expects zero scratch");
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &QkvPostBatch) -> Result<()> {
+        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_qkv_post: invalid rows {}", b.rows);
+        let qkv_cols = (self.heads + 2 * self.kv_heads) * HEAD_DIM;
+        let rotary_bytes = if self.kind == AttentionKind::Swa { ROTARY_PAIRS * 4 } else { 0 };
+        let qkv_bytes = b.rows.checked_mul(qkv_cols).and_then(|v| v.checked_mul(2)).context("qkv overflow")?;
+        let query_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("query overflow")?;
+        let idx_bytes = b.rows.checked_mul(8).context("index overflow")?;
+        let ops = [
+            OperandCheck::read(b.qkv, qkv_bytes, 16),
+            OperandCheck::read(b.q_weight, HEAD_DIM * 4, 16),
+            OperandCheck::read(b.k_weight, HEAD_DIM * 4, 16),
+            OperandCheck::read(b.positions, idx_bytes, 8),
+            OperandCheck::read(b.cos, rotary_bytes, 16),
+            OperandCheck::read(b.sin, rotary_bytes, 16),
+            OperandCheck::read(b.slots, idx_bytes, 8),
+            OperandCheck::write(b.query, query_bytes, 16),
+            OperandCheck::inout(b.cache, self.record_bytes, 16),
+        ];
+        validate_operands("ergo_qkv_post", &ops)
+    }
+
+    /// # Safety
+    /// `slots`, `positions`, and rotary tables must be in bounds for `cache` and `cos`/`sin`.
+    pub unsafe fn launch(&self, b: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.qkv.ptr, b.q_weight.ptr, b.k_weight.ptr, b.positions.ptr,
+            b.cos.ptr, b.sin.ptr, b.slots.ptr, b.query.ptr, b.cache.ptr,
+        ];
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`AttentionFull::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionFullBatch {
+    pub rows: usize,
+    pub table_stride: usize,
+    pub q: Buffer,
+    pub kv: Buffer,
+    pub positions: Buffer,
+    pub page_table: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_attention_gqa_h{heads}_full_{kv}` program.
+pub struct AttentionFull<'a> {
+    program: Program<'a>,
+    heads: usize,
+    record_bytes: usize,
+}
+
+impl<'a> AttentionFull<'a> {
+    pub fn program_name(heads: usize, kv: KvLayout) -> String {
+        format!("ergo_attention_gqa_h{heads}_full_{}", kv.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, heads: usize, kv: KvLayout) -> Result<Self> {
+        let (_, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        let program = programs.program(&name, ATTENTION_FULL_POINTERS)?;
+        Self::validate_manifest(program.spec(), heads, kv)?;
+        Ok(Self { program, heads, record_bytes })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        check_program_abi(spec, &name, ATTENTION_FULL_POINTERS, b"ii")?;
+        validate_kv_abi(spec, heads, kv_heads, AttentionKind::Full, kv, record_bytes, &name)?;
+        ensure!(
+            spec.geometry["rows_per_cta"].as_u64() == Some(1)
+                && spec.geometry["page_rows"].as_u64() == Some(PAGE_ROWS as u64)
+                && spec.geometry["ring_rows"].as_u64() == Some(SWA_RING_ROWS as u64)
+                && spec.scratch.is_empty(),
+            "{name}: paged attention geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &AttentionFullBatch) -> Result<()> {
+        ensure!(
+            (1..=i32::MAX as usize).contains(&b.rows)
+                && (1..=i32::MAX as usize).contains(&b.table_stride),
+            "ergo_attention_full: invalid rows={} or table_stride={}", b.rows, b.table_stride
+        );
+        let q_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("q overflow")?;
+        let table_bytes = b.table_stride.checked_mul(4).context("page_table overflow")?;
+        let ops = [
+            OperandCheck::read(b.q, q_bytes, 16),
+            OperandCheck::read(b.kv, PAGE_ROWS * self.record_bytes, 16),
+            OperandCheck::read(b.positions, b.rows * 8, 8),
+            OperandCheck::read(b.page_table, table_bytes, 4),
+            OperandCheck::write(b.out, q_bytes, 16),
+        ];
+        validate_operands("ergo_attention_full", &ops)
+    }
+
+    /// # Safety
+    /// Page-table entries and KV positions must address valid allocated pages in `kv`.
+    pub unsafe fn launch(&self, b: &AttentionFullBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.q.ptr, b.kv.ptr, b.positions.ptr, b.page_table.ptr, b.out.ptr];
+        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.table_stride as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`AttentionSwa::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionSwaBatch {
+    pub rows: usize,
+    pub q: Buffer,
+    pub kv_step: Buffer,
+    pub ring: Buffer,
+    pub positions: Buffer,
+    pub ring_slots: Buffer,
+    pub seq_first: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_attention_gqa_h{heads}_swa_{kv}` program.
+pub struct AttentionSwa<'a> {
+    program: Program<'a>,
+    heads: usize,
+    record_bytes: usize,
+}
+
+impl<'a> AttentionSwa<'a> {
+    pub fn program_name(heads: usize, kv: KvLayout) -> String {
+        format!("ergo_attention_gqa_h{heads}_swa_{}", kv.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, heads: usize, kv: KvLayout) -> Result<Self> {
+        let (_, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        let program = programs.program(&name, ATTENTION_SWA_POINTERS)?;
+        Self::validate_manifest(program.spec(), heads, kv)?;
+        Ok(Self { program, heads, record_bytes })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        check_program_abi(spec, &name, ATTENTION_SWA_POINTERS, b"i")?;
+        validate_kv_abi(spec, heads, kv_heads, AttentionKind::Swa, kv, record_bytes, &name)?;
+        ensure!(
+            spec.geometry["rows_per_cta"].as_u64() == Some(1)
+                && spec.geometry["page_rows"].as_u64() == Some(PAGE_ROWS as u64)
+                && spec.geometry["ring_rows"].as_u64() == Some(SWA_RING_ROWS as u64)
+                && spec.scratch.is_empty(),
+            "{name}: sliding attention geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &AttentionSwaBatch) -> Result<()> {
+        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_attention_swa: invalid rows {}", b.rows);
+        let q_bytes = b.rows.checked_mul(self.heads * HEAD_DIM * 2).context("q overflow")?;
+        let step_bytes = b.rows.checked_mul(self.record_bytes).context("kv_step overflow")?;
+        let ops = [
+            OperandCheck::read(b.q, q_bytes, 16),
+            OperandCheck::read(b.kv_step, step_bytes, 16),
+            OperandCheck::read(b.ring, SWA_RING_ROWS * self.record_bytes, 16),
+            OperandCheck::read(b.positions, b.rows * 8, 8),
+            OperandCheck::read(b.ring_slots, b.rows * 8, 8),
+            OperandCheck::read(b.seq_first, b.rows * 4, 4),
+            OperandCheck::write(b.out, q_bytes, 16),
+        ];
+        validate_operands("ergo_attention_swa", &ops)
+    }
+
+    /// # Safety
+    /// `ring_slots`, `positions`, and `seq_first` must index allocated 576-record SWA rings.
+    pub unsafe fn launch(&self, b: &AttentionSwaBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.q.ptr, b.kv_step.ptr, b.ring.ptr, b.positions.ptr,
+            b.ring_slots.ptr, b.seq_first.ptr, b.out.ptr,
+        ];
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`SwaCommit::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct SwaCommitBatch {
+    pub rows: usize,
+    pub kv_step: Buffer,
+    pub ring: Buffer,
+    pub ring_slots: Buffer,
+    pub seq_first: Buffer,
+}
+
+/// Bound `ergo_attention_swa_commit_h{heads}_{kv}` program.
+pub struct SwaCommit<'a> {
+    program: Program<'a>,
+    record_bytes: usize,
+}
+
+impl<'a> SwaCommit<'a> {
+    pub fn program_name(heads: usize, kv: KvLayout) -> String {
+        format!("ergo_attention_swa_commit_h{heads}_{}", kv.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, heads: usize, kv: KvLayout) -> Result<Self> {
+        let (_, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        let program = programs.program(&name, SWA_COMMIT_POINTERS)?;
+        Self::validate_manifest(program.spec(), heads, kv)?;
+        Ok(Self { program, record_bytes })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, heads: usize, kv: KvLayout) -> Result<()> {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv)?;
+        let name = Self::program_name(heads, kv);
+        check_program_abi(spec, &name, SWA_COMMIT_POINTERS, b"i")?;
+        validate_kv_abi(spec, heads, kv_heads, AttentionKind::Swa, kv, record_bytes, &name)?;
+        ensure!(
+            spec.geometry["ring_rows"].as_u64() == Some(SWA_RING_ROWS as u64)
+                && spec.scratch.is_empty(),
+            "{name}: SWA commit geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &SwaCommitBatch) -> Result<()> {
+        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_swa_commit: invalid rows {}", b.rows);
+        let step_bytes = b.rows.checked_mul(self.record_bytes).context("kv_step overflow")?;
+        let ops = [
+            OperandCheck::read(b.kv_step, step_bytes, 16),
+            OperandCheck::inout(b.ring, SWA_RING_ROWS * self.record_bytes, 16),
+            OperandCheck::read(b.ring_slots, b.rows * 8, 8),
+            OperandCheck::read(b.seq_first, b.rows * 4, 4),
+        ];
+        validate_operands("ergo_swa_commit", &ops)
+    }
+
+    /// # Safety
+    /// `ring_slots` and `seq_first` must index valid 576-record rings owned by the caller.
+    pub unsafe fn launch(&self, b: &SwaCommitBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.kv_step.ptr, b.ring.ptr, b.ring_slots.ptr, b.seq_first.ptr];
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`Norm::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct NormBatch {
+    pub rows: usize,
+    pub x: Buffer,
+    pub weight: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_attention_norm_{pre,post}` program.
+pub struct Norm<'a> {
+    program: Program<'a>,
+    kind: NormKind,
+}
+
+impl<'a> Norm<'a> {
+    pub fn program_name(kind: NormKind) -> String {
+        format!("ergo_attention_norm_{}", kind.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, kind: NormKind) -> Result<Self> {
+        let name = Self::program_name(kind);
+        let program = programs.program(&name, NORM_POINTERS)?;
+        Self::validate_manifest(program.spec(), kind)?;
+        Ok(Self { program, kind })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, kind: NormKind) -> Result<()> {
+        let name = Self::program_name(kind);
+        check_program_abi(spec, &name, NORM_POINTERS, b"i")?;
+        let g = &spec.geometry;
+        ensure!(g["width"].as_u64() == Some(HIDDEN as u64), "{name}: width != {HIDDEN}");
+        ensure_f64_approx(g["epsilon"].as_f64(), NORM_EPS, "epsilon", &name)?;
+        ensure!(spec.scratch.is_empty(), "{name}: expects zero scratch");
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &NormBatch) -> Result<()> {
+        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_norm: invalid rows {}", b.rows);
+        let in_bytes = b.rows.checked_mul(HIDDEN * self.kind.input_elem_bytes()).context("x overflow")?;
+        let out_bytes = b.rows.checked_mul(HIDDEN * self.kind.output_elem_bytes()).context("out overflow")?;
+        let ops = [
+            OperandCheck::read(b.x, in_bytes, 16),
+            OperandCheck::read(b.weight, HIDDEN * 4, 16),
+            OperandCheck::write(b.out, out_bytes, 16),
+        ];
+        validate_operands("ergo_norm", &ops)
+    }
+
+    /// # Safety
+    /// All F32/BF16 buffers must stay live on `stream` until execution completes.
+    pub unsafe fn launch(&self, b: &NormBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.x.ptr, b.weight.ptr, b.out.ptr];
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`ResidualGate::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct ResidualGateBatch {
+    pub rows: usize,
+    pub branch: Buffer,
+    pub residual: Buffer,
+    pub b: Buffer,
+    pub r: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_attention_residual_gate` program (`out = b * branch + r * residual`, F32).
+pub struct ResidualGate<'a> {
+    program: Program<'a>,
+}
+
+impl<'a> ResidualGate<'a> {
+    pub fn load(programs: &'a Programs<'a>) -> Result<Self> {
+        let program = programs.program("ergo_attention_residual_gate", RESIDUAL_GATE_POINTERS)?;
+        Self::validate_manifest(program.spec())?;
+        Ok(Self { program })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec) -> Result<()> {
+        let name = "ergo_attention_residual_gate";
+        check_program_abi(spec, name, RESIDUAL_GATE_POINTERS, b"i")?;
+        ensure!(spec.geometry["width"].as_u64() == Some(HIDDEN as u64), "{name}: width != {HIDDEN}");
+        ensure!(spec.scratch.is_empty(), "{name}: expects zero scratch");
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &ResidualGateBatch) -> Result<()> {
+        ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_residual_gate: invalid rows {}", b.rows);
+        let row_bytes = b.rows.checked_mul(HIDDEN * 4).context("residual row overflow")?;
+        let ops = [
+            OperandCheck::read(b.branch, row_bytes, 16),
+            OperandCheck::read(b.residual, row_bytes, 16),
+            OperandCheck::read(b.b, HIDDEN * 4, 16),
+            OperandCheck::read(b.r, HIDDEN * 4, 16),
+            // Kernel allows in-place `out == residual` ONLY when pointer, device, and extent match.
+            OperandCheck { buf: b.out, bytes: row_bytes, align: 16, access: OperandAccess::WriteOrExactAlias(1) },
+        ];
+        validate_operands("ergo_residual_gate", &ops)
+    }
+
+    /// # Safety
+    /// Buffers must reside on one device; `out` may equal `residual` identically or be disjoint from all inputs.
+    pub unsafe fn launch(&self, b: &ResidualGateBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.branch.ptr, b.residual.ptr, b.b.ptr, b.r.ptr, b.out.ptr];
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: validated operand extents, alignments, device id, and exact-or-disjoint alias rules.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`Exl3Rank::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3RankBatch {
+    pub rows: usize,
+    pub cta_limit: usize,
+    pub x: Buffer,
+    pub up_trellis: Buffer,
+    pub up_suh: Buffer,
+    pub up_svh: Buffer,
+    pub down_trellis: Buffer,
+    pub down_suh: Buffer,
+    pub down_svh: Buffer,
+    pub up_rotated: Buffer,
+    pub down_rotated: Buffer,
+    pub rotation_table: Buffer,
+    pub up_scales: Buffer,
+    pub down_scales: Buffer,
+    pub partial: Buffer,
+    pub up_accum: Buffer,
+    pub activation: Buffer,
+    pub down_accum: Buffer,
+    pub output: Buffer,
+}
+
+/// Bound `ergo_exl3_rank_{width}` program for one exact H128 width slice.
+pub struct Exl3Rank<'a> {
+    program: Program<'a>,
+    width: usize,
+    max_rows: usize,
+}
+
+impl<'a> Exl3Rank<'a> {
+    pub fn program_name(width: usize) -> String {
+        format!("ergo_exl3_rank_{width}")
+    }
+
+    pub fn load(programs: &'a Programs<'a>, width: usize, max_rows: usize) -> Result<Self> {
+        let name = Self::program_name(width);
+        let program = programs.program(&name, EXL3_RANK_POINTERS)?;
+        Self::validate_manifest(program.spec(), width, max_rows)?;
+        Ok(Self { program, width, max_rows })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize) -> Result<()> {
+        let name = Self::program_name(width);
+        let scratch = exl3_rank_scratch_extents(width, max_rows)?;
+        check_program_abi(spec, &name, EXL3_RANK_POINTERS, b"ii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let payload_bytes = (HIDDEN * width * EXL3_BITS) / 8;
+        let unit_bytes = (HIDDEN * EXL3_UNIT * EXL3_BITS) / 8;
+        let g = &spec.geometry;
+        for (key, value) in [
+            ("hidden", HIDDEN as u64),
+            ("intermediate", INTERMEDIATE as u64),
+            ("width", width as u64),
+            ("units", (width / EXL3_UNIT) as u64),
+            ("experts", EXPERTS as u64),
+            ("topk", TOPK as u64),
+            ("max_rows", max_rows as u64),
+            ("multiplier", u64::from(EXL3_MUL1_MULTIPLIER)),
+            ("bits", EXL3_BITS as u64),
+            ("packed_unit_bytes", unit_bytes as u64),
+            ("payload_bytes", payload_bytes as u64),
+        ] {
+            ensure!(g[key].as_u64() == Some(value), "{name}: geometry {key} differs");
+        }
+        for (key, expected) in [
+            ("codebook", "mul1"),
+            ("activation", "relu2"),
+            ("arithmetic_route", "native_legacy_m16"),
+            ("output_dtype", "f32"),
+        ] {
+            ensure!(g[key].as_str() == Some(expected), "{name}: geometry {key} differs");
+        }
+        ensure!(
+            g["projections"] == serde_json::json!(["up", "down"]),
+            "{name}: geometry projections must be [up, down]"
+        );
+        let names = [
+            "up_rotated", "down_rotated", "rotation_table", "up_scales",
+            "down_scales", "partial", "up_accum", "activation", "down_accum",
+        ];
+        ensure!(spec.scratch.len() == names.len(), "{name}: scratch key count mismatch");
+        for (key, expected) in names.into_iter().zip(scratch) {
+            ensure!(spec.scratch.get(key) == Some(&(expected as u64)),
+                "{name}: scratch {key} expected {expected}");
+        }
+        Ok(())
+    }
+
+    pub fn width(&self) -> usize { self.width }
+    pub fn max_rows(&self) -> usize { self.max_rows }
+
+    fn validate_launch(&self, b: &Exl3RankBatch) -> Result<()> {
+        ensure!((1..=self.max_rows).contains(&b.rows) && (1..=i32::MAX as usize).contains(&b.cta_limit),
+            "ergo_exl3_rank: rows={} cta_limit={} invalid", b.rows, b.cta_limit);
+        let payload_bytes = (HIDDEN * self.width * EXL3_BITS) / 8;
+        let scratch = exl3_rank_scratch_extents(self.width, b.rows)?;
+        let ops = [
+            OperandCheck::read(b.x, b.rows * HIDDEN * 2, 16),
+            OperandCheck::read(b.up_trellis, payload_bytes, 16),
+            OperandCheck::read(b.up_suh, HIDDEN * 2, 16),
+            OperandCheck::read(b.up_svh, self.width * 2, 16),
+            OperandCheck::read(b.down_trellis, payload_bytes, 16),
+            OperandCheck::read(b.down_suh, self.width * 2, 16),
+            OperandCheck::read(b.down_svh, HIDDEN * 2, 16),
+            OperandCheck::write(b.up_rotated, scratch[0], 16),
+            OperandCheck::write(b.down_rotated, scratch[1], 16),
+            OperandCheck::write(b.rotation_table, scratch[2], 16),
+            OperandCheck::write(b.up_scales, scratch[3], 16),
+            OperandCheck::write(b.down_scales, scratch[4], 16),
+            OperandCheck::write(b.partial, scratch[5], 16),
+            OperandCheck::write(b.up_accum, scratch[6], 16),
+            OperandCheck::write(b.activation, scratch[7], 16),
+            OperandCheck::write(b.down_accum, scratch[8], 16),
+            OperandCheck::write(b.output, b.rows * HIDDEN * 4, 16),
+        ];
+        validate_operands("ergo_exl3_rank", &ops)
+    }
+
+    /// # Safety
+    /// All weight, scratch, input, and output buffers must live on one device until `stream` completes.
+    pub unsafe fn launch(&self, b: &Exl3RankBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.x.ptr, b.up_trellis.ptr, b.up_suh.ptr, b.up_svh.ptr,
+            b.down_trellis.ptr, b.down_suh.ptr, b.down_svh.ptr,
+            b.up_rotated.ptr, b.down_rotated.ptr, b.rotation_table.ptr,
+            b.up_scales.ptr, b.down_scales.ptr, b.partial.ptr,
+            b.up_accum.ptr, b.activation.ptr, b.down_accum.ptr, b.output.ptr,
+        ];
+        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.cta_limit as i32)];
+        // SAFETY: validated all 17 operand extents, alignments, device id, and pairwise writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`Exl3Route::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3RouteBatch {
+    pub rows: usize,
+    pub region_rows: usize,
+    pub cta_limit: usize,
+    pub source: Buffer,
+    pub slots: Buffer,
+    pub output: Buffer,
+}
+
+/// Bound `ergo_exl3_gather` or `ergo_exl3_scatter` program.
+pub struct Exl3Route<'a> {
+    program: Program<'a>,
+    kind: Exl3RouteKind,
+    max_rows: usize,
+}
+
+impl<'a> Exl3Route<'a> {
+    pub fn load(programs: &'a Programs<'a>, kind: Exl3RouteKind, max_rows: usize) -> Result<Self> {
+        let program = programs.program(kind.program_name(), EXL3_ROUTE_POINTERS)?;
+        Self::validate_manifest(program.spec(), kind, max_rows)?;
+        Ok(Self { program, kind, max_rows })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, kind: Exl3RouteKind, max_rows: usize) -> Result<()> {
+        ensure!((1..=MAX_ROWS).contains(&max_rows), "ergo_exl3 route max_rows {max_rows} invalid");
+        let name = kind.program_name();
+        check_program_abi(spec, name, EXL3_ROUTE_POINTERS, b"iii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let g = &spec.geometry;
+        ensure!(
+            g["hidden"].as_u64() == Some(HIDDEN as u64)
+                && g["topk"].as_u64() == Some(TOPK as u64)
+                && g["max_rows"].as_u64() == Some(max_rows as u64)
+                && g["ingress"].as_bool() == Some(kind == Exl3RouteKind::Gather)
+                && spec.scratch.is_empty(),
+            "{name}: route geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &Exl3RouteBatch) -> Result<()> {
+        ensure!(
+            (1..=self.max_rows).contains(&b.rows)
+                && (1..=self.max_rows).contains(&b.region_rows)
+                && (1..=i32::MAX as usize).contains(&b.cta_limit),
+            "{}: rows={} region_rows={} cta_limit={} invalid",
+            self.kind.program_name(), b.rows, b.region_rows, b.cta_limit
+        );
+        let (src_bytes, out_op) = match self.kind {
+            Exl3RouteKind::Gather => (
+                b.region_rows * HIDDEN * 2,
+                OperandCheck::write(b.output, b.rows * HIDDEN * 2, 16),
+            ),
+            Exl3RouteKind::Scatter => (
+                b.rows * HIDDEN * 4,
+                OperandCheck::inout(b.output, b.region_rows * TOPK * HIDDEN * 4, 16),
+            ),
+        };
+        let ops = [
+            OperandCheck::read(b.source, src_bytes, 16),
+            OperandCheck::read(b.slots, b.rows * 4, 4),
+            out_op,
+        ];
+        validate_operands(self.kind.program_name(), &ops)
+    }
+
+    /// # Safety
+    /// Slot indices must reference unique in-range destinations inside `output` (or valid rows inside `source`).
+    pub unsafe fn launch(&self, b: &Exl3RouteBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.source.ptr, b.slots.ptr, b.output.ptr];
+        let scalars = [
+            Scalar::I32(b.rows as i32),
+            Scalar::I32(b.region_rows as i32),
+            Scalar::I32(b.cta_limit as i32),
+        ];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+/// Batch arguments for [`Exl3Partial::launch`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3PartialBatch {
+    pub region_rows: usize,
+    pub rows: usize,
+    pub local_experts: usize,
+    pub fc2: Buffer,
+    pub svh: Buffer,
+    pub ids: Buffer,
+    pub expert_map: Buffer,
+    pub row_map: Buffer,
+    pub out: Buffer,
+}
+
+/// Bound `ergo_exl3_partial_{bf16,nvfp4,fp8}` program converting F32 rank outputs
+/// (`[rows, topk, 8192]`) into unweighted packed/BF16 partial replies (`[region_rows, topk, record]`).
+pub struct Exl3Partial<'a> {
+    program: Program<'a>,
+    format: PartialFormat,
+    max_rows: usize,
+}
+
+impl<'a> Exl3Partial<'a> {
+    pub fn program_name(format: PartialFormat) -> String {
+        format!("ergo_exl3_partial_{}", format.label())
+    }
+
+    pub fn load(programs: &'a Programs<'a>, format: PartialFormat, max_rows: usize) -> Result<Self> {
+        let name = Self::program_name(format);
+        let program = programs.program(&name, EXL3_PARTIAL_POINTERS)?;
+        Self::validate_manifest(program.spec(), format, max_rows)?;
+        Ok(Self { program, format, max_rows })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, format: PartialFormat, max_rows: usize) -> Result<()> {
+        ensure!((1..=MAX_ROWS).contains(&max_rows), "ergo_exl3_partial max_rows {max_rows} invalid");
+        let name = Self::program_name(format);
+        check_program_abi(spec, &name, EXL3_PARTIAL_POINTERS, b"iiii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity_rows differs");
+        let g = &spec.geometry;
+        ensure!(
+            g["width"].as_u64() == Some(HIDDEN as u64)
+                && g["topk"].as_u64() == Some(TOPK as u64)
+                && g["format"].as_str() == Some(format.label())
+                && g["rotated"].as_bool() == Some(false)
+                && g["row_bytes"].as_u64() == Some(format.row_bytes() as u64)
+                && spec.scratch.is_empty(),
+            "{name}: geometry/scratch mismatch"
+        );
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &Exl3PartialBatch) -> Result<()> {
+        ensure!(
+            (1..=self.max_rows).contains(&b.rows)
+                && b.region_rows <= b.rows
+                && b.local_experts <= EXPERTS
+                && (b.region_rows == 0 || b.local_experts > 0),
+            "ergo_exl3_partial: rows={} region_rows={} local_experts={} invalid",
+            b.rows, b.region_rows, b.local_experts
+        );
+        let ops = [
+            OperandCheck::read(b.fc2, b.rows * TOPK * HIDDEN * 4, 16),
+            OperandCheck::read(b.svh, b.local_experts * HIDDEN * 2, 16),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.expert_map, EXPERTS * 4, 4),
+            OperandCheck::read(b.row_map, b.region_rows * 4, 4),
+            OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16),
+        ];
+        validate_operands("ergo_exl3_partial", &ops)
+    }
+
+    /// # Safety
+    /// All input/map/output buffers must reside on one CUDA device until work on `stream` finishes.
+    pub unsafe fn launch(&self, b: &Exl3PartialBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [
+            b.fc2.ptr, b.svh.ptr, b.ids.ptr,
+            b.expert_map.ptr, b.row_map.ptr, b.out.ptr,
+        ];
+        let scalars = [
+            Scalar::I32(b.region_rows as i32),
+            Scalar::I32(b.rows as i32),
+            Scalar::I32(b.local_experts as i32),
+            Scalar::I32(EXPERTS as i32),
+        ];
+        // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
+fn parse_partial_format(label: &str) -> Result<PartialFormat> {
+    match label {
+        "bf16" => Ok(PartialFormat::Bf16),
+        "nvfp4" => Ok(PartialFormat::Nvfp4),
+        "fp8" => Ok(PartialFormat::Fp8),
+        other => anyhow::bail!("unsupported Ergo partial format {other}"),
+    }
+}
+
+fn parse_mxfp4_input_format(label: &str) -> Result<Mxfp4InputFormat> {
+    match label {
+        "bf16" => Ok(Mxfp4InputFormat::Bf16),
+        "fp8" => Ok(Mxfp4InputFormat::Fp8),
+        other => anyhow::bail!("unsupported Ergo MXFP4 input format {other}"),
+    }
+}
+
+fn parse_kv_layout(label: &str) -> Result<KvLayout> {
+    match label {
+        "bf16" => Ok(KvLayout::Bf16),
+        "fp8" => Ok(KvLayout::Fp8),
+        "i8" => Ok(KvLayout::I8),
+        other => anyhow::bail!("unsupported Ergo KV layout {other}"),
+    }
+}
+
+/// Validate a parsed manifest entry for any `ergo_*` op at attach time.
+pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
+    let op = entry["op"]
+        .as_str()
+        .with_context(|| format!("{}: missing op", spec.name))?;
+    let g = &spec.geometry;
+    let cap = spec.capacity_rows as usize;
+    match op {
+        "ergo_mxfp4_partials" => {
+            let slice = g["slice"]
+                .as_u64()
+                .with_context(|| format!("{}: missing slice", spec.name))? as usize;
+            let input = g["input_format"]
+                .as_str()
+                .with_context(|| format!("{}: missing input_format", spec.name))?;
+            let partial = g["partial_format"]
+                .as_str()
+                .with_context(|| format!("{}: missing partial_format", spec.name))?;
+            Mxfp4Partials::validate_manifest(
+                spec,
+                slice,
+                parse_mxfp4_input_format(input)?,
+                parse_partial_format(partial)?,
+                cap,
+            )
+        }
+        "ergo_tp_combine" => {
+            let fmt = g["format"]
+                .as_str()
+                .with_context(|| format!("{}: missing format", spec.name))?;
+            TpCombine::validate_manifest(spec, parse_partial_format(fmt)?)
+        }
+        "ergo_qkv_post" | "ergo_gqa" | "ergo_swa_commit" => {
+            let heads = g["heads"]
+                .as_u64()
+                .with_context(|| format!("{}: missing heads", spec.name))? as usize;
+            let kv = g["kv_cache"]
+                .as_str()
+                .with_context(|| format!("{}: missing kv_cache", spec.name))?;
+            let kv = parse_kv_layout(kv)?;
+            let kind = match g["kind"]
+                .as_str()
+                .with_context(|| format!("{}: missing kind", spec.name))?
+            {
+                "swa" => AttentionKind::Swa,
+                "full" => AttentionKind::Full,
+                other => anyhow::bail!("{}: unsupported attention kind {other}", spec.name),
+            };
+            match op {
+                "ergo_qkv_post" => QkvPost::validate_manifest(spec, heads, kind, kv),
+                "ergo_gqa" => match kind {
+                    AttentionKind::Full => AttentionFull::validate_manifest(spec, heads, kv),
+                    AttentionKind::Swa => AttentionSwa::validate_manifest(spec, heads, kv),
+                },
+                "ergo_swa_commit" => {
+                    ensure!(
+                        kind == AttentionKind::Swa,
+                        "{}: swa_commit must use swa kind",
+                        spec.name
+                    );
+                    SwaCommit::validate_manifest(spec, heads, kv)
+                }
+                _ => unreachable!(),
+            }
+        }
+        "ergo_norm" => {
+            let kind = match spec.name.as_str() {
+                "ergo_attention_norm_pre" => NormKind::Pre,
+                "ergo_attention_norm_post" => NormKind::Post,
+                other => anyhow::bail!("unexpected ergo_norm export name {other}"),
+            };
+            Norm::validate_manifest(spec, kind)
+        }
+        "ergo_residual_gate" => ResidualGate::validate_manifest(spec),
+        "ergo_exl3_rank" => {
+            let width = g["width"]
+                .as_u64()
+                .with_context(|| format!("{}: missing width", spec.name))? as usize;
+            Exl3Rank::validate_manifest(spec, width, cap)
+        }
+        "ergo_exl3_gather" => Exl3Route::validate_manifest(spec, Exl3RouteKind::Gather, cap),
+        "ergo_exl3_scatter" => Exl3Route::validate_manifest(spec, Exl3RouteKind::Scatter, cap),
+        "ergo_exl3_partial" => {
+            let fmt = g["format"]
+                .as_str()
+                .with_context(|| format!("{}: missing format", spec.name))?;
+            Exl3Partial::validate_manifest(spec, parse_partial_format(fmt)?, cap)
+        }
+        other => anyhow::bail!("{}: unsupported Ergo op {other}", spec.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buf(ptr: usize, bytes: usize) -> Buffer {
+        Buffer { ptr: ptr as *mut c_void, bytes, device_id: 0, flags: 0 }
+    }
+
+    fn kv_geometry_json(heads: usize, kind: AttentionKind, kv: KvLayout) -> serde_json::Value {
+        let (kv_heads, record_bytes) = attention_record_bytes(heads, kv).unwrap();
+        let mut obj = serde_json::json!({
+            "heads": heads,
+            "kv_heads": kv_heads,
+            "head_dim": HEAD_DIM,
+            "kind": kind.label(),
+            "window": kind.window(),
+            "kv_cache": kv.label(),
+            "record_bytes": record_bytes,
+            "rows_per_cta": 1,
+            "page_rows": PAGE_ROWS,
+            "ring_rows": SWA_RING_ROWS,
+        });
+        match kv {
+            KvLayout::Fp8 => { obj["kv_group"] = serde_json::json!(0); }
+            KvLayout::I8 => {
+                obj["kv_group"] = serde_json::json!(64);
+                obj["kv_layout_version"] = serde_json::json!(1);
+                obj["k_format"] = serde_json::json!("i8");
+                obj["v_format"] = serde_json::json!("i8");
+            }
+            _ => {}
+        }
+        obj
+    }
+
+    #[test]
+    fn kv_record_bytes_match_ergo_tp1_and_tp2_contracts() {
+        assert_eq!(attention_record_bytes(64, KvLayout::Bf16).unwrap(), (8, 4096));
+        assert_eq!(attention_record_bytes(32, KvLayout::Bf16).unwrap(), (4, 2048));
+        assert_eq!(attention_record_bytes(64, KvLayout::Fp8).unwrap(), (8, 2112));
+        assert_eq!(attention_record_bytes(32, KvLayout::Fp8).unwrap(), (4, 1056));
+        assert_eq!(attention_record_bytes(64, KvLayout::I8).unwrap(), (8, 2144));
+        assert_eq!(attention_record_bytes(32, KvLayout::I8).unwrap(), (4, 1072));
+        assert!(attention_record_bytes(48, KvLayout::Bf16).is_err());
+        assert!(attention_record_bytes(64, KvLayout::I4).is_err());
+        assert!(attention_record_bytes(64, KvLayout::I8I4).is_err());
+    }
+
+    #[test]
+    fn mxfp4_partials_scratch_and_manifest_validate_meta_head_4_and_unpadded_down_scale() {
+        // Check META_HEAD=4 scratch sizing at TP6 widths 672 and 704 across capacities.
+        for width in [672usize, 704, 1024] {
+            for rows in [1usize, 64, 2048, 4096] {
+                let pairs = rows * TOPK;
+                let tiles = pairs.min(EXPERTS) + (pairs - pairs.min(EXPERTS)) / 16;
+                let align16 = |n: usize| n.div_ceil(16) * 16;
+                let expected = align16((4 + 3 * EXPERTS + tiles) * 4)
+                    + align16(pairs * 4) * 2
+                    + align16(rows * 4096)
+                    + align16(rows * 256)
+                    + align16(pairs * (width / 2))
+                    + align16(pairs * (width / 32));
+                assert_eq!(mxfp4_partials_scratch_bytes(width, rows).unwrap(), expected);
+            }
+        }
+        let width = 672usize;
+        let cap = 2048usize;
+        let scratch = mxfp4_partials_scratch_bytes(width, cap).unwrap();
+        let spec = ProgramSpec {
+            name: format!("ergo_mxfp4_fp8_w{width}_partials_nvfp4"),
+            pointers: MXFP4_PARTIALS_POINTERS.iter().map(|s| s.to_string()).collect(),
+            scalar_kinds: b"ii".to_vec(),
+            scratch: [("scratch".into(), scratch as u64)].into(),
+            capacity_rows: cap as u32,
+            geometry: serde_json::json!({
+                "hidden": HIDDEN,
+                "intermediate": INTERMEDIATE,
+                "slice": width,
+                "experts": EXPERTS,
+                "top_k": TOPK,
+                "max_rows": cap,
+                "weights": "mxfp4",
+                "activations": "a4",
+                "activation": "relu2",
+                "input_format": "fp8",
+                "partial_format": "nvfp4",
+                "row_bytes": 4608,
+            }),
+        };
+        Mxfp4Partials::validate_manifest(&spec, width, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap).unwrap();
+        assert!(Mxfp4Partials::validate_manifest(&spec, 704, Mxfp4InputFormat::Fp8, PartialFormat::Nvfp4, cap).is_err());
+
+        // down_scale has width/32 = 21 columns (odd), so its row stride is 1-byte aligned.
+        let mut cursor = 1usize << 20;
+        let mut next = |bytes: usize, align: usize| {
+            cursor = cursor.div_ceil(align.max(1)) * align.max(1);
+            let b = buf(cursor, bytes);
+            cursor += bytes + 64;
+            b
+        };
+        let x = next(16 * 8448, 16);
+        let ids = next(16 * 8 * 4, 4);
+        let up = next(EXPERTS * width * 4096, 16);
+        let up_scale = next(EXPERTS * width * 256, 16);
+        let down = next(EXPERTS * HIDDEN * (width / 2), 16);
+        let _unalign = next(1, 1); // advances cursor by an odd offset so down_scale is 1-byte aligned
+        let down_scale = next(EXPERTS * HIDDEN * (width / 32), 1);
+        let row_map = next(16 * 4, 4);
+        let out = next(16 * 8 * 4608, 16);
+        let scratch = next(mxfp4_partials_scratch_bytes(width, 16).unwrap(), 16);
+        let batch = Mxfp4PartialsBatch {
+            region_rows: 16,
+            rows: 16,
+            x,
+            ids,
+            up,
+            up_scale,
+            down,
+            down_scale,
+            row_map,
+            out,
+            scratch,
+        };
+        let down_scale_exact = batch.down_scale;
+        let ops = [
+            OperandCheck::read(batch.x, 16 * 8448, 16),
+            OperandCheck::read(batch.ids, 16 * 8 * 4, 4),
+            OperandCheck::read(batch.up, EXPERTS * width * 4096, 16),
+            OperandCheck::read(batch.up_scale, EXPERTS * width * 256, 16),
+            OperandCheck::read(batch.down, EXPERTS * HIDDEN * (width / 2), 16),
+            OperandCheck::read(down_scale_exact, EXPERTS * HIDDEN * (width / 32), 1),
+            OperandCheck::read(batch.row_map, 16 * 4, 4),
+            OperandCheck::write(batch.out, 16 * 8 * 4608, 16),
+            OperandCheck::write(batch.scratch, mxfp4_partials_scratch_bytes(width, 16).unwrap(), 16),
+        ];
+        validate_operands("ergo_mxfp4_test", &ops).unwrap();
+        // Missing even 1 byte on unpadded down_scale fails cleanly.
+        let mut short_ops = ops;
+        short_ops[5].buf.bytes -= 1;
+        assert!(validate_operands("ergo_mxfp4_test", &short_ops).is_err());
+    }
+
+    #[test]
+    fn residual_gate_allows_exact_residual_alias_and_refuses_partial_or_branch_alias() {
+        let spec = ProgramSpec {
+            name: "ergo_attention_residual_gate".into(),
+            pointers: RESIDUAL_GATE_POINTERS.iter().map(|s| s.to_string()).collect(),
+            scalar_kinds: b"i".to_vec(),
+            scratch: Default::default(),
+            capacity_rows: 0,
+            geometry: serde_json::json!({ "width": HIDDEN }),
+        };
+        ResidualGate::validate_manifest(&spec).unwrap();
+        let rows = 8usize;
+        let row_bytes = rows * HIDDEN * 4;
+        let branch = buf(0x10_0000, row_bytes);
+        let residual = buf(0x20_0000, row_bytes);
+        let b = buf(0x30_0000, HIDDEN * 4);
+        let r = buf(0x31_0000, HIDDEN * 4);
+        let out_disjoint = buf(0x40_0000, row_bytes);
+
+        let build = |out: Buffer| [
+            OperandCheck::read(branch, row_bytes, 16),
+            OperandCheck::read(residual, row_bytes, 16),
+            OperandCheck::read(b, HIDDEN * 4, 16),
+            OperandCheck::read(r, HIDDEN * 4, 16),
+            OperandCheck { buf: out, bytes: row_bytes, align: 16, access: OperandAccess::WriteOrExactAlias(1) },
+        ];
+        // Disjoint out succeeds.
+        validate_operands("ergo_residual_gate", &build(out_disjoint)).unwrap();
+        // Exact residual alias succeeds.
+        validate_operands("ergo_residual_gate", &build(residual)).unwrap();
+        // Partial overlap with residual fails.
+        validate_operands("ergo_residual_gate", &build(buf(residual.ptr as usize + 16, row_bytes))).unwrap_err();
+        // Identical pointer with mismatched extent fails.
+        validate_operands("ergo_residual_gate", &build(buf(residual.ptr as usize, row_bytes + 64))).unwrap_err();
+        // Aliasing branch/b/r fails.
+        validate_operands("ergo_residual_gate", &build(branch)).unwrap_err();
+    }
+
+    #[test]
+    fn attention_manifests_and_exl3_rank_validate_all_contracts() {
+        for heads in [32usize, 64] {
+            for kv in [KvLayout::Bf16, KvLayout::Fp8, KvLayout::I8] {
+                for kind in [AttentionKind::Swa, AttentionKind::Full] {
+                    let qkv_spec = ProgramSpec {
+                        name: QkvPost::program_name(heads, kind, kv),
+                        pointers: QKV_POST_POINTERS.iter().map(|s| s.to_string()).collect(),
+                        scalar_kinds: b"i".to_vec(),
+                        scratch: Default::default(),
+                        capacity_rows: 0,
+                        geometry: kv_geometry_json(heads, kind, kv),
+                    };
+                    QkvPost::validate_manifest(&qkv_spec, heads, kind, kv).unwrap();
+                }
+                let full_spec = ProgramSpec {
+                    name: AttentionFull::program_name(heads, kv),
+                    pointers: ATTENTION_FULL_POINTERS.iter().map(|s| s.to_string()).collect(),
+                    scalar_kinds: b"ii".to_vec(),
+                    scratch: Default::default(),
+                    capacity_rows: 0,
+                    geometry: kv_geometry_json(heads, AttentionKind::Full, kv),
+                };
+                AttentionFull::validate_manifest(&full_spec, heads, kv).unwrap();
+                let swa_spec = ProgramSpec {
+                    name: AttentionSwa::program_name(heads, kv),
+                    pointers: ATTENTION_SWA_POINTERS.iter().map(|s| s.to_string()).collect(),
+                    scalar_kinds: b"i".to_vec(),
+                    scratch: Default::default(),
+                    capacity_rows: 0,
+                    geometry: kv_geometry_json(heads, AttentionKind::Swa, kv),
+                };
+                AttentionSwa::validate_manifest(&swa_spec, heads, kv).unwrap();
+                let commit_spec = ProgramSpec {
+                    name: SwaCommit::program_name(heads, kv),
+                    pointers: SWA_COMMIT_POINTERS.iter().map(|s| s.to_string()).collect(),
+                    scalar_kinds: b"i".to_vec(),
+                    scratch: Default::default(),
+                    capacity_rows: 0,
+                    geometry: kv_geometry_json(heads, AttentionKind::Swa, kv),
+                };
+                SwaCommit::validate_manifest(&commit_spec, heads, kv).unwrap();
+            }
+        }
+
+        for fmt in PartialFormat::ALL {
+            let tp_spec = ProgramSpec {
+                name: format!("ergo_tp_combine_{}", fmt.label()),
+                pointers: TP_COMBINE_POINTERS.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: b"iii".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: 0,
+                geometry: serde_json::json!({
+                    "width": HIDDEN,
+                    "topk": TOPK,
+                    "format": fmt.label(),
+                    "eps": NORM_EPS,
+                }),
+            };
+            TpCombine::validate_manifest(&tp_spec, fmt).unwrap();
+
+            let exl3_partial_spec = ProgramSpec {
+                name: Exl3Partial::program_name(fmt),
+                pointers: EXL3_PARTIAL_POINTERS.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: b"iiii".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: EXL3_DEFAULT_MAX_ROWS as u32,
+                geometry: serde_json::json!({
+                    "width": HIDDEN,
+                    "topk": TOPK,
+                    "format": fmt.label(),
+                    "rotated": false,
+                    "row_bytes": fmt.row_bytes(),
+                }),
+            };
+            Exl3Partial::validate_manifest(&exl3_partial_spec, fmt, EXL3_DEFAULT_MAX_ROWS).unwrap();
+        }
+
+        for norm in [NormKind::Pre, NormKind::Post] {
+            let norm_spec = ProgramSpec {
+                name: Norm::program_name(norm),
+                pointers: NORM_POINTERS.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: b"i".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: 0,
+                geometry: serde_json::json!({ "width": HIDDEN, "epsilon": NORM_EPS }),
+            };
+            Norm::validate_manifest(&norm_spec, norm).unwrap();
+        }
+
+        for &width in &EXL3_WIDTHS {
+            let cap = EXL3_DEFAULT_MAX_ROWS;
+            let extents = exl3_rank_scratch_extents(width, cap).unwrap();
+            let scratch_keys = [
+                "up_rotated", "down_rotated", "rotation_table", "up_scales",
+                "down_scales", "partial", "up_accum", "activation", "down_accum",
+            ];
+            let rank_spec = ProgramSpec {
+                name: Exl3Rank::program_name(width),
+                pointers: EXL3_RANK_POINTERS.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: b"ii".to_vec(),
+                scratch: scratch_keys.into_iter().zip(extents).map(|(k, v)| (k.into(), v as u64)).collect(),
+                capacity_rows: cap as u32,
+                geometry: serde_json::json!({
+                    "hidden": HIDDEN,
+                    "intermediate": INTERMEDIATE,
+                    "width": width,
+                    "units": width / EXL3_UNIT,
+                    "experts": EXPERTS,
+                    "topk": TOPK,
+                    "max_rows": cap,
+                    "codebook": "mul1",
+                    "multiplier": EXL3_MUL1_MULTIPLIER,
+                    "bits": EXL3_BITS,
+                    "activation": "relu2",
+                    "projections": ["up", "down"],
+                    "packed_unit_bytes": (HIDDEN * EXL3_UNIT * EXL3_BITS) / 8,
+                    "payload_bytes": (HIDDEN * width * EXL3_BITS) / 8,
+                    "arithmetic_route": "native_legacy_m16",
+                    "output_dtype": "f32",
+                }),
+            };
+            Exl3Rank::validate_manifest(&rank_spec, width, cap).unwrap();
+        }
+
+        for kind in [Exl3RouteKind::Gather, Exl3RouteKind::Scatter] {
+            let route_spec = ProgramSpec {
+                name: kind.program_name().into(),
+                pointers: EXL3_ROUTE_POINTERS.iter().map(|s| s.to_string()).collect(),
+                scalar_kinds: b"iii".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: EXL3_DEFAULT_MAX_ROWS as u32,
+                geometry: serde_json::json!({
+                    "hidden": HIDDEN,
+                    "topk": TOPK,
+                    "max_rows": EXL3_DEFAULT_MAX_ROWS,
+                    "ingress": kind == Exl3RouteKind::Gather,
+                }),
+            };
+            Exl3Route::validate_manifest(&route_spec, kind, EXL3_DEFAULT_MAX_ROWS).unwrap();
+        }
+    }
+
+    #[test]
+    fn operand_validator_rejects_cross_device_flags_null_and_misalignment() {
+        let a = buf(0x10_0000, 4096);
+        let b = buf(0x20_0000, 4096);
+        assert!(validate_operands("ok", &[OperandCheck::read(a, 4096, 16), OperandCheck::write(b, 4096, 16)]).is_ok());
+
+        // Cross-device rejected
+        let mut wrong_dev = b;
+        wrong_dev.device_id = 1;
+        assert!(validate_operands("dev", &[OperandCheck::read(a, 4096, 16), OperandCheck::write(wrong_dev, 4096, 16)]).is_err());
+
+        // Negative device (host) rejected
+        let mut host = a;
+        host.device_id = -1;
+        assert!(validate_operands("host", &[OperandCheck::read(host, 4096, 16)]).is_err());
+
+        // Nonzero buffer flags rejected
+        let mut flagged = a;
+        flagged.flags = 1;
+        assert!(validate_operands("flags", &[OperandCheck::read(flagged, 4096, 16)]).is_err());
+
+        // Null rejected
+        assert!(validate_operands("null", &[OperandCheck::read(buf(0, 4096), 4096, 16)]).is_err());
+
+        // Misalignment rejected (16 vs 8 vs 4)
+        assert!(validate_operands("align16", &[OperandCheck::read(buf(0x10_0008, 4096), 4096, 16)]).is_err());
+        assert!(validate_operands("align8", &[OperandCheck::read(buf(0x10_0004, 4096), 4096, 8)]).is_err());
+        assert!(validate_operands("align4", &[OperandCheck::read(buf(0x10_0002, 4096), 4096, 4)]).is_err());
+
+        // Address overflow rejected
+        assert!(validate_operands("ovf", &[OperandCheck::read(buf(usize::MAX - 15, 64), 64, 16)]).is_err());
+    }
+
+    fn spec_from_entry(entry: &serde_json::Value) -> ProgramSpec {
+        let pointers = entry["pointers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        let scalar_kinds = entry["scalars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| match s["type"].as_str().unwrap() {
+                "int32" => b'i',
+                "int64" => b'l',
+                "float32" => b'f',
+                other => panic!("unexpected scalar type {other}"),
+            })
+            .collect();
+        let scratch = entry["scratch_bytes_at_capacity"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().unwrap()))
+            .collect();
+        ProgramSpec {
+            name: entry["name"].as_str().unwrap().to_string(),
+            pointers,
+            scalar_kinds,
+            scratch,
+            capacity_rows: entry["capacity_rows"].as_u64().unwrap_or(0) as u32,
+            geometry: entry["geometry"].clone(),
+        }
+    }
+
+    #[test]
+    fn validate_entry_dispatches_all_ergo_ops_and_rejects_drift() {
+        let entry = serde_json::json!({
+            "name": "ergo_tp_combine_nvfp4",
+            "op": "ergo_tp_combine",
+            "pointers": TP_COMBINE_POINTERS.iter().map(|n| serde_json::json!({"name": n})).collect::<Vec<_>>(),
+            "scalars": [
+                {"name": "ranks", "type": "int32"},
+                {"name": "region_rows", "type": "int32"},
+                {"name": "rows", "type": "int32"},
+            ],
+            "scratch_bytes_at_capacity": {},
+            "capacity_rows": 4096,
+            "geometry": { "width": HIDDEN, "topk": TOPK, "format": "nvfp4", "eps": NORM_EPS },
+        });
+        let spec = spec_from_entry(&entry);
+        validate_entry(&spec, &entry).unwrap();
+
+        let mut bad_op = entry.clone();
+        bad_op["op"] = serde_json::json!("unknown_op");
+        assert!(validate_entry(&spec, &bad_op).is_err());
+
+        let mut bad_norm = serde_json::json!({
+            "name": "ergo_attention_norm_unknown",
+            "op": "ergo_norm",
+            "pointers": NORM_POINTERS.iter().map(|n| serde_json::json!({"name": n})).collect::<Vec<_>>(),
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "capacity_rows": 4096,
+            "geometry": { "width": HIDDEN, "epsilon": NORM_EPS },
+        });
+        let bad_norm_spec = spec_from_entry(&bad_norm);
+        assert!(validate_entry(&bad_norm_spec, &bad_norm).is_err());
+        bad_norm["name"] = serde_json::json!("ergo_attention_norm_pre");
+        validate_entry(&spec_from_entry(&bad_norm), &bad_norm).unwrap();
+
+        let Some(dir) = std::env::var_os("CUTEAFD_ERGO_DECLARATIONS_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("declarations-") && n.ends_with(".json"))
+            })
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "expected declarations-*.json files in {}", dir.display());
+        let mut checked = 0usize;
+        for file in files {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            for entry in manifest["programs"].as_array().unwrap() {
+                let name = entry["name"].as_str().unwrap();
+                if name.starts_with("ergo_") {
+                    let spec = spec_from_entry(entry);
+                    validate_entry(&spec, entry)
+                        .unwrap_or_else(|e| panic!("{} ({}): {e:#}", file.display(), name));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+}

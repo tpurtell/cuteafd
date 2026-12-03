@@ -448,6 +448,8 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
+            } else if name.starts_with("ergo_") {
+                crate::ergo::validate_entry(spec, entry)?;
             }
         }
         self.attached = true;

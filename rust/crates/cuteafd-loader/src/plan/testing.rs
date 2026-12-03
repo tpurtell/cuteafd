@@ -134,6 +134,10 @@ impl BudgetedPlanInput {
         Ok(Self { input: super::PlanInput::open(snapshot)?, host })
     }
 
+    pub fn open_view(view: &super::checkpoint::CheckpointView) -> anyhow::Result<Self> {
+        Ok(Self { input: super::PlanInput::open_view(view)?, host: SimulatedHost::raptor() })
+    }
+
     pub fn from_checkpoint(checkpoint: super::Checkpoint) -> Self {
         Self { input: super::PlanInput::from_checkpoint(checkpoint), host: SimulatedHost::raptor() }
     }
@@ -362,6 +366,16 @@ pub fn exl3(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
         t(format!("{name}.suh"), "F16", &[k]),
         t(format!("{name}.svh"), "F16", &[n]),
         t(format!("{name}.mcg"), "I32", &[]),
+    ]
+}
+
+/// A complete EXL3 MUL1 projection `[n, k]` at `bits`.
+pub fn exl3_mul1(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
+    vec![
+        t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]),
+        t(format!("{name}.suh"), "F16", &[k]),
+        t(format!("{name}.svh"), "F16", &[n]),
+        t(format!("{name}.mul1"), "I32", &[]),
     ]
 }
 
@@ -1067,6 +1081,7 @@ pub fn exl3_compact(bits: usize) -> Value {
 /// `quantize_config.json`: the compact fields plus the storage map of every
 /// projection (name, bits, input K, output N).
 pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usize)]) -> Value {
+    let marker = compact["codebook"].as_str().unwrap_or("mcg");
     let mut manifest = compact.clone();
     let storage: serde_json::Map<String, Value> = projections
         .iter()
@@ -1075,7 +1090,7 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
                 format!("{name}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16, 16 * bits]},
                 format!("{name}.suh"): {"torch_dtype": "float16", "shape": [k]},
                 format!("{name}.svh"): {"torch_dtype": "float16", "shape": [n]},
-                format!("{name}.mcg"): {"torch_dtype": "int32", "shape": []}}}))
+                format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}}))
         })
         .collect();
     manifest["tensor_storage"] = Value::Object(storage);
@@ -2049,9 +2064,9 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
     use std::collections::BTreeMap;
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
     fs::create_dir_all(dir).unwrap();
-    let core_stems = shapes.keys().map(|n| n.strip_suffix(".weight").unwrap()).collect::<Vec<_>>();
+    let core_stems = shapes.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<Vec<_>>();
     let shared = tensors.iter().filter(|(name, ..)| !core_stems.iter().any(|stem|
-        name.strip_prefix(stem).is_some_and(|tail| tail.starts_with('.')))).cloned().collect::<Vec<_>>();
+        name.strip_prefix(stem).is_some_and(|tail| tail.is_empty() || tail.starts_with('.')))).cloned().collect::<Vec<_>>();
     let shard = "shared-and-core.safetensors";
     let mut h = Sha256::new();
     let shared_map: BTreeMap<_, _> = shared.iter().map(|(name, ..)| (name.clone(), shard)).collect();
@@ -2059,6 +2074,9 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
     let shared_digest = format!("{:x}", h.finalize());
     let all: BTreeMap<String, Tensor> = shared.iter().cloned().map(|t| (t.0.clone(), t)).collect();
     let mut variants = Vec::new();
+    let mul1 = config.get("quantization_config")
+        .and_then(|q| q.get("codebook"))
+        .and_then(Value::as_str) == Some("mul1");
     for (view, bits, suffix) in [("original", 16, ""), ("k6-compact", 6, ".k6"), ("k8-compact", 8, ".k8")] {
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
@@ -2066,10 +2084,11 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         let mut active = shared.clone();
         let mut core = Vec::new();
         for (name, shape) in &shapes {
-            let stem = name.strip_suffix(".weight").unwrap();
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            let target_bits = if mtp.contains_key(name) { 4 } else { bits };
             let generated = if bits == 16 { vec![t(name, "BF16", shape)] }
-                else { exl3(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1],
-                    if mtp.contains_key(name) { 4 } else { bits }) };
+                else if mul1 { exl3_mul1(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1], target_bits) }
+                else { exl3(&format!("{stem}{suffix}"), shape[0].next_multiple_of(128), shape[1], target_bits) };
             for mut tensor in generated {
                 // Views select the canonical module names but use private shards
                 // for alternate payloads that share tensor names.
@@ -2081,7 +2100,7 @@ pub fn write_mc_snapshot_with_mtp(dir: &Path, config: &Value, tensors: &[Tensor]
         let core_shard = format!("core{suffix}.safetensors");
         let core_set = core.iter().collect::<std::collections::BTreeSet<_>>();
         let compact_mtp = |name: &str| bits != 16 && mtp.keys().any(|weight|
-            name.starts_with(&format!("{}.", weight.strip_suffix(".weight").unwrap())));
+            name.starts_with(&format!("{}.", weight.strip_suffix(".weight").unwrap_or(weight))));
         write_safetensors(&dir.join(&core_shard), &active.iter().filter(|t|
             core_set.contains(&t.0) && !compact_mtp(&t.0)).cloned().collect::<Vec<_>>());
         if bits != 16 && !mtp.is_empty() {
@@ -2132,6 +2151,345 @@ pub fn write_muse_spark_complete_headers(dir: &Path) {
 pub fn write_kimi_complete_headers(dir: &Path) { write_kimi_snapshot(dir, true); }
 
 pub fn write_step5_complete_headers(dir: &Path) { write_step5_exl3_snapshot(dir); }
+
+/// Official `Amazon-FMR/Ergo` (MXFP4) configuration.
+pub fn ergo_config() -> Value {
+    json!({
+        "architectures": ["ErgoForCausalLM"],
+        "bos_token_id": 2,
+        "eos_token_id": 1,
+        "first_dense_intermediate_size": 32768,
+        "global_attention_every_n_layers": 4,
+        "global_attention_scale": null,
+        "head_dim": 128,
+        "hidden_size": 8192,
+        "intermediate_size": 4096,
+        "local_attention_window": 512,
+        "max_position_embeddings": 1048576,
+        "model_flavor": "55b",
+        "model_type": "ergo",
+        "moe_expert_output_rms_norm": true,
+        "moe_intermediate_size": 4096,
+        "moe_latent_size": 0,
+        "moe_load_balance_strategy": "deepseek",
+        "moe_routed_scaling_factor": 2.8284271247461903,
+        "moe_routing_method": "sigmoid_topk",
+        "num_attention_heads": 64,
+        "num_dense_blocks": 1,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 64,
+        "num_key_value_heads": 8,
+        "pad_token_id": 0,
+        "quantization_config": {"quant_method": "mxfp4"},
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000.0,
+        "shared_intermediate_size": 8192,
+        "source_tp_size": 1,
+        "tie_word_embeddings": false,
+        "torch_dtype": "bfloat16",
+        "vocab_size": 262144
+    })
+}
+
+/// Shared non-routed Ergo tensors (F32 embeddings/norms/gates, BF16 attention/L0/shared/head).
+pub fn ergo_common_and_core_tensors() -> Vec<Tensor> {
+    let (h, v, d, q, kv, e, i0, is) = (8192, 262144, 128, 8192, 1024, 256, 32768, 8192);
+    let mut out = vec![
+        t("tok_embeddings.weight", "F32", &[v, h]),
+        t("norm.weight", "F32", &[h]),
+        t("output.weight", "BF16", &[v, h]),
+    ];
+    for layer in 0..64 {
+        let b = format!("layers.{layer}");
+        for norm in ["attention_norm", "ffn_norm", "post_attention_norm", "post_ffn_norm"] {
+            out.push(t(format!("{b}.{norm}.weight"), "F32", &[h]));
+        }
+        for gate in ["post_attention_residual", "post_ffn_residual"] {
+            out.push(t(format!("{b}.{gate}.scale"), "F32", &[h]));
+        }
+        out.push(t(format!("{b}.attention.q_norm.weight"), "F32", &[d]));
+        out.push(t(format!("{b}.attention.k_norm.weight"), "F32", &[d]));
+        out.push(t(format!("{b}.attention.wqkv.weight"), "BF16", &[q + 2 * kv, h]));
+        out.push(t(format!("{b}.attention.wo.weight"), "BF16", &[h, q]));
+        if layer == 0 {
+            out.push(t(format!("{b}.feed_forward.up.weight"), "BF16", &[i0, h]));
+            out.push(t(format!("{b}.feed_forward.down.weight"), "BF16", &[h, i0]));
+        } else {
+            out.push(t(format!("{b}.feed_forward.gate_kernel"), "BF16", &[h, e]));
+            out.push(t(format!("{b}.feed_forward.router_bias"), "F32", &[e]));
+            out.push(t(format!("{b}.feed_forward.shared_up_proj"), "BF16", &[is, h]));
+            out.push(t(format!("{b}.feed_forward.shared_down_proj"), "BF16", &[h, is]));
+            out.push(t(format!("{b}.feed_forward.shared_expert_output_norm.scale"), "F32", &[h]));
+            out.push(t(format!("{b}.feed_forward.expert_output_norm.scale"), "F32", &[e, h]));
+        }
+    }
+    out
+}
+
+/// Complete official `Amazon-FMR/Ergo` header snapshot (stacked 3D MXFP4 on layers 1..63).
+pub fn write_ergo_mxfp4_snapshot(dir: &Path) {
+    header_templates::snapshot(dir, "ergo-mxfp4-headers-v1", write_ergo_mxfp4_snapshot_uncached);
+}
+
+fn write_ergo_mxfp4_snapshot_uncached(dir: &Path) {
+    let mut all = ergo_common_and_core_tensors();
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        all.push(t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+        all.push(t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+        all.push(t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+        all.push(t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+    }
+    write_snapshot(dir, &ergo_config(), &all, Some(1));
+}
+
+/// Complete EXL3-K4-MC multi-view Ergo header snapshot (`original`, `k6-compact`, `k8-compact`, `fp8-compact`).
+pub fn write_ergo_mc_snapshot(dir: &Path) {
+    header_templates::snapshot(dir, "ergo-exl3-mc-headers-v1", write_ergo_mc_snapshot_uncached);
+}
+
+fn write_ergo_mc_snapshot_uncached(dir: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    fs::create_dir_all(dir).unwrap();
+    let cfg = crate::families::ergo::ErgoConfig::from_hf(&ergo_config()).unwrap();
+    let core_shapes = crate::families::ergo::core::expected(&cfg);
+    let core_stems: BTreeMap<String, Vec<usize>> = core_shapes.clone();
+    let mut non_core = ergo_common_and_core_tensors()
+        .into_iter()
+        .filter(|(name, ..)| {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            !core_stems.keys().any(|k| k.strip_suffix(".weight").unwrap_or(k) == stem)
+        })
+        .collect::<Vec<_>>();
+    let mut expert_shards: BTreeMap<usize, Vec<Tensor>> = BTreeMap::new();
+    let mut expert_projections = Vec::new();
+    for layer in 1..64 {
+        let mut layer_tensors = Vec::new();
+        for expert in 0..256 {
+            for (proj, n, k) in [("up_proj", 4096, 8192), ("down_proj", 8192, 4096)] {
+                let name = format!("layers.{layer}.feed_forward.experts.{expert}.{proj}");
+                layer_tensors.extend(exl3_mul1(&name, n, k, 4));
+                expert_projections.push((name, 4, k, n));
+            }
+        }
+        expert_shards.insert(layer, layer_tensors);
+    }
+    non_core.sort_by(|a, b| a.0.cmp(&b.0));
+    let shared_shard = "shared.safetensors";
+    write_safetensors(&dir.join(shared_shard), &non_core);
+    let mut shared_map: BTreeMap<String, String> = non_core
+        .iter()
+        .map(|(name, ..)| (name.clone(), shared_shard.into()))
+        .collect();
+    for (layer, tensors) in &expert_shards {
+        let file = format!("experts-{layer:05}.safetensors");
+        write_safetensors(&dir.join(&file), tensors);
+        for (name, ..) in tensors {
+            shared_map.insert(name.clone(), file.clone());
+        }
+    }
+    let mut h = Sha256::new();
+    for (name, shard) in &shared_map {
+        h.update(format!("{name}\0{shard}\n"));
+    }
+    let shared_digest = format!("{:x}", h.finalize());
+
+    let mut base_compact = exl3_compact(4);
+    base_compact["codebook"] = json!("mul1");
+    let mut base_config = ergo_config();
+    base_config["quantization_config"] = base_compact.clone();
+
+    let mut variants = Vec::new();
+    for (view, bits, suffix) in [
+        ("original", 16, ""),
+        ("k6-compact", 6, ".k6"),
+        ("k8-compact", 8, ".k8"),
+    ] {
+        let index_name = format!("model{suffix}.safetensors.index.json");
+        let config_name = format!("config{suffix}.json");
+        let quant_name = format!("quantize_config{suffix}.json");
+        let mut core_tensors = Vec::new();
+        let mut core_projections = expert_projections.clone();
+        for (name, shape) in &core_shapes {
+            let stem = name.strip_suffix(".weight").unwrap_or(name);
+            if bits == 16 {
+                core_tensors.push(t(name, "BF16", shape));
+            } else {
+                core_tensors.extend(exl3_mul1(stem, shape[0], shape[1], bits));
+                core_projections.push((stem.to_owned(), bits, shape[1], shape[0]));
+            }
+        }
+        let core_shard = format!("core{suffix}.safetensors");
+        write_safetensors(&dir.join(&core_shard), &core_tensors);
+        let mut weights = shared_map.clone();
+        for (name, ..) in &core_tensors {
+            weights.insert(name.clone(), core_shard.clone());
+        }
+        let mut cfg_val = base_config.clone();
+        let mut qcfg = base_compact.clone();
+        qcfg["per_module_metadata"] = json!(format!("{quant_name}:tensor_storage"));
+        if bits != 16 {
+            qcfg["core_bits"] = json!(bits as f64);
+            qcfg["head_bits"] = json!(bits as f64);
+            qcfg["lm_head"] = json!(true);
+        } else {
+            qcfg["lm_head"] = json!(false);
+        }
+        cfg_val["quantization_config"] = qcfg.clone();
+        cfg_val["transformers_weights"] = json!(index_name);
+        let quant = exl3_manifest(&qcfg, &core_projections);
+        let mut hashes = BTreeMap::new();
+        for (name, value) in [
+            (&config_name, cfg_val),
+            (&quant_name, quant),
+            (&index_name, json!({"weight_map": weights})),
+        ] {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            hashes.insert(name.clone(), format!("{:x}", Sha256::digest(&bytes)));
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut core_names: Vec<String> = core_tensors.into_iter().map(|t| t.0).collect();
+        core_names.sort();
+        let mut vh = Sha256::new();
+        vh.update(format!("cuteafd-mc-view-v1\0{view}\0{shared_digest}\0"));
+        for (name, digest) in &hashes {
+            vh.update(format!("{name}\0{digest}\n"));
+        }
+        variants.push(json!({
+            "name": view,
+            "index": index_name,
+            "config": config_name,
+            "quantize": quant_name,
+            "core_bits": bits,
+            "core_tensors": core_names,
+            "metadata_sha256": hashes,
+            "fingerprint": format!("{:x}", vh.finalize()),
+        }));
+    }
+    fs::write(
+        dir.join("cuteafd-mc.json"),
+        json!({
+            "schema": "cuteafd-mc-v1",
+            "source": {"repo": "test/ergo-mc", "revision": "0123456789012345678901234567890123456789"},
+            "original_core_dtype": "BF16",
+            "shared_inventory_sha256": shared_digest,
+            "variants": variants,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Installed coordinator packages (`fp8-ergo`, `exl3-ergo-k45-mul1`) and native
+/// BF16/FP8 core projections in `share/PROGRAMS.json` for Ergo placement tests.
+pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
+    use cuteafd_ffi::draft_projection::ProjectionOutput;
+    let share = dir.join("share");
+    let fp8_pkg = share.join("fp8/fp8-ergo");
+    for tp in ["tp1", "tp2"] {
+        fs::create_dir_all(fp8_pkg.join(tp)).unwrap();
+    }
+    let capacities = |scale: u64| {
+        [1u64, 16, 80, 256, 1024, 4096].map(|capacity| {
+            json!({"capacity": capacity, "scratch_bytes": capacity * scale})
+        })
+    };
+    fs::write(
+        fp8_pkg.join("manifest.json"),
+        serde_json::to_vec(&json!({"layouts": {
+            "tp1": {
+                "abi_version": 6, "projection": "bf16", "activation": "relu2",
+                "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
+                "weights": "mxfp4", "capacities": capacities(65536)
+            },
+            "tp2": {
+                "abi_version": 6, "projection": "bf16", "activation": "relu2",
+                "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
+                "weights": "mxfp4", "capacities": capacities(32768)
+            }
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (layout, intermediate) in [("rtx-tp1", 4096), ("rtx-tp2", 2048)] {
+        for capacity in crate::placement::inventory::exl3_capacities(4096) {
+            let path = share.join("exl3/exl3-ergo-k45-mul1").join(format!("{layout}/m{capacity}"));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("v41_exl3.json"),
+                serde_json::to_vec(&json!({
+                    "capacity": capacity, "hidden": 8192, "experts": 256,
+                    "intermediate": intermediate, "top_k": 8,
+                    "bits": [4, 5], "codebook": "mul1", "output_dtype": "fp32",
+                    "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
+                    "buffers": {"scratch": {"allocation": "scratch", "dtype": "f32",
+                        "bytes": capacity * 8192 * 8, "zero_on_create": false}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    let mut programs = Vec::new();
+    for (n, k) in [
+        (10240, 8192),
+        (8192, 8192),
+        (32768, 8192),
+        (8192, 32768),
+        (5120, 8192),
+        (8192, 4096),
+        (16384, 8192),
+        (8192, 16384),
+        (4096, 8192),
+        (262144, 8192),
+    ] {
+        for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
+            programs.push(json!({
+                "name": output.program_name(k, n),
+                "capacity_rows": 4096,
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": output.torch_dtype(),
+                    "reduction": "ordered_k16", "tiles_by_rows": [[1, 16, 32, 2]]
+                }
+            }));
+            for stage in [64usize, 4096] {
+                let suffix = if output == ProjectionOutput::F32 { "_f32" } else { "" };
+                programs.push(json!({
+                    "name": format!("native_attention_n{n}_k{k}_m{stage}{suffix}"),
+                    "capacity_rows": stage,
+                    "pointers": [{"name":"x"},{"name":"weight"},{"name":"scales"},{"name":"out"},{"name":"scratch"}],
+                    "scalars": [{"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": 4096},
+                    "geometry": {
+                        "input_features": k, "output_features": n,
+                        "output_dtype": output.torch_dtype(),
+                        "max_rows": stage, "decode_rows": 64,
+                        "scale_block": 128, "storage": "row_major_e4m3",
+                        "reduction": "canonical_fp8_gemv64_w8a16"
+                    }
+                }));
+            }
+        }
+    }
+    let manifest = share.join("PROGRAMS.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "programs": programs,
+            "capacities": {"max_context": 1048576}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    manifest
+}
 
 
 #[cfg(test)]

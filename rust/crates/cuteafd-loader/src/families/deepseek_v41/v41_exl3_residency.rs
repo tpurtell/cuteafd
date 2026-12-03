@@ -153,17 +153,49 @@ impl V41Exl3Residency {
     }
 }
 
+/// Checkpoint descriptor for per-expert output RMSNorm applied before routing weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpertOutputNormDescriptor {
+    /// Pattern locating each routed layer's scale/weight tensor (with `{layer}`).
+    pub tensor_pattern: String,
+    /// True for centered `1 + weight` parameterizations; false when stored values scale directly.
+    pub add_one: bool,
+    /// RMS normalization epsilon specified by the checkpoint family.
+    pub eps: f64,
+}
+
 impl OfficialV41Catalog {
-    /// Whether the routed experts carry a per-expert output norm (Muse Spark's
-    /// `mlp.experts.post_expert_norm`), applied to each expert's complete output
-    /// before its routing weight. Every holder of an expert (Spark slices, RTX
-    /// TP2 halves, a whole RTX layer) replies per-expert partials and the
-    /// coordinator's partial combine sums, norms and weights them.
+    /// Per-expert output RMSNorm descriptor when the checkpoint carries one
+    /// (Ergo's `expert_output_norm.scale` with direct scaling and `eps=1e-12`, or
+    /// Muse Spark's centered `post_expert_norm.weight` with `1 + weight` and `eps=1e-8`).
+    pub fn per_expert_output_norm_descriptor(&self) -> Option<ExpertOutputNormDescriptor> {
+        let first_layer = self.routed_experts().first_layer;
+        let ergo_name = format!("layers.{first_layer}.feed_forward.expert_output_norm.scale");
+        if self.tensor(&ergo_name).is_ok() {
+            return Some(ExpertOutputNormDescriptor {
+                tensor_pattern: "layers.{layer}.feed_forward.expert_output_norm.scale".into(),
+                add_one: false,
+                eps: 1e-12,
+            });
+        }
+        let name = self.post_expert_norm_name(first_layer)?;
+        self.tensor(&name).ok()?;
+        let down = self.exl3()?.naming.projection(false, first_layer, 0, V41Exl3ProjectionKind::Down);
+        let prefix = down.split_once(".experts.")?.0
+            .replacen(&format!("layers.{first_layer}"), "layers.{layer}", 1);
+        Some(ExpertOutputNormDescriptor {
+            tensor_pattern: format!("{prefix}.experts.post_expert_norm.weight"),
+            add_one: true,
+            eps: 1e-8,
+        })
+    }
+
+    /// Whether routed experts carry a per-expert output norm applied on the
+    /// coordinator before weighting partial replies.
     pub fn per_expert_output_norm(&self) -> bool {
         // One binary search on the first routed layer's norm name (the catalog is
         // sorted); planners call this per layer and rank, so never scan.
-        self.post_expert_norm_name(self.routed_experts().first_layer)
-            .is_some_and(|name| self.tensor(&name).is_ok())
+        self.per_expert_output_norm_descriptor().is_some()
     }
 
     /// `...layers.L.mlp.experts.post_expert_norm.weight` in the checkpoint's EXL3 naming.
@@ -235,14 +267,12 @@ impl V41Exl3Manifest {
         if balanced && self.experts.intermediate / 128 % world != 0 {
             ensure!(!draft, "compact EXL3 draft placement is not qualified");
         }
-        let projections = (0..experts).flat_map(|expert| [V41Exl3ProjectionKind::Gate,
-            V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down].map(move |kind| (expert, kind)))
+        let kinds = V41Exl3ProjectionKind::for_gated(self.experts.activation.is_gated());
+        let projections = (0..experts).flat_map(|expert| kinds.iter().copied().map(move |kind| (expert, kind)))
             .map(|(expert, kind)| {
                 let p = self.projections.get(&self.naming.projection(draft, index, expert, kind))
                     .context("missing EXL3 resident projection")?;
-                let kind = match p.kind { V41Exl3ProjectionKind::Gate => 0,
-                    V41Exl3ProjectionKind::Up => 1, V41Exl3ProjectionKind::Down => 2 };
-                Ok((kind, p.bits, p.input_features, p.output_features))
+                Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
             intermediate: self.experts.intermediate, experts, tiers: self.decoder_tiers.clone(),
@@ -267,7 +297,10 @@ impl V41Exl3Manifest {
         if self.experts.intermediate / 128 % world == 0 {
             return Ok(plan);
         }
-        ensure!(self.decoder_tiers.len() == 2, "compact EXL3 requires a qualified two-tier export");
+        ensure!(
+            matches!(self.decoder_tiers.len(), 1 | 2),
+            "compact EXL3 requires a qualified 1- or 2-tier export"
+        );
         let V41Exl3Layer::Backbone(index) = layer else {
             anyhow::bail!("compact EXL3 draft placement is not qualified");
         };
@@ -275,14 +308,14 @@ impl V41Exl3Manifest {
             plan.experts, self.experts.intermediate, 128, index, world, rank)?;
         let widths: Vec<_> = map.experts.iter().map(|units| units.len() * 128).collect();
         ensure!(widths.iter().all(|&width| width > 0), "compact EXL3 empty expert slice");
+        let kinds = V41Exl3ProjectionKind::for_gated(self.experts.activation.is_gated());
         let width = *widths.iter().max().context("compact EXL3 lacks experts")?;
         let stride = plan.experts * plan.tiers.len();
         let mut sizes = vec![[0usize; 3]; plan.tiers.len()];
         let mut offsets = vec![[0usize; 3]; plan.experts];
-        for projection in 0..3 {
+        for &kind in kinds {
+            let projection = kind.slot();
             for expert in 0..plan.experts {
-                let kind = [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up,
-                    V41Exl3ProjectionKind::Down][projection];
                 let p = &self.projections[&self.naming.projection(false, index, expert, kind)];
                 let tier = plan.tiers.binary_search(&p.bits).map_err(|_| anyhow::anyhow!("missing compact EXL3 tier"))?;
                 offsets[expert][projection] = sizes[tier][projection];
@@ -298,7 +331,8 @@ impl V41Exl3Manifest {
         descriptors.resize(7 * stride, -1);
         for expert in 0..plan.experts {
             descriptors[3 * stride + expert] = i32::try_from(widths[expert])?;
-            for projection in 0..3 {
+            for &kind in kinds {
+                let projection = kind.slot();
                 let tier = (descriptors[projection * stride + expert] as usize) >> descriptor_bits;
                 if projection == 1 { offsets[expert][projection] += sizes[tier][0]; }
                 descriptors[(4 + projection) * stride + expert] = i32::try_from(offsets[expert][projection] / 4)
@@ -311,11 +345,11 @@ impl V41Exl3Manifest {
         }
         plan.buffers[descriptor_index].bytes = descriptors.len() * 4;
         plan.buffers[descriptor_index].initial_words = descriptors;
-        plan.buffers.iter_mut().find(|b| b.name == "intermediate_rotations").unwrap().bytes = stride * width * 3 * 2;
-        for (expert, loads) in plan.loads.chunks_exact_mut(9).enumerate() {
-            for (projection, loads) in loads.chunks_exact_mut(3).enumerate() {
-                let kind = [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up,
-                    V41Exl3ProjectionKind::Down][projection];
+        plan.buffers.iter_mut().find(|b| b.name == "intermediate_rotations").unwrap().bytes = stride * width * kinds.len() * 2;
+        for (expert, loads) in plan.loads.chunks_exact_mut(kinds.len() * 3).enumerate() {
+            for (slot, loads) in loads.chunks_exact_mut(3).enumerate() {
+                let kind = kinds[slot];
+                let projection = kind.slot();
                 let p = &self.projections[&self.naming.projection(false, index, expert, kind)];
                 for load in loads {
                     load.expert = Some(expert);
@@ -328,7 +362,7 @@ impl V41Exl3Manifest {
                         if !hidden {
                             load.bytes = width * 2;
                             for (copy, destination) in load.destinations.iter_mut().enumerate() {
-                                destination.1 = ((copy * plan.experts + expert) * 3 + projection) * width * 2;
+                                destination.1 = ((copy * plan.experts + expert) * kinds.len() + slot) * width * 2;
                             }
                         }
                     }
@@ -364,14 +398,11 @@ impl V41Exl3Manifest {
             (1..=1024).contains(&experts),
             "EXL3 supports 1..1024 routed experts"
         );
+        let kinds = V41Exl3ProjectionKind::for_gated(self.experts.activation.is_gated());
         let mut projections = Vec::with_capacity(experts);
         for expert in 0..experts {
             let mut row = Vec::new();
-            for kind in [
-                V41Exl3ProjectionKind::Gate,
-                V41Exl3ProjectionKind::Up,
-                V41Exl3ProjectionKind::Down,
-            ] {
+            for &kind in kinds {
                 let p = self
                     .projections
                     .get(&self.naming.projection(draft, index, expert, kind))
@@ -396,7 +427,8 @@ impl V41Exl3Manifest {
         let mut descriptor = vec![-1; 3 * stride];
         let mut locals = vec![[0; 3]; experts];
         for (expert, row) in projections.iter().enumerate() {
-            for (projection, p) in row.iter().enumerate() {
+            for p in row {
+                let projection = p.kind.slot();
                 ensure!(
                     p.intermediate_partition(world, rank)? == partition,
                     "inconsistent EXL3 intermediate partition"
@@ -436,12 +468,12 @@ impl V41Exl3Manifest {
             let w2 = add(format!("tier{tier}_w2"), counts[tier][2] * one, vec![]);
             payload_buffers.push([w13, w2]);
         }
-        let gate = add("gate_suh".into(), stride * hidden * 2, vec![]);
+        let gate = shape.activation.is_gated().then(|| add("gate_suh".into(), stride * hidden * 2, vec![]));
         let up = add("up_suh".into(), stride * hidden * 2, vec![]);
         let down = add("down_svh".into(), stride * hidden * 2, vec![]);
         let intermediate = add(
             "intermediate_rotations".into(),
-            stride * width * 3 * 2,
+            stride * width * kinds.len() * 2,
             vec![],
         );
         add("descriptor_map".into(), descriptor.len() * 4, descriptor);
@@ -454,7 +486,8 @@ impl V41Exl3Manifest {
         add("unit_scales".into(), experts * 4, vec![0x3f800000; experts]);
         let mut loads = Vec::new();
         for (expert, row) in projections.iter().enumerate() {
-            for (projection, p) in row.iter().enumerate() {
+            for (slot_idx, p) in row.iter().enumerate() {
+                let projection = p.kind.slot();
                 let tier = tiers.binary_search(&p.bits).map_err(|_| {
                     anyhow::anyhow!("projection decoder absent from checkpoint family")
                 })?;
@@ -474,7 +507,12 @@ impl V41Exl3Manifest {
                     let is_hidden =
                         (projection < 2 && suffix == "suh") || (projection == 2 && suffix == "svh");
                     let (buffer, bytes) = if is_hidden {
-                        ([gate, up, down][projection], hidden * 2)
+                        let buffer = match p.kind {
+                            V41Exl3ProjectionKind::Gate => gate.expect("gated model has gate_suh"),
+                            V41Exl3ProjectionKind::Up => up,
+                            V41Exl3ProjectionKind::Down => down,
+                        };
+                        (buffer, hidden * 2)
                     } else {
                         (intermediate, width * 2)
                     };
@@ -486,7 +524,7 @@ impl V41Exl3Manifest {
                                 if is_hidden {
                                     global * bytes
                                 } else {
-                                    (global * 3 + projection) * bytes
+                                    (global * kinds.len() + slot_idx) * bytes
                                 },
                             )
                         })

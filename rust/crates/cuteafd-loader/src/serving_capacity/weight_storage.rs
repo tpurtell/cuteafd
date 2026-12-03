@@ -70,11 +70,10 @@ impl PackedWeightRegions {
 pub fn fp8_expert_regions(tensors: &crate::formats::fp8_experts::Fp8ExpertTensors,
     layers: &[usize], tp: usize, rank: usize,
     slicing: crate::formats::fp8_experts::Slicing) -> Result<Vec<(String, usize)>> {
-    use crate::formats::fp8_experts::Fp8Projection;
     let mut regions = Vec::new();
     for &layer in layers {
         let tensors = tensors.for_layer_metadata(layer)?;
-        for (index, projection) in Fp8Projection::ALL.into_iter().enumerate() {
+        for (index, &projection) in tensors.projections().iter().enumerate() {
             let (weights, _) = tensors.slice_bytes_with(projection, tp, rank, slicing)?;
             for (plane, bytes) in [(index * 2, weights * tensors.shape().experts),
                 (index * 2 + 1, tensors.scale_region_bytes_with(projection, tp, rank, slicing)?)] {

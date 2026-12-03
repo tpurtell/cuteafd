@@ -128,10 +128,6 @@ fn max_pool_without_onboard(request: &PlacementRequest, placement: &Placement) -
 fn solve_attention(request: &PlacementRequest) -> Result<Placement, PlacementError> {
     request.pool.validate_explicit()?;
     validate_attention(request)?;
-    if request.policy.expert_ownership == ExpertOwnership::AlternatingWhole
-        && request.layers.iter().any(|layer| layer.experts.is_some_and(|cost| cost.tp2)) {
-        return Err(PlacementError::Inventory("alternating whole ownership conflicts with TP2 experts"));
-    }
     let mut best = solve_once(request, &[], None);
     if request.attention_placement.is_some() || request.inventory.gpus.len() != 2 || !request.inventory.peer_access
         || best.as_ref().is_ok_and(|p| p.pool_tokens >= request.pool.target) { return best; }
@@ -894,40 +890,6 @@ fn place_experts(request: &PlacementRequest, available: &[u64], used: &[u64],
     if available.len() == 2 && request.inventory.peer_access
         && request.layers.iter().any(|l| l.experts.is_some_and(|c| c.tp2)) {
         return place_tp2(request, available, used, resident_weights, arenas, first_moe, limit, caps[0]);
-    }
-    if request.policy.expert_ownership == ExpertOwnership::AlternatingWhole {
-        let mut homes = vec![ExpertHome::Spark; request.layers.len()];
-        let mut ranges = arenas.iter().map(|arena| ExpertRange {
-            first: first_moe, layers: 0, peak_bytes: arena.peak,
-        }).collect::<Vec<_>>();
-        let mut counts = vec![0; arenas.len()];
-        let mut next = first_moe;
-        let mut ordinal = 0;
-        while next < limit {
-            let Some(cost) = request.layers[next].experts else { next += 1; continue; };
-            if !cost.whole_supported { break; }
-            let gpu = ordinal % request.expert_gpus.max(1);
-            if gpu >= arenas.len() || counts[gpu] >= caps[gpu] { break; }
-            let mut candidate = arenas[gpu].clone();
-            candidate.open(request.expert_workspace);
-            candidate.add(cost.whole, ResidentWeights(cost.whole.resident))?;
-            if let Err(error) = check_resident_weights(request, gpu,
-                resident_weights[gpu].checked_add(candidate.resident_weights)?) {
-                weight_refusal.get_or_insert(error);
-                break;
-            }
-            if candidate.peak > available[gpu].saturating_sub(used[gpu]) { break; }
-            arenas[gpu] = candidate;
-            let range = &mut ranges[gpu];
-            if counts[gpu] == 0 { range.first = next; }
-            range.layers = next + 1 - range.first;
-            range.peak_bytes = arenas[gpu].peak;
-            homes[next] = ExpertHome::RtxWhole { gpu: gpu as u8 };
-            counts[gpu] += 1;
-            ordinal += 1;
-            next += 1;
-        }
-        return Ok((ranges, homes, next, None, weight_refusal));
     }
     let mut next = first_moe;
     let mut ranges = Vec::new();

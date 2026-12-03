@@ -38,16 +38,16 @@ pub(crate) fn routed(name: &str) -> bool {
         tail.split_once('.').is_some_and(|(expert, _)| expert.parse::<usize>().is_ok()))
 }
 
+fn layer_of(name: &str) -> Option<usize> {
+    name.strip_prefix("layers.")
+        .or_else(|| name.split_once(".layers.").map(|(_, tail)| tail))
+        .and_then(|tail| tail.split('.').next()?.parse().ok())
+}
+
 fn mtp(name: &str, backbone_layers: usize) -> bool {
     // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter.
     name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("model.dfly_layers.")
-        || name.contains(".mtp.") || name.split_once(".layers.")
-        .and_then(|(_, tail)| tail.split('.').next()?.parse::<usize>().ok())
-        .is_some_and(|layer| layer >= backbone_layers)
-}
-
-fn layer_of(name: &str) -> Option<usize> {
-    name.split_once(".layers.").and_then(|(_, tail)| tail.split('.').next()?.parse().ok())
+        || name.contains(".mtp.") || layer_of(name).is_some_and(|layer| layer >= backbone_layers)
 }
 
 fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {

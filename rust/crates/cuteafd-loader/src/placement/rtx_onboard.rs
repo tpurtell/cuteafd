@@ -23,7 +23,7 @@ pub fn expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> Result<Ve
 
 /// fp8moe (FP8 block-128, NVFP4, MXFP4, BF16) residency over whole H128 blocks.
 fn fp8_expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> Result<Vec<ExpertCost>> {
-    use crate::formats::fp8_experts::{Fp8Projection, Slicing};
+    use crate::formats::fp8_experts::Slicing;
     let fp8 = catalog.fp8().context("RTX onboarding needs EXL3 or fp8moe expert headers")?;
     let shape = catalog.routed_experts();
     let coordinator = fp8.for_coordinator();
@@ -31,7 +31,7 @@ fn fp8_expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> Result<Ve
         let view = coordinator.for_layer_metadata(layer)?;
         let supported = view.format() == fp8.format();
         let cost = |tp, rank| -> Result<Bytes2> {
-            let resident = Fp8Projection::ALL.iter().try_fold(0u64, |sum, &p| -> Result<u64> {
+            let resident = view.projections().iter().try_fold(0u64, |sum, &p| -> Result<u64> {
                 let (w, _) = view.slice_bytes_with(p, tp, rank, Slicing::Blocks(128))?;
                 Ok(sum + (shape.experts * w).max(256) as u64
                     + view.scale_region_bytes_with(p, tp, rank, Slicing::Blocks(128))?.max(256) as u64)

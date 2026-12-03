@@ -8,6 +8,7 @@
 //! from the executor's real limits.
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+pub mod ergo;
 pub mod glm5;
 pub mod glm5_flash;
 pub mod hy4;
@@ -92,7 +93,7 @@ pub const ERNIE55_FLASH: ExecutorModes = ExecutorModes { family: "ernie55_flash"
     hops: true, attention: AttentionPlacement::Layers };
 
 /// Every serving family's executor set, for lookups by family name.
-pub const EXECUTORS: [ExecutorModes; 16] = [DEEPSEEK_V4, DEEPSEEK_V41, GLM5, GLM5_FLASH, MIMO_V2, QWEN4,
+pub const EXECUTORS: [ExecutorModes; 17] = [DEEPSEEK_V4, DEEPSEEK_V41, ergo::ERGO, GLM5, GLM5_FLASH, MIMO_V2, QWEN4,
     qwen3_5::EXECUTOR, KIMI_K3, STEP5, muse_spark::MUSE_SPARK, minimax_m3::MINIMAX_M3, inkling2::INKLING2,
     inkling2_mini::INKLING2_MINI, hy4_flash::HY4_FLASH, hy4::HY4, ERNIE55_FLASH];
 

@@ -623,6 +623,7 @@ mod family_tests {
             ("GlmMoeDsaForCausalLM", "glm_moe_dsa", true),
             ("Glm5NextForConditionalGeneration", "glm5_next", true),
             ("MuseSparkForConditionalGeneration", "muse_spark", true),
+            ("ErgoForCausalLM", "ergo", true),
             ("Step5ForConditionalGeneration", "step5", false),
         ] {
             let dir = tempfile::tempdir()?;
