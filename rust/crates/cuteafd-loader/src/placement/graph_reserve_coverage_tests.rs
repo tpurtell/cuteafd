@@ -169,8 +169,12 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let layout = crate::families::hy4::graph_reserve::Layout::resolve(ranks, if ranks == 1 { 4 } else { 6 }, attention);
         push(Hy4, (0..ranks).map(|rank| crate::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes).collect());
         let sparks = if ranks == 1 { 2 } else { 0 };
-        let measured = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks).unwrap();
+        let measured = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks, false).unwrap();
         push(Ernie55Flash, vec![working(measured); ranks]);
+        // The retained-host census joins the envelope once it is measured.
+        if let Some(host) = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks, true) {
+            push(Ernie55Flash, vec![working(host); ranks]);
+        }
         push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
