@@ -2261,13 +2261,13 @@ if [[ $family == ernie55_flash ]]; then
   [[ "$decode_graphs" == off || "$(get HOST_CACHE_BYTES 0)" == 0 ]] ||
     release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
   if [[ "$decode_graphs" == on && -z "$(get GPU_GRAPH_RESERVE)" ]]; then
-    # The graph working set was measured at one 128-row intake unit. That is the
-    # automatic shape without Sparks; with Sparks (three reserve units) it must be pinned.
-    ernie_measured_rows=128 ernie_measured_waves=1
-    [[ "$ranks" == 0 ]] || ernie_measured_rows='' ernie_measured_waves=''
+    # The graph working set is measured at the C-stage 128 x 1 intake and at each
+    # topology's automatic shape: 1024 x 1 without Sparks, 2752 x 3 with them.
+    ernie_auto_shape=1024x1
+    [[ "$ranks" == 0 ]] || ernie_auto_shape=2752x3
+    ernie_shape="$(get PREFILL_ROWS "${ernie_auto_shape%x*}")x$(get PREFILL_WAVES "${ernie_auto_shape#*x}")"
     [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
-       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS "$ernie_measured_rows")" == 128 &&
-       "$(get PREFILL_WAVES "$ernie_measured_waves")" == 1 ]] ||
+       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && ( "$ernie_shape" == 128x1 || "$ernie_shape" == "$ernie_auto_shape" ) ]] ||
       release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
   fi
 fi
