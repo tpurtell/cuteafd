@@ -680,6 +680,11 @@ pub struct BasicCard {
     pub thinking: Option<String>,
     /// C1 decode per content type, thinking off.
     pub decode: Vec<ContentRate>,
+    /// The fixed decode prompt set (`crate::text::DECODE_PROMPTS`) behind
+    /// `decode` and `concurrency`. Absent on earlier cards, whose prompts
+    /// carried a random per-launch nonce: their C1 is not comparable across launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_prompts: Option<String>,
     /// Decode sweep, thinking off; aggregate over each batch's decode interval.
     /// Each point names its prompt set ([`ConcurrentRate::prompts`]).
     #[serde(default)]
@@ -862,6 +867,9 @@ pub struct ContentRate {
     /// Draft acceptance reported by the server for these runs, when it speculates.
     #[serde(default)]
     pub acceptance: Option<f64>,
+    /// SHA-256 of the exact timed request text (see [`BasicCard::decode_prompts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -880,6 +888,10 @@ pub struct ConcurrentRate {
     /// stream; those share experts and drafts and are not comparable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<String>,
+    /// SHA-256 over the timed wave's exact request texts in stream order
+    /// (`crate::text::prompts_sha256`; one stream: that request's text hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
 }
 
 impl ConcurrentRate {

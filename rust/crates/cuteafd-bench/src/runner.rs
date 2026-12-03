@@ -159,6 +159,9 @@ pub struct Bench {
     active: Mutex<Option<ActiveRun>>,
     live: Mutex<HashMap<String, Arc<Mutex<Report>>>>,
     baselines: Mutex<HashMap<String, Baseline>>,
+    /// Baseline runs started on this server instance: each one's fixed speed
+    /// prompts are scoped by its ordinal, so a rerun reuses no cached prefix.
+    baseline_runs: std::sync::atomic::AtomicU64,
     prelude: crate::prelude::Prelude,
     instance: String,
     info: Mutex<Option<ServerInfo>>,
@@ -191,6 +194,7 @@ impl Bench {
             active: Mutex::new(None),
             live: Mutex::new(HashMap::new()),
             baselines: Mutex::new(HashMap::new()),
+            baseline_runs: std::sync::atomic::AtomicU64::new(0),
             prelude: crate::prelude::Prelude::default(),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             info: Mutex::new(None),
@@ -725,8 +729,9 @@ impl Bench {
                 let estimate = crate::baseline::estimate_s(&rates, &info);
                 self.begin(active, "baseline", estimate, remaining, total, 1, 1, progress);
                 let thermal_mark = client.thermal_mark();
+                let attempt = self.baseline_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut b = crate::baseline::run(&client, &info, progress, &active.id, &fingerprint, max_context,
-                    max_output)?;
+                    max_output, attempt)?;
                 b.thermal = client.thermal_since(thermal_mark);
                 remaining -= estimate;
                 if b.quality.status != crate::report::CheckStatus::Pending {

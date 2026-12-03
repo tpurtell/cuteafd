@@ -578,6 +578,69 @@ def test_summary_reads_c8_from_the_concurrency_sweep(entry, tmp_path):
     (report_dir / 'report.json').write_text(json.dumps({'baseline': {'card': card}}))
     assert cards.summarize_job(job, 0)['C8'] is None
 
+
+def test_summary_records_card_and_sweep_decode_prompt_identity(entry, tmp_path):
+    job = make(entry, tmp_path)
+    report_dir = Path(job['state']) / 'reports' / 'one'
+    report_dir.mkdir(parents=True)
+    card = {'decode_prompts': 'decode-fixed-v1', 'decode': [{'content': 'code', 'tok_s': 48.0, 'prompt_sha256': 'c1hash'},
+            {'content': 'prose', 'tok_s': 40.0, 'prompt_sha256': 'prosehash'}],
+            'concurrency': [{'width': 1, 'aggregate_tok_s': 48.0, 'prompt_sha256': 'c1hash'},
+                            {'width': 8, 'aggregate_tok_s': 90.5, 'prompt_sha256': 'c8hash'}]}
+    (report_dir / 'report.json').write_text(json.dumps({'baseline': {'card': card}}))
+    row = cards.summarize_job(job, 0)
+    assert row['prompt_identity'] == {'C1': 'c1hash', 'C8': 'c8hash'}
+    assert row['decode_prompts'] == 'decode-fixed-v1'
+    # A card from before fixed decode prompts records no identity at all.
+    for rate in (*card['decode'], *card['concurrency']):
+        rate.pop('prompt_sha256')
+    card.pop('decode_prompts')
+    (report_dir / 'report.json').write_text(json.dumps({'baseline': {'card': card}}))
+    row = cards.summarize_job(job, 0)
+    assert 'prompt_identity' not in row and 'decode_prompts' not in row
+    # A client sweep's points carry their own timed-prompt hashes.
+    state = tmp_path / 'sweep'
+    (state / 'reports' / 'd').mkdir(parents=True)
+    points = [{'c': 1, 'phase': 'levels', 'aggregate_tok_s': 200.0, 'prompt_sha256': 's1'},
+              {'c': 8, 'phase': 'levels', 'aggregate_tok_s': 640.0, 'prompt_sha256': 's8'},
+              {'c': 1, 'phase': 'post_load', 'aggregate_tok_s': 198.0, 'prompt_sha256': 'p1'},
+              {'c': 1, 'phase': 'sustained', 'aggregate_tok_s': 150.0}]
+    (state / 'reports' / 'd' / 'sweep.json').write_text(json.dumps({'decode_prompts': 'decode-fixed-v1', 'points': points, 'prefill': []}))
+    sweep_job = dict(card='c', arm='a', repeat=1, simulated=False, state=str(state),
+                     entry=dict(name='d', profile='panels:', levels=[1, 8], set={}, sparks=[]))
+    row = cards.summarize_job(sweep_job, 0)
+    assert row['status'] == 'pass', row.get('error')
+    assert row['prompt_identity'] == {'sweep C1': 's1', 'sweep C8': 's8', 'post-load C1': 'p1'}
+    assert row['decode_prompts'] == 'decode-fixed-v1'
+
+
+def test_summary_pairs_decode_metrics_only_on_matched_prompts(tmp_path):
+    def row(arm, repeat, c1, identity):
+        made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1, **{'8K': 1000.0 + repeat})
+        if identity:
+            made.update(prompt_identity={'C1': identity}, decode_prompts='decode-fixed-v1')
+        return made
+    rows = [row('base', 1, 100.0, 'h'), row('cand', 1, 110.0, 'h'),     # both arms sent the same fixed prompt
+            row('base', 2, 100.0, None), row('cand', 2, 150.0, 'h'),    # one arm predates fixed prompts
+            row('base', 3, 100.0, None), row('cand', 3, 120.0, None)]   # both earlier builds: paired as before
+    _medians, paired = cards.summary_math(rows, ['base', 'cand'], ('C1', '8K'))
+    c1 = next(p for p in paired if p['metric'] == 'C1')
+    assert c1['pairs'] == 2 and c1['unmatched_prompt_repeats'] == [2]
+    assert c1['median_percent'] == pytest.approx(15.0)
+    other = next(p for p in paired if p['metric'] == '8K')
+    assert other['pairs'] == 3 and 'unmatched_prompt_repeats' not in other
+    # A changed prompt set is unmatched too, never a speed change.
+    rows[1]['prompt_identity'] = {'C1': 'h2'}
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['pairs'] == 1 and c1['unmatched_prompt_repeats'] == [1, 2]
+    rows[1]['prompt_identity'] = {'C1': 'h'}
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert 'Decode prompts: fixed set decode-fixed-v1' in text
+    assert 'Unmatched decode prompts, left out of Paired %: c C1 cand/base r2.' in text
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    assert next(p for p in summary['paired_deltas'] if p['metric'] == 'C1')['unmatched_prompt_repeats'] == [2]
+
 def test_instance_hash_within_run_limit(entry, tmp_path):
     job = make({**entry, 'name': 'very-long-card-name-' * 5}, tmp_path, instance='long-' + 'a' * 35)
     instance = job['entry']['set']['INSTANCE']

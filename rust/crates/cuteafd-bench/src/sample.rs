@@ -39,7 +39,7 @@ pub fn report(failed: bool) -> Report {
     let timing = |completion: u64, decode_s: f64| StreamTiming { prompt_tokens: 61, completion_tokens: completion,
         ttft_s: 0.12, total_s: 0.12 + decode_s, decode_s, ..StreamTiming::default() };
     let rate = |content: &str, tok_s: f64| ContentRate { content: content.into(), tok_s,
-        runs: vec![timing(320, 319.0 / tok_s)], acceptance: None };
+        runs: vec![timing(320, 319.0 / tok_s)], acceptance: None, prompt_sha256: None };
     let mut quality = Quality::default();
     let mut check = |id: &str, title: &str, status: CheckStatus, summary: &str, metrics: &[(&str, f64)]| {
         let mut c = Check::new(id, title);
@@ -65,13 +65,13 @@ pub fn report(failed: bool) -> Report {
     quality.settle();
     let baseline = Baseline {
         fingerprint: "3f9a2c41d07be5a1".into(), run_id: "7c1e2d3f4a5b6c7d8e9f".into(), created: "2026-10-02T10:12:00Z".into(),
-        card: BasicCard { thinking: None, decode: vec![rate("code", 187.3), rate("prose", 142.6), rate("json", 201.9)],
+        card: BasicCard { thinking: None, decode_prompts: None, decode: vec![rate("code", 187.3), rate("prose", 142.6), rate("json", 201.9)],
             concurrency: [(1, 187.3, 187.3), (4, 640.0, 158.0), (8, 960.0, 118.0), (16, 1280.0, 78.0)]
                 .into_iter().map(|(width, aggregate_tok_s, per_stream_median_tok_s)| ConcurrentRate {
                     width, aggregate_tok_s, per_stream_median_tok_s, decode_s: 319.0 / per_stream_median_tok_s,
                     runs: (0..width).map(|_| ConcurrentTiming { sent_s: 0.0,
                         timing: timing(320, 319.0 / per_stream_median_tok_s) }).collect(), warmup_s: 3.0,
-                    prompts: Some(if width == 1 { "code" } else { crate::panels::speed::DISTINCT_PROMPTS }.into()) })
+                    prompts: Some(if width == 1 { "code" } else { crate::panels::speed::DISTINCT_PROMPTS }.into()), prompt_sha256: None })
                 .collect(),
             prefill: Some(PrefillRate { prompt_tokens: 8192, tok_s: 2415.0, ttft_s: 3.392, runs: vec![], ..Default::default() }),
             prefill_tail: None, skipped_prefill: vec![], warmup_s: Some(14.2), prompt_token_ratio: None,

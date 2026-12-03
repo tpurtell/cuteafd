@@ -67,14 +67,31 @@ fn concurrent_estimate_s(rates: &Rates, info: &ServerInfo) -> f64 {
     }).sum()
 }
 
-fn concurrent_rate(results: Vec<common::Timed>, warmup_s: f64, prompts: &str) -> ConcurrentRate {
+/// The leading tag of one card speed request: fixed per server-instance
+/// baseline attempt (0 for the first) and request role, never random, so the
+/// same card measures the same text in every launch (see `text::decode_nonce`).
+fn card_tag(attempt: u64, role: &str) -> String {
+    crate::text::decode_nonce(&format!("card/a{attempt}/{role}"))
+}
+
+/// The exact text of one content's timed C1 decode request on a card.
+pub(crate) fn card_decode_text(attempt: u64, content: &str, prompt: &str) -> String {
+    format!("[{}] {prompt}", card_tag(attempt, &format!("decode/{content}")))
+}
+
+/// The exact texts of one card wave at `width` (wave 0 timed, 1 warm-up).
+pub(crate) fn card_wave_texts(attempt: u64, width: usize, wave_index: usize) -> Vec<String> {
+    speed::distinct_texts(width, wave_index, |stream| card_tag(attempt, &format!("c{width}/wave{wave_index}/s{stream}")))
+}
+
+fn concurrent_rate(results: Vec<common::Timed>, warmup_s: f64, prompts: &str, prompt_sha256: String) -> ConcurrentRate {
     let mut per: Vec<_> = results.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
     let first = results.iter().map(common::Timed::first).fold(f64::INFINITY, f64::min);
     let last = results.iter().map(common::Timed::last).fold(0.0, f64::max);
     ConcurrentRate { width: results.len(), aggregate_tok_s: common::aggregate(&results),
         per_stream_median_tok_s: common::median(&mut per), decode_s: (last - first).max(0.0), warmup_s,
         runs: results.into_iter().map(|r| ConcurrentTiming { sent_s: r.sent, timing: r.chat.timing }).collect(),
-        prompts: Some(prompts.into()) }
+        prompts: Some(prompts.into()), prompt_sha256: Some(prompt_sha256) }
 }
 
 struct Run<'a> {
@@ -82,6 +99,9 @@ struct Run<'a> {
     info: &'a ServerInfo,
     progress: &'a Progress,
     max_context: u64,
+    /// This server instance's baseline attempt, 0 for the first: it scopes the
+    /// fixed speed prompts so a rerun reuses no cached prefix.
+    attempt: u64,
     baseline: Baseline,
 }
 
@@ -140,7 +160,9 @@ fn decode_content(run: &mut Run<'_>) -> Result<()> {
         run.step(0.04 + 0.08 * i as f64, &format!("C1 decode · {content}"));
         let fabric_mark = client.fabric_mark();
         let before = common::draft_counters(client);
-        let chat = client.chat(plain(client, &format!("[{}] {prompt}", nonce()), DECODE_TOKENS), None)
+        let text = card_decode_text(run.attempt, content, prompt);
+        let prompt_sha256 = crate::text::prompt_sha256(&text);
+        let chat = client.chat(plain(client, &text, DECODE_TOKENS), None)
             .with_context(|| format!("{content} decode"))?;
         let after = common::draft_counters(client);
         if let Some(phase) = client.fabric_since(fabric_mark, &format!("decode/{content}/c1"), true) {
@@ -148,17 +170,19 @@ fn decode_content(run: &mut Run<'_>) -> Result<()> {
         }
         if *content == "code" {
             run.baseline.card.concurrency.push(concurrent_rate(vec![common::Timed { sent: 0.0, chat: chat.clone() }],
-                run.baseline.card.warmup_s.unwrap_or_default(), "code"));
+                run.baseline.card.warmup_s.unwrap_or_default(), "code", prompt_sha256.clone()));
         }
         run.baseline.card.decode.push(ContentRate { content: content.to_string(), tok_s: chat.timing.decode_tok_s(),
-            runs: vec![chat.timing], acceptance: common::acceptance(before, after) });
+            runs: vec![chat.timing], acceptance: common::acceptance(before, after), prompt_sha256: Some(prompt_sha256) });
         run.publish();
     }
     Ok(())
 }
 
+/// `attempt` counts this server instance's earlier baseline runs (0 for the first).
+#[allow(clippy::too_many_arguments)]
 pub fn run(client: &Client, info: &ServerInfo, progress: &Progress, run_id: &str, fingerprint: &str,
-    max_context: u64, max_output: u64) -> Result<Baseline> {
+    max_context: u64, max_output: u64, attempt: u64) -> Result<Baseline> {
     let started = Instant::now();
     let kv = crate::context::kv().unwrap_or_default();
     let from_settings = crate::report::Capacity::from_settings(info);
@@ -166,21 +190,24 @@ pub fn run(client: &Client, info: &ServerInfo, progress: &Progress, run_id: &str
         kv_format: kv.format, max_requests: from_settings.max_requests, max_context: Some(max_context),
         max_output: Some(max_output), host_cache_bytes: kv.host_bytes.or(from_settings.host_cache_bytes) };
     let mut run = Run {
-        client, info, progress, max_context,
+        client, info, progress, max_context, attempt,
         baseline: Baseline { fingerprint: fingerprint.into(), run_id: run_id.into(), created: now_rfc3339(),
-            card: BasicCard { thinking: Some(info.configuration.thinking_label().into()), capacity: Some(capacity), ..BasicCard::default() }, quality: Quality { core_dtype: info.mc_core_dtype(), ..Quality::default() }, seconds: 0.0, thermal: None, fabric: vec![] },
+            card: BasicCard { thinking: Some(info.configuration.thinking_label().into()), capacity: Some(capacity),
+                decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), ..BasicCard::default() }, quality: Quality { core_dtype: info.mc_core_dtype(), ..Quality::default() }, seconds: 0.0, thermal: None, fabric: vec![] },
     };
     // Warm-up: first-use workspaces, graphs and tables (untimed), and a two-point
-    // fit of tokens per reference token for the prefill case.
+    // fit of tokens per reference token for the prefill case. Fixed tags, like
+    // the timed requests: draft-policy state entering C1 is the same every launch.
     run.step(0.01, "warm-up");
     let warmup = Instant::now();
     let mut fit = Vec::new();
     for words in [300usize, 900] {
-        let text = format!("[{}] Summarize in one word.\n\n{}", nonce(), corpus(99, words));
+        let text = format!("[{}] Summarize in one word.\n\n{}", card_tag(attempt, &format!("warmup/fit{words}")), corpus(99, words));
         let chat = client.chat(plain(client, &text, 8), None).context("warm-up request")?;
         fit.push((words as f64, chat.timing.prompt_tokens as f64));
     }
-    client.chat(plain(client, &format!("[{}] {}", nonce(), CONTENT[0].1), 32), None).context("warm-up decode")?;
+    client.chat(plain(client, &format!("[{}] {}", card_tag(attempt, "warmup/decode"), CONTENT[0].1), 32), None)
+        .context("warm-up decode")?;
     run.baseline.card.warmup_s = Some(warmup.elapsed().as_secs_f64());
     decode_content(&mut run)?;
     // One untimed warm wave per width primes graphs, tables and first-use workspaces.
@@ -189,17 +216,19 @@ pub fn run(client: &Client, info: &ServerInfo, progress: &Progress, run_id: &str
     for (i, width) in levels.iter().copied().filter(|width| *width > 1).enumerate() {
         run.step(0.28 + 0.035 * i as f64, &format!("C{width} warm-up"));
         let warmup = Instant::now();
-        speed::distinct_batch(client, width, SWEEP_TOKENS, 1).into_iter().collect::<Result<Vec<_>>>()
+        speed::send_wave(client, &card_wave_texts(attempt, width, 1), SWEEP_TOKENS).into_iter().collect::<Result<Vec<_>>>()
             .with_context(|| format!("C{width} warm-up"))?;
         let warmup_s = warmup.elapsed().as_secs_f64();
         client.check()?;
         let fabric_mark = client.fabric_mark();
-        let batch = speed::distinct_batch(client, width, SWEEP_TOKENS, 0).into_iter().collect::<Result<Vec<_>>>()
+        let texts = card_wave_texts(attempt, width, 0);
+        let batch = speed::send_wave(client, &texts, SWEEP_TOKENS).into_iter().collect::<Result<Vec<_>>>()
             .with_context(|| format!("C{width} decode"))?;
         if let Some(phase) = client.fabric_since(fabric_mark, &format!("decode/distinct/c{width}"), true) {
             run.baseline.fabric.push(phase);
         }
-        run.baseline.card.concurrency.push(concurrent_rate(batch, warmup_s, speed::DISTINCT_PROMPTS));
+        run.baseline.card.concurrency.push(concurrent_rate(batch, warmup_s, speed::DISTINCT_PROMPTS,
+            crate::text::prompts_sha256(&texts)));
         run.publish();
     }
     // The fit is only an initial estimate; the served tokenizer determines length.
@@ -1182,7 +1211,9 @@ mod tests {
                 let response = if chat {
                     let body: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(body["max_tokens"], DECODE_TOKENS);
-                    assert!(body["messages"][0]["content"].as_str().unwrap().contains(CONTENT[step / 3].1));
+                    let (content, prompt) = CONTENT[step / 3];
+                    // The exact fixed text of a first attempt, in every launch.
+                    assert_eq!(body["messages"][0]["content"], card_decode_text(0, content, prompt));
                     "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_string()
                 } else if counters {
                     let completed = step / 3 + usize::from(step % 3 == 2);
@@ -1195,7 +1226,7 @@ mod tests {
         });
         let client = Client::new(&base, None, Arc::new(AtomicBool::new(false)));
         let mut run = Run { client: &client, info: &ServerInfo::default(), progress: &Progress::default(),
-            max_context: 32768, baseline: Baseline { fingerprint: String::new(), run_id: String::new(),
+            max_context: 32768, attempt: 0, baseline: Baseline { fingerprint: String::new(), run_id: String::new(),
                 created: now_rfc3339(), card: BasicCard::default(), quality: Quality::default(),
                 seconds: 0.0, thermal: None, fabric: vec![] } };
         decode_content(&mut run).unwrap();
@@ -1210,6 +1241,46 @@ mod tests {
             assert_eq!(rate.acceptance, Some(0.75));
             assert_eq!(serde_json::to_value(&rate).unwrap()["acceptance"], 0.75);
         }
+    }
+
+    #[test]
+    fn card_decode_records_each_fixed_prompt_identity() {
+        let decode = content_acceptance_fixture(true);
+        for (rate, (content, prompt)) in decode.iter().zip(CONTENT) {
+            assert_eq!(rate.content, content);
+            let identity = crate::text::prompt_sha256(&card_decode_text(0, content, prompt));
+            assert_eq!(rate.prompt_sha256.as_deref(), Some(identity.as_str()));
+            assert_eq!(serde_json::to_value(rate).unwrap()["prompt_sha256"], identity);
+        }
+    }
+
+    #[test]
+    fn card_speed_prompts_are_launch_stable_and_never_share_a_prefix_in_one_instance() {
+        // Two launches of the same card: a fresh process computes the same texts.
+        let launch = |attempt| {
+            let mut texts: Vec<String> = CONTENT.iter().map(|(c, p)| card_decode_text(attempt, c, p)).collect();
+            for width in [4usize, 8, 16] {
+                texts.extend(card_wave_texts(attempt, width, 0));
+                texts.extend(card_wave_texts(attempt, width, 1));
+            }
+            texts
+        };
+        assert_eq!(launch(0), launch(0));
+        let code = card_decode_text(0, "code", CONTENT[0].1);
+        assert_eq!(code, format!("[{}] {}", crate::text::decode_nonce("card/a0/decode/code"), CONTENT[0].1));
+        // Neither CUTEAFD_BENCH_NONCE_SEED nor the order of other requests moves it.
+        let _ = crate::text::nonce();
+        assert_eq!(card_decode_text(0, "code", CONTENT[0].1), code);
+        // Every request of one attempt leads with its own tag, and a rerun on the
+        // same instance (attempt 1) shares none of them.
+        let tag = |text: &String| text[..text.find(']').unwrap()].to_string();
+        let first: std::collections::HashSet<_> = launch(0).iter().map(tag).collect();
+        assert_eq!(first.len(), launch(0).len());
+        assert!(launch(1).iter().map(tag).all(|t| !first.contains(&t)));
+        let mut card = BasicCard { decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), ..BasicCard::default() };
+        assert_eq!(serde_json::to_value(&card).unwrap()["decode_prompts"], crate::text::DECODE_PROMPTS);
+        card.decode_prompts = None;
+        assert!(serde_json::to_value(&card).unwrap().get("decode_prompts").is_none());
     }
 
     #[test]
@@ -1435,8 +1506,9 @@ mod tests {
                 ..StreamTiming::default() }, ..Chat::default() } };
         let results = vec![timed(0.0, 1.0, 4.0, 321), timed(0.5, 1.5, 2.0, 161)];
         let expected = common::aggregate(&results);
-        let rate = concurrent_rate(results, 9.0, speed::DISTINCT_PROMPTS);
+        let rate = concurrent_rate(results, 9.0, speed::DISTINCT_PROMPTS, "wavehash".into());
         assert_eq!(rate.width, 2);
+        assert_eq!(rate.prompt_sha256.as_deref(), Some("wavehash"));
         assert_eq!((rate.prompts.as_deref(), rate.prompt_label()), (Some("distinct-v1"), "distinct prompts"));
         assert_eq!(rate.aggregate_tok_s, expected);
         // 320 + 160 emitted decode tokens over [1, 5], not a sum of stream rates.

@@ -19,6 +19,45 @@ pub fn nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..10].to_string()
 }
 
+/// The fixed decode prompt set behind [`decode_nonce`]. Bump it with any change
+/// to the derivation, to the labels callers pass or to the prompt text behind
+/// them: decode rates measured under different sets are not comparable.
+pub const DECODE_PROMPTS: &str = "decode-fixed-v1";
+
+/// The tag of one timed decode request (or its warm-up), named by `label`.
+///
+/// A greedy decode's text follows its prompt, and its draft acceptance follows
+/// the text, so a random [`nonce`] moved single-stream decode rates by up to
+/// half between launches. This tag is the same in every launch and version (of
+/// [`DECODE_PROMPTS`]) and deliberately ignores `CUTEAFD_BENCH_NONCE_SEED`.
+/// Distinct labels still give distinct prompts, so no two requests of one
+/// server instance share a cached prefix as long as callers scope labels by
+/// measurement, attempt and pass. The tag keeps the random nonce's form (ten
+/// lowercase hex digits), so prompts tokenize alike.
+pub fn decode_nonce(label: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(format!("{DECODE_PROMPTS}/{label}").as_bytes()))[..10].to_string()
+}
+
+/// SHA-256 of one exact request text: the prompt identity a card records.
+pub fn prompt_sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// SHA-256 over a wave's exact request texts, in stream order: one text's
+/// [`prompt_sha256`] for a single stream, else over the length-prefixed texts.
+pub fn prompts_sha256(texts: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    if let [text] = texts { return prompt_sha256(text); }
+    let mut hash = Sha256::new();
+    for text in texts {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 struct Bank {
     text: &'static str,
     offsets: Vec<usize>,
@@ -76,6 +115,24 @@ mod tests {
         assert_ne!(corpus(7, 8192), corpus(10, 8192));
         assert_ne!(nonce(), nonce());
         assert!(corpus(0, 0).is_empty());
+    }
+
+    #[test]
+    fn decode_nonces_are_fixed_distinct_and_shaped_like_random_nonces() {
+        // Pinned: a change here changes every decode prompt, so it must bump DECODE_PROMPTS.
+        assert_eq!(DECODE_PROMPTS, "decode-fixed-v1");
+        let expected = format!("{:x}", Sha256::digest(b"decode-fixed-v1/card/a0/decode/code"))[..10].to_string();
+        assert_eq!(decode_nonce("card/a0/decode/code"), expected);
+        assert_eq!(decode_nonce("card/a0/decode/code"), decode_nonce("card/a0/decode/code"));
+        assert_ne!(decode_nonce("card/a0/decode/code"), decode_nonce("card/a1/decode/code"));
+        // The random nonce's form: ten lowercase hex digits.
+        let fixed = decode_nonce("x");
+        assert_eq!(fixed.len(), uuid::Uuid::new_v4().simple().to_string()[..10].len());
+        assert!(fixed.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(prompt_sha256("a"), format!("{:x}", Sha256::digest(b"a")));
+        // Length-prefixed: moving a boundary between streams changes the wave digest.
+        assert_ne!(prompts_sha256(&["ab".into(), "c".into()]), prompts_sha256(&["a".into(), "bc".into()]));
+        assert_eq!(prompts_sha256(&["a".into()]), prompt_sha256("a"));
     }
 
     #[test]

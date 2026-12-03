@@ -8,11 +8,10 @@
 use crate::client::Client;
 use crate::panels::common::{aggregate, expert_usage_interval, graph_interval, mapped_interval, median, phase_counters, plain, wave, Timed};
 use crate::panels::speed::CONTENT;
-use crate::text::{corpus, nonce};
+use crate::text::{corpus, decode_nonce, nonce};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -40,6 +39,8 @@ pub struct Point {
     pub context: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// SHA-256 of the timed wave's exact request texts (`text::prompts_sha256`;
+    /// C1: that one request's text), fixed per [`Sweep::decode_prompts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +147,11 @@ impl PrefillOptions<'_> {
 pub struct Sweep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_content: Option<String>,
+    /// The fixed decode prompt set (`text::DECODE_PROMPTS`) behind the decode
+    /// points. Absent on earlier sweeps, whose decode prompts carried a random
+    /// (or process-seeded) nonce and so differed between launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_prompts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prelude: Option<Value>,
     pub points: Vec<Point>,
@@ -275,19 +281,29 @@ struct Prompts {
 }
 
 impl Prompts {
-    /// Fresh nonces: one distinct prompt per request of the warm-up and timed waves.
-    fn fresh(c: usize) -> Prompts {
-        let wave = || (0..c).map(|_| format!("[{}] {}", nonce(), CONTENT[0].1)).collect();
-        Prompts { warm: wave(), timed: wave() }
+    /// Fixed tags: one distinct prompt per request of the warm-up and timed
+    /// waves, the same in every launch for the same `scope` (sweep pass and
+    /// phase), so a greedy decode emits the same text and drafts alike.
+    fn fixed(scope: &str, c: usize) -> Prompts {
+        let wave = |role: &str| (0..c).map(|i| format!("[{}] {}",
+            decode_nonce(&format!("{scope}/c{c}/{role}/s{i}")), CONTENT[0].1)).collect();
+        Prompts { warm: wave("warm"), timed: wave("timed") }
     }
 }
 
-/// Measures concurrency `c`; `repeat` re-sends those prompts instead of drawing fresh ones.
-/// Returns the point and the prompts used.
-fn measure(client: &Client, c: usize, phase: &str, repeat: Option<&Prompts>, tokens: u64, on_timed: &mut OnTimed, c1: Option<(u64, u64)>)
-    -> Result<(Point, Prompts)> {
-    let prompts = c1.map(|(context, seed)| context_prompts(context, seed))
-        .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fresh(c));
+/// Labels of one sweep pass's decode phase: passes on one server stay distinct.
+fn scope(pass: u32, phase: &str) -> String {
+    format!("sweep/p{pass}/{phase}")
+}
+
+/// Measures concurrency `c` in pass `pass`; `repeat` re-sends those prompts instead of
+/// this phase's own fixed ones. Returns the point and the prompts used.
+#[allow(clippy::too_many_arguments)]
+fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Prompts>, tokens: u64, on_timed: &mut OnTimed,
+    c1: Option<(u64, u64)>) -> Result<(Point, Prompts)> {
+    let scope = scope(pass, phase);
+    let prompts = c1.map(|(context, seed)| context_prompts(&scope, context, seed))
+        .or_else(|| repeat.cloned()).unwrap_or_else(|| Prompts::fixed(&scope, c));
     let batch = |texts: &[String]| -> Vec<Result<Timed>> {
         wave(client, texts.iter().map(|text| plain(client, text, tokens)).collect())
     };
@@ -325,16 +341,17 @@ fn measure(client: &Client, c: usize, phase: &str, repeat: Option<&Prompts>, tok
     let point = Point { c, requests: ok.iter().map(|r| r.chat.timing.clone()).collect(), phase: phase.into(), aggregate_tok_s: aggregate(&ok), per_request_tok_s: median(&mut per),
         ttft_s: median(&mut ttft), errors, thermal, fabric, mapped_tables, expert_usage, graph,
         context: c1.map(|x| x.0), seed: c1.map(|x| x.1),
-        prompt_sha256: c1.map(|_| format!("{:x}", Sha256::digest(prompts.timed[0].as_bytes()))),
+        prompt_sha256: Some(crate::text::prompts_sha256(&prompts.timed)),
         prompt_tokens: c1.map(|_| ok[0].chat.timing.prompt_tokens),
         cached_tokens: c1.map(|_| ok[0].chat.timing.cached_tokens), draft_counters, sustained: None };
     Ok((point, prompts))
 }
 
-fn context_prompts(context: u64, seed: u64) -> Prompts {
+fn context_prompts(scope: &str, context: u64, seed: u64) -> Prompts {
     let material = if context == 0 { String::new() } else { corpus(seed, context as usize) };
-    let prompt = || format!("[{}] {}\n\n{}", nonce(), material, CONTENT[1].1);
-    Prompts { warm: vec![prompt()], timed: vec![prompt()] }
+    let prompt = |role: &str| format!("[{}] {}\n\n{}",
+        decode_nonce(&format!("{scope}/ctx{context}/seed{seed}/{role}")), material, CONTENT[1].1);
+    Prompts { warm: vec![prompt("warm")], timed: vec![prompt("timed")] }
 }
 
 fn draft_delta(before: Option<&Value>, after: Option<&Value>) -> Option<Value> {
@@ -452,16 +469,17 @@ pub fn run(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: boo
 pub fn run_windowed(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     on_timed: OnTimed) -> Result<Sweep> {
-    run_configured(url, api_key, levels, post_load_c1, post_load_repeat, prefill_lengths,
+    run_configured(url, api_key, 1, levels, post_load_c1, post_load_repeat, prefill_lengths,
         prefill_options, fabric, tokens, on_timed, None, &Default::default())
 }
 
 /// Ordinary sweep plus separate sustained points, configured like the server panel.
+/// `pass` is this sweep's 1-based same-server pass: it scopes the fixed decode prompts.
 #[allow(clippy::too_many_arguments)]
-pub fn run_concurrency_windowed(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: bool,
+pub fn run_concurrency_windowed(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     on_timed: OnTimed, options: &crate::sustained::Options) -> Result<Sweep> {
-    run_configured(url, api_key, levels, post_load_c1, post_load_repeat, prefill_lengths,
+    run_configured(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths,
         prefill_options, fabric, tokens, on_timed, None, options)
 }
 
@@ -483,16 +501,17 @@ pub fn run_verify_windowed(url: &str, api_key: Option<&str>, options: &crate::sw
     Ok(sweep)
 }
 
+/// `pass` is this sweep's 1-based same-server pass: it scopes the fixed decode prompts.
 #[allow(clippy::too_many_arguments)]
-pub fn run_c1_windowed(url: &str, api_key: Option<&str>, options: &C1Options,
+pub fn run_c1_windowed(url: &str, api_key: Option<&str>, pass: u32, options: &C1Options,
     fabric: bool, tokens: u64, on_timed: OnTimed) -> Result<Sweep> {
     options.validate()?;
-    run_configured(url, api_key, &[1], false, false, &[], &PrefillOptions::default(),
+    run_configured(url, api_key, pass, &[1], false, false, &[], &PrefillOptions::default(),
         fabric, tokens, on_timed, Some(options), &Default::default())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_configured(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: bool,
+fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     mut on_timed: OnTimed, c1: Option<&C1Options>, concurrency: &crate::sustained::Options) -> Result<Sweep> {
     if tokens > MAX_TOKENS {
@@ -507,7 +526,8 @@ fn run_configured(url: &str, api_key: Option<&str>, levels: &[usize], post_load_
     let _subscription = client.fabric_subscription();
     let record = client.discover().context("sweep: /v1/models")?;
     let prelude = client.warm_prelude(if tokens == 0 { TOKENS } else { tokens })?;
-    let mut sweep = Sweep { prompt_content: Some(crate::text::PROMPT_CONTENT.into()), prelude: Some(prelude), ..Sweep::default() };
+    let mut sweep = Sweep { prompt_content: Some(crate::text::PROMPT_CONTENT.into()),
+        decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), prelude: Some(prelude), ..Sweep::default() };
     if !prefill_lengths.is_empty() {
         let max_context = record["max_context_tokens"].as_u64().unwrap_or(8192);
         let mark = client.thermal_mark();
@@ -519,19 +539,19 @@ fn run_configured(url: &str, api_key: Option<&str>, levels: &[usize], post_load_
     if let Some(options) = c1 {
         for &context in &options.contexts {
             for &seed in &options.seeds {
-                sweep.points.push(measure(&client, 1, "c1_context", None, tokens, &mut on_timed,
+                sweep.points.push(measure(&client, pass, 1, "c1_context", None, tokens, &mut on_timed,
                     Some((context, seed)))?.0);
             }
         }
     }
     for &c in levels.iter().filter(|_| c1.is_none()) {
-        let (point, prompts) = measure(&client, c, "levels", None, tokens, &mut on_timed, None)?;
+        let (point, prompts) = measure(&client, pass, c, "levels", None, tokens, &mut on_timed, None)?;
         if c == 1 && post_load_repeat { c1_prompts = Some(prompts); }
         sweep.points.push(point);
     }
     if post_load_c1 {
         let (phase, repeat) = if post_load_repeat { ("post_load_repeat", c1_prompts.as_ref()) } else { ("post_load", None) };
-        sweep.points.push(measure(&client, 1, phase, repeat, tokens, &mut on_timed, None)?.0);
+        sweep.points.push(measure(&client, pass, 1, phase, repeat, tokens, &mut on_timed, None)?.0);
     }
     // Preserve the closed points' nonce sequence and post-load state by running
     // all sustained points afterward, not between existing measurements.
@@ -585,7 +605,7 @@ mod tests {
         default.validate().unwrap();
         let explicit: C1Options = serde_json::from_value(serde_json::json!({"contexts": [256, 42000], "seeds": [4244, 4247, 4250, 4253]})).unwrap();
         explicit.validate().unwrap();
-        let prompts: Vec<_> = explicit.seeds.iter().map(|&seed| context_prompts(42000, seed)).collect();
+        let prompts: Vec<_> = explicit.seeds.iter().map(|&seed| context_prompts("sweep/p1/c1_context", 42000, seed)).collect();
         for (i, prompt) in prompts.iter().enumerate() {
             assert!(prompt.timed[0].contains(&corpus(explicit.seeds[i], 42000)));
             assert!(prompt.timed[0].ends_with(CONTENT[1].1));
@@ -640,18 +660,49 @@ mod tests {
 
     #[test]
     fn repeat_reuses_prompts_and_wide_levels_stay_fresh() {
-        let c1 = Prompts::fresh(1);
+        let c1 = Prompts::fixed(&scope(1, "levels"), 1);
         assert_ne!(c1.warm, c1.timed);
         // The repeat takes the stored prompts verbatim.
         let again = Some(&c1).cloned().unwrap();
         assert_eq!(again, c1);
         assert_eq!(again.warm[0].as_bytes(), c1.warm[0].as_bytes());
         assert_eq!(again.timed[0].as_bytes(), c1.timed[0].as_bytes());
-        // Wider levels draw distinct nonces per request and per wave.
-        let wide = Prompts::fresh(16);
+        // Wider levels draw distinct tags per request and per wave.
+        let wide = Prompts::fixed(&scope(1, "levels"), 16);
         let all: std::collections::HashSet<&String> = wide.warm.iter().chain(&wide.timed).collect();
         assert_eq!(all.len(), 32);
-        assert_ne!(Prompts::fresh(1), c1);
+        assert!(c1.warm.iter().chain(&c1.timed).all(|p| !all.contains(p)));
+    }
+
+    #[test]
+    fn sweep_c1_prompts_are_launch_stable_and_distinct_within_one_server() {
+        // The same pass and phase in two launches: the same texts, so the same
+        // greedy output and draft acceptance, whatever CUTEAFD_BENCH_NONCE_SEED says.
+        let first = Prompts::fixed(&scope(1, "levels"), 1);
+        let _ = nonce();
+        assert_eq!(Prompts::fixed(&scope(1, "levels"), 1), first);
+        let tag = crate::text::decode_nonce("sweep/p1/levels/c1/timed/s0");
+        assert_eq!(first.timed, vec![format!("[{tag}] {}", CONTENT[0].1)]);
+        // Every phase, pass and C1 context cell of one server gets its own tags.
+        let mut seen = std::collections::HashSet::new();
+        for pass in 1..=3 {
+            for prompts in [Prompts::fixed(&scope(pass, "levels"), 1), Prompts::fixed(&scope(pass, "levels"), 8),
+                Prompts::fixed(&scope(pass, "post_load"), 1), context_prompts(&scope(pass, "c1_context"), 0, 4242),
+                context_prompts(&scope(pass, "c1_context"), 42000, 4242), context_prompts(&scope(pass, "c1_context"), 42000, 4244)] {
+                for text in prompts.warm.iter().chain(&prompts.timed) {
+                    assert!(seen.insert(text[..text.find(']').unwrap()].to_string()), "{text}");
+                }
+            }
+        }
+        // None collides with the basic card's own fixed prompts on the same server.
+        for (content, prompt) in crate::baseline::CONTENT {
+            let card = crate::baseline::card_decode_text(0, content, prompt);
+            assert!(!seen.contains(&card[..card.find(']').unwrap()]));
+        }
+        let point = Point { prompt_sha256: Some(crate::text::prompts_sha256(&first.timed)), ..Point::default() };
+        assert_eq!(point.prompt_sha256.as_deref(), Some(crate::text::prompt_sha256(&first.timed[0]).as_str()));
+        let sweep = Sweep { decode_prompts: Some(crate::text::DECODE_PROMPTS.into()), ..Sweep::default() };
+        assert_eq!(serde_json::to_value(&sweep).unwrap()["decode_prompts"], crate::text::DECODE_PROMPTS);
     }
 
     #[test]
