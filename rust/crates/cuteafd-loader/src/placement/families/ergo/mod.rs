@@ -302,8 +302,28 @@ pub fn local_package(
             .ok_or_else(|| anyhow::Error::new(MissingLocalPackage(format!("{name}/tp{gpus}"))))?;
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("manifest.json"))?)?;
-        let scratch = inventory::fp8moe_scratch_bytes(&value, &format!("tp{gpus}"), rows)?
-            .with_context(|| format!("missing {name} tp{gpus} scratch for {rows} rows"))?;
+        let layout = format!("tp{gpus}");
+        let expected_weights = match fp8.format() {
+            crate::formats::fp8_experts::ExpertFormat::Mxfp4 => "mxfp4",
+            crate::formats::fp8_experts::ExpertFormat::Fp8Block128 => "fp8",
+            crate::formats::fp8_experts::ExpertFormat::Mxfp8 => "mxfp8",
+            crate::formats::fp8_experts::ExpertFormat::Nvfp4 => "nvfp4",
+            crate::formats::fp8_experts::ExpertFormat::Bf16 => "bf16",
+        };
+        let scratch = inventory::fp8moe_scratch_bytes(&value, &layout, rows)?
+            .with_context(|| format!("missing {name} {layout} scratch for {rows} rows"))?;
+        let info = &value["layouts"][&layout];
+        ensure!(
+            shape.activation == cuteafd_core::ExpertActivation::Relu2
+                && info["activation"].as_str() == Some("relu2"),
+            "{name} {layout}: expected ReLU^2 activation for Ergo, found {:?}",
+            info["activation"].as_str()
+        );
+        ensure!(
+            info["weights"].as_str() == Some(expected_weights),
+            "{name} {layout}: checkpoint uses {expected_weights} weights, manifest declares {:?}",
+            info["weights"].as_str()
+        );
         let workspace = scratch
             + 3 * rows * 4
             + combine_tables_bytes(usize::try_from(rows)?) as u64;

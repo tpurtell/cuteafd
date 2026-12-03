@@ -187,11 +187,12 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
 use cuteafd_core::tp_units::package_width_keys;
 
 /// Central pre-export Spark slicing/world contract for Ergo (`ergo:mxfp4` TP2..=8 K32,
-/// `ergo:exl3` TP1..=8 K128) used only when `spark-package-ranges.json` does not yet carry an
-/// exported Ergo entry. Shared with header-only exact slicing in `formats::fp8_experts`.
+/// `ergo:exl3` TP1/2/4/6/7/8 K128 matching the exported `ergo_exl3_rank` widths) used
+/// only when `spark-package-ranges.json` does not yet carry an exported Ergo entry.
+/// Shared with header-only exact slicing in `formats::fp8_experts`.
 pub(crate) fn pre_export_ergo_policy(mxfp4: bool) -> (cuteafd_core::tp_units::NativeLayout, Vec<usize>, usize) {
     let unit = if mxfp4 { 32 } else { 128 };
-    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { (1..=8).collect() };
+    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { vec![1, 2, 4, 6, 7, 8] };
     let policy = cuteafd_core::tp_units::NativeLayout {
         unit_columns: unit,
         legacy_unit_columns: unit,
@@ -375,11 +376,21 @@ mod tests {
         }
 
         let (exl3_policy, exl3_worlds, _) = pre_export_ergo_policy(false);
-        assert_eq!(exl3_worlds, (1..=8).collect::<Vec<_>>());
+        assert_eq!(exl3_worlds, vec![1, 2, 4, 6, 7, 8]);
+        for world in [3, 5] {
+            assert!(!exl3_policy.exact_storage(world));
+            assert!(matches!(
+                spark_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
+        }
+        let exported_widths = [512, 640, 768, 1024, 2048, 4096];
         for world in exl3_worlds {
             assert!(exl3_policy.exact_storage(world));
             let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
             assert_eq!(recipe.slicing, Slicing::Blocks(128));
+            assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
+            assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
         }
     }
 

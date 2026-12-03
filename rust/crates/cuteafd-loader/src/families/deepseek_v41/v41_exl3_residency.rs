@@ -180,7 +180,7 @@ impl OfficialV41Catalog {
         }
         let name = self.post_expert_norm_name(first_layer)?;
         self.tensor(&name).ok()?;
-        let down = self.exl3()?.naming.projection(false, first_layer, 0, V41Exl3ProjectionKind::Down);
+        let down = self.exl3()?.naming.projection(false, first_layer, 0, V41Exl3ProjectionKind::Down)?;
         let prefix = down.split_once(".experts.")?.0
             .replacen(&format!("layers.{first_layer}"), "layers.{layer}", 1);
         Some(ExpertOutputNormDescriptor {
@@ -201,7 +201,7 @@ impl OfficialV41Catalog {
     /// `...layers.L.mlp.experts.post_expert_norm.weight` in the checkpoint's EXL3 naming.
     fn post_expert_norm_name(&self, layer: usize) -> Option<String> {
         let manifest = self.exl3()?;
-        let down = manifest.naming.projection(false, layer, 0, V41Exl3ProjectionKind::Down);
+        let down = manifest.naming.projection(false, layer, 0, V41Exl3ProjectionKind::Down)?;
         down.split_once(".experts.").map(|(prefix, _)| format!("{prefix}.experts.post_expert_norm.weight"))
     }
 
@@ -270,7 +270,9 @@ impl V41Exl3Manifest {
         let kinds = V41Exl3ProjectionKind::for_gated(self.experts.activation.is_gated());
         let projections = (0..experts).flat_map(|expert| kinds.iter().copied().map(move |kind| (expert, kind)))
             .map(|(expert, kind)| {
-                let p = self.projections.get(&self.naming.projection(draft, index, expert, kind))
+                let name = self.naming.projection(draft, index, expert, kind)
+                    .with_context(|| format!("missing EXL3 projection naming for {kind:?}"))?;
+                let p = self.projections.get(&name)
                     .context("missing EXL3 resident projection")?;
                 Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
@@ -316,7 +318,10 @@ impl V41Exl3Manifest {
         for &kind in kinds {
             let projection = kind.slot();
             for expert in 0..plan.experts {
-                let p = &self.projections[&self.naming.projection(false, index, expert, kind)];
+                let name = self.naming.projection(false, index, expert, kind)
+                    .with_context(|| format!("missing EXL3 compact projection naming for {kind:?}"))?;
+                let p = self.projections.get(&name)
+                    .context("missing EXL3 compact projection")?;
                 let tier = plan.tiers.binary_search(&p.bits).map_err(|_| anyhow::anyhow!("missing compact EXL3 tier"))?;
                 offsets[expert][projection] = sizes[tier][projection];
                 let bytes = self.experts.hidden.checked_mul(widths[expert])
@@ -350,7 +355,10 @@ impl V41Exl3Manifest {
             for (slot, loads) in loads.chunks_exact_mut(3).enumerate() {
                 let kind = kinds[slot];
                 let projection = kind.slot();
-                let p = &self.projections[&self.naming.projection(false, index, expert, kind)];
+                let name = self.naming.projection(false, index, expert, kind)
+                    .with_context(|| format!("missing EXL3 compact projection naming for {kind:?}"))?;
+                let p = self.projections.get(&name)
+                    .context("missing EXL3 compact projection")?;
                 for load in loads {
                     load.expert = Some(expert);
                     if load.tensor.ends_with(".trellis") {
@@ -403,9 +411,11 @@ impl V41Exl3Manifest {
         for expert in 0..experts {
             let mut row = Vec::new();
             for &kind in kinds {
+                let name = self.naming.projection(draft, index, expert, kind)
+                    .with_context(|| format!("missing EXL3 projection naming for {kind:?}"))?;
                 let p = self
                     .projections
-                    .get(&self.naming.projection(draft, index, expert, kind))
+                    .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
                     (2..=6).contains(&p.bits),
@@ -1018,5 +1028,19 @@ pub(super) mod tests {
         let mul1_plan = mul1_manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap();
         let mul1_json: serde_json::Value = serde_json::to_value(&mul1_plan).unwrap();
         assert_eq!(mul1_json["codebook"], serde_json::json!("mul1"));
+    }
+
+    #[test]
+    fn ungated_naming_with_gated_activation_errors_instead_of_panicking() {
+        let mut manifest = fixture_geometry(&[4], 512, 256, 2);
+        manifest.naming = crate::families::deepseek_v41::v41_exl3::V41Exl3Naming::HeaderDerivedUngated {
+            prefix: "layers".into(),
+            module: "feed_forward".into(),
+            stems: ["up_proj".into(), "down_proj".into()],
+        };
+        manifest.experts.activation = cuteafd_core::ExpertActivation::SiluUnclamped;
+        assert!(manifest.residency(V41Exl3Layer::Backbone(0), 1, 0).is_err());
+        assert!(manifest.resident_arena_bytes(V41Exl3Layer::Backbone(0), 1, 0, true).is_err());
+        assert!(manifest.balanced_residency(V41Exl3Layer::Backbone(0), 1, 0).is_err());
     }
 }

@@ -26,6 +26,14 @@ pub(super) struct Fp8Group {
 
 impl Fp8Group {
     fn plan(catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig) -> Result<Vec<Self>> {
+        Self::plan_for_family(catalog, config, cuteafd_core::expert_geometry().family())
+    }
+
+    fn plan_for_family(
+        catalog: &OfficialV41Catalog,
+        config: &NativeExpertServiceConfig,
+        geometry_family: Option<&'static str>,
+    ) -> Result<Vec<Self>> {
         use cuteafd_loader::formats::fp8_experts::ExpertFormat;
         let tensors = catalog.fp8().context("native expert groups require checkpoint tensors")?;
         config.spark_world()?;
@@ -47,11 +55,8 @@ impl Fp8Group {
                 directory = fp8::nvfp4_wire_sibling(&directory).filter(|path| path.is_dir()).with_context(||
                     format!("NVFP4 wire ingress needs the installed {}-nvfp4w sibling", directory.display()))?;
             }
-            let family = fp8::package_family(cuteafd_core::expert_geometry().family(), tensors.format());
-            let format = match tensors.format() {
-                ExpertFormat::Nvfp4 => "nvfp4", ExpertFormat::Bf16 => "bf16",
-                ExpertFormat::Mxfp8 => "mxfp8", _ => "fp8",
-            };
+            let family = fp8::package_family(geometry_family, tensors.format());
+            let format = fp8::recipe_format(family, tensors.format());
             super::backend::validate_fp8_recipe(&format!("{family}:{format}"), tensors.shape().intermediate,
                 config.world, &directory,
                 cuteafd_loader::plan::experts::spark_recipe(&format!("{family}:{format}"),
@@ -126,6 +131,10 @@ impl<'a> WarmModules<'a> {
             return Ok(Self::Exlr8(programs));
         }
         if catalog.fp8().is_some() {
+            ensure!(
+                !catalog.per_expert_output_norm() && !cuteafd_core::expert_geometry().partial_replies(),
+                "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
+            );
             let mut groups = Fp8Group::plan(catalog, config)?;
             for group in &mut groups {
                 group.modules = Some(Fp8Modules::load(&group.directory, group.bf16_directory.as_deref(), &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
@@ -217,6 +226,121 @@ mod tests {
         for handoff in [".spawn(", "spawn_blocking(", ".await"] {
             assert!(!owner.contains(handoff), "CUDA owner handed off through {handoff}");
         }
+    }
+
+    #[test]
+    fn ergo_mxfp4_group_plan_uses_ergo_mxfp4_recipe_and_warm_load_fails_closed() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        const CHILD: &str = "CUTEAFD_TEST_ERGO_FP8_MODULES";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::ergo_mxfp4_group_plan_uses_ergo_mxfp4_recipe_and_warm_load_fails_closed",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
+                .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Ergo FP8 module child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
+            .map_err(|prev| anyhow::anyhow!("Ergo module test requires clean geometry, found {prev:?}"))?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let sandbox = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = sandbox.path().join("ergo-mxfp4");
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(&snapshot);
+        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        assert!(catalog.fp8().is_some());
+        assert!(catalog.per_expert_output_norm());
+
+        let lib_dir = fixture.directory().join("lib");
+        let tp4_w1024 = lib_dir.join("fp8/fp8-ergo/tp4-w1024");
+        std::fs::create_dir_all(&tp4_w1024)?;
+        std::fs::hard_link(fixture.module_path(), tp4_w1024.join("libcuteafd_fp8moe.so"))?;
+
+        // ABI6 | format=2 (Mxfp4) | activation=5 (Relu2) | projection=1 (Bf16)
+        let mut words = [
+            6 | (2 << 8) | (5 << 16) | (1 << 24),
+            8192, 1024, 256, 8, 4096, 4, 7, 0, 2, 16, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+        ];
+        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
+
+        let mut config = crate::shared::experts::service::NativeExpertServiceConfig {
+            attention: Default::default(),
+            library: lib_dir.join("libnative.so"),
+            exl3_aot_dir: None,
+            exl3_schedule: Default::default(),
+            fp8_package: None,
+            snapshot,
+            exlr8_manifest: None,
+            exlr8_prefill_activations: Default::default(),
+            rank: 0,
+            world: 4,
+            model_admission: Some(cuteafd_transport::worker_selection::ModelAdmission {
+                executions: cuteafd_core::SparkExecutions::admit(&[16], 4096, 4096, 1, &[16, 4096])?,
+                endpoints: vec![cuteafd_core::SparkEndpoint {
+                    ring_depth: None,
+                    capacity: 4096,
+                    ingress: cuteafd_core::SparkIngress::Fp8K32,
+                    partial_reply_bytes: None,
+                }],
+                rings: cuteafd_core::SparkRings {
+                    max_frame_bytes: 64 << 20,
+                    depth: 4,
+                    slot_bytes: 8 << 20,
+                    alignment: 4096,
+                },
+            }),
+            selected_layers: Some(vec![1]),
+            capacity: 4096,
+            device_budget: 1 << 40,
+            max_frame_bytes: 64 << 20,
+            rdma_endpoints: 1,
+            declared_world: crate::shared::spark_topology::world(4)?,
+            native_spark_roles: crate::shared::experts::service::NativeSparkRoles::Mxfp4,
+            bf16_ingress: false,
+            encoder: None,
+            audio_encoder: None,
+        };
+
+        let groups = super::Fp8Group::plan(&catalog, &config)?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].layers, vec![1]);
+        assert_eq!(groups[0].directory, tp4_w1024);
+        assert_eq!(
+            groups[0].slicing,
+            cuteafd_loader::formats::fp8_experts::Slicing::Blocks(32)
+        );
+
+        // Incompatible package activation (SiLU instead of ReLU^2) must be rejected.
+        words[0] = 6 | (2 << 8) | (1 << 16) | (1 << 24);
+        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
+        assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+
+        // Worker module startup fails closed for partial-reply Ergo until MXFP4 partial replies exist.
+        words[0] = 6 | (2 << 8) | (5 << 16) | (1 << 24);
+        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
+        let error = super::WarmModules::load(&library, &catalog, &config, None)
+            .err()
+            .context("Ergo MXFP4 WarmModules::load must fail closed without partial-reply support")?;
+        assert!(error.to_string().contains("partial-reply"), "{error:#}");
+
+        // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
+        config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));
+        assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+        Ok(())
     }
 
 }

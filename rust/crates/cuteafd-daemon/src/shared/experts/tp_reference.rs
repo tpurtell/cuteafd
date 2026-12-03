@@ -339,25 +339,26 @@ fn exl3_projection(catalog: &OfficialV41Catalog, name: &str, input: &[f64],
 fn exl3_expert(catalog: &OfficialV41Catalog, geometry: ExpertGeometry, layer: usize,
     id: usize, input: &[(usize, f64)], columns: &[usize]) -> Result<Vec<f64>> {
     let manifest = catalog.exl3().context("EXL3 manifest")?;
-    let name = |kind| manifest.naming.projection(false, layer, id, kind);
+    let name = |kind| manifest.naming.projection(false, layer, id, kind)
+        .with_context(|| format!("missing EXL3 {kind:?} projection in ungated naming"));
     let mut x = vec![0.; geometry.hidden as usize];
     for &(column, value) in input { x[column] += value; }
     // EXL3 is compared to the unrounded mathematical source oracle, including
     // normalized rotations, rather than the candidate's staged BF16 tensors.
     let activation = geometry.activation();
     let hidden: Vec<_> = if activation.is_gated() {
-        let gate = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Gate), &x, None)?;
-        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up), &x, None)?;
+        let gate = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Gate)?, &x, None)?;
+        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up)?, &x, None)?;
         gate.into_iter().zip(up).map(|(gate, up)| {
             let (gate, up) = geometry.swiglu_limit().map_or((gate, up), |limit|
                 (gate.min(f64::from(limit)), up.clamp(-f64::from(limit), f64::from(limit))));
             gate / (1. + (-gate).exp()) * up
         }).collect()
     } else {
-        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up), &x, None)?;
+        let up = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Up)?, &x, None)?;
         up.into_iter().map(|up| f64::from(activation.evaluate_ungated(up as f32))).collect()
     };
-    let out = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Down), &hidden, Some(columns))?;
+    let out = exl3_projection(catalog, &name(V41Exl3ProjectionKind::Down)?, &hidden, Some(columns))?;
     Ok(columns.iter().map(|&column| out[column]).collect())
 }
 

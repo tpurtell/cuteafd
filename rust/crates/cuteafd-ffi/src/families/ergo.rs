@@ -317,6 +317,7 @@ enum OperandAccess {
     WriteOrExactAlias(usize),
 }
 
+#[derive(Clone, Copy)]
 struct OperandCheck {
     buf: Buffer,
     bytes: usize,
@@ -349,8 +350,34 @@ impl OperandCheck {
 }
 
 fn validate_operands(label: &str, ops: &[OperandCheck]) -> Result<()> {
+    validate_operands_on_device(label, None, None, ops)
+}
+
+fn validate_program_operands(program: &Program<'_>, label: &str, ops: &[OperandCheck]) -> Result<()> {
+    let current = program.current_device_id()?;
+    validate_operands_on_device(label, program.loaded_device_id(), current, ops)
+}
+
+fn validate_operands_on_device(
+    label: &str,
+    expected_device: Option<i32>,
+    current_device: Option<i32>,
+    ops: &[OperandCheck],
+) -> Result<()> {
     let device = ops.first().context("empty operand list")?.buf.device_id;
     ensure!(device >= 0, "{label}: operands require device storage");
+    if let Some(loaded) = expected_device {
+        ensure!(
+            device == loaded,
+            "{label}: operands reside on CUDA device {device}, expected loaded program device {loaded}"
+        );
+    }
+    if let Some(current) = current_device {
+        ensure!(
+            device == current,
+            "{label}: operands reside on CUDA device {device}, active CUDA device is {current}"
+        );
+    }
     let mut ranges = Vec::with_capacity(ops.len());
     for (idx, op) in ops.iter().enumerate() {
         ensure!(
@@ -534,11 +561,19 @@ impl<'a> Mxfp4Partials<'a> {
             OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16),
             OperandCheck::write(b.scratch, scratch_needed, 16),
         ];
-        validate_operands("ergo_mxfp4_partials", &ops)
+        validate_program_operands(&self.program, "ergo_mxfp4_partials", &ops)
     }
 
     /// # Safety
-    /// All buffers must reside on one CUDA device and stay valid until queued work on `stream` completes.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay live and unmodified
+    ///   through `stream` completion.
+    /// - `row_map[0..b.region_rows]` entries (`u32`) are unsigned token row
+    ///   indices: values `< b.rows` address rows in `b.x` and `b.ids`, while
+    ///   sentinel values `>= b.rows` zero the slot's partial outputs.
+    /// - `ids[0..b.rows, 0..TOPK]` entries (`i32`) for active rows are valid
+    ///   expert indices in `0..EXPERTS` (`0..256`); entries `< 0` or
+    ///   `>= EXPERTS` act as masked-route sentinels whose partials are zeroed.
     pub unsafe fn launch(&self, b: &Mxfp4PartialsBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -546,7 +581,7 @@ impl<'a> Mxfp4Partials<'a> {
             b.down.ptr, b.down_scale.ptr, b.row_map.ptr, b.out.ptr, b.scratch.ptr,
         ];
         let scalars = [Scalar::I32(b.region_rows as i32), Scalar::I32(b.rows as i32)];
-        // SAFETY: pointer count, order, scalar types, alignments, extents, and writer disjointness checked above.
+        // SAFETY: pointer count, order, scalar types, alignments, extents, device identity, and writer disjointness checked above.
         unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
 }
@@ -608,11 +643,24 @@ impl<'a> TpCombine<'a> {
             OperandCheck::read(b.scale, EXPERTS * HIDDEN * 4, 16),
             OperandCheck::write(b.out, b.rows * HIDDEN * 2, 16),
         ];
-        validate_operands("ergo_tp_combine", &ops)
+        validate_program_operands(&self.program, "ergo_tp_combine", &ops)
     }
 
     /// # Safety
-    /// Device pointers inside `rank_regions` must point to valid partial reply planes owned by the caller.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay live and unmodified
+    ///   through `stream` completion.
+    /// - `rank_regions[0..b.ranks]` must contain valid non-null,
+    ///   16-byte-aligned device pointers on that same device, each backing at
+    ///   least `b.region_rows * TOPK * self.format.row_bytes()` bytes,
+    ///   **strictly disjoint from `b.out`**, and unmodified through `stream`
+    ///   completion.
+    /// - `row_map[0..b.region_rows]` entries (`u32`) are unsigned token row
+    ///   indices: values `< b.rows` write combined output to `b.out[row, :]`,
+    ///   while sentinel values `>= b.rows` skip writing.
+    /// - `ids[0..b.rows, 0..TOPK]` entries (`u32`) for active rows are valid
+    ///   expert indices in `0..EXPERTS` (`0..256`); sentinel values `>= EXPERTS`
+    ///   skip reading `rank_regions` and `scale`.
     pub unsafe fn launch(&self, b: &TpCombineBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -624,7 +672,7 @@ impl<'a> TpCombine<'a> {
             Scalar::I32(b.region_rows as i32),
             Scalar::I32(b.rows as i32),
         ];
-        // SAFETY: pointer order, scalar types, alignments, extents, and writer disjointness checked above.
+        // SAFETY: pointer order, scalar types, alignments, extents, device identity, and writer disjointness checked above.
         unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
 }
@@ -676,11 +724,18 @@ impl<'a> QkvPost<'a> {
     }
 
     fn validate_launch(&self, b: &QkvPostBatch) -> Result<()> {
-        validate_qkv_post_launch(self.heads, self.kv_heads, self.kind, self.record_bytes, b)
+        validate_qkv_post_launch_on(Some(&self.program), self.heads, self.kv_heads, self.kind, self.record_bytes, b)
     }
 
     /// # Safety
-    /// `slots`, `positions`, and rotary tables must be in bounds for `cache` and `cos`/`sin`.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay valid through
+    ///   `stream` completion.
+    /// - Non-negative `positions[0..b.rows]` (`i64`) on `Swa` layers must be in
+    ///   bounds of `b.cos`/`b.sin`; negative entries (`< 0`) mark inactive rows
+    ///   without table reads. Non-negative `slots[0..b.rows]` (`i64`) must
+    ///   index allocated `record_bytes` slots in `b.cache`; negative entries
+    ///   skip writing to `b.cache`.
     pub unsafe fn launch(&self, b: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -697,9 +752,11 @@ impl<'a> QkvPost<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct AttentionFullBatch {
     pub rows: usize,
+    /// Number of `int32` page-table columns per row (must be `>= 1`).
     pub table_stride: usize,
-    /// True for single-sequence shared prefill page tables (`[1, table_stride]`);
-    /// false for batched decode tables (`[rows, table_stride]`).
+    /// True for single-sequence shared prefill page tables (`[1, table_stride]`):
+    /// [`AttentionFull::launch`] sends scalar `table_stride = 0` so every query
+    /// row reads row 0 of `page_table`. False for batched decode tables (`[rows, table_stride]`).
     pub shared_page_table: bool,
     pub q: Buffer,
     pub kv: Buffer,
@@ -743,16 +800,29 @@ impl<'a> AttentionFull<'a> {
         Ok(())
     }
 
+    /// Scalar ABI arguments `[rows, table_stride]` matching [`AttentionFullBatch::shared_page_table`].
+    pub fn launch_scalars(b: &AttentionFullBatch) -> [Scalar; 2] {
+        let kernel_stride = if b.shared_page_table { 0 } else { b.table_stride as i32 };
+        [Scalar::I32(b.rows as i32), Scalar::I32(kernel_stride)]
+    }
+
     fn validate_launch(&self, b: &AttentionFullBatch) -> Result<()> {
-        validate_attention_full_launch(self.heads, self.record_bytes, b)
+        validate_attention_full_launch_on(Some(&self.program), self.heads, self.record_bytes, b)
     }
 
     /// # Safety
-    /// Page-table entries and KV positions must address valid allocated pages in `kv`.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay valid through
+    ///   `stream` completion.
+    /// - `positions[0..b.rows]` (`i64`) and `page_table` entries (`i32`) must
+    ///   stay in `0..table_stride * PAGE_ROWS` and reference valid allocated
+    ///   pages in `b.kv` (`positions < 0` act as empty-key sentinels).
+    /// - When `b.shared_page_table` is `true`, `b.page_table` backs
+    ///   `[1, b.table_stride]` and `table_stride = 0` is emitted to broadcast row 0.
     pub unsafe fn launch(&self, b: &AttentionFullBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.q.ptr, b.kv.ptr, b.positions.ptr, b.page_table.ptr, b.out.ptr];
-        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.table_stride as i32)];
+        let scalars = Self::launch_scalars(b);
         // SAFETY: validated operand extents, alignments, device id, and writer disjointness.
         unsafe { self.program.launch(&ptrs, &scalars, stream) }
     }
@@ -807,11 +877,17 @@ impl<'a> AttentionSwa<'a> {
     }
 
     fn validate_launch(&self, b: &AttentionSwaBatch) -> Result<()> {
-        validate_attention_swa_launch(self.heads, self.record_bytes, b)
+        validate_attention_swa_launch_on(Some(&self.program), self.heads, self.record_bytes, b)
     }
 
     /// # Safety
-    /// `ring_slots`, `positions`, and `seq_first` must index allocated 576-record SWA rings.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay valid through
+    ///   `stream` completion.
+    /// - `ring_slots[0..b.rows]` (`i64`) and `seq_first[0..b.rows]` (`i32`, in
+    ///   `0..b.rows`) together with `positions[0..b.rows]` (`i64`, `< 0` for
+    ///   inactive rows) must index allocated `576`-record rings in `b.ring` and
+    ///   valid rows in `b.kv_step`.
     pub unsafe fn launch(&self, b: &AttentionSwaBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -867,11 +943,16 @@ impl<'a> SwaCommit<'a> {
     }
 
     fn validate_launch(&self, b: &SwaCommitBatch) -> Result<()> {
-        validate_swa_commit_launch(self.record_bytes, b)
+        validate_swa_commit_launch_on(Some(&self.program), self.record_bytes, b)
     }
 
     /// # Safety
-    /// `ring_slots` and `seq_first` must index valid 576-record rings owned by the caller.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay valid through
+    ///   `stream` completion.
+    /// - Non-negative `ring_slots[0..b.rows]` (`i64`) and `seq_first[0..b.rows]`
+    ///   (`i32` in `0..b.rows` or sentinel) must index allocated `576`-record
+    ///   rings in `b.ring` without write collisions.
     pub unsafe fn launch(&self, b: &SwaCommitBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.kv_step.ptr, b.ring.ptr, b.ring_slots.ptr, b.seq_first.ptr];
@@ -881,7 +962,19 @@ impl<'a> SwaCommit<'a> {
     }
 }
 
+#[cfg(test)]
 fn validate_qkv_post_launch(
+    heads: usize,
+    kv_heads: usize,
+    kind: AttentionKind,
+    record_bytes: usize,
+    b: &QkvPostBatch,
+) -> Result<()> {
+    validate_qkv_post_launch_on(None, heads, kv_heads, kind, record_bytes, b)
+}
+
+fn validate_qkv_post_launch_on(
+    program: Option<&Program<'_>>,
     heads: usize,
     kv_heads: usize,
     kind: AttentionKind,
@@ -905,10 +998,23 @@ fn validate_qkv_post_launch(
         OperandCheck::write(b.query, query_bytes, 16),
         OperandCheck::dyn_inout(b.cache, record_bytes, 16),
     ];
-    validate_operands("ergo_qkv_post", &ops)
+    match program {
+        Some(program) => validate_program_operands(program, "ergo_qkv_post", &ops),
+        None => validate_operands("ergo_qkv_post", &ops),
+    }
 }
 
+#[cfg(test)]
 fn validate_attention_full_launch(
+    heads: usize,
+    record_bytes: usize,
+    b: &AttentionFullBatch,
+) -> Result<()> {
+    validate_attention_full_launch_on(None, heads, record_bytes, b)
+}
+
+fn validate_attention_full_launch_on(
+    program: Option<&Program<'_>>,
     heads: usize,
     record_bytes: usize,
     b: &AttentionFullBatch,
@@ -932,10 +1038,23 @@ fn validate_attention_full_launch(
         OperandCheck::read(b.page_table, table_bytes, 4),
         OperandCheck::write(b.out, q_bytes, 16),
     ];
-    validate_operands("ergo_attention_full", &ops)
+    match program {
+        Some(program) => validate_program_operands(program, "ergo_attention_full", &ops),
+        None => validate_operands("ergo_attention_full", &ops),
+    }
 }
 
+#[cfg(test)]
 fn validate_attention_swa_launch(
+    heads: usize,
+    record_bytes: usize,
+    b: &AttentionSwaBatch,
+) -> Result<()> {
+    validate_attention_swa_launch_on(None, heads, record_bytes, b)
+}
+
+fn validate_attention_swa_launch_on(
+    program: Option<&Program<'_>>,
     heads: usize,
     record_bytes: usize,
     b: &AttentionSwaBatch,
@@ -954,10 +1073,22 @@ fn validate_attention_swa_launch(
         OperandCheck::read(b.seq_first, first_bytes, 4),
         OperandCheck::write(b.out, q_bytes, 16),
     ];
-    validate_operands("ergo_attention_swa", &ops)
+    match program {
+        Some(program) => validate_program_operands(program, "ergo_attention_swa", &ops),
+        None => validate_operands("ergo_attention_swa", &ops),
+    }
 }
 
+#[cfg(test)]
 fn validate_swa_commit_launch(record_bytes: usize, b: &SwaCommitBatch) -> Result<()> {
+    validate_swa_commit_launch_on(None, record_bytes, b)
+}
+
+fn validate_swa_commit_launch_on(
+    program: Option<&Program<'_>>,
+    record_bytes: usize,
+    b: &SwaCommitBatch,
+) -> Result<()> {
     ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_swa_commit: invalid rows {}", b.rows);
     let step_bytes = b.rows.checked_mul(record_bytes).context("kv_step overflow")?;
     let idx_bytes = b.rows.checked_mul(8).context("ring_slots overflow")?;
@@ -968,7 +1099,10 @@ fn validate_swa_commit_launch(record_bytes: usize, b: &SwaCommitBatch) -> Result
         OperandCheck::read(b.ring_slots, idx_bytes, 8),
         OperandCheck::read(b.seq_first, first_bytes, 4),
     ];
-    validate_operands("ergo_swa_commit", &ops)
+    match program {
+        Some(program) => validate_program_operands(program, "ergo_swa_commit", &ops),
+        None => validate_operands("ergo_swa_commit", &ops),
+    }
 }
 
 /// Batch arguments for [`Norm::launch`].
@@ -1017,11 +1151,13 @@ impl<'a> Norm<'a> {
             OperandCheck::read(b.weight, HIDDEN * 4, 16),
             OperandCheck::write(b.out, out_bytes, 16),
         ];
-        validate_operands("ergo_norm", &ops)
+        validate_program_operands(&self.program, "ergo_norm", &ops)
     }
 
     /// # Safety
-    /// All F32/BF16 buffers must stay live on `stream` until execution completes.
+    /// Every buffer in `b` and `stream` must belong to the CUDA device where
+    /// `self` was loaded (and active at launch), and stay live and unmodified
+    /// through `stream` completion.
     pub unsafe fn launch(&self, b: &NormBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.x.ptr, b.weight.ptr, b.out.ptr];
@@ -1073,11 +1209,14 @@ impl<'a> ResidualGate<'a> {
             // Kernel allows in-place `out == residual` ONLY when pointer, device, and extent match.
             OperandCheck::write_or_exact_alias(b.out, row_bytes, 16, 1),
         ];
-        validate_operands("ergo_residual_gate", &ops)
+        validate_program_operands(&self.program, "ergo_residual_gate", &ops)
     }
 
     /// # Safety
-    /// Buffers must reside on one device; `out` may equal `residual` identically or be disjoint from all inputs.
+    /// Every buffer in `b` and `stream` must belong to the CUDA device where
+    /// `self` was loaded (and active at launch) and stay live until `stream`
+    /// completes; `out` may equal `residual` identically or be disjoint from all
+    /// inputs.
     pub unsafe fn launch(&self, b: &ResidualGateBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.branch.ptr, b.residual.ptr, b.b.ptr, b.r.ptr, b.out.ptr];
@@ -1204,11 +1343,13 @@ impl<'a> Exl3Rank<'a> {
             OperandCheck::write(b.down_accum, scratch[8], 16),
             OperandCheck::write(b.output, b.rows * HIDDEN * 4, 16),
         ];
-        validate_operands("ergo_exl3_rank", &ops)
+        validate_program_operands(&self.program, "ergo_exl3_rank", &ops)
     }
 
     /// # Safety
-    /// All weight, scratch, input, and output buffers must live on one device until `stream` completes.
+    /// All weight, scratch, input, and output buffers in `b` as well as `stream`
+    /// must belong to the CUDA device where `self` was loaded (and active at
+    /// launch), and remain live and unmodified until `stream` completes.
     pub unsafe fn launch(&self, b: &Exl3RankBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -1289,11 +1430,17 @@ impl<'a> Exl3Route<'a> {
             OperandCheck::read(b.slots, b.rows * 4, 4),
             out_op,
         ];
-        validate_operands(self.kind.program_name(), &ops)
+        validate_program_operands(&self.program, self.kind.program_name(), &ops)
     }
 
     /// # Safety
-    /// Slot indices must reference unique in-range destinations inside `output` (or valid rows inside `source`).
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay valid through
+    ///   `stream` completion.
+    /// - `slots[0..b.rows]` (`i32`) entries in `0..(b.region_rows * TOPK)`
+    ///   address `source[slot / TOPK]` (`Gather`) or `output[slot]` (`Scatter`,
+    ///   strictly unique across `0..b.rows` to prevent write races); entries `< 0`
+    ///   or `>= b.region_rows * TOPK` act as no-op sentinels.
     pub unsafe fn launch(&self, b: &Exl3RouteBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [b.source.ptr, b.slots.ptr, b.output.ptr];
@@ -1376,11 +1523,20 @@ impl<'a> Exl3Partial<'a> {
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
             OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16),
         ];
-        validate_operands("ergo_exl3_partial", &ops)
+        validate_program_operands(&self.program, "ergo_exl3_partial", &ops)
     }
 
     /// # Safety
-    /// All input/map/output buffers must reside on one CUDA device until work on `stream` finishes.
+    /// - Every buffer in `b` and `stream` must belong to the CUDA device where
+    ///   `self` was loaded (and active at launch), and stay live and unmodified
+    ///   through `stream` completion.
+    /// - `row_map[0..b.region_rows]` entries (`u32`) are unsigned token row
+    ///   indices: values `< b.rows` address `b.fc2[row]` and write
+    ///   `b.out[region]`, while sentinel values `>= b.rows` skip reading `b.fc2`
+    ///   and leave `b.out[region]` untouched.
+    /// - `ids[0..b.rows, 0..TOPK]` (`i32`) and `expert_map[0..EXPERTS]` (`i32`)
+    ///   must remain in `0..EXPERTS` and `0..b.local_experts` respectively (or
+    ///   carry out-of-range sentinels `< 0` / `>=` bound when unmapped).
     pub unsafe fn launch(&self, b: &Exl3PartialBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
         let ptrs = [
@@ -2056,5 +2212,99 @@ mod tests {
             &SwaCommitBatch { kv_step: buf(0xa50_0000, rows * record_bytes), ..commit_bad },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn attention_full_shared_page_table_sends_zero_table_stride_scalar() {
+        let dummy = buf(0x10_0000, 4096);
+        let shared = AttentionFullBatch {
+            rows: 17,
+            table_stride: 32,
+            shared_page_table: true,
+            q: dummy,
+            kv: dummy,
+            positions: dummy,
+            page_table: dummy,
+            out: dummy,
+        };
+        assert_eq!(
+            AttentionFull::launch_scalars(&shared),
+            [Scalar::I32(17), Scalar::I32(0)]
+        );
+        let per_row = AttentionFullBatch { shared_page_table: false, ..shared };
+        assert_eq!(
+            AttentionFull::launch_scalars(&per_row),
+            [Scalar::I32(17), Scalar::I32(32)]
+        );
+    }
+
+    #[test]
+    fn launch_validation_checks_loaded_and_active_device_identity() -> Result<()> {
+        let dev0 = [
+            OperandCheck::read(buf(0x10_0000, 4096), 4096, 16),
+            OperandCheck::write(buf(0x20_0000, 4096), 4096, 16),
+        ];
+        let mut dev1_pair = dev0;
+        dev1_pair[0].buf.device_id = 1;
+        dev1_pair[1].buf.device_id = 1;
+        // Operands agree with each other on device 1, so only loaded-device check catches the mismatch.
+        assert!(validate_operands_on_device("loaded", Some(0), Some(0), &dev1_pair).is_err());
+        assert!(validate_operands_on_device("active", Some(0), Some(1), &dev0).is_err());
+        validate_operands_on_device("match", Some(0), Some(0), &dev0).unwrap();
+
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 20)?;
+        fixture.configure_memory(&library, 1, 1 << 20)?;
+        library.cuda_set_device(0)?;
+        let entry = serde_json::json!({
+            "name": "ergo_attention_norm_pre",
+            "op": "ergo_norm",
+            "pointers": [
+                {"name": "x"},
+                {"name": "weight"},
+                {"name": "out"},
+            ],
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "capacity_rows": 4096,
+            "geometry": { "width": HIDDEN, "epsilon": NORM_EPS },
+        });
+        fixture.register_programs(&library, std::slice::from_ref(&entry))?;
+        let programs = library.programs()?.with_manifest_value(serde_json::json!({
+            "programs": [entry]
+        }))?;
+        let norm = Norm::load(&programs, NormKind::Pre)?;
+
+        let dev_buf = |dev: i32, ptr: usize, bytes: usize| Buffer {
+            ptr: ptr as *mut c_void,
+            bytes,
+            device_id: dev,
+            flags: 0,
+        };
+        let batch0 = NormBatch {
+            rows: 4,
+            x: dev_buf(0, 0x100_0000, 4 * HIDDEN * 4),
+            weight: dev_buf(0, 0x200_0000, HIDDEN * 4),
+            out: dev_buf(0, 0x300_0000, 4 * HIDDEN * 2),
+        };
+        norm.validate_launch(&batch0).unwrap();
+
+        // All operands agreeing on device 1 must still be refused by device-0 loaded program.
+        let batch1 = NormBatch {
+            rows: 4,
+            x: dev_buf(1, 0x100_0000, 4 * HIDDEN * 4),
+            weight: dev_buf(1, 0x200_0000, HIDDEN * 4),
+            out: dev_buf(1, 0x300_0000, 4 * HIDDEN * 2),
+        };
+        let err = norm.validate_launch(&batch1).unwrap_err().to_string();
+        assert!(err.contains("expected loaded program device 0"), "{err}");
+
+        // Switching active device away from device 0 must also fail validation.
+        library.cuda_set_device(1)?;
+        let switched_err = norm.validate_launch(&batch0).unwrap_err().to_string();
+        assert!(switched_err.contains("active CUDA device is 1"), "{switched_err}");
+        library.cuda_set_device(0)?;
+        Ok(())
     }
 }

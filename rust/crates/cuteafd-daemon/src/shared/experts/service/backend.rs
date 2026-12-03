@@ -713,6 +713,10 @@ pub(super) fn load_fp8<'a>(
     mut groups: Vec<super::modules::Fp8Group>,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
+    ensure!(
+        !catalog.per_expert_output_norm() && !cuteafd_core::expert_geometry().partial_replies(),
+        "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
+    );
     ensure!(!groups.is_empty(), "native expert worker has no resident groups");
     for group in &groups {
         super::super::fp8::validate_reply_formats(group.tensors.format(), cuteafd_core::spark_reply::requested())?;

@@ -157,32 +157,39 @@ impl CoreInventory {
             );
             let name = format!("{HEAD}.weight");
             let header = if let Some(meta) = checkpoint.header(&name) {
-                meta.clone()
+                Some(meta.clone())
+            } else if let Some(shard) = checkpoint.weight_map.get(&name) {
+                let path = checkpoint.snapshot.join(shard);
+                if path.is_file() {
+                    Some(
+                        crate::read_safetensors_metadata(&path)?
+                            .into_iter()
+                            .find(|meta| meta.name == name)
+                            .context("Ergo selected native head header is missing")?,
+                    )
+                } else {
+                    None
+                }
             } else {
-                let shard = checkpoint
-                    .weight_map
-                    .get(&name)
-                    .context("Ergo selected native head is not indexed")?;
-                crate::read_safetensors_metadata(&checkpoint.snapshot.join(shard))?
-                    .into_iter()
-                    .find(|meta| meta.name == name)
-                    .context("Ergo selected native head header is missing")?
+                anyhow::bail!("Ergo selected native head is not indexed");
             };
-            let padded_vocab = fp8_role(cfg, &name)
-                .stored_shape([cfg.vocab_size, cfg.hidden])?[0];
-            let valid_bf16 = header.dtype == cuteafd_core::DType::Bf16
-                && header.shape == [cfg.vocab_size, cfg.hidden];
-            let valid_fp8 = header.dtype == cuteafd_core::DType::F8E4M3
-                && (header.shape == [cfg.vocab_size, cfg.hidden]
-                    || header.shape == [padded_vocab, cfg.hidden]);
-            ensure!(
-                valid_bf16 || valid_fp8,
-                "Ergo {HEAD}: selected native target head must be BF16 [{0}, {1}] or E4M3 [{0}, {1}] / [{padded_vocab}, {1}], found {2:?} {3:?}",
-                cfg.vocab_size,
-                cfg.hidden,
-                header.dtype,
-                header.shape
-            );
+            if let Some(header) = header {
+                let padded_vocab = fp8_role(cfg, &name)
+                    .stored_shape([cfg.vocab_size, cfg.hidden])?[0];
+                let valid_bf16 = header.dtype == cuteafd_core::DType::Bf16
+                    && header.shape == [cfg.vocab_size, cfg.hidden];
+                let valid_fp8 = header.dtype == cuteafd_core::DType::F8E4M3
+                    && (header.shape == [cfg.vocab_size, cfg.hidden]
+                        || header.shape == [padded_vocab, cfg.hidden]);
+                ensure!(
+                    valid_bf16 || valid_fp8,
+                    "Ergo {HEAD}: selected native target head must be BF16 [{0}, {1}] or E4M3 [{0}, {1}] / [{padded_vocab}, {1}], found {2:?} {3:?}",
+                    cfg.vocab_size,
+                    cfg.hidden,
+                    header.dtype,
+                    header.shape
+                );
+            }
         }
         let mut inventory = Self {
             projections,
@@ -192,7 +199,7 @@ impl CoreInventory {
         for (name, shape) in expected(cfg) {
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
             let converted = checkpoint.converts_to_fp8(&name);
-            if !checkpoint.contains_tensor(&name) {
+            if !checkpoint.contains_tensor(&name) || !checkpoint.has_header(&name) {
                 continue;
             }
             let selected = checkpoint.projection(stem)?;
@@ -269,10 +276,20 @@ impl CoreInventory {
                     let stem = format!("{root}.{module}.{leaf}");
                     inventory.projections.contains_key(&stem) || inventory.native.contains_key(&stem)
                 });
-                ensure!(
-                    present == 0 || present == leaves.len() || mixed_complete,
-                    "{root}.{module}: incomplete native Ergo operator group"
-                );
+                let missing_in_absent_shard = !checkpoint.missing_shards.is_empty()
+                    && leaves.iter().any(|leaf| {
+                        let stem = format!("{root}.{module}.{leaf}");
+                        [format!("{stem}.trellis"), format!("{stem}.weight"), stem]
+                            .into_iter()
+                            .filter_map(|tensor| checkpoint.weight_map.get(&tensor))
+                            .any(|shard| checkpoint.missing_shards.contains(shard))
+                    });
+                if !missing_in_absent_shard {
+                    ensure!(
+                        present == 0 || present == leaves.len() || mixed_complete,
+                        "{root}.{module}: incomplete native Ergo operator group"
+                    );
+                }
             }
         }
         Ok(inventory)

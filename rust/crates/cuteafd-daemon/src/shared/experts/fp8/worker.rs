@@ -87,6 +87,17 @@ fn validate_worker_layers(layers: &[usize]) -> Result<()> {
     super::validate_layer_ids(layers)
 }
 
+fn ensure_combined_reply_supported(
+    request: &BackboneRequest<'_>,
+    geometry: cuteafd_core::ExpertGeometry,
+) -> Result<()> {
+    ensure!(
+        !geometry.partial_replies() && request.partial_plan()?.is_none(),
+        "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
+    );
+    Ok(())
+}
+
 impl<'a> Fp8Worker<'a> {
     pub(crate) fn capacity(&self) -> usize { self.capacity }
     /// Merged-wave device I/O beyond the ordinary owner planes: address and
@@ -146,9 +157,8 @@ impl<'a> Fp8Worker<'a> {
 
     fn stage(&mut self, request: &BackboneRequest<'_>, input: CuteafdDeviceBuffer,
         output: CuteafdDeviceBuffer, executor_id: u64) -> Result<bool> {
+        ensure_combined_reply_supported(request, cuteafd_core::expert_geometry())?;
         let Some(waves) = &mut self.waves else { return Ok(false) };
-        ensure!(request.output_dtype() == ExpertV2Dtype::Bf16 || request.partial_plan()?.is_none(),
-            "fused FP8 reply requires whole combined rows");
         if request.input_dtype() != segment_input_dtype(self.experts.module.info()) {
             waves.bypass(request.rows(), super::super::execution::waves::Bypass::Ingress);
             return Ok(false)
@@ -188,6 +198,15 @@ impl<'a> Fp8Worker<'a> {
     }
 
     pub(crate) fn with_extent(library: &'a NativeLibrary, experts: Rc<Fp8Weights<'a>>, capacity: u32,
+        scratch: Option<Rc<DeviceAllocation<'a>>>, extent: Option<cuteafd_core::OwnerExtent>) -> Result<Self> {
+        ensure!(
+            !cuteafd_core::expert_geometry().partial_replies(),
+            "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
+        );
+        Self::build_with_extent(library, experts, capacity, scratch, extent)
+    }
+
+    fn build_with_extent(library: &'a NativeLibrary, experts: Rc<Fp8Weights<'a>>, capacity: u32,
         scratch: Option<Rc<DeviceAllocation<'a>>>, extent: Option<cuteafd_core::OwnerExtent>) -> Result<Self> {
         let geometry = cuteafd_core::expert_geometry();
         let (hidden, topk, capacity) = (geometry.hidden as usize, geometry.topk as usize, capacity as usize);
@@ -300,6 +319,7 @@ impl<'a> Fp8Worker<'a> {
     fn execute(&mut self, request: &BackboneRequest<'_>, executor_id: u64, exchange: &mut HostExpertExchange,
         destination: Option<CuteafdDeviceBuffer>, hidden_view: Option<CuteafdDeviceBuffer>)
         -> Result<CuteafdDeviceBuffer> {
+        ensure_combined_reply_supported(request, cuteafd_core::expert_geometry())?;
         ensure!(request.layer() as usize == self.experts.layers[self.layer].layer,
             "request does not match the selected FP8 layer");
         ensure!(executor_id == self.executor_id, "FP8 response executor identity mismatch");
@@ -370,7 +390,6 @@ impl<'a> Fp8Worker<'a> {
         unsafe {
             if let Some(timing) = &self.timing { timing.borrow().record(0, self.stream.raw)?; }
             if compressed {
-                ensure!(request.partial_plan()?.is_none(), "FP8 fused reply requires combined rows");
                 self.experts.run_reply(&self.reply, self.layer, rows,
                     [CuteafdDeviceBuffer { ptr: hidden, bytes: hidden_bytes, ..self.inputs[0].buffer },
                      self.inputs[1].buffer, self.inputs[2].buffer, output], bf16, false,
@@ -917,6 +936,188 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ergo_partial_reply_geometry_and_requests_fail_closed() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_ERGO_FP8_WORKER";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::ergo_partial_reply_geometry_and_requests_fail_closed",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Ergo FP8 worker child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
 
+        use crate::shared::memory::HostAllocation;
+        use cuteafd_ffi::{fp8_moe::Fp8MoeModule, native_library_lifetime_fixture::Fixture};
+        use cuteafd_transport::{
+            ExpertProtocolV2Request, ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry,
+            ExpertProtocolV2RowDescriptor, ExpertV2SourceKind, PartialReplyPlan, PartialWire,
+            EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
+        };
+        cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERGO)
+            .map_err(|prev| anyhow::anyhow!("Ergo FP8 worker test requires clean geometry, found {prev:?}"))?;
+        let _ledger = FIXTURE_LEDGER.lock().unwrap_or_else(|error| error.into_inner());
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.quiet_events(&library, true)?;
+        library.cuda_set_device(7)?;
+        fixture.configure_memory(&library, 7, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        std::fs::hard_link(
+            fixture.directory().join("liblifetime_fixture.so"),
+            fixture.directory().join("libcuteafd_fp8moe.so"),
+        )?;
+
+        let geometry = cuteafd_core::expert_geometry();
+        let words = [
+            6 | (2 << 8) | (5 << 16) | (1 << 24),
+            geometry.hidden, 1024, geometry.experts, geometry.topk, geometry.intermediate,
+            4, 7, 0, 2, 16, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+        ];
+        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
+        fixture.configure_fp8_segments(&library)?;
+        // SAFETY: the fixture configured the trusted CPU ABI immediately above.
+        let module = unsafe { Fp8MoeModule::load(fixture.directory())? };
+        let weights = Rc::new(Fp8Weights {
+            layers: vec![super::super::Fp8Layer {
+                layer: 1,
+                slice: cuteafd_core::SparkSlice {
+                    unit_map: None,
+                    layer: 1,
+                    first: 0,
+                    width: 1024,
+                    stored_width: 1024,
+                    tiers: vec![],
+                    projection_counts: vec![],
+                },
+                regions: vec![None, None, None, None],
+            }],
+            module,
+            bf16_module: None,
+            tp: 4,
+            rank: 0,
+            weight_read_bytes: 256,
+        });
+
+        let extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 4096,
+            compiled: 4096,
+            staging_rows: 769,
+            buffered_units: 3,
+        };
+        let constructor_error = Fp8Worker::new(&library, weights.clone(), 4096)
+            .err()
+            .context("Fp8Worker::new must refuse partial-reply geometries")?;
+        assert!(constructor_error.to_string().contains("partial-reply"), "{constructor_error:#}");
+        let extent_error = Fp8Worker::with_extent(&library, weights.clone(), 4096, None, Some(extent))
+            .err()
+            .context("Fp8Worker::with_extent must refuse partial-reply geometries")?;
+        assert!(extent_error.to_string().contains("partial-reply"), "{extent_error:#}");
+
+        let mut worker = Fp8Worker::build_with_extent(&library, weights, 4096, None, Some(extent))?;
+        worker.prepare_waves(extent)?;
+        worker.defer(3, 769, cuteafd_core::ExecutionOwner::Prefill)?;
+        let mut exchange = HostExpertExchange::new(4096)?;
+
+        let rows = 2u32;
+        let hidden = geometry.hidden as usize;
+        let topk = geometry.topk as usize;
+        for (index, plan) in [
+            PartialReplyPlan { wide: PartialWire::Nvfp4, regions: vec![0, 0] },
+            PartialReplyPlan { wide: PartialWire::Nvfp4, regions: vec![0, 1] },
+            PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![1, 2] },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let owned = ExpertProtocolV2Request::new(
+                91 + index as u64,
+                17,
+                1,
+                geometry.hidden,
+                ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+                (0..rows)
+                    .map(|row| ExpertProtocolV2RowDescriptor {
+                        row_id: u64::from(row),
+                        source_kind: ExpertV2SourceKind::Prefill,
+                        source_request_id: 7,
+                        token_position: u64::from(row),
+                        route_offset: row * geometry.topk,
+                        route_count: geometry.topk,
+                    })
+                    .collect(),
+                (0..rows as usize * topk)
+                    .map(|route| ExpertProtocolV2RouteEntry {
+                        row_index: (route / topk) as u32,
+                        expert_id: (route % geometry.experts as usize) as u32,
+                        gate_weight: 0.25,
+                    })
+                    .collect(),
+                vec![7; rows as usize * (hidden + hidden / 32)],
+            )?
+            .with_partial_replies(plan)?;
+            let encoded = owned.encode()?;
+            let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
+            frame.bytes_mut().copy_from_slice(&encoded);
+            let view = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+            let request = BackboneRequest::parse(frame.bytes(), 4096)?;
+            let mut reply = HostAllocation::new(
+                &library,
+                EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN + request.plane_bytes()?,
+                crate::shared::memory::TEST,
+            )?;
+            reply.bytes_mut().fill(0xa5);
+            let frame_alias = library.cuda_host_buffer_device_alias(frame.buffer)?;
+            let hidden_view = CuteafdDeviceBuffer {
+                ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                bytes: view.hidden_payload().len(),
+                ..frame_alias
+            };
+            let reply_alias = library.cuda_host_buffer_device_alias(reply.buffer)?;
+            let dest = CuteafdDeviceBuffer {
+                ptr: reply_alias
+                    .ptr
+                    .cast::<u8>()
+                    .wrapping_add(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN)
+                    .cast(),
+                bytes: request.plane_bytes()?,
+                ..reply_alias
+            };
+
+            let stage_err = worker
+                .stage(&request, hidden_view, dest, worker.executor_id)
+                .err()
+                .context("Fp8Worker::stage must fail closed on partial-reply requests")?;
+            assert!(stage_err.to_string().contains("partial-reply"), "{stage_err:#}");
+
+            let exec_err = worker
+                .execute(
+                    &request,
+                    worker.executor_id,
+                    &mut exchange,
+                    Some(dest),
+                    Some(hidden_view),
+                )
+                .err()
+                .context("Fp8Worker::execute must fail closed on partial-reply requests")?;
+            assert!(exec_err.to_string().contains("partial-reply"), "{exec_err:#}");
+            assert!(reply.bytes().iter().all(|&b| b == 0xa5));
+        }
+
+        drop(worker);
+        Ok(())
+    }
 
 }

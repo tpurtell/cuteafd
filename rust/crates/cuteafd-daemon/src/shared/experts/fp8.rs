@@ -190,6 +190,17 @@ pub(super) fn package_family(family: Option<&'static str>, format: ExpertFormat)
     }
 }
 
+/// Planner recipe format suffix matching [`package_family`] for `spark_recipe`.
+pub(super) fn recipe_format(family: &str, format: ExpertFormat) -> &'static str {
+    match format {
+        ExpertFormat::Nvfp4 => "nvfp4",
+        ExpertFormat::Bf16 => "bf16",
+        ExpertFormat::Mxfp8 => "mxfp8",
+        ExpertFormat::Mxfp4 if family == "ergo" => "mxfp4",
+        ExpertFormat::Mxfp4 | ExpertFormat::Fp8Block128 => "fp8",
+    }
+}
+
 /// `<libdir>/fp8/fp8-<family>[-nvfp4a4]/tp<world>`: the package layout
 /// serving TP degree `tp` of the process expert geometry in `format` (NVFP4
 /// releases share their geometry with the FP8 ones and get packages of their
@@ -1590,6 +1601,11 @@ mod tests {
     fn package_family_includes_format_without_changing_existing_families() {
         use cuteafd_loader::formats::fp8_experts::ExpertFormat;
         assert_eq!(super::package_family(Some("mimo"), ExpertFormat::Mxfp4), "mimof");
+        assert_eq!(super::recipe_format("mimof", ExpertFormat::Mxfp4), "fp8");
+        assert_eq!(super::recipe_format("mimop", ExpertFormat::Mxfp4), "fp8");
+        assert_eq!(super::package_family(Some("ergo"), ExpertFormat::Mxfp4), "ergo");
+        assert_eq!(super::recipe_format("ergo", ExpertFormat::Mxfp4), "mxfp4");
+        assert_eq!(super::recipe_format("inkling2", ExpertFormat::Mxfp8), "mxfp8");
         for family in ["mimo", "mimop", "glm", "glmf", "qwen4", "dsv4f"] {
             assert_eq!(super::package_family(Some(family), ExpertFormat::Fp8Block128), family);
             assert_eq!(super::package_family(Some(family), ExpertFormat::Nvfp4), family);

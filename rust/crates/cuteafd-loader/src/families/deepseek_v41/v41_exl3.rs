@@ -160,9 +160,10 @@ pub enum V41Exl3Naming {
 }
 
 impl V41Exl3Naming {
-    /// The projection name (without the `.trellis`/`.suh`/... suffix).
-    pub fn projection(&self, draft: bool, layer: usize, expert: usize, kind: V41Exl3ProjectionKind) -> String {
-        match self {
+    /// The projection name (without the `.trellis`/`.suh`/... suffix), or `None`
+    /// when an ungated naming scheme is queried for `V41Exl3ProjectionKind::Gate`.
+    pub fn projection(&self, draft: bool, layer: usize, expert: usize, kind: V41Exl3ProjectionKind) -> Option<String> {
+        Some(match self {
             Self::CheckpointNative | Self::Ernie55Flash => {
                 let stem = match kind {
                     V41Exl3ProjectionKind::Gate => "w1",
@@ -215,13 +216,13 @@ impl V41Exl3Naming {
                 let stem = match kind {
                     V41Exl3ProjectionKind::Up => &stems[0],
                     V41Exl3ProjectionKind::Down => &stems[1],
-                    V41Exl3ProjectionKind::Gate => panic!("ungated EXL3 naming has no gate projection"),
+                    V41Exl3ProjectionKind::Gate => return None,
                 };
                 let prefix = if draft { "mtp" } else { prefix.as_str() };
                 if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
                 else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
             }
-        }
+        })
     }
 }
 
@@ -537,7 +538,8 @@ fn build_deepseek_v4_manifest(
         for layer in layers {
             for expert in 0..experts {
                 for &kind in V41Exl3ProjectionKind::for_gated(gated) {
-                    let name = naming.projection(draft, layer, expert, kind);
+                    let name = naming.projection(draft, layer, expert, kind)
+                        .with_context(|| format!("missing {kind:?} projection naming for layer {layer} expert {expert}"))?;
                     let module = routed.get(name.as_str()).with_context(|| format!("missing projection {name}"))?;
                     if ernie {
                         ensure!(module.bits == 4, "ERNIE routed projection {name} must use native EXL3 K4");
@@ -754,7 +756,7 @@ mod tests {
             for layer in 0..layers {
                 for expert in 0..3 {
                     for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
-                        let name = V41Exl3Naming::HfMlp.projection(draft, layer, expert, kind);
+                        let name = V41Exl3Naming::HfMlp.projection(draft, layer, expert, kind).unwrap();
                         let k = bits(&name);
                         let (input, output) = if kind == V41Exl3ProjectionKind::Down { (384, 256) } else { (256, 384) };
                         let tensors = serde_json::json!({
@@ -1417,9 +1419,26 @@ mod qwen_naming_tests {
     #[test]
     fn qwen_mtp_experts_live_under_mtp_layers() {
         let naming = V41Exl3Naming::HfLanguageModelMtp;
-        assert_eq!(naming.projection(false, 47, 511, V41Exl3ProjectionKind::Down),
-            "model.language_model.layers.47.mlp.experts.511.down_proj");
-        assert_eq!(naming.projection(true, 0, 3, V41Exl3ProjectionKind::Gate), "mtp.layers.0.mlp.experts.3.gate_proj");
+        assert_eq!(naming.projection(false, 47, 511, V41Exl3ProjectionKind::Down).as_deref(),
+            Some("model.language_model.layers.47.mlp.experts.511.down_proj"));
+        assert_eq!(naming.projection(true, 0, 3, V41Exl3ProjectionKind::Gate).as_deref(),
+            Some("mtp.layers.0.mlp.experts.3.gate_proj"));
+    }
+
+    #[test]
+    fn ungated_naming_returns_none_for_gate_without_panicking() {
+        let ungated = V41Exl3Naming::HeaderDerivedUngated {
+            prefix: "layers".into(),
+            module: "feed_forward".into(),
+            stems: ["up_proj".into(), "down_proj".into()],
+        };
+        let resolved: Vec<_> = V41Exl3ProjectionKind::ALL
+            .into_iter()
+            .map(|kind| (kind, ungated.projection(false, 1, 5, kind)))
+            .collect();
+        assert_eq!(resolved[0], (V41Exl3ProjectionKind::Gate, None));
+        assert_eq!(resolved[1], (V41Exl3ProjectionKind::Up, Some("layers.1.feed_forward.experts.5.up_proj".into())));
+        assert_eq!(resolved[2], (V41Exl3ProjectionKind::Down, Some("layers.1.feed_forward.experts.5.down_proj".into())));
     }
 
     fn k6_core_storage() -> Exl3StorageMap {

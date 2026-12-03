@@ -656,3 +656,213 @@ fn incremental_exl3_residency_matches_individual_layer_sum() {
         );
     }
 }
+
+#[test]
+fn exl3_unsupported_spark_worlds_tp3_and_tp5_refused_in_placement() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+    for unsupported in [3usize, 5] {
+        let mut opts = with_cluster(2, unsupported, &manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            !report.fits && !report.placement_supported,
+            "EXL3 TP{unsupported} lacks exported widths and must be refused"
+        );
+    }
+}
+
+fn mxfp4_fixture_tensors() -> Vec<testing::Tensor> {
+    let mut all = testing::ergo_common_and_core_tensors();
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        all.push(testing::t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+        all.push(testing::t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+        all.push(testing::t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+        all.push(testing::t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+    }
+    all
+}
+
+#[test]
+fn partial_native_snapshot_with_missing_core_or_head_shard_reports_missing_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = mxfp4_fixture_tensors();
+    let mut head_tensors = Vec::new();
+    let mut core_attn_tensors = Vec::new();
+    let mut shared_tensors = Vec::new();
+    let mut expert_tensors = Vec::new();
+    for tensor in tensors {
+        if tensor.0 == "output.weight" {
+            head_tensors.push(tensor);
+        } else if tensor.0 == "layers.0.attention.wqkv.weight" {
+            core_attn_tensors.push(tensor);
+        } else if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            expert_tensors.push(tensor);
+        } else {
+            shared_tensors.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [
+        ("head.safetensors", &head_tensors),
+        ("attn0.safetensors", &core_attn_tensors),
+        ("shared.safetensors", &shared_tensors),
+        ("experts.safetensors", &expert_tensors),
+    ] {
+        testing::write_safetensors(&dir.path().join(shard), list);
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    // Remove both the head shard and a core attention shard to simulate an incomplete download.
+    std::fs::remove_file(dir.path().join("head.safetensors")).unwrap();
+    std::fs::remove_file(dir.path().join("attn0.safetensors")).unwrap();
+    std::fs::remove_file(dir.path().join("experts.safetensors")).unwrap();
+
+    let cp = Checkpoint::open(dir.path()).unwrap();
+    assert_eq!(
+        cp.missing_shards,
+        vec![
+            "attn0.safetensors".to_string(),
+            "experts.safetensors".to_string(),
+            "head.safetensors".to_string(),
+        ]
+    );
+    let model = super::Model::open(&cp).unwrap();
+    assert!(!model.complete);
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let report = input.plan(&PlanOptions::default()).unwrap();
+    assert!(!report.fits);
+    assert_eq!(report.missing_shards, cp.missing_shards);
+}
+
+#[test]
+fn coordinator_only_snapshot_without_expert_shards_builds_role_inventories() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::plan::files::{manifest, open_role_view, ReadRole};
+
+    // 1. Native MXFP4: separate coordinator and routed-expert shards, delete expert shard.
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in mxfp4_fixture_tensors() {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    testing::write_safetensors(&mxfp4_dir.path().join("coord.safetensors"), &coord);
+    std::fs::write(
+        mxfp4_dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    let coord_role = ReadRole::Coordinator {
+        local_experts: false,
+        speculator: false,
+    };
+    let spark_role = ReadRole::Spark { rank: 0, world: 4 };
+    let coord_manifest = manifest(mxfp4_dir.path(), coord_role).unwrap();
+    assert!(coord_manifest.files.iter().any(|f| f.path == "coord.safetensors"));
+    assert!(!coord_manifest.files.iter().any(|f| f.path == "experts.safetensors"));
+    let spark_manifest = manifest(mxfp4_dir.path(), spark_role).unwrap();
+    assert!(spark_manifest.files.iter().any(|f| f.path == "experts.safetensors"));
+    assert!(!spark_manifest.files.iter().any(|f| f.path == "coord.safetensors"));
+    let mxfp4_view = CheckpointView::select(mxfp4_dir.path(), CoreView::Original).unwrap();
+    assert!(!Checkpoint::coordinator_view(&mxfp4_view, false, false)
+        .unwrap()
+        .tensors
+        .is_empty());
+
+    // 2. EXL3-MC (k8-compact): delete every experts-*.safetensors shard from disk.
+    let (mc_dir, _) = mc_snapshot();
+    for entry in std::fs::read_dir(mc_dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("experts-") && n.ends_with(".safetensors"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let k8_view = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let files = crate::plan::files::manifest_roles_view(&k8_view, &[coord_role]).unwrap();
+    assert!(files.files.iter().any(|f| f.path == "core.k8.safetensors"));
+    assert!(files.files.iter().any(|f| f.path == "shared.safetensors"));
+    assert!(!files
+        .files
+        .iter()
+        .any(|f| f.path.starts_with("experts-")));
+    assert!(!open_role_view(&k8_view, coord_role).unwrap().tensors.is_empty());
+}
+
+#[test]
+fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let manifest_path = dir.path().join("share/fp8/fp8-ergo/manifest.json");
+    let valid: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+
+    // 1. SiLU MXFP4 manifest placed under fp8-ergo must be refused rather than admitted.
+    let mut wrong_act = valid.clone();
+    wrong_act["layouts"]["tp2"]["activation"] = serde_json::json!("silu_bf16_product");
+    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_act).unwrap()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let act_report = input.plan(&opts).unwrap();
+    assert!(!act_report.fits && !act_report.placement_supported);
+    assert!(
+        act_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("ReLU^2 activation")),
+        "{:?}",
+        act_report.hints
+    );
+
+    // 2. Wrong weight format in fp8-ergo manifest (fp8 instead of mxfp4) must also be refused.
+    let mut wrong_weights = valid;
+    wrong_weights["layouts"]["tp2"]["weights"] = serde_json::json!("fp8");
+    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_weights).unwrap()).unwrap();
+    let weight_report = input.plan(&opts).unwrap();
+    assert!(!weight_report.fits && !weight_report.placement_supported);
+    assert!(
+        weight_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("mxfp4 weights")),
+        "{:?}",
+        weight_report.hints
+    );
+}

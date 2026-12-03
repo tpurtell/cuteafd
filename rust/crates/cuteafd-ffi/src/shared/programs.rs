@@ -710,12 +710,13 @@ impl<'a> Programs<'a> {
         }
         // SAFETY: loading reads the program table and loads a CUDA library on
         // the caller's current device.
+        let loaded_device = self.library.cuda_get_device().ok();
         let status = unsafe { (self.load)(*index) };
         ensure!(status != -12001,
             "loading {export} refused: insufficient resident SMs for its fused diagnostic CTA barrier");
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("loading {export} failed with CUDA status {status}"))); }
         let spec = self.spec(name)?;
-        Ok(Program { programs: self, index: *index, spec })
+        Ok(Program { programs: self, index: *index, spec, loaded_device })
     }
 
     pub fn bound(&self, name: &str, pointers: &[&str]) -> Result<BoundProgram<'a>> {
@@ -733,6 +734,7 @@ pub struct Program<'a> {
     programs: &'a Programs<'a>,
     index: u32,
     spec: &'a ProgramSpec,
+    loaded_device: Option<i32>,
 }
 
 /// A preloaded program whose native library, rather than the manifest reader,
@@ -765,6 +767,18 @@ impl<'a> Program<'a> {
     }
     pub fn spec(&self) -> &ProgramSpec {
         self.spec
+    }
+
+    /// CUDA device ordinal where this program was loaded, when the library exports `cuda_get_device`.
+    pub fn loaded_device_id(&self) -> Option<i32> {
+        self.loaded_device
+    }
+
+    /// Current active CUDA device ordinal when the library supports device queries.
+    pub fn current_device_id(&self) -> Result<Option<i32>> {
+        self.loaded_device
+            .map(|_| self.programs.library.cuda_get_device())
+            .transpose()
     }
 
     /// # Safety

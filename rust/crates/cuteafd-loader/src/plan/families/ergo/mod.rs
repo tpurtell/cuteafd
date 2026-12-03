@@ -341,19 +341,6 @@ impl Family for Ergo {
         true
     }
 
-    fn eager_expert_header(&self, name: &str) -> bool {
-        let Some((_, rest)) = indexed(name, PREFIX) else {
-            return false;
-        };
-        let Some(leaf) = rest.strip_prefix("feed_forward.") else {
-            return false;
-        };
-        matches!(
-            leaf,
-            "up_proj" | "up_proj_scale" | "down_proj" | "down_proj_scale"
-        ) || leaf.starts_with("experts.0.")
-    }
-
     fn decode_lanes(&self) -> crate::plan::decode_lanes::LaneSupport {
         crate::plan::decode_lanes::LaneSupport::One {
             reason: "initial single-lane decode execution before two-lane measurement",

@@ -115,19 +115,23 @@ pub(super) fn layout(
         }
     };
     let is_exl3 = catalog.exl3().is_some();
-    if ranks > 0 && !is_exl3 && !(2..=8).contains(&ranks) {
-        return refused(
-            report,
-            format!("Ergo MXFP4 requires 2..=8 Spark ranks (requested {ranks})"),
-            "Use 2..=8 Spark ranks for native MXFP4, or serve EXL3-MC.",
-        );
-    }
-    if ranks > 8 {
-        return refused(
-            report,
-            format!("Ergo supports at most 8 Spark ranks (requested {ranks})"),
-            "Use at most 8 Spark ranks.",
-        );
+    if ranks > 0 {
+        let package = if is_exl3 {
+            super::PACKAGE_EXL3
+        } else {
+            super::PACKAGE_MXFP4
+        };
+        if let Err(error) = crate::plan::experts::spark_recipe(package, cfg.moe_intermediate, ranks) {
+            return refused(
+                report,
+                format!("Ergo Spark TP{ranks} refused: {error}"),
+                if is_exl3 {
+                    "Use an exported Ergo EXL3 Spark world (1, 2, 4, 6, 7, or 8)."
+                } else {
+                    "Use 2..=8 Spark ranks for native MXFP4, or serve EXL3-MC."
+                },
+            );
+        }
     }
 
     let slots = opts.resolved_state_slots("ergo");

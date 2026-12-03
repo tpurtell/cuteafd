@@ -76,8 +76,11 @@ fn native_catalog_groups(catalog: &crate::OfficialV41Catalog, family: &str,
             other => other,
         };
         let format_name = match format {
-            ExpertFormat::Nvfp4 => "nvfp4", ExpertFormat::Bf16 => "bf16",
-            ExpertFormat::Mxfp8 => "mxfp8", _ => "fp8",
+            ExpertFormat::Nvfp4 => "nvfp4",
+            ExpertFormat::Bf16 => "bf16",
+            ExpertFormat::Mxfp8 => "mxfp8",
+            ExpertFormat::Mxfp4 if package_family == "ergo" => "mxfp4",
+            _ => "fp8",
         };
         let recipe = super::super::experts::spark_recipe(&format!("{package_family}:{format_name}"),
             shape.intermediate, working.spark_ranks)?;
