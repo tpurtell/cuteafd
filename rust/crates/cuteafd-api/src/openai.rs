@@ -76,12 +76,10 @@ impl ModelEncoding {
         }
     }
 
-    /// Whether chat accepts tool definitions. ERNIE serves text-only and
-    /// refuses tools (`ernie55_flash::validate_text_request`); advertised on
-    /// `/v1/models` so clients need not infer it from a rejection.
-    pub fn supports_tools(&self) -> bool {
-        !matches!(self, Self::Ernie55Flash(_))
-    }
+    /// Whether chat accepts tool definitions; advertised on `/v1/models` so
+    /// clients need not infer it from a rejection. Every family renders and
+    /// parses its checkpoint's tool protocol.
+    pub fn supports_tools(&self) -> bool { true }
 
     /// Native chat supports JSON-schema answers and strict tool schemas on
     /// every tool-capable encoding: the shared builder constructs constraints
@@ -865,8 +863,9 @@ impl Built {
 /// free of side effects except claiming a benchmark probe.
 pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value)
     -> Result<Built, Rejection> {
-    let ernie_text = matches!(profile.encoding, ModelEncoding::Ernie55Flash(_));
-    if ernie_text { ernie55_flash::validate_text_request(&body).map_err(Rejection::bad)?; }
+    if matches!(profile.encoding, ModelEncoding::Ernie55Flash(_)) {
+        ernie55_flash::prepare_request(&mut body).map_err(Rejection::bad)?;
+    }
     if matches!(profile.encoding, ModelEncoding::MiniMax(_)) {
         minimax::vision::validate_policy(&body).map_err(|message| Rejection {
             status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,
@@ -903,6 +902,10 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
     }
     let mut shield = literals::Shield::new(&body);
+    // Kimi shields while rendering. ERNIE's renderer keeps every caller-sourced
+    // string (text, tool names, arguments, results and declarations) one
+    // literal run, as the checkpoint encodes it; marker-only spans would split
+    // those BPE runs at marker boundaries.
     if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
@@ -1065,7 +1068,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     };
     let max_tokens = limits.requested_output(converted.inference_options.max_tokens).map_err(Rejection::bad)?;
     let response_validator = constraints::response_validator(response_format.as_ref()).map_err(Rejection::bad)?;
-    let tool_constraints = if ernie_text { None } else {
+    let tool_constraints = {
         let syntax = match &glm_request {
             Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
             Some((Templated::Qwen(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
@@ -1075,7 +1078,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
             Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
             Some((Templated::Hy4Flash(_), _, _)) => tools::ToolSyntax::Hy4Xml,
-            Some((Templated::Ernie55Flash(_), _, _)) => unreachable!("ERNIE text preflight"),
+            Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
             None => tools::ToolSyntax::Dsml,
         };
         tools::ToolConstraints::new(&converted.conversation.tools,
@@ -1083,7 +1086,6 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             assistance || response_format.as_ref().is_some_and(|v| v["type"] != "text"), syntax).map_err(Rejection::bad)?
     };
     let constraint = match (&profile.encoding, profile.encoding.think_close_token_id()) {
-        (ModelEncoding::Ernie55Flash(_), _) => Ok(None),
         (ModelEncoding::Inkling(_), _) => constraints::inkling_response_constraint(response_format.clone(), tool_constraints.as_ref()),
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
             constraints::response_constraint(response_format.clone(), false, tool_constraints.as_ref(), 0),
@@ -1118,7 +1120,11 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
             let (prompt, spans) = encoding.render(&raw, &thinking).map_err(Rejection::bad)?;
             direct_literals = Some(spans);
-            let parser = ernie55_flash::ErnieOutputParser::new(thinking.enabled, stop_sequences.clone());
+            let parser = ernie55_flash::ErnieOutputParser::with_stream_args(ernie55_flash::ErnieParserOptions {
+                thinking: thinking.enabled,
+                tools: (tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None)
+                    .then(|| converted.conversation.tools.clone()),
+                stop_sequences: stop_sequences.clone() }, stream_args).map_err(Rejection::bad)?;
             (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
