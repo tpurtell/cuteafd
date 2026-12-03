@@ -5,7 +5,7 @@
 
 namespace {
 using B = __nv_bfloat16;
-constexpr int Members = 8, Width = 7, Hidden = 4096, K = 256, Vocab = 201216;
+constexpr int MaxMembers = 16, Width = 7, Hidden = 4096, K = 256, Vocab = 201216;
 constexpr int Threads = 256, Warps = Threads / 32, Tile = 128;
 struct Choice { int32_t id; float score; };
 static_assert(sizeof(Choice) == 8);
@@ -139,36 +139,38 @@ __global__ void confidence(const B* hidden, const B* lookup, const B* weight, co
 // extern-C signature makes nvcc emit a local symbol instead of a dynamic ABI.
 extern "C" int32_t cuteafd_ernie55_draft_select(const float* base, const B* lookup, const B* w2,
         const B* ranges, const B* ts, const int32_t* ids, void* tiles_raw, void* out_raw,
-        int pos, int shard, int first, void* stream) {
+        int members, int pos, int shard, int first, void* stream) {
     auto* tiles = static_cast<Choice*>(tiles_raw);
     auto* out = static_cast<Choice*>(out_raw);
-    if (!base || !lookup || !w2 || !ranges || !ts || !ids || !tiles || !out || pos < 0 || pos >= Width ||
+    if (!base || !lookup || !w2 || !ranges || !ts || !ids || !tiles || !out ||
+        members < 1 || members > MaxMembers || pos < 0 || pos >= Width ||
         !((shard == Vocab && first == 0) || (shard == Vocab / 2 && (first == 0 || first == shard))))
         return cudaErrorInvalidValue;
     const int count = (shard + Tile - 1) / Tile;
     auto s = static_cast<cudaStream_t>(stream);
-    select_tiles<<<dim3(count, Members), Threads, 0, s>>>(base, lookup, w2, ranges, ts, ids, tiles, pos, shard, first);
+    select_tiles<<<dim3(count, members), Threads, 0, s>>>(base, lookup, w2, ranges, ts, ids, tiles, pos, shard, first);
     auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
-    select_shard<<<Members, Threads, 0, s>>>(tiles, out, count);
+    select_shard<<<members, Threads, 0, s>>>(tiles, out, count);
     return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_ernie55_draft_seed(const int32_t* anchors, int32_t* ids, void* stream) {
-    if (!anchors || !ids) return cudaErrorInvalidValue;
-    seed<<<1, Members * (Width + 1), 0, static_cast<cudaStream_t>(stream)>>>(anchors, ids);
+extern "C" int32_t cuteafd_ernie55_draft_seed(const int32_t* anchors, int32_t* ids, int members, void* stream) {
+    if (!anchors || !ids || members < 1 || members > MaxMembers) return cudaErrorInvalidValue;
+    seed<<<1, members * (Width + 1), 0, static_cast<cudaStream_t>(stream)>>>(anchors, ids);
     return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_ernie55_draft_advance(const void* local_raw, const void* peer_raw,
-        int32_t* ids, int pos, void* stream) {
+        int32_t* ids, int members, int pos, void* stream) {
     const auto* local = static_cast<const Choice*>(local_raw);
     const auto* peer = static_cast<const Choice*>(peer_raw);
-    if (!local || !ids || pos < 0 || pos >= Width) return cudaErrorInvalidValue;
-    advance<<<1, Members, 0, static_cast<cudaStream_t>(stream)>>>(local, peer, ids, pos);
+    if (!local || !ids || members < 1 || members > MaxMembers || pos < 0 || pos >= Width) return cudaErrorInvalidValue;
+    advance<<<1, members, 0, static_cast<cudaStream_t>(stream)>>>(local, peer, ids, pos);
     return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_ernie55_draft_confidence(const B* hidden, const B* lookup, const B* weight,
-        const int32_t* ids, float* output, int pos, void* stream) {
-    if (!hidden || !lookup || !weight || !ids || !output || pos < 0 || pos >= Width) return cudaErrorInvalidValue;
-    confidence<<<Members, Threads, 0, static_cast<cudaStream_t>(stream)>>>(hidden, lookup, weight, ids, output, pos);
+        const int32_t* ids, float* output, int members, int pos, void* stream) {
+    if (!hidden || !lookup || !weight || !ids || !output ||
+        members < 1 || members > MaxMembers || pos < 0 || pos >= Width) return cudaErrorInvalidValue;
+    confidence<<<members, Threads, 0, static_cast<cudaStream_t>(stream)>>>(hidden, lookup, weight, ids, output, pos);
     return cudaGetLastError();
 }

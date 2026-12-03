@@ -62,6 +62,7 @@ pub(super) struct DraftContext<'a> {
     scratch: DeviceArena<'a, arena_class::ReadWrite>,
     rings: DeviceArena<'a, arena_class::FixedPool>,
     write_host: HostAllocation<'a>,
+    upload_fence: super::UploadFence<'a>,
     writer: V41DsparkCache<'a>,
     frontiers: [Option<u64>; SLOTS],
     poisoned: bool,
@@ -101,13 +102,15 @@ impl<'a> DraftContext<'a> {
             let writer = device.library.v41_dspark_cache()?;
             ensure!(descriptors == cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, "ERNIE pinned descriptor size");
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
-            let out = Self { device, stream, scratch, rings, write_host, writer, frontiers: [None; SLOTS], poisoned: false, flight: Flight::Idle };
+            let upload_fence = super::UploadFence::new(device)?;
+            let mut out = Self { device, stream, scratch, rings, write_host, upload_fence, writer, frontiers: [None; SLOTS], poisoned: false, flight: Flight::Idle };
             for stage in 0..STAGES {
                 let ring = out.ring(stage)?;
                 // SAFETY: cold and restored physical images include every byte, even invalid ring rows.
                 unsafe { device.library.zero_pitched_async(ring, ring.bytes, ring.bytes, 1, out.stream.raw)?; }
             }
             out.stream.drain()?;
+            out.upload_fence.clear();
             Ok(out)
         })
     }
@@ -138,6 +141,7 @@ impl<'a> DraftContext<'a> {
             self.stream.drain()
         });
         self.finish_copy(result)?;
+        self.upload_fence.clear();
         self.frontiers[slot] = None;
         Ok(())
     }
@@ -152,6 +156,7 @@ impl<'a> DraftContext<'a> {
         if result.is_err() {
             self.poisoned = true;
             self.stream.drain_or_abort("ERNIE draft prefix transfer");
+            self.upload_fence.clear();
         }
         result
     }
@@ -170,6 +175,12 @@ impl<'a> DraftContext<'a> {
         let meta = subview(mark, header_start..mark.bytes)?;
         let device = self.device;
         let stream = self.stream.raw;
+        if let Err(error) = self.upload_fence.wait_before_reuse() {
+            self.poisoned = true;
+            self.stream.drain_or_abort("ERNIE draft staging upload fence");
+            self.upload_fence.clear();
+            return Err(error);
+        }
         if !capture {
             // A failed transport still poisons and drains. A stale cursor is a
             // read-only validation failure before any live ring is modified.
@@ -178,6 +189,7 @@ impl<'a> DraftContext<'a> {
                 self.stream.drain()
             });
             self.finish_copy(header_read)?;
+            self.upload_fence.clear();
             ensure!(self.write_host.bytes()[..header.len()] == header, "ERNIE draft prefix cursor mismatch");
         }
         let result = device.run(|| unsafe {
@@ -194,6 +206,7 @@ impl<'a> DraftContext<'a> {
             self.stream.drain()
         });
         self.finish_copy(result)?;
+        self.upload_fence.clear();
         if !capture { self.frontiers[slot] = Some(end); }
         Ok(())
     }
@@ -209,6 +222,7 @@ impl<'a> DraftContext<'a> {
         ensure!(!self.poisoned, "ERNIE draft staging poisoned");
         let result = self.stream.drain();
         self.finish_copy(result)?;
+        self.upload_fence.clear();
         self.flight = Flight::Idle;
         Ok(())
     }
@@ -279,27 +293,33 @@ impl<'a> DraftContext<'a> {
 }
 
 impl Commit<'_, '_> {
-    /// Successful drain publishes all three stage cursors together. A submission or
-    /// drain error leaves the rank poisoned, even if only an earlier stage wrote.
+    /// Queues all three stage cursors on the context stream without draining.
+    /// The host staging descriptor buffer is event-fenced against reuse; an error
+    /// poisons and drains the rank.
     pub fn publish(self) -> Result<()> {
         let ctx = self.ctx;
         let device = ctx.device;
-        let result = device.run(|| {
-            let descriptors = ctx.plane("write_descriptors")?;
-            // SAFETY: the staged source stays exclusive to this context stream until all readers drain.
-            unsafe {
-                self.writes.encode(ctx.write_host.bytes_mut())?;
-                ctx.device.library.copy_h2d_async(descriptors, ctx.write_host.bytes(), ctx.stream.raw)?;
-                for stage in 0..STAGES {
-                    ctx.writer.launch(ctx.plane(&format!("kv.{stage}"))?, descriptors, ctx.ring(stage)?,
-                        self.rows as u32, SLOTS as u32, ctx.stream.raw)?;
+        let result = (|| {
+            ctx.upload_fence.wait_before_reuse()?;
+            device.run(|| {
+                let descriptors = ctx.plane("write_descriptors")?;
+                // SAFETY: `upload_fence` proves any earlier H2D finished; queued kernel reads remain stream-ordered.
+                unsafe {
+                    self.writes.encode(ctx.write_host.bytes_mut())?;
+                    ctx.device.library.copy_h2d_async(descriptors, ctx.write_host.bytes(), ctx.stream.raw)?;
+                    ctx.upload_fence.record(&ctx.stream)?;
+                    for stage in 0..STAGES {
+                        ctx.writer.launch(ctx.plane(&format!("kv.{stage}"))?, descriptors, ctx.ring(stage)?,
+                            self.rows as u32, SLOTS as u32, ctx.stream.raw)?;
+                    }
                 }
-            }
-            ctx.stream.drain()
-        });
+                Ok(())
+            })
+        })();
         if let Err(error) = result {
             ctx.poisoned = true;
             ctx.stream.drain_or_abort("ERNIE draft partial cache commit");
+            ctx.upload_fence.clear();
             return Err(error);
         }
         ctx.frontiers = self.writes.next;
@@ -383,6 +403,64 @@ mod tests {
         assert_eq!(Writes::plan(&frontiers, 128, &[warm])?.next[0], Some(large + 128));
         assert!(Writes::plan(&frontiers, 128, &[Append { rows: 127, ..warm }]).is_err());
         assert!(Writes::plan(&frontiers, 128, &[Append { start: u64::MAX, ..warm }]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_draft_commit_publish_skips_stream_drain_and_fences_host_descriptors() -> Result<()> {
+        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { id: 0, library: &library };
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0)?,
+            &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+        let before_s = fixture.events()?.matches('S').count();
+        let before_l = fixture.events()?.matches('L').count();
+        for step in 0..2u64 {
+            ctx.flight = Flight::Projected(16);
+            let spans: Vec<_> = (0..16).map(|slot| Append {
+                slot, start: step, first: slot, rows: 1,
+            }).collect();
+            ctx.prepare(&spans)?.publish()?;
+            assert!(ctx.upload_fence.is_pending());
+            for slot in 0..16 {
+                assert_eq!(ctx.frontier(slot)?, Some(step + 1));
+            }
+            if step == 0 {
+                // First publish emits zero syncs (no stream.drain()).
+                assert_eq!(fixture.events()?.matches('S').count(), before_s);
+            }
+        }
+        // Second publish fenced ONLY step 0's pending deferred upload via event sync ('SL').
+        assert_eq!(fixture.events()?.matches('S').count(), before_s + 1);
+        assert_eq!(fixture.events()?.matches('L').count(), before_l + 1);
+        ctx.upload_fence.wait_before_reuse()?;
+        assert_eq!(fixture.events()?.matches('S').count(), before_s + 2);
+        assert_eq!(fixture.events()?.matches('L').count(), before_l + 2);
+        let mut descriptors = vec![0u8; cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES];
+        library.copy_d2h_quiescent(&mut descriptors, ctx.plane("write_descriptors")?)?;
+        for (slot, chunk) in descriptors.chunks_exact(24).enumerate() {
+            let pos = u64::from_ne_bytes(chunk[..8].try_into()?);
+            let source_row = u32::from_ne_bytes(chunk[8..12].try_into()?);
+            let token_count = u32::from_ne_bytes(chunk[12..16].try_into()?);
+            if slot < 16 {
+                assert_eq!((pos, source_row, token_count), (1, slot as u32, 1));
+            } else {
+                assert!(chunk.iter().all(|&b| b == 0));
+            }
+        }
+        // When H2D has already retired when queried, repeated publish calls emit zero syncs.
+        fixture.immediate_copies(&library)?;
+        let ready_s = fixture.events()?.matches('S').count();
+        for step in 2..4u64 {
+            ctx.flight = Flight::Projected(16);
+            let spans: Vec<_> = (0..16).map(|slot| Append {
+                slot, start: step, first: slot, rows: 1,
+            }).collect();
+            ctx.prepare(&spans)?.publish()?;
+        }
+        ctx.upload_fence.wait_before_reuse()?;
+        assert_eq!(fixture.events()?.matches('S').count(), ready_s);
         Ok(())
     }
 }

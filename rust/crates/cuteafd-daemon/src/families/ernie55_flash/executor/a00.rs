@@ -662,9 +662,10 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         if explicit_cap.is_none() {
             // Existing fixed physical sample is unaffected by the offline
             // estimate. The landed per-rank mark budget retains 42 slots
-            // instead of 25 on TP2; prove its pool reduction follows
-            // precisely from removing the old seventeen-mark byte delta.
-            let measured_pool = if rtx == 1 { 2_342_656 } else { 5_647_104 };
+            // instead of 25 on TP2, and the 16-member draft wave workspace
+            // (56 -> 112 rows) charges exact extra bytes; prove the TP2 pool
+            // reduction follows precisely from removing the 17-mark byte delta.
+            let measured_pool = if rtx == 1 { 2_315_264 } else { 5_609_728 };
             assert_eq!(measured.pool_tokens, measured_pool);
             if rtx == 2 {
                 use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
@@ -682,7 +683,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                             + cache.kv.pool_bytes(measured.pool_tokens) + added;
                         cache.kv.pool_tokens_in(bytes)
                     }).min().unwrap();
-                assert_eq!(previous_pool, 5_918_976);
+                assert_eq!(previous_pool, 5_881_344);
             }
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.

@@ -178,3 +178,28 @@ fn draft_stage_arena_refuses_nondivisible_rank_geometry() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn draft_wave_admission_matches_sixteen_member_capacity() -> anyhow::Result<()> {
+    use cuteafd_ffi::ernie55_flash::{dspark::{MEMBERS, WIDTH}, draft_head::HeadShard};
+    let valid = cfg();
+    assert_eq!(MEMBERS, 16);
+    assert_eq!(super::fit::DRAFT_EXPERT_ROWS, MEMBERS * WIDTH);
+    assert!(super::fit::DRAFT_EXPERT_ROWS <= super::fit::DRAFT_TAP_ROWS);
+    assert_eq!(super::fit::WAVE_INPUT_BYTES, MEMBERS * WIDTH * 8 + MEMBERS * 12 + MEMBERS * 4);
+    assert_eq!(super::fit::wave_pinned(0), super::fit::WAVE_INPUT_BYTES + MEMBERS * (WIDTH + 1) * 4 + MEMBERS * WIDTH * 4);
+    assert_eq!(super::fit::wave_pinned(1), super::fit::WAVE_INPUT_BYTES);
+    for ranks in [1usize, 2] {
+        for rank in 0..ranks {
+            let stages = super::fit::draft_stage_arena(&valid, rank, ranks)?;
+            assert_eq!(stages.view("wave").unwrap().bytes(), super::fit::WAVE_INPUT_BYTES);
+            assert_eq!(stages.view("query").unwrap().bytes(), super::fit::DRAFT_EXPERT_ROWS * (64 / ranks) * 512 * 2);
+            let head = super::fit::proposal_arena(rank, ranks)?;
+            let shard = HeadShard::new(rank, ranks)?;
+            assert_eq!(head.view("logits").unwrap().bytes(), shard.logits());
+            assert_eq!(head.view("ids").unwrap().bytes(), shard.ids());
+            assert_eq!(head.view("choices").unwrap().bytes(), shard.choices());
+        }
+    }
+    Ok(())
+}

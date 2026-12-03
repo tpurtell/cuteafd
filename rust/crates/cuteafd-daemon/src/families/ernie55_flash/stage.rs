@@ -1,14 +1,14 @@
-//! Three bundled dSpark transformer blocks over one fixed eight-member wave.
+//! Three bundled dSpark transformer blocks over one up-to-16-member wave.
 use super::{block::{self, BlockOps}, draft::DraftWeights, draft_context::DraftContext,
     forward::{F32Meet, FfnBuffers, HcaOutput, RouteViews}, native::NativeTarget, projections::RankProjections};
 use crate::shared::{dense_trellis::ProjectionScratch, experts::rtx::{ExpertInput, Routes, RtxExpertLayer, RtxShard},
     memory::{device::{Device, Stream}, weight_arena::{DeviceArena, workspace_arena}}, peer_split::PeerExchange};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
-use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, ernie55_flash::{ErnieTargetOps, dspark::DraftAttention},
-    programs::{BoundProgram, Programs}};
+use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, ernie55_flash::{ErnieTargetOps,
+    dspark::{DraftAttention, MEMBERS, WIDTH}}, programs::{BoundProgram, Programs}};
 use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, execution::PairTransportAdmission as Pair,
-    fit::{DRAFT_EXPERT_ROWS as ROWS, DraftRank, draft_stage_arena}};
+    fit::{DRAFT_EXPERT_ROWS as CAPACITY_ROWS, DraftRank, draft_stage_arena}};
 
 pub(super) struct Stages<'a> {
     arena: DeviceArena<'a, arena_class::ReadWrite>,
@@ -35,8 +35,8 @@ impl<'a> Stages<'a> {
         rank: usize, ranks: usize, admitted: &DraftRank) -> Result<Self> {
         ensure!(admitted.stages == draft_stage_arena(cfg, rank, ranks)?, "ERNIE stage workspace differs from admission");
         device.run(|| {
-            let native = NativeTarget::draft(programs, ranks, ROWS)?;
-            let query = block::load_query(device, programs, ranks, ROWS)?;
+            let native = NativeTarget::draft(programs, ranks, CAPACITY_ROWS)?;
+            let query = block::load_query(device, programs, ranks, CAPACITY_ROWS)?;
             let rowwise = device.library.ernie_target_ops()?;
             let add = device.library.bf16_add()?;
             let arena = workspace_arena(device.library, admitted.stages.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-stages"))?;
@@ -48,42 +48,43 @@ impl<'a> Stages<'a> {
     }
     fn block<'r>(&'r self, w: &'r RankProjections<'a>) -> BlockOps<'r, 'a> {
         BlockOps { weights: w, native: &self.native, device: self.device, rowwise: &self.rowwise,
-            add: &self.add, query: &self.query, rank: self.rank, ranks: self.ranks, rows: ROWS, namespace: "model.mtp" }
+            add: &self.add, query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS, namespace: "model.mtp" }
     }
 
-    unsafe fn attend(&self, stage: usize, w: &RankProjections<'a>, attention: &DraftAttention<'a>,
+    unsafe fn attend(&self, stage: usize, members: usize, w: &RankProjections<'a>, attention: &DraftAttention<'a>,
         scratch: Option<&ProjectionScratch<'_>>, input: Buffer, ring: Buffer, wave: WaveOperands,
         stream: &Stream<'_>) -> Result<()> {
+        let rows = members * WIDTH;
         let b = |name| self.b(name);
         let ops = self.block(w);
         let stem = format!("model.mtp.{stage}.self_attn");
         self.device.run(|| unsafe {
-            ops.mhc_pre(stage, false, ROWS, input, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
-            ops.query(stage, ROWS, wave.phase_rows, b("normalized")?, b("q_down")?, b("q_latent")?, b("q_raw")?,
+            ops.mhc_pre(stage, false, rows, input, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
+            ops.query(stage, rows, wave.phase_rows, b("normalized")?, b("q_down")?, b("q_latent")?, b("q_raw")?,
                 b("query")?, wave.positions, wave.plain_phase, scratch, stream)?;
-            w.project(&format!("{stem}.linear_kv_proj"), ROWS, b("normalized")?, b("kv_projection")?, scratch, stream)?;
+            w.project(&format!("{stem}.linear_kv_proj"), rows, b("normalized")?, b("kv_projection")?, scratch, stream)?;
             attention.kv(b("kv_projection")?, w.tensor(&format!("{stem}.kv_layernorm.weight"))?,
-                wave.positions, wave.plain_phase, b("kv")?, ROWS, wave.phase_rows, stream.raw)?;
+                wave.positions, wave.plain_phase, b("kv")?, rows, wave.phase_rows, stream.raw)?;
             attention.attend(b("query")?, ring, b("kv")?, w.tensor(&format!("{stem}.core_attention.attn_sink"))?,
-                wave.windows, b("attention")?, 64, stream.raw)?;
-            ops.hca_vha_partial(stage, ROWS, b("attention")?, b("vha_partial")?, stream)
+                wave.windows, b("attention")?, members, 64, stream.raw)?;
+            ops.hca_vha_partial(stage, rows, b("attention")?, b("vha_partial")?, stream)
         })
     }
 
-    unsafe fn output(&self, stage: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>,
+    unsafe fn output(&self, stage: usize, rows: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>,
         wave: WaveOperands, stream: &Stream<'_>) -> Result<()> {
         let b = |name| self.b(name);
         let ops = self.block(w);
         unsafe {
-            ops.hca_vha_apply(stage, ROWS, b("attention")?, b(if self.ranks == 1 {"vha_partial"} else {"vha_sum"})?,
+            ops.hca_vha_apply(stage, rows, b("attention")?, b(if self.ranks == 1 {"vha_partial"} else {"vha_sum"})?,
                 wave.positions, wave.plain_phase, b("mixed")?, stream)?;
-            ops.hca_output(stage, ROWS, &HcaOutput { mixed: b("mixed")?, q_latent: b("q_latent")?, group_in: b("group_in")?,
+            ops.hca_output(stage, rows, &HcaOutput { mixed: b("mixed")?, q_latent: b("q_latent")?, group_in: b("group_in")?,
                 group_out: b("group_out")?, grouped: b("grouped")?, gate_logits: b("gate_logits")?, gated: b("gated")?,
                 output: b(if self.ranks == 1 {"delta"} else {"partial"})? }, scratch, stream)
         }
     }
 
-    unsafe fn route(&self, stage: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>,
+    unsafe fn route(&self, stage: usize, rows: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>,
         input: Buffer, stream: &Stream<'_>) -> Result<RouteViews> {
         let b = |name| self.b(name);
         let ops = self.block(w);
@@ -91,28 +92,28 @@ impl<'a> Stages<'a> {
             sum: b(if self.ranks == 1 {"latent_sum"} else {"latent_partial"})? };
         unsafe {
             if self.ranks == 2 {
-                w.egress(&format!("model.mtp.{stage}.self_attn.o_proj"), ROWS, b("sum")?, b("delta")?, stream)?;
+                w.egress(&format!("model.mtp.{stage}.self_attn.o_proj"), rows, b("sum")?, b("delta")?, stream)?;
             }
-            ops.mhc_post(ROWS, b("delta")?, input, b("post")?, b("comb")?, b("attention_residual")?, stream)?;
-            ops.mhc_pre(stage, true, ROWS, b("attention_residual")?, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
-            ops.latent_route(stage, ROWS, b("normalized")?, route.latent, route.ids, route.weights, b("router_scratch")?, scratch, stream)?;
-            ops.ffn(stage, true, ROWS, b("normalized")?, &FfnBuffers { gate: b("ffn_gate")?, up: b("ffn_up")?,
+            ops.mhc_post(rows, b("delta")?, input, b("post")?, b("comb")?, b("attention_residual")?, stream)?;
+            ops.mhc_pre(stage, true, rows, b("attention_residual")?, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
+            ops.latent_route(stage, rows, b("normalized")?, route.latent, route.ids, route.weights, b("router_scratch")?, scratch, stream)?;
+            ops.ffn(stage, true, rows, b("normalized")?, &FfnBuffers { gate: b("ffn_gate")?, up: b("ffn_up")?,
                 activated: b("ffn_activated")?, output: b(if self.ranks == 1 {"shared_output"} else {"partial"})? }, scratch, stream)?;
         }
         Ok(route)
     }
 
-    unsafe fn finish(&self, stage: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>, stream: &Stream<'_>) -> Result<Buffer> {
+    unsafe fn finish(&self, stage: usize, rows: usize, w: &RankProjections<'a>, scratch: Option<&ProjectionScratch<'_>>, stream: &Stream<'_>) -> Result<Buffer> {
         let b = |name| self.b(name);
         let ops = self.block(w);
         let out = b("output_residual")?;
         unsafe {
             if self.ranks == 2 {
-                w.egress(&format!("model.mtp.{stage}.block_sparse_moe.shared_experts.w2"), ROWS, b("sum")?, b("shared_output")?, stream)?;
+                w.egress(&format!("model.mtp.{stage}.block_sparse_moe.shared_experts.w2"), rows, b("sum")?, b("shared_output")?, stream)?;
             }
-            ops.latent_finish(stage, ROWS, b("latent_sum")?, b("latent_norm")?, b("latent_output")?, scratch, stream)?;
-            ops.join_moe(ROWS, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
-            ops.mhc_post(ROWS, b("delta")?, b("attention_residual")?, b("post")?, b("comb")?, out, stream)?;
+            ops.latent_finish(stage, rows, b("latent_sum")?, b("latent_norm")?, b("latent_output")?, scratch, stream)?;
+            ops.join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
+            ops.mhc_post(rows, b("delta")?, b("attention_residual")?, b("post")?, b("comb")?, out, stream)?;
         }
         Ok(out)
     }
@@ -120,63 +121,66 @@ impl<'a> Stages<'a> {
 
 /// One step of the serialized stage chain. The shared expert projection and
 /// routed token sum remain independent FP32 partials on TP2.
-unsafe fn route_experts(w: &mut DraftWeights<'_>, stage: usize, input: Buffer, stream: &Stream<'_>,
+unsafe fn route_experts(w: &mut DraftWeights<'_>, stage: usize, rows: usize, input: Buffer, stream: &Stream<'_>,
     abort: &mut dyn FnMut()) -> Result<()> {
-    let route = unsafe { w.stages.route(stage, &w.projections, w.projection_scratch.as_ref(), input, stream)? };
+    let route = unsafe { w.stages.route(stage, rows, &w.projections, w.projection_scratch.as_ref(), input, stream)? };
     let shard = if w.stages.ranks == 1 {RtxShard::Whole} else {RtxShard::Tp2 { rank: w.stages.rank as u8 }};
-    super::experts::validate_resident(&w.experts, stage, ROWS, &route, stream, shard)?;
-    unsafe { w.experts.enqueue_sum_into(stage, ROWS, ExpertInput::Bf16(route.latent.ptr),
+    super::experts::validate_resident(&w.experts, stage, rows, &route, stream, shard)?;
+    unsafe { w.experts.enqueue_sum_into(stage, rows, ExpertInput::Bf16(route.latent.ptr),
         Routes { ids: route.ids.ptr, weights: route.weights.ptr }, route.sum, stream.raw, abort) }
 }
 
 /// # Safety
-/// Input is the published anchor-plus-noise four-stream embedding for all 56 rows.
+/// Input is the published anchor-plus-noise four-stream embedding for all active `members * WIDTH` rows.
 /// Windows describe committed rings, phase and position views stay live, and
 /// the enclosing execution owns each stream through completion or terminal drain.
 pub(super) unsafe fn run_one<'a>(w: &mut DraftWeights<'a>, ctx: &DraftContext<'a>, wave: WaveOperands,
-    mut input: Buffer, stream: &Stream<'_>, abort: &mut dyn FnMut()) -> Result<Buffer> {
-    ensure!(w.stages.ranks == 1 && w.stages.device.id == stream.device.id && ctx.stream() == stream.raw,
-        "ERNIE single-rank stage stream");
+    members: usize, mut input: Buffer, stream: &Stream<'_>, abort: &mut dyn FnMut()) -> Result<Buffer> {
+    ensure!((1..=MEMBERS).contains(&members) && w.stages.ranks == 1 && w.stages.device.id == stream.device.id
+        && ctx.stream() == stream.raw, "ERNIE single-rank stage stream");
+    let rows = members * WIDTH;
     for stage in 0..3 {
         unsafe {
-            w.stages.attend(stage, &w.projections, &w.attention, w.projection_scratch.as_ref(), input, ctx.ring(stage)?, wave, stream)?;
-            w.stages.output(stage, &w.projections, w.projection_scratch.as_ref(), wave, stream)?;
-            route_experts(w, stage, input, stream, abort)?;
-            input = w.stages.finish(stage, &w.projections, w.projection_scratch.as_ref(), stream)?;
+            w.stages.attend(stage, members, &w.projections, &w.attention, w.projection_scratch.as_ref(), input, ctx.ring(stage)?, wave, stream)?;
+            w.stages.output(stage, rows, &w.projections, w.projection_scratch.as_ref(), wave, stream)?;
+            route_experts(w, stage, rows, input, stream, abort)?;
+            input = w.stages.finish(stage, rows, &w.projections, w.projection_scratch.as_ref(), stream)?;
         }
     }
     Ok(input)
 }
 
 /// # Safety
-/// Both fixed waves are identical and rank-ordered. Exchange and ring streams
+/// Both wave views are identical and rank-ordered. Exchange and ring streams
 /// retain all sources through completion. Abort/drain both ranks before reuse after an error.
 pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&DraftContext<'a>; 2],
-    waves: [WaveOperands; 2], mut input: [Buffer; 2], streams: [&Stream<'_>; 2],
+    waves: [WaveOperands; 2], members: usize, mut input: [Buffer; 2], streams: [&Stream<'_>; 2],
     peer: &PeerExchange<'_>, meet: &F32Meet<'_>, abort: &mut dyn FnMut()) -> Result<[Buffer; 2]> {
+    ensure!((1..=MEMBERS).contains(&members), "ERNIE pair stage wave extent");
     peer.require_live()?;
     for i in 0..2 {
         ensure!(w[i].stages.ranks == 2 && w[i].stages.rank == i && w[i].stages.device.id == streams[i].device.id
             && peer.device(i) == streams[i].device.id && peer.stream(i) == streams[i].raw
             && contexts[i].stream() == streams[i].raw && peer.abort_word(i)?.is_some(), "ERNIE draft TP2 rank/stream");
     }
+    let rows = members * WIDTH;
     let sum = |w: &[&mut DraftWeights<'a>; 2], slot, width, src, dst| -> Result<()> {
-        unsafe { meet.sum(peer, slot, ROWS * width, [w[0].stages.b(src)?, w[1].stages.b(src)?],
+        unsafe { meet.sum(peer, slot, rows * width, [w[0].stages.b(src)?, w[1].stages.b(src)?],
             [w[0].stages.b(dst)?, w[1].stages.b(dst)?]) }
     };
     for stage in 0..3 {
         unsafe {
             for i in 0..2 {
-                w[i].stages.attend(stage, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
+                w[i].stages.attend(stage, members, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
                     contexts[i].ring(stage)?, waves[i], streams[i])?;
             }
             sum(&w, Pair::VHA, 16 * 512, "vha_partial", "vha_sum")?;
-            for i in 0..2 { w[i].stages.output(stage, &w[i].projections, w[i].projection_scratch.as_ref(), waves[i], streams[i])?; }
+            for i in 0..2 { w[i].stages.output(stage, rows, &w[i].projections, w[i].projection_scratch.as_ref(), waves[i], streams[i])?; }
             sum(&w, Pair::OUTPUT, 4096, "partial", "sum")?;
-            for i in 0..2 { route_experts(w[i], stage, input[i], streams[i], abort)?; }
+            for i in 0..2 { route_experts(w[i], stage, rows, input[i], streams[i], abort)?; }
             sum(&w, Pair::OUTPUT, 4096, "partial", "sum")?;
             sum(&w, Pair::LATENT, 2048, "latent_partial", "latent_sum")?;
-            for i in 0..2 { input[i] = w[i].stages.finish(stage, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?; }
+            for i in 0..2 { input[i] = w[i].stages.finish(stage, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?; }
         }
     }
     Ok(input)

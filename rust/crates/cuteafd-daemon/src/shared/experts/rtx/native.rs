@@ -693,7 +693,7 @@ impl<'a> NativeTp2<'a> {
             );
         }
         let reduction_plan = match selection {
-            RtxSelectionPolicy::FirstCapacity => None,
+            RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
             RtxSelectionPolicy::CanonicalDecode if !nvfp4 => {
                 Some(crate::shared::experts::ExpertReductionPlan::native(
                     device.library,

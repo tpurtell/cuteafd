@@ -481,7 +481,7 @@ impl SpecVerify {
     /// Verify rows per sequence (anchor plus drafts and history copy) one
     /// wave admits. The scheduler caps proposals to it through
     /// `Backend::max_verify_rows_per_sequence`.
-    pub(crate) const MAX_ROWS_PER_SEQ: usize = 8;
+    pub(crate) const MAX_ROWS_PER_SEQ: usize = Self::MAX_ROWS;
     /// Verify rows one round admits across all sequences: ERNIE's fixed
     /// 64-row decode budget (`DecodeRowSupport::fixed(64)`, the scheduler's `decode_rows`).
     pub(crate) const MAX_ROWS: usize = 64;
@@ -503,7 +503,7 @@ impl SpecVerify {
     pub fn waves(&self) -> Result<Vec<VerifyWave>> {
         let input = &self.append.input;
         let mut out = Vec::new();
-        for group in input.heads.chunks(8) {
+        for group in input.heads.chunks(Self::MAX_ROWS) {
             let first = group[0].rows.start;
             let last = group.last().context("ERNIE empty verify wave")?;
             let rows = first..last.rows.end;
@@ -515,8 +515,8 @@ impl SpecVerify {
         Ok(out)
     }
 
-    /// The callback validates/drains *all* participating target and draft
-    /// ranks. Scheduler token selection owns RNG and the correction or bonus.
+    /// The callback queues/validates on all participating target and draft ranks.
+    /// Scheduler token selection owns RNG and the correction or bonus.
     /// The verified input count alone advances the recurrent frontiers.
     pub fn accept<D,H>(self, verified: &mut [Verified<'_,Placement,D,H>],
         commit: impl FnOnce(&super::deferred::Accepted, &[super::draft_context::Append]) -> Result<()>) -> Result<()> {
@@ -618,13 +618,16 @@ mod tests {
 
     #[test]
     fn ernie_verify_admits_the_per_sequence_cap_and_refuses_one_row_more() -> Result<()> {
-        // C8 with a history-copy extension once sent 9+ rows for one sequence.
-        for (rows, admitted) in [(SpecVerify::MAX_ROWS_PER_SEQ, true), (SpecVerify::MAX_ROWS_PER_SEQ + 1, false)] {
+        for (seq_count, focus, rows, admitted) in [
+            (1, 0, SpecVerify::MAX_ROWS_PER_SEQ, true),
+            (1, 0, SpecVerify::MAX_ROWS_PER_SEQ + 1, false),
+            (8, 3, 16, true),
+        ] {
             let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
-            let mut placements = (0..8).map(|slot| Ok::<_, anyhow::Error>(Placement {
+            let mut placements = (0..seq_count).map(|slot| Ok::<_, anyhow::Error>(Placement {
                 units: pool.alloc(2)?, slot: 63-slot, len: 254, state_len: 254, pending: false
             })).collect::<Result<Vec<_>>>()?;
-            let tokens = (0..8).map(|i| vec![11+i as u32; if i == 3 { rows } else { 1 }]).collect::<Vec<_>>();
+            let tokens = (0..seq_count).map(|i| vec![11+i as u32; if i == focus { rows } else { 1 }]).collect::<Vec<_>>();
             let mut seq = placements.iter_mut().zip(&tokens).map(|(p,t)| (p,t.as_slice())).collect::<Vec<_>>();
             assert_eq!(SpecVerify::new(&mut seq, BatchLimits {pages:128,slots:64,..limits()}, &pool).is_ok(), admitted);
         }
@@ -640,23 +643,25 @@ mod tests {
         assert!(hook.split('}').next().unwrap().trim() == "Some(super::super::request::SpecVerify::MAX_ROWS_PER_SEQ)");
         // The round total equals the planned decode budget the scheduler fits to.
         assert_eq!(SpecVerify::MAX_ROWS, cuteafd_loader::plan::families::ernie55_flash::DECODE_ROWS as usize);
+        assert_eq!(SpecVerify::MAX_ROWS_PER_SEQ, SpecVerify::MAX_ROWS);
     }
 
     #[test]
     fn ernie_verify_waves_retain_original_staging_rows_and_publish_after_accept() -> Result<()> {
-        for count in [1usize, 8, 32, 33, 64] {
+        for (count, per_seq) in [(1usize, 64usize), (8, 8), (16, 4), (32, 2), (33, 1), (64, 1)] {
             let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
             let mut placements = (0..count).map(|slot| Ok::<_, anyhow::Error>(Placement {
                 units: pool.alloc(2)?, slot: 63-slot, len: 254, state_len: 254, pending: false
             })).collect::<Result<Vec<_>>>()?;
-            let tokens = (0..count).map(|i| vec![11+i as u32; if count <= 8 {8} else {1}]).collect::<Vec<_>>();
+            let tokens = (0..count).map(|i| vec![11+i as u32; per_seq]).collect::<Vec<_>>();
             let mut seq = placements.iter_mut().zip(&tokens).map(|(p,t)| (p,t.as_slice())).collect::<Vec<_>>();
             let pass = SpecVerify::new(&mut seq, BatchLimits {pages:128,slots:64,..limits()}, &pool)?;
             let waves = pass.waves()?;
+            assert_eq!(waves.len(), 1, "count={count} per_seq={per_seq} must fit in one verify wave");
             let mut checked = 0;
             for wave in &waves {
                 assert_eq!(wave.first, checked);
-                assert!(wave.input.heads.len() <= 8);
+                assert!(wave.input.heads.len() <= SpecVerify::MAX_ROWS);
                 assert_eq!(wave.input.batch.sequence_ids[0], 0);
                 assert_eq!(wave.input.batch.compressor[0][2], 0);
                 for (i, &src) in wave.input.batch.swa_write_slots.iter().enumerate() { assert_eq!(src as usize, 64*128+checked+i); }

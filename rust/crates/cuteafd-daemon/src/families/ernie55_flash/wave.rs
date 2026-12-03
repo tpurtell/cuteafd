@@ -46,22 +46,34 @@ impl PackedWave {
     }
 }
 
-pub(super) struct WaveIo<'a> { device: Device<'a>, host: HostAllocation<'a> }
+pub(super) struct WaveIo<'a> {
+    device: Device<'a>,
+    host: HostAllocation<'a>,
+    upload_fence: super::UploadFence<'a>,
+    wait: crate::shared::memory::BlockingWait<'a>,
+}
 impl<'a> WaveIo<'a> {
     pub fn new(device: Device<'a>, rank: usize, admitted: &DraftRank) -> Result<Self> {
         ensure!(admitted.wave_pinned == cuteafd_loader::families::ernie55_flash::fit::wave_pinned(rank),
             "ERNIE wave pinned admission differs");
         let host = device.run(|| HostAllocation::new(device.library, admitted.wave_pinned, Tag::staging("ernie55_flash/dspark-wave")))?;
-        Ok(Self { device, host })
+        let upload_fence = super::UploadFence::new(device)?;
+        let wait = crate::shared::memory::BlockingWait::new(device.library);
+        Ok(Self { device, host, upload_fence, wait })
     }
 
     unsafe fn upload(&mut self, packed: &PackedWave, destination: Buffer, phase: Buffer, stream: &Stream<'_>) -> Result<(Buffer, Buffer, WaveOperands)> {
         ensure!(stream.device.id == self.device.id && phase.device_id == self.device.id && phase.bytes % 256 == 0
             && destination.device_id == self.device.id && destination.bytes == WAVE_INPUT_BYTES, "ERNIE wave metadata device");
+        self.upload_fence.wait_before_reuse()?;
         let bytes = &mut self.host.bytes_mut()[..WAVE_INPUT_BYTES];
         packed.encode(bytes)?;
-        // SAFETY: the full wave drains before this instance reuses its pinned input bytes.
-        self.device.run(|| unsafe { self.device.library.copy_h2d_async(destination, bytes, stream.raw) })?;
+        // SAFETY: `upload_fence` proves the prior H2D completed before host staging mutation;
+        // destination stays live through the wave on `stream`.
+        self.device.run(|| unsafe {
+            self.device.library.copy_h2d_async(destination, bytes, stream.raw)?;
+            self.upload_fence.record(stream)
+        })?;
         let b = |off, bytes| Buffer {ptr: destination.ptr.wrapping_byte_add(off), bytes, ..destination};
         let positions = b(ROWS * 4, ROWS * 4);
         let windows = b(ROWS * 8, MEMBERS * 12);
@@ -70,16 +82,26 @@ impl<'a> WaveIo<'a> {
     }
 
     unsafe fn collect(&mut self, members: &[Member], ids: Buffer, confidence: Buffer, stream: &Stream<'_>) -> Result<Vec<Prediction>> {
+        let count = members.len();
+        ensure!((1..=MEMBERS).contains(&count), "ERNIE wave result member count");
         let bytes = &mut self.host.bytes_mut()[WAVE_INPUT_BYTES..];
-        let (tokens, scores) = bytes.split_at_mut(MEMBERS * (WIDTH + 1) * 4);
-        ensure!(stream.device.id == self.device.id && tokens.len() == ids.bytes && scores.len() == confidence.bytes
-            && ids.device_id == self.device.id && confidence.device_id == self.device.id, "ERNIE result receipt");
+        let (tokens_all, scores_all) = bytes.split_at_mut(MEMBERS * (WIDTH + 1) * 4);
+        let token_bytes = count * (WIDTH + 1) * 4;
+        let score_bytes = count * WIDTH * 4;
+        let tokens = &mut tokens_all[..token_bytes];
+        let scores = &mut scores_all[..score_bytes];
+        ensure!(stream.device.id == self.device.id
+            && ids.device_id == self.device.id && ids.bytes >= token_bytes
+            && confidence.device_id == self.device.id && confidence.bytes >= score_bytes, "ERNIE result receipt");
+        let ids_view = Buffer { bytes: token_bytes, ..ids };
+        let conf_view = Buffer { bytes: score_bytes, ..confidence };
         self.device.run(|| unsafe {
-            self.device.library.copy_d2h_async(tokens, ids, stream.raw)?;
-            self.device.library.copy_d2h_async(scores, confidence, stream.raw)?;
-            stream.drain()
+            self.device.library.copy_d2h_async(tokens, ids_view, stream.raw)?;
+            self.device.library.copy_d2h_async(scores, conf_view, stream.raw)?;
+            self.wait.wait(stream.raw)?;
+            self.device.library.check_peer_wait_timeout()
         })?;
-        let mut out = Vec::with_capacity(members.len());
+        let mut out = Vec::with_capacity(count);
         for (m, member) in members.iter().enumerate() {
             let first = m * (WIDTH + 1) * 4;
             let anchor = u32::from_ne_bytes(tokens[first..first + 4].try_into()?);
@@ -97,6 +119,16 @@ impl<'a> WaveIo<'a> {
         Ok(out)
     }
 }
+impl Drop for WaveIo<'_> {
+    fn drop(&mut self) {
+        if !self.device.library.is_quarantined_after_failed_drain() {
+            crate::shared::decode_graph::fatal_drain(
+                self.upload_fence.wait_before_reuse(),
+                "ERNIE wave host staging teardown",
+            );
+        }
+    }
+}
 fn check_frontiers(ctx: &DraftContext<'_>, members: &[Member]) -> Result<()> {
     for member in members { ensure!(ctx.frontier(member.slot)?.unwrap_or(0) == member.end, "ERNIE stale proposal frontier"); }
     Ok(())
@@ -108,26 +140,34 @@ fn check_frontiers(ctx: &DraftContext<'_>, members: &[Member]) -> Result<()> {
 pub(super) unsafe fn one<'a>(weights: &mut DraftWeights<'a>, target: &Forward<'_, 'a>,
     ctx: &DraftContext<'a>, phase: Buffer, stream: &Stream<'_>, members: &[Member], abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
     check_frontiers(ctx, members)?;
+    let count = members.len();
+    let rows = count * WIDTH;
     let packed = PackedWave::new(members, weights.noise, phase.bytes / 256)?;
     let result = (|| unsafe {
         let (tokens, anchors, wave) = weights.io.upload(&packed, weights.stages.b("wave")?, phase, stream)?;
         let input = weights.stages.b("output_residual")?;
-        target.embed(tokens, input, ROWS, stream)?;
-        let residual = stage::run_one(weights, ctx, wave, input, stream, abort)?;
-        proposal::propose_one(weights, target.weights, residual, anchors, stream)?;
+        target.embed(tokens, input, rows, stream)?;
+        let residual = stage::run_one(weights, ctx, wave, count, input, stream, abort)?;
+        proposal::propose_one(weights, target.weights, residual, anchors, count, stream)?;
         weights.io.collect(members, weights.proposal.ids, weights.proposal.confidence.context("ERNIE lead confidence")?, stream)
     })();
-    if result.is_err() { abort(); stream.drain_or_abort("ERNIE draft failed wave"); }
+    if result.is_err() {
+        abort();
+        stream.drain_or_abort("ERNIE draft failed wave");
+        weights.io.upload_fence.clear();
+    }
     result
 }
 
 /// # Safety
 /// Both target/draft shard pairs, physical ring slots, exchange and handoff are
-/// exclusively owned until all queued reads and writes from this wave have drained.
+/// exclusively owned until all queued lead reads complete and any peer handoff waits settle.
 pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: [&Forward<'_, 'a>; 2],
     contexts: [&DraftContext<'a>; 2], phases: [Buffer; 2], members: &[Member], exchange: &PeerExchange<'_>,
     meet: &F32Meet<'_>, handoff: &Handoff<'_>, abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
     ensure!(weights[0].noise == weights[1].noise && phases[0].bytes == phases[1].bytes, "ERNIE pair proposal geometry");
+    let count = members.len();
+    let rows = count * WIDTH;
     let packed = PackedWave::new(members, weights[0].noise, phases[0].bytes / 256)?;
     let streams = handoff.streams();
     for i in 0..2 {
@@ -148,8 +188,8 @@ pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: 
             waves.push(wave);
             // The attention residual is overwritten after local embedding columns have been joined.
             let local = w.stages.b("attention_residual")?;
-            targets[i].embed(tokens, local, ROWS, streams[i])?;
-            exchange.push(i, slot, local.ptr, ROWS * 4 * 2048 * 2)?;
+            targets[i].embed(tokens, local, rows, streams[i])?;
+            exchange.push(i, slot, local.ptr, rows * 4 * 2048 * 2)?;
         }
         for i in 0..2 {
             exchange.wait(i, slot)?;
@@ -157,21 +197,22 @@ pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: 
             let local = weights[i].stages.b("attention_residual")?;
             let halves = if i == 0 { [local, peer] } else { [peer, local] };
             input[i] = weights[i].stages.b("output_residual")?;
-            super::executor::join_embedding_halves(halves, input[i], ROWS, streams[i])?;
+            super::executor::join_embedding_halves(halves, input[i], rows, streams[i])?;
         }
         handoff.barrier()?;
         let [w0, w1] = &mut weights;
-        let residual = stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], input, streams, exchange, meet, abort)?;
-        proposal::propose_pair([w0, w1], targets.map(|t| t.weights), residual, anchors, handoff)?;
+        let residual = stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], count, input, streams, exchange, meet, abort)?;
+        proposal::propose_pair([w0, w1], targets.map(|t| t.weights), residual, anchors, count, handoff)?;
         let ids = w0.proposal.ids;
         let confidence = w0.proposal.confidence.context("ERNIE lead confidence")?;
-        let result = w0.io.collect(members, ids, confidence, streams[0])?;
-        streams[1].drain()?;
-        Ok(result)
+        w0.io.collect(members, ids, confidence, streams[0])
     })();
     if result.is_err() {
         abort();
-        for stream in streams { stream.drain_or_abort("ERNIE paired draft failed wave"); }
+        for (w, stream) in weights.iter_mut().zip(streams) {
+            stream.drain_or_abort("ERNIE paired draft failed wave");
+            w.io.upload_fence.clear();
+        }
     }
     result
 }
@@ -201,6 +242,80 @@ mod tests {
             }
         }
         assert!(PackedWave::new(&[Member { slot: 0, end: u64::MAX, anchor: 5 }], 1024, 4096).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_wave_io_uploads_fences_and_collects_active_member_slices() -> Result<()> {
+        use crate::shared::memory::device::Allocation;
+        use cuteafd_ffi::ernie55_flash::draft_head::HeadShard;
+        use cuteafd_loader::families::ernie55_flash::fit::{DraftRank, deferred_hca_arena, draft_context_arena,
+            draft_ring_arena, draft_stage_arena, proposal_arena, wave_pinned};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let cfg = ErnieConfig::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
+        let dummy = draft_context_arena(0)?;
+        let admitted = DraftRank {
+            context: dummy.clone(),
+            rings: draft_ring_arena(0)?,
+            stages: draft_stage_arena(&cfg, 0, 1)?,
+            deferred: deferred_hca_arena(0, cfg.hca_layers().len())?,
+            write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES,
+            wave_pinned: wave_pinned(0),
+            arena: dummy,
+            projection_scratch: 0,
+            proposal: proposal_arena(0, 1)?,
+            expert_workspace: Vec::new(),
+        };
+        let mut io = WaveIo::new(device, 0, &admitted)?;
+        let wave_dst = Allocation::new(device, WAVE_INPUT_BYTES, Tag::staging("ernie55_flash/test-wave-dst"))?;
+        let phase = Allocation::new(device, 4096 * 256, Tag::staging("ernie55_flash/test-phase"))?;
+        let shard = HeadShard::new(0, 1)?;
+        let ids_dev = Allocation::new(device, shard.ids(), Tag::staging("ernie55_flash/test-ids"))?;
+        let conf_dev = Allocation::new(device, shard.probabilities(), Tag::staging("ernie55_flash/test-conf"))?;
+        let before = fixture.events()?.matches('S').count();
+        for count in [1usize, 8, 16] {
+            let members: Vec<_> = (0..count).map(|slot| Member {
+                slot,
+                end: 128 + slot as u64,
+                anchor: 1000 + slot as u32,
+            }).collect();
+            let packed = PackedWave::new(&members, 1024, 4096)?;
+            unsafe {
+                let (tokens, anchors, ops) = io.upload(&packed, wave_dst.buffer, phase.buffer, &stream)?;
+                assert_eq!((tokens.bytes, anchors.bytes, ops.windows.bytes),
+                    (ROWS * 4, MEMBERS * 4, MEMBERS * 12));
+            }
+            let mut ids_bytes = vec![0u8; count * (WIDTH + 1) * 4];
+            let mut conf_bytes = vec![0u8; count * WIDTH * 4];
+            for (m, member) in members.iter().enumerate() {
+                let first = m * (WIDTH + 1) * 4;
+                ids_bytes[first..first + 4].copy_from_slice(&member.anchor.to_ne_bytes());
+                for i in 0..WIDTH {
+                    let tok = (2000 + m * WIDTH + i) as u32;
+                    let prob = (i + 1) as f32 * 0.1;
+                    ids_bytes[first + (i + 1) * 4..first + (i + 2) * 4].copy_from_slice(&tok.to_ne_bytes());
+                    let at = (m * WIDTH + i) * 4;
+                    conf_bytes[at..at + 4].copy_from_slice(&prob.to_ne_bytes());
+                }
+            }
+            library.copy_h2d(Buffer { bytes: ids_bytes.len(), ..ids_dev.buffer }, &ids_bytes)?;
+            library.copy_h2d(Buffer { bytes: conf_bytes.len(), ..conf_dev.buffer }, &conf_bytes)?;
+            let predictions = unsafe { io.collect(&members, ids_dev.buffer, conf_dev.buffer, &stream)? };
+            assert_eq!(predictions.len(), count);
+            for (m, p) in predictions.iter().enumerate() {
+                for i in 0..WIDTH {
+                    assert_eq!(p.ids[i], (2000 + m * WIDTH + i) as u32);
+                    assert!((p.probabilities[i] - (i + 1) as f32 * 0.1).abs() < 1e-6);
+                }
+            }
+        }
+        assert_eq!(fixture.events()?.matches('S').count(), before,
+            "WaveIo::collect must use BlockingWait instead of stream.drain()");
         Ok(())
     }
     use cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig as ErnieConfig;

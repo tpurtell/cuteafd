@@ -1,11 +1,11 @@
-//! Private, fixed-width proposal head. All seven steps consume the same block's
-//! precomputed LM logits. Markov feedback and the shard meet stay device-side.
+//! Private proposal head over up to 16 active members per wave. All seven
+//! steps consume the same block's LM logits; Markov feedback and shard meet stay device-side.
 use super::{draft::DraftWeights, native::TargetHead, projections::RankProjections};
 use crate::shared::{distributed_head::Handoff, memory::{device::{Device, Stream},
     weight_arena::{DeviceArena, workspace_arena}}};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::{dspark::WIDTH, draft_head::{DraftHead, HeadShard}}};
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::{dspark::{MEMBERS, WIDTH}, draft_head::{DraftHead, HeadShard}}};
 use cuteafd_loader::{families::ernie55_flash::fit::DRAFT_EXPERT_ROWS, serving_capacity::WeightArenaLayout};
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar, VOCABULARY_HEAD_WORKSPACE};
 
@@ -50,21 +50,22 @@ impl<'a> Proposal<'a> {
     }
 
     unsafe fn prepare(&self, residual: Buffer, weights: &RankProjections<'_>, outer: &RankProjections<'_>,
-        stream: &Stream<'_>) -> Result<()> {
+        rows: usize, stream: &Stream<'_>) -> Result<()> {
         ensure!(stream.device.id == self.device.id && residual.device_id == self.device.id
-            && residual.bytes >= DRAFT_EXPERT_ROWS * 4 * 4096 * 2, "ERNIE draft final mHC residual");
+            && (1..=DRAFT_EXPERT_ROWS).contains(&rows) && residual.bytes >= rows * 4 * 4096 * 2,
+            "ERNIE draft final mHC residual");
         let operands = [residual, weights.tensor("model.mtp.mhc_contract.hc_head_fn")?,
             weights.tensor("model.mtp.mhc_contract.hc_head_scale")?, weights.tensor("model.mtp.mhc_contract.hc_head_base")?,
             weights.tensor("model.mtp.norm.weight")?, self.pre_norm, self.normed];
         // SAFETY: the final stage has published its residual. The arena contains separate
         // collapsed features for confidence, normalized features for LM, and rank-local raw logits.
         self.device.run(|| unsafe {
-            self.collapse.launch(&operands.map(|b| b.ptr), &[Scalar::I32(DRAFT_EXPERT_ROWS as i32)], stream.raw)?;
-            self.vocabulary.project(self.normed, outer.tensor("lm_head.weight")?, self.logits, DRAFT_EXPERT_ROWS, stream)
+            self.collapse.launch(&operands.map(|b| b.ptr), &[Scalar::I32(rows as i32)], stream.raw)?;
+            self.vocabulary.project(self.normed, outer.tensor("lm_head.weight")?, self.logits, rows, stream)
         })
     }
 
-    unsafe fn select(&self, position: usize, weights: &RankProjections<'_>, outer: &RankProjections<'_>,
+    unsafe fn select(&self, members: usize, position: usize, weights: &RankProjections<'_>, outer: &RankProjections<'_>,
         stream: &Stream<'_>) -> Result<()> {
         ensure!(stream.device.id == self.device.id, "ERNIE proposal stream differs from workspace device");
         let lookup = weights.tensor("model.mtp.markov_head.lookup")?;
@@ -72,10 +73,11 @@ impl<'a> Proposal<'a> {
         unsafe {
             self.native.select(position, self.logits, lookup, weights.tensor("model.mtp.markov_head.markov_w2.weight")?,
                 outer.tensor("model.lm_head.multimax_ranges")?, outer.tensor("model.lm_head.multimax_ts")?,
-                self.ids, self.tiles, self.choices, stream.raw)?;
+                self.ids, self.tiles, self.choices, members, stream.raw)?;
             if let Some(confidence) = self.confidence {
-                self.native.confidence(position, self.pre_norm, lookup, weights.tensor("model.mtp.confidence_head.projection.weight")?,
-                    self.ids, confidence, stream.raw)?;
+                self.native.confidence(position, self.pre_norm, lookup,
+                    weights.tensor("model.mtp.confidence_head.projection.weight")?,
+                    self.ids, confidence, members, stream.raw)?;
             }
         }
         Ok(())
@@ -86,16 +88,17 @@ impl<'a> Proposal<'a> {
 /// The target/draft arenas and stream outlive this wave. Final residuals and
 /// signed device anchors have been published on this stream.
 pub(super) unsafe fn propose_one(w: &DraftWeights<'_>, target: &RankProjections<'_>,
-    residual: Buffer, anchors: Buffer, stream: &Stream<'_>) -> Result<()> {
+    residual: Buffer, anchors: Buffer, members: usize, stream: &Stream<'_>) -> Result<()> {
     let p = &w.proposal;
-    ensure!(p.device.id == stream.device.id && p.peer_choices.is_none() && p.confidence.is_some(),
+    ensure!((1..=MEMBERS).contains(&members) && p.device.id == stream.device.id
+        && p.peer_choices.is_none() && p.confidence.is_some(),
         "ERNIE single-rank proposal requires the whole vocabulary");
-    unsafe { p.prepare(residual, &w.projections, target, stream)?; }
+    unsafe { p.prepare(residual, &w.projections, target, members * WIDTH, stream)?; }
     p.device.run(|| unsafe {
-        p.native.seed(anchors, p.ids, stream.raw)?;
+        p.native.seed(anchors, p.ids, members, stream.raw)?;
         for position in 0..WIDTH {
-            p.select(position, &w.projections, target, stream)?;
-            p.native.advance(position, p.choices, None, p.ids, stream.raw)?;
+            p.select(members, position, &w.projections, target, stream)?;
+            p.native.advance(position, p.choices, None, p.ids, members, stream.raw)?;
         }
         Ok(())
     })
@@ -103,26 +106,34 @@ pub(super) unsafe fn propose_one(w: &DraftWeights<'_>, target: &RankProjections<
 
 /// # Safety
 /// Each shard's inputs are ready on its handoff stream. The caller retains all
-/// weights and buffers through both stream drains, including on partial submission failure.
+/// weights and buffers through wave completion or terminal drain.
 pub(super) unsafe fn propose_pair(w: [&DraftWeights<'_>; 2], target: [&RankProjections<'_>; 2],
-    residual: [Buffer; 2], anchors: Buffer, handoff: &Handoff<'_>) -> Result<()> {
+    residual: [Buffer; 2], anchors: Buffer, members: usize, handoff: &Handoff<'_>) -> Result<()> {
+    ensure!((1..=MEMBERS).contains(&members), "ERNIE paired proposal member extent");
     let [lead, peer] = w.map(|w| &w.proposal);
     let [s0, s1] = handoff.streams();
     let remote = lead.peer_choices.context("ERNIE proposal lead needs peer choice storage")?;
     ensure!(lead.device.id == s0.device.id && peer.device.id == s1.device.id && peer.confidence.is_none(),
         "ERNIE proposal rank order");
+    let shard = HeadShard::new(0, 2)?;
+    let id_bytes = shard.ids_for(members);
+    let choice_bytes = shard.choices_for(members);
+    let lead_ids = Buffer { bytes: id_bytes, ..lead.ids };
+    let peer_ids = Buffer { bytes: id_bytes, ..peer.ids };
+    let remote_choices = Buffer { bytes: choice_bytes, ..remote };
+    let peer_choices = Buffer { bytes: choice_bytes, ..peer.choices };
     unsafe {
-        lead.prepare(residual[0], &w[0].projections, target[0], s0)?;
-        peer.prepare(residual[1], &w[1].projections, target[1], s1)?;
+        lead.prepare(residual[0], &w[0].projections, target[0], members * WIDTH, s0)?;
+        peer.prepare(residual[1], &w[1].projections, target[1], members * WIDTH, s1)?;
     }
-    lead.device.run(|| unsafe { lead.native.seed(anchors, lead.ids, s0.raw) })?;
+    lead.device.run(|| unsafe { lead.native.seed(anchors, lead.ids, members, s0.raw) })?;
     for position in 0..WIDTH {
-        handoff.project(lead.ids, peer.ids,
-            || unsafe { lead.select(position, &w[0].projections, target[0], s0) },
-            || unsafe { peer.select(position, &w[1].projections, target[1], s1) },
+        handoff.project(lead_ids, peer_ids,
+            || unsafe { lead.select(members, position, &w[0].projections, target[0], s0) },
+            || unsafe { peer.select(members, position, &w[1].projections, target[1], s1) },
             || {
-                handoff.copy_columns(remote, peer.choices, 1, remote.bytes, peer.choices.bytes, remote.bytes)?;
-                unsafe { lead.native.advance(position, lead.choices, Some(remote), lead.ids, s0.raw) }
+                handoff.copy_columns(remote_choices, peer_choices, 1, choice_bytes, choice_bytes, choice_bytes)?;
+                unsafe { lead.native.advance(position, lead.choices, Some(remote), lead.ids, members, s0.raw) }
             })?;
     }
     Ok(())

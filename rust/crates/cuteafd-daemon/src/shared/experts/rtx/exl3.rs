@@ -110,7 +110,9 @@ impl<'a> Exl3Tp2Weights<'a> {
         ensure!(geometry == expert_geometry() && matches!(ranks, 1 | 2) && rank < ranks && !regions.is_empty(),
             "draft EXL3 rank or geometry mismatch");
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let selection = RtxSelectionPolicy::CanonicalDecode;
+        // Pin draft waves (`1..=max_rows`) to one static compiled capacity so live
+        // member count never crosses reduction buckets (e.g. m80 -> m256 at 11 -> 12).
+        let selection = RtxSelectionPolicy::FixedCapacity;
         let shard = if ranks == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
         validate_shard_package(package, max_rows, row_policy, selection, geometry, u64::from(geometry.intermediate) / ranks as u64)?;
         let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize,
@@ -150,7 +152,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     fn execution_with_serial(&self, modules: Option<Vec<Exl3Modules<'a>>>,
         serial: Option<(Rc<Exl3Workspace<'a>>, *mut c_void)>) -> Result<Exl3Tp2<'a>> {
         let reduction_plan = match self.selection {
-            RtxSelectionPolicy::FirstCapacity => None,
+            RtxSelectionPolicy::FirstCapacity | RtxSelectionPolicy::FixedCapacity => None,
             RtxSelectionPolicy::CanonicalDecode => Some(Exl3ReductionPlan::new(&directories(
                 &self.package,
                 self.max_rows,
@@ -935,7 +937,7 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
             .executions
             .as_ref()
             .context("uninitialized EXL3 rank")?;
-        let selected = if rows == 0 {
+        let selected = if rows == 0 || self.selection == RtxSelectionPolicy::FixedCapacity {
             executions.last()
         } else {
             executions
@@ -1310,5 +1312,34 @@ mod tests {
                 &Path::new("rtx-tp2").join(format!("m{}", if rows == 16 { 80 } else { rows }))
             );
         }
+    }
+
+    #[test]
+    fn ernie_draft_fixed_capacity_stays_on_m256_across_all_member_counts() -> Result<()> {
+        let policy = Exl3RowPolicy::for_geometry(ExpertGeometry::ERNIE55_FLASH);
+        let max_rows = cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
+        assert_eq!(max_rows, 112);
+        let capacities = selected_capacities(max_rows, policy, RtxSelectionPolicy::FixedCapacity)?;
+        assert_eq!(capacities, vec![1, 16, 80, 256]);
+        let usize_caps: Vec<usize> = capacities.iter().map(|&c| c as usize).collect();
+
+        // FixedCapacity keeps every draft wave (1..=16 members -> 7..=112 rows) on m256,
+        // avoiding any m80 -> m256 reduction-bucket switch between 11 and 12 members.
+        for members in [1usize, 8, 11, 12, 16] {
+            let rows = members * cuteafd_ffi::ernie55_flash::dspark::WIDTH;
+            let required = policy.required_capacity(rows);
+            let index = RtxSelectionPolicy::FixedCapacity.execution_index(
+                rows,
+                required,
+                usize_caps.iter().copied(),
+                || anyhow::bail!("FixedCapacity must not consult CanonicalDecode"),
+            )?;
+            assert_eq!(capacities[index], 256, "members={members} rows={rows}");
+        }
+        // Fail closed past the admitted ceiling.
+        assert!(RtxSelectionPolicy::FixedCapacity
+            .execution_index(257, 257, usize_caps.iter().copied(), || unreachable!())
+            .is_err());
+        Ok(())
     }
 }

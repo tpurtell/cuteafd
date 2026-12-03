@@ -1,10 +1,10 @@
-//! Fixed width-seven ERNIE draft attention on a physical RTX.
+//! Width-seven ERNIE draft attention up to 16-member waves on a physical RTX.
 use super::check;
 use crate::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
 
-pub const MEMBERS: usize = 8;
+pub const MEMBERS: usize = 16;
 pub const WIDTH: usize = 7;
 pub const SLOTS: usize = 64;
 const RING: usize = 128;
@@ -49,7 +49,7 @@ impl DraftWindow {
 }
 
 type Attend = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void, *const c_void,
-    *const DraftWindow, *mut c_void, i32, i32, *mut c_void) -> i32;
+    *const DraftWindow, *mut c_void, i32, i32, i32, *mut c_void) -> i32;
 type Kv = unsafe extern "C" fn(*const c_void, *const c_void, *const i32, *const f32,
     *mut c_void, i32, i32, *mut c_void) -> i32;
 
@@ -111,19 +111,22 @@ impl DraftAttention<'_> {
     }
 
     /// # Safety
-    /// The eight window descriptors name initialized slots or MASKED, and live ring rows
-    /// contain E4M3/E8M0 records. Q and the seven private KV positions are normalized and
-    /// rotated BF16. Buffers and the stream belong to the initialized device through drain.
+    /// Window descriptors `[0..members)` name initialized slots or MASKED, and live
+    /// ring rows contain E4M3/E8M0 records. Q and `members * 7` private KV positions
+    /// are normalized and rotated BF16. Buffers and the stream belong to the
+    /// initialized device through drain.
     pub unsafe fn attend(&self, query: Buffer, ring: Buffer, draft: Buffer, sink: Buffer,
-        windows: Buffer, out: Buffer, slots: usize, stream: *mut c_void) -> Result<()> {
-        ensure!((1..=SLOTS).contains(&slots), "ERNIE draft ring extent");
-        let q_bytes = MEMBERS * WIDTH * self.heads * 512 * 2;
-        check(MEMBERS, out, q_bytes, &[(query, q_bytes), (ring, slots * RING * RECORD),
-            (draft, MEMBERS * WIDTH * 512 * 2), (sink, self.heads * 4),
-            (windows, MEMBERS * std::mem::size_of::<DraftWindow>())])?;
+        windows: Buffer, out: Buffer, members: usize, slots: usize, stream: *mut c_void) -> Result<()> {
+        ensure!((1..=MEMBERS).contains(&members) && (1..=SLOTS).contains(&slots),
+            "ERNIE draft wave/ring extent");
+        let rows = members * WIDTH;
+        let q_bytes = rows * self.heads * 512 * 2;
+        check(members, out, q_bytes, &[(query, q_bytes), (ring, slots * RING * RECORD),
+            (draft, rows * 512 * 2), (sink, self.heads * 4),
+            (windows, members * std::mem::size_of::<DraftWindow>())])?;
         // SAFETY: native launch additionally checks alignment. Caller owns access through drain.
         let status = unsafe { (self.attend)(query.ptr, ring.ptr, draft.ptr, sink.ptr,
-            windows.ptr.cast(), out.ptr, slots as i32, self.heads as i32, stream) };
+            windows.ptr.cast(), out.ptr, members as i32, slots as i32, self.heads as i32, stream) };
         self.lib.status_to_result("ERNIE draft attention", status)
     }
 }
@@ -144,12 +147,15 @@ mod tests {
         assert!(DraftWindow::wave(&[]).is_err());
         assert!(DraftWindow::wave(&[(0, 0); MEMBERS + 1]).is_err());
         assert!(DraftWindow::wave(&[(0, 0), (0, 5)]).is_err());
-        for requests in [1usize, 8, 32, 33, 64] {
+        for requests in [1usize, 8, 16, 17, 32, 33, 64] {
             let slots = (0..requests).map(|slot| (slot, 129)).collect::<Vec<_>>();
             let waves = slots.chunks(MEMBERS).map(DraftWindow::wave).collect::<Result<Vec<_>>>()?;
             let active = waves.iter().flatten().filter(|w| w.slot >= 0);
             assert!(active.map(|w| w.slot as usize).eq(0..requests));
             assert_eq!(waves.len(), requests.div_ceil(MEMBERS));
+            if requests <= 16 {
+                assert_eq!(waves.len(), 1);
+            }
         }
         Ok(())
     }

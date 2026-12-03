@@ -80,7 +80,12 @@ impl PairExecutor<'_, '_> {
             };
             run_prefill_units(&mut hooks, units, waves)?;
         }
-        submission.publish(placements, || guard.owner.require_live())?;
+        submission.publish(placements, || {
+            for rank in &guard.owner.ranks {
+                rank.stream.drain()?;
+            }
+            guard.owner.require_live()
+        })?;
         guard.complete = true;
         Ok(())
     }

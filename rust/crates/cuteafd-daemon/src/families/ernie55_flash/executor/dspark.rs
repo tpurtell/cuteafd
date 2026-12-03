@@ -235,7 +235,7 @@ mod tests {
             placement, seq, depth:i%7+1 }).collect::<Vec<_>>();
         let mut timing = DraftTiming::default();
         let ids = propose(&mut inputs, &mut timing, 1024, |members| {
-            assert!(members.len() <= 8);
+            assert!(members.len() <= MEMBERS);
             Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH] }).collect())
         })?;
         assert!(ids[0].is_empty() && inputs[0].seq.scores().is_none());
@@ -243,7 +243,67 @@ mod tests {
             assert_eq!(result, &vec![placements[i].slot as u32; inputs[i].depth]);
             assert_eq!(inputs[i].seq.scores().unwrap().len(), inputs[i].depth);
         }
-        assert_eq!(timing.steps,8);
+        assert_eq!(timing.steps, 4);
         Ok(())
+    }
+
+    #[test]
+    fn ernie_scheduler_c16_proposals_complete_in_single_draft_wave() -> Result<()> {
+        let placements = (0..16).map(|i| Placement {
+            slot: 15 - i, len: 128, state_len: 128, pending: false, units: Vec::new(),
+        }).collect::<Vec<_>>();
+        let mut requests = placements.iter().map(|p| Request {
+            end: p.len, anchor: Some(100 + p.slot as u32), scores: Vec::new(),
+        }).collect::<Vec<_>>();
+        let mut inputs = requests.iter_mut().zip(&placements).enumerate().map(|(i, (seq, placement))| DraftSeq {
+            placement, seq, depth: i % WIDTH + 1,
+        }).collect::<Vec<_>>();
+        let mut timing = DraftTiming::default();
+        let ids = propose(&mut inputs, &mut timing, 1024, |members| {
+            assert_eq!(members.len(), 16);
+            Ok(members.iter().map(|m| Prediction { ids: [m.anchor; WIDTH], probabilities: [0.75; WIDTH] }).collect())
+        })?;
+        assert_eq!(timing.steps, 1);
+        for (i, result) in ids.iter().enumerate() {
+            assert_eq!(result, &vec![100 + placements[i].slot as u32; inputs[i].depth]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_hot_path_omits_intra_step_stream_drains() {
+        let exec = include_str!("../executor.rs");
+        let finish_resident_at = exec.split("fn finish_resident_at(").nth(1).unwrap()
+            .split("mod dspark;").next().unwrap();
+        assert!(!finish_resident_at.contains(".drain("),
+            "finish_resident_at must not synchronously drain streams between verify and select");
+
+        let deferred = include_str!("../deferred.rs");
+        let deferred_accept = deferred.split("pub(super) unsafe fn accept<").nth(1).unwrap()
+            .split("impl Drop for DeferredHca").next().unwrap();
+        assert!(!deferred_accept.contains(".drain("),
+            "deferred::accept must not drain rank streams on the happy path");
+
+        let draft_ctx = include_str!("../draft_context.rs");
+        let commit_publish = draft_ctx.split("impl Commit<").nth(1).unwrap()
+            .split("impl Drop for DraftContext").next().unwrap();
+        assert!(!commit_publish.contains(".drain("),
+            "DraftContext::Commit::publish must not drain the rank stream");
+
+        let wave = include_str!("../wave.rs");
+        let collect = wave.split("unsafe fn collect(").nth(1).unwrap()
+            .split("impl Drop for WaveIo").next().unwrap();
+        assert!(!collect.contains(".drain(") && collect.contains("self.wait.wait(stream.raw)"),
+            "WaveIo::collect must use BlockingWait");
+        let pair = wave.split("pub(super) unsafe fn pair<").nth(1).unwrap()
+            .split("#[cfg(test)]").next().unwrap();
+        assert!(!pair.contains(".drain("),
+            "wave::pair must not drain streams[1]");
+
+        let spark = include_str!("spark.rs");
+        let verify_draft = spark.split("pub(super) unsafe fn verify_draft(").nth(1).unwrap()
+            .split("pub(super) fn accept_draft").next().unwrap();
+        assert!(!verify_draft.contains(".drain("),
+            "SparkExecutor::verify_draft must not drain stream before selector");
     }
 }

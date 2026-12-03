@@ -53,6 +53,11 @@ pub(crate) enum RtxShard {
 pub(crate) enum RtxSelectionPolicy {
     FirstCapacity,
     CanonicalDecode,
+    /// Pin every runtime row count (`1..=max_rows`) to the single admitted
+    /// compiled capacity covering `max_rows`, passing active rows strictly as
+    /// the runtime launch argument so live wave width never switches kernels
+    /// or reduction geometry.
+    FixedCapacity,
 }
 
 impl RtxSelectionPolicy {
@@ -74,6 +79,12 @@ impl RtxSelectionPolicy {
                 .map(|(index, _)| index)
                 .ok_or_else(|| anyhow::anyhow!("no expert execution for admitted rows")),
             Self::CanonicalDecode => canonical(),
+            Self::FixedCapacity => capacities
+                .enumerate()
+                .last()
+                .filter(|&(_, capacity)| capacity >= required)
+                .map(|(index, _)| index)
+                .ok_or_else(|| anyhow::anyhow!("no fixed expert execution for admitted rows")),
         }
     }
 }

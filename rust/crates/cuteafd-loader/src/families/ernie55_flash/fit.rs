@@ -150,10 +150,12 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
     Ok(out)
 }
 
-/// One fixed eight-member proposal wave. Tap projection also serves a full SWA-128 prefill tail.
-pub const DRAFT_EXPERT_ROWS: usize = 8 * 7;
+use cuteafd_ffi::ernie55_flash::dspark::{MEMBERS as DRAFT_MEMBERS, WIDTH as DRAFT_WIDTH};
+
+/// One proposal wave up to 16 sequences at width 7. Tap projection also serves a full SWA-128 prefill tail.
+pub const DRAFT_EXPERT_ROWS: usize = DRAFT_MEMBERS * DRAFT_WIDTH;
 pub const DRAFT_TAP_ROWS: usize = 128;
-pub const DRAFT_VERIFY_ROWS: usize = 8 * 8;
+pub const DRAFT_VERIFY_ROWS: usize = 64;
 pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
 
 pub fn deferred_hca_arena(rank: usize, layers: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
@@ -168,10 +170,14 @@ pub fn deferred_hca_arena(rank: usize, layers: usize) -> Result<crate::serving_c
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.verify.hca.rank{rank}"), planes)
 }
 
-pub const WAVE_INPUT_BYTES: usize = 56 * 4 * 2 + 8 * 12 + 8 * 4;
+pub const WAVE_INPUT_BYTES: usize = DRAFT_EXPERT_ROWS * 4 * 2 + DRAFT_MEMBERS * 12 + DRAFT_MEMBERS * 4;
 
 pub fn wave_pinned(rank: usize) -> usize {
-    WAVE_INPUT_BYTES + if rank == 0 { 8 * 8 * 4 + 8 * 7 * 4 } else { 0 }
+    WAVE_INPUT_BYTES + if rank == 0 {
+        DRAFT_MEMBERS * (DRAFT_WIDTH + 1) * 4 + DRAFT_MEMBERS * DRAFT_WIDTH * 4
+    } else {
+        0
+    }
 }
 
 /// One serialized tap projection and private BF16 KV windows for all three stages.
