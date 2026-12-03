@@ -44,7 +44,7 @@ fn artifact_hash(path: &Path, kind: &'static str) -> Option<String> {
 /// constructing resident arenas or admitting remote workers. Ready and First
 /// are sampled by the existing shared hooks, never by a family-local sampler.
 fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &RuntimeInventory,
-    view: cuteafd_loader::plan::checkpoint::CoreView, native_library: &Path, manifest: &Path) {
+    view: cuteafd_loader::plan::checkpoint::CoreView, library: &NativeLibrary, manifest: &Path) {
     use serde_json::json;
     use cuteafd_core::memory_policy::MemoryPolicy;
     let spark_world = fit.spark.as_ref().map_or(0, |spark| spark.working.spark_ranks);
@@ -62,7 +62,7 @@ fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &
         "schema_version": 1, "family": "ernie55_flash",
         "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
-        "native_sha256": artifact_hash(native_library, "native"),
+        "native_sha256": artifact_hash(library.loaded_path(), "native"),
         "programs_sha256": artifact_hash(manifest, "PROGRAMS manifest"),
         "layout": format!("{}; {} RTX + {spark_world} Sparks; {} dSpark ranks",
             view.name(), fit.target_ranks.len(), fit.draft_ranks.len()),
@@ -141,7 +141,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
         .map_err(anyhow::Error::msg)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
-        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), native_library, program_manifest);
+        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest);
     }
     let [left, right] = solved.target_ranks.as_slice() else {
         anyhow::bail!("ERNIE resident fit must describe both target ranks");
@@ -514,7 +514,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest)).map_err(anyhow::Error::msg)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
-        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), native_library, program_manifest);
+        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest);
     }
     let [target] = solved.target_ranks.as_slice() else { anyhow::bail!("ERNIE Spark target rank count") };
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
@@ -550,7 +550,7 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
     for (name, next) in [("pub(crate) unsafe fn with_resident_pair<", "/// Compare the shared scheduler"),
         ("pub(crate) unsafe fn with_spark_target<", "#[test]")] {
         let body = source.split_once(name).unwrap().1.split_once(next).unwrap().0;
-        let publish = body.find("publish_allocating_fit(&solved").unwrap();
+        let publish = body.find("publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest)").unwrap();
         assert!(body.find("RuntimeInventory::measure(").unwrap() < publish);
         assert!(body.find("fit::solve(").unwrap() < publish);
         assert!(publish < body.find("experts::open(").unwrap());
@@ -559,6 +559,7 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
             assert!(publish < local);
         }
     }
+    assert!(source.contains(r#""native_sha256": artifact_hash(library.loaded_path(), "native")"#));
     let serve = source.split_once("pub(crate) unsafe fn serve_target(").unwrap().1
         .split_once("pub(crate) unsafe fn with_spark_target<").unwrap().0;
     assert!(serve.find("engine.settle_ready()?").unwrap() < serve.find("initialized(engine.admitted_fit())").unwrap());
@@ -576,6 +577,34 @@ fn ernie_artifact_hash_is_content_identity_or_unknown() -> Result<()> {
         Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     let missing = artifact.path().with_extension("missing");
     assert!(artifact_hash(&missing, "test").is_none());
+    Ok(())
+}
+
+// Exercise the actual loader's ISA resolution without loading CUDA.
+#[cfg(target_os = "linux")]
+#[test]
+fn ernie_artifact_hash_identifies_loaded_native_variant() -> Result<()> {
+    use cuteafd_ffi::{host_isa, native_library_lifetime_fixture::Fixture};
+    use std::io::Write;
+    let fixture = Fixture::build_for_tests()?;
+    let requested = fixture.module_path();
+    let expected = host_isa::selection().isa
+        .and_then(|isa| host_isa::variant_path(requested, isa))
+        .unwrap_or_else(|| requested.to_path_buf());
+    if expected != requested {
+        std::fs::create_dir_all(expected.parent().unwrap())?;
+        std::fs::copy(requested, &expected)?;
+        // Distinguish the two valid CPU DSOs by content, without altering ABI.
+        std::fs::OpenOptions::new().append(true).open(&expected)?
+            .write_all(b"selected ISA fixture")?;
+    }
+    let loaded = fixture.load()?;
+    assert_eq!(loaded.loaded_path(), expected);
+    let actual = artifact_hash(loaded.loaded_path(), "native").unwrap();
+    assert_eq!(actual, artifact_hash(&expected, "native").unwrap());
+    if expected != requested {
+        assert_ne!(actual, artifact_hash(requested, "native").unwrap());
+    }
     Ok(())
 }
 
