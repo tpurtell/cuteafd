@@ -2952,6 +2952,10 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         # A decode rate follows its prompt's greedy text and draft
                         # acceptance: pair only arms that sent the same prompts
                         # (both fixed and equal, or both from earlier builds).
+                        # Under --matched-prompts a mixed old/new pair never gets
+                        # here: its prompt token hashes differ, so
+                        # validate_matched_pairs fails both whole rows (exit 81).
+                        # Only ordinary runs leave just the mismatched metrics out.
                         if prompt_identity(pair[baseline], m) != prompt_identity(pair[candidate], m):
                             unmatched.append(repeat)
                             continue
@@ -3046,7 +3050,8 @@ def write_summary(state, rows, arms):
         text += ('Unmatched decode prompts, left out of Paired %: ' + ', '.join(
             f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(map(str, p['unmatched_prompt_repeats']))}"
             for p in unmatched) + '. The arms sent different prompts (one build predates fixed decode prompts, '
-            'or the prompt set changed), so their greedy text and draft acceptance differ.\n\n')
+            'or the prompt set changed), so their greedy text and draft acceptance differ; their Ratio shows '
+            '"unmatched". (Under --matched-prompts such a pair fails whole, on its prompt token hashes.)\n\n')
     multipass = sorted({r['headline_pass'] for r in rows if r.get('headline_pass')})
     if multipass:
         text += ('Headline speed is the final same-server pass (pass ' + '/'.join(map(str, multipass)) + ' of each '
@@ -3072,7 +3077,10 @@ def write_summary(state, rows, arms):
                     ratio = after / before if isinstance(before, (int, float)) and isinstance(after, (int, float)) and before else None
                     pair = next((p for p in paired if p['card'] == card and p['candidate'] == cand
                                  and p['baseline'] == base and p['metric'] == metric), {})
-                    cells.append(f"{cell(ratio)} | {cell(pair.get('median_percent'))} | {pair.get('pairs', 0)}")
+                    # The medians span repeats whose arms sent different decode
+                    # prompts: their ratio is not a speed change, so it is not shown.
+                    shown = 'unmatched' if pair.get('unmatched_prompt_repeats') else cell(ratio)
+                    cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {pair.get('pairs', 0)}")
                 note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
         text += '\n'

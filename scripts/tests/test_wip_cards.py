@@ -641,6 +641,43 @@ def test_summary_pairs_decode_metrics_only_on_matched_prompts(tmp_path):
     summary = json.loads((tmp_path / 'summary.json').read_text())
     assert next(p for p in summary['paired_deltas'] if p['metric'] == 'C1')['unmatched_prompt_repeats'] == [2]
 
+
+def test_summary_table_shows_no_ratio_for_unmatched_decode_prompts(tmp_path):
+    # An earlier build (random nonces) against a fixed-prompt build: no valid pair,
+    # so the medians' 1.5x must not read as a speed change.
+    rows = [dict(card='c', arm='base', repeat=1, status='pass', simulated=False, C1=100.0, **{'8K': 1000.0}),
+            dict(card='c', arm='cand', repeat=1, status='pass', simulated=False, C1=150.0, **{'8K': 1100.0},
+                 prompt_identity={'C1': 'h'}, decode_prompts='decode-fixed-v1')]
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | C1 | 100 | 150 | unmatched |  | 0 |' in text
+    assert '| 1.5 |' not in text
+    # Metrics without a prompt identity keep their ratio and pair.
+    assert '| c | 8K | 1000 | 1100 | 1.1 | 10 | 1 |' in text
+    assert 'their Ratio shows "unmatched"' in text
+
+
+def test_matched_prompts_mixed_old_new_pair_fails_whole_not_per_metric(tmp_path):
+    # Under --matched-prompts the old arm's seeded C1 nonce and the new arm's fixed
+    # tag tokenize differently, so the strict whole-pair attestation fails both rows;
+    # the per-metric exclusion is only for ordinary (unseeded) runs.
+    rows = []
+    for arm, hashes, identity in [('base', ['seeded-c1', 'shared'], None), ('cand', ['fixed-c1', 'shared'], {'C1': 'h'})]:
+        state = tmp_path / arm
+        state.mkdir()
+        row = dict(card='c', arm=arm, repeat=1, status='pass', simulated=False, C1=100.0, nonce_seed='seed',
+                   first_prompt_token_hash=hashes[0], prompt_token_hashes=sorted(hashes), state=str(state))
+        if identity:
+            row.update(prompt_identity=identity, decode_prompts='decode-fixed-v1')
+        rows.append(row)
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    assert all(r['status'] == 'failed' and 'matched pair mismatched prompt token hashes' in r['error'] for r in rows)
+    assert all((Path(r['state']) / 'exit').read_text() == '81\n' for r in rows)
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    c1 = next(p for p in summary['paired_deltas'] if p['metric'] == 'C1')
+    assert c1['pairs'] == 0 and 'unmatched_prompt_repeats' not in c1
+    assert 'Unmatched decode prompts' not in (tmp_path / 'summary.md').read_text()
+
 def test_instance_hash_within_run_limit(entry, tmp_path):
     job = make({**entry, 'name': 'very-long-card-name-' * 5}, tmp_path, instance='long-' + 'a' * 35)
     instance = job['entry']['set']['INSTANCE']

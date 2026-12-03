@@ -296,6 +296,18 @@ fn scope(pass: u32, phase: &str) -> String {
     format!("sweep/p{pass}/{phase}")
 }
 
+/// A sweep's fixed prompts are scoped by its pass and width, so the pass must be
+/// 1-based and no width may repeat (a repeat would re-send the same prompts).
+fn check_scope(pass: u32, levels: &[usize]) -> Result<()> {
+    if pass == 0 {
+        bail!("sweep pass is 1-based, got 0");
+    }
+    if let Some((i, c)) = levels.iter().enumerate().find(|&(i, c)| levels[..i].contains(c)) {
+        bail!("sweep concurrency level {c} repeats (position {}): each width has one fixed prompt set per pass", i + 1);
+    }
+    Ok(())
+}
+
 /// Measures concurrency `c` in pass `pass`; `repeat` re-sends those prompts instead of
 /// this phase's own fixed ones. Returns the point and the prompts used.
 #[allow(clippy::too_many_arguments)]
@@ -454,10 +466,13 @@ pub fn parse_lengths(text: &str) -> Result<Vec<u64>, String> {
     Ok(lengths)
 }
 
-/// Runs the sweep against `url`; `api_key` is the server's bearer key.
-pub fn run(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: bool, post_load_repeat: bool,
+/// Runs the sweep against `url`; `api_key` is the server's bearer key. `pass`
+/// (1-based) scopes the fixed decode prompts: the same pass sends the same
+/// prompts in every launch, so each sweep against one running server needs its
+/// own pass or it re-sends (and may reuse the cached prefix of) an earlier one's.
+pub fn run(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool, post_load_repeat: bool,
     prefill_lengths: &[u64]) -> Result<Sweep> {
-    run_windowed(url, api_key, levels, post_load_c1, post_load_repeat, prefill_lengths, &PrefillOptions::default(), false,
+    run_windowed(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths, &PrefillOptions::default(), false,
         TOKENS, None)
 }
 
@@ -466,10 +481,10 @@ pub fn run(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: boo
 /// to omit the budget entirely; longer runs give a profiled wave more decode
 /// steps at every width).
 #[allow(clippy::too_many_arguments)]
-pub fn run_windowed(url: &str, api_key: Option<&str>, levels: &[usize], post_load_c1: bool,
+pub fn run_windowed(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize], post_load_c1: bool,
     post_load_repeat: bool, prefill_lengths: &[u64], prefill_options: &PrefillOptions, fabric: bool, tokens: u64,
     on_timed: OnTimed) -> Result<Sweep> {
-    run_configured(url, api_key, 1, levels, post_load_c1, post_load_repeat, prefill_lengths,
+    run_configured(url, api_key, pass, levels, post_load_c1, post_load_repeat, prefill_lengths,
         prefill_options, fabric, tokens, on_timed, None, &Default::default())
 }
 
@@ -518,6 +533,7 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
         bail!("sweep tokens must be {OMIT_TOKENS} (omit max_tokens) or 1..={MAX_TOKENS}, got {tokens}");
     }
     prefill_options.idle_duration()?;
+    check_scope(pass, levels)?;
     if post_load_repeat && !(post_load_c1 && levels.contains(&1)) {
         bail!("post_load_repeat needs post_load_c1 and a levels list that includes 1 (it replays the levels C1)");
     }
@@ -706,9 +722,22 @@ mod tests {
     }
 
     #[test]
+    fn direct_sweeps_refuse_repeated_widths_and_pass_zero_before_any_request() {
+        // An unreachable server: each refusal must come before discovery.
+        for (pass, levels) in [(1u32, &[1usize, 8, 1][..]), (1, &[8, 8][..]), (0, &[1][..])] {
+            let err = run("http://127.0.0.1:1", None, pass, levels, false, false, &[]).unwrap_err().to_string();
+            assert!(err.contains("repeats") || err.contains("1-based"), "{err}");
+        }
+        check_scope(1, &[1, 8, 16]).unwrap();
+        // Two direct sweeps on one server, passes 1 and 2: no prompt in common.
+        let (one, two) = (Prompts::fixed(&scope(1, "levels"), 1), Prompts::fixed(&scope(2, "levels"), 1));
+        assert!(one.warm.iter().chain(&one.timed).all(|p| !two.warm.contains(p) && !two.timed.contains(p)));
+    }
+
+    #[test]
     fn repeat_needs_post_load_c1_and_level_one() {
         for (levels, c1) in [(&[1usize, 16][..], false), (&[16][..], true)] {
-            let err = run("http://127.0.0.1:1", None, levels, c1, true, &[]).unwrap_err().to_string();
+            let err = run("http://127.0.0.1:1", None, 1, levels, c1, true, &[]).unwrap_err().to_string();
             assert!(err.contains("post_load_repeat needs post_load_c1"), "{err}");
         }
     }

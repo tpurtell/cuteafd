@@ -42,7 +42,7 @@ async fn window_opens_after_warm_up_before_timed_requests() {
         let opened_at = Arc::new(Mutex::new(Vec::new()));
         let record = opened_at.clone();
         let counter = seen.clone();
-        let sweep = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-key"), &[2, 1], true, false, &[], &Default::default(), false, cuteafd_bench::sweep::TOKENS, Some(Box::new(move || {
+        let sweep = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-key"), 1, &[2, 1], true, false, &[], &Default::default(), false, cuteafd_bench::sweep::TOKENS, Some(Box::new(move || {
             record.lock().unwrap().push(counter.load(Ordering::SeqCst));
             Ok(())
         }))).unwrap();
@@ -50,7 +50,7 @@ async fn window_opens_after_warm_up_before_timed_requests() {
         // A refused open fails the sweep before any timed request: only the
         // discovery and the one C1 warm-up reach the engine.
         let before = seen.load(Ordering::SeqCst);
-        let refused = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-key"), &[1], false, false, &[], &Default::default(), false, cuteafd_bench::sweep::TOKENS,
+        let refused = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-key"), 2, &[1], false, false, &[], &Default::default(), false, cuteafd_bench::sweep::TOKENS,
             Some(Box::new(|| anyhow::bail!("refused"))));
         assert!(format!("{:#}", refused.unwrap_err()).contains("refused"));
         (opened_at, sweep, seen.load(Ordering::SeqCst) - before)
