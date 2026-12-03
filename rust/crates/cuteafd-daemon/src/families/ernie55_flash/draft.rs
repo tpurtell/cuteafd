@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::{ernie55_flash::dspark::DraftAttention, programs::Programs};
 use cuteafd_loader::{
-    families::ernie55_flash::{Ernie55FlashConfig, fit::{DRAFT_EXPERT_ROWS, DRAFT_TAP_ROWS, DraftRank, ResidentExpertRank},
+    families::ernie55_flash::{Ernie55FlashConfig, fit::{DRAFT_EXPERT_ROWS, DraftRank, ResidentExpertRank},
         projections::WeightPlan},
     plan::PlanInput,
 };
@@ -39,14 +39,14 @@ impl<'a> DraftWeights<'a> {
         let manifest = catalog.exl3().context("ERNIE dSpark requires its native EXL3 package")?;
         let plan = WeightPlan::draft(&cfg, checkpoint, rank, ranks, manifest)?;
         ensure!(plan.arena == admitted.arena, "ERNIE draft arena differs from checkpoint admission");
-        let scratch_bytes = plan.projection_scratch(DRAFT_TAP_ROWS)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
+        let scratch_bytes = plan.projection_scratch(admitted.tap_rows)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
         ensure!(scratch_bytes == admitted.projection_scratch, "ERNIE draft scratch differs from admission");
         let modules = modules.into_modules(device, package, DRAFT_EXPERT_ROWS, ranks)?;
         let io = super::wave::WaveIo::new(device, rank, admitted)?;
         let stages = super::stage::Stages::new(device, programs, &cfg, rank, ranks, admitted)?;
         let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal)?;
         let attention = device.run(|| device.library.ernie_draft_attention(64 / ranks))?;
-        let projections = RankProjections::load(device, programs, checkpoint, &plan, DRAFT_TAP_ROWS, admitted.arena.bytes())?;
+        let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, admitted.arena.bytes())?;
         let regions: Vec<_> = (0..cfg.dspark_stages()).map(|stage| format!("expert.{stage}")).collect();
         let weights = Exl3Tp2Weights::draft_regions(device, catalog, package, rank, ranks, &regions, DRAFT_EXPERT_ROWS, &projections.arena)?;
         let experts = weights.execution_with_modules(Some(modules))?;
