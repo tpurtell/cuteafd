@@ -412,10 +412,17 @@ mod tests {
             "meet.sum(peer, vha_slot,", "meet.sum(peer, output_slot,"]);
         in_order(body(forward, "pub(crate) unsafe fn ordinary_local_ffn("),
             &["let (peer, meet, slot) = exchange.unwrap();", "meet.sum(peer, slot,"]);
+        // Routed: shared push before the experts, then shared land, latent
+        // push, shared egress, latent land; each rank keeps P W R P W R.
         in_order(body(forward, "pub(crate) unsafe fn ordinary_resident_pair_ffn("),
-            &["let [shared_slot, latent_slot] = slots;", "meet.sum(peer, shared_slot,", "meet.sum(peer, latent_slot,"]);
+            &["let [shared_slot, latent_slot] = slots;", "meet.publish(peer, shared_slot,", "enqueue_resident_pair(",
+              "meet.land(peer, rank, shared_slot,", "meet.publish(peer, latent_slot,", "shared_experts.w2",
+              "meet.land(peer, rank, latent_slot,", "r.land(layer, rows)?"]);
         // A meet queues both pushes before either rank waits, then reads.
-        in_order(body(forward, "pub unsafe fn sum("), &["exchange.push(rank, slot,", "exchange.wait(rank, slot)?",
+        in_order(body(forward, "pub unsafe fn sum("), &["self.publish(exchange, slot, count, local)?",
+            "self.land(exchange, rank, slot,"]);
+        in_order(body(forward, "pub unsafe fn publish("), &["exchange.push(rank, slot,"]);
+        in_order(body(forward, "pub unsafe fn land("), &["exchange.wait(rank, slot)?",
             "exchange.recv(rank, slot)?", "self.adds[rank].launch("]);
     }
 }
