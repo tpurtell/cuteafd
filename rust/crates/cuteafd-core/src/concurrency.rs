@@ -29,7 +29,7 @@ pub struct ConcurrencyError {
 pub fn validate(family: &str, concurrency: u64) -> Result<(), ConcurrencyError> {
     let (capacity, cause) = match family {
         "deepseek_v41" => (MAX_CONCURRENCY, "native request/descriptor program"),
-        "deepseek_v4" | "glm5" | "glm5_flash" | "mimo_v2" | "qwen4" | "qwen3_5" | "kimi_k3" | "step5" | "muse_spark" | "mistral_large4" | "minimax_m3" | "hy4_flash" | "hy4" | "ergo" =>
+        "deepseek_v4" | "glm5" | "glm5_flash" | "mimo_v2" | "qwen4" | "qwen3_5" | "kimi_k3" | "step5" | "muse_spark" | "mistral_large4" | "minimax_m3" | "hy4_flash" | "hy4" | "ergo" | "ernie55_flash" =>
             (64, "decode program"),
         _ => (MAX_CONCURRENCY, "boot-time concurrency"),
     };
@@ -69,9 +69,19 @@ mod tests {
         }
     }
     #[test]
+    fn ernie_decode_program_capacity_is_explicit() {
+        for c in [1, 4, 16, 17, 32, 64] {
+            validate("ernie55_flash", c).unwrap();
+        }
+        for c in [0, 65] {
+            let error = validate("ernie55_flash", c).unwrap_err();
+            assert_eq!((error.requested, error.capacity, error.cause), (c, 64, "decode program"));
+        }
+    }
+    #[test]
     fn every_family_has_explicit_capacity_at_all_concurrencies() {
         for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5",
-            "kimi_k3", "step5", "muse_spark", "mistral_large4", "minimax_m3", "ergo"] {
+            "kimi_k3", "step5", "muse_spark", "mistral_large4", "minimax_m3", "ergo", "ernie55_flash"] {
             for c in [1, 4, 16, 17, 32, 64, 65, 128] {
                 assert_eq!(state_slots(c), c);
                 assert_eq!(prefix_entries(c), 20.max((c * 5).div_ceil(4)));
