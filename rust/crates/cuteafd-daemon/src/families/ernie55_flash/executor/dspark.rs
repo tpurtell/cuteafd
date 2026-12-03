@@ -152,13 +152,6 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         Ok(())
     }
 
-    /// Observe every ordered draft commit of a submission before its frontier is published.
-    pub(super) fn settle_draft(&self) -> Result<()> {
-        match &self.draft {
-            Some(lane) => lane.context.try_borrow_mut()?.settle(),
-            None => Ok(()),
-        }
-    }
 }
 
 pub(super) fn full_spans(batch: &super::super::cache::HcaBatch) -> Result<Vec<super::super::draft_context::Append>> {
