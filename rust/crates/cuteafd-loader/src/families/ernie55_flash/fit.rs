@@ -414,14 +414,14 @@ impl FitRequest {
     /// C-stage native graph census: #3323 max and #3380 min.
     /// Both have all 672 section keys (42 layers x 8 widths x 2 sites).
     /// Min single-capture growth was 4 MiB; max each rank 2 MiB.
-    /// Only decode/verify sections (at most `decode_rows` wide) are captured,
-    /// so the census holds for any admitted prefill unit.
+    /// Measured at the 128-row intake unit only; a wider unit needs its own
+    /// census or an explicit per-rank GPU_GRAPH_RESERVE.
     fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::placement::graph_reserve::WorkingSet> {
         let gpus = self.gpu_bytes.len();
         if !serving_topology(gpus, self.spark_bytes.len())
             || view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
-            || !self.drafter || self.decode_rows != 64
+            || !self.drafter || self.decode_rows != 64 || self.stage_rows != 128
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
@@ -1186,11 +1186,11 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
-        // Graphs capture only decode/verify sections: a wider intake unit keeps the census.
+        // The census was measured at the 128-row intake unit only.
         for rows in [512, 1024, 2048, 4096] {
             let wide = FitRequest { stage_rows: rows, ..measured.clone() };
-            assert_eq!(wide.graph_working_set(&cfg, CoreView::K8Compact), Some(census));
-            assert!(wide.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
+            assert_eq!(wide.graph_working_set(&cfg, CoreView::K8Compact), None);
+            assert!(wide.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         }
         let explicit = FitRequest {
             graph_reserve: (0..gpus).map(|rank|
