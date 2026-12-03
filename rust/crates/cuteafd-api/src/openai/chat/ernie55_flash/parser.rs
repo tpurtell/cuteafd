@@ -11,9 +11,10 @@
 //! rejected, strict or not. Schemas use the decoder's dialect: the declared
 //! `$schema`, else Draft 2020-12, with `format` an annotation. Parity holds
 //! for local `#/$defs/...` and `#/definitions/...` references only: a tool
-//! whose parameters use any other `$ref`, `$id` or anchor scoping is refused,
-//! since a detached property validator would not resolve it as the decoder's
-//! root-scoped `evolve` does.
+//! whose parameters use any other `$ref`, `$id` or anchor scoping, nested
+//! definitions beside references, or the Draft 3/4 dialect (legacy `id`
+//! scoping) is refused, since a detached property validator would not resolve
+//! it as the decoder's root-scoped `evolve` does.
 //!
 //! The shared engine emits text chunks, so generated marker-looking strings
 //! have the same interpretation as the checkpoint's string-completion parser
@@ -109,12 +110,34 @@ pub(super) fn unsupported_reference(schema: &Value) -> Option<String> {
     }
 }
 
+/// Definitions anywhere below the root. Property validators copy the root's
+/// definitions only where a subschema has none, so a nested set could shadow
+/// what a reference resolves to; any schema key spelled that way counts.
+pub(super) fn nested_definitions(schema: &Value) -> bool {
+    fn below(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => object.contains_key("$defs") || object.contains_key("definitions") || object.values().any(below),
+            Value::Array(items) => items.iter().any(below),
+            _ => false,
+        }
+    }
+    match schema {
+        Value::Object(object) => object.values().any(below),
+        Value::Array(items) => items.iter().any(below),
+        _ => false,
+    }
+}
+
 impl Schema {
     fn new(tool: &ToolDefinition) -> Result<Self, String> {
         let root = &tool.parameters;
-        if let Some(found) = unsupported_reference(root) {
+        let legacy = root.get("$schema").and_then(Value::as_str).is_some_and(|d| d.contains("draft-04") || d.contains("draft-03"));
+        let shadowed = root.to_string().contains("\"$ref\"") && nested_definitions(root);
+        if let Some(found) = unsupported_reference(root)
+            .or_else(|| legacy.then(|| "Draft 3/4 legacy id scoping".to_owned()))
+            .or_else(|| shadowed.then(|| "definitions below the root beside references".to_owned())) {
             return Err(format!("ERNIE tool {} parameters use an unsupported reference layout ({found}); \
-                use local #/$defs/ or #/definitions/ references without $id or anchors", tool.name));
+                use root-level local #/$defs/ or #/definitions/ references without $id or anchors", tool.name));
         }
         let dialect = root.get("$schema");
         let invalid = |error: String| format!("ERNIE tool {} parameters are not a valid JSON schema: {error}", tool.name);
