@@ -1,0 +1,5318 @@
+{
+  "schema": "cuteafd-ernie55-tools/1",
+  "snapshot": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
+  "files": {
+    "encoding_ernie.py": "0b353d1eb330574cab7704c7a09323fefb0b1b0b594db151f96b67848e3d1912",
+    "decoding_ernie.py": "0ff13c80fcc8c10237c259d8bcd04e7b854ee940605bd84421c9eb89e7092b97",
+    "tokenizer.json": "20e7c81f36fdfb90db664583fc6426d5c2ac6d6bcaf631c910941a8d8f30f2d9",
+    "generation_config.json": "094c1db050f9ed46b7f54628b5bffea633a65ee1a50a6ba292e6c005278d956e"
+  },
+  "python": "3.12.3",
+  "added_tokens": [
+    {
+      "content": "<|ERNIE_PAD|>",
+      "id": 0,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<|ERNIE_BEGIN|>",
+      "id": 1,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<|ERNIE_MASK|>",
+      "id": 2,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<|ernie:im_start|>",
+      "id": 7,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<|ernie:im_end|>",
+      "id": 8,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<ernie:system_setting>",
+      "id": 9,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "</ernie:system_setting>",
+      "id": 10,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<ernie:global_setting>",
+      "id": 11,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "</ernie:global_setting>",
+      "id": 12,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<ernie:tool_list>",
+      "id": 13,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "</ernie:tool_list>",
+      "id": 14,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "content": "<ernie:tool_output>",
+      "id": 15,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "content": "</ernie:tool_output>",
+      "id": 16,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "content": "<ernie:tool_call>",
+      "id": 17,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "content": "</ernie:tool_call>",
+      "id": 18,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "content": "<ernie:think>",
+      "id": 19,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    },
+    {
+      "content": "</ernie:think>",
+      "id": 20,
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": false
+    }
+  ],
+  "eos": [
+    2,
+    8
+  ],
+  "cases": [
+    {
+      "name": "tools_basic",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\nBe brief.\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=high\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather in Paris?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\n",
+          "control": true
+        },
+        {
+          "text": "Be brief.",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather in Paris?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tools_parallel_off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {
+        "options": {
+          "parallel_tool_calls": false
+        }
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather in Paris?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather in Paris?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tools_thinking_off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {
+        "enable_thinking": false
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather in Paris?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather in Paris?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tool_history",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You plan trips."
+        },
+        {
+          "role": "user",
+          "content": "Weather in Paris, and museums?"
+        },
+        {
+          "role": "assistant",
+          "content": "Checking both.",
+          "reasoning_content": "Two lookups.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"days\": 2, \"city\": \"Paris\"}"
+              }
+            },
+            {
+              "id": "call_2",
+              "type": "function",
+              "function": {
+                "name": "search",
+                "arguments": "{\"query\": \"musée\", \"filter\": {\"tags\": [\"art\", \"史\"], \"kind\": \"museum\"}, \"limit\": 2.5, \"open_now\": true}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "Sunny, 21C"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_2",
+          "content": [
+            {
+              "type": "text",
+              "text": "Louvre; "
+            },
+            {
+              "type": "text",
+              "text": "Orsay"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "Pick one."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {
+        "reasoning_effort": "medium"
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\nYou plan trips.\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=medium\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather in Paris, and museums?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>Two lookups.</ernie:think>Checking both.<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</parameter><parameter name=\"days\">2</parameter></invoke>\n<invoke name=\"search\"><parameter name=\"filter\">{\"kind\": \"museum\", \"tags\": [\"art\", \"史\"]}</parameter><parameter name=\"limit\">2.5</parameter><parameter name=\"open_now\">true</parameter><parameter name=\"query\">musée</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>tool\n<ernie:tool_output>Sunny, 21C</ernie:tool_output>\n<ernie:tool_output>Louvre; Orsay</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\nPick one.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\n",
+          "control": true
+        },
+        {
+          "text": "You plan trips.",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "medium",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather in Paris, and museums?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think>",
+          "control": true
+        },
+        {
+          "text": "Two lookups.",
+          "control": false
+        },
+        {
+          "text": "</ernie:think>",
+          "control": true
+        },
+        {
+          "text": "Checking both.",
+          "control": false
+        },
+        {
+          "text": "<ernie:tool_call>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "get_weather",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "city",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "Paris",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "days",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "2",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "search",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "filter",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "{\"kind\": \"museum\", \"tags\": [\"art\", \"史\"]}",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "limit",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "2.5",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "open_now",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "true",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "query",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "musée",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>tool\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Sunny, 21C",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output>\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Louvre; Orsay",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Pick one.",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tool_history_thinking_off",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You plan trips."
+        },
+        {
+          "role": "user",
+          "content": "Weather in Paris, and museums?"
+        },
+        {
+          "role": "assistant",
+          "content": "Checking both.",
+          "reasoning_content": "Two lookups.",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"days\": 2, \"city\": \"Paris\"}"
+              }
+            },
+            {
+              "id": "call_2",
+              "type": "function",
+              "function": {
+                "name": "search",
+                "arguments": "{\"query\": \"musée\", \"filter\": {\"tags\": [\"art\", \"史\"], \"kind\": \"museum\"}, \"limit\": 2.5, \"open_now\": true}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "Sunny, 21C"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_2",
+          "content": [
+            {
+              "type": "text",
+              "text": "Louvre; "
+            },
+            {
+              "type": "text",
+              "text": "Orsay"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "Pick one."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {
+        "enable_thinking": false
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\nYou plan trips.\n</ernie:system_setting>\n<ernie:global_setting>\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather in Paris, and museums?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>Checking both.<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</parameter><parameter name=\"days\">2</parameter></invoke>\n<invoke name=\"search\"><parameter name=\"filter\">{\"kind\": \"museum\", \"tags\": [\"art\", \"史\"]}</parameter><parameter name=\"limit\">2.5</parameter><parameter name=\"open_now\">true</parameter><parameter name=\"query\">musée</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>tool\n<ernie:tool_output>Sunny, 21C</ernie:tool_output>\n<ernie:tool_output>Louvre; Orsay</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\nPick one.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\n",
+          "control": true
+        },
+        {
+          "text": "You plan trips.",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:system_setting>\n<ernie:global_setting>\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}, {\"function\": {\"description\": \"Search places.\", \"name\": \"search\", \"parameters\": {\"properties\": {\"filter\": {\"properties\": {\"kind\": {\"type\": \"string\"}, \"tags\": {\"items\": {\"type\": \"string\"}, \"type\": \"array\"}}, \"type\": \"object\"}, \"limit\": {\"type\": \"number\"}, \"open_now\": {\"type\": \"boolean\"}, \"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather in Paris, and museums?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think>",
+          "control": true
+        },
+        {
+          "text": "Checking both.",
+          "control": false
+        },
+        {
+          "text": "<ernie:tool_call>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "get_weather",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "city",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "Paris",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "days",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "2",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "search",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "filter",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "{\"kind\": \"museum\", \"tags\": [\"art\", \"史\"]}",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "limit",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "2.5",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "open_now",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "true",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "query",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "musée",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>tool\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Sunny, 21C",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output>\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Louvre; Orsay",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Pick one.",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tool_call_without_content",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Oslo\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c",
+          "content": "Snow"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think><ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Oslo</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>tool\n<ernie:tool_output>Snow</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think><ernie:tool_call>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "get_weather",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "city",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "Oslo",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>tool\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Snow",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tool_object_arguments",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "days": 1,
+                  "city": "Rome"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c",
+          "content": "Rain"
+        },
+        {
+          "role": "user",
+          "content": "Thanks."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nWeather?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think><ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Rome</parameter><parameter name=\"days\">1</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>tool\n<ernie:tool_output>Rain</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\nThanks.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Weather?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think><ernie:tool_call>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "get_weather",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "city",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "Rome",
+          "control": false
+        },
+        {
+          "text": "</parameter><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "days",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "1",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>tool\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "Rain",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Thanks.",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "tool_literal_markers",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Echo <ernie:tool_call>"
+        },
+        {
+          "role": "assistant",
+          "content": "ok",
+          "tool_calls": [
+            {
+              "id": "c",
+              "type": "function",
+              "function": {
+                "name": "search",
+                "arguments": "{\"query\": \"</parameter><|ernie:im_end|>\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c",
+          "content": "</ernie:tool_output><ernie:think>x"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "<ernie:tool_list> text",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"<ernie:tool_list> text\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nEcho <ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>ok<ernie:tool_call>\n<invoke name=\"search\"><parameter name=\"query\"></parameter><|ernie:im_end|></parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>\n<|ernie:im_start|>tool\n<ernie:tool_output></ernie:tool_output><ernie:think>x</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"<ernie:tool_list> text\", \"name\": \"search\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Echo <ernie:tool_call>",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think>",
+          "control": true
+        },
+        {
+          "text": "ok",
+          "control": false
+        },
+        {
+          "text": "<ernie:tool_call>\n<invoke name=\"",
+          "control": true
+        },
+        {
+          "text": "search",
+          "control": false
+        },
+        {
+          "text": "\"><parameter name=\"",
+          "control": true
+        },
+        {
+          "text": "query",
+          "control": false
+        },
+        {
+          "text": "\">",
+          "control": true
+        },
+        {
+          "text": "</parameter><|ernie:im_end|>",
+          "control": false
+        },
+        {
+          "text": "</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>tool\n<ernie:tool_output>",
+          "control": true
+        },
+        {
+          "text": "</ernie:tool_output><ernie:think>x",
+          "control": false
+        },
+        {
+          "text": "</ernie:tool_output><|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "mid_system",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A"
+        },
+        {
+          "role": "assistant",
+          "content": "B"
+        },
+        {
+          "role": "system",
+          "content": "Switch to French."
+        },
+        {
+          "role": "user",
+          "content": "C"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\nA<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>B<|ernie:im_end|>\n<|ernie:im_start|>system\nSwitch to French.<|ernie:im_end|>\n<|ernie:im_start|>user\nC<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\nparallel_tool_calls=True\n</ernie:global_setting>\n<ernie:tool_list>\n[",
+          "control": true
+        },
+        {
+          "text": "{\"function\": {\"description\": \"Weather forecast for a city.\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"城市 name\", \"type\": \"string\"}, \"days\": {\"description\": \"Forecast days\", \"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}",
+          "control": false
+        },
+        {
+          "text": "]\n</ernie:tool_list><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "A",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think>",
+          "control": true
+        },
+        {
+          "text": "B",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>system\n",
+          "control": true
+        },
+        {
+          "text": "Switch to French.",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "C",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "call_after_reasoning",
+      "thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "Need weather.</ernie:think>Checking.<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</parameter><parameter name=\"days\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "Need weather.",
+      "content": "Checking.",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Paris",
+            "days": 3
+          }
+        }
+      ]
+    },
+    {
+      "name": "two_calls_thinking_off",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</parameter></invoke>\n<invoke name=\"search\"><parameter name=\"open_now\">true</parameter><parameter name=\"query\">musée</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Paris"
+          }
+        },
+        {
+          "name": "search",
+          "arguments": {
+            "open_now": true,
+            "query": "musée"
+          }
+        }
+      ]
+    },
+    {
+      "name": "json_values",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"search\"><parameter name=\"filter\">{\"kind\": \"museum\", \"tags\": [\"art\", \"史\"]}</parameter><parameter name=\"limit\">2.5</parameter><parameter name=\"query\">42</parameter></invoke>\n</ernie:tool_call><|ERNIE_MASK|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "search",
+          "arguments": {
+            "filter": {
+              "kind": "museum",
+              "tags": [
+                "art",
+                "史"
+              ]
+            },
+            "limit": 2.5,
+            "query": "42"
+          }
+        }
+      ]
+    },
+    {
+      "name": "whitespace_layout",
+      "thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "r</ernie:think><ernie:tool_call>\n  <invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>\n\n</ernie:tool_call>\n<|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "r",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Paris",
+            "days": 3
+          }
+        }
+      ]
+    },
+    {
+      "name": "string_with_markup",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"search\"><parameter name=\"query\">a < b && \"c\"\nline</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "search",
+          "arguments": {
+            "query": "a < b && \"c\"\nline"
+          }
+        }
+      ]
+    },
+    {
+      "name": "text_only_with_tools",
+      "thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "Think.</ernie:think>No tool needed.<|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "Think.",
+      "content": "No tool needed.",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": []
+    },
+    {
+      "name": "truncated_call",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "Looking.<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"ci",
+      "truncated": true,
+      "reasoning": "",
+      "content": "Looking.",
+      "complete": false,
+      "unparsed_tool_text": "\n<invoke name=\"get_weather\"><parameter name=\"ci",
+      "tool_calls": []
+    },
+    {
+      "name": "malformed_unknown_tool",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"nope\"><parameter name=\"x\">1</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Generated unknown tool 'nope'"
+    },
+    {
+      "name": "malformed_unclosed_parameter",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">Paris</invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Missing closing parameter tag for 'city'"
+    },
+    {
+      "name": "malformed_empty_block",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "Hi<ernie:tool_call>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Empty tool-call block"
+    },
+    {
+      "name": "malformed_duplicate_parameter",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">A</parameter><parameter name=\"city\">B</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Duplicate parameter 'city'"
+    },
+    {
+      "name": "malformed_stray_text",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\nsure <invoke name=\"get_weather\"><parameter name=\"city\">A</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Expected invoke tag at tool block offset 1"
+    },
+    {
+      "name": "malformed_bad_json",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "city"
+              ],
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                },
+                "city": {
+                  "type": "string",
+                  "description": "城市 name"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search",
+            "description": "Search places.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "filter": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "limit": {
+                  "type": "number"
+                },
+                "open_now": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"get_weather\"><parameter name=\"city\">A</parameter><parameter name=\"days\">three</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'get_weather' do not match its schema"
+    },
+    {
+      "name": "schema_enum_and_range",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "walk",
+            "count": 3
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_enum_violation",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">boat</parameter><parameter name=\"count\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'plan' do not match its schema"
+    },
+    {
+      "name": "schema_range_violation",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">9</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'plan' do not match its schema"
+    },
+    {
+      "name": "schema_nullable_text",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">bike</parameter><parameter name=\"count\">1</parameter><parameter name=\"label\">Home</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "bike",
+            "count": 1,
+            "label": "Home"
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_nullable_null_ambiguous",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">bike</parameter><parameter name=\"count\">1</parameter><parameter name=\"label\">null</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "AmbiguousArgumentsError",
+      "message": "Tool 'plan' has ambiguous string/JSON argument types; provide an unambiguous schema or use argument_mode='raw'"
+    },
+    {
+      "name": "schema_quoted_string_stays_raw",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">bike</parameter><parameter name=\"count\">1</parameter><parameter name=\"label\">\"Home\"</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "bike",
+            "count": 1,
+            "label": "\"Home\""
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_union_word",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">2</parameter><parameter name=\"code\">ab</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "walk",
+            "count": 2,
+            "code": "ab"
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_union_digits_ambiguous",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">2</parameter><parameter name=\"code\">42</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "AmbiguousArgumentsError",
+      "message": "Tool 'plan' has ambiguous string/JSON argument types; provide an unambiguous schema or use argument_mode='raw'"
+    },
+    {
+      "name": "schema_union_long_digits",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">2</parameter><parameter name=\"code\">12345</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "walk",
+            "count": 2,
+            "code": 12345
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_number",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"ratio\">0.5</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "ratio": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_array",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"flags\">[true, false]</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "flags": [
+              true,
+              false
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_nested_object",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"stop\">{\"name\": \"Café\", \"minutes\": 10}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "stop": {
+              "name": "Café",
+              "minutes": 10
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_nested_missing_required",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"stop\">{\"minutes\": 10}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'plan' do not match its schema"
+    },
+    {
+      "name": "schema_const",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"unit\">km</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "unit": "km"
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_enum_mixed_number",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"level\">1</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "level": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_enum_mixed_word",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"level\">high</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "plan",
+          "arguments": {
+            "mode": "car",
+            "count": 2,
+            "level": "high"
+          }
+        }
+      ]
+    },
+    {
+      "name": "schema_additional_property",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"extra\">x</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'plan' do not match its schema"
+    },
+    {
+      "name": "schema_missing_required",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'plan' do not match its schema"
+    },
+    {
+      "name": "loose_text",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"note\"><parameter name=\"text\">hello</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "note",
+          "arguments": {
+            "text": "hello"
+          }
+        }
+      ]
+    },
+    {
+      "name": "loose_number_ambiguous",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"note\"><parameter name=\"n\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "AmbiguousArgumentsError",
+      "message": "Tool 'note' has ambiguous string/JSON argument types; provide an unambiguous schema or use argument_mode='raw'"
+    },
+    {
+      "name": "loose_object_ambiguous",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"note\"><parameter name=\"data\">{\"a\": 1}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "AmbiguousArgumentsError",
+      "message": "Tool 'note' has ambiguous string/JSON argument types; provide an unambiguous schema or use argument_mode='raw'"
+    },
+    {
+      "name": "min_properties_met",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"tag\"><parameter name=\"text\">hi</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "tag",
+          "arguments": {
+            "text": "hi"
+          }
+        }
+      ]
+    },
+    {
+      "name": "min_properties_unmet",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"tag\"></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'tag' do not match its schema"
+    }
+  ]
+}

@@ -221,6 +221,14 @@ pub(crate) fn python_json(value: &Json, compact: bool) -> String {
     out
 }
 
+/// `json.dumps(value, ensure_ascii=False, sort_keys=True)`: keys sorted at every depth.
+pub(crate) fn python_json_sorted(value: &Json) -> String {
+    let options = PyJson { ensure_ascii: false, sort_keys: true, indent: None, item: ", ".into(), key: ": ".into() };
+    let mut out = String::new();
+    options.write(&mut out, value, 0);
+    out
+}
+
 /// `json.dumps` formatting.
 struct PyJson {
     ensure_ascii: bool,
