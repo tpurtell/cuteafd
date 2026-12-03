@@ -14,7 +14,7 @@ pub fn manifest(path: &std::path::Path) -> Result<Value> {
 fn validate_package(value: &Value) -> Result<()> {
     ensure!(
         value["capability"] == json!([12, 0])
-            && value["sparkinfer_revision"] == "f128dbbfd2d52bb579139b8f0e51ca70c524b9d5",
+            && value["sparkinfer_revision"] == "630b5d74e865c4e075a2d24fc7e06384e13c0710",
         "LFM3 requires the pinned private native SM120 package"
     );
     let residual = value["programs"]
@@ -286,7 +286,7 @@ impl<K> RankPrograms<K> {
                 ],
                 b"i",
                 json!({"hidden":2048,"experts":1,"top_k":1,"intermediate":7680,"tp":world,"slice":7680/world,"route":"stream",
-                    "weights":"nvfp4","activations":"a4","activation":"silu_bf16_product","scale_convention":"multiplier",
+                    "weights":"nvfp4","activations":"a4","activation":"silu_bf16_product","scale_convention":"modelopt",
                     "arithmetic_routes":[{"end_rows":capacity,"route_id":0}]}),
             ))?,
             head: bind(linear(2048, vocab))?,
