@@ -467,7 +467,7 @@ fn absolute(run: &Run) -> bool {
 /// CUTEAFD_SPARK_PREFILL_REPLY_FORMAT selects the Spark expert reply's wire encoding.
 /// `fp8-prefill` changes activation precision over already-resident FP8 weights.
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
-    "fp8-decode", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
+    "fp8-decode", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
     "spark-prefill-reply-format", "spark-decode-reply-format",
     "spark-prefill-reply-format-explicit", "spark-decode-reply-format-explicit",
@@ -1286,14 +1286,16 @@ mod tests {
     }
 
     #[test]
-    fn pairing_accepts_qwen_kv_cache_but_not_pool_or_scheduling() {
+    fn pairing_accepts_gqa_and_sliding_kv_precision_but_not_pool_or_scheduling() {
         let mut b = run(3, 8);
         b.settings = serde_json::json!({"model": "checkpoint", "settings": [
             {"name": "concurrency", "value": "16"},
             {"name": "pool-tokens", "value": "0"},
-            {"name": "gqa-kv-cache", "value": "bf16"}]});
+            {"name": "gqa-kv-cache", "value": "bf16"},
+            {"name": "swa-kv-cache", "value": "bf16"}]});
         let mut a = b.clone();
         a.settings["settings"][2]["value"] = serde_json::json!("fp8");
+        a.settings["settings"][3]["value"] = serde_json::json!("i8");
         assert!(compare(&a, &b, 0.005, 0.005, 100, 1).unwrap().pass);
         for (index, value) in [(0, "8"), (1, "32768")] {
             let mut changed = a.clone();
