@@ -657,6 +657,50 @@ def test_summary_table_shows_no_ratio_for_unmatched_decode_prompts(tmp_path):
     assert 'their Ratio shows "unmatched"' in text
 
 
+def test_summary_ratio_checks_every_median_row_not_just_pairs(tmp_path):
+    # The old-prompt baseline passes only r1 and the fixed-prompt candidate only r2:
+    # no repeat pairs, so no unmatched repeat, yet the medians compare other prompts.
+    def row(arm, repeat, status, c1, identity):
+        made = dict(card='c', arm=arm, repeat=repeat, status=status, simulated=False, C1=c1)
+        if identity:
+            made.update(prompt_identity={'C1': identity}, decode_prompts='decode-fixed-v1')
+        return made
+    rows = [row('base', 1, 'pass', 100.0, None), row('cand', 1, 'failed', None, None),
+            row('base', 2, 'failed', None, None), row('cand', 2, 'pass', 150.0, 'h')]
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['pairs'] == 0 and 'unmatched_prompt_repeats' not in c1 and c1['unmatched_medians'] is True
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | C1 | 100 | 150 | unmatched |  | 0 |' in text
+    assert 'Unmatched decode prompts behind the medians (no Ratio): c C1 cand/base.' in text
+    # Both arms on one fixed prompt, each passing a different repeat: the ratio stands.
+    rows[0].update(prompt_identity={'C1': 'h'}, decode_prompts='decode-fixed-v1')
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert 'unmatched_medians' not in c1
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    assert '| c | C1 | 100 | 150 | 1.5 |  | 0 |' in (tmp_path / 'summary.md').read_text()
+
+
+def test_summary_ratio_is_unmatched_when_one_arm_mixes_prompt_identities(tmp_path):
+    def row(arm, repeat, c1, identity):
+        made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1)
+        if identity:
+            made.update(prompt_identity={'C1': identity}, decode_prompts='decode-fixed-v1')
+        return made
+    # The candidate's r1 predates fixed prompts and its r2 has them; the baseline
+    # has them in both. Only r2 pairs, but the candidate's median mixes both sets.
+    rows = [row('base', 1, 100.0, 'h'), row('cand', 1, 200.0, None), row('base', 2, 100.0, 'h'), row('cand', 2, 110.0, 'h')]
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['pairs'] == 1 and c1['unmatched_prompt_repeats'] == [1] and c1['unmatched_medians'] is True
+    cards.write_summary(tmp_path, rows, {'base': {}, 'cand': {}})
+    assert '| c | C1 | 100 | 155 | unmatched | 10 | 1 |' in (tmp_path / 'summary.md').read_text()
+    # Legacy rows on both sides (no identity anywhere) keep their ratio.
+    for r in rows:
+        r.pop('prompt_identity', None)
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert 'unmatched_medians' not in c1 and 'unmatched_prompt_repeats' not in c1
+
+
 def test_matched_prompts_mixed_old_new_pair_fails_whole_not_per_metric(tmp_path):
     # Under --matched-prompts the old arm's seeded C1 nonce and the new arm's fixed
     # tag tokenize differently, so the strict whole-pair attestation fails both rows;
