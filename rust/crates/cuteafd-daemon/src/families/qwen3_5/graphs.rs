@@ -82,6 +82,24 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_counts_settle_before_sampling_both_sides() {
+        let source = include_str!("graphs.rs");
+        let counts = source.rsplit_once("pub(crate) fn diagnostic_graph_counts(").unwrap().1
+            .split_once("pub(super) fn graph_layer(").unwrap().0;
+        assert!(counts.find("self.drain()").unwrap() < counts.find("cycles.poll()").unwrap());
+        assert!(counts.find("cycles.poll()").unwrap() < counts.find("device::snapshots()").unwrap());
+        assert!(counts.contains("row.pending_capture == 0") && counts.contains("cycle.segments_launched"));
+        assert!(counts.contains("self.devices()") && counts.contains("devices.contains(&row.device)"));
+        let source = include_str!("serve.rs");
+        let check = source.split_once("pub(crate) fn check_diagnostic_graph_bypass(").unwrap().1
+            .split_once("pub fn new(").unwrap().0;
+        assert!(check.find("reset_slot(0)").unwrap() < check.find("diagnostic_graph_counts()").unwrap());
+        assert!(check.find("diagnostic_graph_counts()").unwrap() < check.find("self.score_device(").unwrap());
+        assert!(check.rfind("reset_slot(0)").unwrap() < check.rfind("diagnostic_graph_counts()").unwrap());
+        assert!(check.find("self.score_device(").unwrap() < check.rfind("reset_slot(0)").unwrap());
+    }
+
+    #[test]
     fn diagnostic_bypass_restores_on_error_nested_calls_and_unwind() {
         let ready = Rc::new(Cell::new(true));
         let fail = || -> Result<()> {
@@ -113,6 +131,22 @@ impl DenseEngine<'_> {
     /// no await or callback that can start another serving round on this engine.
     pub(crate) fn bypass_graphs(&self) -> GraphBypass {
         GraphBypass::new(&self.graphs.capture_ready)
+    }
+
+    /// Qualification only. Capture totals settle on event-completed boundaries,
+    /// not at enqueue; sample both sides of the diagnostic at such a boundary.
+    pub(crate) fn diagnostic_graph_counts(&self) -> Result<Vec<(i32, u64, u64, u64)>> {
+        self.drain()?;
+        if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() { cycles.poll()?; }
+        let devices = self.devices();
+        let counts = device::snapshots().into_iter().filter(|row| devices.contains(&row.device)).map(|row| {
+            ensure!(row.pending_capture == 0, "dense diagnostic graph accounting not settled on device {}", row.device);
+            let (captures, hits, launches) = row.cycles.values().fold((0, 0, 0), |(captures, hits, launches), cycle|
+                (captures + cycle.captures, hits + cycle.hits, launches + cycle.segments_launched));
+            Ok((row.device, captures, hits, launches))
+        }).collect::<Result<Vec<_>>>()?;
+        ensure!(counts.len() == devices.len(), "dense diagnostic graph accounting missing an owned device");
+        Ok(counts)
     }
 
     pub(super) fn graph_layer(&self, index: usize, step: &Step) -> Result<()> {

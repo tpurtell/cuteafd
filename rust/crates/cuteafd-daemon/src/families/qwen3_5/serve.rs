@@ -97,21 +97,17 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
 
     pub(crate) fn check_diagnostic_graph_bypass(&self, tokens: &[u32]) -> Result<()> {
         ensure!(tokens.len() >= 2, "dense diagnostic graph check needs two tokens");
-        let device = self.library.cuda_get_device()?;
-        let counters = || crate::shared::decode_graph::device::snapshots().iter()
-            .filter(|row| row.device == device)
-            .flat_map(|row| row.cycles.values()).fold((0, 0), |(captures, hits), cycle|
-                (captures + cycle.captures, hits + cycle.hits));
-        let before = counters();
         let pool = cuteafd_engine::prefix::RefPagePool::new(self.engine.borrow().pool_tokens / 64, 64);
         self.engine.borrow_mut().reset_slot(0)?;
+        let before = self.engine.borrow().diagnostic_graph_counts()?;
         let mut placement = Placement { units: vec![0], slot: 0, len: 0, state_len: 0 };
         for _ in 0..2 {
             self.score_device(&mut [(&mut placement, &tokens[..2])], &pool)?
                 .context("diagnostic needs logits")?.to_host(self.library)?;
         }
         self.engine.borrow_mut().reset_slot(0)?;
-        ensure!(counters() == before, "dense probe scoring captured or replayed a graph");
+        let after = self.engine.borrow().diagnostic_graph_counts()?;
+        ensure!(after == before, "dense probe scoring captured or replayed a graph: before={before:?} after={after:?}");
         println!("dense probe scoring: zero captures and zero replays");
         Ok(())
     }
