@@ -123,7 +123,8 @@ servers. Greedy and sampled figures must be compared separately.
 ### ERNIE graph admission
 
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
-and one 128-row intake unit use the measured working-set census (`ernie55_graphs`)
+use the measured working-set census (`ernie55_graphs`), at any admitted prefill unit
+and wave count (graphs hold only decode and verify sections),
 for the two supported topologies: `1 RTX + 2 Sparks` (`84 MiB` live graph heap,
 `14 MiB` step growth, `4 MiB` capture growth -> soft `180 MiB`, hard `188 MiB`)
 and `2 RTX + 0 Sparks` (`138/136 MiB` live graph heap on ranks 0/1 across all

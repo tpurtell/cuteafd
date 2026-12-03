@@ -448,17 +448,28 @@ mod tests {
         // limit sharing the measured 64-row decode; graphs capture only decode
         // and verify sections, so any admitted single intake unit keeps it.
         for c in ["8", "16"] {
-            for rows in ["64", "128", "1024", "4096"] {
-                let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c,
-                    "--prefill-rows", rows])?;
+            // The automatic 1024-row unit and explicit ones alike.
+            for rows in [None, Some("64"), Some("128"), Some("4096")] {
+                let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c];
+                extra.extend(rows.map(|rows| ["--prefill-rows", rows]).into_iter().flatten());
+                let args = args(&extra)?;
                 let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                     vec![], Default::default())?;
-                assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
+                assert_eq!(prefill.unit_rows, rows.map_or(Ok(1024), str::parse::<u64>)?);
                 assert_eq!(
                     request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
                     vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
                 );
             }
+        }
+        // An eager wider dSpark intake unit is admitted without graphs.
+        for rows in ["512", "1024", "4096"] {
+            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--decode-graphs", "false",
+                "--prefill-rows", rows])?;
+            let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                vec![], Default::default())?;
+            assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
+            assert!(request.drafter && request.graph_reserve.is_empty());
         }
         Ok(())
     }
