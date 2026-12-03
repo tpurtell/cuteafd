@@ -161,7 +161,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         if first.is_none() { self.rank.draft_begin(input.tokens.len(), false)?; }
         let graphed = self.rank.graphs.active()
             && first.unwrap_or(0) == 0
-            && contiguous_head_rows(&input.heads, input.tokens.len()).is_some();
+            && contiguous_head_rows(&input.heads, input.tokens.len());
         if graphed {
             return unsafe { self.unit_graphed(input, kind, first.is_some(), consume) };
         }

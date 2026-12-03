@@ -608,7 +608,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     ) -> Result<()> {
         // Refuse missing layer owners before publishing any work.
         self.check_local_experts(experts)?;
-        if self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len()).is_some() {
+        if self.graphs.active() && contiguous_head_rows(&input.heads, input.tokens.len()) {
             return unsafe { self.execute_local_unit_graphed(input, experts, consume) };
         }
         let mut active = self.begin(input)?;
@@ -1152,7 +1152,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         submission.owner.require_live()?;
         // SAFETY: method's initialized cache and expert ownership contract.
         let logits = if submission.owner.ranks[0].graphs.active()
-            && contiguous_head_rows(&input.heads, input.tokens.len()).is_some()
+            && contiguous_head_rows(&input.heads, input.tokens.len())
         {
             unsafe { submission.owner.execute_resident_graphed(0, input, false)? }
         } else {
@@ -1255,7 +1255,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         self.ranks[0].check_unit_input(input)?;
         let actual_rows = input.tokens.len();
         ensure!(
-            contiguous_head_rows(&input.heads, actual_rows).is_some(),
+            contiguous_head_rows(&input.heads, actual_rows),
             "ERNIE graphed resident head requires contiguous rows from 0"
         );
         let bucket_rows = self.ranks[0].graphs.bucket_rows(actual_rows);
@@ -1811,12 +1811,8 @@ impl PreparedStep {
 pub(super) fn contiguous_head_rows(
     heads: &[super::request::HeadRows],
     actual_rows: usize,
-) -> Option<Vec<usize>> {
-    let selected: Vec<_> = heads.iter().flat_map(|h| h.rows.clone()).collect();
-    (!selected.is_empty()
-        && selected.len() == actual_rows
-        && selected.iter().enumerate().all(|(i, &r)| r == i))
-        .then_some(selected)
+) -> bool {
+    actual_rows > 0 && heads.iter().flat_map(|h| h.rows.clone()).eq(0..actual_rows)
 }
 
 mod dspark;

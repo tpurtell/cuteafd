@@ -421,10 +421,21 @@ impl FitRequest {
                 match layout.and_then(|l| ernie55_graphs::working_set(Some(l), rank)) {
                     Some(census) => resolve_working_set(None, None, None, rank, census)
                         .is_ok_and(|expected| *policy == expected),
-                    None => policy.source == "family × ranks envelope"
-                        && resolve_envelope(None, None, None, rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank))
-                            .is_ok_and(|base| policy.base_bytes == base.base_bytes
-                                && (*policy == base || policy.extra_source == "user override")),
+                    None => {
+                        let extra = (policy.extra_source == "user override")
+                            .then(|| policy.extra_bytes.to_string());
+                        let cap = (policy.cap_source == "user override")
+                            .then(|| policy.cap_bytes.map(|bytes| bytes.to_string()))
+                            .flatten();
+                        resolve_envelope(
+                            None,
+                            extra.as_deref(),
+                            cap.as_deref(),
+                            rank,
+                            envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank),
+                        )
+                        .is_ok_and(|expected| *policy == expected)
+                    }
                 }
             }),
             "ERNIE graph budget must be the exact working-set/envelope policy or a positive, 2 MiB-aligned explicit total per GPU");
@@ -1179,6 +1190,31 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             let admitted = envelope.clone().for_eager_serving(&cfg, view, graph_opts)?;
             assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
         }
+        // Cap-only and extra+cap envelope overrides admit cleanly, while tampered bytes/extra fail closed.
+        let base_env_mib = if gpus == 1 { 188 } else { 184 };
+        let cap_only = FitRequest {
+            graph_reserve: (0..gpus)
+                .map(|rank| resolve_envelope(None, None, Some("67108864"), rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank)))
+                .collect::<std::result::Result<_, _>>()?,
+            ..envelope.clone()
+        };
+        let admitted_cap_only = cap_only.for_eager_serving(&cfg, CoreView::Original, graph_opts)?;
+        assert_eq!(admitted_cap_only.graph_item(0).unwrap().bytes, base_env_mib << 20);
+        let extra_and_cap = FitRequest {
+            graph_reserve: (0..gpus)
+                .map(|rank| resolve_envelope(None, Some("134217728"), Some("67108864"), rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank)))
+                .collect::<std::result::Result<_, _>>()?,
+            ..envelope.clone()
+        };
+        let admitted_capped = extra_and_cap.clone().for_eager_serving(&cfg, CoreView::Original, graph_opts)?;
+        assert_eq!(admitted_capped.graph_item(0).unwrap().bytes, (base_env_mib + 64) << 20);
+        let mut tampered_bytes = extra_and_cap.clone();
+        tampered_bytes.graph_reserve[0].bytes += 64 << 20;
+        assert!(tampered_bytes.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
+        let mut tampered_effective = extra_and_cap;
+        tampered_effective.graph_reserve[0].effective_extra_bytes = 128 << 20;
+        tampered_effective.graph_reserve[0].bytes = tampered_effective.graph_reserve[0].base_bytes + (128 << 20);
+        assert!(tampered_effective.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
         // Unmeasured non-default MLA KV, non-64 decode rows, and no-drafter all admit with envelope + auto fit.
         for format in ["bf16", "i8", "i8:i8", "i4", "i4:i8"] {
             let unmeasured = FitRequest {
