@@ -53,6 +53,9 @@ pub(super) enum ToolSyntax {
     InklingJson,
     /// Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
     Hy4Xml,
+    /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
+    /// raw string values, JSON otherwise (XGrammar's `minimax_xml` parameter style).
+    ErnieXml,
 }
 
 pub(super) struct ToolConstraints {
@@ -130,6 +133,68 @@ fn minimax_schema_supported(schema: &Value) -> bool {
     true
 }
 
+/// JSON kinds a schema admits (`None`: any), for ERNIE's raw/JSON parameters.
+fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
+    let kind = |value: &Value| match value {
+        Value::Null => "null", Value::Bool(_) => "boolean", Value::Number(_) => "number",
+        Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object",
+    };
+    let object = match schema {
+        Value::Bool(false) => return Some(Default::default()),
+        Value::Object(object) if depth < 32 => object,
+        _ => return None,
+    };
+    if let Some(target) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')).and_then(|r| root.pointer(r)) {
+        return ernie_kinds(target, root, depth + 1);
+    }
+    if let Some(value) = object.get("const") { return Some([kind(value)].into()); }
+    if let Some(values) = object.get("enum").and_then(Value::as_array) { return Some(values.iter().map(kind).collect()); }
+    match object.get("type") {
+        Some(Value::String(name)) => return Some([name_kind(name)].into()),
+        Some(Value::Array(names)) => return Some(names.iter().filter_map(Value::as_str).map(name_kind).collect()),
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = object.get(key).and_then(Value::as_array) {
+            let mut kinds = std::collections::BTreeSet::new();
+            for branch in branches { kinds.extend(ernie_kinds(branch, root, depth + 1)?); }
+            return Some(kinds);
+        }
+    }
+    if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
+        return branches.iter().filter_map(|branch| ernie_kinds(branch, root, depth + 1))
+            .reduce(|kinds, other| kinds.intersection(&other).copied().collect());
+    }
+    None
+}
+
+fn name_kind(name: &str) -> &'static str {
+    match name { "integer" | "number" => "number", "string" => "string", "boolean" => "boolean",
+        "null" => "null", "array" => "array", "object" => "object", _ => "unknown" }
+}
+
+/// ERNIE writes a string parameter raw and others as JSON, and its decoder
+/// rejects a value both readings satisfy. A grammar cannot keep a string
+/// branch from spelling a JSON value, so constrained decoding refuses any
+/// declared parameter that admits a string beside another kind (or anything).
+fn ernie_unresolvable(parameters: &Value) -> Option<String> {
+    let properties = parameters.get("properties").and_then(Value::as_object)?;
+    properties.iter().find(|(_, property)| ernie_kinds(property, parameters, 0)
+        .is_none_or(|kinds| kinds.contains("string") && kinds.len() > 1)).map(|(name, _)| name.clone())
+}
+
+/// The grammar's parameter object: the tool's own schema, declared names only
+/// (a valid subset; the decoder resolves undeclared names without a schema).
+fn ernie_grammar_schema(parameters: &Value) -> Value {
+    let mut schema = if parameters.is_object() { parameters.clone() } else { json!({}) };
+    let object = schema.as_object_mut().expect("object");
+    object.entry("type").or_insert_with(|| json!("object"));
+    object.entry("properties").or_insert_with(|| json!({}));
+    object.insert("additionalProperties".into(), json!(false));
+    object.remove("patternProperties");
+    schema
+}
+
 impl ToolConstraints {
     pub fn new(tools: &[ToolDefinition], choice: ToolChoice, required: bool, parallel: bool, assistance: bool,
         syntax: ToolSyntax) -> Result<Option<Self>> {
@@ -140,12 +205,21 @@ impl ToolConstraints {
         let optional_minimax_fallback = syntax == ToolSyntax::MiniMaxXml && !required
             && !tools.iter().any(|tool| tool.strict.unwrap_or(false))
             && tools.iter().any(|tool| !minimax_schema_supported(&tool.parameters));
+        let constrained = !optional_minimax_fallback
+            && (assistance || required || tools.iter().any(|tool| tool.strict.unwrap_or(false)));
         for tool in tools {
             let strict = tool.strict.unwrap_or(false);
             strict_requested |= strict;
-            let schema = if strict || syntax == ToolSyntax::MiniMaxXml { tool.parameters.clone() }
+            if syntax == ToolSyntax::ErnieXml && constrained {
+                if let Some(name) = ernie_unresolvable(&tool.parameters) {
+                    anyhow::bail!("tool {}: parameter {name} admits a string and another JSON type, which ERNIE's \
+                        decoder cannot tell apart under constrained decoding; give it one type", tool.name);
+                }
+            }
+            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&tool.parameters) }
+                else if strict || syntax == ToolSyntax::MiniMaxXml { tool.parameters.clone() }
                 else { json!({"type":"object", "additionalProperties":true}) };
-            let validator = if strict { Some(super::constraints::compile_schema(&schema)
+            let validator = if strict { Some(super::constraints::compile_schema(&tool.parameters)
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
             validators.insert(tool.name.clone(), validator);
             tags.push(match syntax {
@@ -186,6 +260,9 @@ impl ToolConstraints {
                         "content":{"type":"json_schema", "json_schema":schema, "style":"glm_xml", "any_order":false},
                         "end":"</tool_call>"})
                 }
+                ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
+                    "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
+                    "end":"</invoke>"}),
                 ToolSyntax::Hy4Xml => {
                     json!({"type":"tag", "begin":format!("<tool_call:opensource>{}", tool.name),
                         "content":{"type":"regex", "pattern":"(<arg_key:opensource>[^<]+</arg_key:opensource><arg_value:opensource>[^<]*</arg_value:opensource>)*"},
@@ -262,6 +339,16 @@ impl ToolConstraints {
                         "at_least_one":true, "stop_after_first":!parallel},
                     "end":"</tool_calls:opensource>"});
                 let triggered = json!({"type":"triggered_tags", "triggers":["<tool_calls:opensource>"],
+                    "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
+                (calls, triggered)
+            }
+            // The checkpoint encoder ends each invoke with a newline inside the block.
+            ToolSyntax::ErnieXml => {
+                let calls = json!({"type":"tag", "begin":"<ernie:tool_call>\n",
+                    "content":{"type":"tags_with_separator", "tags":tags, "separator":"\n",
+                        "at_least_one":true, "stop_after_first":!parallel},
+                    "end":"\n</ernie:tool_call>"});
+                let triggered = json!({"type":"triggered_tags", "triggers":["<ernie:tool_call>"],
                     "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
                 (calls, triggered)
             }
