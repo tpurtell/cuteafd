@@ -570,10 +570,51 @@ These are the gates; the tiers and bars are in
    controller lifetime/cancellation tests, per-layout traces, joined memory
    reconciliation and trace-free adaptive speed evidence.
 
+### Plan / Design RFC shared-infra & shortcut contract
+
+Every new-family plan or Design RFC must include an explicit **Shared-Infra
+Adoption & Deferred Shortcuts** section, which is evaluated directly at design
+review:
+
+- **Verbatim shared-infra adoption:** list every `shared/` and
+  `loader/placement/` subsystem adopted verbatim: `LaneSet`,
+  `run_prefill_units`, `spark_waves`, `decode_graph` (full segment coverage
+  plus prewarm/census), `memory_report::reconcile`, `prefix_cache` plus host
+  offload, `shared::api`/tools/gateway/constraints, `console`,
+  `loader/placement/solve.rs`, and union `PROGRAMS.json` packaging.
+- **Intentional shortcuts & follow-ups:** list every deliberate shortcut taken
+  to reach initial serving (for example narrow prefill units, `waves=1`,
+  partial graph coverage, policy-disabled gateway/tools/host-cache, locked
+  topology, or unfused ops), each paired with a concrete pre-release follow-up
+  ticket.
+
+### Post-basic-serving architecture & shared-infra gap review
+
+The moment a new model family reaches basic end-to-end serving—before moving to
+final release cards or cutting a tag—automatically schedule an independent
+cross-vendor **Post-Basic-Serving Architecture & Shared-Infra Gap Review**. The
+audit must cite `file:line` evidence across three pillars:
+
+1. **Skipped functionality:** missing API/tools/gateway/constraints hooks,
+   prefix-cache or host-offload gaps, unsupported topologies, or disabled
+   diagnostics/console reporting.
+2. **Skipped standard performance optimizations:** multi-wave prefill
+   pipelining, full decode/verify/draft graph coverage with bucketing and
+   census, zero unnecessary `stream.drain()` stalls, fused ops, device-driven
+   exchange, and TP2 sync/copies.
+3. **Misused, duplicated, or bypassed shared infrastructure:** any private
+   reimplementation, wrapper bypass, or divergence from `shared/` or
+   `loader/placement/`.
+
+File concrete tickets for every gap found and lock the release cut line with
+the operator before cutting release cards.
+
 ## 7. Porting a new family: checklist
 
 1. Run `cuteafd plan MODEL` on the checkpoint. Read what it says is missing
-   (tensors, formats, kernels) before you write kernel code.
+   (tensors, formats, kernels) before you write kernel code, and include the
+   required **Shared-Infra Adoption & Deferred Shortcuts** section in the
+   family plan / Design RFC (section 6).
 2. Add the descriptor (`loader/plan/families/<family>.rs`) and register it in
    `REGISTRY`. It needs:
    - `detect` and `open` from the checkpoint's own `config.json` and headers;
@@ -603,8 +644,12 @@ These are the gates; the tiers and bars are in
    from `admit_family`, and route staging uses the shared packed path.
 8. Add source gates (only `run_one` and `lanes::commit` in the round; readiness
    ordering), min/max example configs, and family-doc links.
-9. Run the gates: `cpu-gate --full`, golden N=1 vs N, exact cache, lossless set,
-   one wip-cards pair, and, for kernels, SM188/170 plus row curves.
+9. As soon as basic end-to-end serving works (before final release cards or a
+   tag cut), run the independent cross-vendor **Post-Basic-Serving Architecture
+   & Shared-Infra Gap Review** (section 6), file concrete tickets for every
+   gap, and lock the release cut line with the operator; then run the gates:
+   `cpu-gate --full`, golden N=1 vs N, exact cache, lossless set, one wip-cards
+   pair, and, for kernels, SM188/170 plus row curves.
 10. Delete what the shared path replaced. If something cannot fit the shared
     structure, write the reason on #744 rather than forking.
 
