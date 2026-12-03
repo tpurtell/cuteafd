@@ -338,7 +338,12 @@ fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Pr
     let fabric_mark = client.fabric_mark();
     let counters = phase_counters(client);
     let before = c1.and_then(|_| client.decode_counters());
-    let results = uncached(batch(&prompts.timed))?;
+    // The throttle verdict's own bounds hug the timed wave: the broad `thermal`
+    // window above also spans the fabric and counter queries around it.
+    let timed_mark = client.thermal_mark();
+    let timed_results = batch(&prompts.timed);
+    let timed_thermal = client.thermal_since(timed_mark);
+    let results = uncached(timed_results)?;
     let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
     let after = phase_counters(client);
     let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
@@ -354,7 +359,7 @@ fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Pr
     let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
     let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
     let point = Point { c, requests: ok.iter().map(|r| r.chat.timing.clone()).collect(), phase: phase.into(), aggregate_tok_s: aggregate(&ok), per_request_tok_s: median(&mut per),
-        ttft_s: median(&mut ttft), errors, throttle: crate::throttle::of(thermal.as_ref()), thermal, fabric, mapped_tables, expert_usage, graph,
+        ttft_s: median(&mut ttft), errors, throttle: crate::throttle::of(timed_thermal.as_ref()), thermal, fabric, mapped_tables, expert_usage, graph,
         context: c1.map(|x| x.0), seed: c1.map(|x| x.1),
         prompt_sha256: Some(crate::text::prompts_sha256(&prompts.timed)),
         prompt_tokens: c1.map(|_| ok[0].chat.timing.prompt_tokens),
@@ -580,12 +585,14 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
             let thermal_mark = client.thermal_mark();
             let fabric_mark = client.fabric_mark();
             let counters = phase_counters(&client);
+            let timed_mark = client.thermal_mark();
             let window = crate::sustained::run(&client, c, concurrency, tokens)?;
+            let timed_thermal = client.thermal_since(timed_mark);
             let after = phase_counters(&client);
             let thermal = client.thermal_since(thermal_mark);
             sweep.points.push(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
                 per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
-                throttle: crate::throttle::of(thermal.as_ref()), thermal,
+                throttle: crate::throttle::of(timed_thermal.as_ref()), thermal,
                 fabric: client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p)),
                 mapped_tables: mapped_interval(&counters.mapped_tables, &after.mapped_tables),
                 expert_usage: expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref()),
@@ -736,6 +743,95 @@ mod tests {
         // Two direct sweeps on one server, passes 1 and 2: no prompt in common.
         let (one, two) = (Prompts::fixed(&scope(1, "levels"), 1), Prompts::fixed(&scope(2, "levels"), 1));
         assert!(one.warm.iter().chain(&one.timed).all(|p| !two.warm.contains(p) && !two.timed.contains(p)));
+    }
+
+    #[test]
+    fn a_points_throttle_window_hugs_its_timed_wave() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use serde_json::json;
+        // A fake server logging every request: each thermal mark answers the next
+        // `now_s` (1, 2, ...), and a window reports its own `from` as `covered_s`,
+        // so the point's throttle record names the mark it was taken from.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stop, seen) = (done.clone(), log.clone());
+        let server = std::thread::spawn(move || {
+            let mut marks = 0.0;
+            while !stop.load(Ordering::Relaxed) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                let mut length = 0;
+                loop {
+                    line.clear(); reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
+                seen.lock().unwrap().push(path.clone());
+                let (status, kind, reply) = match path.as_str() {
+                    "/v1/chat/completions" => {
+                        let event = json!({"choices":[{"delta":{"content":"OK"}, "finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":20, "completion_tokens":1}});
+                        ("200 OK", "text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
+                    }
+                    "/v1/thermal" => {
+                        marks += 1.0;
+                        ("200 OK", "application/json", json!({"available": true, "now_s": marks}).to_string())
+                    }
+                    p if p.starts_with("/v1/thermal?from=") => {
+                        let from: f64 = p["/v1/thermal?from=".len()..].parse().unwrap();
+                        let interval = json!({"covered_s": from, "reason_covered_s": from, "throttle_s": {"any": 0.0}});
+                        ("200 OK", "application/json", json!({"window": {"gpus": [{"index": 0, "interval": interval}]}}).to_string())
+                    }
+                    "/v1/stats" => ("200 OK", "application/json", "{}".into()),
+                    _ => ("404 Not Found", "application/json", "{}".into()),
+                };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()).unwrap();
+            }
+        });
+        let client = Client::new(&format!("http://{address}"), None, Default::default());
+        let mut hook: OnTimed = None;
+        let (point, _) = measure(&client, 1, 1, "levels", None, 8, &mut hook, None).unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let log = log.lock().unwrap().clone();
+        // The throttle record came from the mark answered right before the timed
+        // chat; its window was read right after it, with nothing in between.
+        let mark = point.throttle.as_ref().expect("throttle record").covered_s;
+        let opened = log.iter().enumerate().filter(|(_, p)| *p == "/v1/thermal").nth(mark as usize - 1).unwrap().0;
+        let closed = log.iter().position(|p| *p == format!("/v1/thermal?from={mark}")).unwrap();
+        assert_eq!(&log[opened + 1..closed], ["/v1/chat/completions"], "{log:?}");
+        // The broad window (the point's `thermal`) still spans the queries around it.
+        assert_eq!(mark, 2.0, "{log:?}");
+        assert_eq!(log.iter().filter(|p| p.starts_with("/v1/thermal?from=")).count(), 2, "{log:?}");
+    }
+
+    #[test]
+    fn sustained_throttle_bounds_hug_the_sustained_run() {
+        let source = include_str!("sweep.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("let timed_mark = client.thermal_mark();\n            \
+            let window = crate::sustained::run(&client, c, concurrency, tokens)?;\n            \
+            let timed_thermal = client.thermal_since(timed_mark);"));
+        assert!(!source.contains("crate::throttle::of(thermal.as_ref())"));
     }
 
     #[test]

@@ -87,13 +87,20 @@ mod tests {
         let plain = super::card::card_svg(&report);
         assert!(!plain.contains("throttled"));
         let card = &mut report.baseline.as_mut().unwrap().card;
-        card.decode[0].throttle = Some(crate::throttle::Throttle { throttled: true, ..Default::default() });
-        card.decode[2].throttle = Some(crate::throttle::Throttle { throttled: false, ..Default::default() });
+        card.decode[0].throttle = Some(crate::throttle::Throttle { verdict: crate::throttle::Verdict::Throttled, ..Default::default() });
+        card.decode[1].throttle = Some(crate::throttle::Throttle { verdict: crate::throttle::Verdict::Unknown, ..Default::default() });
+        card.decode[2].throttle = Some(crate::throttle::Throttle { verdict: crate::throttle::Verdict::Clean, ..Default::default() });
         let svg = super::card::card_svg(&report);
         // The code headline and its content bar; json stays unmarked.
         assert_eq!(svg.matches("throttled").count(), 2, "{svg}");
+        assert_eq!(svg.matches("throttle unknown").count(), 1, "{svg}");
         assert!(svg.contains("throttled · thinking"));
         assert!(super::report::panel_svg(&report, "baseline").contains("throttled"));
+        // A code request with part of its interval unread leads with that instead.
+        let card = &mut report.baseline.as_mut().unwrap().card;
+        card.decode[0].throttle = Some(crate::throttle::Throttle { verdict: crate::throttle::Verdict::Unknown, ..Default::default() });
+        let svg = super::card::card_svg(&report);
+        assert!(svg.contains("throttle unknown · thinking") && !svg.contains("throttled"), "{svg}");
     }
 
     #[test]

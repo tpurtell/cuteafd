@@ -377,7 +377,7 @@ impl<'a> View<'a> {
             doc.text(x, 80.0, Font::new(11.0, t.ink2), &fit(sub, 11.0, headline_width));
         };
         let code_tokens = b.card.decode_of("code").and_then(|d| d.runs.first()).map_or(0, |r| r.completion_tokens);
-        let code_mark = if b.card.decode_of("code").is_some_and(|d| d.throttled()) { "throttled · " } else { "" };
+        let code_mark = b.card.decode_of("code").map_or("", |d| d.headline_mark());
         big(doc, 0.0, "C1 CODE DECODE", &rate(code), "tps", &format!("{code_mark}{} · {code_tokens} tokens", self.report.server.configuration.thinking_label()),
             t.series[0]);
         decode_scaling(doc, t, self.report, headline_width + 24.0, 12.0, headline_width, 0.48);

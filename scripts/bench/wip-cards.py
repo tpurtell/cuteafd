@@ -110,10 +110,21 @@ def record_prompt_identity(row, metric, sha, prompts):
         row['decode_prompts'] = prompts
 
 
+def decode_metric(metric):
+    """Decode rates, whose value follows the prompt's greedy text and drafts."""
+    return metric in ('C1', 'C8') or metric.startswith(('sweep C', 'sustained C', 'post-load C'))
+
+
+def throttle_verdict(row, metric):
+    """A decode metric's own-interval verdict (cuteafd-bench `throttle::Throttle`,
+    kept as `row['throttle'][metric]`): clean, throttled, unknown, or None."""
+    return ((row.get('throttle') or {}).get(metric) or {}).get('verdict')
+
+
 def throttled(row, metric):
-    """Whether a row's decode metric ran throttled: its own request interval's
-    record (cuteafd-bench `throttle::Throttle`, kept as `row['throttle'][metric]`)."""
-    return bool(((row.get('throttle') or {}).get(metric) or {}).get('throttled'))
+    """Whether a row's decode metric cannot count as a clean measurement: it ran
+    throttled, or part of its interval had no throttle reading (unknown)."""
+    return throttle_verdict(row, metric) in ('throttled', 'unknown')
 
 
 def record_throttle(row, metric, record):
@@ -123,7 +134,7 @@ def record_throttle(row, metric, record):
 
 
 def metric_value(row, metric):
-    """A row's numeric metric, or None when absent or measured throttled."""
+    """A row's numeric metric, or None when absent, throttled or throttle-unknown."""
     value = row.get(metric)
     return value if isinstance(value, (int, float)) and not throttled(row, metric) else None
 
@@ -2677,6 +2688,9 @@ def summarize_job(job, exit_code):
                 row[key] = point['aggregate_tok_s']
                 if point['phase'] != 'sustained':
                     record_prompt_identity(row, key, point.get('prompt_sha256'), sweep.get('decode_prompts'))
+                if point['phase'] == 'sustained':
+                    # The sustained pool is fixed per seed; its digest is the prompt identity.
+                    record_prompt_identity(row, key, (point.get('sustained') or {}).get('pool_sha256'), None)
                 record_throttle(row, key, point.get('throttle'))
             verify = sweep.get('verify')
             if verify:
@@ -2959,9 +2973,15 @@ def arm_pairs(arm_names):
 
 def median_identities(rows, card, arm, metric):
     """Prompt identities of every row behind one arm's median of `metric`
-    (paired or not): {None} for earlier builds, one hash for a fixed set."""
+    (paired or not): one hash for a fixed set, None for a row without one."""
     return {prompt_identity(r, metric) for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass'
             and not r['simulated'] and metric_value(r, metric) is not None}
+
+
+def eligible(rows, card, arm, metric):
+    """{repeat: value} of one arm's passing, non-throttled cells of `metric`."""
+    return {r['repeat']: v for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass'
+            and not r['simulated'] and (v := metric_value(r, metric)) is not None}
 
 
 def summary_math(rows, arm_names, metrics=METRICS):
@@ -2969,14 +2989,15 @@ def summary_math(rows, arm_names, metrics=METRICS):
     for card in sorted({r['card'] for r in rows}):
         for arm in arm_names:
             group = [r for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass' and not r['simulated']]
-            # A cell measured throttled is left out of its arm's median (and its pairs).
+            # A cell measured throttled (or unknown) is left out of its arm's median and its pairs.
             values = {m: [v for v in (metric_value(r, m) for r in group) if v is not None] for m in metrics}
             excluded = {m: n for m in metrics if (n := sum(1 for r in group if isinstance(r.get(m), (float, int)) and throttled(r, m)))}
             medians.append(dict(card=card, arm=arm, **{m: statistics.median(values[m]) if values[m] else None for m in metrics},
                                 **({'throttled': excluded} if excluded else {})))
         for candidate, baseline in arm_pairs(arm_names):
             for m in metrics:
-                deltas, percentages, unmatched, throttled_pairs = [], [], [], []
+                decode = decode_metric(m)
+                deltas, percentages, unmatched, unverifiable, throttled_pairs = [], [], [], [], []
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
@@ -2986,27 +3007,47 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             throttled_pairs.append(repeat)
                             continue
                         # A decode rate follows its prompt's greedy text and draft
-                        # acceptance: pair only arms that sent the same prompts
-                        # (both fixed and equal, or both from earlier builds).
+                        # acceptance: pair only arms that recorded the same fixed
+                        # prompts. Old against new is unmatched; two rows without an
+                        # identity (builds with random per-launch nonces) are
+                        # unverifiable, as they need not have sent the same text.
                         # Under --matched-prompts a mixed old/new pair never gets
                         # here: its prompt token hashes differ, so
                         # validate_matched_pairs fails both whole rows (exit 81).
-                        # Only ordinary runs leave just the mismatched metrics out.
-                        if prompt_identity(pair[baseline], m) != prompt_identity(pair[candidate], m):
-                            unmatched.append(repeat)
-                            continue
+                        if decode:
+                            ia, ib = prompt_identity(pair[baseline], m), prompt_identity(pair[candidate], m)
+                            if ia is None and ib is None:
+                                unverifiable.append(repeat)
+                                continue
+                            if ia != ib:
+                                unmatched.append(repeat)
+                                continue
                         deltas.append(b - a)
                         if a:
                             percentages.append(100 * (b - a) / a)
-                # The arms' medians also include unpaired repeats: their ratio
-                # compares like prompts only if each arm's rows share one prompt
-                # identity and it is the same for both arms.
-                before, after = median_identities(rows, card, baseline, m), median_identities(rows, card, candidate, m)
-                mixed = bool(before and after) and (len(before) > 1 or len(after) > 1 or before != after)
+                extra = {}
+                if decode:
+                    # The arms' medians also include unpaired repeats: their ratio
+                    # compares like prompts only if each arm's rows share one fixed
+                    # prompt identity and it is the same for both arms.
+                    before, after = median_identities(rows, card, baseline, m), median_identities(rows, card, candidate, m)
+                    if before and after and (len(before) > 1 or len(after) > 1 or before != after):
+                        extra['unmatched_medians'] = True
+                    elif None in before or None in after:
+                        extra['unverifiable_medians'] = True
+                if throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card
+                                          and r['arm'] in (baseline, candidate) and isinstance(r.get(m), (int, float))):
+                    # Exclusions left the arms' medians on different repeats: the
+                    # Ratio uses only repeats eligible in both arms (None: none are).
+                    base_values, cand_values = eligible(rows, card, baseline, m), eligible(rows, card, candidate, m)
+                    common = sorted(set(base_values) & set(cand_values))
+                    base_median = statistics.median([base_values[r] for r in common]) if common else None
+                    extra['matched_ratio'] = (statistics.median([cand_values[r] for r in common]) / base_median
+                                              if base_median else None)
                 paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
                                    **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
-                                   **({'unmatched_medians': True} if mixed else {}),
-                                   **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {})))
+                                   **({'unverifiable_prompt_repeats': unverifiable} if unverifiable else {}),
+                                   **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {}), **extra))
     return medians, paired
 
 
@@ -3100,18 +3141,25 @@ def write_summary(state, rows, arms):
             for p in unmatched) + '. The arms sent different prompts (one build predates fixed decode prompts, '
             'or the prompt set changed), so their greedy text and draft acceptance differ; their Ratio shows '
             '"unmatched". (Under --matched-prompts such a pair fails whole, on its prompt token hashes.)\n\n')
+    unverifiable_decode = [p for p in paired if p.get('unverifiable_prompt_repeats') or p.get('unverifiable_medians')]
+    if unverifiable_decode:
+        text += ('Unverifiable decode prompts, left out of Paired % and Ratio: ' + ', '.join(
+            f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}" for p in unverifiable_decode)
+            + '. Neither arm records a fixed prompt identity (builds that drew a random nonce per launch), '
+            'so even two such rows need not have decoded the same text; their Ratio shows "unverifiable".\n\n')
     throttled_cells = [(r, m, (r.get('throttle') or {}).get(m) or {}) for r in rows for m in sorted(r.get('throttle') or {})
                        if throttled(r, m) and r['status'] == 'pass' and not r['simulated']]
     if throttled_cells:
         excluded = [p for p in paired if p.get('throttle_excluded_repeats')]
         text += ('## Throttled Decode Cells\n\nMeasured with a GPU throttle reason active for at least '
-                 'a tenth of their own request interval; left out of medians and Paired %'
+                 'a tenth of their own request interval (throttled), or with part of it unread (unknown); '
+                 'left out of medians and Paired %, and the Ratio uses only repeats eligible in both arms'
                  + (' (' + ', '.join(f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}: "
                                     f"{len(p['throttle_excluded_repeats'])} pair(s)" for p in excluded) + ')' if excluded else '')
-                 + '.\n\n| Card | Arm | Repeat | Metric | Value | Throttled s | Share | Reasons | SM MHz | Power limit W |\n'
-                 '| --- | --- | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: |\n')
+                 + '.\n\n| Card | Arm | Repeat | Metric | Value | Verdict | Throttled s | Share | Reasons | SM MHz | Power limit W |\n'
+                 '| --- | --- | ---: | --- | ---: | --- | ---: | ---: | --- | ---: | ---: |\n')
         for r, m, t in throttled_cells:
-            text += (f"| {r['card']} | {r['arm']} | {r['repeat']} | {m} | {cell(r.get(m))} | {cell(t.get('throttle_s'))} | "
+            text += (f"| {r['card']} | {r['arm']} | {r['repeat']} | {m} | {cell(r.get(m))} | {t.get('verdict')} | {cell(t.get('throttle_s'))} | "
                      f"{cell(t.get('fraction'))} | {', '.join(t.get('reasons') or [])} | {cell(t.get('sm_clock_mean_mhz'))} | "
                      f"{cell(t.get('power_limit_mean_w'))} |\n")
         text += '\n'
@@ -3142,9 +3190,16 @@ def write_summary(state, rows, arms):
                                  and p['baseline'] == base and p['metric'] == metric), {})
                     # The medians span repeats whose arms sent different decode
                     # prompts: their ratio is not a speed change, so it is not shown.
-                    shown = 'unmatched' if pair.get('unmatched_prompt_repeats') or pair.get('unmatched_medians') else cell(ratio)
+                    if pair.get('unmatched_prompt_repeats') or pair.get('unmatched_medians'):
+                        shown = 'unmatched'
+                    elif pair.get('unverifiable_prompt_repeats') or pair.get('unverifiable_medians'):
+                        shown = 'unverifiable'
+                    elif 'matched_ratio' in pair:
+                        shown = cell(pair['matched_ratio']) if pair['matched_ratio'] is not None else 'n/a'
+                    else:
+                        shown = cell(ratio)
                     skipped = len(pair.get('throttle_excluded_repeats') or [])
-                    count = f"{pair.get('pairs', 0)}" + (f" (+{skipped} throttled)" if skipped else '')
+                    count = f"{pair.get('pairs', 0)}" + (f" (+{skipped} throttle-excluded)" if skipped else '')
                     cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {count}")
                 note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
