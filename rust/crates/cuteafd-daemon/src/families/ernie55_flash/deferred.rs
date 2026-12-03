@@ -118,11 +118,42 @@ impl<'a> DeferredHca<'a> {
     }
 
     pub fn producer(&mut self, ordinal: usize, rows: usize, stream: &Stream<'_>) -> Result<[Buffer; 2]> {
-        ensure!(!self.poisoned && self.stream.device.id == stream.device.id && self.stream.raw == stream.raw,
-            "ERNIE deferred HCA producer stream");
+        self.advance_producer(ordinal, rows, rows, stream)
+    }
+
+    /// Advance host wave cursor using `actual_rows` while returning backing
+    /// plane slices wide enough for `buf_rows` (`>= actual_rows`). Calling this
+    /// outside graph capture ensures capture retries and graph replays never
+    /// double-advance or skip `Progress`.
+    pub fn advance_producer(
+        &mut self,
+        ordinal: usize,
+        actual_rows: usize,
+        buf_rows: usize,
+        stream: &Stream<'_>,
+    ) -> Result<[Buffer; 2]> {
+        ensure!(
+            !self.poisoned
+                && self.stream.device.id == stream.device.id
+                && self.stream.raw == stream.raw
+                && buf_rows >= actual_rows,
+            "ERNIE deferred HCA producer stream"
+        );
         let planes = self.planes(ordinal)?;
-        let first = self.active.as_mut().context("ERNIE missing deferred transaction")?.project(ordinal, rows, self.layers.len())?;
-        Ok(planes.map(|b| Buffer { ptr: b.ptr.wrapping_byte_add(first * 512 * 2), bytes: rows * 512 * 2, ..b }))
+        let first = self
+            .active
+            .as_mut()
+            .context("ERNIE missing deferred transaction")?
+            .project(ordinal, actual_rows, self.layers.len())?;
+        ensure!(
+            first.checked_add(buf_rows).is_some_and(|end| end <= MAX_ROWS),
+            "ERNIE deferred HCA bucket exceeds wave capacity"
+        );
+        Ok(planes.map(|b| Buffer {
+            ptr: b.ptr.wrapping_byte_add(first * 512 * 2),
+            bytes: buf_rows * 512 * 2,
+            ..b
+        }))
     }
 
     fn check_accept(&self, accepted: &Accepted) -> Result<()> {

@@ -138,17 +138,20 @@ fn check_frontiers(ctx: &DraftContext<'_>, members: &[Member]) -> Result<()> {
 /// The target and draft use the same serialized stream. The caller holds all
 /// context slots, phase tables and weight sets until this wave returns.
 pub(super) unsafe fn one<'a>(weights: &mut DraftWeights<'a>, target: &Forward<'_, 'a>,
-    ctx: &DraftContext<'a>, phase: Buffer, stream: &Stream<'_>, members: &[Member], abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
+    ctx: &DraftContext<'a>, phase: Buffer, stream: &Stream<'_>, members: &[Member],
+    graphs: &super::graphs::TargetGraphs<'a>, abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
     check_frontiers(ctx, members)?;
-    let count = members.len();
+    let count = if graphs.active() { graphs.draft_bucket_rows(members.len()) } else { members.len() };
     let rows = count * WIDTH;
     let packed = PackedWave::new(members, weights.noise, phase.bytes / 256)?;
     let result = (|| unsafe {
         let (tokens, anchors, wave) = weights.io.upload(&packed, weights.stages.b("wave")?, phase, stream)?;
         let input = weights.stages.b("output_residual")?;
-        target.embed(tokens, input, rows, stream)?;
-        let residual = stage::run_one(weights, ctx, wave, count, input, stream, abort)?;
-        proposal::propose_one(weights, target.weights, residual, anchors, count, stream)?;
+        graphs.draft_run(0, count, super::graphs::Section::DraftOne, false, || {
+            target.embed(tokens, input, rows, stream)?;
+            let residual = stage::run_one(weights, ctx, wave, count, input, stream, abort)?;
+            proposal::propose_one(weights, target.weights, residual, anchors, count, stream)
+        })?;
         weights.io.collect(members, weights.proposal.ids, weights.proposal.confidence.context("ERNIE lead confidence")?, stream)
     })();
     if result.is_err() {
@@ -164,9 +167,14 @@ pub(super) unsafe fn one<'a>(weights: &mut DraftWeights<'a>, target: &Forward<'_
 /// exclusively owned until all queued lead reads complete and any peer handoff waits settle.
 pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: [&Forward<'_, 'a>; 2],
     contexts: [&DraftContext<'a>; 2], phases: [Buffer; 2], members: &[Member], exchange: &PeerExchange<'_>,
-    meet: &F32Meet<'_>, handoff: &Handoff<'_>, abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
+    meet: &F32Meet<'_>, handoff: &Handoff<'_>, graphs: [&super::graphs::TargetGraphs<'a>; 2],
+    abort: &mut dyn FnMut()) -> Result<Vec<Prediction>> {
     ensure!(weights[0].noise == weights[1].noise && phases[0].bytes == phases[1].bytes, "ERNIE pair proposal geometry");
-    let count = members.len();
+    let count = if graphs[0].active() && graphs[1].active() {
+        graphs[0].draft_bucket_rows(members.len()).max(graphs[1].draft_bucket_rows(members.len()))
+    } else {
+        members.len()
+    };
     let rows = count * WIDTH;
     let packed = PackedWave::new(members, weights[0].noise, phases[0].bytes / 256)?;
     let streams = handoff.streams();
@@ -201,8 +209,8 @@ pub(super) unsafe fn pair<'a>(mut weights: [&mut DraftWeights<'a>; 2], targets: 
         }
         handoff.barrier()?;
         let [w0, w1] = &mut weights;
-        let residual = stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], count, input, streams, exchange, meet, abort)?;
-        proposal::propose_pair([w0, w1], targets.map(|t| t.weights), residual, anchors, count, handoff)?;
+        let _ = stage::run_pair([w0, w1], contexts, [waves[0], waves[1]], count, input, streams, exchange, meet, graphs, abort)?;
+        proposal::propose_pair([w0, w1], targets.map(|t| t.weights), anchors, count, handoff, graphs)?;
         let ids = w0.proposal.ids;
         let confidence = w0.proposal.confidence.context("ERNIE lead confidence")?;
         w0.io.collect(members, ids, confidence, streams[0])

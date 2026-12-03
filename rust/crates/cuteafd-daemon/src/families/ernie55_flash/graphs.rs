@@ -1,23 +1,89 @@
-//! Rank-local target decode sections on the shared bounded ARC controller.
+//! Rank-local target and dSpark decode/verify sections on the shared bounded ARC controller.
 //! Only persistent, already-uploaded operands may be captured; Spark and P2P
-//! collectives, CPU metadata staging and prefix publication remain outside.
-use crate::shared::{decode_graph::{self, device::{self, Basis, Cycle, Preference, Site},
-    GraphBank, GraphOwner}, memory::device::Stream};
-use anyhow::{ensure, Result};
-use std::{cell::{Cell, RefCell}, collections::HashSet, rc::Rc};
+//! collectives, CPU metadata staging, H2D uploads, host selectors and prefix
+//! publication remain outside capture.
+use crate::shared::{
+    decode_graph::{
+        self, ProjectionThreshold, check_bucket_thresholds,
+        device::{self, Basis, Cycle, Preference, Site},
+        GraphBank, GraphOwner,
+    },
+    memory::device::Stream,
+};
+use anyhow::{Result, ensure};
+use cuteafd_ffi::ernie55_flash::dspark::{MEMBERS, WIDTH};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+};
 
-const SITES: &decode_graph::sites::Table = &[
-    ("ernie55_flash.target_section", decode_graph::sites::Scope::Local,
-        "forward.rs: rank-local FFN route/land only; peer/Spark exchange, experts and commits stay eager"),
-];
+pub(super) const SITES: &decode_graph::sites::Table = &[(
+    "ernie55_flash.target_section",
+    decode_graph::sites::Scope::Local,
+    "forward.rs, executor.rs, stage.rs, proposal.rs: rank-local decode/verify sections \
+     (HcaLocal, HcaSpark, HcaPre, HcaPostLocal, HcaPostSpark, HcaProduce, HcaFinish, \
+     HcaPostAndRoute, MlaPre, MlaPostLocal, MlaPostSpark, MlaPost, FfnLand, Tail, \
+     DraftOne, DraftAttend, DraftOutput, DraftRoute, DraftPrepare, DraftSelect) captured on \
+     each rank's exclusive stream; prefill, scoring, pre-layer H2D metadata uploads, token \
+     embed, non-deferred commit_hca, mla.select, dSpark tap/project/prepare/publish, \
+     WaveIo upload/collect, TP2 PeerExchange/F32Meet/Handoff and Spark exchange send/land \
+     stay outside capture",
+)];
+
 fn spans() -> bool {
     decode_graph::sites::spans(SITES, "ernie55_flash.target_section", false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
-    FfnRoute,
+    /// TP1 deferred-HCA whole layer (dense Layer 0, local EXL3, or Spark-routed frontend).
+    HcaLocal,
+    HcaSpark,
+    /// TP1/TP2 non-deferred HCA pre-commit (`prev_ffn? + mhc_pre + hca_input + hca_read`).
+    HcaPre,
+    /// TP1 non-deferred HCA post-commit (`vha_partial..o_proj + mhc_post + dense/route [+ EXL3]`).
+    HcaPostLocal,
+    HcaPostSpark,
+    /// TP2 deferred-HCA producer (`prev_ffn? + mhc_pre + hca_input + hca_read + vha_partial`).
+    HcaProduce,
+    /// TP2 HCA post-VHA reduce (`hca_vha_apply + hca_output`).
+    HcaFinish,
+    /// TP2 post-attention FFN frontend (`[o_proj egress] + mhc_post + dense/route [+ EXL3]`).
+    HcaPostAndRoute,
+    /// MLA attention pre-select (`prev_ffn? + mhc_pre + owner projections/pack/absorb/indexer`).
+    MlaPre,
+    /// TP1 MLA attention post-select fused with FFN frontend.
+    MlaPostLocal,
+    MlaPostSpark,
+    /// TP2 MLA owner post-select (`mla.attention..o_proj`) before `peer.push`.
+    MlaPost,
+    /// Unfused post-FFN completion (`[w2 egress] + latent_finish + join_moe + mhc_post`).
     FfnLand,
+    /// Terminal head (`prev_ffn? + copy + head_features [+ head_project + head_finish]`).
+    Tail,
+    /// TP1 bundled dSpark complete wave (`embed + 3 stages + 7-step proposal`).
+    DraftOne,
+    /// TP2 bundled dSpark rank-local segments around `F32Meet`/`Handoff`.
+    DraftAttend,
+    DraftOutput,
+    DraftRoute,
+    DraftPrepare,
+    DraftSelect,
+}
+
+impl Section {
+    pub(crate) const fn is_draft(self) -> bool {
+        matches!(
+            self,
+            Self::DraftOne
+                | Self::DraftAttend
+                | Self::DraftOutput
+                | Self::DraftRoute
+                | Self::DraftPrepare
+                | Self::DraftSelect
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,28 +91,131 @@ pub(crate) struct Key {
     pub layer: usize,
     pub rows: usize,
     pub section: Section,
-    pub slot: usize,
-    pub flipped: bool,
+    /// True when the preceding layer's deferred FFN finish is fused into this section's start.
+    pub prev_ffn: bool,
 }
 
-/// One serialized verify owns all rank banks. Any first-touch eager enqueue
-/// defers subsequent *new captures* across both ranks until the whole
-/// submission is drained and its shared EventCycles completion is observed.
-#[derive(Clone, Default)]
-pub(crate) struct FirstTouchGate(Rc<Cell<bool>>);
-impl FirstTouchGate {
-    fn mark(&self) { self.0.set(true); }
-    fn pending(&self) -> bool { self.0.get() }
-    fn observed(&self) { self.0.set(false); }
+impl Key {
+    pub(crate) const fn new(layer: usize, rows: usize, section: Section, prev_ffn: bool) -> Self {
+        Self { layer, rows, section, prev_ffn }
+    }
 }
-fn capture_cycle(cycle: Cycle) -> bool { matches!(cycle, Cycle::Decode | Cycle::Verify) }
+
+pub(crate) const TARGET_BASE_BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
+pub(crate) const DSPARK_BASE_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
+
+/// Compute target decode/verify row buckets up to `head_rows`, merging any
+/// native projection crossovers below `head_rows` so padding never straddles a kernel boundary.
+pub(crate) fn row_buckets(head_rows: usize, thresholds: &[usize]) -> Result<Vec<usize>> {
+    ensure!(head_rows > 0, "ERNIE decode row capacity must be positive");
+    let mut buckets: Vec<usize> = TARGET_BASE_BUCKETS
+        .into_iter()
+        .chain(thresholds.iter().copied())
+        .chain(std::iter::once(head_rows))
+        .filter(|&b| b > 0 && b <= head_rows)
+        .collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    Ok(buckets)
+}
+
+/// Target EXL3 `Exl3RowPolicy::Nearest` switches at `[1, 16, 80, ...]`.
+pub(crate) fn validate_target_buckets(
+    head_rows: usize,
+    linear_thresholds: &[usize],
+    has_exl3: bool,
+) -> Result<Vec<usize>> {
+    let mut all_thresholds = linear_thresholds.to_vec();
+    let mut checks: Vec<ProjectionThreshold> = linear_thresholds
+        .iter()
+        .copied()
+        .filter(|&t| t > 0 && t < head_rows)
+        .map(|skinny_rows| ProjectionThreshold {
+            name: "ernie55.linear",
+            skinny_rows,
+        })
+        .collect();
+    if has_exl3 {
+        for &edge in &[1usize, 16, 80] {
+            if edge < head_rows {
+                all_thresholds.push(edge);
+                checks.push(ProjectionThreshold {
+                    name: "ernie55.exl3",
+                    skinny_rows: edge,
+                });
+            }
+        }
+    }
+    let buckets = row_buckets(head_rows, &all_thresholds)?;
+    check_bucket_thresholds(&buckets, &checks)?;
+    Ok(buckets)
+}
+
+pub(crate) fn bucket_rows(rows: usize, buckets: &[usize]) -> usize {
+    buckets.iter().copied().find(|&b| b >= rows).unwrap_or(rows)
+}
+
+/// Member-count buckets for bundled dSpark (`1..=16` members, `rows = members * 7`).
+/// Each linear threshold `T` adds `members = T / 7` (`m <= T/7` stays `<= T`,
+/// `(T/7 + 1) * 7 > T`) so padding never straddles a stage projection boundary.
+pub(crate) fn dspark_row_buckets(thresholds: &[usize]) -> Result<Vec<usize>> {
+    let mut buckets: Vec<usize> = DSPARK_BASE_BUCKETS
+        .into_iter()
+        .chain(
+            thresholds
+                .iter()
+                .copied()
+                .filter(|&t| t >= WIDTH && t < MEMBERS * WIDTH)
+                .map(|t| (t / WIDTH).clamp(1, MEMBERS)),
+        )
+        .collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    // Validate in the discrete member domain (`m * WIDTH`): a batch of `m` members
+    // padded to `bucket_m` cannot cross inclusive threshold `t` iff `!(prev_m < t / WIDTH < bucket_m)`.
+    let checks: Vec<ProjectionThreshold> = thresholds
+        .iter()
+        .copied()
+        .filter(|&t| t >= WIDTH && t < MEMBERS * WIDTH)
+        .map(|skinny_rows| ProjectionThreshold {
+            name: "ernie55.dspark",
+            skinny_rows: skinny_rows / WIDTH,
+        })
+        .collect();
+    check_bucket_thresholds(&buckets, &checks)?;
+    Ok(buckets)
+}
+
+pub(crate) fn capture_cycle(cycle: Cycle) -> bool {
+    matches!(cycle, Cycle::Decode | Cycle::Verify)
+}
 
 #[derive(Clone, Copy)]
-struct Limits { layers: usize, rows: usize, slots: usize }
+struct Limits {
+    layers: usize,
+    rows: usize,
+    slots: usize,
+}
 impl Limits {
     fn validate(self, key: Key) -> Result<()> {
-        ensure!(key.rows > 0 && key.rows <= self.rows && key.layer < self.layers && key.slot < self.slots,
-            "ERNIE graph section geometry");
+        ensure!(self.slots == 1, "ERNIE graph bank expects single ordinary decode unit");
+        if key.section.is_draft() {
+            let max_layer = match key.section {
+                Section::DraftAttend | Section::DraftOutput | Section::DraftRoute => 3,
+                Section::DraftSelect => WIDTH,
+                Section::DraftOne | Section::DraftPrepare => 1,
+                _ => unreachable!(),
+            };
+            ensure!(
+                key.rows > 0 && key.rows <= MEMBERS && key.layer < max_layer,
+                "ERNIE draft graph section geometry"
+            );
+        } else {
+            ensure!(
+                key.rows > 0 && key.rows <= self.rows && key.layer < self.layers,
+                "ERNIE graph section geometry"
+            );
+        }
         Ok(())
     }
 }
@@ -57,46 +226,120 @@ pub(crate) struct TargetGraphs<'a> {
     touched: RefCell<HashSet<Key>>,
     eager: RefCell<HashSet<Key>>,
     cycle: Cell<Cycle>,
-    first_touch: RefCell<FirstTouchGate>,
+    first_touch_pending: Cell<bool>,
     rank: usize,
     limits: Limits,
+    buckets: Vec<usize>,
+    draft_buckets: RefCell<Vec<usize>>,
 }
 
 impl<'a> TargetGraphs<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize, layers: usize, rows: usize, slots: usize) -> Self {
-        Self { bank: RefCell::new(GraphBank::with_family("ernie55_flash")),
-            stream, touched: RefCell::new(HashSet::new()), eager: RefCell::new(HashSet::new()),
-            cycle: Cell::new(Cycle::Other), first_touch: RefCell::new(FirstTouchGate::default()), rank,
-            limits: Limits { layers, rows, slots } }
+    pub fn new(
+        stream: Rc<Stream<'a>>,
+        rank: usize,
+        layers: usize,
+        rows: usize,
+        slots: usize,
+        buckets: Vec<usize>,
+    ) -> Result<Self> {
+        ensure!(!buckets.is_empty() && buckets.last().copied() == Some(rows),
+            "ERNIE target buckets must end at decode head capacity");
+        Ok(Self {
+            bank: RefCell::new(GraphBank::with_family("ernie55_flash")),
+            stream,
+            touched: RefCell::new(HashSet::new()),
+            eager: RefCell::new(HashSet::new()),
+            cycle: Cell::new(Cycle::Other),
+            first_touch_pending: Cell::new(false),
+            rank,
+            limits: Limits { layers, rows, slots },
+            buckets,
+            draft_buckets: RefCell::new(DSPARK_BASE_BUCKETS.to_vec()),
+        })
     }
 
-    pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved, first_touch: FirstTouchGate) -> Result<()> {
-        ensure!(self.limits.slots == 1 && !self.bank.borrow().cache_attached(),
-            "ERNIE private graph bank requires one fresh serialized unit");
-        *self.first_touch.borrow_mut() = first_touch;
+    pub fn set_draft_buckets(&self, buckets: Vec<usize>) -> Result<()> {
+        ensure!(
+            !buckets.is_empty() && buckets.last().copied() == Some(MEMBERS),
+            "ERNIE draft buckets must cover up to {MEMBERS} members"
+        );
+        *self.draft_buckets.borrow_mut() = buckets;
+        Ok(())
+    }
+
+    pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved) -> Result<()> {
+        ensure!(
+            self.limits.slots == 1 && !self.bank.borrow().cache_attached(),
+            "ERNIE private graph bank requires one fresh serialized unit"
+        );
         let d = self.stream.device;
-        self.bank.borrow_mut().attach_device(d.library, d.id, policy.bytes, Site {
-            name: "ernie55_flash.target_section", cycle: Cycle::Other,
-            preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes,
-            spans_devices: spans(),
-        })?;
+        self.bank.borrow_mut().attach_device(
+            d.library,
+            d.id,
+            policy.bytes,
+            Site {
+                name: "ernie55_flash.target_section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: spans(),
+            },
+        )?;
         device::set_reserve_policy(d.id, policy)
     }
 
+    pub fn attached(&self) -> bool {
+        self.bank.borrow().cache_attached()
+    }
+    pub fn active(&self) -> bool {
+        capture_cycle(self.cycle.get()) && self.attached()
+    }
+    pub fn bucket_rows(&self, rows: usize) -> usize {
+        if self.attached() {
+            bucket_rows(rows, &self.buckets)
+        } else {
+            rows
+        }
+    }
+    pub fn draft_bucket_rows(&self, members: usize) -> usize {
+        if self.attached() {
+            bucket_rows(members, &self.draft_buckets.borrow())
+        } else {
+            members
+        }
+    }
+    pub fn target_buckets(&self) -> &[usize] {
+        &self.buckets
+    }
     pub fn cycle(&self, cycle: Cycle) {
         self.cycle.set(cycle);
         self.bank.borrow_mut().cache_cycle(cycle);
     }
-    pub fn first_touch_pending(&self) -> bool { self.first_touch.borrow().pending() }
-    pub fn needs_boundary(&self) -> bool { self.bank.borrow().cache_needs_boundary() }
-    pub fn observed(&self) { self.first_touch.borrow().observed(); }
-    pub fn tick(&self) { self.bank.borrow_mut().cache_tick(); }
+    pub fn first_touch_pending(&self) -> bool {
+        self.first_touch_pending.get()
+    }
+    pub fn needs_boundary(&self) -> bool {
+        self.bank.borrow().cache_needs_boundary()
+    }
+    pub fn observed(&self) {
+        self.first_touch_pending.set(false);
+    }
+    pub fn tick(&self) {
+        self.bank.borrow_mut().cache_tick();
+    }
     pub fn visit(&self, visit: &mut device::GraphVisitor<'_>) -> Result<()> {
-        visit(self.stream.device.id, "ernie55_flash.target_section", spans(), &mut *self.bank.borrow_mut())
+        visit(
+            self.stream.device.id,
+            "ernie55_flash.target_section",
+            spans(),
+            &mut *self.bank.borrow_mut(),
+        )
     }
 
-    /// Enqueue one section against the admitted ARC controller. First touch
-    /// is eager (modules and cuBLAS workspace are initialized before capture).
+    /// Enqueue one section against the admitted ARC controller. First touch is
+    /// eager so lazy CUDA modules/workspaces initialize before any later capture;
+    /// outer step boundary drains when `first_touch_pending` is set, matching Hy4-flash.
     ///
     /// # Safety
     /// The enclosing target owner pins all captured buffers until its graph
@@ -104,27 +347,30 @@ impl<'a> TargetGraphs<'a> {
     /// same stream, with identical pointer identity and scalar geometry for
     /// a given key. No host state or externally visible commit during capture.
     pub unsafe fn run(&self, key: Key, mut work: impl FnMut() -> Result<()>) -> Result<()> {
-        // Prefill/teacher scoring use the same retained buffers but never
-        // change the decode bank or its first-touch state.
-        if !capture_cycle(self.cycle.get()) || !self.bank.borrow().cache_attached() { return work(); }
+        if !capture_cycle(self.cycle.get()) || !self.bank.borrow().cache_attached() {
+            return work();
+        }
         self.limits.validate(key)?;
         let stream = &self.stream;
-        if self.eager.borrow().contains(&key) { return work(); }
+        if self.eager.borrow().contains(&key) {
+            return work();
+        }
         if self.touched.borrow_mut().insert(key) {
-            self.first_touch.borrow().mark();
+            self.first_touch_pending.set(true);
             return work();
         }
         let cached = self.bank.borrow_mut().cached_launch(&key).map(|g| g.raw);
         if let Some(raw) = cached {
             // SAFETY: caller retains persistent operand identity and stream.
             return stream.device.run(|| unsafe {
-                decode_graph::launch(stream.device.library, raw, stream.raw, self.bank.borrow().launch_tally())
+                decode_graph::launch(
+                    stream.device.library,
+                    raw,
+                    stream.raw,
+                    self.bank.borrow().launch_tally(),
+                )
             });
         }
-        // Existing replays use already initialized storage. But a *new*
-        // capture must not follow another wave/rank's first-touch eager work
-        // before all rank streams have a completed boundary proof.
-        if self.first_touch_pending() { return work(); }
         let Some(mut ticket) = self.bank.borrow_mut().cache_ticket(&key, false, None) else {
             return work();
         };
@@ -132,44 +378,71 @@ impl<'a> TargetGraphs<'a> {
             let lib = stream.device.library;
             // SAFETY: the caller guarantees a rank-local ordered section.
             if let Err(error) = unsafe { decode_graph::begin_capture(lib, stream.raw, &ticket) } {
-                self.bank.borrow_mut().cache_ticket_failed(ticket, &error);
+                if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
+                    tracing::warn!(%error, ?key, "ERNIE capture unavailable; running eagerly");
+                }
                 return work();
             }
             let result = work();
-            // End and inspect the source BEFORE a donor can be re-keyed.
             // SAFETY: this scope owns the capture on the retained stream.
-            let source = unsafe { lib.cuda_graph_capture_source(stream.raw) };
+            let captured = unsafe { decode_graph::end_capture(lib, stream.raw, &mut ticket) };
             if let Err(error) = result {
-                self.bank.borrow_mut().cache_ticket_failed(ticket, source.as_ref().err().unwrap_or(&error));
+                self.bank
+                    .borrow_mut()
+                    .cache_ticket_failed(ticket, captured.as_ref().err().unwrap_or(&error));
+                if let Ok((raw, ..)) = captured {
+                    // SAFETY: failed capture was never launched.
+                    unsafe {
+                        let _ = lib.cuda_graph_exec_destroy(raw);
+                    }
+                }
                 return Err(error);
             }
-            let captured = source.and_then(|source| {
-                if source.spans_devices || source.inspection_error.is_some() {
-                    self.eager.borrow_mut().insert(key);
-                    anyhow::bail!("ERNIE graph must have inspected rank-local topology");
-                }
-                ticket.complete_source(lib, source, stream.raw)
-            });
-            let (raw, nodes, width, spans, inspection_error) = match captured {
+            let (raw, nodes, width, spans_devices, inspection_error) = match captured {
                 Ok(topology) => topology,
                 Err(error) => {
-                    self.bank.borrow_mut().cache_ticket_failed(ticket, &error);
+                    if self.bank.borrow_mut().cache_ticket_failed(ticket, &error) {
+                        tracing::warn!(%error, ?key, "ERNIE graph instantiate unavailable; running eagerly");
+                    }
                     return work();
                 }
             };
             // SAFETY: containing target keeps captured allocations alive.
             let graph = unsafe { GraphOwner::new(lib, stream.device.id, raw, ())? };
-            if nodes < 2 || spans || inspection_error.is_some() {
+            if !retain(nodes, !spans_devices && inspection_error.is_none()) {
                 self.eager.borrow_mut().insert(key);
                 drop(graph);
                 drop(ticket);
                 return work();
             }
-            self.bank.borrow().census_capture_key("target_section", self.rank as i32, None, &key, raw);
-            self.bank.borrow_mut().cache_commit(key, graph, ticket, nodes as u64, width, spans);
+            self.bank
+                .borrow()
+                .census_capture_key("target_section", self.rank as i32, None, &key, raw);
+            self.bank
+                .borrow_mut()
+                .cache_commit(key, graph, ticket, nodes as u64, width, spans_devices);
             // SAFETY: the graph was admitted and retained with its live operands.
-            unsafe { decode_graph::launch(lib, raw, stream.raw, self.bank.borrow().launch_tally()) }
+            unsafe {
+                decode_graph::launch(
+                    lib,
+                    raw,
+                    stream.raw,
+                    self.bank.borrow().launch_tally(),
+                )
+            }
         })
+    }
+
+    pub unsafe fn draft_run(
+        &self,
+        layer: usize,
+        members: usize,
+        section: Section,
+        prev_ffn: bool,
+        work: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        debug_assert!(section.is_draft());
+        unsafe { self.run(Key::new(layer, members, section, prev_ffn), work) }
     }
 
     pub fn drain(&self) -> Result<()> {
@@ -177,6 +450,26 @@ impl<'a> TargetGraphs<'a> {
         self.bank.borrow_mut().cache_clear_drained();
         Ok(())
     }
+
+    #[cfg(test)]
+    fn attach_for_test(&self, device: i32, reserve: u64) -> Result<()> {
+        self.bank.borrow_mut().attach_device_for_test(
+            device,
+            reserve,
+            Site {
+                name: "ernie55_flash.target_section",
+                cycle: Cycle::Other,
+                preference: Preference::Adaptive,
+                bootstrap: 2 << 20,
+                basis: Basis::Bytes,
+                spans_devices: spans(),
+            },
+        )
+    }
+}
+
+fn retain(nodes: usize, local_and_inspected: bool) -> bool {
+    local_and_inspected && nodes >= 2
 }
 
 impl Drop for TargetGraphs<'_> {
@@ -192,41 +485,122 @@ mod tests {
     #[test]
     fn graph_site_is_rank_local_and_not_prewarmed() {
         decode_graph::sites::testing::assert_classified("ernie55_flash", SITES);
-        assert!(!decode_graph::sites::testing::assert_off_transitions(SITES, "ernie55_flash.target_section", false));
+        assert!(!decode_graph::sites::testing::assert_off_transitions(
+            SITES,
+            "ernie55_flash.target_section",
+            false
+        ));
     }
 
     #[test]
-    fn graph_cycles_and_geometry_are_fail_closed_before_capture() -> Result<()> {
-        for cycle in [Cycle::Decode, Cycle::Verify] { assert!(capture_cycle(cycle)); }
-        for cycle in [Cycle::Other, Cycle::Prefill, Cycle::Wave] { assert!(!capture_cycle(cycle)); }
-        let k = Key { layer: 4, rows: 7, section: Section::FfnRoute, slot: 0, flipped: true };
-        let limits = Limits { layers: 5, rows: 7, slots: 1 };
-        limits.validate(k)?;
-        for invalid in [Key { layer: 5, ..k }, Key { rows: 8, ..k }, Key { rows: 0, ..k },
-            Key { slot: 1, ..k }] {
-            assert!(limits.validate(invalid).is_err());
+    fn graph_cycles_geometry_and_retain_are_fail_closed() -> Result<()> {
+        for cycle in [Cycle::Decode, Cycle::Verify] {
+            assert!(capture_cycle(cycle));
         }
-        // A distinct rank or verify wave cannot issue a new capture after
-        // any earlier first touch until the shared drained boundary.
-        let lead = FirstTouchGate::default();
-        let peer = lead.clone();
-        assert!(!peer.pending());
-        lead.mark();
-        assert!(peer.pending());
-        peer.mark();
-        assert!(lead.pending());
-        lead.observed();
-        assert!(!peer.pending());
+        for cycle in [Cycle::Other, Cycle::Prefill, Cycle::Wave] {
+            assert!(!capture_cycle(cycle));
+        }
+        assert!(!retain(0, true));
+        assert!(!retain(1, true));
+        assert!(!retain(8, false));
+        assert!(retain(2, true));
+
+        let k = Key::new(4, 8, Section::HcaLocal, false);
+        let limits = Limits { layers: 5, rows: 64, slots: 1 };
+        limits.validate(k)?;
+        for invalid in [
+            Key::new(5, 8, Section::HcaLocal, false),
+            Key::new(4, 65, Section::HcaLocal, false),
+            Key::new(4, 0, Section::HcaLocal, false),
+            Key::new(3, 1, Section::DraftAttend, false),
+            Key::new(7, 1, Section::DraftSelect, false),
+            Key::new(1, 1, Section::DraftOne, false),
+            Key::new(0, 17, Section::DraftOne, false),
+        ] {
+            assert!(limits.validate(invalid).is_err(), "{invalid:?}");
+        }
+        // Draft buckets allow up to MEMBERS even when target decode head_rows < 16.
+        let small = Limits { layers: 5, rows: 8, slots: 1 };
+        small.validate(Key::new(0, 16, Section::DraftOne, true))?;
+        small.validate(Key::new(2, 16, Section::DraftRoute, false))?;
+        small.validate(Key::new(6, 16, Section::DraftSelect, false))?;
         Ok(())
     }
 
     #[test]
-    fn graph_key_distinguishes_retained_operands() {
-        let k = Key { layer: 5, rows: 7, section: Section::FfnRoute, slot: 0, flipped: true };
-        let variants = [Key { layer: 6, ..k }, Key { rows: 8, ..k },
-            Key { section: Section::FfnLand, ..k }, Key { slot: 1, ..k },
-            Key { flipped: false, ..k }];
+    fn row_bucketing_collapses_key_space_and_respects_all_projection_thresholds() -> Result<()> {
+        assert_eq!(validate_target_buckets(64, &[], true)?, vec![1, 4, 8, 16, 32, 64]);
+        assert_eq!(
+            validate_target_buckets(64, &[8, 16, 32, 48], true)?,
+            vec![1, 4, 8, 16, 32, 48, 64]
+        );
+        assert_eq!(validate_target_buckets(32, &[8, 16, 32, 48], false)?, vec![1, 4, 8, 16, 32]);
+        let b = validate_target_buckets(64, &[], true)?;
+        for (actual, expect) in [(1, 1), (2, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64)] {
+            assert_eq!(bucket_rows(actual, &b), expect);
+        }
+        assert_eq!(dspark_row_buckets(&[])?, vec![1, 2, 4, 8, 16]);
+        assert_eq!(dspark_row_buckets(&[8, 16, 32, 48])?, vec![1, 2, 4, 6, 8, 16]);
+        assert_eq!(dspark_row_buckets(&[16, 32, 64])?, vec![1, 2, 4, 8, 9, 16]);
+        // Key space check: TP1 K8 target (53 sections/bucket * 6 buckets) + 5 dSpark = 323 keys << 5,376.
+        let keys_tp1 = (1 + 36 + 6 * 2 + 3 + 1) * b.len() + dspark_row_buckets(&[])?.len();
+        assert_eq!(keys_tp1, 323);
+        Ok(())
+    }
+
+    #[test]
+    fn graph_key_distinguishes_sections_layers_rows_and_prev_ffn() {
+        let k = Key::new(5, 8, Section::HcaLocal, false);
+        let variants = [
+            Key::new(6, 8, Section::HcaLocal, false),
+            Key::new(5, 16, Section::HcaLocal, false),
+            Key::new(5, 8, Section::HcaSpark, false),
+            Key::new(5, 8, Section::HcaLocal, true),
+        ];
         assert!(variants.into_iter().all(|other| other != k));
-        assert_eq!(HashSet::<Key>::from_iter(variants.into_iter().chain([k])).len(), 6);
+        assert_eq!(HashSet::<Key>::from_iter(variants.into_iter().chain([k])).len(), 5);
+    }
+
+    #[test]
+    fn first_touch_does_not_stall_later_unseen_keys_before_boundary() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let graphs = TargetGraphs::new(stream, 0, 43, 64, 1, vec![1, 4, 8, 16, 32, 64])?;
+        graphs.attach_for_test(-5501, 64 << 20)?;
+        graphs.cycle(Cycle::Verify);
+        // Simulate layer 0 touching & marking first_touch_pending: subsequent
+        // unseen keys in the same verify step still mark touched independently
+        // rather than stalling behind a shared FirstTouchGate flag, and are NOT
+        // stuck eager when a pre-existing key already failed first touch.
+        let mut ran = 0usize;
+        for layer in 0..43 {
+            let key = Key::new(layer, 8, Section::HcaLocal, layer > 1);
+            unsafe {
+                graphs.run(key, || {
+                    ran += 1;
+                    Ok(())
+                })?;
+            }
+        }
+        assert_eq!(ran, 43);
+        assert!(graphs.first_touch_pending());
+        assert_eq!(graphs.touched.borrow().len(), 43);
+        assert!(graphs.eager.borrow().is_empty());
+        // Outer boundary clears first_touch_pending and subsequent unseen keys
+        // in other sections remain independently tracked.
+        graphs.observed();
+        assert!(!graphs.first_touch_pending());
+        unsafe {
+            graphs.run(Key::new(0, 8, Section::DraftOne, false), || {
+                ran += 1;
+                Ok(())
+            })?;
+        }
+        assert_eq!(ran, 44);
+        assert!(graphs.first_touch_pending());
+        graphs.drain()?;
+        Ok(())
     }
 }

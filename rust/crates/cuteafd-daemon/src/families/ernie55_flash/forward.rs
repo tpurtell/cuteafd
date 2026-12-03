@@ -214,6 +214,30 @@ impl<'w, 'a> Forward<'w, 'a> {
         unit: &AttentionUnit<'_>,
         scratch: Option<&ProjectionScratch<'_>>,
     ) -> Result<()> {
+        unsafe {
+            self.mla_pre_select(layer, owned_layer, rows, x, cache, phase, unit, scratch)?;
+            self.mla_select(owned_layer, rows, width, table_stride, cache, unit)?;
+            self.mla_post_select(layer, owned_layer, rows, output, cache, unit, scratch)
+        }
+    }
+
+    /// Rank-local MLA pre-selector operations (`q_a`, `kv_a`, `rank_pack`,
+    /// `q_b`, `q_absorb`, `index_project`, `index_post`), safe for capture.
+    ///
+    /// # Safety
+    /// All metadata planes (`positions`, `slots`, `sequence_ids`, `pages`)
+    /// are pre-uploaded on `unit.stream()`.
+    pub unsafe fn mla_pre_select(
+        &self,
+        layer: usize,
+        owned_layer: usize,
+        rows: usize,
+        x: Buffer,
+        cache: &CacheRank<'_>,
+        phase: Buffer,
+        unit: &AttentionUnit<'_>,
+        scratch: Option<&ProjectionScratch<'_>>,
+    ) -> Result<()> {
         let stream = unit.stream();
         let a = format!("model.layers.{layer}.self_attn");
         let i = format!("{a}.core_attention.indexer");
@@ -246,12 +270,55 @@ impl<'w, 'a> Forward<'w, 'a> {
                 b("iq")?, b("ik")?, b("iw")?, self.weights.tensor(&format!("{i}.k_norm.weight"))?,
                 self.weights.tensor(&format!("{i}.k_norm.bias"))?,
                 b("positions")?, b("slots")?, phase, b("index_query")?, b("index_weights")?, index,
-            ], rows, stream)?;
+            ], rows, stream)
+        })
+    }
+
+    /// Dynamic-width index selection outside graph capture.
+    ///
+    /// # Safety
+    /// Follows `mla_pre_select` on `unit.stream()` for matching `owned_layer`/`rows`.
+    pub unsafe fn mla_select(
+        &self,
+        owned_layer: usize,
+        rows: usize,
+        width: usize,
+        table_stride: usize,
+        cache: &CacheRank<'_>,
+        unit: &AttentionUnit<'_>,
+    ) -> Result<()> {
+        let stream = unit.stream();
+        let b = |name| unit.buffer(name);
+        let (_, index) = cache.mla_banks(owned_layer)?;
+        self.device.run(|| unsafe {
             self.mla.select([
                 b("index_query")?, b("index_weights")?, index, b("positions")?, b("sequence_ids")?,
                 b("pages")?, b("logits")?, b("prefix")?, b("values")?, b("indices")?,
                 b("values_alt")?, b("indices_alt")?, b("selected")?, b("lengths")?,
-            ], rows, width, table_stride, stream)?;
+            ], rows, width, table_stride, stream)
+        })
+    }
+
+    /// Rank-local MLA post-selector operations (`attention..o_proj`), safe for capture.
+    ///
+    /// # Safety
+    /// Follows `mla_select` on `unit.stream()` for matching `layer`/`rows`.
+    pub unsafe fn mla_post_select(
+        &self,
+        layer: usize,
+        owned_layer: usize,
+        rows: usize,
+        output: Buffer,
+        cache: &CacheRank<'_>,
+        unit: &AttentionUnit<'_>,
+        scratch: Option<&ProjectionScratch<'_>>,
+    ) -> Result<()> {
+        let stream = unit.stream();
+        let a = format!("model.layers.{layer}.self_attn");
+        let b = |name| unit.buffer(name);
+        let (kv, _) = cache.mla_banks(owned_layer)?;
+        let t = |suffix: &str| self.weights.tensor(&format!("{a}.{suffix}"));
+        self.device.run(|| unsafe {
             self.mla.attention([
                 b("query")?, kv, b("selected")?, b("lengths")?, t("core_attention.softmax_offset")?,
                 b("latent")?, b("lse")?, b("attn_scratch")?,
@@ -312,16 +379,16 @@ impl<'w, 'a> Forward<'w, 'a> {
     }
 
     /// # Safety
-    /// `meta` is the uploaded device representation of `batch`, with the same
-    /// absolute positions as `input`; this layer's unit is ordered after its
-    /// previous unit by the shared prefill chain. Cache readers own the views.
-    pub unsafe fn hca_read(
+    /// `meta` is the uploaded device representation of the batch at `(rows, table_stride)`
+    /// with the same absolute positions as `input`. Cache readers own the views.
+    pub unsafe fn hca_read_extent(
         &self,
         layer: usize,
         hca_index: usize,
         input: &HcaInput,
         meta: &HcaMetadata,
-        batch: &HcaBatch,
+        rows: usize,
+        table_stride: usize,
         cache: &CacheRank<'_>,
         out: Buffer,
         lse: Buffer,
@@ -331,7 +398,6 @@ impl<'w, 'a> Forward<'w, 'a> {
         let a = format!("model.layers.{layer}.self_attn");
         let cp = format!("{a}.core_attention.compressor");
         let (pending_kv, pending_score) = cache.pending_planes(hca_index)?;
-        let rows = batch.positions.len();
         cache.check_stage_rows(rows)?;
         self.device.run(|| unsafe {
             self.native.hca(
@@ -362,10 +428,44 @@ impl<'w, 'a> Forward<'w, 'a> {
                     scratch: attn_scratch,
                 },
                 rows,
-                batch.table_stride,
+                table_stride,
                 stream,
             )
         })
+    }
+
+    /// # Safety
+    /// `meta` is the uploaded device representation of `batch`, with the same
+    /// absolute positions as `input`; this layer's unit is ordered after its
+    /// previous unit by the shared prefill chain. Cache readers own the views.
+    pub unsafe fn hca_read(
+        &self,
+        layer: usize,
+        hca_index: usize,
+        input: &HcaInput,
+        meta: &HcaMetadata,
+        batch: &HcaBatch,
+        cache: &CacheRank<'_>,
+        out: Buffer,
+        lse: Buffer,
+        attn_scratch: Buffer,
+        stream: &Stream<'_>,
+    ) -> Result<()> {
+        unsafe {
+            self.hca_read_extent(
+                layer,
+                hca_index,
+                input,
+                meta,
+                batch.positions.len(),
+                batch.table_stride,
+                cache,
+                out,
+                lse,
+                attn_scratch,
+                stream,
+            )
+        }
     }
 
     /// # Safety
@@ -492,11 +592,11 @@ pub(crate) struct RouteViews {
 }
 
 impl OrdinaryRank<'_, '_, '_> {
-    fn b(&self, name: &str) -> Result<Buffer> {
+    pub(super) fn b(&self, name: &str) -> Result<Buffer> {
         self.section.ordinary_compute(name).unwrap_or_else(|| self.ordinary.buffer(name))
     }
 
-    unsafe fn pre(&self, layer: usize, rows: usize) -> Result<()> {
+    pub(super) unsafe fn pre(&self, layer: usize, rows: usize) -> Result<()> {
         self.validate_rows(rows)?;
         unsafe { self.forward.target_block().mhc_pre(layer, false, rows, self.residual, self.b("post")?,
             self.b("comb")?, self.b("normalized")?, self.b("mhc_scratch")?, self.section.stream()) }
@@ -514,15 +614,13 @@ impl OrdinaryRank<'_, '_, '_> {
         Ok(())
     }
 
-    unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
+    pub(super) unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
         unsafe { self.forward.target_block().mhc_post(rows, delta, self.residual, self.b("post")?,
             self.b("comb")?, self.output, self.section.stream()) }
     }
 
-    /// # Safety
-    /// Attention has completed for this residual, and this unit's retained
-    /// routing operands survive until the expert producer and landing.
-    pub(super) unsafe fn route(&self, layer: usize, rows: usize) -> Result<RouteViews> {
+    /// Pure rank-local FFN routing frontend (`mhc_pre + latent_route + shared_ffn`).
+    pub(super) unsafe fn route_local(&self, layer: usize, rows: usize) -> Result<RouteViews> {
         self.validate_rows(rows)?;
         let b = |name| self.b(name);
         let tp2 = self.forward.ranks == 2;
@@ -531,11 +629,7 @@ impl OrdinaryRank<'_, '_, '_> {
             latent: b("latent")?, ids: b("route_ids")?, weights: b("route_weights")?,
             sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
         };
-        let key = super::graphs::Key { layer, rows, section: super::graphs::Section::FfnRoute,
-            slot: self.slot, flipped: self.flipped };
-        // SAFETY: all closure operands are rank-local stable unit/section
-        // views. The returned route views are reconstructed even on replay.
-        unsafe { self.graphs.run(key, || {
+        unsafe {
             self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
                 b("normalized")?, b("mhc_scratch")?, stream)?;
             self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
@@ -543,27 +637,159 @@ impl OrdinaryRank<'_, '_, '_> {
             self.forward.target_block().ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "shared_output" })?,
-            }, self.scratch, stream)
-        })?; }
+            }, self.scratch, stream)?;
+        }
         Ok(views)
+    }
+
+    /// Pure rank-local dense FFN (`mhc_pre + dense_ffn [+ mhc_post on TP1]`).
+    pub(super) unsafe fn dense_ffn_local(&self, layer: usize, rows: usize) -> Result<()> {
+        self.validate_rows(rows)?;
+        let b = |name| self.b(name);
+        let tp2 = self.forward.ranks == 2;
+        let stream = self.section.stream();
+        unsafe {
+            self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
+                b("normalized")?, b("mhc_scratch")?, stream)?;
+            self.forward.target_block().ffn(layer, false, rows, b("normalized")?, &FfnBuffers {
+                gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
+                output: b(if tp2 { "partial" } else { "delta" })?,
+            }, self.scratch, stream)?;
+            if !tp2 {
+                self.post(rows, b("delta")?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pure rank-local post-FFN completion (`latent_finish + join_moe + mhc_post`).
+    pub(super) unsafe fn land_local(&self, layer: usize, rows: usize) -> Result<()> {
+        let b = |name| self.b(name);
+        let stream = self.section.stream();
+        unsafe {
+            self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
+                b("latent_output")?, self.scratch, stream)?;
+            self.forward.target_block().join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
+            self.post(rows, b("delta")?)
+        }
+    }
+
+    /// Finish a previously deferred dense or routed FFN layer (must be called
+    /// with `flipped == true`, i.e., reading `residual_next` -> `residual`).
+    pub(super) unsafe fn finish_deferred_ffn(&self, prev_layer: usize, dense: bool, rows: usize) -> Result<()> {
+        let tp2 = self.forward.ranks == 2;
+        let stream = self.section.stream();
+        if dense {
+            if tp2 {
+                self.forward.weights.egress(&format!("model.layers.{prev_layer}.mlp.down_proj"),
+                    rows, self.b("sum")?, self.b("delta")?, stream)?;
+            }
+            unsafe { self.post(rows, self.b("delta")?) }
+        } else {
+            if tp2 {
+                self.forward.weights.egress(&format!("model.layers.{prev_layer}.block_sparse_moe.shared_experts.w2"),
+                    rows, self.b("sum")?, self.b("shared_output")?, stream)?;
+            }
+            unsafe { self.land_local(prev_layer, rows) }
+        }
+    }
+
+    /// Pre-uploaded HCA operands on this section stream.
+    fn hca_meta(&self) -> Result<HcaMetadata> {
+        Ok(HcaMetadata {
+            sequence_ids: self.section.buffer("sequence_ids")?,
+            compressed_pages: self.section.buffer("pages")?,
+            compressor: self.section.buffer("compressor")?,
+            swa_write_slots: self.section.buffer("swa_write_slots")?,
+            swa_read_slots: self.section.buffer("swa_read_slots")?,
+        })
+    }
+
+    pub(super) unsafe fn hca_pre_commit(
+        &self,
+        layer: usize,
+        hca_index: usize,
+        compress: [Buffer; 2],
+        rows: usize,
+        table_stride: usize,
+    ) -> Result<()> {
+        let b = |n| self.b(n);
+        let stream = self.section.stream();
+        let input = HcaInput {
+            q_down: b("q_down")?, q_latent: b("q_latent")?, q_raw: b("q_raw")?,
+            query: b("query")?, kv: b("kv")?, compress_kv: compress[0], compress_gate: compress[1],
+            positions: self.section.buffer("positions")?, phase: self.phases.hca.buffer,
+        };
+        let meta = self.hca_meta()?;
+        unsafe {
+            self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
+            self.forward.hca_read_extent(layer, hca_index, &input, &meta, rows, table_stride, self.cache,
+                b("attention")?, b("lse")?, b("attn_scratch")?, stream)
+        }
+    }
+
+    pub(super) unsafe fn hca_commit(
+        &self,
+        layer: usize,
+        hca_index: usize,
+        compress: [Buffer; 2],
+        actual_rows: usize,
+        swa: &[(i32, i32)],
+    ) -> Result<()> {
+        let compressor = self.section.buffer("compressor")?;
+        unsafe {
+            self.forward.commit_hca(layer, hca_index, compress, compressor, actual_rows, swa, self.cache, self.section.stream())
+        }
+    }
+
+    pub(super) unsafe fn hca_vha_partial_local(&self, layer: usize, rows: usize) -> Result<()> {
+        unsafe {
+            self.forward.target_block().hca_vha_partial(layer, rows, self.b("attention")?, self.b("vha_partial")?, self.section.stream())
+        }
+    }
+
+    pub(super) unsafe fn hca_finish_local(&self, layer: usize, rows: usize, vha: Buffer, output: Buffer) -> Result<()> {
+        unsafe { self.hca_finish(layer, rows, vha, output) }
+    }
+
+    pub(super) unsafe fn tp2_o_proj_egress(&self, layer: usize, rows: usize) -> Result<()> {
+        unsafe {
+            self.forward.weights.egress(&format!("model.layers.{layer}.self_attn.o_proj"), rows,
+                self.b("sum")?, self.b("delta")?, self.section.stream())
+        }
+    }
+
+    pub(super) unsafe fn mla_pre(&self, layer: usize, owned_layer: usize, rows: usize) -> Result<()> {
+        unsafe {
+            self.forward.mla_pre_select(layer, owned_layer, rows, self.b("normalized")?, self.cache,
+                self.phases.mla.buffer, self.section, self.scratch)
+        }
+    }
+
+    pub(super) unsafe fn mla_select(&self, owned_layer: usize, rows: usize, width: usize, table_stride: usize) -> Result<()> {
+        unsafe {
+            self.forward.mla_select(owned_layer, rows, width, table_stride, self.cache, self.section)
+        }
+    }
+
+    pub(super) unsafe fn mla_post(&self, layer: usize, owned_layer: usize, rows: usize, output: Buffer) -> Result<()> {
+        unsafe {
+            self.forward.mla_post_select(layer, owned_layer, rows, output, self.cache, self.section, self.scratch)
+        }
+    }
+
+    /// # Safety
+    /// Attention has completed for this residual, and this unit's retained
+    /// routing operands survive until the expert producer and landing.
+    pub(super) unsafe fn route(&self, layer: usize, rows: usize) -> Result<RouteViews> {
+        unsafe { self.route_local(layer, rows) }
     }
 
     /// # Safety
     /// Both the complete FP32 routed sum and final BF16 shared expert output
     /// are ordered on the retained stream. No partial can enter latent_norm.
     pub(super) unsafe fn land(&self, layer: usize, rows: usize) -> Result<()> {
-        let b = |name| self.b(name);
-        let stream = self.section.stream();
-        let key = super::graphs::Key { layer, rows, section: super::graphs::Section::FfnLand,
-            slot: self.slot, flipped: self.flipped };
-        // SAFETY: the completed expert sum and all other operands retain
-        // identity; exchange/expert work was issued before this section.
-        unsafe { self.graphs.run(key, || {
-            self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
-                b("latent_output")?, self.scratch, stream)?;
-            self.forward.target_block().join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
-            self.post(rows, b("delta")?)
-        }) }
+        unsafe { self.land_local(layer, rows) }
     }
 
     unsafe fn hca_produce(&self, layer: usize, hca_index: usize, batch: &HcaBatch,

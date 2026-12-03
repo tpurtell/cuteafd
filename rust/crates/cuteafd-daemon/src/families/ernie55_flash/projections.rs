@@ -345,6 +345,27 @@ impl<'a> RankProjections<'a> {
             extents: self.scratch_layout.extents.clone(), rows: self.scratch_layout.rows,
         }.packed_bytes()
     }
+
+    /// Sorted unique decode row thresholds below `max_rows` across all bound dense projections.
+    pub fn decode_route_thresholds(&self, max_rows: usize) -> Result<Vec<usize>> {
+        let mut edges = Vec::new();
+        for group in &self.bf16 {
+            edges.extend(group.decode_route_thresholds(max_rows));
+        }
+        for linear in self.programs.values() {
+            if let Some(trellis) = &linear.trellis {
+                let route = if linear.layout.partial {
+                    cuteafd_ffi::dense_trellis::TrellisRoute::Core
+                } else {
+                    cuteafd_ffi::dense_trellis::TrellisRoute::Local
+                };
+                edges.extend(trellis.program.decode_route_thresholds(route, max_rows)?);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        Ok(edges)
+    }
     pub fn scratch(&self) -> Result<Option<ProjectionScratch<'a>>> {
         if self.scratch_layout.extents.is_empty() {
             return Ok(None);

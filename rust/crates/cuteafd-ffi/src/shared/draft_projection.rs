@@ -86,6 +86,29 @@ impl<'a> DraftProjections<'a> {
         self.programs.values().map(|program| program.spec().name.as_str())
     }
 
+    /// Sorted unique row breakpoints below `max_rows` declared in `tiles_by_rows`.
+    pub fn decode_route_thresholds(&self, max_rows: usize) -> Vec<usize> {
+        let mut edges = Vec::new();
+        for program in self.programs.values() {
+            let Some(tiles) = program.spec().geometry.get("tiles_by_rows").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for entry in tiles {
+                if let Some(rows) = entry.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&r| r > 0 && r < max_rows)
+                {
+                    edges.push(rows);
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
     /// # Safety
     /// Input/weight pointers and the stream satisfy `launch`'s device/lifetime contract.
     /// The output owner survives all queued work; its extent is checked before launching.

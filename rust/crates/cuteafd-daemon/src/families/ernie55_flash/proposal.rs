@@ -107,8 +107,9 @@ pub(super) unsafe fn propose_one(w: &DraftWeights<'_>, target: &RankProjections<
 /// # Safety
 /// Each shard's inputs are ready on its handoff stream. The caller retains all
 /// weights and buffers through wave completion or terminal drain.
-pub(super) unsafe fn propose_pair(w: [&DraftWeights<'_>; 2], target: [&RankProjections<'_>; 2],
-    residual: [Buffer; 2], anchors: Buffer, members: usize, handoff: &Handoff<'_>) -> Result<()> {
+pub(super) unsafe fn propose_pair<'a>(w: [&DraftWeights<'a>; 2], target: [&RankProjections<'a>; 2],
+    anchors: Buffer, members: usize, handoff: &Handoff<'_>, graphs: [&super::graphs::TargetGraphs<'a>; 2]) -> Result<()> {
+    use super::graphs::Section;
     ensure!((1..=MEMBERS).contains(&members), "ERNIE paired proposal member extent");
     let [lead, peer] = w.map(|w| &w.proposal);
     let [s0, s1] = handoff.streams();
@@ -122,15 +123,30 @@ pub(super) unsafe fn propose_pair(w: [&DraftWeights<'_>; 2], target: [&RankProje
     let peer_ids = Buffer { bytes: id_bytes, ..peer.ids };
     let remote_choices = Buffer { bytes: choice_bytes, ..remote };
     let peer_choices = Buffer { bytes: choice_bytes, ..peer.choices };
+    let rows = members * WIDTH;
     unsafe {
-        lead.prepare(residual[0], &w[0].projections, target[0], members * WIDTH, s0)?;
-        peer.prepare(residual[1], &w[1].projections, target[1], members * WIDTH, s1)?;
+        graphs[0].draft_run(0, members, Section::DraftPrepare, true, || {
+            let residual = super::stage::finish_final(w[0], rows, s0)?;
+            lead.prepare(residual, &w[0].projections, target[0], rows, s0)?;
+            lead.device.run(|| lead.native.seed(anchors, lead.ids, members, s0.raw))
+        })?;
+        graphs[1].draft_run(0, members, Section::DraftPrepare, true, || {
+            let residual = super::stage::finish_final(w[1], rows, s1)?;
+            peer.prepare(residual, &w[1].projections, target[1], rows, s1)
+        })?;
     }
-    lead.device.run(|| unsafe { lead.native.seed(anchors, lead.ids, members, s0.raw) })?;
     for position in 0..WIDTH {
         handoff.project(lead_ids, peer_ids,
-            || unsafe { lead.select(members, position, &w[0].projections, target[0], s0) },
-            || unsafe { peer.select(members, position, &w[1].projections, target[1], s1) },
+            || unsafe {
+                graphs[0].draft_run(position, members, Section::DraftSelect, false, || {
+                    lead.select(members, position, &w[0].projections, target[0], s0)
+                })
+            },
+            || unsafe {
+                graphs[1].draft_run(position, members, Section::DraftSelect, false, || {
+                    peer.select(members, position, &w[1].projections, target[1], s1)
+                })
+            },
             || {
                 handoff.copy_columns(remote_choices, peer_choices, 1, choice_bytes, choice_bytes, choice_bytes)?;
                 unsafe { lead.native.advance(position, lead.choices, Some(remote), lead.ids, members, s0.raw) }

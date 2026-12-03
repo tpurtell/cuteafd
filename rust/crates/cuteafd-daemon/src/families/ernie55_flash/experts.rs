@@ -173,16 +173,30 @@ pub(super) fn validate_resident(experts: &Exl3Tp2<'_>, layer: usize, rows: usize
     Ok(())
 }
 
+unsafe fn enqueue_resident_shard(experts: &mut Exl3Tp2<'_>, shard: RtxShard, layer: usize,
+    rows: usize, route: RouteViews, stream: &Stream<'_>, abort: &mut dyn FnMut()) -> Result<()> {
+    validate_resident(experts, layer, rows, &route, stream, shard)?;
+    // SAFETY: caller owns rank-local views on this stream through drain/abort.
+    unsafe { experts.enqueue_sum_into(layer, rows, ExpertInput::Bf16(route.latent.ptr),
+        Routes { ids: route.ids.ptr, weights: route.weights.ptr }, route.sum, stream.raw, abort) }
+}
+
 /// # Safety
 /// The exclusive target lane retains its routed operands on this stream,
 /// and drains before any expert or target storage can retire.
 pub(crate) unsafe fn enqueue_resident(experts: &mut Exl3Tp2<'_>, layer: usize,
     rows: usize, route: RouteViews, stream: &Stream<'_>) -> Result<()> {
-    validate_resident(experts, layer, rows, &route, stream, RtxShard::Whole)?;
-    // SAFETY: this is a complete local owner on the target stream, without
-    // peer waits. The caller retains exclusive operands through the drain.
-    unsafe { experts.enqueue_sum_into(layer, rows, ExpertInput::Bf16(route.latent.ptr),
-        Routes { ids: route.ids.ptr, weights: route.weights.ptr }, route.sum, stream.raw, &mut || {}) }
+    // SAFETY: complete local owner on target stream without peer waits.
+    unsafe { enqueue_resident_shard(experts, RtxShard::Whole, layer, rows, route, stream, &mut || {}) }
+}
+
+/// Enqueue one TP2 half on its rank stream inside a rank-local graph section.
+///
+/// # Safety
+/// Calling pair owner retains both streams, peer abort words, and terminal drain.
+pub(crate) unsafe fn enqueue_resident_half(experts: &mut Exl3Tp2<'_>, rank: usize, layer: usize,
+    rows: usize, route: RouteViews, stream: &Stream<'_>, abort: &mut dyn FnMut()) -> Result<()> {
+    unsafe { enqueue_resident_shard(experts, RtxShard::Tp2 { rank: rank as u8 }, layer, rows, route, stream, abort) }
 }
 
 /// # Safety
@@ -199,9 +213,7 @@ pub(crate) unsafe fn enqueue_resident_pair(experts: &mut [Exl3Tp2<'_>; 2], layer
     for (rank, route) in route.into_iter().enumerate() {
         // SAFETY: exclusive rank-local half; caller orders the FP32 meet
         // before any latent normalization and retains the terminal owner.
-        unsafe { experts[rank].enqueue_sum_into(layer, rows, ExpertInput::Bf16(route.latent.ptr),
-            Routes { ids: route.ids.ptr, weights: route.weights.ptr }, route.sum,
-            streams[rank].raw, abort)?; }
+        unsafe { enqueue_resident_half(&mut experts[rank], rank, layer, rows, route, streams[rank], abort)?; }
     }
     Ok(())
 }

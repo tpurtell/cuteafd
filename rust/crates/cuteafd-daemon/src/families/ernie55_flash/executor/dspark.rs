@@ -99,7 +99,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let mut abort = || { let _ = exchange.publish_abort(); };
         let result = propose(sequences, timing, phases[0].bytes / 256, |members| unsafe {
             wave::pair([&mut a.weights,&mut b.weights], [&left.forward,&right.forward], [&ca,&cb], phases,
-                members, exchange, &self.meet, &self.head, &mut abort)
+                members, exchange, &self.meet, &self.head, [&left.graphs, &right.graphs], &mut abort)
         });
         drop((ca,cb));
         if result.is_err() { self.terminate(); }
@@ -173,20 +173,33 @@ impl<'w,'a> PairExecutor<'w,'a> {
         let mut guard = super::PairSubmission { owner: self, complete: false };
         let pair = &mut *guard.owner;
         for rank in &pair.ranks { rank.draft_begin(pass.rows(), true)?; }
-        for wave in pass.waves()? {
+        let waves = pass.waves()?;
+        if pair.ranks[0].graphs.active() && waves.len() == 1 && waves[0].first == 0 {
+            let wave = &waves[0];
             let rows = wave.input.tokens.len();
             for rank in &pair.ranks {
                 rank.draft.as_ref().context("ERNIE missing deferred rank")?.deferred.try_borrow_mut()?.start_wave(wave.first, rows)?;
             }
-            pair.begin_resident(0, &wave.input)?;
-            for layer in 0..pair.ranks[0].cfg.layers {
-                unsafe {
-                    pair.attention_resident_mode(0, &wave.input, layer, true)?;
-                    pair.ffn_resident(0, rows, layer)?;
-                    for rank in &pair.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, wave.first, rows)?; }
-                }
+            unsafe {
+                pair.execute_resident_graphed(0, &wave.input, true)?
+                    .context("ERNIE missing verify wave head")?;
             }
-            pair.finish_resident_at(0, &wave.input, wave.first)?.context("ERNIE missing verify wave head")?;
+        } else {
+            for wave in waves {
+                let rows = wave.input.tokens.len();
+                for rank in &pair.ranks {
+                    rank.draft.as_ref().context("ERNIE missing deferred rank")?.deferred.try_borrow_mut()?.start_wave(wave.first, rows)?;
+                }
+                pair.begin_resident(0, &wave.input)?;
+                for layer in 0..pair.ranks[0].cfg.layers {
+                    unsafe {
+                        pair.attention_resident_mode(0, &wave.input, layer, true)?;
+                        pair.ffn_resident(0, rows, layer)?;
+                        for rank in &pair.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, wave.first, rows)?; }
+                    }
+                }
+                pair.finish_resident_at(0, &wave.input, wave.first)?.context("ERNIE missing verify wave head")?;
+            }
         }
         for rank in &pair.ranks { unsafe { rank.project_draft()?; } }
         let lead = &pair.ranks[0];

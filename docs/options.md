@@ -123,19 +123,30 @@ servers. Greedy and sampled figures must be compared separately.
 ### ERNIE graph admission
 
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
-and one 128-row intake unit use the measured C1 working set for the two
-supported topologies. Both have 84 MiB live graph heap per coordinator rank,
-14 MiB largest completed-cycle growth; single native capture growth was
-4 MiB on 1 RTX + 2 Sparks and 2 MiB on each rank of 2 RTX + 0 Sparks.
-The shared working-set resolver gives soft 180 MiB, hard 188 MiB (min)
-or 184 MiB per rank (max). Admission charges the hard reserve once before
-KV growth/automatic expert onboarding. No startup pins/prewarm; only rank-local
-target FFN route/land decode and verify sections capture. Prefill, scoring,
-collectives, experts, attention and draft remain eager. Donors start at soft cap.
-Unmeasured views/formats/row geometries require a positive 2 MiB-aligned
-explicit `GPU_GRAPH_RESERVE` total per rank, fixed `POOL_TOKENS>=2097152`
-and explicit `RTX_EXPERT_LAYERS`, or `DECODE_GRAPHS=off` (no graph charge).
-The extra/cap graph reserve keys do not apply. Graph+host retention is refused.
+and one 128-row intake unit use the measured C1 working set (`ernie55_graphs`)
+for the two supported topologies. Both have 84 MiB live graph heap per
+coordinator rank, 14 MiB largest completed-cycle growth; single native capture
+growth was 4 MiB on 1 RTX + 2 Sparks and 2 MiB on each rank of 2 RTX + 0
+Sparks. The shared working-set resolver gives soft 180 MiB, hard 188 MiB (1x)
+or 184 MiB per rank (2x). Admission charges the hard reserve once before KV
+growth/automatic expert onboarding. No startup pins/prewarm; rank-local decode
+and verify target sections (`HCA` and `MLA` pre/post-selector, dense layer 0,
+routed FFN frontend and local/TP2 EXL3 enqueue, `FfnLand`, head `Tail`) and
+bundled `dSpark` (`DraftOne`, `DraftAttend`, `DraftOutput`, `DraftRoute`,
+`DraftPrepare`, `DraftSelect`) capture across bucketed decode/verify row sizes
+(`verify_bucket_rows`) with per-rank first-touch completion (no cross-rank stall
+gate). Prefill, scoring, pre-layer H2D metadata uploads, token embeds,
+non-deferred `commit_hca`, `mla_select`, `tap`/`project`/`prepare`/`publish`,
+`WaveIo` staging/collect, TP2 `PeerExchange`/`F32Meet`/`Handoff`, and Spark
+exchange `send`/`land` stay eager outside capture. Donors start at soft cap.
+Unmeasured core views, KV formats, `--dspark false`, or non-default row
+capacities fall back to the shared `family × ranks` envelope (188 MiB per rank
+on 1 RTX, 184 MiB per rank on 2 RTX) and still support `POOL_TOKENS=auto` and
+`RTX_EXPERT_LAYERS=auto`. `GPU_GRAPH_RESERVE` overrides the per-rank reserve; the
+launcher keeps `GPU_GRAPH_RESERVE_EXTRA` and `GPU_GRAPH_RESERVE_EXTRA_CAP`
+unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply
+only in envelope fallback). `DECODE_GRAPHS=off` disables graphs with zero
+charge. Graph+host retention is refused.
 
 ### ERNIE retained host mode
 
@@ -586,7 +597,8 @@ One serialized prefill unit; bundled dSpark's tap owner bounds it to 128
 rows. Larger units or multiple waves refuse. `SPECULATOR=auto` selects
 the checkpoint's bundled dSpark; `off` disables it, no external drafter.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
-2M KV target. Other graph modes use explicit totals or eager off as above.
+2M KV target. Other graph modes fall back to the shared family × ranks
+envelope (188 MiB per rank on 1 RTX, 184 MiB per rank on 2 RTX) as above.
 `HOST_CACHE_BYTES=0` (default); graph and retained host modes cannot combine.
 The min layout requires current per-rank Spark memory samples.
 Text-only OpenAI-compatible serving uses `GATEWAY=off` and

@@ -1956,6 +1956,126 @@ def generate_hy4_flash(traces, layout):
     return {"schema_version": 1, "family": "hy4_flash", "layout": layout, "ranks": ranks}
 
 
+ERNIE55_LAYOUTS = {
+    "exl3-k4-mc-1rtx-2spark": 1,
+    "exl3-k4-mc-2rtx-0spark": 2,
+}
+ERNIE55_SECTIONS = (
+    "HcaLocal", "HcaSpark", "HcaPre", "HcaPostLocal", "HcaPostSpark",
+    "HcaProduce", "HcaFinish", "HcaPostAndRoute", "MlaPre", "MlaPostLocal",
+    "MlaPostSpark", "MlaPost", "FfnLand", "Tail",
+    "DraftOne", "DraftAttend", "DraftOutput", "DraftRoute", "DraftPrepare", "DraftSelect",
+)
+ERNIE55_DRAFT_SECTIONS = {
+    "DraftOne", "DraftAttend", "DraftOutput", "DraftRoute", "DraftPrepare", "DraftSelect",
+}
+ERNIE55_GEOMETRY = re.compile(
+    r"Key \{ layer: (\d+), rows: (\d+), section: "
+    rf"({'|'.join(ERNIE55_SECTIONS)}), prev_ffn: (true|false) \}}"
+)
+
+
+def generate_ernie55_flash(traces, layout):
+    """Bucketed target row geometries per coordinator rank; keep dSpark sections lazy."""
+    if layout not in ERNIE55_LAYOUTS:
+        raise ValueError(f"unknown ERNIE 5.5 Flash layout {layout!r}")
+    latest = {}
+    for trace in traces:
+        if trace.get("schema_version") != 2:
+            raise ValueError("ERNIE 5.5 Flash requires GRAPH_TRACE schema_version=2")
+        device = int(trace["cache"]["device"])
+        sampled = int(trace["cache"]["sampled_at_ms"])
+        if device not in latest or sampled >= latest[device][0]:
+            latest[device] = (sampled, trace)
+    if len(latest) != ERNIE55_LAYOUTS[layout]:
+        raise ValueError(f"{layout} requires {ERNIE55_LAYOUTS[layout]} device traces")
+    rank_identities = []
+    for rank, device in enumerate(sorted(latest)):
+        _, trace = latest[device]
+        identities = {}
+        for graph in trace["graphs"]:
+            if graph["site"] != "ernie55_flash.target_section":
+                continue
+            match = ERNIE55_GEOMETRY.fullmatch(graph["shape"])
+            if match is None:
+                raise ValueError(f"cannot parse ERNIE 5.5 Flash identity: {graph['shape']!r}")
+            layer, rows, section, prev_ffn = match.groups()
+            if section in ERNIE55_DRAFT_SECTIONS:
+                continue
+            key = (int(layer), int(rows), section, prev_ffn == "true")
+            if key[0] > 42 or key[1] <= 0:
+                raise ValueError(f"unsupported ERNIE 5.5 Flash geometry {key}")
+            if int(graph.get("nodes") or 0) < 2 or graph.get("spans_devices", False):
+                raise ValueError(f"invalid local ERNIE 5.5 Flash section topology {key}")
+            capture = graph.get("capture_bytes")
+            if capture is None or int(capture) < 0:
+                raise ValueError(f"ERNIE 5.5 Flash section {key} lacks measured capture bytes")
+            if key in identities:
+                raise ValueError(f"duplicate ERNIE 5.5 Flash exact geometry {key} on device {device}")
+            identities[key] = graph
+        rank_identities.append(identities)
+    all_graphs = [(key, graph) for identities in rank_identities for key, graph in identities.items()]
+    rows = {key[1] for key, graph in all_graphs if qwen_replay(graph) >= 1}
+    if not rows:
+        raise ValueError("ERNIE 5.5 Flash layout has no replayed row geometries")
+    heat = {row: sum(qwen_replay(graph) for key, graph in all_graphs if key[1] == row) for row in rows}
+    hot = {
+        row: any(
+            sustained(graph)
+            or (int(graph.get("evictions", 0)) >= 2 and int(graph.get("recaptures", 0)) >= 2)
+            for key, graph in all_graphs
+            if key[1] == row and qwen_replay(graph) >= 1
+        )
+        for row in rows
+    }
+    ordered_rows = sorted(rows, key=lambda row: (not hot[row], -heat[row], row))
+    ranks = []
+    for rank, inventory in enumerate(rank_identities):
+        identities = {key: graph for key, graph in inventory.items() if key[1] in rows}
+        if {key[1] for key in identities} != rows:
+            raise ValueError(f"ERNIE 5.5 Flash rank {rank} lacks a selected row geometry")
+        total_measured = sum(int(g["capture_bytes"]) for g in identities.values())
+        if total_measured <= 0:
+            raise ValueError(f"ERNIE 5.5 Flash rank {rank} has no positive measured capture shares")
+        amortized = math.ceil(total_measured / len(identities))
+        costs = {key: int(graph["capture_bytes"]) for key, graph in identities.items()}
+        entries = [
+            {
+                "rows": row,
+                "pin": hot[row],
+                "replay_hits": heat[row],
+                "capture_bytes": sum(costs[key] for key in identities if key[1] == row),
+                "sections": [
+                    {
+                        "layer": key[0],
+                        "section": key[2],
+                        "prev_ffn": key[3],
+                        "capture_bytes": costs[key],
+                        "replay_hits": qwen_replay(identities[key]),
+                    }
+                    for key in sorted(identities)
+                    if key[1] == row
+                ],
+            }
+            for row in ordered_rows
+        ]
+        ranks.append(
+            {
+                "rank": rank,
+                "reserve_base_bytes": packed(total_measured),
+                "reserve_extra_bytes": CHUNK,
+                "entries": entries,
+                "zero_replay_sibling_bytes": sum(
+                    costs[key] or amortized for key, graph in identities.items() if qwen_replay(graph) == 0
+                ),
+                "lazy_zero_replay_bytes": sum(
+                    int(graph["capture_bytes"]) for key, graph in inventory.items() if key[1] not in rows
+                ),
+            }
+        )
+    return {"schema_version": 1, "family": "ernie55_flash", "layout": layout, "ranks": ranks}
+
+
 INKLING_GEOMETRY = re.compile(
     r"Key \{ layer: (\d+), rows: (\d+), section: "
     r"(WholeAttention|RankAttention|AfterAttention|Routes|ExpertFinish), mode: (Decode|Verify) \}"
@@ -2103,7 +2223,7 @@ def generate_step5(traces, layout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True,
-                        choices=sorted((*SITE_PREFIX, "glm5_flash", "qwen4", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2")))
+                        choices=sorted((*SITE_PREFIX, "glm5_flash", "qwen4", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash")))
     parser.add_argument("--layout",
                         help="coordinator layout the trace was recorded on (glm5, mistral_large4, deepseek_v41), "
                              "or the deepseek_v4 layout key to replace in --list")
@@ -2152,11 +2272,14 @@ def main():
     elif args.family == "hy4_flash":
         if layout not in HY4_LAYOUTS:
             parser.error("Hy4-flash requires its exact --layout")
+    elif args.family == "ernie55_flash":
+        if layout not in ERNIE55_LAYOUTS:
+            parser.error("ERNIE 5.5 Flash requires its exact --layout")
     elif args.family == "inkling2":
         if not layout or args.ranks not in (1, 2):
             parser.error("Inkling requires its exact --layout and --ranks 1 or 2")
     elif layout is not None and args.family not in ("deepseek_v4", "kimi_k3"):
-        parser.error("--layout applies to glm5, mistral_large4, deepseek_v4, deepseek_v41, kimi_k3, step5, hy4_flash and inkling2 only")
+        parser.error("--layout applies to glm5, mistral_large4, deepseek_v4, deepseek_v41, kimi_k3, step5, hy4_flash, ernie55_flash and inkling2 only")
     if (args.output is None) == (args.merge is None):
         parser.error("exactly one of --output or --merge is required")
     try:
@@ -2169,6 +2292,8 @@ def main():
             result = generate_step5([json.loads(Path(path).read_text()) for path in args.trace], layout)
         elif args.family == "hy4_flash":
             result = generate_hy4_flash([json.loads(Path(path).read_text()) for path in args.trace], layout)
+        elif args.family == "ernie55_flash":
+            result = generate_ernie55_flash([json.loads(Path(path).read_text()) for path in args.trace], layout)
         elif args.family == "inkling2":
             result = generate_inkling2(list(inkling2_bands(args.trace)), layout, args.ranks)
         elif args.family == "mimo_v2":

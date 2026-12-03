@@ -353,6 +353,20 @@ impl<'a> AttentionUnit<'a> {
         })
     }
 
+    /// Stage MLA row write slots once alongside pre-layer HCA metadata uploads.
+    pub fn upload_slots(&self, slots: &[i32]) -> Result<()> {
+        ensure!((1..=self.rows).contains(&slots.len()), "ERNIE MLA slot metadata extent");
+        let bytes: Vec<u8> = slots.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        self.stream.device.run(|| unsafe {
+            // SAFETY: reserved staging, stream ordered exclusive workspace.
+            self.stream.device.library.copy_h2d_reserved(
+                self.buffer("slots")?,
+                &bytes,
+                self.stream.raw,
+            )
+        })
+    }
+
     /// Stage the ordinary MLA metadata before the section. Ordered copies
     /// follow the previous stage reads on this stream.
     pub fn upload(&self, batch: &MlaBatch) -> Result<()> {

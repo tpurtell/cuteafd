@@ -34,6 +34,7 @@ pub(crate) struct Span<'a> {
 /// E2 metadata for one ordered prefill unit (or ordinary decode batch).
 /// All input spans use distinct state slots. Positions are absolute; compressed
 /// page ownership is the shared prefix allocation, never a ring index.
+#[derive(Clone)]
 pub(crate) struct HcaBatch {
     pub positions: Vec<i32>,
     pub sequence_ids: Vec<i32>,
@@ -178,6 +179,34 @@ impl HcaBatch {
             }
         }
         Ok(batch)
+    }
+
+    /// Pad HCA metadata rows for graph bucket reuse while keeping `swa_commit`
+    /// unchanged and preserving valid nonnegative phase indices for all padded rows.
+    /// Write-suppressing sentinels (`-1`) disable cache, SWA and compressor updates.
+    pub fn pad_to(&mut self, rows: usize) -> Result<()> {
+        let live = self.positions.len();
+        ensure!(
+            live > 0
+                && rows >= live
+                && self.sequence_ids.len() == live
+                && self.compressor.len() == live
+                && self.swa_write_slots.len() == live
+                && self.swa_read_slots.len() == live,
+            "ERNIE HCA padding extent"
+        );
+        if rows == live {
+            return Ok(());
+        }
+        let pos = *self.positions.last().context("ERNIE HCA padding row")?;
+        let seq = *self.sequence_ids.last().context("ERNIE HCA padding sequence")?;
+        let read = *self.swa_read_slots.last().context("ERNIE HCA padding SWA slots")?;
+        self.positions.resize(rows, pos);
+        self.sequence_ids.resize(rows, seq);
+        self.compressor.resize(rows, [0, -1, 0, 0, -1]);
+        self.swa_write_slots.resize(rows, -1);
+        self.swa_read_slots.resize(rows, read);
+        Ok(())
     }
 }
 
@@ -1066,5 +1095,44 @@ fn ordinary_decode_metadata_from_shared_prefix_pool() -> Result<()> {
     assert_eq!(mla.slots, slots);
     assert_eq!(mla.width, 2049);
     assert_eq!((a.len,a.state_len,b.len,b.state_len), (2176,2176,255,255));
+    Ok(())
+}
+
+#[test]
+fn hca_batch_padding_preserves_real_rows_and_suppresses_cache_writes() -> Result<()> {
+    let mut batch = HcaBatch::new(
+        &[
+            Span { slot: 2, start: 127, rows: 2, pages: &[5] },
+            Span { slot: 0, start: 255, rows: 1, pages: &[9, 11] },
+        ],
+        4,
+        4,
+    )?;
+    let expected_swa_commit = batch.swa_commit.clone();
+    let expected_pages = batch.compressed_pages.clone();
+    let last_pos = *batch.positions.last().unwrap();
+    let last_seq = *batch.sequence_ids.last().unwrap();
+    let last_read = *batch.swa_read_slots.last().unwrap();
+    let orig_positions = batch.positions.clone();
+    let orig_seqs = batch.sequence_ids.clone();
+    let orig_compressor = batch.compressor.clone();
+    let orig_swa_write = batch.swa_write_slots.clone();
+    let orig_swa_read = batch.swa_read_slots.clone();
+
+    batch.pad_to(8)?;
+    assert_eq!(batch.positions.len(), 8);
+    assert_eq!(&batch.positions[..3], &orig_positions);
+    assert_eq!(&batch.positions[3..], &[last_pos; 5]);
+    assert_eq!(&batch.sequence_ids[..3], &orig_seqs);
+    assert_eq!(&batch.sequence_ids[3..], &[last_seq; 5]);
+    assert_eq!(&batch.compressor[..3], &orig_compressor);
+    assert_eq!(&batch.compressor[3..], &[[0, -1, 0, 0, -1]; 5]);
+    assert_eq!(&batch.swa_write_slots[..3], &orig_swa_write);
+    assert_eq!(&batch.swa_write_slots[3..], &[-1; 5]);
+    assert_eq!(&batch.swa_read_slots[..3], &orig_swa_read);
+    assert_eq!(&batch.swa_read_slots[3..], &[last_read; 5]);
+    assert_eq!(batch.swa_commit, expected_swa_commit);
+    assert_eq!(batch.compressed_pages, expected_pages);
+    assert!(batch.pad_to(7).is_err());
     Ok(())
 }

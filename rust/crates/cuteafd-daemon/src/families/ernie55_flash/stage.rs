@@ -153,9 +153,12 @@ pub(super) unsafe fn run_one<'a>(w: &mut DraftWeights<'a>, ctx: &DraftContext<'a
 /// # Safety
 /// Both wave views are identical and rank-ordered. Exchange and ring streams
 /// retain all sources through completion. Abort/drain both ranks before reuse after an error.
+/// Leaves the final stage's FFN finish deferred for fusion into `DraftPrepare`.
 pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&DraftContext<'a>; 2],
     waves: [WaveOperands; 2], members: usize, mut input: [Buffer; 2], streams: [&Stream<'_>; 2],
-    peer: &PeerExchange<'_>, meet: &F32Meet<'_>, abort: &mut dyn FnMut()) -> Result<[Buffer; 2]> {
+    peer: &PeerExchange<'_>, meet: &F32Meet<'_>, graphs: [&super::graphs::TargetGraphs<'a>; 2],
+    abort: &mut dyn FnMut()) -> Result<[Buffer; 2]> {
+    use super::graphs::Section;
     ensure!((1..=MEMBERS).contains(&members), "ERNIE pair stage wave extent");
     peer.require_live()?;
     for i in 0..2 {
@@ -169,19 +172,38 @@ pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&Dra
             [w[0].stages.b(dst)?, w[1].stages.b(dst)?]) }
     };
     for stage in 0..3 {
+        let prev_ffn = stage > 0;
         unsafe {
             for i in 0..2 {
-                w[i].stages.attend(stage, members, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
-                    contexts[i].ring(stage)?, waves[i], streams[i])?;
+                let ring = contexts[i].ring(stage)?;
+                graphs[i].draft_run(stage, members, Section::DraftAttend, prev_ffn, || {
+                    if prev_ffn {
+                        input[i] = w[i].stages.finish(stage - 1, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?;
+                    }
+                    w[i].stages.attend(stage, members, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
+                        ring, waves[i], streams[i])
+                })?;
             }
             sum(&w, Pair::VHA, 16 * 512, "vha_partial", "vha_sum")?;
-            for i in 0..2 { w[i].stages.output(stage, rows, &w[i].projections, w[i].projection_scratch.as_ref(), waves[i], streams[i])?; }
+            for i in 0..2 {
+                graphs[i].draft_run(stage, members, Section::DraftOutput, false, || {
+                    w[i].stages.output(stage, rows, &w[i].projections, w[i].projection_scratch.as_ref(), waves[i], streams[i])
+                })?;
+            }
             sum(&w, Pair::OUTPUT, 4096, "partial", "sum")?;
-            for i in 0..2 { route_experts(w[i], stage, rows, input[i], streams[i], abort)?; }
+            for i in 0..2 {
+                graphs[i].draft_run(stage, members, Section::DraftRoute, false, || {
+                    route_experts(w[i], stage, rows, input[i], streams[i], abort)
+                })?;
+            }
             sum(&w, Pair::OUTPUT, 4096, "partial", "sum")?;
             sum(&w, Pair::LATENT, 2048, "latent_partial", "latent_sum")?;
-            for i in 0..2 { input[i] = w[i].stages.finish(stage, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?; }
         }
     }
     Ok(input)
+}
+
+/// Complete stage 2's deferred FFN finish inside the rank-local proposal preparation graph.
+pub(super) unsafe fn finish_final<'a>(w: &DraftWeights<'a>, rows: usize, stream: &Stream<'_>) -> Result<Buffer> {
+    unsafe { w.stages.finish(2, rows, &w.projections, w.projection_scratch.as_ref(), stream) }
 }

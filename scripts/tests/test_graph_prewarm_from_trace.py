@@ -2249,6 +2249,7 @@ def test_capture_ticket_native_failures_always_report_backoff():
         ("kimi_k3", "graphs.rs", "cache_ticket_failed"),
         ("step5", "graphs.rs", "cache_ticket_failed"),
         ("hy4_flash", "graphs.rs", "cache_ticket_failed"),
+        ("ernie55_flash", "graphs.rs", "cache_ticket_failed"),
         ("deepseek_v4", "engine.rs", "cache_ticket_failed"),
         ("mimo_v2", "engine.rs", "cache_ticket_failed"),
         ("glm5", "engine.rs", "cache_ticket_failed"),
@@ -2331,6 +2332,65 @@ def test_hy4_flash_keeps_unpaired_rank_zero_draft_graphs_lazy():
     left["graphs"].append({**left["graphs"][0],
         "shape": "Key { layer: 0, rows: 12, section: DraftLayer }"})
     assert MODULE.generate_hy4_flash([left, right], "exl3-k4-mc-2rtx-0spark") == expected
+
+
+def ernie55_trace(device=0):
+    def row(layer, rows, section, prev_ffn, hits, capture_bytes, counts, nodes=10, spans=False):
+        return {
+            "site": "ernie55_flash.target_section",
+            "bank": 1,
+            "shape": f"Key {{ layer: {layer}, rows: {rows}, section: {section}, prev_ffn: {'true' if prev_ffn else 'false'} }}",
+            "hits": hits,
+            "nodes": nodes,
+            "spans_devices": spans,
+            "capture_bytes": capture_bytes,
+            "cycles": {"verify": hits + 1},
+            "first_seen_ms": 0,
+            "hit_histogram": {"start_ms": 0, "interval_ms": 10_000, "counts": counts},
+        }
+    return {
+        "schema_version": 2,
+        "cache": {"device": device, "sampled_at_ms": 50_000},
+        "graphs": [
+            row(0, 1, "HcaLocal", False, 40, 2 << 20, [10, 10, 10, 10]),
+            row(7, 1, "MlaPre", True, 40, 1 << 20, [10, 10, 10, 10]),
+            row(7, 1, "MlaPostSpark", False, 0, 512 << 10, [0, 0, 0, 0]),
+            row(8, 1, "HcaSpark", True, 40, 0, [10, 10, 10, 10], nodes=12),
+            row(0, 8, "HcaLocal", False, 12, 2 << 20, [6, 6, 0, 0, 0]),
+            row(0, 16, "HcaLocal", False, 0, 2 << 20, [0, 0, 0, 0]),
+        ],
+    }
+
+
+def test_ernie55_flash_selects_replayed_rows_prices_siblings_and_rejects_bad_topology():
+    result = MODULE.generate_ernie55_flash([ernie55_trace(0)], "exl3-k4-mc-1rtx-2spark")
+    assert result["family"] == "ernie55_flash"
+    rank0 = result["ranks"][0]
+    assert [(e["rows"], e["pin"]) for e in rank0["entries"]] == [(1, True), (8, False)]
+    assert rank0["reserve_base_bytes"] == 6 << 20
+    assert rank0["zero_replay_sibling_bytes"] == 512 << 10
+    assert rank0["lazy_zero_replay_bytes"] == 2 << 20
+    assert rank0["reserve_extra_bytes"] == 2 << 20
+    with pytest.raises(ValueError, match="requires 2 device traces"):
+        MODULE.generate_ernie55_flash([ernie55_trace(0)], "exl3-k4-mc-2rtx-0spark")
+    bad = ernie55_trace(0)
+    bad["graphs"][0]["nodes"] = 1
+    with pytest.raises(ValueError, match="invalid local ERNIE 5.5 Flash section topology"):
+        MODULE.generate_ernie55_flash([bad], "exl3-k4-mc-1rtx-2spark")
+
+
+def test_ernie55_flash_keeps_dspark_sections_lazy():
+    left, right = ernie55_trace(0), ernie55_trace(1)
+    expected = MODULE.generate_ernie55_flash([left, right], "exl3-k4-mc-2rtx-0spark")
+    left["graphs"].append({
+        **left["graphs"][0],
+        "shape": "Key { layer: 0, rows: 16, section: DraftOne, prev_ffn: false }",
+    })
+    left["graphs"].append({
+        **left["graphs"][0],
+        "shape": "Key { layer: 2, rows: 8, section: DraftRoute, prev_ffn: false }",
+    })
+    assert MODULE.generate_ernie55_flash([left, right], "exl3-k4-mc-2rtx-0spark") == expected
 
 
 def inkling_graph_trace(device, decode_hits, verify_hits):

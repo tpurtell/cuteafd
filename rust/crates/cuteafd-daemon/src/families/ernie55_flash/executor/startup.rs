@@ -92,6 +92,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
         ensure!(solved.draft_ranks.len() == 2, "ERNIE resident draft rank count");
         for (i, rank) in ranks.iter_mut().enumerate() {
             rank.draft = Some(super::dspark::DraftLane::load(rank, &programs[i], input, &package, &solved.draft_ranks[i], draft_modules[i].take().context("missing measured ERNIE draft modules")?)?);
+            rank.configure_draft_graphs()?;
         }
     }
     let lanes = expert_modules.load()?;
@@ -357,6 +358,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
         rank.draft = Some(super::dspark::DraftLane::load(&rank, &programs, input, &package, admitted, draft_modules.context("missing measured ERNIE Spark draft modules")?)?);
+        rank.configure_draft_graphs()?;
     }
     let local = match solved.resident_experts.as_slice() {
         [] => None,

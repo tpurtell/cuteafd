@@ -92,7 +92,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let ctx = lane.context.try_borrow()?;
         let mut abort = || self.cancellation.cancel();
         let result = super::dspark::propose(sequences, timing, phase.bytes / 256, |members| unsafe {
-            super::super::wave::one(&mut lane.weights, &self.rank.forward, &ctx, phase, &self.rank.stream, members, &mut abort)
+            super::super::wave::one(&mut lane.weights, &self.rank.forward, &ctx, phase, &self.rank.stream, members, &self.rank.graphs, &mut abort)
         });
         drop(ctx);
         self.finish(result)
@@ -159,6 +159,12 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let device = self.rank.stream.device;
         let _scope = device.enter()?;
         if first.is_none() { self.rank.draft_begin(input.tokens.len(), false)?; }
+        let graphed = self.rank.graphs.active()
+            && first.unwrap_or(0) == 0
+            && contiguous_head_rows(&input.heads, input.tokens.len()).is_some();
+        if graphed {
+            return unsafe { self.unit_graphed(input, kind, first.is_some(), consume) };
+        }
         let mut active = self.rank.begin(input)?;
         let mut pass = InFlight { link: &mut self.link, cancellation: &self.cancellation, complete: false };
         let work = (|| -> Result<()> {
@@ -227,6 +233,313 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                 for (member, logits) in members {
                     self.cancellation.check()?;
                     consume(member, logits)?;
+                }
+            }
+            Ok(())
+        })();
+        pass.complete = work.is_ok();
+        work
+    }
+
+    unsafe fn unit_graphed(
+        &mut self,
+        input: &UnitInput,
+        kind: ExpertV2SourceKind,
+        deferred: bool,
+        consume: &mut dyn FnMut(usize, DeviceLogits) -> Result<()>,
+    ) -> Result<()> {
+        use super::super::graphs::{Key, Section};
+        self.rank.check_input(input)?;
+        let actual_rows = input.tokens.len();
+        let bucket_rows = self.rank.graphs.bucket_rows(actual_rows);
+        let step = PreparedStep::new(
+            input,
+            bucket_rows,
+            self.rank.cache.page_count(),
+            self.rank.section.context(),
+        )?;
+        self.rank.upload_step_metadata(&step)?;
+        self.rank.embed_tokens(0, &step.tokens, self.rank.slot(0)?.buffer("residual")?)?;
+        let descriptors = input
+            .batch
+            .positions
+            .iter()
+            .zip(&input.batch.sequence_ids)
+            .enumerate()
+            .map(|(row, (&position, &sequence))| {
+                Ok(ExpertProtocolV2RowDescriptor {
+                    row_id: row as u64,
+                    source_kind: kind,
+                    source_request_id: u64::try_from(sequence)? + 1,
+                    token_position: u64::try_from(position)?,
+                    route_offset: u32::try_from(row * 10)?,
+                    route_count: 10,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let eligible = spark_waves::combined_reply_eligible(
+            descriptors
+                .iter()
+                .map(|r| (r.source_request_id, kind == ExpertV2SourceKind::Prefill)),
+        );
+        let SparkExecutor { rank, local, link, add, sequence, cancellation, .. } = self;
+        let cfg = rank.cfg;
+        let has_draft = rank.draft.is_some();
+        let mut pass = InFlight {
+            link,
+            cancellation,
+            complete: false,
+        };
+        let work = (|| -> Result<()> {
+            let mut prev_ffn: Option<(usize, bool)> = None;
+            let mut mla_ordinal = 0usize;
+            let mut hca_ordinal = 0usize;
+            for layer in 0..cfg.layers {
+                let dense = layer < cfg.first_dense;
+                let is_local = dense || local.as_ref().is_some_and(|lane| lane.layers().contains(&layer));
+                if cfg.mla_owner(layer, 1).is_some() {
+                    let owned_layer = mla_ordinal;
+                    mla_ordinal += 1;
+                    let prev = prev_ffn.take();
+                    {
+                        let attn = rank.rank_view(0, false)?;
+                        let ffn = rank.rank_view(0, true)?;
+                        unsafe {
+                            rank.graphs.run(
+                                Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()),
+                                || {
+                                    if let Some((p_layer, p_dense)) = prev {
+                                        ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
+                                    }
+                                    attn.pre(layer, bucket_rows)?;
+                                    attn.mla_pre(layer, owned_layer, bucket_rows)
+                                },
+                            )?;
+                            attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
+                        }
+                    }
+                    if is_local {
+                        let local_lane = local.as_mut().context("ERNIE local routed owner missing")?;
+                        let attn = rank.rank_view(0, false)?;
+                        let ffn = rank.rank_view(0, true)?;
+                        unsafe {
+                            rank.graphs.run(
+                                Key::new(layer, bucket_rows, Section::MlaPostLocal, false),
+                                || {
+                                    attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
+                                    attn.post(bucket_rows, attn.b("delta")?)?;
+                                    finish_local_routed(local_lane, &ffn, layer, bucket_rows, &rank.stream)
+                                },
+                            )?;
+                        }
+                        prev_ffn = None;
+                    } else {
+                        let attn = rank.rank_view(0, false)?;
+                        let ffn = rank.rank_view(0, true)?;
+                        let mut views = None;
+                        unsafe {
+                            rank.graphs.run(
+                                Key::new(layer, bucket_rows, Section::MlaPostSpark, false),
+                                || {
+                                    attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
+                                    attn.post(bucket_rows, attn.b("delta")?)?;
+                                    views = Some(ffn.route_local(layer, bucket_rows)?);
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        let route = spark_route_views(&ffn, views)?;
+                        unsafe {
+                            send_and_land_spark(
+                                rank,
+                                pass.link,
+                                add,
+                                sequence,
+                                layer,
+                                actual_rows,
+                                bucket_rows,
+                                route,
+                                &descriptors,
+                                eligible,
+                            )?;
+                        }
+                        prev_ffn = Some((layer, false));
+                    }
+                } else {
+                    let hca_index = hca_ordinal;
+                    hca_ordinal += 1;
+                    let prev = prev_ffn.take();
+                    if deferred {
+                        let compress = {
+                            let lane = rank.draft.as_ref().context("ERNIE Spark deferred rank missing")?;
+                            lane.deferred.try_borrow_mut()?.advance_producer(
+                                hca_index,
+                                actual_rows,
+                                bucket_rows,
+                                &rank.stream,
+                            )?
+                        };
+                        if is_local {
+                            let attn = rank.rank_view(0, false)?;
+                            let ffn = rank.rank_view(0, true)?;
+                            unsafe {
+                                rank.graphs.run(
+                                    Key::new(layer, bucket_rows, Section::HcaLocal, prev.is_some()),
+                                    || {
+                                        if let Some((p_layer, p_dense)) = prev {
+                                            ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
+                                        }
+                                        attn.pre(layer, bucket_rows)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)?;
+                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
+                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                    },
+                                )?;
+                            }
+                            prev_ffn = None;
+                        } else {
+                            let attn = rank.rank_view(0, false)?;
+                            let ffn = rank.rank_view(0, true)?;
+                            let mut views = None;
+                            unsafe {
+                                rank.graphs.run(
+                                    Key::new(layer, bucket_rows, Section::HcaSpark, prev.is_some()),
+                                    || {
+                                        if let Some((p_layer, p_dense)) = prev {
+                                            ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
+                                        }
+                                        attn.pre(layer, bucket_rows)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)?;
+                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
+                                        views = Some(ffn.route_local(layer, bucket_rows)?);
+                                        Ok(())
+                                    },
+                                )?;
+                            }
+                            let route = spark_route_views(&ffn, views)?;
+                            unsafe {
+                                send_and_land_spark(
+                                    rank,
+                                    pass.link,
+                                    add,
+                                    sequence,
+                                    layer,
+                                    actual_rows,
+                                    bucket_rows,
+                                    route,
+                                    &descriptors,
+                                    eligible,
+                                )?;
+                            }
+                            prev_ffn = Some((layer, false));
+                        }
+                    } else {
+                        let compress = {
+                            let attn = rank.rank_view(0, false)?;
+                            [attn.b("compress_kv")?, attn.b("compress_gate")?]
+                        };
+                        {
+                            let attn = rank.rank_view(0, false)?;
+                            let ffn = rank.rank_view(0, true)?;
+                            unsafe {
+                                rank.graphs.run(
+                                    Key::new(layer, bucket_rows, Section::HcaPre, prev.is_some()),
+                                    || {
+                                        if let Some((p_layer, p_dense)) = prev {
+                                            ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
+                                        }
+                                        attn.pre(layer, bucket_rows)?;
+                                        attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)
+                                    },
+                                )?;
+                                attn.hca_commit(layer, hca_index, compress, actual_rows, &input.batch.swa_commit)?;
+                            }
+                        }
+                        if is_local {
+                            let attn = rank.rank_view(0, false)?;
+                            let ffn = rank.rank_view(0, true)?;
+                            unsafe {
+                                rank.graphs.run(
+                                    Key::new(layer, bucket_rows, Section::HcaPostLocal, false),
+                                    || {
+                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
+                                        finish_local_ffn(local.as_mut(), &ffn, layer, dense, bucket_rows, &rank.stream)
+                                    },
+                                )?;
+                            }
+                            prev_ffn = None;
+                        } else {
+                            let attn = rank.rank_view(0, false)?;
+                            let ffn = rank.rank_view(0, true)?;
+                            let mut views = None;
+                            unsafe {
+                                rank.graphs.run(
+                                    Key::new(layer, bucket_rows, Section::HcaPostSpark, false),
+                                    || {
+                                        finish_hca_post_attn(&attn, layer, bucket_rows)?;
+                                        views = Some(ffn.route_local(layer, bucket_rows)?);
+                                        Ok(())
+                                    },
+                                )?;
+                            }
+                            let route = spark_route_views(&ffn, views)?;
+                            unsafe {
+                                send_and_land_spark(
+                                    rank,
+                                    pass.link,
+                                    add,
+                                    sequence,
+                                    layer,
+                                    actual_rows,
+                                    bucket_rows,
+                                    route,
+                                    &descriptors,
+                                    eligible,
+                                )?;
+                            }
+                            prev_ffn = Some((layer, false));
+                        }
+                    }
+                }
+                if has_draft && (40..=42).contains(&layer) {
+                    if let Some((p_layer, p_dense)) = prev_ffn.take() {
+                        let ffn = rank.rank_view(0, true)?;
+                        unsafe {
+                            rank.graphs.run(
+                                Key::new(p_layer, bucket_rows, Section::FfnLand, false),
+                                || ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows),
+                            )?;
+                        }
+                    }
+                    unsafe {
+                        rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, actual_rows)?;
+                    }
+                }
+            }
+            let final_residual = rank.rank_view(0, false)?.residual;
+            unsafe {
+                rank.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows)?;
+            }
+            if !deferred {
+                if let Some(lane) = rank.draft.as_ref() {
+                    let spans = super::dspark::full_spans(&input.batch)?;
+                    unsafe { rank.project_draft()?; }
+                    let mut ctx = lane.context.try_borrow_mut()?;
+                    let write = ctx.prepare(&spans)?;
+                    pass.cancellation.check()?;
+                    write.publish()?;
+                }
+                rank.stream.drain()?;
+                pass.cancellation.check()?;
+                let logits = super::transformed_view(
+                    view(rank.head_unit.buffer("transformed")?, 0, actual_rows * cfg.vocab * 4)?,
+                    actual_rows,
+                    cfg.vocab,
+                    &rank.stream,
+                )?;
+                for (member, row) in super::member_logits(&input.heads, Some(logits)) {
+                    pass.cancellation.check()?;
+                    consume(member, row)?;
                 }
             }
             Ok(())
@@ -360,6 +673,118 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         })();
         self.finish(result)
     }
+}
+
+unsafe fn finish_hca_post_attn(attn: &OrdinaryRank<'_, '_, '_>, layer: usize, rows: usize) -> Result<()> {
+    unsafe {
+        attn.hca_vha_partial_local(layer, rows)?;
+        attn.hca_finish_local(layer, rows, attn.b("vha_partial")?, attn.b("delta")?)?;
+        attn.post(rows, attn.b("delta")?)
+    }
+}
+
+unsafe fn finish_local_routed(
+    local: &mut Exl3Tp2<'_>,
+    ffn: &OrdinaryRank<'_, '_, '_>,
+    layer: usize,
+    rows: usize,
+    stream: &Stream<'_>,
+) -> Result<()> {
+    unsafe {
+        let route = ffn.route_local(layer, rows)?;
+        super::super::experts::enqueue_resident(local, layer, rows, route, stream)?;
+        ffn.land_local(layer, rows)
+    }
+}
+
+unsafe fn finish_local_ffn(
+    local: Option<&mut Exl3Tp2<'_>>,
+    ffn: &OrdinaryRank<'_, '_, '_>,
+    layer: usize,
+    dense: bool,
+    rows: usize,
+    stream: &Stream<'_>,
+) -> Result<()> {
+    if dense {
+        unsafe { ffn.dense_ffn_local(layer, rows) }
+    } else {
+        let local = local.context("ERNIE local routed owner missing")?;
+        unsafe { finish_local_routed(local, ffn, layer, rows, stream) }
+    }
+}
+
+fn spark_route_views(ffn: &OrdinaryRank<'_, '_, '_>, computed: Option<RouteViews>) -> Result<RouteViews> {
+    match computed {
+        Some(v) => Ok(v),
+        None => Ok(RouteViews {
+            latent: ffn.b("latent")?,
+            ids: ffn.b("route_ids")?,
+            weights: ffn.b("route_weights")?,
+            sum: ffn.b("latent_sum")?,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn send_and_land_spark(
+    rank: &RankExecutor<'_, '_>,
+    link: &mut SparkLink<'_>,
+    add: &cuteafd_ffi::F32Add<'_>,
+    sequence_counter: &mut u64,
+    layer: usize,
+    actual_rows: usize,
+    bucket_rows: usize,
+    route: RouteViews,
+    descriptors: &[ExpertProtocolV2RowDescriptor],
+    eligible: bool,
+) -> Result<()> {
+    let scratch = rank
+        .section
+        .ordinary_compute("latent_partial")
+        .unwrap_or_else(|| rank.slot(0)?.buffer("latent_partial"))?;
+    let stream = rank.stream.raw;
+    let sequence = sequence_counter.checked_add(1).context("ERNIE Spark request id overflow")?;
+    *sequence_counter = sequence;
+    let descriptors = descriptors.to_vec();
+    let exchange = link.exchange()?;
+    let layout = RouteStaging::new(actual_rows, 10, 4096)?;
+    // SAFETY: the active unit retains slot 0, and all copies and math use its stream.
+    let ticket = unsafe {
+        exchange.send(
+            actual_rows,
+            exchange.compact_payload(actual_rows),
+            layout,
+            [route.ids, route.weights, route.latent],
+            stream,
+            eligible,
+            Box::new(move |routes, bytes| {
+                let mut request = ExpertProtocolV2Request::new_bytes(
+                    sequence,
+                    1,
+                    layer as u32,
+                    2048,
+                    ExpertV2Dtype::Bf16,
+                    descriptors,
+                    routes,
+                    bytes,
+                )?;
+                request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                Ok(request)
+            }),
+        )?
+    };
+    unsafe {
+        exchange.land_sum_f32(ticket, route.sum, scratch, add, stream)?;
+    }
+    if actual_rows < bucket_rows {
+        let bytes = (bucket_rows - actual_rows) * 2048 * 4;
+        let tail = view(route.sum, actual_rows * 2048 * 4, bytes)?;
+        rank.stream.device.run(|| unsafe {
+            // SAFETY: `route.sum` is sized for `self.rows >= bucket_rows`; zeroing inactive tail prevents NaNs in padded FfnLand.
+            rank.stream.device.library.cuda_zero_bytes_async(tail, bytes, stream)
+        })?;
+    }
+    Ok(())
 }
 
 impl Drop for SparkExecutor<'_, '_> {

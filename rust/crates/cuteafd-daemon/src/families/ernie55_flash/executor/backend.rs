@@ -126,6 +126,93 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
         }
         sequence_units(span, width, waves, limits.layers)
     }
+
+    fn run_graphed<T>(
+        &self,
+        cycle: Cycle,
+        body: impl FnOnce(&mut Target<'e, 'w, 'a>) -> Result<T>,
+        on_boundary_err: impl FnOnce(&mut Target<'e, 'w, 'a>) -> Result<()>,
+    ) -> Result<T> {
+        let mut target = self.target.borrow_mut();
+        let mut cycles = self.graph_cycles.borrow_mut();
+        if let Some(cycles) = cycles.as_mut() {
+            // SAFETY: this backend's one serialized lane owns the permanent
+            // section buffers and provides the only bank visitor.
+            unsafe {
+                cycles.begin_persistent(|visit| {
+                    for rank in target.ranks() {
+                        rank.graphs.visit(visit)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            for rank in target.ranks() {
+                rank.graphs.cycle(cycle);
+            }
+        }
+        let result = body(&mut target);
+        if let Some(cycles) = cycles.as_mut() {
+            // Always return to eager outside the graphed step, even on error.
+            for rank in target.ranks() {
+                rank.graphs.cycle(Cycle::Other);
+            }
+            if result.is_err() {
+                cycles.abandon();
+            } else {
+                let boundary = (|| -> Result<()> {
+                    let first_touch = target.ranks().iter().any(|r| r.graphs.first_touch_pending());
+                    for rank in target.ranks() {
+                        rank.graphs.tick();
+                    }
+                    // SAFETY: all graph-bearing rank streams completed submission.
+                    unsafe {
+                        cycles.complete()?;
+                    }
+                    let census = crate::shared::decode_graph::census::enabled()
+                        && target.ranks().iter().any(|rank| rank.graphs.needs_boundary());
+                    if first_touch || census {
+                        // Lazy native storage must be settled before a subsequent
+                        // key capture. Opt-in census also settles each capture
+                        // boundary (no performance claim from that arm).
+                        let started = std::time::Instant::now();
+                        for rank in target.ranks() {
+                            rank.stream.drain()?;
+                        }
+                        cycles.record_drain(started.elapsed());
+                        cycles.poll()?;
+                        for rank in target.ranks() {
+                            rank.graphs.observed();
+                        }
+                        if census {
+                            for snapshot in crate::shared::decode_graph::device::snapshots() {
+                                tracing::info!(
+                                    device = snapshot.device,
+                                    charged = snapshot.charged,
+                                    completed = snapshot.epochs.completed[0],
+                                    pending = snapshot.pending_capture,
+                                    soft_margin = snapshot.soft.margin,
+                                    "ERNIE graph census completed boundary"
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = boundary {
+                    cycles.abandon();
+                    // Active step may already hold speculative staging. A graph-boundary
+                    // failure must drain/cancel before returning.
+                    if let Err(cancel) = on_boundary_err(&mut target) {
+                        return Err(error.context(format!(
+                            "ERNIE graph boundary cancellation failed: {cancel:#}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        result
+    }
     fn limits(&self) -> Limits {
         let geometry = self.geometry();
         let taps = (!self.fit.draft_ranks.is_empty()).then_some(128);
@@ -177,7 +264,6 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             let mut cycles = self.graph_cycles.borrow_mut();
             ensure!(cycles.is_none() && pair.ranks().len() == self.fit.graph_reserve.len(),
                 "ERNIE graph owner startup rank count/reattach");
-            let first_touch = super::super::graphs::FirstTouchGate::default();
             for (rank, &policy) in pair.ranks().iter().zip(&self.fit.graph_reserve) {
                 // The target, draft, peer/expert and selector owners are now
                 // allocated. The shared ARC physical floor remains active.
@@ -187,8 +273,8 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                     "ERNIE graph budget {} exceeds post-owner physical free {} on device {}",
                     policy.bytes, free, rank.stream.device.id);
                 tracing::info!(device = rank.stream.device.id, free, total, reserve = policy.bytes,
-                    "ERNIE private graph post-owner admission");
-                rank.graphs.attach(policy, first_touch.clone())?;
+                    "ERNIE graph post-owner admission");
+                rank.graphs.attach(policy)?;
             }
             let streams = pair.ranks().iter().map(|r| (r.stream.device.id, r.stream.raw)).collect::<Vec<_>>();
             *cycles = Some(EventCycles::new(self.library, &streams)?);
@@ -393,73 +479,21 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     ) -> Result<Option<DeviceLogits>> {
         let enabled = !self.fit.draft_ranks.is_empty();
         ensure!(enabled || !speculative, "ERNIE target-only verify");
-        let mut target = self.target.borrow_mut();
-        let mut cycles = self.graph_cycles.borrow_mut();
-        if let Some(cycles) = cycles.as_mut() {
-            // SAFETY: this backend's one serialized lane owns the permanent
-            // section buffers and provides the only bank visitor.
-            unsafe { cycles.begin_persistent(|visit| {
-                for rank in target.ranks() { rank.graphs.visit(visit)?; }
-                Ok(())
-            })?; }
-            let cycle = if speculative { Cycle::Verify } else { Cycle::Decode };
-            for rank in target.ranks() { rank.graphs.cycle(cycle); }
-        }
-        let result = (|| match &mut *target {
-            Target::Pair(pair) if enabled => unsafe { pair.verify_draft(seq,pool).map(Some) },
-            Target::Pair(pair) => unsafe { pair.verify_resident(seq,pool).map(Some) },
-            Target::Spark(spark) if enabled => unsafe { spark.verify_draft(seq,pool).map(Some) },
-            Target::Spark(spark) => {
-                let mut rows = Vec::new();
-                unsafe { spark.verify(seq,pool, |_,head| { rows.push(head); Ok(()) })?; }
-                super::joined_logits(&rows).map(Some)
-            }
-        })();
-        if let Some(cycles) = cycles.as_mut() {
-            // Always return to eager outside the verify call, even on error.
-            for rank in target.ranks() { rank.graphs.cycle(Cycle::Other); }
-            if result.is_err() {
-                cycles.abandon();
-            } else {
-                let boundary = (|| -> Result<()> {
-                    let first_touch = target.ranks().iter().any(|r| r.graphs.first_touch_pending());
-                    for rank in target.ranks() { rank.graphs.tick(); }
-                    // SAFETY: all graph-bearing rank streams completed submission.
-                    unsafe { cycles.complete()?; }
-                    let census = crate::shared::decode_graph::census::enabled()
-                        && target.ranks().iter().any(|rank| rank.graphs.needs_boundary());
-                    if first_touch || census {
-                        // Lazy native storage must be settled before a subsequent
-                        // key capture. Opt-in private census also settles each
-                        // capture boundary (no performance claim from that arm).
-                        let started = std::time::Instant::now();
-                        for rank in target.ranks() { rank.stream.drain()?; }
-                        cycles.record_drain(started.elapsed());
-                        cycles.poll()?;
-                        for rank in target.ranks() { rank.graphs.observed(); }
-                        if census {
-                            for snapshot in crate::shared::decode_graph::device::snapshots() {
-                                tracing::info!(device = snapshot.device, charged = snapshot.charged,
-                                    completed = snapshot.epochs.completed[0], pending = snapshot.pending_capture,
-                                    soft_margin = snapshot.soft.margin, "ERNIE graph census completed boundary");
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = boundary {
-                    cycles.abandon();
-                    // Verify succeeded and may already own speculative
-                    // staging. A later graph-boundary failure must not
-                    // leave it wedged/published as an accepted verify.
-                    if let Err(cancel) = target.cancel() {
-                        return Err(error.context(format!("ERNIE graph boundary cancellation failed: {cancel:#}")));
-                    }
-                    return Err(error);
+        let cycle = if speculative { Cycle::Verify } else { Cycle::Decode };
+        self.run_graphed(
+            cycle,
+            |target| match target {
+                Target::Pair(pair) if enabled => unsafe { pair.verify_draft(seq, pool).map(Some) },
+                Target::Pair(pair) => unsafe { pair.verify_resident(seq, pool).map(Some) },
+                Target::Spark(spark) if enabled => unsafe { spark.verify_draft(seq, pool).map(Some) },
+                Target::Spark(spark) => {
+                    let mut rows = Vec::new();
+                    unsafe { spark.verify(seq, pool, |_, head| { rows.push(head); Ok(()) })?; }
+                    super::joined_logits(&rows).map(Some)
                 }
-            }
-        }
-        result
+            },
+            |target| target.cancel(),
+        )
     }
     fn score_device(
         &self,
@@ -477,7 +511,12 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         }
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        rows
+        self.target.borrow().ranks()[0].graphs.bucket_rows(rows)
+    }
+    fn verify_explore_bucket(&self, rows: usize) -> Option<usize> {
+        let target = self.target.borrow();
+        let graphs = &target.ranks()[0].graphs;
+        graphs.attached().then(|| graphs.bucket_rows(rows))
     }
     fn max_verify_rows_per_sequence(&self) -> Option<usize> {
         Some(super::super::request::SpecVerify::MAX_ROWS_PER_SEQ)
@@ -517,9 +556,19 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
     fn draft(&self, seq: &mut [scheduler::DraftSeq<'_, Placement, DraftRequest>], timing: &mut scheduler::DraftTiming,
         _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
-        match &mut *self.target.borrow_mut() {
-            Target::Pair(pair) => pair.propose_draft(seq,timing), Target::Spark(spark) => spark.propose_draft(seq,timing),
-        }
+        self.run_graphed(
+            Cycle::Decode,
+            |target| match target {
+                Target::Pair(pair) => pair.propose_draft(seq, timing),
+                Target::Spark(spark) => spark.propose_draft(seq, timing),
+            },
+            |target| {
+                for rank in target.ranks() {
+                    rank.stream.drain()?;
+                }
+                Ok(())
+            },
+        )
     }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         if self.fit.draft_ranks.is_empty() { cuteafd_core::HeadScore::None } else { cuteafd_core::HeadScore::Probability }
@@ -537,5 +586,25 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
     fn cancel(&self, _: &Placement) -> Result<()> {
         self.target.borrow_mut().cancel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ernie_backend_removes_first_touch_gate_and_integrates_draft_cycles() {
+        let graphs = include_str!("../graphs.rs");
+        let graphs_prod = graphs.split("#[cfg(test)]").next().unwrap();
+        assert!(!graphs_prod.contains("FirstTouchGate"));
+        let graphs_run = graphs_prod.split("pub unsafe fn run(").nth(1).unwrap().split("pub fn drain(").next().unwrap();
+        assert!(!graphs_run.contains(".drain("));
+
+        let backend = include_str!("backend.rs");
+        let backend_prod = backend.split("#[cfg(test)]").next().unwrap();
+        assert!(!backend_prod.contains("FirstTouchGate"));
+        assert!(backend_prod.contains("fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {\n        self.target.borrow().ranks()[0].graphs.bucket_rows(rows)"));
+        assert!(backend_prod.contains("fn verify_explore_bucket(&self, rows: usize) -> Option<usize>"));
+        let draft = backend_prod.split("fn draft(").nth(1).unwrap().split("fn draft_head_kind").next().unwrap();
+        assert!(draft.contains("self.run_graphed(\n            Cycle::Decode,"));
     }
 }
