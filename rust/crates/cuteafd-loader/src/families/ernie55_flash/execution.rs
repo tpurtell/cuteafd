@@ -326,8 +326,10 @@ fn tp2_routed_ordinary_meet_uses_disjoint_native_precision_planes() -> Result<()
 }
 
 /// Three retained receive planes on each rank of one serialized ordinary
-/// pair. Entry BF16 column halves share the VHA receive plane before the first layer. A pair fences both streams
-/// after each section before any of these buffers can be overwritten.
+/// pair. Entry BF16 column halves use the OUTPUT plane (the draft wave's entry
+/// uses VHA). Every reuse of a plane is ordered after its previous reader on
+/// the other rank, by a device wait or, where none orders it, by a bilateral
+/// fence (the daemon's ERNIE `executor::receive` ledger).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairTransportAdmission {
     pub receive: [usize; 3],
