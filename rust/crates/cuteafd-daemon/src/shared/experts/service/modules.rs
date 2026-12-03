@@ -8,6 +8,8 @@ use crate::shared::experts::{
 pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
     Exl3(Option<Vec<Exl3Modules<'a>>>),
+    ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
+    ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
     Fp8(Option<Vec<Fp8Group>>),
     Exlr8(&'a cuteafd_ffi::programs::Programs<'a>),
 }
@@ -93,6 +95,23 @@ impl<'a> WarmModules<'a> {
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {
+        if catalog.exl3().is_some()
+            && catalog.routed_experts().geometry()?.family() == Some("ergo") {
+            let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
+            let policy = cuteafd_loader::families::ergo::replies::ErgoPartialPolicy::from_formats(
+                cuteafd_core::spark_reply::requested());
+            let formats = [policy.prefill, policy.decode].map(|f|
+                cuteafd_ffi::ergo::PartialFormat::from_reply_format(f.into()))
+                .into_iter().collect::<Result<Vec<_>>>()?;
+            crate::shared::experts::exl3::ergo::ErgoRank::validate_exports(programs, config.world,
+                config.capacity as usize, &formats)?;
+            return Ok(Self::ErgoExl3(programs));
+        }
+        if super::ergo_mxfp4::is_checkpoint(catalog)? {
+            let programs = programs.context("Ergo MXFP4 needs its source-locked PROGRAMS.json")?;
+            super::ergo_mxfp4::validate_exports(programs, config.world, config.capacity as usize)?;
+            return Ok(Self::ErgoMxfp4(programs));
+        }
         let partial_replies = Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies;
         if partial_replies {
             let programs = programs.context("partial Spark replies require a program table")?;
@@ -177,6 +196,14 @@ impl<'a> WarmModules<'a> {
         Ok(Self::Native { _kernels: kernels })
     }
 
+    pub(super) fn ergo_mxfp4(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
+        match self { Self::ErgoMxfp4(programs) => Ok(*programs),
+            _ => anyhow::bail!("Ergo MXFP4 module owner/backend mismatch") }
+    }
+    pub(super) fn ergo_exl3(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
+        match self { Self::ErgoExl3(programs) => Ok(*programs),
+            _ => anyhow::bail!("Ergo EXL3 module owner/backend mismatch") }
+    }
     pub(super) fn exlr8(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::Exlr8(programs) => Ok(*programs),
             _ => anyhow::bail!("EXLR8 module owner/backend mismatch") }
@@ -335,13 +362,14 @@ mod tests {
         fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
         assert!(super::fp8::package_metadata(&tp4_w1024, &layer_tensors, &[1], 4, 0, slicing).is_err());
 
-        // Worker module startup fails closed for partial-reply Ergo until MXFP4 partial replies exist.
+        // Native E2 partial replies now exist, but a generic package never
+        // substitutes for their actual source-locked native program table.
         words[0] = 6 | (2 << 8) | (5 << 16) | (1 << 24);
         fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0])?;
         let error = super::WarmModules::load(&library, &catalog, &config, None)
             .err()
-            .context("Ergo MXFP4 WarmModules::load must fail closed without partial-reply support")?;
-        assert!(error.to_string().contains("partial-reply"), "{error:#}");
+            .context("Ergo MXFP4 WarmModules::load must fail closed without native program table")?;
+        assert!(error.to_string().contains("source-locked PROGRAMS.json"), "{error:#}");
 
         // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
         config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));

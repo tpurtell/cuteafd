@@ -19,3 +19,4 @@ pub(crate) mod hy4;
 pub(crate) mod hy4_common;
 pub(crate) mod hy4_flash;
 pub(crate) mod ernie55_flash;
+pub(crate) mod ergo;

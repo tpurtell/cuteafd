@@ -73,6 +73,7 @@ pub(crate) fn system_placement(profile: &ModelProfile) -> SystemPlacement {
     let body = json!({"messages":[{"role":"system","content":"a"},{"role":"user","content":"b"},
         {"role":"system","content":"c"},{"role":"user","content":"d"}]});
     let rejects = match &profile.encoding {
+        ModelEncoding::Ergo(encoding) => encoding.render(&body, false, &[]).is_err(),
         ModelEncoding::Qwen(encoding) => encoding.render(&body, &super::qwen4::QwenPromptOptions { thinking: false,
             tool_names: Vec::new(), tool_choice: super::qwen4::prompt::QwenToolChoice::Auto, response_format: None }).is_err(),
         ModelEncoding::Lfm3(encoding) => encoding.render(&body, &super::lfm3::Lfm3PromptOptions { thinking: false,

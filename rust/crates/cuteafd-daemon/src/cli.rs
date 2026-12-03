@@ -305,6 +305,9 @@ pub(crate) enum Commands {
     /// Serve Inkling through the shared scheduler on one RTX and Spark experts.
     #[command(hide = true)]
     ServeInkling2(crate::families::inkling2::serve::ServeArgs),
+    /// Private Ergo native-runtime qualification endpoint.
+    #[command(name = "serve-ergo", hide = true)]
+    ServeErgo(crate::families::ergo::serve::ServeArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),

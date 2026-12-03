@@ -14,6 +14,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{GqaRowServingLayout as KvLayout, SparkReplyFormat};
 use std::ffi::c_void;
 
+pub mod core_ops;
+
 pub const HIDDEN: usize = 8192;
 pub const INTERMEDIATE: usize = 4096;
 pub const EXPERTS: usize = 256;
@@ -308,6 +310,17 @@ pub fn exl3_rank_scratch_extents(width: usize, rows: usize) -> Result<[usize; 9]
     exl3_rank_scratch_extents_for_width(width, rows)
 }
 
+/// Persistent per-owner I/O extents for the exact per-expert rank dispatch.
+/// Route tables are IDs, distinct flattened slots and ascending row map.
+/// The complete restored-F32 route plane is separate from the per-expert
+/// gather/restored output, and optional wire decoding retains its input.
+pub fn exl3_rank_io_bytes(rows: usize, fp8_ingress: bool) -> Result<usize> {
+    ensure!((1..=MAX_ROWS).contains(&rows), "invalid Ergo EXL3 owner rows");
+    let per_row = (2 * TOPK + 1) * 4 + HIDDEN * (2 + 4 + TOPK * 4)
+        + if fp8_ingress { HIDDEN * 33 / 32 + HIDDEN * 2 } else { 0 };
+    rows.checked_mul(per_row).context("Ergo EXL3 owner I/O overflow")
+}
+
 #[derive(Clone, Copy)]
 enum OperandAccess {
     Read,
@@ -324,28 +337,40 @@ struct OperandCheck {
     alias_bytes: usize,
     align: usize,
     access: OperandAccess,
+    mapped_read: bool,
+    mapped_write: bool,
 }
 
 impl OperandCheck {
     const fn read(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Read }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Read, mapped_read: false, mapped_write: false }
     }
     const fn write(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Write }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::Write, mapped_read: false, mapped_write: false }
     }
     const fn write_or_exact_alias(buf: Buffer, bytes: usize, align: usize, target: usize) -> Self {
-        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::WriteOrExactAlias(target) }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::WriteOrExactAlias(target), mapped_read: false, mapped_write: false }
     }
     const fn inout(buf: Buffer, bytes: usize, align: usize) -> Self {
-        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::ReadWrite }
+        Self { buf, bytes, alias_bytes: bytes, align, access: OperandAccess::ReadWrite, mapped_read: false, mapped_write: false }
+    }
+    /// Permit a typed mapped-host READ on an embedding or explicitly mapped wire input.
+    const fn allow_mapped_host(mut self) -> Self {
+        self.mapped_read = true;
+        self
+    }
+    /// Explicit mapped RDMA reply slot, retained by transport until its send fence.
+    const fn allow_mapped_output(mut self) -> Self {
+        self.mapped_write = true;
+        self
     }
     /// Indirectly indexed backing (`cache`, `kv`, `ring`): validates at least
     /// `min_bytes` is backed and checks the full allocation against writer aliases.
     const fn dyn_read(buf: Buffer, min_bytes: usize, align: usize) -> Self {
-        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::Read }
+        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::Read, mapped_read: false, mapped_write: false }
     }
     const fn dyn_inout(buf: Buffer, min_bytes: usize, align: usize) -> Self {
-        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::ReadWrite }
+        Self { buf, bytes: min_bytes, alias_bytes: buf.bytes, align, access: OperandAccess::ReadWrite, mapped_read: false, mapped_write: false }
     }
 }
 
@@ -382,7 +407,9 @@ fn validate_operands_on_device(
     for (idx, op) in ops.iter().enumerate() {
         ensure!(
             op.buf.device_id == device
-                && op.buf.flags == 0
+                && (op.buf.flags == 0 || ((op.mapped_read && matches!(op.access, OperandAccess::Read)
+                    || op.mapped_write && matches!(op.access, OperandAccess::Write))
+                    && op.buf.flags == crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST))
                 && !op.buf.ptr.is_null()
                 && (op.buf.ptr as usize).is_multiple_of(op.align)
                 && op.buf.bytes >= op.bytes
@@ -550,7 +577,7 @@ impl<'a> Mxfp4Partials<'a> {
             mxfp4_partials_scratch_bytes(self.slice_width, b.region_rows)?
         };
         let ops = [
-            OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16),
+            OperandCheck::read(b.x, b.rows * self.input.row_bytes(), 16).allow_mapped_host(),
             OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.up, EXPERTS * self.slice_width * (HIDDEN / 2), 16),
             OperandCheck::read(b.up_scale, EXPERTS * self.slice_width * (HIDDEN / 32), 16),
@@ -558,7 +585,7 @@ impl<'a> Mxfp4Partials<'a> {
             // Kernel indexes down_scale at [E, HIDDEN, width/32] with unpadded align=1 stride.
             OperandCheck::read(b.down_scale, EXPERTS * HIDDEN * (self.slice_width / 32), 1),
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
-            OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16),
+            OperandCheck::write(b.out, b.region_rows * TOPK * self.output.row_bytes(), 16).allow_mapped_output(),
             OperandCheck::write(b.scratch, scratch_needed, 16),
         ];
         validate_program_operands(&self.program, "ergo_mxfp4_partials", &ops)
@@ -767,6 +794,13 @@ pub struct AttentionFullBatch {
     pub out: Buffer,
 }
 
+impl AttentionFullBatch {
+    // Nonzero physical extent is validated independently from native pitch.
+    fn native_table_stride(&self) -> i32 {
+        if self.shared_page_table { 0 } else { self.table_stride as i32 }
+    }
+}
+
 /// Bound `ergo_attention_gqa_h{heads}_full_{kv}` program.
 pub struct AttentionFull<'a> {
     program: Program<'a>,
@@ -804,7 +838,7 @@ impl<'a> AttentionFull<'a> {
 
     /// Scalar ABI arguments `[rows, table_stride]` matching [`AttentionFullBatch::shared_page_table`].
     pub fn launch_scalars(b: &AttentionFullBatch) -> [Scalar; 2] {
-        let kernel_stride = if b.shared_page_table { 0 } else { b.table_stride as i32 };
+        let kernel_stride = b.native_table_stride();
         [Scalar::I32(b.rows as i32), Scalar::I32(kernel_stride)]
     }
 
@@ -1238,6 +1272,126 @@ impl<'a> ResidualGate<'a> {
     }
 }
 
+/// Grouped local EXL3 is exact TP1/TP2. The packed expert address table
+/// contains one immutable, rank-local array of six pointers per expert.
+pub const EXL3_GROUPED_ADDRESS_BYTES: usize = EXPERTS * 6 * 8;
+const EXL3_GROUPED_SCRATCH: [&str; 7] = ["meta", "pair_indices", "pair_pos", "rotated",
+    "partial", "accum", "activation"];
+const EXL3_GROUPED_POINTERS: &[&str] = &["x", "ids", "addresses", "meta",
+    "pair_indices", "pair_pos", "rotated", "partial", "accum", "activation", "out"];
+
+/// Raw per-program extents (no allocator alignment), matching MoePrep and
+/// the native fixed order K4 GEMM. Two projections reuse the same buffers.
+pub fn exl3_grouped_scratch_extents(width: usize, rows: usize) -> Result<[usize; 7]> {
+    ensure!(matches!(width, 2048 | 4096) && (1..=MAX_ROWS).contains(&rows),
+        "Ergo grouped EXL3 needs TP1/2 and 1..={MAX_ROWS} rows");
+    let pairs = rows * TOPK;
+    let groups = pairs.min(EXPERTS);
+    let tiles = groups + (pairs - groups) / 16;
+    let meta = (4 + 3 * EXPERTS + tiles) * 4;
+    Ok([meta, pairs * 4, pairs * 4, pairs * HIDDEN * 2,
+        pairs * exl3_rank_partial_stride_for_width(width)? * 4,
+        pairs * HIDDEN * 4, pairs * width * 2])
+}
+
+/// One aligned, named scratch backing for the seven disjoint views.
+pub fn exl3_grouped_workspace(width: usize, rows: usize) -> Result<([usize; 7], usize)> {
+    let extents = exl3_grouped_scratch_extents(width, rows)?;
+    let mut offsets = [0; 7];
+    let mut cursor = 0usize;
+    for (slot, bytes) in offsets.iter_mut().zip(extents) {
+        cursor = cursor.checked_add(255).context("Ergo grouped alignment overflow")? / 256 * 256;
+        *slot = cursor;
+        cursor = cursor.checked_add(bytes).context("Ergo grouped workspace overflow")?;
+    }
+    Ok((offsets, cursor.checked_add(255).context("Ergo grouped workspace alignment overflow")? / 256 * 256))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3GroupedBatch {
+    pub rows: usize,
+    pub cta_limit: usize,
+    pub x: Buffer,
+    pub ids: Buffer,
+    pub addresses: Buffer,
+    pub scratch: [Buffer; 7],
+    pub out: Buffer,
+}
+
+pub struct Exl3Grouped<'a> {
+    program: Program<'a>,
+    width: usize,
+    max_rows: usize,
+}
+
+impl<'a> Exl3Grouped<'a> {
+    pub fn program_name(width: usize) -> String { format!("ergo_exl3_grouped_{width}") }
+
+    pub fn load(programs: &'a Programs<'a>, width: usize, rows: usize) -> Result<Self> {
+        let name = Self::program_name(width);
+        let program = programs.program(&name, EXL3_GROUPED_POINTERS)?;
+        let max_rows = program.spec().capacity_rows as usize;
+        Self::validate_manifest(program.spec(), width, max_rows)?;
+        ensure!((1..=max_rows).contains(&rows), "{name}: live capacity exceeds native export");
+        Ok(Self { program, width, max_rows })
+    }
+
+    pub fn validate_manifest(spec: &ProgramSpec, width: usize, max_rows: usize) -> Result<()> {
+        let name = Self::program_name(width);
+        let scratch = exl3_grouped_scratch_extents(width, max_rows)?;
+        check_program_abi(spec, &name, EXL3_GROUPED_POINTERS, b"ii")?;
+        ensure!(spec.capacity_rows as usize == max_rows, "{name}: capacity differs");
+        let g = &spec.geometry;
+        for (key, expected) in [("hidden", HIDDEN as u64), ("intermediate", INTERMEDIATE as u64),
+            ("width", width as u64), ("experts", EXPERTS as u64), ("topk", TOPK as u64),
+            ("bits", 4), ("unit", 128), ("max_rows", max_rows as u64),
+            ("multiplier", u64::from(EXL3_MUL1_MULTIPLIER))] {
+            ensure!(g[key].as_u64() == Some(expected), "{name}: geometry {key} differs");
+        }
+        for (key, expected) in [("codebook", "mul1"), ("activation", "relu2"),
+            ("arithmetic_route", "native_legacy_m16_device_grouped"), ("output_dtype", "bf16")] {
+            ensure!(g[key].as_str() == Some(expected), "{name}: geometry {key} differs");
+        }
+        ensure!(g["projections"] == serde_json::json!(["up","down"]) &&
+            g["address_table_order"] == serde_json::json!(["up_trellis","up_suh","up_svh","down_trellis","down_suh","down_svh"]),
+            "{name}: exact two-projection descriptor ABI differs");
+        ensure!(spec.scratch.len() == EXL3_GROUPED_SCRATCH.len(), "{name}: scratch keys differ");
+        for (key, bytes) in EXL3_GROUPED_SCRATCH.into_iter().zip(scratch) {
+            ensure!(spec.scratch.get(key) == Some(&(bytes as u64)), "{name}: scratch {key} differs");
+        }
+        Ok(())
+    }
+
+    fn validate_launch(&self, b: &Exl3GroupedBatch) -> Result<()> {
+        ensure!((1..=self.max_rows).contains(&b.rows) && (1..=i32::MAX as usize).contains(&b.cta_limit),
+            "Ergo grouped EXL3 rows/CTA extent invalid");
+        let extents = exl3_grouped_scratch_extents(self.width, b.rows)?;
+        let mut ops = vec![
+            OperandCheck::read(b.x, b.rows * HIDDEN * 2, 16),
+            OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
+            OperandCheck::read(b.addresses, EXL3_GROUPED_ADDRESS_BYTES, 16),
+            OperandCheck::write(b.out, b.rows * TOPK * HIDDEN * 2, 16),
+        ];
+        ops.extend(b.scratch.iter().zip(extents).map(|(&buffer, bytes)| OperandCheck::write(buffer, bytes, 16)));
+        validate_program_operands(&self.program, "Ergo grouped EXL3", &ops)
+    }
+
+    /// # Safety
+    /// `addresses` is a startup-sealed exact TP1/TP2 array of 256x6
+    /// pointers into the retained rank-local arenas, using the manifest's
+    /// order. Their contents, input, output and scratch remain live through
+    /// completion; no caller mutates them during a captured replay.
+    pub unsafe fn launch(&self, b: &Exl3GroupedBatch, stream: *mut c_void) -> Result<()> {
+        self.validate_launch(b)?;
+        let ptrs = [b.x.ptr, b.ids.ptr, b.addresses.ptr,
+            b.scratch[0].ptr, b.scratch[1].ptr, b.scratch[2].ptr, b.scratch[3].ptr,
+            b.scratch[4].ptr, b.scratch[5].ptr, b.scratch[6].ptr, b.out.ptr];
+        let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(b.cta_limit as i32)];
+        // SAFETY: operands checked and embedded weight owners sealed by caller.
+        unsafe { self.program.launch(&ptrs, &scalars, stream) }
+    }
+}
+
 /// Batch arguments for [`Exl3Rank::launch`].
 #[derive(Debug, Clone, Copy)]
 pub struct Exl3RankBatch {
@@ -1533,7 +1687,7 @@ impl<'a> Exl3Partial<'a> {
             OperandCheck::read(b.ids, b.rows * TOPK * 4, 4),
             OperandCheck::read(b.expert_map, EXPERTS * 4, 4),
             OperandCheck::read(b.row_map, b.region_rows * 4, 4),
-            OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16),
+            OperandCheck::write(b.out, b.region_rows * TOPK * self.format.row_bytes(), 16).allow_mapped_output(),
         ];
         validate_program_operands(&self.program, "ergo_exl3_partial", &ops)
     }
@@ -1666,6 +1820,48 @@ pub(crate) fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> R
             Norm::validate_manifest(spec, kind)
         }
         "ergo_residual_gate" => ResidualGate::validate_manifest(spec),
+        "expert_input_quant" => {
+            let name = "ergo_attention_expert_input_quant";
+            check_program_abi(spec, name,
+                &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"], b"ii")?;
+            ensure!(g["hidden"].as_u64() == Some(HIDDEN as u64)
+                && g["row_bytes"].as_u64() == Some((HIDDEN + HIDDEN / 32) as u64)
+                && g["expected_m"].as_u64() == Some(80)
+                && g["exact_row_cap"].as_u64() == Some(i32::MAX as u64)
+                && spec.capacity_rows == MAX_ROWS as u32 && spec.scratch.is_empty(),
+                "{name}: incompatible H8192 K32 wire geometry");
+            ensure_f64_approx(g["amax_floor"].as_f64(), 1e-4, "amax_floor", name)?;
+            let pointers = entry["pointers"].as_array().context("wire quantizer pointers")?;
+            ensure!(pointers.iter().map(|p| p["dtype"].as_str()).eq(
+                [Some("bfloat16"), Some("uint32"), Some("uint8"), Some("uint8")]),
+                "{name}: wire quantizer pointer types");
+            let scalars = entry["scalars"].as_array().context("wire quantizer scalars")?;
+            ensure!(scalars.iter().map(|p| p["name"].as_str()).eq([Some("m"), Some("grid_x")]),
+                "{name}: wire quantizer scalar roles");
+            Ok(())
+        }
+        "rope_tables" => {
+            let name = "ergo_attention_rope_s128_plain";
+            check_program_abi(spec, name, &["cos", "sin"], b"ifffff")?;
+            ensure!(g["rotary_span"].as_u64() == Some(HEAD_DIM as u64)
+                && g["llama3"].as_bool() == Some(false)
+                && spec.capacity_rows == MAX_ROWS as u32 && spec.scratch.is_empty(),
+                "{name}: incompatible plain RoPE table geometry");
+            let pointers = entry["pointers"].as_array().context("RoPE pointers")?;
+            ensure!(pointers.iter().all(|p| p["dtype"] == "bfloat16"),
+                "{name}: RoPE tables must be BF16");
+            let scalars = entry["scalars"].as_array().context("RoPE scalars")?;
+            ensure!(scalars.iter().map(|p| p["name"].as_str()).eq([
+                Some("positions"), Some("theta"), Some("factor"), Some("original_max"),
+                Some("low_factor"), Some("high_factor")]), "{name}: RoPE scalar roles");
+            Ok(())
+        }
+        "ergo_exl3_grouped" => {
+            let width = g["width"]
+                .as_u64()
+                .with_context(|| format!("{}: missing width", spec.name))? as usize;
+            Exl3Grouped::validate_manifest(spec, width, cap)
+        }
         "ergo_exl3_rank" => {
             let width = g["width"]
                 .as_u64()
@@ -1865,6 +2061,29 @@ mod tests {
     }
 
     #[test]
+    fn grouped_exl3_workspace_is_compact_and_aligned_for_live_rows() -> Result<()> {
+        for width in [2048,4096] {
+            for rows in [1,16,17,80,2752,4096] {
+                let extents=exl3_grouped_scratch_extents(width,rows)?;
+                let (offsets,bytes)=exl3_grouped_workspace(width,rows)?;
+                assert_eq!(extents[1],rows*TOPK*4);
+                assert_eq!(extents[3],rows*TOPK*HIDDEN*2);
+                assert_eq!(extents[6],rows*TOPK*width*2);
+                let mut end=0;
+                for (offset,extent) in offsets.into_iter().zip(extents) {
+                    assert_eq!(offset%256,0);
+                    assert!(offset>=end && offset-end<256);
+                    end=offset+extent;
+                }
+                assert!(bytes>=end && bytes-end<256);
+            }
+        }
+        assert!(exl3_grouped_scratch_extents(768,1).is_err());
+        assert!(exl3_grouped_scratch_extents(2048,4097).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn attention_manifests_and_exl3_rank_validate_all_contracts() {
         for heads in [32usize, 64] {
             for kv in [KvLayout::Bf16, KvLayout::Fp8, KvLayout::I8] {
@@ -2027,6 +2246,16 @@ mod tests {
         let mut flagged = a;
         flagged.flags = 1;
         assert!(validate_operands("flags", &[OperandCheck::read(flagged, 4096, 16)]).is_err());
+        // Mapping is a role-specific address-space contract, never a blanket
+        // exemption to the normal device flags or alias checks.
+        let mapped = Buffer { flags: crate::CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST, ..a };
+        assert!(validate_operands("mapped read", &[OperandCheck::read(mapped,4096,16).allow_mapped_host()]).is_ok());
+        assert!(validate_operands("mapped output", &[OperandCheck::write(mapped,4096,16).allow_mapped_output()]).is_ok());
+        assert!(validate_operands("wrong mapped role", &[OperandCheck::write(mapped,4096,16).allow_mapped_host()]).is_err());
+        assert!(validate_operands("wrong mapped role", &[OperandCheck::read(mapped,4096,16).allow_mapped_output()]).is_err());
+        assert!(validate_operands("mapped alias", &[OperandCheck::read(mapped,4096,16).allow_mapped_host(),
+            OperandCheck::write(a,4096,16)]).is_err());
+
 
         // Null rejected
         assert!(validate_operands("null", &[OperandCheck::read(buf(0, 4096), 4096, 16)]).is_err());
@@ -2217,6 +2446,10 @@ mod tests {
         assert!(validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_1row, disjoint_out, false)).is_err());
         validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_1row, disjoint_out, true)).unwrap();
         validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_4rows, disjoint_out, false)).unwrap();
+        // Native kernel uses row * pitch even for rank-local prefill. A shared
+        // table's positive checked physical extent must launch pitch zero.
+        assert_eq!(make_full(kv_pool, page_table_1row, disjoint_out, true).native_table_stride(), 0);
+        assert_eq!(make_full(kv_pool, page_table_4rows, disjoint_out, false).native_table_stride(), stride as i32);
         // Multi-row page_table rejects writer alias into row > 0 during batched decode.
         let page_table_row2_alias = buf(page_table_4rows.ptr as usize + 2 * stride * 4, rows * heads * HEAD_DIM * 2);
         assert!(validate_attention_full_launch(heads, record_bytes, &make_full(kv_pool, page_table_4rows, page_table_row2_alias, false)).is_err());

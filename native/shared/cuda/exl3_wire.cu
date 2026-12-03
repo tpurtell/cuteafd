@@ -55,3 +55,53 @@ extern "C" int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
       static_cast<cudaStream_t>(stream)>>>(input, reinterpret_cast<__nv_bfloat16*>(output), elements));
   return cudaGetLastError();
 }
+
+namespace {
+// Exact packed tile permutation, not a dequantization or a padded matrix.
+// Each CUDA thread copies one 16-byte vector within a 128-byte K4 tile.
+__global__ void ergo_pack_units(const uint4* source, uint4* packed,
+                               unsigned width, bool down, unsigned vectors) {
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+       i < vectors; i += gridDim.x * blockDim.x) {
+    constexpr unsigned tile_vectors = 8; // 16*16*4 bits
+    constexpr unsigned hidden_tiles = 8192 / 16;
+    const unsigned tile = i / tile_vectors;
+    const unsigned unit = tile / (hidden_tiles * 8);
+    const unsigned in_unit = tile % (hidden_tiles * 8);
+    unsigned src_tile;
+    if (down) {
+      // [K128,N128,K16-in-unit,N16-in-unit] from [K16,N16].
+      const unsigned slab = in_unit / 64;
+      const unsigned k = (in_unit / 8) % 8;
+      const unsigned n = in_unit % 8;
+      src_tile = (unit * 8 + k) * hidden_tiles + slab * 8 + n;
+    } else {
+      // [N128,K16,N16-in-unit] from [K16,N16].
+      const unsigned k = in_unit / 8;
+      const unsigned n = in_unit % 8;
+      src_tile = k * (width / 16) + unit * 8 + n;
+    }
+    packed[i] = source[src_tile * tile_vectors + i % tile_vectors];
+  }
+}
+} // namespace
+
+extern "C" int32_t cuteafd_ergo_exl3_pack_units(
+    const uint8_t* input, uint64_t input_bytes, uint8_t* output,
+    uint64_t output_bytes, uint32_t width, uint32_t down, void* stream) {
+  if (!input || !output || down > 1 ||
+      !(width == 512 || width == 640 || width == 768 || width == 1024 ||
+        width == 2048 || width == 4096)) return cudaErrorInvalidValue;
+  const uint64_t bytes = uint64_t(8192) * width / 2;
+  const auto in = reinterpret_cast<uintptr_t>(input);
+  const auto out = reinterpret_cast<uintptr_t>(output);
+  if (input_bytes < bytes || output_bytes < bytes || in % 16 || out % 16 ||
+      in > UINTPTR_MAX - bytes || out > UINTPTR_MAX - bytes ||
+      (in < out + bytes && out < in + bytes)) return cudaErrorInvalidValue;
+  const unsigned vectors = static_cast<unsigned>(bytes / sizeof(uint4));
+  const unsigned blocks = (vectors + 255) / 256;
+  ergo_pack_units<<<blocks < 1024 ? blocks : 1024, 256, 0,
+      static_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const uint4*>(input),
+      reinterpret_cast<uint4*>(output), width, down != 0, vectors);
+  return cudaGetLastError();
+}

@@ -342,6 +342,9 @@ def jobs(scope):
         for group in ("pointwise", "projections", "attention"):
             result.append((f"muse-{group}{suffix}", "export_b12x_muse_aot.py",
                            ["--heads", str(heads), "--group", group]))
+    result.append(("ergo-attention", "export_b12x_dsv4_aot.py", ["--geometry", "ergo_attention"]))
+    result.append(("ergo-exl3-rank", "export_b12x_dsv4_aot.py", ["--geometry", "ergo_exl3"]))
+    result.append(("ergo-experts", "export_b12x_dsv4_aot.py", ["--geometry", "ergo_mxfp4,ergo_tp"]))
     result.append(("muse-tp-combine", "export_b12x_muse_aot.py", ["--group", "tp-combine"]))
     result.append(("expert-partial", "export_b12x_expert_partial_aot.py", []))
     result.append(("expert-reply", "export_b12x_dsv4_aot.py", ["--geometry", "expert_reply"]))

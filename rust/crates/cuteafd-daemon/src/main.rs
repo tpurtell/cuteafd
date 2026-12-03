@@ -94,6 +94,7 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
         Commands::ServeHy4f(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::Hy4Golden(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeHy4(args) => Some((&args.snapshot, &mut args.attention)),
+        Commands::ServeErgo(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeErnie55f(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeInkling2(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeInkling2Mini(args) => Some((&args.snapshot, &mut args.attention)),
@@ -140,6 +141,7 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::MinimaxGolden(args) => ("minimax_m3", &mut args.attention.attention_precision),
         Commands::ServeMuse(args) => ("muse_spark", &mut args.attention.attention_precision),
         Commands::MuseGolden(args) => ("muse_spark", &mut args.engine.attention.attention_precision),
+        Commands::ServeErgo(args) => ("ergo", &mut args.attention.attention_precision),
         Commands::ServeErnie55f(args) => ("ernie55_flash", &mut args.attention.attention_precision),
         Commands::ServeInkling2(args) => ("inkling2", &mut args.attention.attention_precision),
         Commands::Inkling2Golden(args) => ("inkling2", &mut args.attention.attention_precision),
@@ -559,7 +561,7 @@ async fn run() -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
             | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
@@ -587,7 +589,7 @@ async fn run() -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -622,6 +624,7 @@ async fn run() -> Result<()> {
         Commands::Lfm3Golden(args) => families::lfm3::golden::run(args),
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
+        Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
         Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,
         Commands::ServeInkling2Mini(args) => families::inkling2_mini::serve::run(args).await,

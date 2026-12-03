@@ -37,6 +37,19 @@ pub(crate) fn attention_records_named(snapshot: &std::path::Path,
     role: cuteafd_loader::formats::native_attention::Fp8Role,
     rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
     scales: Option<CuteafdDeviceBuffer>, weight: &str) -> Result<Vec<AttentionRecord>> {
+    attention_records_rows(snapshot, selected, mode, layout, role, rule, values, scales, weight, None)
+}
+
+/// A fused projection can place disjoint complete output bands into rank-local
+/// [Q,K,V] order. Each call binds one band to its exact values/scale view.
+pub(crate) fn attention_records_rows(snapshot: &std::path::Path,
+    selected: &cuteafd_loader::plan::checkpoint::SelectedProjection,
+    mode: cuteafd_loader::plan::checkpoint::CoreView,
+    layout: &cuteafd_loader::formats::native_attention::NativeLayout,
+    role: cuteafd_loader::formats::native_attention::Fp8Role,
+    rule: crate::shared::fp8_linear::Fp8Scales, values: CuteafdDeviceBuffer,
+    scales: Option<CuteafdDeviceBuffer>, weight: &str,
+    output_rows: Option<std::ops::Range<usize>>) -> Result<Vec<AttentionRecord>> {
     use cuteafd_loader::{formats::trellis_core::CoreSplit,
         plan::checkpoint::{CoreView, ProjectionStorage}};
     use crate::shared::experts::rtx::dense::{Operand, Step, windows, windows_with_tail};
@@ -54,7 +67,11 @@ pub(crate) fn attention_records_named(snapshot: &std::path::Path,
         "native attention recipe differs from selected mode");
     let [n, k] = layout.shape;
     let padded = mode == CoreView::Fp8Compact && role.pad_to.is_some();
-    let real_rows = if padded && layout.split == CoreSplit::Output {
+    let real_rows = if let Some(rows) = output_rows {
+        ensure!(!padded && layout.split == CoreSplit::Output && rows.len() == n,
+            "explicit output band differs from its destination");
+        rows
+    } else if padded && layout.split == CoreSplit::Output {
         ensure!(layout.ranks == 2, "padded output partition needs two ranks");
         let stored = role.stored_shape([shape[0], shape[1]])?;
         let span = cuteafd_loader::shared::vocabulary::shard(stored[0], 128, layout.rank)?;

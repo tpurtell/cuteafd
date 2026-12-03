@@ -444,6 +444,7 @@ impl NativeRequest {
 pub struct RankProjections {
     pub programs: BTreeMap<(ProjectionKey, ProjectionOutput), usize>,
     pub scratch: Option<crate::formats::trellis_core::ProjectionScratchLayout>,
+    pub trellis_programs: Vec<String>,
     pub native: Vec<NativeRequest>,
     pub native_rows: usize,
     pub native_head: Option<NativeLayout>,
@@ -452,10 +453,8 @@ pub struct RankProjections {
 
 impl RankProjections {
     pub fn include_native_programs(&self, programs: &mut crate::placement::inventory::ProgramSet) {
-        if self.native_programs.programs.is_empty() {
-            return;
-        }
         programs.names.extend(self.native_programs.programs.iter().cloned());
+        programs.names.extend(self.trellis_programs.iter().cloned());
         programs.names.sort();
         programs.names.dedup();
     }
@@ -511,6 +510,7 @@ pub fn projections_with_manifest(
         RankProjections {
             programs: BTreeMap::new(),
             scratch: None,
+            trellis_programs: Vec::new(),
             native: Vec::new(),
             native_rows: rows,
             native_head: None,
@@ -540,14 +540,20 @@ pub fn projections_with_manifest(
         }
     }
     let global = GlobalLayout::new(cfg, core)?;
+    // Plain official BF16 heads use the global.head arena slot. Their execution
+    // still requires the same ordered BF16->F32 projection on the last rank.
+    let plain_head = (global.head_bf16 != 0).then(|| NativeLayout {
+        stem: super::core::HEAD.to_owned(), shape: [cfg.vocab_size, cfg.hidden], fp8: false,
+        rank: 0, ranks: 1, split: CoreSplit::Whole,
+    });
     if let Some(head) = global.head {
         out[ranks - 1]
             .programs
             .insert((projection_key(&head), ProjectionOutput::F32), rows.min(64));
     }
     out[ranks - 1].native_head = global.head_native;
-    for rank in &mut out {
-        let requests = rank
+    for (index, rank) in out.iter_mut().enumerate() {
+        let mut requests = rank
             .native
             .iter()
             .map(|request| NativeProgram {
@@ -558,15 +564,26 @@ pub fn projections_with_manifest(
                 },
             })
             .collect::<Vec<_>>();
-        rank.native_programs = NativePrograms::resolve(&requests, rows, manifest)?;
-        if let Some(head) = &rank.native_head {
-            let selected = NativePrograms::resolve(
+        // The replicated router stays BF16 in every core view.
+        let router = NativeLayout {
+            stem: "feed_forward.gate_kernel".into(), shape: [cfg.experts, cfg.hidden], fp8: false,
+            rank: 0, ranks: 1, split: CoreSplit::Whole,
+        };
+        requests.push(NativeProgram { layout: &router, output: cuteafd_ffi::draft_projection::ProjectionOutput::F32 });
+        let schedule = cuteafd_ffi::draft_projection::ProjectionSchedule::Static;
+        rank.native_programs = NativePrograms::resolve_scheduled(&requests, rows, manifest, schedule)?;
+        let head = rank.native_head.as_ref().or_else(|| {
+            if index + 1 == ranks { plain_head.as_ref() } else { None }
+        });
+        if let Some(head) = head {
+            let selected = NativePrograms::resolve_scheduled(
                 &[NativeProgram {
                     layout: head,
                     output: cuteafd_ffi::draft_projection::ProjectionOutput::F32,
                 }],
                 64,
                 manifest,
+                schedule,
             )?;
             rank.native_programs.programs.extend(selected.programs);
             rank.native_programs.programs.sort();
@@ -575,21 +592,29 @@ pub fn projections_with_manifest(
                 rank.native_programs.fp8_scratch_bytes.max(selected.fp8_scratch_bytes);
         }
         let mut merged: Option<crate::formats::trellis_core::ProjectionScratchLayout> = None;
-        for (&((k, n, side, _, bits), _), &program_rows) in &rank.programs {
-            let fused =
-                crate::formats::trellis_core::ProjectionScratchLayout::has_fused_k8_route(
-                    k, n, side, bits,
-                );
+        for (&((k, n, side, book, bits), output), &program_rows) in &rank.programs {
+            use cuteafd_ffi::dense_trellis::{DenseTrellisGeometry, TrellisDType};
+            if let Some(manifest) = manifest {
+                let geometry = DenseTrellisGeometry {
+                    input: k, output: n, side, bits, rows: program_rows,
+                    input_dtype: TrellisDType::Bf16,
+                    output_dtype: match output {
+                        ProjectionOutput::Bf16 => TrellisDType::Bf16,
+                        ProjectionOutput::F32 => TrellisDType::F32,
+                    },
+                };
+                rank.trellis_programs.extend(manifest.static_trellis(geometry, book)?);
+            }
             let mut layout =
-                crate::formats::trellis_core::ProjectionScratchLayout::new_with_fused(
-                    k, n, program_rows, fused,
-                )?;
+                crate::formats::trellis_core::ProjectionScratchLayout::new_static(k, n, program_rows)?;
             layout.rows = rows;
             match &mut merged {
                 Some(m) => m.merge(&layout)?,
                 None => merged = Some(layout),
             }
         }
+        rank.trellis_programs.sort();
+        rank.trellis_programs.dedup();
         rank.scratch = merged;
     }
     Ok(out)
@@ -599,6 +624,93 @@ pub fn projections_with_manifest(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    #[ignore = "requires the official MXFP4 snapshot and SM120 core AOT manifest"]
+    fn official_core_binds_exact_static_rank_owners() -> Result<()> {
+        use crate::placement::inventory::ProgramsManifest;
+        use crate::plan::Checkpoint;
+        let snapshot = std::path::PathBuf::from(std::env::var("ERGO_MXFP4_SNAPSHOT")?);
+        let cfg = ErgoConfig::read(&snapshot)?;
+        let inventory = CoreInventory::from_checkpoint(&cfg, &Checkpoint::open(&snapshot)?)?;
+        let mut json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("ERGO_CORE_MANIFEST")?)?)?;
+        let manifest = ProgramsManifest::from_manifest(&json)?;
+        for ranks in [1, 2] {
+            let owners = projections_with_manifest(&cfg, &inventory, ranks, 2752, Some(&manifest))?;
+            let head = "draft_bf16_k8192_n262144_f32_static";
+            for (rank, owner) in owners.iter().enumerate() {
+                assert_eq!(owner.native_programs.resolution,
+                    crate::placement::planner::native_attention::NativeResolution::Exact);
+                assert!(owner.native_programs.programs.iter().all(|s| s.ends_with("_static")));
+                assert!(owner.native_programs.programs.iter().any(|s| s == "draft_bf16_k8192_n256_f32_static"));
+                assert_eq!(owner.native_programs.programs.iter().any(|s| s == head), rank + 1 == ranks);
+            }
+        }
+        let router = json["programs"].as_array_mut().context("programs")?.iter_mut()
+            .find(|entry| entry["name"] == "draft_bf16_k8192_n256_f32_static").context("router")?;
+        router["geometry"].as_object_mut().context("geometry")?.remove("tiles_by_rows");
+        assert!(projections_with_manifest(&cfg, &inventory, 2, 2752,
+            Some(&ProgramsManifest::from_manifest(&json)?)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the official MXFP4 snapshot and actual SM120 static trellis AOT exports"]
+    fn official_geometry_resolves_both_static_compact_widths() -> Result<()> {
+        use crate::placement::inventory::ProgramsManifest;
+        use crate::plan::Checkpoint;
+        use cuteafd_ffi::dense_trellis::{DenseTrellisGeometry, TrellisDType, validate_static_package_geometry_bits};
+        let snapshot = std::path::PathBuf::from(std::env::var("ERGO_MXFP4_SNAPSHOT")?);
+        let cfg = ErgoConfig::read(&snapshot)?;
+        let checkpoint = Checkpoint::open(&snapshot)?;
+        let _official = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+        let json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("ERGO_STATIC_TRELLIS_MANIFEST")?)?)?;
+        let manifest = ProgramsManifest::from_manifest(&json)?;
+        let mut selected = BTreeSet::new();
+        for (name, shape) in super::super::core::expected(&cfg) {
+            let stem = name.strip_suffix(".weight").unwrap_or(&name);
+            let split = super::super::core::split(&cfg, stem).context("official matrix split")?;
+            for ranks in [1, 2] {
+                let (k, n, side) = match (split, ranks) {
+                    (CoreSplit::Output, 2) => (shape[1], shape[0] / 2, 1),
+                    (CoreSplit::Input, 2) => (shape[1] / 2, shape[0], 2),
+                    _ => (shape[1], shape[0], 1),
+                };
+                let head = stem == super::super::core::HEAD;
+                let output_dtype = if side == 2 || head { TrellisDType::F32 } else { TrellisDType::Bf16 };
+                for bits in [6, 8] {
+                    for rows in [1, 17, 64, if head { 64 } else { 4096 }] {
+                        let geometry = DenseTrellisGeometry { input:k, output:n, side, bits, rows,
+                            input_dtype:TrellisDType::Bf16, output_dtype };
+                        let names = manifest.static_trellis(geometry, "mul1")?;
+                        assert_eq!(names, validate_static_package_geometry_bits(&json,
+                            k, n, side, bits, "mul1", rows, output_dtype)?);
+                        selected.insert(names[1].clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(selected.len(), 20);
+        for field in ["schedule", "decode_route_thresholds", "exact_row_cap"] {
+            let mut bad = json.clone();
+            let name = selected.iter().next().unwrap();
+            let spec = bad["programs"].as_array_mut().context("programs")?.iter_mut()
+                .find(|p| p["name"].as_str() == Some(name)).context("static program")?;
+            let g = spec["geometry"].clone();
+            spec["geometry"].as_object_mut().context("geometry")?.remove(field);
+            let malformed = ProgramsManifest::from_manifest(&bad)?;
+            let input = g["input_features"].as_u64().unwrap() as usize;
+            let output = g["output_features"].as_u64().unwrap() as usize;
+            let side = g["sharded_side"].as_u64().unwrap() as usize;
+            let bits = g["bits"].as_u64().unwrap() as usize;
+            let output_dtype = if side == 2 || output == cfg.vocab_size { TrellisDType::F32 } else { TrellisDType::Bf16 };
+            assert!(malformed.static_trellis(DenseTrellisGeometry { input, output, side, bits, rows: 1,
+                input_dtype:TrellisDType::Bf16, output_dtype }, "mul1").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn input_major_shared_weights_shard_and_transpose_exact_on_nonsquare_shapes() -> Result<()> {

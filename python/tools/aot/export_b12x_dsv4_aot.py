@@ -37,6 +37,7 @@ from pathlib import Path
 os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
 os.environ["B12X_COMPILE_MEMORY_CACHE"] = "0"
 import _pinned_sparkinfer
+from export_b12x_ergo_aot import FAMILIES as ERGO_AOT_FAMILIES
 import contextlib
 # Present only when the export cache's recorder runs this process (sitecustomize).
 _export_cache = _sys.modules.get("_export_cache")
@@ -163,7 +164,7 @@ def native_attention_bf16_f32_shapes():
     return (native_attention_f32_shapes() - {(6144, 4096), (6144, 12288), (6144, 3072)}) | {(8192, 2048)}
 
 
-def compile_native_attention_projection(n, k, max_rows, output="bf16"):
+def compile_native_attention_projection(n, k, max_rows, output="bf16", static=False):
     # CuTe resolves deferred JIT annotations in module globals, not this factory's locals.
     global cute, cuda, Int32, Int64
     import torch
@@ -180,7 +181,10 @@ def compile_native_attention_projection(n, k, max_rows, output="bf16"):
 
     class Projection:
         def __init__(self):
-            self.projection = Fp8Projection(n, k, decode_rows=64, out_dtype=cute_dtype)
+            # Ergo selects the same native W8A16 projection at every live
+            # row count. No activation quantization or batch-width crossover.
+            self.projection = (Fp8Projection(n, k, prefill_rows=max_rows, prefill_mask=0, out_dtype=cute_dtype)
+                               if static else Fp8Projection(n, k, decode_rows=64, out_dtype=cute_dtype))
 
         @cute.jit
         def __call__(self, x: cute.Pointer, weight: cute.Pointer, scales: cute.Pointer,
@@ -195,10 +199,12 @@ def compile_native_attention_projection(n, k, max_rows, output="bf16"):
         Operand("out", dtype, f"[rows,{n}]", "out"),
         Operand("scratch", torch.uint8, "[projection_scratch]", "scratch")),
         scalars=(Scalar("rows"),), key=(n, k, max_rows, output, launch.projection.key()),
-        scratch={"scratch": lambda rows: max(256, launch.projection.prefill_scratch_bytes(rows))},
+        scratch={"scratch": lambda rows: 256 if static else max(256, launch.projection.prefill_scratch_bytes(rows))},
         geometry=dict(input_features=k, output_features=n, output_dtype=str(dtype),
-            max_rows=max_rows, scale_block=128, storage="row_major_e4m3", decode_rows=64,
-            reduction="canonical_fp8_gemv64_w8a16"))
+            max_rows=max_rows, scale_block=128, storage="row_major_e4m3",
+            **({"exact_row_cap": max_rows, "decode_route_thresholds": [],
+                "reduction": "canonical_fp8_static_w8a16"} if static else
+               {"decode_rows": 64, "reduction": "canonical_fp8_gemv64_w8a16"})))
 
 
 def mc_fp8_core_shapes():
@@ -390,7 +396,7 @@ def inkling2_projection_shapes(parts=1):
         (6144 // parts, 4608), (4608, 384), (64, 1024)}
 
 
-def compile_draft_bf16_projection(k, n, output="bf16"):
+def compile_draft_bf16_projection(k, n, output="bf16", *, static=False):
 
     import torch
     from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection, decode_tma_tiles
@@ -399,7 +405,7 @@ def compile_draft_bf16_projection(k, n, output="bf16"):
     if output not in ("bf16", "f32"):
         raise ValueError("projection output is bf16 or f32")
     dtype = torch.bfloat16 if output == "bf16" else torch.float32
-    tiles = decode_tma_tiles(n, k) or ((16, 1, 4, 16, 64, 6),)
+    tiles = () if static else (decode_tma_tiles(n, k) or ((16, 1, 4, 16, 64, 6),))
     launch = TmaBf16Projection(n, k, out_dtype=cutlass.BFloat16 if output == "bf16" else cutlass.Float32,
                                tiles_by_rows=tiles)
     return compile_program(launch, name="draft_bf16_projection", operands=(
@@ -2520,9 +2526,9 @@ def context_split_kv_variants(g, decode_rows: int, max_context: int, kv_caches):
 
 def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
-    if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f"}:
-        raise ValueError("--dense-trellis-families takes kimik3, glm, glmf, step5, muse, ml4, inkling2, hy4f, hy4 and/or ernie55f")
-    k6 = tuple(name for name in ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f") if name in requested)
+    if not requested or requested - {"kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo"}:
+        raise ValueError("--dense-trellis-families takes kimik3, glm, glmf, step5, muse, ml4, inkling2, hy4f, hy4, ernie55f and/or ergo")
+    k6 = tuple(name for name in ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo") if name in requested)
     native = tuple(name for name in k6 if name in ("glm", "glmf")) \
         if families is not None else tuple(filter(None, (exlr8_family or "").split(",")))
     return k6, native
@@ -2531,7 +2537,7 @@ def dense_family_scopes(families, exlr8_family):
 VALID_GEOMETRIES = frozenset((
     "flash", "flash2", "pro", "pro2", "glm", "glm2", "mimo", "mimo2", "mimop",
     "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen35", "qwen38",
-    "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply",
+    "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f", "lfm3",
@@ -2713,6 +2719,14 @@ def build_worklist(args, props):
             work.append((name, "reduce", "expert_reply", {"max_rows": args.prefill_rows},
                          compile_expert_reply_reduce_aot))
             continue
+        if name in ERGO_AOT_FAMILIES:
+            from export_b12x_ergo_aot import programs as ergo_programs
+            manifest["families"][name] = ({"hidden": 8192, "head_dim": 128, "kv_heads": 8, "query_heads": 64}
+                                          if name == "ergo_attention" else
+                                          {"hidden": 8192, "experts": 256, "top_k": 8, "intermediate": 4096})
+            work += [(name, *item) for item in ergo_programs(
+                name, props.major * 10 + props.minor, args.prefill_rows)]
+            continue
         if name == "expert_partial":
             from export_b12x_expert_partial_aot import programs as partial_programs
             manifest["families"][name] = {"width": args.expert_partial_width,
@@ -2741,11 +2755,12 @@ def build_worklist(args, props):
                                                                          args.prefill_rows, extent, kv_caches[name])]
             continue
         if name == "dense_trellis_k6":
-            from export_b12x_dense_trellis_k6_aot import programs as dense_programs, row_policies
+            from export_b12x_dense_trellis_k6_aot import programs as dense_programs, row_policies, static_row_policies
             manifest["families"][name] = {
                 "abi_version": 1,
                 "architectures": dense_families,
                 "row_policies": row_policies(dense_families),
+                **({"static_row_policies": static_row_policies(dense_families)} if "ergo" in dense_families else {}),
                 "measured_not_exported": ["tiled_mcg"],
             }
             work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16")]
@@ -3121,6 +3136,11 @@ def build_worklist(args, props):
         work.extend(mla_programs(rows, extent))
         if props.minor == 0:  # coordinator projections are SM120
             append_ernie55_native_projections(work)
+    if "ergo_attention" in geometries and props.minor == 0:
+        from export_b12x_ergo_aot import append_core_projections
+        append_core_projections(work, compile_draft_bf16_projection, args.prefill_rows)
+        from export_b12x_ergo_aot import append_fp8_core_projections
+        append_fp8_core_projections(work, compile_native_attention_projection)
     return manifest, work
 
 
@@ -3273,7 +3293,7 @@ def parse_args(argv=None):
                              "native_attention (block-128 FP8 projection stages), "
                              "ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f "
+                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
@@ -3327,7 +3347,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention and/or ernie55f")
+                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention and/or ernie55f")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     from b12x._lib.aot_target import describe_target
@@ -3340,7 +3360,7 @@ def main() -> None:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f") for g in geometries)):
+    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f", "ergo_mxfp4", "ergo_exl3", "ergo_attention") for g in geometries)):
         raise SystemExit("coordinator programs export on SM120 (K1 and standalone ERNIE primitives also on SM121)")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)

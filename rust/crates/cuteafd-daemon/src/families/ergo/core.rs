@@ -1,0 +1,921 @@
+//! Rank-local projection and mathematical chain. The shared scheduler owns
+//! transport, rank-ordered reductions, cache slots and row workspaces; this
+//! object never resolves a new program or allocates a new buffer in a round.
+use super::weights::{Layer, Projection as Weight, RankWeights};
+use crate::shared::{
+    dense_trellis::{self, CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
+    memory::{
+        Tag,
+        device::{Allocation, Device},
+    },
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_core::GqaRowServingLayout as KvLayout;
+use cuteafd_ffi::{
+    CuteafdDeviceBuffer as Buffer, F32Add, F32Bf16Narrow,
+    dense_trellis::{TrellisDType, TrellisRoute},
+    draft_projection::{ProjectionOutput as NativeOutput, ProjectionSchedule},
+    ergo::{
+        NormBatch, QkvPostBatch,
+        core_ops::{AttentionOps, BranchBatch, CoreOps, RouteBatch, SharedBatch},
+    },
+    native_attention::Fp8Projections,
+    programs::Programs,
+};
+use cuteafd_loader::{
+    families::ergo::{
+        ErgoConfig,
+        weight_layout::{GlobalLayout, ProjectionKey, ProjectionOutput, RankProjections},
+    },
+    formats::dense_trellis::TrellisSide,
+    placement::planner::native_attention::NativeResolution,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionId {
+    Qkv,
+    AttentionOut,
+    DenseUp,
+    DenseDown,
+    SharedUp,
+    SharedDown,
+    Head,
+}
+
+impl ProjectionId {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Qkv => "attn.wqkv",
+            Self::AttentionOut => "attn.wo",
+            Self::DenseUp => "ffn.up",
+            Self::DenseDown => "ffn.down",
+            Self::SharedUp => "moe.shared_up",
+            Self::SharedDown => "moe.shared_down",
+            Self::Head => "global.head",
+        }
+    }
+
+    fn shape(self, cfg: &ErgoConfig, ranks: usize) -> (usize, usize) {
+        let h = cfg.hidden;
+        match self {
+            Self::Qkv => (h, (cfg.heads + 2 * cfg.kv_heads) * cfg.head_dim / ranks),
+            Self::AttentionOut => (cfg.heads * cfg.head_dim / ranks, h),
+            Self::DenseUp => (h, cfg.dense_intermediate / ranks),
+            Self::DenseDown => (cfg.dense_intermediate / ranks, h),
+            Self::SharedUp => (h, cfg.shared_intermediate / ranks),
+            Self::SharedDown => (cfg.shared_intermediate / ranks, h),
+            Self::Head => (h, cfg.vocab_size),
+        }
+    }
+
+    pub(crate) fn partial(self, ranks: usize) -> bool {
+        ranks == 2
+            && matches!(
+                self,
+                Self::AttentionOut | Self::DenseDown | Self::SharedDown
+            )
+    }
+
+    fn dtype(self, ranks: usize) -> ProjectionOutput {
+        if self.partial(ranks) || self == Self::Head {
+            ProjectionOutput::F32
+        } else {
+            ProjectionOutput::Bf16
+        }
+    }
+
+    fn weight<'w, 'a>(self, w: &'w RankWeights<'a>, layer: usize) -> Result<&'w Weight<'a>> {
+        if self == Self::Head {
+            return w
+                .head
+                .as_ref()
+                .context("Ergo vocabulary head is not owned by this rank");
+        }
+        w.layers
+            .get(layer)
+            .context("Ergo layer index")?
+            .matrices
+            .get(self.key())
+            .with_context(|| format!("Ergo layer {layer} has no {}", self.key()))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Branch {
+    Attention,
+    Ffn,
+}
+impl Branch {
+    fn pre(self) -> &'static str {
+        match self {
+            Self::Attention => "norm.attention",
+            Self::Ffn => "norm.ffn",
+        }
+    }
+    fn post(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Attention => (
+                "norm.post_attention",
+                "gate.attention.b",
+                "gate.attention.r",
+            ),
+            Self::Ffn => ("norm.post_ffn", "gate.ffn.b", "gate.ffn.r"),
+        }
+    }
+}
+
+fn layer<'w, 'a>(w: &'w RankWeights<'a>, index: usize) -> Result<&'w Layer<'a>> {
+    w.layers.get(index).context("Ergo layer index")
+}
+fn operand(w: &Layer<'_>, name: &str) -> Result<Buffer> {
+    Ok(w.operands
+        .get(name)
+        .with_context(|| format!("Ergo owner {name} absent"))?
+        .buffer)
+}
+
+fn key(w: &CoreWeights<'_>) -> ProjectionKey {
+    (
+        w.shape[1],
+        w.shape[0],
+        if w.side == TrellisSide::Input { 2 } else { 1 },
+        dense_trellis::codebook(w),
+        w.bits,
+    )
+}
+fn trellis_dtype(output: ProjectionOutput) -> TrellisDType {
+    match output {
+        ProjectionOutput::Bf16 => TrellisDType::Bf16,
+        ProjectionOutput::F32 => TrellisDType::F32,
+    }
+}
+fn native_dtype(output: ProjectionOutput) -> NativeOutput {
+    match output {
+        ProjectionOutput::Bf16 => NativeOutput::Bf16,
+        ProjectionOutput::F32 => NativeOutput::F32,
+    }
+}
+
+/// A rank-local owner. The two projection arenas are the exact E1 charges.
+/// Native BF16 and compact programs bind only the shapes in this rank's plan.
+pub(crate) struct RankCore<'a> {
+    device: Device<'a>,
+    stream: *mut c_void,
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+    cfg: ErgoConfig,
+    pub attention: AttentionOps<'a>,
+    math: CoreOps<'a>,
+    add: F32Add<'a>,
+    narrow: F32Bf16Narrow<'a>,
+    trellis: BTreeMap<(ProjectionKey, ProjectionOutput), Projection<'a>>,
+    projection_scratch: Option<ProjectionScratch<'a>>,
+    fp8: Fp8Projections<'a>,
+    fp8_f32: Fp8Projections<'a>,
+    fp8_head: Option<Fp8Projections<'a>>,
+    fp8_scratch: Option<Allocation<'a>>,
+}
+
+impl<'a> RankCore<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn bind(
+        programs: &'a Programs<'a>,
+        device: Device<'a>,
+        cfg: &ErgoConfig,
+        global: &GlobalLayout,
+        rank: usize,
+        ranks: usize,
+        admitted: &RankProjections,
+        full: KvLayout,
+        sliding: KvLayout,
+    ) -> Result<(Self, Option<ProjectionLayout>, usize)> {
+        ensure!(
+            matches!(ranks, 1 | 2)
+                && rank < ranks
+                && cfg.heads % ranks == 0
+                && (1..=4096).contains(&admitted.native_rows)
+                && admitted.native_programs.resolution == NativeResolution::Exact,
+            "Ergo rank needs exact resolved projection admission"
+        );
+        let rows = admitted.native_rows;
+        let shapes = |fp8, output| {
+            admitted
+                .native
+                .iter()
+                .filter(|r| r.layout.fp8 == fp8 && r.output == output)
+                .map(|r| (r.layout.shape[1], r.layout.shape[0]))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let mut bf16_f32 = shapes(false, ProjectionOutput::F32);
+        bf16_f32.push((cfg.hidden, cfg.experts)); // replicated router owner, never compressed
+        let head_owner = rank + 1 == ranks;
+        ensure!(
+            admitted.native_head.as_ref()
+                == if head_owner {
+                    global.head_native.as_ref()
+                } else {
+                    None
+                },
+            "Ergo admitted native head differs from owning rank"
+        );
+        let head_bf16 = head_owner
+            && (global.head_bf16 > 0 || global.head_native.as_ref().is_some_and(|h| !h.fp8));
+        let math = CoreOps::load_selected(
+            programs,
+            ranks,
+            rank,
+            rows,
+            &shapes(false, ProjectionOutput::Bf16),
+            &bf16_f32,
+            head_bf16,
+        )?;
+
+        let mut required = 0;
+        let mut bind_fp8 =
+            |geometry: &[(usize, usize)], output, capacity| -> Result<Fp8Projections<'a>> {
+                let p = Fp8Projections::load_scheduled(
+                    programs,
+                    geometry,
+                    capacity,
+                    output,
+                    ProjectionSchedule::Static,
+                )?;
+                for &(k, n) in geometry {
+                    required = required.max(p.scratch_bytes(k, n)?);
+                }
+                Ok(p)
+            };
+        let fp8 = bind_fp8(
+            &shapes(true, ProjectionOutput::Bf16),
+            NativeOutput::Bf16,
+            rows,
+        )?;
+        let fp8_f32 = bind_fp8(
+            &shapes(true, ProjectionOutput::F32),
+            NativeOutput::F32,
+            rows,
+        )?;
+        let fp8_head = admitted
+            .native_head
+            .as_ref()
+            .filter(|h| h.fp8)
+            .map(|h| bind_fp8(&[(h.shape[1], h.shape[0])], NativeOutput::F32, 64))
+            .transpose()?;
+        ensure!(
+            u64::try_from(required)? == admitted.native_programs.fp8_scratch_bytes,
+            "Ergo native FP8 workspace differs from exact plan"
+        );
+        let bound = math
+            .projection_program_names()
+            .chain(fp8.program_names())
+            .chain(fp8_f32.program_names())
+            .chain(fp8_head.iter().flat_map(|p| p.program_names()))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            bound
+                == admitted
+                    .native_programs
+                    .programs
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            "Ergo native bound program inventory differs from exact plan"
+        );
+
+        let mut projection_layout: Option<ProjectionLayout> = None;
+        let mut trellis = BTreeMap::new();
+        for (&((k, n, side, book, bits), output), &capacity) in &admitted.programs {
+            let program = Projection::load_geometry_bits_static(
+                programs,
+                k,
+                n,
+                side,
+                bits,
+                book,
+                capacity,
+                trellis_dtype(output),
+            )?;
+            let route = if side == 2 {
+                TrellisRoute::Core
+            } else {
+                TrellisRoute::Local
+            };
+            ensure!(
+                program
+                    .program
+                    .decode_route_thresholds(route, capacity)?
+                    .is_empty(),
+                "Ergo compact projection ({k},{n},{side},{bits}) requires a native row-independent route"
+            );
+            let mut layout = ProjectionLayout::new(&program.program, capacity)?;
+            layout.rows = rows;
+            match &mut projection_layout {
+                Some(layouts) => layouts.merge(&layout)?,
+                None => projection_layout = Some(layout),
+            }
+            trellis.insert(((k, n, side, book, bits), output), program);
+        }
+        let bound_trellis = trellis.values().flat_map(|p| {
+            let policy = p.program.policy();
+            [&policy.native_input, &policy.native, &policy.output_program]
+        }).map(String::as_str).collect::<BTreeSet<_>>();
+        ensure!(bound_trellis == admitted.trellis_programs.iter().map(String::as_str).collect(),
+            "Ergo static trellis bound inventory differs from exact plan");
+        ensure!(
+            projection_layout.is_some() == admitted.scratch.is_some(),
+            "Ergo trellis scratch owner missing"
+        );
+        if let (Some(actual), Some(expected)) = (&projection_layout, &admitted.scratch) {
+            ensure!(
+                actual.rows == expected.rows && actual.extents == expected.extents,
+                "Ergo trellis projection workspace differs from exact plan"
+            );
+        }
+        let attention = AttentionOps::load(programs, cfg.heads / ranks, full, sliding)?;
+        let add = device.library.f32_add()?;
+        let narrow = device.library.f32_bf16_narrow()?;
+        Ok((
+            Self {
+                device,
+                stream: std::ptr::null_mut(),
+                rank,
+                ranks,
+                rows,
+                cfg: cfg.clone(),
+                attention,
+                math,
+                add,
+                narrow,
+                trellis,
+                projection_scratch: None,
+                fp8,
+                fp8_f32,
+                fp8_head,
+                fp8_scratch: None,
+            },
+            projection_layout,
+            required,
+        ))
+    }
+
+    /// Load modules before the measured baseline; no lane storage is allocated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preload(
+        programs: &'a Programs<'a>,
+        device: Device<'a>,
+        cfg: &ErgoConfig,
+        global: &GlobalLayout,
+        rank: usize,
+        ranks: usize,
+        admitted: &RankProjections,
+        full: KvLayout,
+        sliding: KvLayout,
+    ) -> Result<()> {
+        device.run(|| {
+            Self::bind(
+                programs, device, cfg, global, rank, ranks, admitted, full, sliding,
+            )
+            .map(|_| ())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load(
+        programs: &'a Programs<'a>,
+        device: Device<'a>,
+        cfg: &ErgoConfig,
+        global: &GlobalLayout,
+        rank: usize,
+        ranks: usize,
+        admitted: &RankProjections,
+        full: KvLayout,
+        sliding: KvLayout,
+        stream: *mut c_void,
+    ) -> Result<Self> {
+        device.run(|| {
+            let (mut core, layout, fp8_bytes) = Self::bind(
+                programs, device, cfg, global, rank, ranks, admitted, full, sliding,
+            )?;
+            // SAFETY: startup supplies this rank's live lane stream, owned
+            // by the scheduler until the bound projection scratch retires.
+            ensure!(
+                !stream.is_null()
+                    && unsafe { device.library.cuda_stream_device(stream)? } == device.id,
+                "Ergo rank scratch requires its live lane stream"
+            );
+            core.stream = stream;
+            core.projection_scratch = layout
+                .map(|s| s.allocate(device, Tag::workspace("ergo/native-projection")))
+                .transpose()?;
+            core.fp8_scratch = (fp8_bytes > 0)
+                .then(|| Allocation::new(device, fp8_bytes, Tag::workspace("ergo/native-fp8")))
+                .transpose()?;
+            Ok(core)
+        })
+    }
+
+    fn bound_stream(&self, stream: *mut c_void) -> Result<()> {
+        ensure!(
+            stream == self.stream,
+            "Ergo rank uses a single admitted lane stream"
+        );
+        Ok(())
+    }
+
+    fn check(&self, rows: usize, buffers: &[Buffer]) -> Result<()> {
+        ensure!(
+            (1..=self.rows).contains(&rows)
+                && buffers.iter().all(|b| b.device_id == self.device.id
+                    && b.flags == 0
+                    && !b.ptr.is_null()
+                    && b.ptr as usize % 16 == 0),
+            "Ergo rank rows or device operand differ from admission"
+        );
+        Ok(())
+    }
+
+    fn disjoint(operands: &[(Buffer, usize)]) -> Result<()> {
+        for (i, &(buf, bytes)) in operands.iter().enumerate() {
+            ensure!(buf.bytes >= bytes, "Ergo projection operand is short");
+            let start = buf.ptr as usize;
+            let end = start
+                .checked_add(bytes)
+                .context("Ergo projection operand overflow")?;
+            for &(previous, extent) in &operands[..i] {
+                let lower = previous.ptr as usize;
+                let upper = lower
+                    .checked_add(extent)
+                    .context("Ergo projection operand overflow")?;
+                ensure!(
+                    end <= lower || upper <= start,
+                    "Ergo native projection operands overlap"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn trellis(
+        &self,
+        w: &CoreWeights<'_>,
+        dtype: ProjectionOutput,
+    ) -> Result<(&Projection<'a>, &ProjectionScratch<'a>)> {
+        let key = key(w);
+        Ok((
+            self.trellis
+                .get(&(key, dtype))
+                .with_context(|| format!("Ergo unbound trellis shape {key:?} {dtype:?}"))?,
+            self.projection_scratch
+                .as_ref()
+                .context("Ergo rank has no trellis workspace")?,
+        ))
+    }
+
+    /// The last rank's head uses F32 output. TP2 K-split projection IDs yield raw
+    /// F32 partials. No H128/svh or narrowing occurs until reduce() has both.
+    pub(crate) fn project(
+        &self,
+        weights: &RankWeights<'_>,
+        layer: usize,
+        id: ProjectionId,
+        rows: usize,
+        x: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        let (k, n) = id.shape(&self.cfg, self.ranks);
+        let dtype = id.dtype(self.ranks);
+        self.check(rows, &[x, out])?;
+        ensure!(
+            x.bytes >= rows * k * 2
+                && out.bytes >= rows * n * native_dtype(dtype).bytes()
+                && (id != ProjectionId::Head || (self.rank + 1 == self.ranks && rows <= 64)),
+            "Ergo projection activation or destination extent"
+        );
+        let weight = id.weight(weights, layer)?;
+        self.device.run(|| match weight {
+            Weight::Bf16(w) if id == ProjectionId::Head => {
+                // SAFETY: typed rank buffers and lifetime supplied by scheduler.
+                unsafe { self.math.logits(x, w.buffer, out, rows, stream) }
+            }
+            Weight::Bf16(w) => {
+                // SAFETY: checked by selected projection and stream ordered.
+                unsafe {
+                    self.math.project_selected(
+                        x,
+                        w.buffer,
+                        out,
+                        rows,
+                        k,
+                        n,
+                        native_dtype(dtype),
+                        stream,
+                    )
+                }
+            }
+            Weight::BlockFp8 { values, scales } => {
+                let scratch = self
+                    .fp8_scratch
+                    .as_ref()
+                    .context("Ergo native FP8 scratch absent")?
+                    .buffer;
+                ensure!(
+                    values.buffer.bytes >= n * k
+                        && scales.buffer.bytes >= n / 128 * (k / 128) * 4
+                        && [values.buffer, scales.buffer]
+                            .iter()
+                            .all(|b| b.device_id == self.device.id),
+                    "Ergo FP8 values/scale extent or device"
+                );
+                self.check(rows, &[values.buffer, scales.buffer, scratch])?;
+                Self::disjoint(&[
+                    (x, rows * k * 2),
+                    (values.buffer, n * k),
+                    (scales.buffer, n / 128 * (k / 128) * 4),
+                    (out, rows * n * native_dtype(dtype).bytes()),
+                    (scratch, scratch.bytes),
+                ])?;
+                let p = if id == ProjectionId::Head {
+                    self.fp8_head
+                        .as_ref()
+                        .context("Ergo native head not admitted")?
+                } else if dtype == ProjectionOutput::F32 {
+                    &self.fp8_f32
+                } else {
+                    &self.fp8
+                };
+                // SAFETY: resident weights and lane buffers retained by caller through stream completion.
+                unsafe {
+                    p.launch(
+                        x.ptr,
+                        values.buffer.ptr,
+                        scales.buffer.ptr,
+                        out,
+                        scratch,
+                        rows,
+                        k,
+                        n,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            }
+            Weight::Trellis(w) => {
+                ensure!(w.shape == [n, k], "Ergo trellis weight geometry");
+                let (p, scratch) = self.trellis(w, dtype)?;
+                if id.partial(self.ranks) {
+                    p.core_into(rows, x, w, scratch, out, stream)
+                } else {
+                    p.local(rows, x, w, scratch, out, stream)
+                }
+            }
+        })
+    }
+
+    /// Both rank buffers are now resident on this device in rank-0, rank-1
+    /// order. Trellis pairs add in transformed F32 space before one egress;
+    /// native pairs add in canonical F32 space. Narrow exactly once to BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce(
+        &self,
+        weights: &RankWeights<'_>,
+        layer: usize,
+        id: ProjectionId,
+        rows: usize,
+        rank0: Buffer,
+        rank1: Buffer,
+        reduced: Buffer,
+        egress: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        ensure!(
+            id.partial(self.ranks),
+            "Ergo reduce requires a TP2 input split"
+        );
+        let (_, n) = id.shape(&self.cfg, self.ranks);
+        self.check(rows, &[rank0, rank1, reduced, out])?;
+        let count = rows * n;
+        ensure!(
+            rank0.bytes >= count * 4
+                && rank1.bytes >= count * 4
+                && reduced.bytes >= count * 4
+                && out.bytes >= count * 2,
+            "Ergo TP2 partial extent mismatch"
+        );
+        let weight = id.weight(weights, layer)?;
+        let source = if matches!(weight, Weight::Trellis(_)) {
+            egress
+        } else {
+            reduced
+        };
+        self.check(rows, &[source])?;
+        ensure!(source.bytes >= count * 4, "Ergo TP2 egress extent");
+        let source_start = source.ptr as usize;
+        let out_start = out.ptr as usize;
+        ensure!(
+            source_start
+                .checked_add(count * 4)
+                .is_some_and(|e| e <= out_start)
+                || out_start
+                    .checked_add(count * 2)
+                    .is_some_and(|e| e <= source_start),
+            "Ergo TP2 narrow aliases source"
+        );
+        self.device.run(|| {
+            match weight {
+                Weight::Trellis(w) => {
+                    let (p, _) = self.trellis(w, ProjectionOutput::F32)?;
+                    p.reduced_f32(&self.add, rows, rank0, rank1, reduced, w, egress, stream)?;
+                }
+                _ => {
+                    // SAFETY: checked typed ordered F32 spans, caller retains both until completion.
+                    unsafe {
+                        self.add.launch(rank0, rank1, reduced, count, stream)?;
+                    }
+                }
+            }
+            // SAFETY: same active device, typed disjoint source/output spans checked above.
+            unsafe { self.narrow.launch(source.ptr, out.ptr, count, stream) }
+        })
+    }
+
+    pub(crate) fn embed(
+        &self,
+        w: &RankWeights<'_>,
+        rows: usize,
+        ids: Buffer,
+        residual: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        ensure!(self.rank == 0, "Ergo embedding only resides on rank zero");
+        let table = w
+            .embedding
+            .as_ref()
+            .context("Ergo embedding owner absent")?
+            .buffer();
+        self.device.run(|| {
+            // SAFETY: rank-owned device or mapped host table, scheduler retains IDs and output.
+            unsafe { self.math.embed(table, ids, residual, rows, stream) }
+        })
+    }
+
+    pub(crate) fn pre_norm(
+        &self,
+        w: &RankWeights<'_>,
+        index: usize,
+        branch: Branch,
+        rows: usize,
+        residual: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        let weight = operand(layer(w, index)?, branch.pre())?;
+        self.check(rows, &[residual, out])?;
+        self.device.run(|| {
+            // SAFETY: FFI validates typed spans, retained by caller.
+            unsafe {
+                self.math.pre_norm.launch(
+                    &NormBatch {
+                        rows,
+                        x: residual,
+                        weight,
+                        out,
+                    },
+                    stream,
+                )
+            }
+        })
+    }
+
+    pub(crate) fn final_norm(
+        &self,
+        w: &RankWeights<'_>,
+        rows: usize,
+        residual: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        self.check(rows, &[residual, out])?;
+        self.device.run(|| {
+            // SAFETY: this rank's final norm weight is retained, output distinct from F32 residual.
+            unsafe {
+                self.math.pre_norm.launch(
+                    &NormBatch {
+                        rows,
+                        x: residual,
+                        weight: w.final_norm.buffer,
+                        out,
+                    },
+                    stream,
+                )
+            }
+        })
+    }
+
+    pub(crate) fn qkv_post(
+        &self,
+        w: &RankWeights<'_>,
+        index: usize,
+        rows: usize,
+        qkv: Buffer,
+        positions: Buffer,
+        cos: Buffer,
+        sin: Buffer,
+        slots: Buffer,
+        query: Buffer,
+        cache: Buffer,
+    ) -> Result<QkvPostBatch> {
+        let l = layer(w, index)?;
+        Ok(QkvPostBatch {
+            rows,
+            qkv,
+            q_weight: operand(l, "attn.q_norm")?,
+            k_weight: operand(l, "attn.k_norm")?,
+            positions,
+            cos,
+            sin,
+            slots,
+            query,
+            cache,
+        })
+    }
+
+    pub(crate) fn relu_squared(
+        &self,
+        rows: usize,
+        id: ProjectionId,
+        activation: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        ensure!(
+            matches!(id, ProjectionId::DenseUp | ProjectionId::SharedUp),
+            "Ergo ReLU2 requires up projection"
+        );
+        let (_, n) = id.shape(&self.cfg, self.ranks);
+        self.check(rows, &[activation])?;
+        self.device.run(|| {
+            // SAFETY: graph-stable lane activation, same active stream.
+            unsafe { self.math.relu_squared(rows, n, activation, stream) }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn route(
+        &self,
+        w: &RankWeights<'_>,
+        index: usize,
+        rows: usize,
+        x: Buffer,
+        scores: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        let l = layer(w, index)?;
+        self.device.run(|| {
+            // SAFETY: validated route shape and lane-owned buffers, replicated BF16 router weight.
+            unsafe {
+                self.math.route(
+                    &RouteBatch {
+                        rows,
+                        x,
+                        gate: operand(l, "moe.router")?,
+                        bias: operand(l, "moe.router_bias")?,
+                        scores,
+                        ids,
+                        weights,
+                    },
+                    stream,
+                )
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_shared(
+        &self,
+        w: &RankWeights<'_>,
+        index: usize,
+        rows: usize,
+        shared: Buffer,
+        routed: Buffer,
+        normalized_f32: Buffer,
+        normalized_bf16: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        let scale = operand(layer(w, index)?, "moe.shared_expert_output_norm")?;
+        self.device.run(|| {
+            // SAFETY: caller ordered both completed BF16 branches; FFI validates spans.
+            unsafe {
+                self.math.add_shared(
+                    &SharedBatch {
+                        rows,
+                        shared,
+                        scale,
+                        routed,
+                        normalized_f32,
+                        normalized_bf16,
+                        out,
+                    },
+                    stream,
+                )
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_branch(
+        &self,
+        w: &RankWeights<'_>,
+        index: usize,
+        kind: Branch,
+        rows: usize,
+        branch: Buffer,
+        residual: Buffer,
+        normalized: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.bound_stream(stream)?;
+        let l = layer(w, index)?;
+        let (norm, b, r) = kind.post();
+        self.device.run(|| {
+            // SAFETY: normalized scratch distinct; FFI allows in-place residual only.
+            unsafe {
+                self.math.finish_branch(
+                    &BranchBatch {
+                        rows,
+                        branch,
+                        norm: operand(l, norm)?,
+                        b: operand(l, b)?,
+                        r: operand(l, r)?,
+                        residual,
+                        normalized,
+                    },
+                    stream,
+                )
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires official Ergo checkpoint headers"]
+    fn rank_chain_projected_operands_follow_installed_admission() -> Result<()> {
+        use cuteafd_loader::{
+            families::ergo::{core::CoreInventory, weight_layout::LayerLayout},
+            plan::Checkpoint,
+        };
+        let snapshot = std::path::PathBuf::from(std::env::var("ERGO_MXFP4_SNAPSHOT")?);
+        let cfg = ErgoConfig::read(&snapshot)?;
+        let cp = Checkpoint::open(&snapshot)?;
+        let core = CoreInventory::from_checkpoint(&cfg, &cp)?;
+        let ids = [
+            ProjectionId::Qkv,
+            ProjectionId::AttentionOut,
+            ProjectionId::DenseUp,
+            ProjectionId::DenseDown,
+            ProjectionId::SharedUp,
+            ProjectionId::SharedDown,
+        ];
+        for ranks in [1, 2] {
+            for i in 0..cfg.layers {
+                for l in LayerLayout::ranks(&cfg, i, ranks, &core)? {
+                    for id in ids {
+                        if let Some(weight) = l.native.get(id.key()) {
+                            let (k, n) = id.shape(&cfg, ranks);
+                            assert_eq!(weight.shape, [n, k]);
+                            assert_eq!(
+                                ProjectionOutput::F32 == id.dtype(ranks),
+                                ranks == 2
+                                    && weight.split
+                                        == cuteafd_loader::families::ergo::core::CoreSplit::Input
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

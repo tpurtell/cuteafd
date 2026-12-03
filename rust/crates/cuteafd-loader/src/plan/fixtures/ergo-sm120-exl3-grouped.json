@@ -1,0 +1,250 @@
+[
+  {
+    "name": "ergo_exl3_grouped_2048",
+    "family": "ergo_exl3",
+    "op": "ergo_exl3_grouped",
+    "params": {
+      "width": 2048,
+      "max_rows": 4096
+    },
+    "geometry": {
+      "hidden": 8192,
+      "intermediate": 4096,
+      "width": 2048,
+      "experts": 256,
+      "topk": 8,
+      "bits": 4,
+      "codebook": "mul1",
+      "multiplier": 2212286765,
+      "unit": 128,
+      "activation": "relu2",
+      "projections": [
+        "up",
+        "down"
+      ],
+      "max_rows": 4096,
+      "arithmetic_route": "native_legacy_m16_device_grouped",
+      "output_dtype": "bf16",
+      "address_table_order": [
+        "up_trellis",
+        "up_suh",
+        "up_svh",
+        "down_trellis",
+        "down_suh",
+        "down_svh"
+      ]
+    },
+    "pointers": [
+      {
+        "name": "x",
+        "dtype": "bfloat16",
+        "shape": "[rows,8192]",
+        "role": "in"
+      },
+      {
+        "name": "ids",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "in"
+      },
+      {
+        "name": "addresses",
+        "dtype": "int64",
+        "shape": "[256,6]",
+        "role": "in"
+      },
+      {
+        "name": "meta",
+        "dtype": "int32",
+        "shape": "[meta_words]",
+        "role": "scratch"
+      },
+      {
+        "name": "pair_indices",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "scratch"
+      },
+      {
+        "name": "pair_pos",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "scratch"
+      },
+      {
+        "name": "rotated",
+        "dtype": "float16",
+        "shape": "[rows,8,8192]",
+        "role": "scratch"
+      },
+      {
+        "name": "partial",
+        "dtype": "float32",
+        "shape": "[rows,8,split_stride]",
+        "role": "scratch"
+      },
+      {
+        "name": "accum",
+        "dtype": "float32",
+        "shape": "[rows,8,8192]",
+        "role": "scratch"
+      },
+      {
+        "name": "activation",
+        "dtype": "bfloat16",
+        "shape": "[rows,8,2048]",
+        "role": "scratch"
+      },
+      {
+        "name": "out",
+        "dtype": "bfloat16",
+        "shape": "[rows,8,8192]",
+        "role": "out"
+      }
+    ],
+    "scalars": [
+      {
+        "name": "rows",
+        "type": "int32"
+      },
+      {
+        "name": "cta_limit",
+        "type": "int32"
+      }
+    ],
+    "capacity_rows": 4096,
+    "scratch_bytes_at_capacity": {
+      "meta": 12240,
+      "pair_indices": 131072,
+      "pair_pos": 131072,
+      "rotated": 536870912,
+      "partial": 2147483648,
+      "accum": 1073741824,
+      "activation": 134217728
+    }
+  },
+  {
+    "name": "ergo_exl3_grouped_4096",
+    "family": "ergo_exl3",
+    "op": "ergo_exl3_grouped",
+    "params": {
+      "width": 4096,
+      "max_rows": 4096
+    },
+    "geometry": {
+      "hidden": 8192,
+      "intermediate": 4096,
+      "width": 4096,
+      "experts": 256,
+      "topk": 8,
+      "bits": 4,
+      "codebook": "mul1",
+      "multiplier": 2212286765,
+      "unit": 128,
+      "activation": "relu2",
+      "projections": [
+        "up",
+        "down"
+      ],
+      "max_rows": 4096,
+      "arithmetic_route": "native_legacy_m16_device_grouped",
+      "output_dtype": "bf16",
+      "address_table_order": [
+        "up_trellis",
+        "up_suh",
+        "up_svh",
+        "down_trellis",
+        "down_suh",
+        "down_svh"
+      ]
+    },
+    "pointers": [
+      {
+        "name": "x",
+        "dtype": "bfloat16",
+        "shape": "[rows,8192]",
+        "role": "in"
+      },
+      {
+        "name": "ids",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "in"
+      },
+      {
+        "name": "addresses",
+        "dtype": "int64",
+        "shape": "[256,6]",
+        "role": "in"
+      },
+      {
+        "name": "meta",
+        "dtype": "int32",
+        "shape": "[meta_words]",
+        "role": "scratch"
+      },
+      {
+        "name": "pair_indices",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "scratch"
+      },
+      {
+        "name": "pair_pos",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "scratch"
+      },
+      {
+        "name": "rotated",
+        "dtype": "float16",
+        "shape": "[rows,8,8192]",
+        "role": "scratch"
+      },
+      {
+        "name": "partial",
+        "dtype": "float32",
+        "shape": "[rows,8,split_stride]",
+        "role": "scratch"
+      },
+      {
+        "name": "accum",
+        "dtype": "float32",
+        "shape": "[rows,8,8192]",
+        "role": "scratch"
+      },
+      {
+        "name": "activation",
+        "dtype": "bfloat16",
+        "shape": "[rows,8,4096]",
+        "role": "scratch"
+      },
+      {
+        "name": "out",
+        "dtype": "bfloat16",
+        "shape": "[rows,8,8192]",
+        "role": "out"
+      }
+    ],
+    "scalars": [
+      {
+        "name": "rows",
+        "type": "int32"
+      },
+      {
+        "name": "cta_limit",
+        "type": "int32"
+      }
+    ],
+    "capacity_rows": 4096,
+    "scratch_bytes_at_capacity": {
+      "meta": 12240,
+      "pair_indices": 131072,
+      "pair_pos": 131072,
+      "rotated": 536870912,
+      "partial": 4294967296,
+      "accum": 1073741824,
+      "activation": 268435456
+    }
+  }
+]

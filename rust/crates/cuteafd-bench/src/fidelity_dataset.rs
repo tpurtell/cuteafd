@@ -80,7 +80,7 @@ pub const ERGO_CONFIG: &str = "ergo-bf16-v1_20261202_own-text";
 pub const ERGO_MANIFEST_SHA256: &str = "1683c7089de430a5d53afab5f52d6317698e92749b99369e4c5abeae161212cb";
 const ERGO_SET_SHA256: &str = "2f794ce3b1a3ecab2a9e72ac373bbb8d49283c5697b38e1b3d1180db49128a63";
 const ERGO_QUALIFICATION_SHA256: &str = "67e9fd2e023b62e8055d12be8feb0e52d5a00678c91aa40079fd83f2bab95a1f";
-const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
+pub const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
 
 /// Sealed bench subset v1: agentic A at three context lengths, human code C,
 /// structured/tool D, plain E and the frozen context anchor. Never resample.

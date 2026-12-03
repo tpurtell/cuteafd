@@ -5,6 +5,7 @@ use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::{OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
+use std::ffi::c_void;
 
 const GATED_JOBS_PER_EXPERT: usize = 9;
 const UNGATED_JOBS_PER_EXPERT: usize = 6;
@@ -22,6 +23,7 @@ pub(crate) mod partial;
 #[cfg(test)]
 mod partial_screen;
 pub(crate) mod worker;
+pub(crate) mod ergo;
 
 /// Family-qualified package name for one decoder-tier pair and codebook.
 pub(crate) fn package_name_for(
@@ -177,10 +179,48 @@ fn budget(catalog: &OfficialV41Catalog, plan: &V41Exl3Residency) -> Result<Exper
         .max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES);
     Ok(ExpertLoadBudget {
         resident_bytes: arena_layout(plan)?.1,
-        device_staging_bytes: 0,
+        device_staging_bytes: plan.packing_scratch_bytes(),
         pinned_host_bytes: staging.max(init_bytes) * EXPERT_READ_LANES * BANKS,
         read_scratch_bytes: scratch * EXPERT_READ_LANES * BANKS,
     })
+}
+
+/// The shared mount and post-Done paths use the exact same permutation. Each
+/// job owns its projection bytes and the scratch is reused on one stream.
+pub(crate) fn pack_ergo_layer(
+    library: &NativeLibrary, layout: &V41Exl3Residency,
+    view: impl Fn(usize) -> Result<CuteafdDeviceBuffer>,
+    scratch: CuteafdDeviceBuffer, stream: *mut c_void,
+) -> Result<()> {
+    ensure!(scratch.bytes >= layout.packing_scratch_bytes(), "Ergo resident packing scratch exceeds admission");
+    for (buffer, offset, width, down) in layout.packing_jobs()? {
+        let parent = view(buffer)?;
+        let bytes = cuteafd_ffi::ergo::HIDDEN * width / 2;
+        ensure!(offset.checked_add(bytes).is_some_and(|end| end <= parent.bytes),
+            "Ergo projection pack view outside resident owner");
+        // SAFETY: the loader retains the unpublished weight arena and scratch,
+        // and each consecutive permutation/copy is ordered on this device.
+        let projection = CuteafdDeviceBuffer {
+            ptr: unsafe { parent.ptr.cast::<u8>().add(offset).cast() }, bytes, ..parent
+        };
+        unsafe {
+            library.ergo_exl3_pack_units(projection, scratch, width, down, stream)?;
+            library.copy_d2d_async(projection, scratch, bytes, stream)?;
+        }
+    }
+    Ok(())
+}
+
+fn pack_mounted_ergo(
+    library: &NativeLibrary, layout: &V41Exl3Residency, buffers: &[WeightBuffer],
+    scratch: CuteafdDeviceBuffer, stream: *mut c_void,
+) -> Result<()> {
+    let result = pack_ergo_layer(library, layout, |index| {
+        Ok(buffers.get(index).context("Ergo pack buffer missing")?.buffer)
+    }, scratch, stream);
+    let drained = unsafe { library.cuda_stream_synchronize(stream) };
+    if drained.is_err() { library.quarantine_module_after_failed_drain(); }
+    result.and(drained)
 }
 
 impl<'a> Exl3Weights<'a> {
@@ -306,6 +346,8 @@ impl<'a> Exl3Weights<'a> {
             pinned_admitted = pinned_admitted.max(pinned);
         }
         if super::rtx::dense::is_recording() {
+            ensure!(weights.iter().all(|rank| rank.iter().all(|w| !w.layout.ergo_unit_major)),
+                "Ergo paired recorded loading needs a post-Done unit-major transform");
             use super::rtx::dense::{DenseLoad, Operand, Rect};
             for rank in 0..2 {
                 let load = DenseLoad::mount(devices[rank].library);
@@ -420,6 +462,17 @@ impl<'a> Exl3Weights<'a> {
                 elapsed_seconds = layer_started.elapsed().as_secs_f64(), "EXL3 TP2 shared-read layer timeline");
         }
         paired_load::drain(&streams)?;
+        for rank in 0..2 {
+            let bytes = weights[rank].iter().map(|w| w.layout.packing_scratch_bytes()).max().unwrap_or(0);
+            if bytes == 0 { continue; }
+            devices[rank].run(|| {
+                let scratch = DeviceAllocation::new(devices[rank].library, bytes, Tag::workspace("experts/ergo-unit-pack"))?;
+                for weight in weights[rank].iter() {
+                    pack_mounted_ergo(devices[rank].library, &weight.layout, &weight.buffers, scratch.buffer, streams[rank].raw)?;
+                }
+                Ok(())
+            })?;
+        }
         tracing::info!(allocation_seconds, elapsed_seconds = started.elapsed().as_secs_f64(),
             pinned_host_bytes = full_bytes * EXPERT_READ_LANES * BANKS, pinned_admitted,
             read_scratch_bytes = 0, "EXL3 TP2 shared-read load complete");
@@ -589,6 +642,10 @@ impl<'a> Exl3Weights<'a> {
             unsafe {
                 library.cuda_stream_synchronize(stream.raw)?;
             }
+        }
+        if layout.ergo_unit_major {
+            let scratch = DeviceAllocation::new(library, layout.packing_scratch_bytes(), Tag::workspace("experts/ergo-unit-pack"))?;
+            pack_mounted_ergo(library, &layout, &buffers, scratch.buffer, streams[0].raw)?;
         }
         tracing::info!(?layer, storage_bytes_read, elapsed_seconds = load_started.elapsed().as_secs_f64(),
             "EXL3 expert load timeline");

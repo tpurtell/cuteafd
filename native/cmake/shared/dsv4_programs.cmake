@@ -21,7 +21,7 @@ endif()
 if(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
   set(CUTEAFD_EXLR8_ROLE coordinator)
   set(CUTEAFD_DSV4_CAPABILITY 120)
-elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
+elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
        AND NOT CUTEAFD_FAMILY_PROGRAMS)
   set(CUTEAFD_EXLR8_ROLE spark)
   set(CUTEAFD_DSV4_CAPABILITY 121)
@@ -238,14 +238,32 @@ if(CUTEAFD_ENABLE_V41_EXPERT_AOT)
   # both images must carry the same native width inventory.
   set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},native_experts")
 endif()
+if(CUTEAFD_ENABLE_ERGO_AOT)
+  if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator")
+    set(ergo_geometries "ergo_attention,ergo_mxfp4,ergo_exl3,ergo_tp")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES ergo)
+    if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
+      set(ergo_geometries "${ergo_geometries},dense_trellis_k6")
+    endif()
+  else()
+    # SM121 has native expert rank programs only, never core/TP combine.
+    set(ergo_geometries "ergo_mxfp4,ergo_exl3")
+  endif()
+  if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+    set(CUTEAFD_PROGRAM_GEOMETRY "${ergo_geometries}")
+    set(CUTEAFD_ERGO_ONLY ON)
+  else()
+    set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},${ergo_geometries}")
+  endif()
+endif()
 set(CUTEAFD_DSV4_DIR "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs")
 string(TOLOWER "${CUTEAFD_CONTEXT_SPLIT_AOT}" context_split_aot)
 if(NOT context_split_aot MATCHES "^(off|on|only)$")
   message(FATAL_ERROR "CUTEAFD_CONTEXT_SPLIT_AOT must be OFF, ON or ONLY")
 endif()
 if(context_split_aot STREQUAL "only")
-  if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT)
-    message(FATAL_ERROR "LFM3 and ERNIE target programs cannot be exported with context-split ONLY")
+  if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_ERGO_AOT)
+    message(FATAL_ERROR "LFM3, ERNIE and Ergo target programs cannot be exported with context-split ONLY")
   endif()
   # ONLY has no family/TP2/native companions; the exporter accepts K1 bases.
   string(REPLACE "," ";" context_geometries "${CUTEAFD_PROGRAM_GEOMETRY}")
@@ -263,7 +281,8 @@ if(NOT context_split_aot STREQUAL "only")
     else()
       message(FATAL_ERROR "Coordinator program geometry is empty")
     endif()
-  else()
+  elseif(NOT CUTEAFD_ERGO_ONLY OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR
+         CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},expert_reply")
   endif()
 endif()
@@ -311,6 +330,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ernie55_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/lfm3_programs.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ergo_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"

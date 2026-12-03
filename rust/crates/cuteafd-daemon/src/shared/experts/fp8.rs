@@ -422,6 +422,16 @@ impl<'a> Fp8Layer<'a> {
         Ok(Self { layer, slice: Self::loaded_slice(tensors, layer, tp, rank, slicing)?, regions })
     }
 
+    /// Exact ungated weight and scale planes with their byte extents and device identity.
+    pub(crate) fn up_down_planes(&self) -> Result<[cuteafd_ffi::CuteafdDeviceBuffer; 4]> {
+        let [up, up_scale, down, down_scale] = self.regions.as_slice() else {
+            anyhow::bail!("expert layer {} does not have exactly two projections", self.layer);
+        };
+        let plane = |r: &Option<Fp8Region<'_>>| r.as_ref().map(|r| r.buffer)
+            .context("ungated expert weight or scale plane absent");
+        Ok([plane(up)?, plane(up_scale)?, plane(down)?, plane(down_scale)?])
+    }
+
     fn pointers(&self) -> [*mut c_void; 6] {
         let ptr = |slot: usize| {
             self.regions[slot]

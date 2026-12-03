@@ -1,6 +1,7 @@
 //! Native GPU resources and inference QPs share one owning thread.
 pub(super) mod local;
 mod backend;
+mod ergo_mxfp4;
 mod census;
 mod modules;
 pub(super) mod routes;
@@ -163,6 +164,7 @@ fn load_weights<'a>(
         return exlr8::load(library, catalog, config, modules.exlr8()?, push);
     }
     if catalog.exl3().is_some() { return backend::load_exl3(library, catalog, config, push); }
+    if ergo_mxfp4::is_checkpoint(catalog)? { return ergo_mxfp4::load(library, catalog, config, push); }
     if catalog.fp8().is_some() { return backend::load_fp8(library, catalog, config, modules.take_fp8()?, push); }
     log_spark_memory_if_enabled(library, config, "worker startup", None, None);
     // NVFP4 backbone experts load through the format-aware ExpertWeights path.
@@ -1444,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_topology_refuses_unexported_ergo_exl3_serving_package() {
+    fn ergo_native_topology_keeps_generic_package_gate_and_exact_exported_worlds() {
         let dir = tempfile::tempdir().unwrap();
         cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir.path());
         let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
@@ -1456,22 +1458,59 @@ mod tests {
         let mut cfg = config(6, 0);
         cfg.snapshot = dir.path().to_path_buf();
         cfg.selected_layers = Some((1..64).collect());
-        let err = format!(
-            "{:#}",
-            super::validate_topology(&cfg, &catalog).unwrap_err()
-        );
-        assert!(
-            err.contains("missing Spark package recipe") && err.contains("ergo:exl3-k45-mul1"),
-            "expected unexported Ergo Spark refusal, got {err}"
-        );
+        let layers = cfg.resident_layers(catalog.routed_experts().layers).unwrap();
+        // Generic standalone package remains unexported after E2.
+        let err = crate::shared::spark_topology::require_world(cfg.spark_world().unwrap(), &catalog, &layers).unwrap_err();
+        assert!(format!("{err:#}").contains("missing Spark package recipe"));
+        // Native source registry's TP6 is valid only at the header/topology
+        // boundary; module loading still requires actual program exports.
+        super::validate_topology(&cfg, &catalog).unwrap();
+        for unsupported in [3,5] {
+            let mut bad = config(unsupported, 0);
+            bad.snapshot = dir.path().to_path_buf();
+            bad.selected_layers = Some((1..64).collect());
+            assert!(super::validate_topology(&bad, &catalog).is_err());
+        }
     }
+
+    #[test]
+    fn ergo_native_mxfp4_topology_accepts_only_exported_k32_worlds() {
+        let dir = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+            dir.path(), cuteafd_loader::plan::checkpoint::CoreView::Original).unwrap();
+        let catalog = cuteafd_loader::read_ergo_spark_catalog_view(&view, 0, 4).unwrap();
+        for ranks in [2usize,3,4,5,6,7,8] {
+            let mut cfg = config(ranks, 0);
+            cfg.snapshot = dir.path().to_path_buf();
+            cfg.selected_layers = Some(vec![1]);
+            let layers = cfg.resident_layers(catalog.routed_experts().layers).unwrap();
+            assert!(crate::shared::spark_topology::require_world(cfg.spark_world().unwrap(), &catalog, &layers).is_err(),
+                "private registry must not authorize generic package TP{ranks}");
+            let native = super::validate_topology(&cfg, &catalog);
+            assert_eq!(native.is_ok(), [4,6].contains(&ranks), "TP{ranks}: {native:?}");
+        }
+    }
+
 }
 
 /// Validate format support and exact physical rank identity before allocation.
 fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Catalog) -> Result<()> {
     let world = config.spark_world()?;
     let layers = config.resident_layers(catalog.routed_experts().layers)?;
-    crate::shared::spark_topology::require_world(world, catalog, &layers)?;
+    if catalog.routed_experts().geometry()?.family() == Some("ergo") {
+        // Ergo uses the source-locked native registry, not the absent
+        // stand-alone generic Spark package. Keep E1 full header validation
+        // and require exact native worlds here; WarmModules binds all actual
+        // selected program/phase exports before allocating expert storage.
+        crate::shared::spark_topology::require_wire(world, catalog)?;
+        let tp = world.topology().tp() as usize;
+        let headers = cuteafd_loader::plan::files::open_role(catalog.snapshot(),
+            cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
+        cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &layers)?;
+    } else {
+        crate::shared::spark_topology::require_world(world, catalog, &layers)?;
+    }
     ensure!(config.world == world.topology().world_size() && config.rank < config.world,
         "Spark worker rank/world differs from its declared topology");
     if catalog.format() != cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 {

@@ -5,6 +5,19 @@ use crate::{CuteafdDeviceBuffer, programs::{Program, ProgramSpec, Programs, Scal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionOutput { Bf16, F32 }
 
+/// Static uses the same K16 MMA tile at all row counts; a distinct export
+/// may coexist with a legacy shared projection that retiled by live rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionSchedule { RowTiled, Static }
+
+impl ProjectionSchedule {
+    pub fn name(self, output: ProjectionOutput, k: usize, n: usize) -> String {
+        let mut name = output.program_name(k, n);
+        if self == Self::Static { name.push_str("_static"); }
+        name
+    }
+}
+
 impl ProjectionOutput {
     pub const fn bytes(self) -> usize { match self { Self::Bf16 => 2, Self::F32 => 4 } }
     pub const fn torch_dtype(self) -> &'static str {
@@ -58,20 +71,22 @@ impl<'a> DraftProjections<'a> {
 
     pub fn load_with_output(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput) -> Result<Self> {
+        Self::load_scheduled(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
+    }
+
+    pub fn load_scheduled(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<Self> {
         // Validate the entire admission before loading even the first CUDA program.
         for &(k, n) in shapes {
-            let name = output.program_name(k, n);
+            let name = schedule.name(output, k, n);
             let spec = programs.spec(&name)
                 .map_err(|e| ProjectionError::Shape { k, n, reason: e.to_string() })?;
-            admit_output(spec, k, n, max_rows, output)?;
+            validate_scheduled_spec(spec, k, n, max_rows, output, schedule)?;
         }
         let mut loaded = BTreeMap::new();
         for &(k, n) in shapes {
             if loaded.contains_key(&(k, n)) { continue; }
-            let name = output.program_name(k, n);
-            let invalid = |reason: String| ProjectionError::Shape { k, n, reason };
-            let spec = programs.spec(&name).map_err(|e| invalid(e.to_string()))?;
-            validate_output(spec, k, n, output).map_err(invalid)?;
+            let name = schedule.name(output, k, n);
             let program = programs.program(&name, &["x", "w", "out"])
                 .map_err(|e| ProjectionError::Shape { k, n, reason: e.to_string() })?;
             loaded.insert((k, n), program);
@@ -80,6 +95,13 @@ impl<'a> DraftProjections<'a> {
     }
 
     pub fn output(&self) -> ProjectionOutput { self.output }
+
+    /// Exact already-loaded native shape; typed composite callers validate
+    /// operands against this program's device before any mutating launch.
+    pub(crate) fn admitted_program(&self, k: usize, n: usize) -> Result<&Program<'a>> {
+        self.programs.get(&(k, n)).ok_or_else(|| ProjectionError::Shape {
+            k, n, reason: "shape was not admitted at startup".into() })
+    }
 
     /// Loaded programs participating in the family's packing exactness proof.
     pub fn program_names(&self) -> impl Iterator<Item = &str> {
@@ -131,8 +153,7 @@ impl<'a> DraftProjections<'a> {
             .any(|p| p.is_null() || *p as usize % 16 != 0) {
             return Err(ProjectionError::Arguments);
         }
-        let program = self.programs.get(&(k, n)).ok_or_else(|| ProjectionError::Shape {
-            k, n, reason: "shape was not admitted at startup".into() })?;
+        let program = self.admitted_program(k, n)?;
         require_rows(program.spec(), k, n, rows)?;
         // SAFETY: the caller retains the documented buffers and stream; shape and rows are checked.
         unsafe { program.launch(&[x.cast_mut(), weight.cast_mut(), out], &[Scalar::I32(rows as i32)], stream)?; }
@@ -182,7 +203,12 @@ fn admit_output(spec: &ProgramSpec, k: usize, n: usize, rows: usize, output: Pro
 /// Validate a cached typed program during CPU-only placement, without reparsing its manifest.
 pub fn validate_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
     output: ProjectionOutput) -> Result<()> {
-    validate_output(spec, k, n, output).map_err(|reason| ProjectionError::Shape { k, n, reason })?;
+    validate_scheduled_spec(spec, k, n, rows, output, ProjectionSchedule::RowTiled)
+}
+
+pub fn validate_scheduled_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
+    validate_output(spec, k, n, output, schedule).map_err(|reason| ProjectionError::Shape { k, n, reason })?;
     require_rows(spec, k, n, rows)
 }
 
@@ -196,20 +222,21 @@ fn require_rows(spec: &ProgramSpec, k: usize, n: usize, rows: usize) -> Result<(
 
 #[cfg(test)]
 fn validate(spec: &ProgramSpec, k: usize, n: usize) -> std::result::Result<(), String> {
-    validate_output(spec, k, n, ProjectionOutput::Bf16)
+    validate_output(spec, k, n, ProjectionOutput::Bf16, ProjectionSchedule::RowTiled)
 }
 
-fn validate_output(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput) -> std::result::Result<(), String> {
+fn validate_output(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> std::result::Result<(), String> {
     let g = &spec.geometry;
     if k == 0 || n == 0 || k % 8 != 0 || n % 8 != 0
-        || spec.name != output.program_name(k, n)
+        || spec.name != schedule.name(output, k, n)
         || spec.capacity_rows == 0 || spec.capacity_rows > i32::MAX as u32
         || spec.scalar_kinds != b"i" || !spec.scratch.is_empty()
         || !spec.pointers.iter().map(String::as_str).eq(["x", "w", "out"])
         || g["width"].as_u64() != Some(k as u64) || g["outputs"].as_u64() != Some(n as u64)
         || g["output_dtype"].as_str() != Some(output.torch_dtype())
         || g["reduction"].as_str() != Some("ordered_k16")
-        || !valid_tiles(&g["tiles_by_rows"]) {
+        || !valid_tiles(&g["tiles_by_rows"])
+        || (schedule == ProjectionSchedule::Static && !g["tiles_by_rows"].as_array().is_some_and(Vec::is_empty)) {
         return Err("expected canonical K16 projection ABI, valid row tiles and positive signed32 row capacity".into());
     }
     Ok(())
@@ -339,7 +366,7 @@ mod tests {
             ..output }, 8, 7168).is_ok());
         let mut f32 = spec();
         f32.name.push_str("_f32"); f32.geometry["output_dtype"] = "torch.float32".into();
-        assert!(validate_output(&f32,5120,7168,ProjectionOutput::F32).is_ok());
+        assert!(validate_output(&f32,5120,7168,ProjectionOutput::F32,ProjectionSchedule::RowTiled).is_ok());
         assert!(validate(&f32,5120,7168).is_err());
     }
 

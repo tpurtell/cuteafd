@@ -133,8 +133,21 @@ pub fn spark_worlds(package: &str, intermediate: usize) -> Vec<usize> {
 /// Validate every hosted routed operand against its checkpoint family and derive
 /// one qualified storage recipe without inspecting any installed package tree.
 pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, layers: &[usize]) -> anyhow::Result<SparkRecipe> {
+    checkpoint_spark_recipe_impl(checkpoint, world, layers, false)
+}
+
+/// Header validation for Ergo's private, source-locked native registry only.
+/// The generic serving package registry remains strict. The caller must
+/// subsequently bind every actual typed program before admitting storage.
+pub fn checkpoint_ergo_native_recipe(checkpoint: &super::Checkpoint, world: usize, layers: &[usize]) -> anyhow::Result<SparkRecipe> {
+    checkpoint_spark_recipe_impl(checkpoint, world, layers, true)
+}
+
+fn checkpoint_spark_recipe_impl(checkpoint: &super::Checkpoint, world: usize, layers: &[usize],
+    ergo_native: bool) -> anyhow::Result<SparkRecipe> {
     use anyhow::{ensure, Context};
     let family = super::family::detect(checkpoint).context("Spark admission: unsupported checkpoint family")?;
+    ensure!(!ergo_native || family.id() == "ergo", "native Ergo recipe requires an Ergo checkpoint");
     let model = family.open(checkpoint)?;
     let intermediate = model.spec().moe.as_ref().context("Spark admission: checkpoint has no routed experts")?.intermediate;
     ensure!(!layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]),
@@ -175,8 +188,22 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
             .with_context(|| format!("Spark admission tensor {stem}"))?;
         let contract = model.experts(&operand)
             .with_context(|| format!("Spark admission tensor {stem}: no package for {}", operand.label()))?;
-        let recipe = spark_serving_recipe(&contract.package, intermediate, world)
-            .with_context(|| format!("Spark admission tensor {stem}"))?;
+        let recipe = if ergo_native {
+            // Actual SM121 registry has K32 native widths 1024, 672 and
+            // 704 (MXFP4 TP4/6), and K128 widths 512/640/768/1024/2048/4096
+            // for single-tier K4 MUL1. Pre-export sizing alone is not serving.
+            let supported = if operand.is_mxfp4(32) {
+                contract.package == "ergo:mxfp4" && [4,6].contains(&world)
+            } else {
+                operand.exl3_routed() == Some((4, crate::Exl3Codebook::Mul1))
+                    && contract.package == "ergo:exl3-k45-mul1"
+                    && [1,2,4,6,7,8].contains(&world)
+            };
+            ensure!(supported, "Ergo native Spark registry has no exact checkpoint program for {} TP{world}", contract.package);
+            spark_recipe(&contract.package, intermediate, world)
+        } else {
+            spark_serving_recipe(&contract.package, intermediate, world)
+        }.with_context(|| format!("Spark admission tensor {stem}"))?;
         ensure!(selected.as_ref().is_none_or(|(previous_pkg, previous)| {
             previous.same_ownership(&recipe)
                 && (!previous_pkg.contains(":exl3-") || previous_pkg == &contract.package)

@@ -12,7 +12,7 @@ namespace {
 // Top-k with warp-shuffle argmax rounds. The winner of each round is the
 // largest corrected score with the lowest expert index on ties, exactly as in
 // the shared-memory tree of `select_kernel`, so selections are identical.
-template<bool TransformLogits = false,bool Sigmoid = false>
+template<bool TransformLogits = false,bool Sigmoid = false,bool ErgoSlots = false>
 __global__ void __launch_bounds__(512) select_fast_kernel(float* scores,const float* bias,const float* bias_vl,
     const uint8_t* image_mask,uint32_t* ids,float* routing,int experts,int topk,float scale=1.5f) {
   const uint64_t row=blockIdx.x;const int tid=threadIdx.x;const int lane=tid&31,warp=tid>>5;
@@ -50,8 +50,34 @@ __global__ void __launch_bounds__(512) select_fast_kernel(float* scores,const fl
   }
   __syncthreads();
   if(tid<topk) {
-    float total=0;for(int j=0;j<topk;++j) total+=selected[j];
-    routing[row*topk+tid]=(selected[tid]/(total+1e-20f))*scale;
+    if constexpr (ErgoSlots) {
+      // CUDA torch.topk(sorted=false), 256 inputs: first all scores above
+      // the kth in source order, then kth ties in source order (ATen sbtopk).
+      constexpr unsigned mask = 0xff;
+      const uint32_t id = ids[row*8+tid];
+      const float score = selected[tid];
+      const float corrected = score + correction[id];
+      const float kth = __shfl_sync(mask, corrected, 7);
+      const bool tie = corrected == kth;
+      unsigned slot = 0;
+      for (int j=0; j<8; ++j) {
+        const unsigned other_id = __shfl_sync(mask, id, j);
+        const bool other_tie = __shfl_sync(mask, int(tie), j);
+        slot += (tie && !other_tie) || (tie == other_tie && other_id < id);
+      }
+      __syncwarp(mask);
+      selected[slot] = score;
+      ids[row*8+slot] = id;
+      __syncwarp(mask);
+      float sum = selected[tid];
+      for (int offset=4; offset>0; offset>>=1) sum += __shfl_down_sync(mask, sum, offset, 8);
+      const float total = __shfl_sync(mask, sum, 0);
+      const float weight = (score/(total+1e-20f))*scale;
+      routing[row*8+slot] = __bfloat162float(__float2bfloat16_rn(weight));
+    } else {
+      float total=0;for(int j=0;j<topk;++j) total+=selected[j];
+      routing[row*topk+tid]=(selected[tid]/(total+1e-20f))*scale;
+    }
   }
 }
 // DeepSeek V4 hash layers: experts come from tid2eid[token]; weights are the
@@ -284,6 +310,14 @@ extern "C" int32_t cuteafd_router_select(float* logits,const float* bias,const i
   } else {
     select_fast_kernel<true><<<rows,512,0,s>>>(logits,bias,bias,nullptr,ids,routing,experts,topk,route_scale);
   }
+  return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_ergo_router_select(float* logits,const float* bias,uint32_t* ids,
+    float* weights,int32_t rows,void* stream) {
+  if (!logits || !bias || !ids || !weights || rows<=0 || rows>4096) return cudaErrorInvalidValue;
+  // Ergo applies the BF16 rounding after both normalization and the 2*sqrt(2) gain.
+  select_fast_kernel<true,true,true><<<rows,512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      logits,bias,bias,nullptr,ids,weights,256,8,2.8284271247461903f);
   return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_router_select_softmax(const float* logits,uint32_t* ids,float* routing,

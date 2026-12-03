@@ -65,6 +65,7 @@ pub enum ModelEncoding {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
+    Ergo(Arc<ergo::ErgoEncoding>),
 }
 
 impl ModelEncoding {
@@ -107,6 +108,7 @@ impl ModelEncoding {
             Self::Inkling(encoding) => encoding.tokens().eos.clone(),
             Self::Hy4Flash(encoding) => encoding.tokens().eos.clone(),
             Self::Ernie55Flash(encoding) => encoding.eos_token_ids(),
+            Self::Ergo(encoding) => encoding.tokens().eos.clone(),
         }
     }
 
@@ -120,6 +122,7 @@ impl ModelEncoding {
             Self::Step5(encoding) => Some(encoding.tokens().think_close),
             Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
             Self::Ernie55Flash(encoding) => Some(encoding.think_close_token_id()),
+            Self::Ergo(encoding) => Some(encoding.tokens().think_close),
             Self::Muse(_) => None,
         }
     }
@@ -277,6 +280,7 @@ impl ModelProfile {
             }
             ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) => self.eos_token_ids.clone(),
             ModelEncoding::Ernie55Flash(encoding) => encoding.stop_token_ids(tools_declared),
+            ModelEncoding::Ergo(encoding) => encoding.stop_token_ids(tools_declared),
         }
     }
 }
@@ -293,7 +297,7 @@ mod admission;
 mod constraints;
 mod tools;
 pub mod chat;
-use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, muse, mistral, minimax, qwen4, step5};
+use chat::{deepseek, ergo, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, muse, mistral, minimax, qwen4, step5};
 pub use constraints::NativeConstraint;
 mod images;
 pub mod media;
@@ -723,6 +727,7 @@ enum Templated {
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
     Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
+    Ergo(Arc<ergo::ErgoEncoding>),
 }
 
 impl Templated {
@@ -733,7 +738,7 @@ impl Templated {
         match self {
             Self::Ernie55Flash(_) => ernie55_flash::thinking(body),
             Self::Glm(encoding) => glm5::resolve_glm_thinking(body, encoding.thinking_off()),
-            Self::Qwen(_) | Self::Lfm3(_) | Self::Kimi(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
+            Self::Qwen(_) | Self::Lfm3(_) | Self::Kimi(_) | Self::Ergo(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
             Self::Step5(_) => {
                 step5::prompt::validate_thinking(body)?;
                 Ok(glm5::GlmThinking { enabled: true, effort: None })
@@ -762,6 +767,7 @@ impl Templated {
 /// The family's generated-text parser in front of the OpenAI chunk generator.
 enum OutputProcessor {
     Ernie55Flash(glm5::GlmStreamProcessor<ChatGenerator, ernie55_flash::ErnieOutputParser>),
+    Ergo(glm5::GlmStreamProcessor<ChatGenerator, ergo::ErgoOutputParser>),
     Inkling(glm5::GlmStreamProcessor<ChatGenerator, inkling2::InklingOutputParser>),
     Hy4Flash(glm5::GlmStreamProcessor<ChatGenerator, hy4_flash::Hy4OutputParser>),
     Deepseek(glm5::GlmStreamProcessor<ChatGenerator, deepseek::parser::DeepseekOutputParser>),
@@ -779,6 +785,7 @@ impl OutputProcessor {
     fn process(self, input: impl futures::Stream<Item = InferenceChunk> + Send + 'static) -> ChatChunks {
         match self {
             Self::Ernie55Flash(processor) => Box::pin(processor.process(input)),
+            Self::Ergo(processor) => Box::pin(processor.process(input)),
             Self::Deepseek(processor) => Box::pin(processor.process(input)),
             Self::Glm(processor) => Box::pin(processor.process(input)),
             Self::Qwen(processor) => Box::pin(processor.process(input)),
@@ -913,8 +920,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Kimi shields while rendering. ERNIE's renderer keeps every caller-sourced
     // string (text, tool names, arguments, results and declarations) one
     // literal run, as the checkpoint encodes it; marker-only spans would split
-    // those BPE runs at marker boundaries.
-    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
+    // those BPE runs at marker boundaries. Ergo shields the final template inputs,
+    // including tool definitions, without touching tool-result ids.
+    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
     let audio_sources = if profile.capabilities.audio {
@@ -951,6 +959,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Families rendered from the checkpoint's own chat template.
     let glm = match &profile.encoding {
         ModelEncoding::Ernie55Flash(encoding) => Some(Templated::Ernie55Flash(encoding.clone())),
+        ModelEncoding::Ergo(encoding) => Some(Templated::Ergo(encoding.clone())),
         ModelEncoding::Glm(encoding) => Some(Templated::Glm(encoding.clone())),
         ModelEncoding::Qwen(encoding) => Some(Templated::Qwen(encoding.clone())),
         ModelEncoding::Lfm3(encoding) => Some(Templated::Lfm3(encoding.clone())),
@@ -1088,6 +1097,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
             Some((Templated::Hy4Flash(_), _, _)) => tools::ToolSyntax::Hy4Xml,
             Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
+            Some((Templated::Ergo(_), _, _)) => tools::ToolSyntax::ErgoJson,
             None => tools::ToolSyntax::Dsml,
         };
         tools::ToolConstraints::new(&converted.conversation.tools,
@@ -1126,6 +1136,19 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let expanded_media_probe = probe.as_ref().is_some_and(|p| !p.spec.media.is_empty() || !p.spec.audio.is_empty());
     let mut direct_literals = None;
     let (prompt, image_sources, processor) = match glm_request {
+        Some((Templated::Ergo(encoding), raw, thinking)) => {
+            let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
+            let tool_names = if offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>() }
+                else { Vec::new() };
+            let prompt = encoding.render_literals(&raw, thinking.enabled, &tool_names,
+                &mut |text| shield.literal(text, &profile.literal_tokens)).map_err(Rejection::bad)?;
+            let parser = ergo::ErgoOutputParser::new(ergo::ErgoParserOptions {
+                thinking: thinking.enabled,
+                tools: offered.then(|| converted.conversation.tools.clone()),
+                stop_sequences: converted.parsing_options.stop_sequences.clone(),
+            });
+            (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)))
+        }
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
             let (prompt, spans) = encoding.render(&raw, &thinking).map_err(Rejection::bad)?;
             direct_literals = Some(spans);

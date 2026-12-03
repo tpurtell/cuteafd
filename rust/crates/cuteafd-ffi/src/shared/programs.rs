@@ -6,7 +6,7 @@
 //! Callers name each program and pass its pointers in the documented order;
 //! [`Programs::with_manifest`] checks that order against the exporter's
 //! `dsv4_programs.json` so a stale image cannot silently shift arguments.
-use crate::NativeLibrary;
+use crate::{CuteafdDeviceBuffer, NativeLibrary};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -2858,6 +2858,50 @@ impl NativeLibrary {
         let f = *unsafe { self.lib.get::<Product>(b"cuteafd_load_bf16_product_f32") }?;
         let status = unsafe { f(a, b, dst, i64::try_from(n)?, stream) };
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("BF16 load product failed with {status}"))); }
+        Ok(())
+    }
+
+    /// Transpose already encoded checkpoint values or their F32 scale grid.
+    ///
+    /// # Safety
+    /// The mapped source and device destination must outlive the stream.
+    pub unsafe fn load_transpose_window(&self, src: &[u8], dst: CuteafdDeviceBuffer, element: usize,
+        n: usize, k: usize, k0: usize, rows: usize, stream: *mut c_void) -> Result<()> {
+        ensure!(matches!(element, 1|4) && n > 0 && k > 0 && rows > 0
+            && k0.checked_add(rows).is_some_and(|end| end <= k)
+            && n.checked_mul(rows).and_then(|v| v.checked_mul(element)) == Some(src.len())
+            && n.checked_mul(k).and_then(|v| v.checked_mul(element)) == Some(dst.bytes),
+            "transposed native window differs from owner");
+        type Transpose = unsafe extern "C" fn(*const u8,*mut c_void,i32,i32,i32,i32,i32,*mut c_void)->i32;
+        // SAFETY: exported by fp8_load_quant.cu with this signature.
+        let load = *unsafe { self.lib.get::<Transpose>(b"cuteafd_load_transpose_window") }?;
+        let status = unsafe { load(src.as_ptr(), dst.ptr, element.try_into()?, n.try_into()?, k.try_into()?,
+            k0.try_into()?, rows.try_into()?, stream) };
+        ensure!(status == 0, "native weight transpose failed with {status}");
+        Ok(())
+    }
+
+    /// Transpose a mapped [rows,n] BF16 window into the final [n,k] owner.
+    /// A scale destination selects the FP8-compact block-amax conversion.
+    ///
+    /// # Safety
+    /// The source must be device-visible. All operands must outlive the stream.
+    pub unsafe fn load_input_major_bf16(&self, src: &[u8], dst: CuteafdDeviceBuffer,
+        scales: Option<CuteafdDeviceBuffer>, n: usize, k: usize, k0: usize, rows: usize,
+        stream: *mut c_void) -> Result<()> {
+        let elements = n.checked_mul(k).context("input-major destination overflow")?;
+        ensure!(n > 0 && k > 0 && rows > 0 && [n,k,k0,rows].iter().all(|x| x%128 == 0)
+            && k0.checked_add(rows).is_some_and(|end| end <= k)
+            && n.checked_mul(rows).and_then(|v| v.checked_mul(2)) == Some(src.len())
+            && elements.checked_mul(if scales.is_some() { 1 } else { 2 }) == Some(dst.bytes)
+            && scales.is_none_or(|s| s.device_id == dst.device_id && s.bytes == elements/16384*4),
+            "input-major window differs from its admitted operand");
+        type Load = unsafe extern "C" fn(*const u8, *mut c_void, *mut f32, i32, i32, i32, i32, *mut c_void) -> i32;
+        // SAFETY: exported by fp8_load_quant.cu with this signature.
+        let load = *unsafe { self.lib.get::<Load>(b"cuteafd_load_input_major_bf16") }?;
+        let status = unsafe { load(src.as_ptr(), dst.ptr, scales.map_or(std::ptr::null_mut(), |s| s.ptr.cast()),
+            n.try_into()?, k.try_into()?, k0.try_into()?, rows.try_into()?, stream) };
+        ensure!(status == 0, "input-major weight load failed with {status}");
         Ok(())
     }
 

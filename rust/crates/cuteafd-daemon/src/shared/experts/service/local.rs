@@ -482,7 +482,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             };
             execution.defer(usize::from(extent.buffered_units), extent.staging_rows as usize, extent.owner)?;
             execution.prepare_waves(extent)?;
-            if partial_replies {
+            if partial_replies && !matches!(&execution, super::backend::Execution::ErgoExl3(_) | super::backend::Execution::ErgoMxfp4(_)) {
                 let programs = programs.as_ref().context("partial replies need the image's PROGRAMS.json")?;
                 let super::backend::Execution::Exl3(worker) = &mut execution else {
                     anyhow::bail!("partial replies are served by the EXL3 worker only");
