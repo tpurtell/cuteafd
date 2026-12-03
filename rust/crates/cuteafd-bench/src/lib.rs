@@ -39,6 +39,7 @@ pub mod sweep_verify;
 pub mod sustained;
 pub mod tables;
 pub mod text;
+pub mod throttle;
 
 pub use runner::{Bench, UsageToggle};
 

@@ -52,6 +52,9 @@ pub struct Point {
     /// GPU throttle report over the timed wave (`/v1/thermal`; absent without one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<Value>,
+    /// Whether this cell ran throttled, from `thermal`'s per-interval summary (`crate::throttle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<crate::throttle::Throttle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fabric: Option<Value>,
     /// Mapped-table counters over the timed wave alone.
@@ -351,7 +354,7 @@ fn measure(client: &Client, pass: u32, c: usize, phase: &str, repeat: Option<&Pr
     let mut per: Vec<f64> = ok.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
     let mut ttft: Vec<f64> = ok.iter().map(|r| r.chat.timing.ttft_s).collect();
     let point = Point { c, requests: ok.iter().map(|r| r.chat.timing.clone()).collect(), phase: phase.into(), aggregate_tok_s: aggregate(&ok), per_request_tok_s: median(&mut per),
-        ttft_s: median(&mut ttft), errors, thermal, fabric, mapped_tables, expert_usage, graph,
+        ttft_s: median(&mut ttft), errors, throttle: crate::throttle::of(thermal.as_ref()), thermal, fabric, mapped_tables, expert_usage, graph,
         context: c1.map(|x| x.0), seed: c1.map(|x| x.1),
         prompt_sha256: Some(crate::text::prompts_sha256(&prompts.timed)),
         prompt_tokens: c1.map(|_| ok[0].chat.timing.prompt_tokens),
@@ -579,9 +582,10 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
             let counters = phase_counters(&client);
             let window = crate::sustained::run(&client, c, concurrency, tokens)?;
             let after = phase_counters(&client);
+            let thermal = client.thermal_since(thermal_mark);
             sweep.points.push(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
                 per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
-                thermal: client.thermal_since(thermal_mark),
+                throttle: crate::throttle::of(thermal.as_ref()), thermal,
                 fabric: client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p)),
                 mapped_tables: mapped_interval(&counters.mapped_tables, &after.mapped_tables),
                 expert_usage: expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref()),

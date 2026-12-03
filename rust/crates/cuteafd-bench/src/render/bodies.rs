@@ -377,7 +377,8 @@ impl<'a> View<'a> {
             doc.text(x, 80.0, Font::new(11.0, t.ink2), &fit(sub, 11.0, headline_width));
         };
         let code_tokens = b.card.decode_of("code").and_then(|d| d.runs.first()).map_or(0, |r| r.completion_tokens);
-        big(doc, 0.0, "C1 CODE DECODE", &rate(code), "tps", &format!("{} · {code_tokens} tokens", self.report.server.configuration.thinking_label()),
+        let code_mark = if b.card.decode_of("code").is_some_and(|d| d.throttled()) { "throttled · " } else { "" };
+        big(doc, 0.0, "C1 CODE DECODE", &rate(code), "tps", &format!("{code_mark}{} · {code_tokens} tokens", self.report.server.configuration.thinking_label()),
             t.series[0]);
         decode_scaling(doc, t, self.report, headline_width + 24.0, 12.0, headline_width, 0.48);
         let prefill_x = 2.0 * (headline_width + 24.0);
@@ -399,7 +400,7 @@ impl<'a> View<'a> {
             doc.rect_attrs(bx + 70.0, y + 2.0, track * (d.tok_s / max).clamp(0.0, 1.0), 12.0, 3.0,
                 &format!(r#"fill="{color}" opacity="{dim}""#));
             doc.text(bx + bw, y + 12.0, Font::new(12.0, t.ink).anchor(Anchor::End).opacity(dim),
-                &format!("{warn}{}", rate(d.tok_s)));
+                &format!("{warn}{}{}", rate(d.tok_s), d.throttle_mark()));
         }
         let extra = by;
         doc.text(0.0, 102.0 + extra, Font::new(11.0, t.ink2), &fit(&self.report.capacity_line(), 11.0, w));
