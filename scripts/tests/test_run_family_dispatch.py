@@ -8357,7 +8357,6 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
     ("GATEWAY=on\n", "requires GATEWAY=off"),
     ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
-    ("CORE_VIEW=original\n", "unmeasured graph mode"),
 ])
 def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, message):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
@@ -8365,3 +8364,21 @@ def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, messa
         "CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-ernie55f --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("extra", [
+    "CORE_VIEW=original\n",
+    "CORE_VIEW=k6-compact\n",
+    "CORE_VIEW=fp8-compact\n",
+    "CORE_VIEW=k8-compact\nMLA_KV_CACHE=bf16\n",
+    "CORE_VIEW=k8-compact\nMLA_KV_CACHE=i8\n",
+    "CORE_VIEW=k8-compact\nSPECULATOR=off\n",
+    "CORE_VIEW=k8-compact\nDECODE_ROWS=32\n",
+])
+def test_ernie_public_launch_admits_envelope_fallback_without_explicit_reserve(tmp_path, extra):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert "--decode-graphs true" in serve

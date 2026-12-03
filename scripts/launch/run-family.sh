@@ -2259,11 +2259,6 @@ if [[ $family == ernie55_flash ]]; then
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
   [[ "$decode_graphs" == off || "$(get HOST_CACHE_BYTES 0)" == 0 ]] ||
     release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
-  if [[ "$decode_graphs" == on && -z "$(get GPU_GRAPH_RESERVE)" ]]; then
-    [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
-       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS 128)" == 128 ]] ||
-      release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
-  fi
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE

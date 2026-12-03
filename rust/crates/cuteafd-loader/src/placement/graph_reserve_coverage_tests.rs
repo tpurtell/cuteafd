@@ -169,8 +169,11 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let layout = crate::families::hy4::graph_reserve::Layout::resolve(ranks, if ranks == 1 { 4 } else { 6 }, attention);
         push(Hy4, (0..ranks).map(|rank| crate::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes).collect());
         let sparks = if ranks == 1 { 2 } else { 0 };
-        let measured = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks).unwrap();
-        push(Ernie55Flash, vec![working(measured); ranks]);
+        let layout = crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks);
+        let values = (0..ranks).map(|rank| crate::serving_capacity::ernie55_graphs::reserve_policy(layout, ranks, rank, true).unwrap())
+            .filter(|policy| policy.source == "working-set reserve").map(|policy| policy.bytes).collect::<Vec<_>>();
+        assert_eq!(values.len(), ranks);
+        push(Ernie55Flash, values);
         push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
@@ -235,6 +238,11 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                     let layout = Hy4GraphLayout::resolve(ranks, sparks);
                     assert!(crate::serving_capacity::hy4_graphs::reserve_policy(layout, ranks, rank, true).unwrap().bytes > 0,
                         "Hy4-flash {ranks}x + {sparks} Sparks");
+                    let ernie = crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(ranks, sparks);
+                    assert!(crate::serving_capacity::ernie55_graphs::reserve_policy(ernie, ranks, rank, true).unwrap().bytes > 0,
+                        "ERNIE 5.5 Flash {ranks}x + {sparks} Sparks");
+                    assert!(crate::serving_capacity::ernie55_graphs::reserve_policy(None, ranks, rank, true).unwrap().bytes > 0,
+                        "ERNIE 5.5 Flash envelope {ranks}x + {sparks} Sparks");
                 }
                 assert!(crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes > 0);
                 // V4: every shape, traced or provisional.

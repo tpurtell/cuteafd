@@ -329,17 +329,6 @@ pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
     matches!((gpus, sparks), (1, 2) | (2, 0))
 }
 
-/// Measured K8/FP8/bundled dSpark graph charge for the two qualified
-/// topologies only. The caller must also check the actual checkpoint and
-/// execution geometry, as FitRequest::graph_working_set does.
-pub(crate) fn measured_k8_graph_working_set(gpus: usize, sparks: usize)
-    -> Option<crate::placement::graph_reserve::WorkingSet> {
-    serving_topology(gpus, sparks).then_some(crate::placement::graph_reserve::WorkingSet {
-        w1: 84 << 20, step_growth: 14 << 20,
-        capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
-    })
-}
-
 
 /// The common eager serving admission parameters, independent of CLI and
 /// scheduler. Graph and host calibration are mutually exclusive; host retention uses staged exact marks.
@@ -396,52 +385,59 @@ impl FitRequest {
         crate::placement::inventory::GraphSet::budget(&budgets).items(rank).into_iter().next()
     }
 
-    /// C-stage native graph census: #3323 max and #3380 min.
-    /// Both have all 672 section keys (42 layers x 8 widths x 2 sites).
-    /// Min single-capture growth was 4 MiB; max each rank 2 MiB.
-    fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
-        -> Option<crate::placement::graph_reserve::WorkingSet> {
-        let gpus = self.gpu_bytes.len();
-        if !serving_topology(gpus, self.spark_bytes.len())
-            || view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
+    pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
+        -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
+        if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
             || !self.drafter || self.decode_rows != 64 || self.stage_rows != 128
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
-        measured_k8_graph_working_set(gpus, self.spark_bytes.len())
+        crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(
+            self.gpu_bytes.len(),
+            self.spark_bytes.len(),
+        )
+    }
+
+    #[cfg(test)]
+    fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
+        -> Option<crate::placement::graph_reserve::WorkingSet> {
+        crate::serving_capacity::ernie55_graphs::working_set(self.graph_layout(cfg, view), 0)
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {
-        use crate::placement::graph_reserve::{GRAPH_CHUNK, resolve_working_set};
+        use crate::placement::graph_reserve::{GRAPH_CHUNK, GraphFamily, envelope_bytes, resolve_envelope, resolve_working_set};
+        use crate::serving_capacity::ernie55_graphs;
         if self.graph_reserve.is_empty() { return Ok(()); }
-        let measured = self.graph_working_set(cfg, view);
-        ensure!(self.graph_reserve.len() == self.gpu_bytes.len()
-            && self.graph_reserve.iter().zip(&self.gpu_bytes).enumerate().all(|(rank, (policy, &cap))|
-                policy.bytes > 0 && policy.bytes.is_multiple_of(GRAPH_CHUNK) && policy.bytes < cap
-                && (policy.source == "user total" || measured.is_some_and(|census|
-                    resolve_working_set(None, None, None, rank, census).is_ok_and(|expected| *policy == expected)))),
-            "ERNIE graph budget must be the exact measured working-set policy or a positive, 2 MiB-aligned explicit total per GPU");
-        if measured.is_none() {
-            ensure!(self.pool.requested.is_some_and(|tokens| tokens >= (2 << 20)),
-                "ERNIE unmeasured graph mode requires an explicit pool of at least 2 Mi tokens");
-            ensure!(matches!(self.onboard, Onboard::Layers(_)),
-                "ERNIE unmeasured graph mode requires explicit RTX expert layers");
-        }
+        let gpus = self.gpu_bytes.len();
+        let layout = self.graph_layout(cfg, view);
+        ensure!(self.graph_reserve.len() == gpus
+            && self.graph_reserve.iter().zip(&self.gpu_bytes).enumerate().all(|(rank, (policy, &cap))| {
+                if policy.bytes == 0 || !policy.bytes.is_multiple_of(GRAPH_CHUNK) || policy.bytes >= cap {
+                    return false;
+                }
+                if policy.source == "user total" {
+                    return true;
+                }
+                match layout.and_then(|l| ernie55_graphs::working_set(Some(l), rank)) {
+                    Some(census) => resolve_working_set(None, None, None, rank, census)
+                        .is_ok_and(|expected| *policy == expected),
+                    None => policy.source == "family × ranks envelope"
+                        && resolve_envelope(None, None, None, rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank))
+                            .is_ok_and(|base| policy.base_bytes == base.base_bytes
+                                && (*policy == base || policy.extra_source == "user override")),
+                }
+            }),
+            "ERNIE graph budget must be the exact working-set/envelope policy or a positive, 2 MiB-aligned explicit total per GPU");
         Ok(())
     }
 
     fn resolve_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Result<Vec<crate::placement::graph_reserve::Resolved>> {
-        use crate::placement::graph_reserve;
-        let measured = self.graph_working_set(cfg, view);
-        (0..self.gpu_bytes.len()).map(|rank| {
-            let policy = if let Some(census) = measured {
-                graph_reserve::current_working_set(rank, census)?
-            } else {
-                graph_reserve::current(rank, false, 0, 0)?
-            };
-            ensure!(measured.is_some() || policy.source == "user total",
-                "ERNIE graph mode has no measured working set; set explicit per-rank GPU_GRAPH_RESERVE with fixed pool/layers or use DECODE_GRAPHS=off");
+        use crate::serving_capacity::ernie55_graphs;
+        let layout = self.graph_layout(cfg, view);
+        let gpus = self.gpu_bytes.len();
+        (0..gpus).map(|rank| {
+            let policy = ernie55_graphs::reserve_policy(layout, gpus, rank, true)?;
             ensure!(policy.bytes > 0,
                 "ERNIE GPU_GRAPH_RESERVE must be a positive per-rank total; use DECODE_GRAPHS=off for eager mode");
             Ok(policy)
@@ -1137,9 +1133,9 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     assert!(request.clone().record_preweight(vec![]).is_err());
 
     // Both exact serving topologies use one rank-local reserve owner; graph
-    // policy must be explicitly supplied even if the generic resolver could
-    // invent an envelope. No environment mutation, no live host state.
-    use crate::placement::graph_reserve::resolve;
+    // reserve resolves through working-set census or family envelope fallback,
+    // without requiring environment mutation or live host state.
+    use crate::placement::graph_reserve::{GraphFamily, envelope_bytes, resolve, resolve_envelope};
     let graph_opts = EagerServing { decode_graphs: true, ..opts };
     for (gpus, sparks) in [(1, 2), (2, 0)] {
         let policies = (0..gpus).map(|rank|
@@ -1164,7 +1160,40 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             host_cache_enabled: true, ..graph_opts }).is_err());
         assert!(FitRequest { host_cache_enabled: true, prefix_mark_slots: 2,
             ..graph.clone() }.validate_host_retention(cfg.routed_layers().len()).is_err());
-        assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
+        // Explicit user-total and unmeasured envelope reserves both allow Onboard::Auto and auto pool.
+        let auto_user = FitRequest {
+            onboard: Onboard::Auto,
+            pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+            ..graph.clone()
+        }.for_eager_serving(&cfg, CoreView::Original, graph_opts)?;
+        assert!(matches!(auto_user.onboard, Onboard::Auto));
+        let envelope = FitRequest {
+            onboard: Onboard::Auto,
+            pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+            graph_reserve: (0..gpus)
+                .map(|rank| resolve_envelope(None, None, None, rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank)))
+                .collect::<std::result::Result<_, _>>()?,
+            ..graph.clone()
+        };
+        for view in [CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
+            let admitted = envelope.clone().for_eager_serving(&cfg, view, graph_opts)?;
+            assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        }
+        // Unmeasured non-default MLA KV, non-64 decode rows, and no-drafter all admit with envelope + auto fit.
+        for format in ["bf16", "i8", "i8:i8", "i4", "i4:i8"] {
+            let unmeasured = FitRequest {
+                formats: KvFormats { mla: format.parse()?, ..KvFormats::DEFAULT },
+                ..envelope.clone()
+            };
+            assert!(unmeasured.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok(), "{format}");
+        }
+        for unmeasured in [
+            FitRequest { decode_rows: 32, ..envelope.clone() },
+            FitRequest { drafter: false, ..envelope.clone() },
+        ] {
+            assert!(unmeasured.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
+        }
+        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
@@ -1172,7 +1201,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             assert!(FitRequest { graph_reserve: bad, ..graph.clone() }.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
-        // policy cannot be attached to an unmeasured core or row geometry.
+        // working-set policy object cannot be attached to an unmeasured core or row geometry.
         let census = graph.graph_working_set(&cfg, CoreView::K8Compact).unwrap();
         let measured = FitRequest { onboard: Onboard::Auto,
             pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
@@ -1198,8 +1227,6 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         assert!(measured.for_eager_serving(&cfg, CoreView::K8Compact,
             EagerServing { host_cache_enabled: true, ..graph_opts }).is_err());
-        graph.pool.requested = Some((2 << 20) - UNIT_TOKENS);
-        assert!(graph.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
     }
     let mut host = request.clone();
     host.pool.requested = Some(2 << 20);
