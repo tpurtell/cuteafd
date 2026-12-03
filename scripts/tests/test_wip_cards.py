@@ -701,6 +701,63 @@ def test_summary_ratio_is_unmatched_when_one_arm_mixes_prompt_identities(tmp_pat
     assert 'unmatched_medians' not in c1 and 'unmatched_prompt_repeats' not in c1
 
 
+def test_summary_records_each_decode_cells_throttle(entry, tmp_path):
+    job = make(entry, tmp_path)
+    report_dir = Path(job['state']) / 'reports' / 'one'
+    report_dir.mkdir(parents=True)
+    capped = {'covered_s': 1.4, 'throttle_s': 1.4, 'fraction': 1.0, 'throttled': True, 'reasons': ['sw_power_cap'],
+              'sm_clock_mean_mhz': 1800.0, 'power_limit_mean_w': 400.0}
+    free = {'covered_s': 2.0, 'throttle_s': 0.0, 'fraction': 0.0, 'throttled': False}
+    card = {'decode': [{'content': 'code', 'tok_s': 160.0, 'throttle': capped}],
+            'concurrency': [{'width': 8, 'aggregate_tok_s': 420.0, 'throttle': free}]}
+    (report_dir / 'report.json').write_text(json.dumps({'baseline': {'card': card}}))
+    row = cards.summarize_job(job, 0)
+    assert row['throttle'] == {'C1': capped, 'C8': free}
+    assert cards.throttled(row, 'C1') and not cards.throttled(row, 'C8') and not cards.throttled(row, '8K')
+    assert cards.metric_value(row, 'C1') is None and cards.metric_value(row, 'C8') == 420.0
+    state = tmp_path / 'sweep'
+    (state / 'reports' / 'd').mkdir(parents=True)
+    points = [{'c': 1, 'phase': 'levels', 'aggregate_tok_s': 155.4, 'throttle': capped},
+              {'c': 8, 'phase': 'levels', 'aggregate_tok_s': 600.0, 'throttle': free}]
+    (state / 'reports' / 'd' / 'sweep.json').write_text(json.dumps({'points': points, 'prefill': []}))
+    row = cards.summarize_job(dict(card='c', arm='a', repeat=1, simulated=False, state=str(state),
+                                   entry=dict(name='d', profile='panels:', levels=[1, 8], set={}, sparks=[])), 0)
+    assert row['throttle'] == {'sweep C1': capped, 'sweep C8': free}
+
+
+def test_summary_leaves_throttled_cells_out_of_medians_and_pairs_with_counts(tmp_path):
+    capped = {'throttle_s': 1.4, 'fraction': 1.0, 'throttled': True, 'reasons': ['sw_power_cap'],
+              'sm_clock_mean_mhz': 1807.0, 'power_limit_mean_w': 400.0}
+    def row(arm, repeat, c1, sweep, throttle=None):
+        made = dict(card='c', arm=arm, repeat=repeat, status='pass', simulated=False, C1=c1, **{'sweep C1': sweep})
+        if throttle:
+            made['throttle'] = throttle
+        return made
+    rows = [row('a', 1, 200.0, 207.8), row('b', 1, 202.0, 204.6),
+            row('a', 2, 240.0, 155.4, {'sweep C1': capped}), row('b', 2, 238.0, 198.0),
+            row('a', 3, 220.0, 200.0), row('b', 3, 222.0, 202.0, {'C1': {'throttled': False}})]
+    medians, paired = cards.summary_math(rows, ['a', 'b'], ('C1', 'sweep C1'))
+    a = next(m for m in medians if m['arm'] == 'a')
+    # a's capped r2 sweep C1 (155.4) is out of its median: median(207.8, 200.0).
+    assert a['sweep C1'] == pytest.approx(203.9) and a['throttled'] == {'sweep C1': 1}
+    assert 'throttled' not in next(m for m in medians if m['arm'] == 'b')
+    sweep = next(p for p in paired if p['metric'] == 'sweep C1')
+    assert sweep['pairs'] == 2 and sweep['throttle_excluded_repeats'] == [2]
+    c1 = next(p for p in paired if p['metric'] == 'C1')
+    assert c1['pairs'] == 3 and 'throttle_excluded_repeats' not in c1
+    cards.write_summary(tmp_path, rows, {'a': {}, 'b': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert '| c | sweep C1 | 203.9 | 202 |' in text and '| 2 (+1 throttled) |' in text
+    assert '## Throttled Decode Cells' in text and 'c sweep C1 b/a: 1 pair(s)' in text
+    assert '| c | a | 2 | sweep C1 | 155.4 | 1.4 | 1 | sw_power_cap | 1807 | 400 |' in text
+    # Nothing throttled: no section and plain pair counts.
+    for r in rows:
+        r.pop('throttle', None)
+    cards.write_summary(tmp_path, rows, {'a': {}, 'b': {}})
+    text = (tmp_path / 'summary.md').read_text()
+    assert 'Throttled' not in text and 'throttled)' not in text
+
+
 def test_matched_prompts_mixed_old_new_pair_fails_whole_not_per_metric(tmp_path):
     # Under --matched-prompts the old arm's seeded C1 nonce and the new arm's fixed
     # tag tokenize differently, so the strict whole-pair attestation fails both rows;

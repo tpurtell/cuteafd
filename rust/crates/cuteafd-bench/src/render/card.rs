@@ -139,7 +139,9 @@ pub fn card_svg(report: &Report) -> String {
         doc.text(pad, 330.0 + shift, Font::new(18.0, t.ink2), &fit(reason, 18.0, WIDTH - 2.0 * pad));
         doc.text(pad, 386.0 + shift, Font::new(15.0, t.muted), "Planner-only qualification; no performance measured");
     } else {
-        huge(&mut doc, pad, "C1 CODE DECODE", &rate(code), &format!("{} · one request", c.thinking_label()), t.series[0]);
+        // First, so fitting a long sub-label never cuts it off.
+        let code_mark = if baseline.and_then(|b| b.card.decode_of("code")).is_some_and(|d| d.throttled()) { "throttled · " } else { "" };
+        huge(&mut doc, pad, "C1 CODE DECODE", &rate(code), &format!("{code_mark}{} · one request", c.thinking_label()), t.series[0]);
         bodies::decode_scaling(&mut doc, &t, r, pad + column_width + gap, METRIC_BASELINE + shift, column_width - 60.0, 1.0);
         let prefill_x = pad + 2.0 * (column_width + gap);
         match prefill {
@@ -161,7 +163,7 @@ pub fn card_svg(report: &Report) -> String {
             doc.rect_attrs(bx + 90.0, y + 4.0, track * (d.tok_s / max).clamp(0.0, 1.0), 16.0, 4.0,
                 &format!(r#"fill="{color}" opacity="{dim}""#));
             doc.text(bx + bw, y + 18.0, Font::new(16.0, t.ink).anchor(Anchor::End).bold().opacity(dim),
-                &format!("{} tps", rate(d.tok_s)));
+                &format!("{} tps{}", rate(d.tok_s), d.throttle_mark()));
         }
     }
     // Hardware, options, build and badge.

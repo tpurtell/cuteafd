@@ -110,6 +110,24 @@ def record_prompt_identity(row, metric, sha, prompts):
         row['decode_prompts'] = prompts
 
 
+def throttled(row, metric):
+    """Whether a row's decode metric ran throttled: its own request interval's
+    record (cuteafd-bench `throttle::Throttle`, kept as `row['throttle'][metric]`)."""
+    return bool(((row.get('throttle') or {}).get(metric) or {}).get('throttled'))
+
+
+def record_throttle(row, metric, record):
+    """Keeps a decode metric's throttle record from its card entry or sweep point."""
+    if isinstance(record, dict):
+        row.setdefault('throttle', {})[metric] = record
+
+
+def metric_value(row, metric):
+    """A row's numeric metric, or None when absent or measured throttled."""
+    value = row.get(metric)
+    return value if isinstance(value, (int, float)) and not throttled(row, metric) else None
+
+
 FAILURE = re.compile(r'(?i)(\berror\b|\bpanicked\b|\bfatal\b|\bfailed\b|undefined symbol|no such file|refus|exited:|timed out|out of memory|traceback)')
 @functools.lru_cache(maxsize=None)
 def bench_panels(binary='cuteafd'):
@@ -2557,10 +2575,12 @@ def summarize_job(job, exit_code):
         quality = baseline.get('quality') or {}
         checks = quality.get('checks', [])
         fidelity = next((c for c in checks if c['id'] == 'fidelity'), {})
-        record_prompt_identity(row, 'C1', next((d.get('prompt_sha256') for d in card.get('decode', []) if d['content'] == 'code'), None),
-                               card.get('decode_prompts'))
-        record_prompt_identity(row, 'C8', next((c.get('prompt_sha256') for c in card.get('concurrency', []) if c['width'] == 8), None),
-                               card.get('decode_prompts'))
+        code = next((d for d in card.get('decode', []) if d['content'] == 'code'), {})
+        c8 = next((c for c in card.get('concurrency', []) if c['width'] == 8), {})
+        record_prompt_identity(row, 'C1', code.get('prompt_sha256'), card.get('decode_prompts'))
+        record_prompt_identity(row, 'C8', c8.get('prompt_sha256'), card.get('decode_prompts'))
+        record_throttle(row, 'C1', code.get('throttle'))
+        record_throttle(row, 'C8', c8.get('throttle'))
         row.update(C1=next((d['tok_s'] for d in card.get('decode', []) if d['content'] == 'code'), None), C8=next((c['aggregate_tok_s'] for c in card.get('concurrency', []) if c['width'] == 8), None), **{'8K': (card.get('prefill') or {}).get('tok_s'), '8K w/tail': (card.get('prefill_tail') or {}).get('tok_s')}, kl=fidelity.get('metrics', {}).get('kl'), top1=fidelity.get('metrics', {}).get('top1'), cache=next((c for c in checks if c['id'] in ('cache_exact', 'cache')), None), spec=next((c for c in checks if 'spec' in c['id']), None), pool=(card.get('capacity') or {}).get('kv_tokens'), readiness_s=report.get('server', {}).get('readiness_s'), report=str(reports[0]), quality=quality.get('status'))
         # Report/panel statuses serialize as 'failed'; Rust CheckStatus as 'fail'.
         failed = {'fail', 'failed'}
@@ -2657,6 +2677,7 @@ def summarize_job(job, exit_code):
                 row[key] = point['aggregate_tok_s']
                 if point['phase'] != 'sustained':
                     record_prompt_identity(row, key, point.get('prompt_sha256'), sweep.get('decode_prompts'))
+                record_throttle(row, key, point.get('throttle'))
             verify = sweep.get('verify')
             if verify:
                 row['verify_shapes'] = verify_rows(verify)
@@ -2940,7 +2961,7 @@ def median_identities(rows, card, arm, metric):
     """Prompt identities of every row behind one arm's median of `metric`
     (paired or not): {None} for earlier builds, one hash for a fixed set."""
     return {prompt_identity(r, metric) for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass'
-            and not r['simulated'] and isinstance(r.get(metric), (int, float))}
+            and not r['simulated'] and metric_value(r, metric) is not None}
 
 
 def summary_math(rows, arm_names, metrics=METRICS):
@@ -2948,14 +2969,22 @@ def summary_math(rows, arm_names, metrics=METRICS):
     for card in sorted({r['card'] for r in rows}):
         for arm in arm_names:
             group = [r for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass' and not r['simulated']]
-            medians.append(dict(card=card, arm=arm, **{m: statistics.median([r[m] for r in group if isinstance(r.get(m), (float, int))]) if any(isinstance(r.get(m), (float, int)) for r in group) else None for m in metrics}))
+            # A cell measured throttled is left out of its arm's median (and its pairs).
+            values = {m: [v for v in (metric_value(r, m) for r in group) if v is not None] for m in metrics}
+            excluded = {m: n for m in metrics if (n := sum(1 for r in group if isinstance(r.get(m), (float, int)) and throttled(r, m)))}
+            medians.append(dict(card=card, arm=arm, **{m: statistics.median(values[m]) if values[m] else None for m in metrics},
+                                **({'throttled': excluded} if excluded else {})))
         for candidate, baseline in arm_pairs(arm_names):
             for m in metrics:
-                deltas, percentages, unmatched = [], [], []
+                deltas, percentages, unmatched, throttled_pairs = [], [], [], []
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
                     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                        # Either arm's cell ran throttled: the pair compares power caps, not builds.
+                        if throttled(pair[baseline], m) or throttled(pair[candidate], m):
+                            throttled_pairs.append(repeat)
+                            continue
                         # A decode rate follows its prompt's greedy text and draft
                         # acceptance: pair only arms that sent the same prompts
                         # (both fixed and equal, or both from earlier builds).
@@ -2976,7 +3005,8 @@ def summary_math(rows, arm_names, metrics=METRICS):
                 mixed = bool(before and after) and (len(before) > 1 or len(after) > 1 or before != after)
                 paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
                                    **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
-                                   **({'unmatched_medians': True} if mixed else {})))
+                                   **({'unmatched_medians': True} if mixed else {}),
+                                   **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {})))
     return medians, paired
 
 
@@ -3070,6 +3100,21 @@ def write_summary(state, rows, arms):
             for p in unmatched) + '. The arms sent different prompts (one build predates fixed decode prompts, '
             'or the prompt set changed), so their greedy text and draft acceptance differ; their Ratio shows '
             '"unmatched". (Under --matched-prompts such a pair fails whole, on its prompt token hashes.)\n\n')
+    throttled_cells = [(r, m, (r.get('throttle') or {}).get(m) or {}) for r in rows for m in sorted(r.get('throttle') or {})
+                       if throttled(r, m) and r['status'] == 'pass' and not r['simulated']]
+    if throttled_cells:
+        excluded = [p for p in paired if p.get('throttle_excluded_repeats')]
+        text += ('## Throttled Decode Cells\n\nMeasured with a GPU throttle reason active for at least '
+                 'a tenth of their own request interval; left out of medians and Paired %'
+                 + (' (' + ', '.join(f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}: "
+                                    f"{len(p['throttle_excluded_repeats'])} pair(s)" for p in excluded) + ')' if excluded else '')
+                 + '.\n\n| Card | Arm | Repeat | Metric | Value | Throttled s | Share | Reasons | SM MHz | Power limit W |\n'
+                 '| --- | --- | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: |\n')
+        for r, m, t in throttled_cells:
+            text += (f"| {r['card']} | {r['arm']} | {r['repeat']} | {m} | {cell(r.get(m))} | {cell(t.get('throttle_s'))} | "
+                     f"{cell(t.get('fraction'))} | {', '.join(t.get('reasons') or [])} | {cell(t.get('sm_clock_mean_mhz'))} | "
+                     f"{cell(t.get('power_limit_mean_w'))} |\n")
+        text += '\n'
     multipass = sorted({r['headline_pass'] for r in rows if r.get('headline_pass')})
     if multipass:
         text += ('Headline speed is the final same-server pass (pass ' + '/'.join(map(str, multipass)) + ' of each '
@@ -3098,7 +3143,9 @@ def write_summary(state, rows, arms):
                     # The medians span repeats whose arms sent different decode
                     # prompts: their ratio is not a speed change, so it is not shown.
                     shown = 'unmatched' if pair.get('unmatched_prompt_repeats') or pair.get('unmatched_medians') else cell(ratio)
-                    cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {pair.get('pairs', 0)}")
+                    skipped = len(pair.get('throttle_excluded_repeats') or [])
+                    count = f"{pair.get('pairs', 0)}" + (f" (+{skipped} throttled)" if skipped else '')
+                    cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {count}")
                 note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
         text += '\n'

@@ -84,14 +84,15 @@ pub(crate) fn card_wave_texts(attempt: u64, width: usize, wave_index: usize) -> 
     speed::distinct_texts(width, wave_index, |stream| card_tag(attempt, &format!("c{width}/wave{wave_index}/s{stream}")))
 }
 
-fn concurrent_rate(results: Vec<common::Timed>, warmup_s: f64, prompts: &str, prompt_sha256: String) -> ConcurrentRate {
+fn concurrent_rate(results: Vec<common::Timed>, warmup_s: f64, prompts: &str, prompt_sha256: String,
+    throttle: Option<crate::throttle::Throttle>) -> ConcurrentRate {
     let mut per: Vec<_> = results.iter().map(|r| r.chat.timing.decode_tok_s()).collect();
     let first = results.iter().map(common::Timed::first).fold(f64::INFINITY, f64::min);
     let last = results.iter().map(common::Timed::last).fold(0.0, f64::max);
     ConcurrentRate { width: results.len(), aggregate_tok_s: common::aggregate(&results),
         per_stream_median_tok_s: common::median(&mut per), decode_s: (last - first).max(0.0), warmup_s,
         runs: results.into_iter().map(|r| ConcurrentTiming { sent_s: r.sent, timing: r.chat.timing }).collect(),
-        prompts: Some(prompts.into()), prompt_sha256: Some(prompt_sha256) }
+        prompts: Some(prompts.into()), prompt_sha256: Some(prompt_sha256), throttle }
 }
 
 struct Run<'a> {
@@ -162,18 +163,22 @@ fn decode_content(run: &mut Run<'_>) -> Result<()> {
         let before = common::draft_counters(client);
         let text = card_decode_text(run.attempt, content, prompt);
         let prompt_sha256 = crate::text::prompt_sha256(&text);
+        // This request's own throttle window: a capped C1 is flagged, not averaged away.
+        let thermal_mark = client.thermal_mark();
         let chat = client.chat(plain(client, &text, DECODE_TOKENS), None)
             .with_context(|| format!("{content} decode"))?;
+        let throttle = crate::throttle::of(client.thermal_since(thermal_mark).as_ref());
         let after = common::draft_counters(client);
         if let Some(phase) = client.fabric_since(fabric_mark, &format!("decode/{content}/c1"), true) {
             run.baseline.fabric.push(phase);
         }
         if *content == "code" {
             run.baseline.card.concurrency.push(concurrent_rate(vec![common::Timed { sent: 0.0, chat: chat.clone() }],
-                run.baseline.card.warmup_s.unwrap_or_default(), "code", prompt_sha256.clone()));
+                run.baseline.card.warmup_s.unwrap_or_default(), "code", prompt_sha256.clone(), throttle.clone()));
         }
         run.baseline.card.decode.push(ContentRate { content: content.to_string(), tok_s: chat.timing.decode_tok_s(),
-            runs: vec![chat.timing], acceptance: common::acceptance(before, after), prompt_sha256: Some(prompt_sha256) });
+            runs: vec![chat.timing], acceptance: common::acceptance(before, after), prompt_sha256: Some(prompt_sha256),
+            throttle });
         run.publish();
     }
     Ok(())
@@ -222,13 +227,15 @@ pub fn run(client: &Client, info: &ServerInfo, progress: &Progress, run_id: &str
         client.check()?;
         let fabric_mark = client.fabric_mark();
         let texts = card_wave_texts(attempt, width, 0);
+        let thermal_mark = client.thermal_mark();
         let batch = speed::send_wave(client, &texts, SWEEP_TOKENS).into_iter().collect::<Result<Vec<_>>>()
             .with_context(|| format!("C{width} decode"))?;
+        let throttle = crate::throttle::of(client.thermal_since(thermal_mark).as_ref());
         if let Some(phase) = client.fabric_since(fabric_mark, &format!("decode/distinct/c{width}"), true) {
             run.baseline.fabric.push(phase);
         }
         run.baseline.card.concurrency.push(concurrent_rate(batch, warmup_s, speed::DISTINCT_PROMPTS,
-            crate::text::prompts_sha256(&texts)));
+            crate::text::prompts_sha256(&texts), throttle));
         run.publish();
     }
     // The fit is only an initial estimate; the served tokenizer determines length.
@@ -1185,13 +1192,17 @@ mod tests {
     use super::*;
     use crate::report::Check;
 
-    fn content_acceptance_fixture(counters: bool) -> Vec<ContentRate> {
+    /// A fake server for the card's three C1 decodes: `/v1/stats` around each
+    /// request (draft counters when `counters`), and with `thermal` a sampler whose
+    /// per-interval summary shows the prose request power-capped throughout.
+    fn content_fixture(counters: bool, thermal: bool) -> Vec<ContentRate> {
         use std::io::{Read, Write};
         use std::sync::{Arc, atomic::AtomicBool};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            for step in 0..9 {
+            let mut chats = 0usize;
+            for _ in 0..CONTENT.len() * (4 + usize::from(thermal)) {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                 let mut request = Vec::new();
@@ -1201,8 +1212,7 @@ mod tests {
                     request.push(byte[0]);
                 }
                 let headers = String::from_utf8(request).unwrap();
-                let chat = step % 3 == 1;
-                assert!(headers.starts_with(if chat { "POST /v1/chat/completions " } else { "GET /v1/stats " }));
+                let chat = headers.starts_with("POST /v1/chat/completions ");
                 let length = headers.lines().find_map(|line| line.split_once(':')
                     .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                     .map(|(_, value)| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
@@ -1211,15 +1221,28 @@ mod tests {
                 let response = if chat {
                     let body: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(body["max_tokens"], DECODE_TOKENS);
-                    let (content, prompt) = CONTENT[step / 3];
+                    let (content, prompt) = CONTENT[chats];
                     // The exact fixed text of a first attempt, in every launch.
                     assert_eq!(body["messages"][0]["content"], card_decode_text(0, content, prompt));
+                    chats += 1;
                     "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_string()
-                } else if counters {
-                    let completed = step / 3 + usize::from(step % 3 == 2);
-                    json!({"totals": {"drafted_tokens": 100 + 8 * completed,
-                        "accepted_drafts": 20 + 6 * completed}}).to_string()
-                } else { "{}".into() };
+                } else if headers.starts_with("GET /v1/thermal?from=") {
+                    // The request just served: prose (the second) ran capped for all of it.
+                    let capped = chats == 2;
+                    let (any, clock, limit) = if capped { (1.4, 1800.0, 400.0) } else { (0.0, 2740.0, 520.0) };
+                    json!({"now_s": 12.0, "available": true, "window": {"from_s": 10.0, "to_s": 11.4, "seconds": 1.4,
+                        "gpus": [{"index": 0, "interval": {"covered_s": 1.4, "sm_clock_mean_mhz": clock,
+                            "power_limit_mean_w": limit,
+                            "throttle_s": {"sw_power_cap": any, "sw_thermal": 0.0, "hw_thermal": 0.0, "hw_power_brake": 0.0, "any": any}}}]}})
+                        .to_string()
+                } else if headers.starts_with("GET /v1/thermal ") {
+                    if thermal { json!({"now_s": 10.0, "available": true}).to_string() } else { "{}".into() }
+                } else {
+                    assert!(headers.starts_with("GET /v1/stats "), "{headers}");
+                    if counters {
+                        json!({"totals": {"drafted_tokens": 100 + 8 * chats, "accepted_drafts": 20 + 6 * chats}}).to_string()
+                    } else { "{}".into() }
+                };
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     if chat { "text/event-stream" } else { "application/json" }, response.len(), response).unwrap();
             }
@@ -1232,7 +1255,27 @@ mod tests {
         decode_content(&mut run).unwrap();
         server.join().unwrap();
         assert_eq!(run.baseline.card.decode.len(), CONTENT.len());
+        if thermal {
+            // C1 (the code request) is also the card's first concurrency point.
+            assert_eq!(run.baseline.card.concurrency[0].throttle, run.baseline.card.decode[0].throttle);
+        }
         run.baseline.card.decode
+    }
+
+    fn content_acceptance_fixture(counters: bool) -> Vec<ContentRate> {
+        content_fixture(counters, false)
+    }
+
+    #[test]
+    fn each_card_decode_records_its_own_throttle_window() {
+        let decode = content_fixture(true, true);
+        let flags: Vec<_> = decode.iter().map(|d| d.throttle.as_ref().map(|t| t.throttled)).collect();
+        assert_eq!(flags, [Some(false), Some(true), Some(false)]);
+        let prose = decode[1].throttle.as_ref().unwrap();
+        assert_eq!((prose.throttle_s, prose.sm_clock_mean_mhz, prose.power_limit_mean_w), (1.4, Some(1800.0), Some(400.0)));
+        assert_eq!(serde_json::to_value(&decode[1]).unwrap()["throttle"]["throttled"], true);
+        // No sampler: nothing is claimed either way.
+        assert!(content_fixture(true, false).iter().all(|d| d.throttle.is_none()));
     }
 
     #[test]
@@ -1506,7 +1549,7 @@ mod tests {
                 ..StreamTiming::default() }, ..Chat::default() } };
         let results = vec![timed(0.0, 1.0, 4.0, 321), timed(0.5, 1.5, 2.0, 161)];
         let expected = common::aggregate(&results);
-        let rate = concurrent_rate(results, 9.0, speed::DISTINCT_PROMPTS, "wavehash".into());
+        let rate = concurrent_rate(results, 9.0, speed::DISTINCT_PROMPTS, "wavehash".into(), None);
         assert_eq!(rate.width, 2);
         assert_eq!(rate.prompt_sha256.as_deref(), Some("wavehash"));
         assert_eq!((rate.prompts.as_deref(), rate.prompt_label()), (Some("distinct-v1"), "distinct prompts"));

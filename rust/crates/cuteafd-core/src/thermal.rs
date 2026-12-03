@@ -243,6 +243,48 @@ fn holds(times: &[f64]) -> Vec<f64> {
     }).collect()
 }
 
+/// What a short measurement's own interval saw on one GPU: every sample whose hold
+/// overlaps `[from, to]` (the one in effect at `from` included), each weighted by
+/// that overlap alone. At [`SAMPLE_HZ`] a one-second request may hold no sample of
+/// its own, so the sample-membership summary can miss it while this cannot.
+/// `throttle_s.any` counts seconds with any listed reason active (reasons overlap).
+fn interval_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
+    let samples = &gpu.samples;
+    let start = samples.partition_point(|s| s.t < from).saturating_sub(1);
+    let end = samples.partition_point(|s| s.t <= to);
+    let window: Vec<&Sample> = samples.range(start..end).collect();
+    let hold = holds(&window.iter().map(|s| s.t).collect::<Vec<_>>());
+    let (mut covered, mut any) = (0.0f64, 0.0f64);
+    let mut reason_seconds = [0.0f64; 4];
+    let (mut clock_sum, mut clock_w, mut limit_sum, mut limit_w) = (0.0, 0.0, 0.0, 0.0);
+    let mut reasons_seen = false;
+    for (sample, hold) in window.iter().zip(&hold) {
+        let overlap = ((sample.t + hold).min(to) - sample.t.max(from)).max(0.0);
+        if overlap <= 0.0 { continue; }
+        covered += overlap;
+        let r = &sample.reading;
+        if let Some(bits) = r.reasons {
+            reasons_seen = true;
+            let mut active = false;
+            for (index, (_, bit)) in REASONS.iter().enumerate() {
+                if bits & bit != 0 { reason_seconds[index] += overlap; active = true; }
+            }
+            if active { any += overlap; }
+        }
+        if let Some(clock) = r.sm_clock_mhz { clock_sum += f64::from(clock) * overlap; clock_w += overlap; }
+        if let Some(w) = watts(r.power_limit_mw) { limit_sum += w * overlap; limit_w += overlap; }
+    }
+    let throttle_s = if !reasons_seen { Value::Null } else {
+        let mut out = serde_json::Map::new();
+        for (index, (name, _)) in REASONS.iter().enumerate() { out.insert((*name).into(), round3(Some(reason_seconds[index]))); }
+        out.insert("any".into(), round3(Some(any)));
+        Value::Object(out)
+    };
+    json!({"covered_s": round3(Some(covered)), "throttle_s": throttle_s,
+        "sm_clock_mean_mhz": round1((clock_w > 0.0).then(|| clock_sum / clock_w)),
+        "power_limit_mean_w": round1((limit_w > 0.0).then(|| limit_sum / limit_w))})
+}
+
 fn summarize_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
     let samples = &gpu.samples;
     let start = samples.partition_point(|s| s.t < from);
@@ -317,6 +359,7 @@ fn summarize_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
         "power_w": {"mean": round1(power.mean()), "max": round1(power.max())},
         "power_limit_w": {"min": round1(limit.min()), "max": round1(limit.max()),
             "mean": round1(time_weighted_mean(&limit_points))},
+        "interval": interval_gpu(gpu, from, to),
     })
 }
 
@@ -429,6 +472,61 @@ mod tests {
         // A gap longer than MAX_HOLD_S is capped (2.5 s of 600 W, 1 s of 300 W).
         let m = time_weighted_mean(&[(0.0, 600.0), (100.0, 300.0)]).unwrap();
         assert!((m - (600.0 * 2.5 + 300.0) / 3.5).abs() < 1e-9, "{m}");
+    }
+
+    fn capped(clock: u32, limit_w: u32) -> Reading {
+        Reading { sm_clock_mhz: Some(clock), utilization_pct: Some(100), power_mw: Some(limit_w * 1000),
+            power_limit_mw: Some(limit_w * 1000), reasons: Some(REASON_SW_POWER_CAP), ..Reading::default() }
+    }
+
+    fn free(clock: u32, limit_w: u32) -> Reading {
+        Reading { sm_clock_mhz: Some(clock), utilization_pct: Some(100), power_mw: Some(300_000),
+            power_limit_mw: Some(limit_w * 1000), reasons: Some(0), ..Reading::default() }
+    }
+
+    /// 1 Hz: free 0..10 s, power-capped 10..20 s, free again from 20 s.
+    fn timeline() -> Gpu {
+        gpu(&(0..30).map(|i| (f64::from(i), if (10..20).contains(&i) { capped(1800, 400) } else { free(2700, 520) }))
+            .collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_short_interval_fully_inside_a_capped_span_is_all_throttled() {
+        // 1.4 s, between samples 12 and 14: the sample-membership summary sees one
+        // sample; the interval weighs the 12 s sample's hold from 12.3 s on too.
+        let w = summarize_gpu(&timeline(), 12.3, 13.7);
+        let i = &w["interval"];
+        assert_eq!(i["covered_s"], 1.4);
+        assert_eq!(i["throttle_s"]["any"], 1.4);
+        assert_eq!(i["throttle_s"]["sw_power_cap"], 1.4);
+        assert_eq!(i["sm_clock_mean_mhz"], 1800.0);
+        assert_eq!(i["power_limit_mean_w"], 400.0);
+        // A 0.5 s request holding no sample of its own is still covered.
+        let w = summarize_gpu(&timeline(), 15.2, 15.7);
+        assert_eq!(w["samples"], 0);
+        assert_eq!(w["interval"]["throttle_s"]["any"], 0.5);
+    }
+
+    #[test]
+    fn an_interval_partly_inside_a_capped_span_counts_only_the_overlap() {
+        // 18.5..21.5 s: capped until 20 s (1.5 s), free after (1.5 s).
+        let i = &summarize_gpu(&timeline(), 18.5, 21.5)["interval"];
+        assert_eq!(i["covered_s"], 3.0);
+        assert_eq!(i["throttle_s"]["any"], 1.5);
+        assert_eq!(i["sm_clock_mean_mhz"], 2250.0);
+        assert_eq!(i["power_limit_mean_w"], 460.0);
+    }
+
+    #[test]
+    fn an_uncapped_interval_has_zero_throttle_and_no_samples_means_null() {
+        let i = &summarize_gpu(&timeline(), 3.2, 5.9)["interval"];
+        assert_eq!(i["covered_s"], 2.7);
+        assert_eq!(i["throttle_s"]["any"], 0.0);
+        assert_eq!(i["sm_clock_mean_mhz"], 2700.0);
+        // Long after the last sample (its hold is one period): nothing covers it.
+        let i = &summarize_gpu(&timeline(), 100.0, 101.0)["interval"];
+        assert_eq!(i["covered_s"], 0.0);
+        assert!(i["throttle_s"].is_null() && i["sm_clock_mean_mhz"].is_null());
     }
 
     #[test]

@@ -82,6 +82,21 @@ mod tests {
     }
 
     #[test]
+    fn throttled_card_decodes_are_marked_and_unthrottled_ones_are_not() {
+        let mut report = crate::sample::full_report();
+        let plain = super::card::card_svg(&report);
+        assert!(!plain.contains("throttled"));
+        let card = &mut report.baseline.as_mut().unwrap().card;
+        card.decode[0].throttle = Some(crate::throttle::Throttle { throttled: true, ..Default::default() });
+        card.decode[2].throttle = Some(crate::throttle::Throttle { throttled: false, ..Default::default() });
+        let svg = super::card::card_svg(&report);
+        // The code headline and its content bar; json stays unmarked.
+        assert_eq!(svg.matches("throttled").count(), 2, "{svg}");
+        assert!(svg.contains("throttled · thinking"));
+        assert!(super::report::panel_svg(&report, "baseline").contains("throttled"));
+    }
+
+    #[test]
     fn mc_card_without_baseline_labels_core_without_claiming_quality() {
         let mut report = crate::sample::full_report();
         report.baseline = None;

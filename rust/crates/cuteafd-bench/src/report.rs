@@ -857,6 +857,18 @@ impl BasicCard {
     }
 }
 
+impl ContentRate {
+    /// Whether this request is known to have run throttled (`crate::throttle`).
+    pub fn throttled(&self) -> bool {
+        crate::throttle::throttled(self.throttle.as_ref())
+    }
+
+    /// ` · throttled` after a rate shown on a card, else nothing.
+    pub fn throttle_mark(&self) -> &'static str {
+        if self.throttled() { " · throttled" } else { "" }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContentRate {
     pub content: String,
@@ -870,6 +882,9 @@ pub struct ContentRate {
     /// SHA-256 of the exact timed request text (see [`BasicCard::decode_prompts`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
+    /// GPU throttle over this request's own interval (`crate::throttle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<crate::throttle::Throttle>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -892,6 +907,9 @@ pub struct ConcurrentRate {
     /// (`crate::text::prompts_sha256`; one stream: that request's text hash).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sha256: Option<String>,
+    /// GPU throttle over the timed wave's own interval (`crate::throttle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttle: Option<crate::throttle::Throttle>,
 }
 
 impl ConcurrentRate {
