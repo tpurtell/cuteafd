@@ -535,10 +535,11 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             prefix.resolve_entries(16);
             layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
             layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
-            // The automatic shape: the shared depth of three reserve units on min, one unit on max.
+            // The automatic shape: the shared depth of three reserve units on min, one unit on max
+            // (the measured dSpark default with the drafter).
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides::default())?;
             assert_eq!((prefill.unit_rows, prefill.waves), match (sparks, drafter) {
-                (0, true) => (128, 1), (0, false) => (4096, 1), _ => (2752, 3) });
+                (0, true) => (fit::TP2_DRAFT_UNIT_ROWS as u64, 1), (0, false) => (4096, 1), _ => (2752, 3) });
             let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
             let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
