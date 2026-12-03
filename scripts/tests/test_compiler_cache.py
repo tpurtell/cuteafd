@@ -327,6 +327,14 @@ def test_cpu_dev_shell_has_no_gpu_or_cache_requirement(tmp_path):
                             env=env, text=True, capture_output=True, check=True)
     assert "--gpus" not in result.stdout
     assert "/opt/cuteafd-kache" not in result.stdout
+    # A default CPU target is private to the checkout, outside its source tree,
+    # and the native test fixtures use the mount's container path.
+    import hashlib
+    key = hashlib.sha256(str(ROOT).encode()).hexdigest()
+    target = Path(env["HOME"]) / "Developer/cuteafd/peerswarm.state/caches/builds/dev-targets" / key / "plain"
+    assert f"type=bind,src={target},dst=/opt/cuteafd-target" in result.stdout.splitlines()
+    assert "CARGO_TARGET_DIR=/opt/cuteafd-target" in result.stdout.splitlines()
+    assert "CUTEAFD_BUILD_ROOT=/opt/cuteafd-target" in result.stdout.splitlines()
     assert result.stdout.splitlines()[-2:] == ["cuteafd-coordinator-dev", "true"]
 
 
@@ -345,8 +353,31 @@ def test_cpu_dev_shell_mounts_opt_in_target_and_cache(tmp_path):
     assert "--gpus" not in result.stdout
     assert "dst=/opt/cuteafd-target" in result.stdout
     assert "CARGO_TARGET_DIR=/opt/cuteafd-target" in result.stdout
+    assert "CUTEAFD_BUILD_ROOT=/opt/cuteafd-target" in result.stdout.splitlines()
     assert "CUTEAFD_KACHE=/opt/cuteafd-kache" in result.stdout
     assert "cuteafd_compiler_cache_setup" in result.stdout
+
+
+def test_cpu_dev_shell_refuses_unsafe_target_before_mounting(tmp_path):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    docker = binary / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    docker.chmod(0o755)
+    # The existing filesystem checker must reject the host path before mkdir
+    # or Docker can expose the corresponding container build root.
+    findmnt = binary / "findmnt"
+    findmnt.write_text("""#!/bin/sh\nprintf '%s\\n' '{"filesystems":[{"fstype":"ntfs3","options":"rw"}]}'\n""")
+    findmnt.chmod(0o755)
+    target = tmp_path / "target"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CUTEAFD_KACHE")}
+    env.update(PATH=str(binary) + os.pathsep + env["PATH"], CUTEAFD_DEV_TARGET_DIR=str(target))
+    result = subprocess.run(["bash", str(ROOT / "scripts/build/cuteafd-dev.sh"), "cpu", "--", "true"],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "prohibited filesystem ntfs3" in result.stderr
+    assert "CUTEAFD_BUILD_ROOT=" not in result.stdout
+    assert not target.exists()
 
 
 def test_cpu_dev_shell_mounts_baseline_source_read_only(tmp_path):

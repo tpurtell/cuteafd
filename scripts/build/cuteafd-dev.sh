@@ -87,11 +87,34 @@ if [[ -d "$ps_root/peerswarm.state/work" ]]; then
     --mount "type=bind,src=$ps_root/peerswarm.state/work,dst=$ps_root/peerswarm.state/work"
   )
 fi
-if [[ -n "${CUTEAFD_DEV_TARGET_DIR:-}" ]]; then
-  python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$CUTEAFD_DEV_TARGET_DIR"
-  mkdir -p "$CUTEAFD_DEV_TARGET_DIR"
-  docker_args+=(--mount "type=bind,src=$CUTEAFD_DEV_TARGET_DIR,dst=/opt/cuteafd-target"
+source "$repo_root/scripts/build/compiler-cache.sh"
+source "$repo_root/scripts/build/build-caches.sh"
+export CUTEAFD_KACHE="${CUTEAFD_KACHE-}" CUTEAFD_SCCACHE_CUDA="${CUTEAFD_SCCACHE_CUDA-0}"
+cuteafd_build_cache_defaults
+
+dev_target_dir="${CUTEAFD_DEV_TARGET_DIR:-}"
+if [[ "$role" == cpu && -z "$dev_target_dir" ]]; then
+  # Keep ad-hoc unit-test builds out of the source tree and distinct across
+  # worktrees and requested compiler cache modes.
+  checkout_key="$(printf '%s' "$repo_root" | sha256sum)"
+  checkout_key="${checkout_key%% *}"
+  target_mode=plain
+  [[ -z "$CUTEAFD_KACHE" ]] || target_mode=kache
+  dev_target_dir="$cache_root/builds/dev-targets/$checkout_key/$target_mode"
+fi
+if [[ -n "$dev_target_dir" ]]; then
+  python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$dev_target_dir"
+  mkdir -p "$dev_target_dir"
+  dev_target_dir="$(cd "$dev_target_dir" && pwd -P)"
+  python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$dev_target_dir"
+  docker_args+=(--mount "type=bind,src=$dev_target_dir,dst=/opt/cuteafd-target"
                 -e CARGO_TARGET_DIR=/opt/cuteafd-target)
+  if [[ "$role" == cpu ]]; then
+    # The host builds root does not name the target's container mount.
+    # Anchor CPU fixtures to this checked bind mount, not the host path or /tmp;
+    # fixture-side canonical path and filesystem checks still apply.
+    docker_args+=(-e CUTEAFD_BUILD_ROOT=/opt/cuteafd-target)
+  fi
 fi
 # Sealed WIP artifacts for tests that need a built native library and packages:
 # mounted read-only at the same absolute path, so package paths resolve unchanged.
@@ -127,12 +150,8 @@ if [[ -n "${CUTEAFD_DEV_CONTAINER_NAME:-}" ]]; then
   [[ "$CUTEAFD_DEV_CONTAINER_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "CUTEAFD_DEV_CONTAINER_NAME must be a docker container name: $CUTEAFD_DEV_CONTAINER_NAME" >&2; exit 2; }
   docker_args+=(--name "$CUTEAFD_DEV_CONTAINER_NAME")
 fi
-source "$repo_root/scripts/build/compiler-cache.sh"
-source "$repo_root/scripts/build/build-caches.sh"
-export CUTEAFD_KACHE="${CUTEAFD_KACHE-}" CUTEAFD_SCCACHE_CUDA="${CUTEAFD_SCCACHE_CUDA-0}"
-cuteafd_build_cache_defaults
 compiler_cache_args=()
-cache_build_root="${CUTEAFD_DEV_TARGET_DIR:-$cache_root/builds/dev-cache-fallback}"
+cache_build_root="${dev_target_dir:-$cache_root/builds/dev-cache-fallback}"
 cache_plan="$(cuteafd_build_cache_docker_args "$cache_build_root" "$container_home" "$(python3 "$repo_root/scripts/build/dev-toolchain.py")")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 docker_args+=("${compiler_cache_args[@]}")
