@@ -489,6 +489,13 @@ def check_inventory(root, role, wanted, symbols=None):
                     else:
                         tag = {'rtx_backbone': '_local', 'rtx_tp2': '_tp2'}[kind]
                         required = [f'cuteafd_{family}{tag}_expert_launch']
+                        # Runtime selects by the manifest key, not just the linked
+                        # launch symbol. A retired card cannot drop that package.
+                        if family in ('dsv4f', 'dsv4p'):
+                            record = read_json(share / 'V41_EXPERT_TP_AOT.json').get('native_packages', {}).get(item, {})
+                            require(record.get('family') == family and record.get('role') == kind
+                                    and bool(record.get('variants')),
+                                    f'V41_EXPERT_TP_AOT.json missing native expert package {item}')
                     for symbol in required:
                         require(symbol in symbols, f'missing native expert package {item} ({symbol})')
             if entry['audio']:

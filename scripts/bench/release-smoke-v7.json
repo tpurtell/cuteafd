@@ -12,6 +12,11 @@
   },
   "export_only_entries": [
     {
+      "name": "v4-flash-export-max",
+      "family": "deepseek_v4",
+      "config": "examples/configs/deepseek-v4-flash-mxfp4-max.config"
+    },
+    {
       "name": "ernie55-flash-export-min",
       "family": "ernie55_flash",
       "config": "examples/configs/ernie55-flash-exl3-k4-mc-min.config"

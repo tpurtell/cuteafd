@@ -691,6 +691,33 @@ def test_release_matrix_showcases_both_compressed_v41_reply_formats(matrix):
         assert config["SPARK_EXPERT_DOCKER_INFERENCE"].startswith("ghcr.io/")
 
 
+def test_retired_v4_flash_max_remains_in_stock_export_scope(tmp_path):
+    matrix = REPO / SCOPE.DEFAULT_MATRIX
+    payload = json.loads(matrix.read_text())
+    assert not any(e['name'] == 'v4-flash-max' for e in payload['entries'])
+    assert any(e['name'] == 'v4-flash-max' for e in payload['retired'])
+    env, _ = SCOPE.derive(REPO, matrix, 'all', {})
+    assert 'dsv4f:rtx_tp2' in SCOPE.tokens(env[P + 'EXPERT_FAMILIES'])
+    entry = next(e for e in SCOPE.requirements(REPO, matrix, 'all')
+                 if e['name'] == 'v4-flash-export-max')
+    assert entry['dual'] and entry['spark_count'] == 0
+    assert {'dsv4f:rtx_backbone', 'dsv4f:rtx_tp2'} <= set(entry['experts'])
+    assert {'dsv4f', 'dsv4f2'} <= set(entry['programs'])
+    # Inventory regression: even if the symbols are linked, startup cannot
+    # resolve the TP2 package without its indexed native manifest record.
+    write_json(tmp_path / 'share/PROGRAMS.json', dict(programs=[
+        dict(family='dsv4f', op='scored_index_topk'), dict(family='dsv4f2')]))
+    manifest = tmp_path / 'share/V41_EXPERT_TP_AOT.json'
+    records = {'dsv4f:rtx_backbone': dict(family='dsv4f', role='rtx_backbone', variants=[{}])}
+    write_json(manifest, dict(native_packages=records))
+    symbols = {'cuteafd_dsv4f_local_expert_launch', 'cuteafd_dsv4f_tp2_expert_launch'}
+    with pytest.raises(ValueError, match='V41_EXPERT_TP_AOT.json missing native expert package dsv4f:rtx_tp2'):
+        SCOPE.check_inventory(tmp_path, 'coordinator', [entry], symbols=symbols)
+    records['dsv4f:rtx_tp2'] = dict(family='dsv4f', role='rtx_tp2', variants=[{}])
+    write_json(manifest, dict(native_packages=records))
+    SCOPE.check_inventory(tmp_path, 'coordinator', [entry], symbols=symbols)
+
+
 def test_release_all_includes_ernie_export_only_until_cards_are_ready():
     matrix = REPO / SCOPE.DEFAULT_MATRIX
     result, entries = SCOPE.derive(REPO, matrix, 'all', {})
