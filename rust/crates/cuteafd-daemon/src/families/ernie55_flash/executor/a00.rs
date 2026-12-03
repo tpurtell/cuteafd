@@ -828,7 +828,8 @@ fn published_min_max_private_host_fit() -> Result<()> {
 // layers. The planner's devices, pool, onboarding and host quota equal the
 // scheduler's header solve and its retained-host resolution over the same
 // fixed host total. Graph mode charges only the census of its own shape and
-// host tier; an unmeasured one refuses in both.
+// host tier: retained host at the shipping shapes charges the same working
+// set as host off; at the C-stage 128 x 1 unit it is unmeasured and refuses.
 #[test]
 #[ignore = "reads installed sealed checkpoint headers and native workspace manifests only"]
 fn published_min_max_host_graph_auto_fit() -> Result<()> {
@@ -852,6 +853,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
     for (rtx, sparks, samples, unit_rows, waves) in cases {
         // Whether host-off graphs admit this shape, for the host-on refusal reason.
         let mut host_off_graphs = None;
+        let mut host_off_reserve = None;
         for (host, graphs) in [("0", false), ("auto", false), ("0", true), ("auto", true)] {
             let args = Args::try_parse_from(["test", "--host-cache-bytes", host, "--prefix-partial", "off"])?;
             let mut options = SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
@@ -886,9 +888,9 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
                 assert!(error.contains("graph mode has no measured working set"), "{error}");
                 // A host-on refusal at a measured host-off shape names the retained-host census.
                 assert_eq!(error.contains("retained-host"), host_on && host_off_graphs == Some(true), "{error}");
-                assert!(host_on || fit::measured_k8_graph_working_set(rtx, sparks, false).is_some());
-                assert!(!host_on || fit::measured_k8_graph_working_set(rtx, sparks, true).is_none()
-                    || host_off_graphs == Some(false));
+                // Every case is a measured host-off shape; retained host is
+                // measured only at the shipping shapes, not the C-stage 128 x 1.
+                assert!(host_on && (unit_rows, waves) == (128, 1), "measured graph shape refused: {error}");
                 assert!(!report.fits && !report.placement_supported);
                 println!("{}", json!({"rtx":rtx,"sparks":sparks,"unit_rows":unit_rows,"waves":waves,
                     "host":host,"graphs":graphs,"refused":error}));
@@ -908,6 +910,9 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             assert!(header.target_ranks.iter().all(|rank| (rank.cache.marks == 2) == host_on));
             let graph_owners = header.devices.iter().flat_map(|d| &d.items).filter(|i| i.group == GRAPH_GROWTH).count();
             assert_eq!(graph_owners, if graphs { rtx } else { 0 });
+            // The same charged graph reserve with and without retained host.
+            if graphs && !host_on { host_off_reserve = Some(header.graph_reserve.clone()); }
+            if graphs && host_on { assert_eq!(Some(&header.graph_reserve), host_off_reserve.as_ref()); }
             let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?,
                 Some(&manifest)).map_err(anyhow::Error::msg)?;
             assert!(measured.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));

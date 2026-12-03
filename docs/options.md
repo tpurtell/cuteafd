@@ -140,10 +140,14 @@ collectives, experts, attention and draft remain eager. Donors start at soft cap
 Unmeasured views/formats/row geometries require a positive 2 MiB-aligned
 explicit `GPU_GRAPH_RESERVE` total per rank, fixed `POOL_TOKENS>=2097152`
 and explicit `RTX_EXPERT_LAYERS`, or `DECODE_GRAPHS=off` (no graph charge).
-The extra/cap graph reserve keys do not apply. This census ran with the host
-tier off. Retained host (two device staging marks) has its own census slot
-and is never charged from it; until that census is measured, graphs with
-retained host take the unmeasured rule above, or `HOST_CACHE_BYTES=0`.
+The extra/cap graph reserve keys do not apply. Retained host (two device
+staging marks, host captures and restores between graph launches) has its
+own census at each topology's automatic shape: matched host-off and
+`HOST_CACHE_BYTES=auto` runs (1024 x 1 max, 2752 x 3 min; 125 host hits, no
+restore failures) captured the same geometry with the same W1, 14 MiB largest
+step and single-capture growth, so it charges the same reserve. At the C-stage
+128 x 1 unit retained host is unmeasured and takes the rule above, or
+`HOST_CACHE_BYTES=0`.
 
 With Sparks (1 RTX + 2 Sparks) prefill runs the shared contract: three units
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
@@ -166,7 +170,8 @@ host quota are admitted from the same selected geometry in the plan and at
 startup; live pinned owners, future selector pins and deferred score bytes
 share one host admission. Captured graphs hold no mark or snapshot storage
 (only rank-local FFN route/land sections), so graphs and retained host combine;
-graph mode charges the retained-host census (see ERNIE graph admission).
+at the automatic prefill shape graph mode charges the same reserve as host off
+(see ERNIE graph admission).
 
 ## Optional performance levers
 
@@ -605,8 +610,8 @@ rows. Larger units or multiple waves refuse. `SPECULATOR=auto` selects
 the checkpoint's bundled dSpark; `off` disables it, no external drafter.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes use explicit totals or eager off as above.
-`HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers; with
-graphs it charges the retained-host graph census (above).
+`HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers and
+runs with decode graphs at the automatic prefill shape (same graph reserve).
 The min layout requires current per-rank Spark memory samples.
 Text-only OpenAI-compatible serving uses `GATEWAY=off` and
 `ADDR=127.0.0.1:8000` by default; non-loopback requires API key authentication.
