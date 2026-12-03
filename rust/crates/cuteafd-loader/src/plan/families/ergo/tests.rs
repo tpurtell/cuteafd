@@ -377,10 +377,24 @@ fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
     let r_nvfp4 = input.plan(&nvfp4_wire).unwrap();
     let r_bf16 = input.plan(&bf16_wire).unwrap();
     assert!(r_nvfp4.fits && r_bf16.fits);
-    assert!(
-        r_nvfp4.memory_layout.as_ref().unwrap().pool_tokens
-            >= r_bf16.memory_layout.as_ref().unwrap().pool_tokens
-    );
+    eprintln!("auto phase-static wire: NVFP4 onboard {:?}, pool {}; BF16 onboard {:?}, pool {}",
+        r_nvfp4.onboard_layers,r_nvfp4.memory_layout.as_ref().unwrap().pool_tokens,
+        r_bf16.onboard_layers,r_bf16.memory_layout.as_ref().unwrap().pool_tokens);
+    // Auto onboarding may spend the memory returned by compressed wire on
+    // another local layer. Test the wire monotonicity with identical owners,
+    // not two independently chosen placements.
+    let pinned=r_bf16.onboard_layers.unwrap();
+    nvfp4_wire.layout.as_mut().unwrap().onboard=Some(crate::placement::OnboardSetting::Layers(pinned));
+    bf16_wire.layout.as_mut().unwrap().onboard=Some(crate::placement::OnboardSetting::Layers(pinned));
+    let r_nvfp4=input.plan(&nvfp4_wire).unwrap();
+    let r_bf16=input.plan(&bf16_wire).unwrap();
+    assert!(r_nvfp4.fits && r_bf16.fits && r_nvfp4.onboard_layers==r_bf16.onboard_layers);
+    let intake=|r:&PlanReport|r.memory_layout.as_ref().unwrap().devices.iter()
+        .filter(|d|d.kind==DeviceKind::Rtx).flat_map(|d|d.items.iter())
+        .filter(|i|i.group=="Spark intake").map(|i|i.bytes).sum::<u64>();
+    assert!(intake(&r_nvfp4)<intake(&r_bf16),"compressed prefill must reduce exact intake at fixed layout");
+    assert!(r_nvfp4.memory_layout.as_ref().unwrap().pool_tokens>=r_bf16.memory_layout.as_ref().unwrap().pool_tokens,
+        "wire compression at identical resident placement cannot reduce the KV pool");
 
     // I8 K1 affine G64 KV layout admits on k8-compact 2x+4x cleanly.
     let mut i8_opts = with_cluster(2, 4, &manifest);
@@ -467,12 +481,8 @@ fn partial_spark_placement_charges_transport_and_partial_planes() {
         report.hints
     );
     let partial_host = &report.host_ledger.as_ref().unwrap().items;
-    for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
-        assert!(
-            partial_host.iter().any(|item| item.group == group && item.bytes > 0),
-            "partial Spark placement must charge {group}"
-        );
-    }
+    assert!(partial_host.iter().any(|item| item.group.starts_with("ergo.spark-link:") && item.bytes > 0),
+        "partial Spark placement must charge the shared link envelope");
     assert!(report
         .memory_layout
         .as_ref()
@@ -483,7 +493,7 @@ fn partial_spark_placement_charges_transport_and_partial_planes() {
         .any(|d| d
             .items
             .iter()
-            .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0)));
+            .any(|item| item.group == "Spark intake" && item.bytes > 0)));
 }
 
 #[test]
@@ -595,10 +605,12 @@ fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
 #[test]
 fn missing_local_package_restricts_auto_to_zero_onboard_and_refuses_explicit_local() {
     let (dir, _) = mxfp4_snapshot();
-    // Valid PROGRAMS.json (native core programs present) with NO fp8-ergo package -> LocalPackage::Missing.
+    // Valid PROGRAMS.json (native core programs present) without local Ergo W4A4 exports -> LocalPackage::Missing.
     let empty_share = tempfile::tempdir().unwrap();
     let empty_manifest = testing::write_ergo_installed_inventory(empty_share.path());
-    std::fs::remove_dir_all(empty_share.path().join("share/fp8")).unwrap();
+    let mut manifest:serde_json::Value = serde_json::from_slice(&std::fs::read(&empty_manifest).unwrap()).unwrap();
+    manifest["programs"].as_array_mut().unwrap().retain(|p|!p["name"].as_str().is_some_and(|n|n.starts_with("ergo_mxfp4_bf16_")));
+    std::fs::write(&empty_manifest,serde_json::to_vec(&manifest).unwrap()).unwrap();
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
 
     // Auto onboarding with 6 Sparks succeeds by pinning count == 0 (all-Spark).
@@ -842,93 +854,52 @@ fn coordinator_only_snapshot_without_expert_shards_builds_role_inventories() {
 fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
     let (dir, manifest) = mxfp4_snapshot();
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let manifest_path = dir.path().join("share/fp8/fp8-ergo/manifest.json");
-    let valid: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-
-    // 1. SiLU MXFP4 manifest placed under fp8-ergo must be refused rather than admitted.
-    let mut wrong_act = valid.clone();
-    wrong_act["layouts"]["tp2"]["activation"] = serde_json::json!("silu_bf16_product");
-    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_act).unwrap()).unwrap();
+    let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let name = "ergo_mxfp4_bf16_w2048_partials_bf16";
     let mut opts = with_cluster(2, 4, &manifest);
     opts.layout.as_mut().unwrap().context_tokens = 262_144;
-    let act_report = input.plan(&opts).unwrap();
-    assert!(!act_report.fits && !act_report.placement_supported);
-    assert!(
-        act_report
-            .hints
-            .iter()
-            .any(|h| h.what.contains("ReLU^2 activation")),
-        "{:?}",
-        act_report.hints
-    );
-
-    // 2. Wrong weight format in fp8-ergo manifest (fp8 instead of mxfp4) must also be refused.
-    let mut wrong_weights = valid.clone();
-    wrong_weights["layouts"]["tp2"]["weights"] = serde_json::json!("fp8");
-    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_weights).unwrap()).unwrap();
-    let weight_report = input.plan(&opts).unwrap();
-    assert!(!weight_report.fits && !weight_report.placement_supported);
-    assert!(
-        weight_report
-            .hints
-            .iter()
-            .any(|h| h.what.contains("mxfp4 weights")),
-        "{:?}",
-        weight_report.hints
-    );
-
-    // 3. Incompatible manifest still allows all-Spark placement (2x+6x Auto and onboard=0).
     let mut auto_6 = with_cluster(2, 6, &manifest);
     auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
-    let spark_only = input.plan(&auto_6).unwrap();
-    assert!(
-        spark_only.fits && spark_only.placement_supported && spark_only.onboard_layers == Some(0),
-        "all-Spark placement should succeed despite invalid local package manifest: {:?}",
-        spark_only.hints
-    );
-    auto_6.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
-    let zero_onboard = input.plan(&auto_6).unwrap();
-    assert!(zero_onboard.fits && zero_onboard.onboard_layers == Some(0));
-
-    // 4. Mismatched layout geometry is treated as unavailable local package: refuses 2x+4x, allows 2x+6x Spark-only.
-    for (field, bad_val) in [
-        ("tp", serde_json::json!(1)),
+    let assert_fallback_and_refusal = |needle: &str| {
+        let refused = input.plan(&opts).unwrap();
+        assert!(!refused.fits && !refused.placement_supported &&
+            refused.hints.iter().any(|h| h.what.contains(needle)), "{:?}", refused.hints);
+        let fallback = input.plan(&auto_6).unwrap();
+        assert!(fallback.fits && fallback.placement_supported && fallback.onboard_layers == Some(0),
+            "invalid local registry must still admit all-Spark: {:?}", fallback.hints);
+        let mut pin = auto_6.clone();
+        pin.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        assert_eq!(input.plan(&pin).unwrap().onboard_layers, Some(0));
+    };
+    // E1 geometry/format/activation refusal, now against actual typed AOT
+    // fields. TP ownership is encoded by the name and exact slice width.
+    for (field, bad) in [
+        ("activation", serde_json::json!("silu_bf16_product")),
+        ("weights", serde_json::json!("fp8")),
         ("hidden", serde_json::json!(4096)),
         ("intermediate", serde_json::json!(2048)),
         ("slice", serde_json::json!(1024)),
         ("experts", serde_json::json!(128)),
         ("top_k", serde_json::json!(4)),
     ] {
-        let mut wrong_geom = valid.clone();
-        wrong_geom["layouts"]["tp2"][field] = bad_val;
-        std::fs::write(&manifest_path, serde_json::to_vec(&wrong_geom).unwrap()).unwrap();
-        let refused = input.plan(&opts).unwrap();
-        assert!(
-            !refused.fits && !refused.placement_supported
-                && refused.hints.iter().any(|h| h.what.contains("geometry mismatch")),
-            "field {field} mismatch must refuse onboarding: {:?}",
-            refused.hints
-        );
-        let fallback = input.plan(&auto_6).unwrap();
-        assert!(
-            fallback.fits && fallback.onboard_layers == Some(0),
-            "field {field} mismatch should still allow Spark-only placement: {:?}",
-            fallback.hints
-        );
+        let mut wrong = valid.clone();
+        let entry = wrong["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+        entry["geometry"][field] = bad;
+        std::fs::write(&manifest, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert_fallback_and_refusal(&format!("geometry {field}"));
     }
-
-    // 5. Missing tp2/libcuteafd_fp8moe.so library treats fp8-ergo/tp2 as MissingLocalPackage.
-    std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
-    std::fs::remove_file(dir.path().join("share/fp8/fp8-ergo/tp2/libcuteafd_fp8moe.so")).unwrap();
-    let missing_so = input.plan(&opts).unwrap();
-    assert!(
-        !missing_so.fits && missing_so.hints.iter().any(|h| h.what.contains("fp8-ergo/tp2")),
-        "missing tp2 library must fail onboarding: {:?}",
-        missing_so.hints
-    );
-    let missing_so_6 = input.plan(&auto_6).unwrap();
-    assert!(missing_so_6.fits && missing_so_6.onboard_layers == Some(0));
+    // Unlike the retired stand-alone DSO package, the combined native
+    // registry selects by exact rank program. Missing registration is
+    // unavailable, and actual native attachment separately checks symbols.
+    let mut missing = valid.clone();
+    missing["programs"].as_array_mut().unwrap().retain(|p|p["name"]!=name);
+    std::fs::write(&manifest, serde_json::to_vec(&missing).unwrap()).unwrap();
+    assert_fallback_and_refusal(name);
+    let mut duplicate = valid.clone();
+    let entry = valid["programs"].as_array().unwrap().iter().find(|p|p["name"]==name).unwrap().clone();
+    duplicate["programs"].as_array_mut().unwrap().push(entry);
+    std::fs::write(&manifest, serde_json::to_vec(&duplicate).unwrap()).unwrap();
+    assert_fallback_and_refusal("duplicate Ergo local native program");
 }
 
 #[test]
@@ -936,11 +907,10 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
     let (dir, manifest) = mc_snapshot();
-    std::fs::remove_file(
-        dir.path()
-            .join("share/exl3/exl3-ergo-k45-mul1/rtx-tp2/m2752/v41_exl3.json"),
-    )
-    .unwrap();
+    let mut registry:serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let name = "ergo_exl3_grouped_2048";
+    registry["programs"].as_array_mut().unwrap().retain(|p|p["name"]!=name);
+    std::fs::write(&manifest, serde_json::to_vec(&registry).unwrap()).unwrap();
     let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
     let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
 
@@ -950,19 +920,19 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
     let r_auto = input.plan(&auto_6).unwrap();
     assert!(
         r_auto.fits && r_auto.placement_supported && r_auto.onboard_layers == Some(0),
-        "EXL3 missing capacity file should allow all-Spark Auto: {:?}",
+        "EXL3 missing grouped program should allow all-Spark Auto: {:?}",
         r_auto.hints
     );
     auto_6.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
     let r_zero = input.plan(&auto_6).unwrap();
     assert!(r_zero.fits && r_zero.onboard_layers == Some(0));
 
-    // Requesting onboarding or 2x+4x (which requires onboarding) fails cleanly naming the missing manifest.
+    // Requesting onboarding or 2x+4x (which requires onboarding) fails cleanly naming the missing grouped program.
     let mut onboard_1 = auto_6.clone();
     onboard_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
     let r_pin = input.plan(&onboard_1).unwrap();
     assert!(
-        !r_pin.fits && r_pin.hints.iter().any(|h| h.what.contains("v41_exl3.json")),
+        !r_pin.fits && r_pin.hints.iter().any(|h| h.what.contains(name)),
         "{:?}",
         r_pin.hints
     );
@@ -970,7 +940,7 @@ fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
     need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
     let r_need = input.plan(&need_onboard).unwrap();
     assert!(
-        !r_need.fits && r_need.hints.iter().any(|h| h.what.contains("v41_exl3.json")),
+        !r_need.fits && r_need.hints.iter().any(|h| h.what.contains(name)),
         "{:?}",
         r_need.hints
     );
@@ -1310,7 +1280,7 @@ fn omitted_prefix_entries_with_host_cache_off_resolves_default_mark_budget() {
 }
 
 #[test]
-fn exl3_local_package_validates_runtime_libraries_and_relu2_activation() {
+fn exl3_local_package_validates_native_registry_and_relu2_activation() {
     use crate::plan::checkpoint::{CheckpointView, CoreView};
 
     let (dir, manifest) = mc_snapshot();
@@ -1324,7 +1294,8 @@ fn exl3_local_package_validates_runtime_libraries_and_relu2_activation() {
     let mut pin_1 = auto_6.clone();
     pin_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
 
-    let m80 = dir.path().join("share/exl3/exl3-ergo-k45-mul1/rtx-tp2/m80");
+    let name = "ergo_exl3_grouped_2048";
+    let valid: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
     let assert_fallback_and_refusal = |needle: &str| {
         let fallback = input.plan(&auto_6).unwrap();
         assert!(
@@ -1342,29 +1313,29 @@ fn exl3_local_package_validates_runtime_libraries_and_relu2_activation() {
         }
     };
 
-    // 1. Missing m{capacity}/libcuteafd_exl3.so falls back to all-Spark and refuses onboarding.
-    let core_so = m80.join("libcuteafd_exl3.so");
-    std::fs::remove_file(&core_so).unwrap();
-    assert_fallback_and_refusal("libcuteafd_exl3.so");
-    std::fs::write(&core_so, b"").unwrap();
+    // Native grouped export replaces the old route-preparation and core
+    // library pair. Its exact capacity and complete typed ABI are required.
+    let mut short=valid.clone();
+    let entry=short["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    entry["capacity_rows"]=serde_json::json!(1);
+    std::fs::write(&manifest,serde_json::to_vec(&short).unwrap()).unwrap();
+    assert_fallback_and_refusal("capacity");
+    let mut missing_pointer=valid.clone();
+    let entry=missing_pointer["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    entry["pointers"].as_array_mut().unwrap().pop();
+    std::fs::write(&manifest,serde_json::to_vec(&missing_pointer).unwrap()).unwrap();
+    assert_fallback_and_refusal(name);
 
-    // 2. Missing m{capacity}/routes/libv41_exl3_routes.so fails onboarding too.
-    let routes_so = m80.join("routes/libv41_exl3_routes.so");
-    std::fs::remove_file(&routes_so).unwrap();
-    assert_fallback_and_refusal("libv41_exl3_routes.so");
-    std::fs::write(&routes_so, b"").unwrap();
-
-    // 3. Wrong activation ("silu") and omitted activation key both fail onboarding.
-    let meta_path = m80.join("v41_exl3.json");
-    let valid_meta = std::fs::read(&meta_path).unwrap();
-    let mut silu: serde_json::Value = serde_json::from_slice(&valid_meta).unwrap();
-    silu["activation"] = serde_json::json!("silu");
-    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
-    assert_fallback_and_refusal("relu2");
-
-    silu.as_object_mut().unwrap().remove("activation");
-    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
-    assert_fallback_and_refusal("relu2");
+    // Incompatible or omitted activation must still refuse native local.
+    let mut silu=valid.clone();
+    let entry=silu["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    entry["geometry"]["activation"]=serde_json::json!("silu");
+    std::fs::write(&manifest,serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("geometry activation");
+    let entry=silu["programs"].as_array_mut().unwrap().iter_mut().find(|p|p["name"]==name).unwrap();
+    entry["geometry"].as_object_mut().unwrap().remove("activation");
+    std::fs::write(&manifest,serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("geometry activation");
 }
 
 #[test]
@@ -1691,4 +1662,38 @@ fn ergo_mxfp4_honors_transformers_weights_index_without_default_index() {
     opts.layout.as_mut().unwrap().context_tokens = 262_144;
     let report = input.plan(&opts).unwrap();
     assert!(report.fits && report.sizing_admitted, "{:?}", report.hints);
+}
+
+#[test]
+fn ergo_native_rank_packing_jobs_cover_each_exact_two_projection_payload() -> anyhow::Result<()> {
+    use crate::{plan::checkpoint::{CheckpointView, CoreView}, V41Exl3Layer};
+    let (dir, _) = mc_snapshot();
+    // The repository's metadata generator exercises all four core views;
+    // no generated numerical weight values are used as an oracle.
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+        let selected = CheckpointView::select(dir.path(), view)?;
+        let input = testing::BudgetedPlanInput::open_view(&selected)?;
+        let catalog = input.expert_catalog()?;
+        for world in [1, 2, 4, 6, 8] {
+            let plan = catalog.exl3_spark_residency(V41Exl3Layer::Backbone(1), world, 0)?;
+            assert!(plan.ergo_unit_major);
+            let jobs = plan.packing_jobs()?;
+            assert_eq!(jobs.len(), 512);
+            let max_width = (32usize.div_ceil(world)) * 128;
+            assert_eq!(plan.packing_scratch_bytes(), max_width * 8192 / 2);
+            let mut by_buffer = std::collections::BTreeMap::<usize, Vec<(usize, usize)>>::new();
+            for (buffer, start, width, down) in jobs {
+                assert_eq!(plan.buffers[buffer].name, if down { "tier0_w2" } else { "tier0_w13" });
+                by_buffer.entry(buffer).or_default().push((start, start + 8192 * width / 2));
+            }
+            assert_eq!(by_buffer.len(), 2);
+            for (buffer, mut spans) in by_buffer {
+                spans.sort_unstable();
+                assert_eq!(spans.first().unwrap().0, 0);
+                assert!(spans.windows(2).all(|p| p[0].1 == p[1].0));
+                assert_eq!(spans.last().unwrap().1, plan.buffers[buffer].bytes);
+            }
+        }
+    }
+    Ok(())
 }

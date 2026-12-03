@@ -718,6 +718,9 @@ cuteafd_status_t cuteafd_cuda_silu_gated_mlp_rows_bf16_async(
     const uint16_t* x, const uint16_t* gate_weight, const uint16_t* up_weight,
     const uint16_t* down_weight, uint16_t* out, size_t rows, size_t hidden, size_t intermediate,
     void* cuda_stream);
+// Apply BF16 max(x,0)^2 to the BF16 up-projection result in place.
+cuteafd_status_t cuteafd_cuda_relu_squared_bf16_inplace_async(uint16_t* values, size_t count,
+                                                             void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_silu_mul_bf16_async(const uint16_t* gate_up, uint16_t* out,
                                               size_t rows, size_t intermediate,
                                               void* cuda_stream);

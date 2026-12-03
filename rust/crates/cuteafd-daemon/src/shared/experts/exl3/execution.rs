@@ -327,6 +327,7 @@ impl Manifest {
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         self.validate_native_contract()?;
+        ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         if geometry.fp32_combined_reply() {
             ensure!(self.output_dtype == "fp32" && !self.wire_input()? && !self.row_addresses,
                 "ERNIE EXL3 requires ordinary BF16 input and native FP32 output");
@@ -1385,7 +1386,7 @@ mod tests {
             let rows = if compact { 7 } else { 3 };
             let mut layout = V41Exl3Residency {
                 layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
-                codebook: cuteafd_loader::Exl3Codebook::Mcg,
+                codebook: cuteafd_loader::Exl3Codebook::Mcg, ergo_unit_major:false,
                 intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
@@ -1513,7 +1514,7 @@ mod tests {
             layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
-            codebook: cuteafd_loader::Exl3Codebook::Mul1,
+            codebook: cuteafd_loader::Exl3Codebook::Mul1, ergo_unit_major:false,
             intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
@@ -1895,6 +1896,7 @@ mod tests {
             experts: residency.experts,
             intermediate: residency.intermediate,
             tiers: residency.tiers.clone(),
+            ergo_unit_major: false,
         };
         assert!(clean_meta.validate_residency(&bad_residency, ergo).is_err());
         Ok(())

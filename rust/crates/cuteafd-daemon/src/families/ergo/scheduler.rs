@@ -1,0 +1,719 @@
+//! Family adapter over the common request scheduler, one lane, and the
+//! admitted depth-three prefill pipeline. Native rank owners supply execution
+//! hooks; the scheduler never chooses placements or duplicates request logic.
+pub(crate) use super::prefix::Placement;
+use super::prefix::{ErgoPrefix, RankCache};
+use crate::shared::{
+    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
+    prefix::{CudaCopyEngine, PrefixArgs, Reader},
+    probe,
+    qwen::{Encoder, scheduler as common},
+    token_io::{DeviceLogits, SelectPlacement, TokenSelector},
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_api::openai::{
+    ModelEncoding, ModelProfile, NativeRequest,
+    chat::ergo::{ErgoEncoding, TURN},
+};
+use cuteafd_engine::{
+    media::{EmbeddingCache, EncodeJob, MediaAdmission, MediaKeys, RequestMedia},
+    prefix::{PrefixCache, RefPagePool},
+};
+use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader::families::ergo::{ErgoConfig, cache::SWA_RING_STEP, lane::HEAD_ROWS};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+/// The native executor owns rank-local weights, buffers, stream fences, the
+/// peer exchange and graph banks. Each hook must enqueue a real operation on
+/// those owners, without host wait inside a prefill unit. `verify` joins the
+/// ranks before returning a selectable head; `complete` is the shared cache
+/// observation boundary, not a per-layer or per-capture snapshot.
+///
+/// No alternate serving scheduler is admitted. This seam makes the shared
+/// scheduler callable over both official MXFP4 and EXL3-MC rank execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyMode {
+    Decode,
+    Verify,
+    Score,
+}
+impl VerifyMode {
+    pub(crate) fn source_kind(self) -> cuteafd_transport::ExpertV2SourceKind {
+        use cuteafd_transport::ExpertV2SourceKind::*;
+        match self {
+            Self::Decode => Decode,
+            Self::Verify => MtpVerify,
+            Self::Score => Prefill,
+        }
+    }
+    pub(crate) fn eager(self) -> bool {
+        self == Self::Score
+    }
+}
+pub(crate) trait Execution<'a> {
+    type Ticket;
+    fn library(&self) -> &'a NativeLibrary;
+    fn require_live(&self) -> Result<()>;
+    fn shutdown(&mut self) -> Result<()>;
+    fn cancel(&mut self, p: &Placement) -> Result<()>;
+    fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()>;
+    fn route(&self, layer: usize) -> FfnRoute;
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()>;
+    fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket>;
+    fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()>;
+    fn end_unit(&mut self, unit: &Unit) -> Result<()>;
+    fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
+    fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
+    fn verify(
+        &mut self,
+        sequences: &[(&mut Placement, &[u32])],
+        mode: VerifyMode,
+    ) -> Result<DeviceLogits>;
+    /// Verify writes future rows into admitted rollback storage. The committed
+    /// frontier advances only after the shared LaneCommit accepts kept rows.
+    fn accept(&mut self, verified: &[common::Verified<'_, Placement, NoDraft, ()>]) -> Result<()>;
+    fn complete(&mut self) -> Result<()>;
+}
+#[derive(Default)]
+pub(crate) struct NoDraft;
+impl common::DraftState for NoDraft {
+    fn pending_rows(&self) -> usize {
+        0
+    }
+    fn close(&mut self, _: u32) {}
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    pub unit_rows: usize,
+    pub waves: usize,
+    pub context: usize,
+    pub slots: usize,
+    pub decode_rows: usize,
+    pub host_prefix_bytes: u64,
+}
+impl Shape {
+    fn validate(self) -> Result<()> {
+        ensure!(
+            self.unit_rows > 0
+                && self.unit_rows <= 4096
+                && (1..=3).contains(&self.waves)
+                && self.context > 0
+                && (1..=64).contains(&self.slots)
+                && (self.slots..=HEAD_ROWS).contains(&self.decode_rows),
+            "Ergo runtime shape differs from admitted lane/head capacities"
+        );
+        Ok(())
+    }
+    fn units(self, rows: usize, layers: usize) -> Result<Vec<Unit>> {
+        Ok(
+            prefill_pipeline::prefill_units(rows, self.unit_rows, self.waves, 64)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, rows)| Unit {
+                    index,
+                    sequence: 0,
+                    segments: Vec::new(),
+                    rows,
+                    layers: 0..layers,
+                    slot: index % self.waves,
+                    barrier: false,
+                })
+                .collect(),
+        )
+    }
+}
+
+fn validate_append(pool: &RefPagePool, p: &Placement, rows: usize) -> Result<()> {
+    ensure!(
+        !pool.is_parity() && pool.page_rows() == 64,
+        "Ergo expects the shared uniform 64-row page pool"
+    );
+    let end = p
+        .len
+        .checked_add(rows)
+        .context("Ergo append frontier overflow")?;
+    let count = end.div_ceil(64);
+    ensure!(
+        count <= p.pages.len(),
+        "Ergo placement lacks admitted pages"
+    );
+    let limit = pool.capacity() + pool.reserved();
+    let mut unique = std::collections::HashSet::new();
+    for (i, &id) in p.pages[..count].iter().enumerate() {
+        ensure!(
+            (id as usize) >= pool.reserved() && (id as usize) < limit && unique.insert(id),
+            "Ergo page ID outside live uniform pool or aliased"
+        );
+        let refs = pool.refs(id);
+        ensure!(
+            refs > 0 && (i < p.len / 64 || refs == 1),
+            "Ergo append lacks exclusive COW page at logical index {i}"
+        );
+    }
+    Ok(())
+}
+
+struct Hooks<'a, 'e, 'p, E: Execution<'a>> {
+    execution: &'e mut E,
+    placement: &'p Placement,
+    tokens: &'p [u32],
+    logit_rows: usize,
+    head_rows: usize,
+    scoring: Option<probe::ScoringRows<'p>>,
+    logits: Option<DeviceLogits>,
+    library: &'a NativeLibrary,
+}
+impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, E> {
+    type Ticket = E::Ticket;
+    fn route(&self, layer: usize) -> FfnRoute {
+        self.execution.route(layer)
+    }
+    fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        self.execution
+            .begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()])
+    }
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        self.execution.attention(layer, unit)
+    }
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        self.execution.local_ffn(layer, unit)
+    }
+    fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket> {
+        self.execution.send_experts(layer, unit)
+    }
+    fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()> {
+        self.execution.land_experts(layer, unit, ticket)
+    }
+    fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+        self.execution.end_unit(unit)?;
+        // Score the requested suffix (not all context rows) while this unit's
+        // hidden span is still live. The native head has at most 64 rows.
+        let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
+        let end = unit.rows.end;
+        if first >= end {
+            return Ok(());
+        }
+        if let Some(scoring) = self.scoring {
+            for at in (first..end).step_by(self.head_rows) {
+                let tail = (at + self.head_rows).min(end);
+                let logits = self
+                    .execution
+                    .head(unit, at - unit.rows.start..tail - unit.rows.start)?;
+                ensure!(logits.rows == tail - at, "Ergo scored head extent differs");
+                scoring.record(
+                    self.library,
+                    at - (self.tokens.len() - self.logit_rows),
+                    &logits,
+                )?;
+            }
+        } else {
+            ensure!(
+                end - first == 1 && self.logits.is_none(),
+                "Ergo ordinary prefill produces exactly one terminal row"
+            );
+            self.logits = Some(
+                self.execution
+                    .head(unit, first - unit.rows.start..end - unit.rows.start)?,
+            );
+        }
+        Ok(())
+    }
+    fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+        self.execution.commit_unit(unit)
+    }
+}
+
+pub(crate) struct Adapter<'r, 'a, E: Execution<'a>> {
+    cfg: &'r ErgoConfig,
+    caches: &'r [RankCache<'a>],
+    readers: Vec<Vec<Reader>>,
+    execution: RefCell<E>,
+    shape: Shape,
+    profile: RefCell<[f64; 2]>,
+}
+impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
+    pub(crate) fn new(
+        cfg: &'r ErgoConfig,
+        caches: &'r [RankCache<'a>],
+        readers: Vec<Vec<Reader>>,
+        execution: E,
+        shape: Shape,
+    ) -> Result<Self> {
+        shape.validate()?;
+        ensure!(
+            (1..=2).contains(&caches.len()) && readers.len() == caches.len(),
+            "Ergo adapter rank/stream owner geometry"
+        );
+        Ok(Self {
+            cfg,
+            caches,
+            readers,
+            execution: RefCell::new(execution),
+            shape,
+            profile: RefCell::new([0.; 2]),
+        })
+    }
+    fn submit<T>(&self, run: impl FnOnce(&mut E) -> Result<T>) -> Result<T> {
+        crate::shared::experts::rtx::pair::submit(
+            || self.execution.borrow().require_live(),
+            || self.execution.borrow_mut().shutdown(),
+            || run(&mut self.execution.borrow_mut()),
+        )
+    }
+    fn prefill(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        scoring: Option<probe::ScoringRows<'_>>,
+    ) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            logit_rows <= tokens.len() && (scoring.is_some() || logit_rows <= 1),
+            "Ergo prefill logit extent"
+        );
+        let end = p
+            .len
+            .checked_add(tokens.len())
+            .context("Ergo prefill frontier overflow")?;
+        ensure!(
+            end <= self.shape.context && end.div_ceil(64) <= p.pages.len(),
+            "Ergo prefill outside allocated pages/context"
+        );
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let units = self.shape.units(tokens.len(), self.cfg.layers)?;
+        let library = self.execution.borrow().library();
+        let logits = self.submit(|execution| {
+            let mut hooks = Hooks {
+                execution,
+                placement: p,
+                tokens,
+                logit_rows,
+                head_rows: self.shape.decode_rows,
+                scoring,
+                logits: None,
+                library,
+            };
+            prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
+            let logits = hooks.logits.take();
+            drop(hooks);
+            execution.complete()?;
+            Ok(logits)
+        })?;
+        p.len = end;
+        Ok(logits)
+    }
+    fn verify(
+        &self,
+        sequences: &mut [(&mut Placement, &[u32])],
+        speculative: bool,
+        eager: bool,
+    ) -> Result<Option<DeviceLogits>> {
+        if sequences.is_empty() {
+            return Ok(None);
+        }
+        let total = sequences
+            .iter()
+            .try_fold(0usize, |sum, (_, t)| sum.checked_add(t.len()))
+            .context("Ergo verify rows overflow")?;
+        ensure!(
+            (1..=self.shape.decode_rows).contains(&total),
+            "Ergo verify exceeds admission"
+        );
+        for (p, tokens) in sequences.iter() {
+            let end = p
+                .len
+                .checked_add(tokens.len())
+                .context("Ergo verify frontier overflow")?;
+            ensure!(
+                !tokens.is_empty()
+                    && tokens.len() <= SWA_RING_STEP as usize
+                    && end <= self.shape.context
+                    && end.div_ceil(64) <= p.pages.len(),
+                "Ergo verify exceeds sequence rollback/pages/context"
+            );
+        }
+        let logits = self.submit(|e| {
+            let mode = if eager {
+                VerifyMode::Score
+            } else if speculative {
+                VerifyMode::Verify
+            } else {
+                VerifyMode::Decode
+            };
+            let out = e.verify(sequences, mode)?;
+            ensure!(out.rows == total, "Ergo verify head row count differs");
+            if !speculative {
+                e.complete()?;
+            }
+            Ok(out)
+        })?;
+        if !speculative {
+            for (p, tokens) in sequences.iter_mut() {
+                p.len += tokens.len();
+            }
+        }
+        Ok(Some(logits))
+    }
+}
+impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
+    type Placement = Placement;
+    type Draft = NoDraft;
+    type History = ();
+    type Coordinates = ();
+    type Encoder = Encoder;
+    type Meta = ();
+    type Prefix = ErgoPrefix<'r, 'a>;
+    fn geometry(&self) -> common::Geometry {
+        common::Geometry {
+            family: "ergo",
+            vocab_size: self.cfg.vocab_size,
+            max_context: self.shape.context,
+            slots: self.shape.slots,
+            prefill_rows: self.shape.unit_rows * self.shape.waves,
+            decode_rows: self.shape.decode_rows,
+        }
+    }
+    fn scoring_verify_capacity(&self) -> usize {
+        self.shape.decode_rows.min(SWA_RING_STEP as usize)
+    }
+    fn max_verify_rows_per_sequence(&self) -> Option<usize> {
+        Some(SWA_RING_STEP as usize)
+    }
+    fn message_starts(&self) -> &[&str] {
+        &[TURN]
+    }
+    fn library(&self) -> &'a NativeLibrary {
+        self.execution.borrow().library()
+    }
+    fn profile(&self) -> &RefCell<[f64; 2]> {
+        &self.profile
+    }
+    fn selector_ready(&self, s: &mut TokenSelector<'a>) -> Result<()> {
+        self.submit(|e| e.selector_ready(s))
+    }
+    fn prefix_cache(
+        &self,
+        args: &PrefixArgs,
+        lanes: usize,
+    ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>, ()>)> {
+        ErgoPrefix::create_cache(
+            self.cfg,
+            self.caches,
+            self.readers.clone(),
+            args,
+            lanes,
+            self.shape.context,
+            self.shape.host_prefix_bytes,
+        )
+    }
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+    ) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
+        ensure!(
+            job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
+            "Ergo accepts text only"
+        );
+        let keys = MediaKeys::new(&tokens, u32::try_from(self.cfg.vocab_size)?, &[])?;
+        let media = RequestMedia::new(vec![], self.cfg.hidden, tokens.len())?;
+        Ok((common::Prompt { job, tokens, keys }, media, vec![]))
+    }
+    fn probe_features(
+        &self,
+        prompt: &common::Prompt,
+        _: &mut RequestMedia,
+        _: &mut EmbeddingCache,
+        _: &Path,
+    ) -> Result<()> {
+        ensure!(
+            prompt
+                .job
+                .probe
+                .as_ref()
+                .is_none_or(|p| !p.spec.feature_scoring()),
+            "Ergo does not have a media feature scorer"
+        );
+        Ok(())
+    }
+    fn coordinates(&self, _: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
+        ensure!(
+            media.spans().is_empty(),
+            "Ergo text coordinates cannot contain media"
+        );
+        Ok(())
+    }
+    fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
+        Placement {
+            slot: slot as usize,
+            pages,
+            len: 0,
+        }
+    }
+    fn bind_request(
+        &self,
+        p: &mut Placement,
+        _: (),
+        media: RequestMedia,
+        tokens: &[u32],
+        resume: usize,
+    ) -> Result<()> {
+        ensure!(
+            media.spans().is_empty() && p.len == resume && resume <= tokens.len(),
+            "Ergo prefix bind frontier/media mismatch"
+        );
+        Ok(())
+    }
+    fn history(&self, _: &Placement) {}
+    fn require_live(&self) -> Result<()> {
+        self.execution.borrow().require_live()
+    }
+    fn log_table_stats(&self, _: &str) {}
+    fn prefill_device(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        rows: usize,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        validate_append(pool, p, tokens.len())?;
+        self.prefill(p, tokens, rows, None)
+    }
+    fn streamed_prefill_scoring(&self) -> bool {
+        true
+    }
+    fn prefill_scoring(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        rows: usize,
+        position: usize,
+        probe: &probe::ProbeRef,
+        pool: &RefPagePool,
+    ) -> Result<Option<probe::ScoreLogits>> {
+        validate_append(pool, p, tokens.len())?;
+        if rows > 1 {
+            self.prefill(
+                p,
+                tokens,
+                rows,
+                Some(probe::ScoringRows {
+                    consumer: probe,
+                    position,
+                }),
+            )?;
+            Ok(Some(probe::ScoreLogits::Recorded))
+        } else {
+            Ok(self
+                .prefill(p, tokens, rows, None)?
+                .map(probe::ScoreLogits::Device))
+        }
+    }
+    fn verify_device(
+        &self,
+        s: &mut [(&mut Placement, &[u32])],
+        spec: bool,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        for (p, t) in s.iter() {
+            validate_append(pool, p, t.len())?;
+        }
+        self.verify(s, spec, false)
+    }
+    fn score_device(
+        &self,
+        s: &mut [(&mut Placement, &[u32])],
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        for (p, t) in s.iter() {
+            validate_append(pool, p, t.len())?;
+        }
+        self.verify(s, false, true)
+    }
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
+        rows
+    }
+    fn verify_attention_trace(
+        &self,
+        contexts: &[Vec<usize>],
+        rows: usize,
+    ) -> crate::shared::speculation_trace::Deferred {
+        let contexts = contexts.to_owned();
+        crate::shared::speculation_trace::Deferred::new(
+            move || serde_json::json!({"kind":"ergo_gqa_swa512_full","rows":rows,"contexts":contexts}),
+        )
+    }
+    // No neural Ergo drafter is in the checkpoint contract. Refuse an
+    // accidental neural scheduler call; this is not a silent draft fallback.
+    fn prefill_draft(
+        &self,
+        _: &Placement,
+        _: usize,
+        _: &[u32],
+        _: Option<u32>,
+        _: &mut NoDraft,
+    ) -> Result<()> {
+        anyhow::bail!("Ergo has no admitted neural drafter")
+    }
+    fn draft(
+        &self,
+        _: &mut [common::DraftSeq<'_, Placement, NoDraft>],
+        _: &mut common::DraftTiming,
+        _: &mut TokenSelector<'_>,
+    ) -> Result<Vec<Vec<u32>>> {
+        anyhow::bail!("Ergo has no admitted neural drafter")
+    }
+    fn accept(
+        &self,
+        verified: &mut [common::Verified<'_, Placement, NoDraft, ()>],
+        spec: bool,
+    ) -> Result<()> {
+        if spec {
+            for v in verified.iter() {
+                ensure!(
+                    v.kept.is_none_or(|(n, _)| n <= v.rows.len()),
+                    "Ergo keep extent differs from verify"
+                );
+            }
+            self.submit(|e| {
+                e.accept(verified)?;
+                e.complete()
+            })?;
+        }
+        for v in verified.iter_mut() {
+            v.placement.len = v.start + v.kept.map_or(0, |(n, _)| n);
+        }
+        Ok(())
+    }
+    fn cancel(&self, p: &Placement) -> Result<()> {
+        self.submit(|e| e.cancel(p))
+    }
+}
+
+impl<'a, E: Execution<'a>> Drop for Adapter<'_, 'a, E> {
+    fn drop(&mut self) {
+        // SAFETY: the engine owns all live submissions. The terminal drain
+        // is required before any cache/graph owner can be released.
+        crate::shared::decode_graph::fatal_drain(
+            self.execution.get_mut().shutdown(),
+            "Ergo engine terminal teardown",
+        );
+    }
+}
+
+/// E3's exact installed tokenizer, shared API framing and tool/gateway policy.
+/// No public serve command is installed until E4 runtime/device gates pass.
+pub(crate) fn model_profile(
+    snapshot: &Path,
+    model: String,
+    args: &crate::shared::api::ApiPolicy,
+) -> Result<(ModelProfile, Vec<u32>)> {
+    let encoding = ModelEncoding::Ergo(Arc::new(ErgoEncoding::from_snapshot(snapshot)?));
+    let eos = encoding.eos_token_ids();
+    Ok((
+        args.serve(ModelProfile::new(model, encoding), snapshot)?,
+        eos,
+    ))
+}
+
+/// Invoke the very same scheduler as the other hybrid families. It owns the
+/// LaneSet, output constraints, prefix store and joined first-request sample.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule<'a, E: Execution<'a>>(
+    adapter: &Adapter<'_, 'a, E>,
+    snapshot: &Path,
+    receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
+    stats: &Mutex<serde_json::Value>,
+    max_sequences: usize,
+    eos: Vec<u32>,
+    prefix: &PrefixArgs,
+    decode_share: crate::shared::prefill_share::DecodeShareArgs,
+    loop_abort: crate::shared::loop_abort::LoopAbortConfig,
+    select: SelectPlacement,
+    initialized: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
+    common::schedule(
+        adapter,
+        snapshot,
+        receive,
+        stats,
+        max_sequences,
+        common::Drafts::None,
+        crate::shared::draft::length::DraftLength::default(),
+        eos,
+        decode_share,
+        prefix,
+        loop_abort,
+        select,
+        &mut media,
+        None,
+        initialized,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn verify_mode_is_phase_static_and_scoring_eager() {
+        use cuteafd_transport::ExpertV2SourceKind::*;
+        assert_eq!(VerifyMode::Decode.source_kind(), Decode);
+        assert_eq!(VerifyMode::Verify.source_kind(), MtpVerify);
+        assert_eq!(VerifyMode::Score.source_kind(), Prefill);
+        assert!(VerifyMode::Score.eager());
+        assert!(!VerifyMode::Decode.eager() && !VerifyMode::Verify.eager());
+    }
+    #[test]
+    fn append_refuses_shared_touched_page_and_accepts_cow_tail() -> Result<()> {
+        let mut pool = RefPagePool::new(16, 64);
+        let pages = pool.alloc(3)?;
+        let mut p = Placement {
+            slot: 0,
+            pages: pages.clone(),
+            len: 80,
+        };
+        pool.share(&pages[..2]);
+        assert!(validate_append(&pool, &p, 5).is_err());
+        let replacement = pool.alloc(1)?[0];
+        p.pages[1] = replacement;
+        validate_append(&pool, &p, 53)?;
+        p.pages[2] = p.pages[1];
+        assert!(validate_append(&pool, &p, 53).is_err());
+        Ok(())
+    }
+    #[test]
+    fn depth_three_admitted_units_cover_prompt_without_alias() -> Result<()> {
+        let shape = Shape {
+            unit_rows: 2752,
+            waves: 3,
+            context: 1 << 20,
+            slots: 16,
+            decode_rows: 64,
+            host_prefix_bytes: 0,
+        };
+        shape.validate()?;
+        let units = shape.units(8257, 64)?;
+        assert_eq!(
+            units.iter().map(|u| u.rows.len()).collect::<Vec<_>>(),
+            [2752, 2752, 2752, 1]
+        );
+        assert_eq!(
+            units.iter().map(|u| u.slot).collect::<Vec<_>>(),
+            [0, 1, 2, 0]
+        );
+        assert_eq!(units[3].rows.end, 8257);
+        assert!(units.iter().all(|u| u.layers == (0..64)));
+        Ok(())
+    }
+}

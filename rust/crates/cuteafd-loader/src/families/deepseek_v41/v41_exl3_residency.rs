@@ -29,6 +29,8 @@ pub struct V41Exl3Load {
     pub destinations: Vec<(usize, usize)>,
 }
 
+fn false_value(value: &bool) -> bool { !*value }
+
 fn is_mcg_codebook(codebook: &crate::formats::exl3_storage::Exl3Codebook) -> bool {
     *codebook == crate::formats::exl3_storage::Exl3Codebook::Mcg
 }
@@ -40,6 +42,11 @@ pub struct V41Exl3Residency {
     pub rank: usize,
     #[serde(skip_serializing_if = "is_mcg_codebook")]
     pub codebook: crate::formats::exl3_storage::Exl3Codebook,
+    /// The E2 Ergo native rank GEMM consumes exact H128-unit-major resident
+    /// trellis payloads. Source bytes are still read in ordinary K16/N16 order;
+    /// the loader/push finalizer rearranges them before publishing readiness.
+    #[serde(skip_serializing_if = "false_value")]
+    pub ergo_unit_major: bool,
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
@@ -58,6 +65,43 @@ impl V41Exl3Residency {
     pub fn aot_layout(&self) -> String {
         let compact = if self.unit_map.is_some() { "-compact" } else { "" };
         format!("tp{}{compact}-rank{}", self.world, self.rank)
+    }
+
+    /// One reusable projection-size startup transform buffer; not persistent.
+    pub fn packing_scratch_bytes(&self) -> usize {
+        if !self.ergo_unit_major { return 0; }
+        self.loads.iter().filter(|load| load.tensor.ends_with(".trellis"))
+            .map(|load| load.bytes).max().unwrap_or(0)
+    }
+
+    /// The resident packing operation for each payload. The same operation is
+    /// used by direct and push loaders, including unequal TP6 source units.
+    pub fn packing_jobs(&self) -> Result<Vec<(usize, usize, usize, bool)>> {
+        if !self.ergo_unit_major { return Ok(vec![]); }
+        use cuteafd_ffi::ergo::{EXL3_WIDTHS, HIDDEN};
+        ensure!(self.codebook == crate::Exl3Codebook::Mul1 && self.tiers == [4],
+            "Ergo unit-major packing requires single-tier K4 MUL1");
+        ensure!(self.experts == 256 && self.loads.len() == self.experts * 6,
+            "Ergo unit-major packing requires all two-projection expert planes");
+        let mut jobs = Vec::with_capacity(self.experts * 2);
+        for (expert, loads) in self.loads.chunks_exact(6).enumerate() {
+            let width = if let Some(map) = &self.unit_map {
+                map.experts[expert].len() * 128
+            } else { self.intermediate };
+            ensure!(EXL3_WIDTHS.contains(&width), "Ergo exact rank width {width} is not exported");
+            for (slot, down) in [(0, false), (3, true)] {
+                let load = &loads[slot];
+                ensure!(load.tensor.ends_with(".trellis") && load.bytes == HIDDEN * width / 2
+                    && load.destinations.len() == 1, "Ergo packed payload extent mismatch");
+                let (buffer, offset) = load.destinations[0];
+                ensure!(self.buffers.get(buffer).is_some_and(|b|
+                    b.name == (if down { "tier0_w2" } else { "tier0_w13" })
+                    && offset.checked_add(load.bytes).is_some_and(|end| end <= b.bytes)),
+                    "Ergo packed payload exceeds its resident owner");
+                jobs.push((buffer, offset, width, down));
+            }
+        }
+        Ok(jobs)
     }
 
     /// Pointer offsets and payload for the single CUDA arena used by loading.
@@ -425,8 +469,17 @@ impl V41Exl3Manifest {
             }
             projections.push(row);
         }
-        // All layers retain the package's checkpoint-wide descriptor tier IDs.
-        let tiers = self.decoder_tiers.clone();
+        // Generic mixed EXL3 artifacts retain an empty adjacent decoder tier,
+        // including duplicate rotation planes. Ergo's fixed-width rank
+        // artifact is a single-tier K4 MUL1 operator and must retain exactly
+        // its actual projection bank, not the legacy package's empty tier.
+        let ergo_unit_major = shape.geometry()?.family() == Some("ergo");
+        let tiers = if ergo_unit_major {
+            ensure!(self.codebook == crate::Exl3Codebook::Mul1
+                && projections.iter().flatten().all(|projection| projection.bits == 4),
+                "Ergo rank residency requires all expert projections K4 MUL1");
+            vec![4]
+        } else { self.decoder_tiers.clone() };
         let partition =
             projections[0][0].intermediate_partition(world, rank)?;
         let width = partition.end - partition.start;
@@ -553,6 +606,7 @@ impl V41Exl3Manifest {
             world,
             rank,
             codebook: self.codebook,
+            ergo_unit_major,
             intermediate_start: partition.start,
             experts,
             intermediate: width,

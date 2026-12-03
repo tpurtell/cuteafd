@@ -133,6 +133,7 @@ pub(crate) fn initialize<'a>(
         .iter()
         .filter_map(|layer| match layer {
             Layer::Native { layout, .. } => Some(layout.scratch_bytes()),
+            Layer::Exl3 { residency, .. } => Some(residency.packing_scratch_bytes()),
             _ => None,
         })
         .max()
@@ -155,7 +156,13 @@ pub(crate) fn initialize<'a>(
                     let image = arena.validation().get(scalars.clone()).context("native scalar tail absent")?;
                     transforms.as_ref().context("native transform scratch absent")?.native(arena, *region, layout, image)?;
                 }
-                Layer::Exl3 { region, residency } => exl3(arena, *region, residency)?,
+                Layer::Exl3 { region, residency } => {
+                    exl3(arena, *region, residency)?;
+                    if residency.ergo_unit_major {
+                        transforms.as_ref().context("Ergo pack scratch absent")?
+                            .ergo(arena, *region, residency)?;
+                    }
+                },
                 Layer::Exlr8 { region, residency } => exlr8(arena, *region, residency)?,
                 Layer::Fp8 { widen, scalars, scalar_convention, inputs, expand } => {
                     for range in scalars {
@@ -228,6 +235,19 @@ impl<'a> Transforms<'a> {
         }
         result
     }
+    fn ergo(&self, arena: &DeliveredArena<'_>, region: usize, residency: &V41Exl3Residency) -> Result<()> {
+        ensure!(arena.device().id == self.device.id, "Ergo push packing device mismatch");
+        let owner = arena.region(region)?;
+        let (offsets, _) = residency.device_arena_layout()?;
+        let result = self.device.run(|| {
+            crate::shared::experts::exl3::pack_ergo_layer(self.device.library, residency,
+                |index| sub(owner, offsets[index], residency.buffers[index].bytes.max(16)),
+                self.scratch.buffer, self.stream)
+        });
+        let drain = self.synchronize();
+        result.and(drain)
+    }
+
     pub fn native(
         &self,
         arena: &DeliveredArena<'_>,

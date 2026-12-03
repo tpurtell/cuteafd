@@ -10,6 +10,7 @@ pub const TRELLIS_PARTIAL_ROWS: usize = 129;
 
 const INPUT: &[&str] = &["input", "suh", "rotated", "input_block_scales"];
 const CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales", "partial", "output"];
+const STATIC_CORE: &[&str] = &["rotated_inputs", "payload", "input_block_scales", "output"];
 const OUTPUT: &[&str] = &["input", "svh", "output"];
 const FUSED_EGRESS: &[&str] = &["x", "payload", "suh", "svh", "scratch", "output"];
 const FUSED_RAW: &[&str] = &["x", "payload", "suh", "scratch", "output"];
@@ -110,6 +111,7 @@ pub struct DenseTrellis<'a> {
     input: Program<'a>, core: Program<'a>, output: Program<'a>,
     fused: Option<FusedProgram<'a>>,
     geometry: DenseTrellisGeometry, workspace: DenseTrellisWorkspace, ctas: i32,
+    static_prefill: bool,
 }
 
 impl<'a> DenseTrellis<'a> {
@@ -146,7 +148,23 @@ impl<'a> DenseTrellis<'a> {
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self { input, core, output, fused, geometry, workspace, ctas })
+        Ok(Self { input, core, output, fused, geometry, workspace, ctas, static_prefill: false })
+    }
+
+    /// Explicit static schedule: no decode fallback and no split scratch.
+    pub fn load_static(programs: &'a Programs<'a>, names: [&str; 3],
+        geometry: DenseTrellisGeometry, codebook: &str) -> Result<Self> {
+        let mut workspace = geometry.workspace()?;
+        workspace.partial = 0;
+        validate_static_manifest([programs.spec(names[0])?, programs.spec(names[1])?,
+            programs.spec(names[2])?], geometry, codebook)?;
+        let input = programs.program(names[0], INPUT)?;
+        let core = programs.program(names[1], STATIC_CORE)?;
+        let output = programs.program(names[2], OUTPUT)?;
+        let ctas = programs.library().sm_count()?.checked_mul(4)
+            .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
+            .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
+        Ok(Self { input, core, output, fused: None, geometry, workspace, ctas, static_prefill: true })
     }
 
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
@@ -254,6 +272,17 @@ impl<'a> DenseTrellis<'a> {
         partial: Buffer, accumulator: Buffer, stream: *mut c_void) -> Result<()> {
         self.rows(rows)?;
         let g = self.geometry;
+        if self.static_prefill {
+            buffers("static core", &[("pointer_table", pointer_table, 8),
+                ("payload", payload, g.input*g.output*g.bits/8),
+                ("scales", scales, self.workspace.block_scales),
+                ("accumulator", accumulator, rows*g.output*4)])?;
+            disjoint(&[pointer_table, payload, scales, accumulator])?;
+            // SAFETY: validated exact four-pointer ABI and caller-owned live views.
+            unsafe { self.core.launch(&[pointer_table.ptr, payload.ptr, scales.ptr, accumulator.ptr],
+                &[Scalar::I32(rows as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?; }
+            return Ok(());
+        }
         buffers("core", &[("pointer_table", pointer_table, 8), ("payload", payload, g.input*g.output*g.bits/8),
             ("scales", scales, self.workspace.block_scales), ("partial", partial, rows.min(TRELLIS_PARTIAL_ROWS)*g.input.div_ceil(1024)*g.output*4),
             ("accumulator", accumulator, rows*g.output*4)])?;
@@ -373,6 +402,49 @@ fn validate_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry, codebook
     Ok(())
 }
 
+pub fn validate_static_manifest(specs: [&ProgramSpec; 3], g: DenseTrellisGeometry,
+    codebook: &str) -> Result<()> {
+    if !matches!(g.bits, 6 | 8) || codebook != "mul1" || g.input_dtype != TrellisDType::Bf16 {
+        return Err(DenseTrellisError::Invalid("static K6/K8 MUL1 BF16 geometry"));
+    }
+    let compiled_rows = specs[1].capacity_rows as usize;
+    DenseTrellisGeometry { rows: compiled_rows, ..g }.workspace()?;
+    for (i, spec) in specs.iter().enumerate() {
+        let pointers = [INPUT, STATIC_CORE, OUTPUT][i];
+        if compiled_rows < g.rows || spec.capacity_rows as usize != compiled_rows
+            || spec.scalar_kinds.as_slice() != [b"ii".as_slice(), b"iii", b"ii"][i]
+            || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+            || !spec.scratch.is_empty()
+            || spec.geometry["max_rows"].as_u64() != Some(compiled_rows as u64) {
+            return Err(DenseTrellisError::Invalid("static manifest capacity/pointers/scalars/scratch"));
+        }
+    }
+    let input = &specs[0].geometry;
+    let core = &specs[1].geometry;
+    let output = &specs[2].geometry;
+    if !matching_rotated_dtype(input, core)
+        || core["input_dtype"].as_str() != Some("bf16")
+        || input["features"].as_u64() != Some(g.input as u64)
+        || input["input_dtype"].as_str() != Some("bf16")
+        || output["features"].as_u64() != Some(g.output as u64)
+        || output["output_dtype"].as_str() != Some(g.output_dtype.name())
+        || core["codebook"].as_str() != Some(codebook)
+        || core["schedule"].as_str() != Some("static_prefill_128x64")
+        || [input, core, output].iter().any(|geom| geom.get("groups")
+            .is_some_and(|v| v.as_u64() != Some(1)))
+        || [input, output].iter().any(|geom| geom["exact_row_cap"].as_u64()
+            .is_none_or(|cap| cap < compiled_rows as u64))
+        || core["decode_route_thresholds"].as_array().is_none_or(|v| !v.is_empty())
+        || [( "abi_version", 1), ("input_features", g.input), ("output_features", g.output),
+            ("bits", g.bits), ("sharded_side", g.side), ("rotation_count", 1),
+            ("split_k_blocks", 8), ("splits", g.input.div_ceil(1024)),
+            ("ctas_per_sm", 4), ("exact_row_cap", compiled_rows)]
+            .iter().any(|&(key, value)| core[key].as_u64() != Some(value as u64)) {
+        return Err(DenseTrellisError::Invalid("static manifest geometry/dtype/schedule"));
+    }
+    Ok(())
+}
+
 fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook: &str) -> Result<usize> {
     if g.bits != 8 || !matches!(codebook, "mcg" | "mul1") || g.input_dtype != TrellisDType::Bf16 {
         return Err(DenseTrellisError::Invalid("fused K8 geometry/codebook"));
@@ -439,6 +511,22 @@ pub fn validate_package_geometry(manifest: &serde_json::Value, input: usize, out
 pub fn validate_package_geometry_bits(manifest: &serde_json::Value, input: usize, output: usize,
     side: usize, bits: usize, codebook: &str, rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
     validate_package_geometry_bits_with_egress(manifest, input, output, side, bits, codebook, rows, output_dtype, None)
+}
+
+/// Validate the static chain without loading a native library.
+pub fn validate_static_package_geometry_bits(manifest: &serde_json::Value,
+    input: usize, output: usize, side: usize, bits: usize, codebook: &str,
+    rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
+    let policy = DenseTrellisPolicy::from_static_metadata(
+        &manifest["families"]["dense_trellis_k6"], input, output, side, bits, codebook)?;
+    policy.validate_rows(rows)?;
+    let names = vec![policy.native_input, policy.native, policy.output_program];
+    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let specs = names.iter().map(|name| parse_manifest_spec(entries, name)).collect::<Result<Vec<_>>>()?;
+    validate_static_manifest([&specs[0], &specs[1], &specs[2]],
+        DenseTrellisGeometry { input, output, bits, side, rows,
+            input_dtype: TrellisDType::Bf16, output_dtype }, codebook)?;
+    Ok(names)
 }
 
 /// Validate an alternate egress for a shared compute geometry.
@@ -801,6 +889,33 @@ impl DenseTrellisPolicy {
                 other => other,
             })
     }
+    pub fn from_static_package_geometry_bits(programs: &Programs<'_>, input: usize,
+        output: usize, side: usize, bits: usize, codebook: &str) -> Result<Self> {
+        Self::from_static_metadata(programs.family_metadata("dense_trellis_k6")?,
+            input, output, side, bits, codebook)
+    }
+    pub fn from_static_metadata(family: &serde_json::Value, input: usize, output: usize,
+        side: usize, bits: usize, codebook: &str) -> Result<Self> {
+        if family["abi_version"].as_u64() != Some(1) {
+            return Err(DenseTrellisError::Invalid("static row-policy ABI"));
+        }
+        let entries = family["static_row_policies"].as_array()
+            .ok_or(DenseTrellisError::Invalid("static row-policy list"))?;
+        let mut matches = entries.iter().filter(|p| p["input_features"].as_u64()==Some(input as u64)
+            && p["output_features"].as_u64()==Some(output as u64)
+            && p["sharded_side"].as_u64()==Some(side as u64)
+            && p["bits"].as_u64()==Some(bits as u64) && p["codebook"].as_str()==Some(codebook));
+        let mut policy = Self::parse(matches.next().ok_or(DenseTrellisError::MissingGeometry {
+            input, output, side, bits, codebook: codebook.to_owned(),
+        })?)?;
+        if matches.next().is_some() || policy.fused_program.is_some() || policy.fused_f32_program.is_some() {
+            return Err(DenseTrellisError::Invalid("duplicate or fused static policy"));
+        }
+        for name in [&mut policy.native, &mut policy.native_input, &mut policy.output_program] {
+            *name = format!("dense_trellis_k6_{name}");
+        }
+        Ok(policy)
+    }
     fn select_metadata(family:&serde_json::Value,select:impl Fn(&serde_json::Value)->bool)->Result<Self> {
         if family["abi_version"].as_u64()!=Some(1) { return Err(DenseTrellisError::Invalid("row-policy ABI")); }
         let entries=family["row_policies"].as_array().ok_or(DenseTrellisError::Invalid("row-policy list"))?;
@@ -845,6 +960,19 @@ impl<'a> DenseTrellisDispatch<'a> {
                 input_dtype:TrellisDType::Bf16,output_dtype},&policy.codebook)?;
         Ok(Self {native,policy})
     }
+    pub fn load_static(programs: &'a Programs<'a>, policy: DenseTrellisPolicy, rows: usize,
+        output_dtype: TrellisDType) -> Result<Self> {
+        policy.validate()?;
+        policy.validate_rows(rows)?;
+        if policy.fused_program.is_some() || policy.fused_f32_program.is_some() {
+            return Err(DenseTrellisError::Invalid("fused static dispatch"));
+        }
+        let native = DenseTrellis::load_static(programs,
+            [&policy.native_input, &policy.native, &policy.output_program],
+            DenseTrellisGeometry { input:policy.input, output:policy.output, bits:policy.bits,
+                side:policy.side, rows, input_dtype:TrellisDType::Bf16, output_dtype }, &policy.codebook)?;
+        Ok(Self { native, policy })
+    }
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
@@ -858,6 +986,15 @@ impl<'a> DenseTrellisDispatch<'a> {
             return self.native.fused_raw(rows, b.input, b.payload, b.suh, b.fused, b.accumulator, stream);
         }
         let p=&self.policy;
+        if self.native.static_prefill {
+            buffers("static dispatch core", &[("input", b.input,rows*p.input*2),
+                ("suh", b.suh,p.input*2), ("rotated", b.rotated,rows*p.input*2),
+                ("pointer_table", b.pointer_table,8), ("payload", b.payload,p.input*p.output*p.bits/8),
+                ("scales", b.scales,p.input/128*2), ("accumulator", b.accumulator,rows*p.output*4)])?;
+            disjoint(&[b.input,b.suh,b.rotated,b.pointer_table,b.payload,b.scales,b.accumulator])?;
+            self.native.input(rows,b.input,b.suh,b.rotated,b.scales,stream)?;
+            return self.native.core(rows,b.pointer_table,b.payload,b.scales,b.partial,b.accumulator,stream);
+        }
         buffers("dispatch core", &[("input", b.input,rows*p.input*2),("suh", b.suh,p.input*2),
             ("rotated", b.rotated,rows*p.input*2),("pointer_table", b.pointer_table,8),
             ("payload", b.payload,p.input*p.output*p.bits/8),("scales", b.scales,p.input/128*2),

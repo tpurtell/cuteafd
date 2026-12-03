@@ -152,6 +152,13 @@ pub(crate) enum Job {
     /// BF16 gate parameters converted by the checkpoint's host coefficient
     /// contract (no device transcendental rounding changes).
     ResidualGate { temperature: f32, alpha: CuteafdDeviceBuffer, beta: CuteafdDeviceBuffer },
+    /// Already encoded E4M3/F32 scale windows stay bit-identical.
+    TransposeWindow { n: usize, k: usize, k0: usize, rows: usize, element: usize, dst: CuteafdDeviceBuffer },
+    /// Ergo FP32 branch and residual coefficients from one trained vector.
+    ErgoResidual { branch: CuteafdDeviceBuffer, residual: CuteafdDeviceBuffer },
+    /// A whole block-aligned K window of an input-major checkpoint matrix.
+    InputMajorBf16 { n: usize, k: usize, k0: usize, rows: usize, dst: CuteafdDeviceBuffer,
+        scales: Option<CuteafdDeviceBuffer> },
     /// BF16 `at..at + bytes` widened to F32 into `dst`.
     Widen { at: usize, bytes: usize, dst: CuteafdDeviceBuffer },
     /// Staged FP32 128x128 grid followed by its E4M3 rows, widened to BF16.
@@ -495,6 +502,46 @@ impl Step {
                         library.copy_h2d(alpha, &a)?;
                         library.copy_h2d(beta, &b)
                     })?;
+                }
+                Job::ErgoResidual { branch, residual } => {
+                    let bytes = self.bytes();
+                    ensure!(bytes == branch.bytes && bytes == residual.bytes && bytes%4 == 0
+                        && [branch,residual].iter().all(|b| b.device_id == self.device),
+                        "Ergo residual source and destinations differ");
+                    // Bounded stack chunks keep mount and push on the same host FP32 rule.
+                    let mut b = [0u8; 4096];
+                    let mut r = [0u8; 4096];
+                    for (index, chunk) in staged[..bytes].chunks(b.len()).enumerate() {
+                        for (j, word) in chunk.chunks_exact(4).enumerate() {
+                            let (bv, rv) = cuteafd_loader::families::ergo::residual_gate_factors(
+                                f32::from_le_bytes(word.try_into()?));
+                            b[j*4..j*4+4].copy_from_slice(&bv.to_le_bytes());
+                            r[j*4..j*4+4].copy_from_slice(&rv.to_le_bytes());
+                        }
+                        for (dst, source) in [(branch, &b), (residual, &r)] {
+                            let part = CuteafdDeviceBuffer { ptr: dst.ptr.wrapping_byte_add(index*b.len()),
+                                bytes: chunk.len(), ..dst };
+                            load_timing::upload(chunk.len(), || library.copy_h2d(part, &source[..chunk.len()]))?;
+                        }
+                    }
+                }
+                Job::TransposeWindow { n,k,k0,rows,element,dst } => {
+                    ensure!(dst.device_id == self.device, "native transpose on wrong device");
+                    // SAFETY: staging is mapped and remains live until the drain; the
+                    // FFI validates both source and final destination extents.
+                    unsafe {
+                        library.load_transpose_window(&staged[..self.bytes()], dst, element,n,k,k0,rows,stream)?;
+                        library.cuda_stream_synchronize(stream)?;
+                    }
+                }
+                Job::InputMajorBf16 { n, k, k0, rows, dst, scales } => {
+                    ensure!(dst.device_id == self.device, "input-major load on wrong device");
+                    // SAFETY: shared mount/push staging is mapped and the runner drains
+                    // before recycling it. The FFI validates the matrix and scale extents.
+                    unsafe {
+                        library.load_input_major_bf16(&staged[..self.bytes()], dst, scales, n, k, k0, rows, stream)?;
+                        library.cuda_stream_synchronize(stream)?;
+                    }
                 }
                 Job::Equal { at, with, bytes } => {
                     let region = |start: usize| -> Result<&[u8]> {

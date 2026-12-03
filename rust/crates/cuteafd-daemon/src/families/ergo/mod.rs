@@ -1,0 +1,13 @@
+//! Ergo device operators shared by the coordinator and native expert worker.
+pub(crate) mod operators;
+pub(crate) mod prefix;
+pub(crate) mod storage;
+pub(crate) mod exchange;
+pub(crate) mod scheduler;
+pub(crate) mod graphs;
+pub(crate) mod ready;
+pub(crate) mod weights;
+pub(crate) mod core;
+pub(crate) mod execution;
+pub(crate) mod serve;
+pub(crate) mod local;

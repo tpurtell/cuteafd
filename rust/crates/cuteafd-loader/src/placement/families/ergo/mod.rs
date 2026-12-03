@@ -6,7 +6,7 @@
 //! EXL3-K4-MC (`original`, `k8-compact`, `k6-compact`, `fp8-compact`).
 use crate::families::ergo::ErgoConfig;
 use crate::placement::*;
-use crate::serving_capacity::{prefill_waves::PrefillPlan, Exl3Epilogue};
+use crate::serving_capacity::prefill_waves::PrefillPlan;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
 
@@ -107,6 +107,23 @@ fn ergo_program_matches(
     true
 }
 
+/// No Ergo C1 census exists yet. A runtime graph experiment must bind an
+/// explicit user total on every rank. Offline layout keeps the prior planning
+/// envelope, marked unmeasured by the recipe, rather than presenting it as
+/// an Ergo observation.
+pub fn graph_policy(gpus: usize, rank: usize, enabled: bool)
+    -> Result<crate::placement::graph_reserve::Resolved> {
+    use crate::placement::graph_reserve as graphs;
+    if !enabled {return Ok(graphs::disabled(rank));}
+    if let Ok(text)=std::env::var("GPU_GRAPH_RESERVE") {
+        let extra=std::env::var("GPU_GRAPH_RESERVE_EXTRA").ok();
+        let cap=std::env::var("GPU_GRAPH_RESERVE_EXTRA_CAP").ok();
+        return Ok(graphs::resolve_envelope(Some(&text),extra.as_deref(),cap.as_deref(),rank,
+            graphs::envelope_bytes(graphs::GraphFamily::Muse,gpus,rank))?);
+    }
+    Ok(graphs::current_envelope(graphs::GraphFamily::Muse,gpus,rank)?)
+}
+
 pub fn code_demand(rank: usize, pending: u64) -> Result<Demand> {
     Ok(Demand::new(
         u8::try_from(rank)?,
@@ -183,14 +200,15 @@ pub fn rope_tables(cfg: &ErgoConfig, context: u64) -> Result<crate::plan::rope::
 
 pub fn tp2_exchange_bytes(cfg: &ErgoConfig, unit_rows: usize) -> Result<usize> {
     use crate::families::ergo::tp2::{receive_slots, slot_bytes, Channel};
-    Channel::ALL
-        .iter()
-        .filter(|&&c| c != Channel::Partials)
-        .try_fold(0usize, |sum, &channel| {
-            let bytes = slot_bytes(channel, cfg.hidden, cfg.topk, unit_rows)?
-                * receive_slots(channel);
-            sum.checked_add(bytes).context("Ergo TP2 exchange overflow")
-        })
+    let slots = 4;
+    let bytes = Channel::ALL.iter().filter(|&&c|c != Channel::Partials)
+        .try_fold(0usize, |sum,&c| {
+            sum.checked_add(slot_bytes(c,cfg.hidden,cfg.topk,unit_rows)? * receive_slots(c))
+                .context("Ergo TP2 exchange overflow")
+        })?;
+    let storage = crate::serving_capacity::PeerStorageLayout::new(slots, unit_rows * cfg.hidden * 4,
+        crate::serving_capacity::peer_wait_diagnostics())?;
+    Ok(bytes + storage.control_bytes.max(256) + storage.progress_bytes + 256)
 }
 
 pub fn tp2_partial_bytes(cfg: &ErgoConfig, unit_rows: usize) -> usize {
@@ -201,6 +219,12 @@ pub fn tp2_partial_bytes(cfg: &ErgoConfig, unit_rows: usize) -> usize {
 
 pub fn combine_tables_bytes(capacity: usize) -> usize {
     3 * MAX_COMBINE_RANKS * 8 + 3 * capacity * 4
+}
+
+/// Phase-static Ergo only uploads one rank-address list and one identity map
+/// per wave. These are independent pinned H2D source owners, not GPU views.
+pub fn combine_ordered_upload_bytes(capacity: usize) -> usize {
+    MAX_COMBINE_RANKS * 8 + capacity * 4
 }
 
 /// Coordinator local expert execution package status (EXL3 or MXFP4).
@@ -256,6 +280,26 @@ impl LocalPackage {
     }
 }
 
+pub fn local_mxfp4_workspace(width: usize, rows: usize) -> Result<usize> {
+    Ok(cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(width,rows)? + (rows * 4).max(256))
+}
+
+/// Existing direct EXL3 mount uses two banks of 16 expert readers. Keep its
+/// exact simultaneous staging extents separate from the persistent arena.
+pub fn local_exl3_load_bytes(catalog: &crate::OfficialV41Catalog,
+    plan: &crate::V41Exl3Residency) -> Result<(usize, usize, usize)> {
+    ensure!(plan.ergo_unit_major && plan.loads.len() == plan.experts * 6,
+        "Ergo EXL3 native two-projection mount inventory differs");
+    let pinned = plan.loads.chunks_exact(6)
+        .map(|jobs| jobs.iter().map(|j| j.bytes).sum::<usize>()).max().unwrap_or(0)
+        .max(plan.buffers.iter().map(|b| b.initial_words.len() * 4).max().unwrap_or(0));
+    let host = plan.scratch_bytes(catalog)?.checked_mul(64)
+        .context("Ergo EXL3 mount read scratch overflow")?.max(crate::EXPERT_READ_WINDOW_BYTES);
+    Ok((plan.packing_scratch_bytes(),
+        pinned.checked_mul(32).context("Ergo EXL3 pinned mount overflow")?,
+        host.checked_mul(32).context("Ergo EXL3 host mount overflow")?))
+}
+
 /// Conservative upper-bound workspace estimate for offline planning when
 /// `PROGRAMS.json` is absent. Keeps onboarded RTX placements sound until
 /// installed package manifests measure exact allocations.
@@ -268,26 +312,13 @@ pub fn conservative_local_workspace(
         [1, 2].contains(&gpus) && (1..=4096).contains(&rows),
         "invalid Ergo local package geometry"
     );
-    let shape = catalog.routed_experts();
-    let hidden = u64::try_from(shape.hidden)?;
-    let width = u64::try_from(shape.intermediate / gpus)?;
-    let topk = u64::try_from(shape.topk)?;
-    let compiled = cuteafd_core::EXL3_CAPACITIES
-        .into_iter()
-        .map(u64::from)
-        .find(|&c| c >= rows)
-        .context("Ergo onboarded rows beyond EXL3 capacities")?;
-    let common_tables = 3 * rows * 4 + combine_tables_bytes(usize::try_from(rows)?) as u64;
+    let width = catalog.routed_experts().intermediate / gpus;
     if catalog.exl3().is_some() {
-        let rotation = compiled * topk * hidden * 2;
-        let fc1_act = compiled * topk * width * 4;
-        let wire_and_scratch = compiled * (hidden * 2 + 16384);
-        let partial_output = compiled * hidden * 4;
-        Ok(rotation + fc1_act + wire_and_scratch + partial_output + common_tables)
+        Ok(cuteafd_ffi::ergo::exl3_grouped_workspace(width, rows as usize)?.1 as u64)
     } else {
-        let mxfp4_scratch = compiled * topk * (hidden * 2 + width * 2) + 32 * 1024 * 1024;
-        Ok(mxfp4_scratch + common_tables)
+        Ok(local_mxfp4_workspace(width,rows as usize)? as u64)
     }
+
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -301,186 +332,48 @@ pub fn local_package(
     rows: u64,
 ) -> Result<(std::path::PathBuf, u64)> {
     ensure!([1, 2].contains(&gpus) && (1..=4096).contains(&rows), "invalid Ergo local package geometry");
-    let parent = manifest
-        .parent()
-        .context("Ergo program manifest parent")?;
-    let lib_dir = inventory::image_lib(Some(manifest));
     let shape = catalog.routed_experts();
+    // Landed E1 rejects unsupported checkpoint geometry/activation before
+    // local-package selection; typed native AOT uses exact fixed dimensions.
+    ensure!(shape.hidden == 8192 && shape.intermediate == 4096 && shape.experts == 256
+        && shape.topk == 8 && shape.intermediate % gpus == 0,
+        "Ergo local native geometry mismatch");
+    ensure!(shape.activation == cuteafd_core::ExpertActivation::Relu2,
+        "Ergo local native path requires ReLU^2 activation");
 
     if let Some(fp8) = catalog.fp8() {
-        ensure!(
-            shape.intermediate % gpus == 0,
-            "Ergo intermediate {} does not divide across {gpus} coordinator GPUs",
-            shape.intermediate
-        );
-        let name = fp8.format().package_name("ergo");
-        let layout = format!("tp{gpus}");
-        let root = [parent.join("fp8"), lib_dir.join("fp8")]
-            .into_iter()
-            .map(|r| r.join(&name))
-            .find(|p| {
-                p.join("manifest.json").is_file()
-                    && p.join(&layout)
-                        .join(cuteafd_ffi::fp8_moe::FP8_MOE_LIBRARY)
-                        .is_file()
-            })
-            .ok_or_else(|| anyhow::Error::new(MissingLocalPackage(format!("{name}/{layout}"))))?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("manifest.json"))?)?;
-        let expected_weights = match fp8.format() {
-            crate::formats::fp8_experts::ExpertFormat::Mxfp4 => "mxfp4",
-            crate::formats::fp8_experts::ExpertFormat::Fp8Block128 => "fp8",
-            crate::formats::fp8_experts::ExpertFormat::Mxfp8 => "mxfp8",
-            crate::formats::fp8_experts::ExpertFormat::Nvfp4 => "nvfp4",
-            crate::formats::fp8_experts::ExpertFormat::Bf16 => "bf16",
-        };
-        let scratch = inventory::fp8moe_scratch_bytes(&value, &layout, rows)?
-            .with_context(|| format!("missing {name} {layout} scratch for {rows} rows"))?;
-        let info = &value["layouts"][&layout];
-        let expected_slice = shape.intermediate / gpus;
-        ensure!(
-            info["tp"].as_u64() == Some(gpus as u64)
-                && info["hidden"].as_u64() == Some(shape.hidden as u64)
-                && info["intermediate"].as_u64() == Some(shape.intermediate as u64)
-                && info["slice"].as_u64() == Some(expected_slice as u64)
-                && info["experts"].as_u64() == Some(shape.experts as u64)
-                && info["top_k"].as_u64() == Some(shape.topk as u64),
-            "{name} {layout}: geometry mismatch (expected tp={gpus}, hidden={}, intermediate={}, slice={expected_slice}, experts={}, top_k={}, found tp={:?}, hidden={:?}, intermediate={:?}, slice={:?}, experts={:?}, top_k={:?})",
-            shape.hidden,
-            shape.intermediate,
-            shape.experts,
-            shape.topk,
-            info["tp"].as_u64(),
-            info["hidden"].as_u64(),
-            info["intermediate"].as_u64(),
-            info["slice"].as_u64(),
-            info["experts"].as_u64(),
-            info["top_k"].as_u64(),
-        );
-        ensure!(
-            shape.activation == cuteafd_core::ExpertActivation::Relu2
-                && info["activation"].as_str() == Some("relu2"),
-            "{name} {layout}: expected ReLU^2 activation for Ergo, found {:?}",
-            info["activation"].as_str()
-        );
-        ensure!(
-            info["weights"].as_str() == Some(expected_weights),
-            "{name} {layout}: checkpoint uses {expected_weights} weights, manifest declares {:?}",
-            info["weights"].as_str()
-        );
-        let workspace = scratch
-            + 3 * rows * 4
-            + combine_tables_bytes(usize::try_from(rows)?) as u64;
-        return Ok((root, workspace));
+        use cuteafd_ffi::ergo::{Mxfp4InputFormat, Mxfp4Partials, PartialFormat};
+        ensure!(fp8.format() == crate::formats::fp8_experts::ExpertFormat::Mxfp4,
+            "Ergo local native path requires MXFP4");
+        let width = shape.intermediate / gpus;
+        let name = format!("ergo_mxfp4_bf16_w{width}_partials_bf16");
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        let mut entries = value["programs"].as_array().context("Ergo PROGRAMS.json entries")?
+            .iter().filter(|e|e["name"] == name);
+        let entry = entries.next().ok_or_else(||anyhow::Error::new(MissingLocalPackage(name.clone())))?;
+        ensure!(entries.next().is_none(), "duplicate Ergo local native program {name}");
+        let spec = inventory::ProgramEntry::from_manifest(entry)?.spec;
+        ensure!(rows <= u64::from(spec.capacity_rows), "Ergo local native rows exceed AOT capacity");
+        Mxfp4Partials::validate_manifest(&spec,width,Mxfp4InputFormat::Bf16,PartialFormat::Bf16,spec.capacity_rows as usize)?;
+        return Ok((manifest.to_path_buf(), local_mxfp4_workspace(width,rows as usize)? as u64));
     }
 
-    let exl3 = catalog
-        .exl3()
-        .context("Ergo onboarding needs EXL3 or MXFP4 expert headers")?;
-    let stem = exl3.package_name("ergo");
-    let layout = if gpus == 2 { "rtx-tp2" } else { "rtx-tp1" };
-    let exl3_roots = [parent.join("exl3"), lib_dir.join("exl3")];
-    let package = exl3_roots
-        .iter()
-        .map(|r| r.join(&stem).join(layout))
-        .find(|p| p.is_dir())
-        .ok_or_else(|| {
-            anyhow::Error::new(MissingLocalPackage(
-                exl3.codebook().missing_package_detail(
-                    "ergo",
-                    exl3.decoder_tiers(),
-                    layout,
-                    &exl3_roots,
-                ),
-            ))
-        })?;
-    let capacities = cuteafd_core::EXL3_CAPACITIES.map(u64::from);
-    let compiled = capacities
-        .into_iter()
-        .find(|&c| c >= rows)
-        .context("Ergo onboarded rows beyond EXL3 capacities")?;
-    let manifests = capacities
-        .into_iter()
-        .filter(|&c| c <= compiled)
-        .map(|capacity| {
-            let directory = package.join(format!("m{capacity}"));
-            let manifest_file = directory.join("v41_exl3.json");
-            let bytes = std::fs::read(&manifest_file)
-                .with_context(|| format!("reading {}", manifest_file.display()))?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", manifest_file.display()))?;
-            exl3.codebook().check_aot_manifest(&value)?;
-            ensure!(
-                value["hidden"].as_u64() == Some(shape.hidden as u64)
-                    && value["intermediate"].as_u64() == Some(shape.intermediate as u64 / gpus as u64)
-                    && value["experts"].as_u64() == Some(shape.experts as u64)
-                    && value["top_k"].as_u64() == Some(shape.topk as u64)
-                    && value["capacity"].as_u64() == Some(capacity)
-                    && value["output_dtype"].as_str() == Some("fp32")
-                    && value["bits"] == serde_json::json!(exl3.decoder_tiers()),
-                "Ergo {layout} EXL3 capacity/geometry/tiers/output mismatch in {}",
-                directory.display()
-            );
-            ensure!(
-                shape.activation == cuteafd_core::ExpertActivation::Relu2
-                    && value["activation"].as_str() == Some("relu2"),
-                "Ergo {layout} EXL3 package expected ReLU^2 (\"relu2\") activation, found {:?} in {}",
-                value["activation"].as_str(),
-                directory.display()
-            );
-            let core_object = directory.join("libcuteafd_exl3.so");
-            ensure!(
-                core_object.is_file(),
-                "Ergo {layout} EXL3 package missing {}",
-                core_object.display()
-            );
-            let lut_file = value["trellis_lut"]["file"]
-                .as_str()
-                .with_context(|| format!("Ergo {layout} m{capacity} missing trellis LUT file name"))?;
-            let lut_path = directory.join(lut_file);
-            ensure!(
-                lut_path.is_file(),
-                "Ergo {layout} EXL3 package missing {}",
-                lut_path.display()
-            );
-            if value["direct"].as_bool() != Some(true) {
-                let route_manifest = value["route_preparation"]["manifest"]
-                    .as_str()
-                    .with_context(|| {
-                        format!(
-                            "Ergo {layout} EXL3 package missing packed route export manifest in {}",
-                            directory.display()
-                        )
-                    })?;
-                let route_manifest_path = directory.join(route_manifest);
-                ensure!(
-                    route_manifest_path.is_file(),
-                    "Ergo {layout} EXL3 package missing {}",
-                    route_manifest_path.display()
-                );
-                let routes_object = route_manifest_path
-                    .parent()
-                    .unwrap_or(&directory)
-                    .join("libv41_exl3_routes.so");
-                ensure!(
-                    routes_object.is_file(),
-                    "Ergo {layout} EXL3 package missing {}",
-                    routes_object.display()
-                );
-            }
-            Ok(value)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let workspace = crate::serving_capacity::exl3_workspace_bytes(
-        &manifests,
-        true,
-        Exl3Epilogue::PartialReplies,
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?
-        + compiled * shape.hidden as u64 * 4
-        + 3 * rows * 4
-        + combine_tables_bytes(usize::try_from(rows)?) as u64;
-    Ok((package, workspace))
+    let exl3 = catalog.exl3().context("Ergo onboarding needs EXL3 or MXFP4 expert headers")?;
+    ensure!(exl3.codebook() == crate::Exl3Codebook::Mul1 && !exl3.projections.is_empty()
+        && exl3.projections.values().all(|projection| projection.bits == 4),
+        "Ergo EXL3 local needs actual K4 MUL1 projections");
+    let width = shape.intermediate / gpus;
+    let name = cuteafd_ffi::ergo::Exl3Grouped::program_name(width);
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    let mut entries = value["programs"].as_array().context("Ergo PROGRAMS.json entries")?
+        .iter().filter(|e|e["name"] == name);
+    let entry = entries.next().ok_or_else(||anyhow::Error::new(MissingLocalPackage(name.clone())))?;
+    ensure!(entries.next().is_none(), "duplicate Ergo local native program {name}");
+    let spec = inventory::ProgramEntry::from_manifest(entry)?.spec;
+    ensure!(rows <= u64::from(spec.capacity_rows), "Ergo local grouped rows exceed AOT capacity");
+    cuteafd_ffi::ergo::Exl3Grouped::validate_manifest(&spec,width,spec.capacity_rows as usize)?;
+    Ok((manifest.to_path_buf(), cuteafd_ffi::ergo::exl3_grouped_workspace(width,rows as usize)?.1 as u64))
+
 }
 
 pub fn local_workspace(
@@ -568,6 +461,38 @@ pub fn spark_endpoint(
     Ok((endpoint, rings))
 }
 
+/// Exact shared SparkLink owner envelope for a phase-static partial endpoint.
+/// No separate private ring or staging accounting; the allocator consumes
+/// this very geometry and checks the probed candidate before readiness.
+pub fn prepared_spark_link(
+    cfg: &ErgoConfig, prefill: PrefillPlan,
+    policy: crate::families::ergo::replies::ErgoPartialPolicy,
+    decode_rows: usize, spark_ranks: usize,
+) -> Result<crate::placement::PreparedSparkLink> {
+    use crate::placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates,
+        SparkIntakeMode, SparkIntakeOwners, SparkLinkOwners, SparkWaveOwners, SparkWaveStaging};
+    let geometry = cuteafd_core::ExpertGeometry::ERGO;
+    let (endpoint, rings) = spark_endpoint(cfg, prefill, policy, decode_rows)?;
+    let rings = cuteafd_core::SparkRings { max_frame_bytes: endpoint.frame_bytes(geometry,rings)
+        .context("Ergo coordinator endpoint frame bound")?, ..rings };
+
+    let (row_bytes, _) = intake(cfg, prefill, policy, decode_rows, spark_ranks)?;
+    let rows = prefill.unit_rows;
+    let waves = usize::try_from(prefill.waves)?;
+    let staging = geometry.compact_wire_bytes_for(endpoint.capacity,
+        endpoint.ingress.request_row_bytes(cfg.hidden))
+        .context("Ergo registered egress geometry")?.0 as u64;
+    Ok(PreparedSparkLink::new("ergo.spark-link", SparkLinkOwners {
+        intake: SparkIntakeOwners {gpu:0,ranks:spark_ranks,rows,row_bytes:row_bytes as u64,
+            waves,mode:SparkIntakeMode::Gpu},
+        waves: SparkWaveOwners {ranks:spark_ranks,waves,pinned:0,
+            staging:SparkWaveStaging::Registered {slot_bytes:staging}},
+        endpoints: SparkEndpointOwners {ranks:spark_ranks,geometry,endpoint,rings},
+        spark_reply_format: policy.phase_format(true).into(),
+        prefill:true, unused_egress_bytes:None,
+    }, SparkIntakeCandidates::Probed, crate::placement::planner::Lifetime::RESIDENT)?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTransport {
     pub rings: u64,
@@ -652,29 +577,68 @@ pub fn owner_bytes(
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
     let hidden = u64::from(geometry.hidden);
     let topk = u64::from(geometry.topk);
-    let compiled = usize::try_from(extent.compiled)?;
     let capacity = u64::from(extent.capacity);
 
     let (scratch, extra_io) = if exl3 {
         let widest = (geometry.intermediate as usize / 128).div_ceil(world) * 128;
         let rank_scratch =
-            cuteafd_ffi::ergo::exl3_rank_scratch_extents_for_width(widest, compiled)?
+            cuteafd_ffi::ergo::exl3_rank_scratch_extents_for_width(widest, usize::try_from(capacity)?)?
                 .into_iter()
                 .try_fold(0usize, usize::checked_add)
                 .context("Ergo EXL3 rank scratch sum overflow")? as u64;
-        // Gather BF16 [capacity, H], F32 rank output [capacity, H], plus route maps.
-        let io_planes = capacity * (hidden * 2 + hidden * 4 + 24);
+        // Includes the complete restored-F32 scatter plane, separate
+        // gather/result and wire reconstruction, plus packed slot tables.
+        let io_planes = cuteafd_ffi::ergo::exl3_rank_io_bytes(usize::try_from(capacity)?, true)? as u64;
         (rank_scratch, io_planes)
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
-        let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, compiled)? as u64;
-        // Per-rank region row map.
-        (scratch, capacity * 4)
+        let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, usize::try_from(capacity)?)? as u64;
+        // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map.
+        let wire_routes = hidden * 33 / 32 + topk * 4;
+        (scratch, capacity * (wire_routes + 4))
     };
-    let wire_routes = hidden * 33 / 32 + topk * 8;
     Ok(cuteafd_core::OwnerBytes {
         scratch,
-        io: capacity * wire_routes + extra_io,
-        pinned_staging: u64::from(extent.staging_rows) * topk * 8,
+        io: extra_io,
+        pinned_staging: u64::from(extent.staging_rows)
+            * if exl3 { (2 * topk + 1) * 4 } else { topk * 4 },
     })
+}
+
+#[cfg(test)]
+mod runtime_geometry_tests {
+    use super::*;
+    use cuteafd_core::{SparkReplyFormat,spark_reply::SparkReplyFormats};
+    use crate::families::ergo::replies::ErgoPartialPolicy;
+    #[test]
+    fn partial_link_frame_and_owner_envelope_cover_selected_phase() -> Result<()> {
+        let cfg=ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
+        for prefill_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
+            for decode_format in [SparkReplyFormat::Bf16,SparkReplyFormat::Nvfp4,SparkReplyFormat::Fp8] {
+                let policy=ErgoPartialPolicy::from_formats(SparkReplyFormats{
+                    prefill:Some(prefill_format),decode:Some(decode_format)});
+                let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
+                let prepared=prepared_spark_link(&cfg,prefill,policy,64,4)?;
+                let geometry=prepared.geometry();
+                let ep=geometry.endpoints.endpoint;
+                let (request,response)=ep.wire_bytes(geometry.endpoints.geometry).context("partial wire")?;
+                assert!(geometry.endpoints.rings.max_frame_bytes>=request.max(response));
+                let bytes=policy.max_rank_bytes(2752,64,cfg.topk,cfg.hidden);
+                assert!(geometry.intake.row_bytes*geometry.intake.rows>=bytes as u64);
+                let mut max=std::collections::BTreeMap::new();
+                for candidate in prepared.candidates() {
+                    let mut totals=std::collections::BTreeMap::new();
+                    for owner in candidate.owners.iter().filter(|a|a.view.is_none()) {
+                        *totals.entry(owner.location).or_insert(0u64)+=owner.bytes;
+                    }
+                    for (location,bytes) in totals {
+                        let observed=max.entry(location).or_insert(0u64);
+                        *observed=(*observed).max(bytes);
+                    }
+                }
+                assert_eq!(&max,prepared.envelope());
+            }
+        }
+        Ok(())
+    }
 }

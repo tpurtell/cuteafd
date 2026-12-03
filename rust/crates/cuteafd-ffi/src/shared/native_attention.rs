@@ -3,7 +3,7 @@
 //! BF16 activations stay BF16 at every row count: canonical GEMV through 64,
 //! W8A16 TMA above 64, never W8A8. Changing prefill to W8A8 changes the admitted
 //! HQA arithmetic. F32 output preserves unrotated TP2 partial accumulators.
-use crate::{CuteafdDeviceBuffer, draft_projection::ProjectionOutput,
+use crate::{CuteafdDeviceBuffer, draft_projection::{ProjectionOutput, ProjectionSchedule},
     programs::{Program, ProgramSpec, Programs, Scalar}};
 use std::{collections::BTreeMap, ffi::c_void};
 use anyhow::Context;
@@ -32,8 +32,15 @@ pub struct Fp8Projections<'a> {
 }
 
 fn name(k: usize, n: usize, capacity: usize, output: ProjectionOutput) -> String {
+    name_scheduled(k, n, capacity, output, ProjectionSchedule::RowTiled)
+}
+
+/// Names coexist with legacy live-row tiled variants for other families.
+pub fn name_scheduled(k: usize, n: usize, capacity: usize, output: ProjectionOutput,
+    schedule: ProjectionSchedule) -> String {
     let suffix = if output == ProjectionOutput::F32 { "_f32" } else { "" };
-    format!("native_attention_n{n}_k{k}_m{capacity}{suffix}")
+    let schedule = if schedule == ProjectionSchedule::Static { "_static" } else { "" };
+    format!("native_attention_n{n}_k{k}_m{capacity}{suffix}{schedule}")
 }
 
 fn capacity(rows: usize) -> Result<usize> {
@@ -41,10 +48,19 @@ fn capacity(rows: usize) -> Result<usize> {
     Ok(if rows <= 64 { 64 } else { 4096 })
 }
 
-fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput) -> Result<()> {
+fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
     let g = &spec.geometry;
     let capacity = capacity(spec.capacity_rows as usize)?;
-    require(spec.capacity_rows as usize == capacity && spec.name == name(k, n, capacity, output)
+    let static_route = schedule == ProjectionSchedule::Static;
+    let route = if static_route {
+        g["reduction"] == "canonical_fp8_static_w8a16"
+        && g["exact_row_cap"].as_u64().is_some_and(|cap| cap >= capacity as u64)
+        && g["decode_route_thresholds"].as_array().is_some_and(|edges| edges.is_empty())
+        && spec.scratch.get("scratch") == Some(&256)
+    } else {
+        g["reduction"] == "canonical_fp8_gemv64_w8a16" && g["decode_rows"] == 64
+    };
+    require(spec.capacity_rows as usize == capacity && spec.name == name_scheduled(k, n, capacity, output, schedule)
         && k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0
         && spec.pointers.iter().map(String::as_str).eq(["x", "weight", "scales", "out", "scratch"])
         && spec.scalar_kinds == b"i"
@@ -52,18 +68,22 @@ fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput) ->
         && g["input_features"].as_u64() == Some(k as u64)
         && g["output_features"].as_u64() == Some(n as u64)
         && g["output_dtype"].as_str() == Some(output.torch_dtype())
-        && g["scale_block"] == 128 && g["decode_rows"] == 64
+        && g["scale_block"] == 128 && route
         && g["max_rows"].as_u64() == Some(capacity as u64)
-        && g["storage"] == "row_major_e4m3"
-        && g["reduction"] == "canonical_fp8_gemv64_w8a16",
-        format!("{}: expected native block-128 FP8 ABI with canonical decode64 and W8A16 prefill", spec.name))?;
+        && g["storage"] == "row_major_e4m3",
+        format!("{}: expected native block-128 FP8 ABI with {schedule:?} W8A16 route", spec.name))?;
     Ok(())
 }
 
 /// Validate the cached typed entry using the same capacity selection as runtime loading.
 pub fn validate_spec(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
     output: ProjectionOutput) -> Result<()> {
-    validate(spec, k, n, output)?;
+    validate_spec_scheduled(spec, k, n, rows, output, ProjectionSchedule::RowTiled)
+}
+
+pub fn validate_spec_scheduled(spec: &ProgramSpec, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
+    validate(spec, k, n, output, schedule)?;
     require(spec.capacity_rows as usize == capacity(rows)?,
         "native FP8 projection does not match the requested row-capacity stage")
 }
@@ -73,14 +93,19 @@ impl<'a> Fp8Projections<'a> {
     /// Shapes use the existing projection convention (K,N).
     pub fn load(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
         output: ProjectionOutput) -> Result<Self> {
+        Self::load_scheduled(programs, shapes, max_rows, output, ProjectionSchedule::RowTiled)
+    }
+
+    pub fn load_scheduled(programs: &'a Programs<'a>, shapes: &[(usize, usize)], max_rows: usize,
+        output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<Self> {
         let capacity = capacity(max_rows)?;
         for &(k, n) in shapes {
-            validate_spec(programs.spec(&name(k,n,capacity,output))?, k, n, max_rows, output)?;
+            validate_spec_scheduled(programs.spec(&name_scheduled(k,n,capacity,output,schedule))?, k, n, max_rows, output, schedule)?;
         }
         let mut loaded = BTreeMap::new();
         for &(k,n) in shapes {
             if loaded.contains_key(&(k,n)) { continue; }
-            let program = programs.program(&name(k,n,capacity,output),
+            let program = programs.program(&name_scheduled(k,n,capacity,output,schedule),
                 &["x", "weight", "scales", "out", "scratch"])?;
             loaded.insert((k,n),program);
         }
