@@ -88,6 +88,14 @@ impl CoreWeightLayout {
     /// The shared mount/push recipe; only final named storage is injected.
     pub(crate) fn load_recorded_with<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
         dense: &crate::shared::experts::rtx::dense::DenseLoad<'a>, stream: *mut c_void,
+        allocate: impl FnMut(&str, usize) -> Result<Allocation<'a>>) -> Result<CoreWeights<'a>> {
+        self.load_recorded_bands(device, checkpoint, dense, stream, None, allocate)
+    }
+
+    /// Output bands must be complete Hadamard blocks and remain in logical output order.
+    pub(crate) fn load_recorded_bands<'a>(&self, device: Device<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+        dense: &crate::shared::experts::rtx::dense::DenseLoad<'a>, stream: *mut c_void,
+        output_rows: Option<&[std::ops::Range<usize>]>,
         mut allocate: impl FnMut(&str, usize) -> Result<Allocation<'a>>) -> Result<CoreWeights<'a>> {
         use crate::shared::experts::rtx::dense::{Job, Operand, Rect, Step};
         let metadata = |name: &str| -> Result<&cuteafd_loader::SafetensorsTensorMetadata> {
@@ -117,21 +125,40 @@ impl CoreWeightLayout {
         let tile_bytes = 32 * module.bits;
         let payload = allocate(&format!("{stem}.trellis"), local_n * local_k * module.bits / 8)?;
         let k16 = local_k / 16;
-        for (kr, source) in self.payload_rects(checkpoint, n)? {
-            let rows = source.rows.len();
-            dense.step(Step { device: device.id, rects: vec![source], jobs: vec![Job::TrellisTiles { rows, k0: kr, tiles: local_n / 16, tile_bytes,
-                k16, input: self.side == TrellisSide::Input, dst: payload.buffer }] }, stream)?;
+        let default = [n0..n0 + local_n];
+        let bands = output_rows.unwrap_or(&default);
+        ensure!(output_rows.is_none() || self.side == TrellisSide::Output, "explicit bands require output split");
+        ensure!(bands.iter().all(|b| !b.is_empty() && b.end <= n && b.start%128 == 0 && b.end%128 == 0)
+            && bands.windows(2).all(|w| w[0].end <= w[1].start)
+            && bands.iter().map(|b| b.len()).sum::<usize>() == local_n, "{stem}: invalid output bands");
+        let mut offset = 0;
+        for band in bands {
+            let size = band.len()*local_k*self.bits/8;
+            let dst = Buffer { ptr: payload.buffer.ptr.wrapping_byte_add(offset), bytes: size, ..payload.buffer };
+            for (kr, source) in self.payload_rects_band(checkpoint, n, k0, band.clone())? {
+                let rows = source.rows.len();
+                dense.step(Step { device: device.id, rects: vec![source], jobs: vec![Job::TrellisTiles {
+                    rows, k0: kr, tiles: band.len()/16, tile_bytes, k16,
+                    input: self.side == TrellisSide::Input, dst }] }, stream)?;
+            }
+            offset += size;
         }
-        let mut vector = |suffix: &str, start: usize, count: usize| -> Result<Allocation<'a>> {
+        let mut vector = |suffix: &str, spans: &[std::ops::Range<usize>]| -> Result<Allocation<'a>> {
             let name = format!("{stem}.{suffix}");
-            let r = Rect::tensor(checkpoint, &name, None, Some(start * 2..(start + count) * 2))?;
-            let bytes = r.bytes();
+            let mut lands = Vec::new();
+            let mut bytes = 0;
+            for span in spans {
+                let rect = Rect::tensor(checkpoint, &name, None, Some(span.start*2..span.end*2))?;
+                let size = rect.bytes();
+                lands.push((rect, bytes));
+                bytes += size;
+            }
             let allocation = allocate(&name, bytes)?;
-            dense.operand(Operand { device: device.id, buffer: allocation.buffer, lands: vec![(r, 0)], bytes })?;
+            dense.operand(Operand { device: device.id, buffer: allocation.buffer, lands, bytes })?;
             Ok(allocation)
         };
-        let suh = vector("suh", k0, local_k)?;
-        let svh = vector("svh", n0, local_n)?;
+        let suh = vector("suh", &[k0..k0 + local_k])?;
+        let svh = vector("svh", bands)?;
         ensure!(payload.buffer.bytes + suh.buffer.bytes + svh.buffer.bytes == self.bytes,
             "{stem}: K6 shard differs from admitted bytes");
         Ok(CoreWeights { payload, suh, svh, shape: self.shape, side: self.side, bits: self.bits, codebook: self.codebook })
@@ -140,16 +167,22 @@ impl CoreWeightLayout {
     /// Header-only source windows shared by recorded loading and admission tests.
     pub(crate) fn payload_rects(&self, checkpoint: &cuteafd_loader::plan::Checkpoint, outputs: usize)
         -> Result<Vec<(usize, crate::shared::experts::rtx::dense::Rect)>> {
-        use crate::shared::experts::rtx::dense::{Rect, TRANSFORM_BYTES};
         let [local_n, local_k] = self.shape;
         let (n0, k0) = match self.side {
             TrellisSide::Output => (self.output_start(outputs)?, 0),
             TrellisSide::Input => (0, self.rank * local_k),
         };
+        self.payload_rects_band(checkpoint, outputs, k0, n0..n0 + local_n)
+    }
+
+    fn payload_rects_band(&self, checkpoint: &cuteafd_loader::plan::Checkpoint, outputs: usize,
+        k0: usize, band: std::ops::Range<usize>) -> Result<Vec<(usize, crate::shared::experts::rtx::dense::Rect)>> {
+        use crate::shared::experts::rtx::dense::{Rect, TRANSFORM_BYTES};
+        let local_k = self.shape[1];
         let tile_bytes = 32 * self.bits;
         let trellis = format!("{}.trellis", self.stem);
         // Checkpoint [K16][N16][tile]: each shard is a column window of K16 rows.
-        let cols = (n0 / 16) * tile_bytes..(n0 + local_n) / 16 * tile_bytes;
+        let cols = (band.start / 16) * tile_bytes..band.end / 16 * tile_bytes;
         let per = (TRANSFORM_BYTES / cols.len()).max(1);
         (0..local_k / 16).step_by(per).map(|kr| {
             let rows = per.min(local_k / 16 - kr);
@@ -222,10 +255,12 @@ impl ProjectionLayout {
         Self::with_workspace(p.input,p.output,rows,program.workspace())
     }
     fn with_workspace(input:usize,output:usize,rows:usize,w:cuteafd_ffi::dense_trellis::DenseTrellisWorkspace)->Result<Self> {
-        let layout=ProjectionScratchLayout::new_with_fused(input,output,rows,w.fused.is_some())?;
+        let layout=if w.partial == 0 && w.fused.is_none() {
+            ProjectionScratchLayout::new_static(input,output,rows)?
+        } else { ProjectionScratchLayout::new_with_fused(input,output,rows,w.fused.is_some())? };
         ensure!([("rotated",w.rotated),("table",w.pointer_table),("scales",w.block_scales),
-            ("partial",w.partial),("accumulator",w.accumulator)].iter()
-            .all(|(name,bytes)|layout.extents.get(name)==Some(bytes))
+            ("partial",w.partial),(if w.partial == 0 {"static accumulator"} else {"accumulator"},w.accumulator)].iter()
+            .all(|(name,bytes)|layout.extents.get(name).copied().unwrap_or(0)==*bytes)
             && layout.extents.get("fused").copied()==w.fused,
             "K6 package/planner scratch mismatch");
         Ok(Self{extents:layout.extents,rows:layout.rows})
@@ -304,9 +339,9 @@ impl ProjectionScratch<'_> {
     fn buffers(&self,input:Buffer,weights:&CoreWeights<'_>)->DenseTrellisBuffers {
         let get=|name|self.buffers[name];
         DenseTrellisBuffers {input,payload:weights.payload.buffer,suh:weights.suh.buffer,svh:weights.svh.buffer,
-            rotated:get("rotated"),pointer_table:get("table"),scales:get("scales"),partial:get("partial"),
-            fused:self.buffers.get("fused").copied().unwrap_or_else(||get("partial")),
-            accumulator:get("accumulator")}
+            rotated:get("rotated"),pointer_table:get("table"),scales:get("scales"),partial:self.buffers.get("partial").copied().unwrap_or_default(),
+            fused:self.buffers.get("fused").or_else(||self.buffers.get("partial")).copied().unwrap_or_default(),
+            accumulator:*self.buffers.get("accumulator").or_else(||self.buffers.get("static accumulator")).expect("admitted accumulator")}
     }
 }
 /// Replace the producer's retained copy with one exact RNE narrowing launch.
@@ -495,6 +530,11 @@ impl<'a> Projection<'a> {
         book:&str,rows:usize,dtype:TrellisDType)->Result<Self> {
         let policy=DenseTrellisPolicy::from_package_geometry_bits(programs,input,output,side,bits,book)?;
         Ok(Self{program:DenseTrellisDispatch::load(programs,policy,rows,dtype)?})
+    }
+    pub(crate) fn load_geometry_bits_static(programs:&'a Programs<'a>,input:usize,output:usize,
+        side:usize,bits:usize,book:&str,rows:usize,dtype:TrellisDType)->Result<Self> {
+        let policy=DenseTrellisPolicy::from_static_package_geometry_bits(programs,input,output,side,bits,book)?;
+        Ok(Self{program:DenseTrellisDispatch::load_static(programs,policy,rows,dtype)?})
     }
     pub(crate) fn core(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         stream:*mut c_void)->Result<Buffer> {

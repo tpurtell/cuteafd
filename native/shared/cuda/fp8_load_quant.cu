@@ -81,6 +81,80 @@ extern "C" int32_t cuteafd_fp8_load_quant(const void* jobs, int32_t count, void*
   return cudaGetLastError();
 }
 
+// A bounded [source_k,n] BF16 window maps into columns [k0,k0+source_k)
+// of the final [n,k] operand. Compact cores use the same 128x128 amax
+// and round-to-nearest-even conversion as the shared row-major loader.
+namespace {
+template<bool fp8>
+__global__ void input_major_kernel(const uint16_t* src, void* dst, float* scales,
+                                   int n, int k, int k0) {
+  const int n0 = blockIdx.x * 128, local_k = blockIdx.y * 128;
+  __shared__ float maxima[8];
+  if constexpr (fp8) {
+    float maximum = 0;
+    for (int i = threadIdx.x; i < 128 * 128; i += blockDim.x)
+      maximum = lq::fmax32(maximum, lq::fabs32(lq::bf16(src[(local_k + i/128)*n + n0 + i%128])));
+    for (int offset = 16; offset; offset >>= 1)
+      maximum = lq::fmax32(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+    if ((threadIdx.x % 32) == 0) maxima[threadIdx.x/32] = maximum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      maximum = 0;
+      for (float value : maxima) maximum = lq::fmax32(maximum, value);
+      maxima[0] = lq::amax_scale(maximum);
+      scales[blockIdx.x * (k/128) + (k0 + local_k)/128] = maxima[0];
+    }
+    __syncthreads();
+  }
+  for (int i = threadIdx.x; i < 128*128; i += blockDim.x) {
+    const uint16_t bits = src[(local_k + i/128)*n + n0 + i%128];
+    const int64_t out = int64_t(n0 + i%128)*k + k0 + local_k + i/128;
+    if constexpr (fp8)
+      static_cast<uint8_t*>(dst)[out] = lq::e4m3(lq::fdiv(lq::bf16(bits), maxima[0]));
+    else
+      static_cast<uint16_t*>(dst)[out] = bits;
+  }
+}
+}
+extern "C" int32_t cuteafd_load_input_major_bf16(const void* src, void* dst, float* scales,
+                                                  int n, int k, int k0, int rows, void* stream) {
+  if (!src || !dst || n <= 0 || k <= 0 || rows <= 0 || k0 < 0 || rows > k || k0 > k-rows
+      || n%128 || k%128 || rows%128 || k0%128) return cudaErrorInvalidValue;
+  const dim3 grid(n/128, rows/128);
+  if (scales)
+    input_major_kernel<true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src), dst, scales, n, k, k0);
+  else
+    input_major_kernel<false><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src), dst, nullptr, n, k, k0);
+  return cudaGetLastError();
+}
+
+namespace {
+template<typename T>
+__global__ void transpose_window_kernel(const T* src, T* dst, int n, int k, int k0, int rows) {
+  for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x; i < int64_t(n)*rows;
+       i += int64_t(gridDim.x)*blockDim.x)
+    dst[(i%n)*k + k0 + i/n] = src[i];
+}
+}
+// Native E4M3 input-major values and their F32 scale grid transpose bitwise.
+extern "C" int32_t cuteafd_load_transpose_window(const void* src, void* dst, int element,
+    int n, int k, int k0, int rows, void* stream) {
+  if (!src || !dst || n <= 0 || k <= 0 || rows <= 0 || k0 < 0 || rows > k || k0 > k-rows)
+    return cudaErrorInvalidValue;
+  const int blocks = int(std::min<int64_t>((int64_t(n)*rows + 255)/256, 65535));
+  const auto cuda_stream = static_cast<cudaStream_t>(stream);
+  switch (element) {
+    case 1: transpose_window_kernel<<<blocks, 256, 0, cuda_stream>>>(
+        static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), n, k, k0, rows); break;
+    case 4: transpose_window_kernel<<<blocks, 256, 0, cuda_stream>>>(
+        static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), n, k, k0, rows); break;
+    default: return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
+
 namespace {
 __global__ void widen_kernel(const uint16_t* src, uint32_t* dst, int64_t n) {
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)

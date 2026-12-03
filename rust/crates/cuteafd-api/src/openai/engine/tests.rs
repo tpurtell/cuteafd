@@ -409,6 +409,7 @@ fn structured_profiles() -> Vec<ModelProfile> {
     use crate::openai::chat::{hy4_flash, inkling2, kimi, minimax, mistral, muse, step5};
     let mut profiles: Vec<_> = families().into_iter().map(|f| f.profile).collect();
     profiles.extend([
+        ModelProfile::new("test-ergo", ModelEncoding::Ergo(Arc::new(crate::openai::chat::ergo::fixtures::encoding()))),
         ModelProfile::new("test-step5", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding()))),
         ModelProfile::new("test-kimi", ModelEncoding::Kimi(Arc::new(kimi::fixture_encoding()))),
         ModelProfile::new("test-muse", ModelEncoding::Muse(Arc::new(muse::fixtures::encoding()))),
@@ -476,9 +477,21 @@ fn structured_gateway_body_uses_native_constraints_for_every_supported_encoding(
 #[tokio::test]
 async fn strict_structured_answers_and_tools_reach_native_engine_on_all_three_routes() {
     let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let tool = "<tool_call>\n<function=weather>\n<parameter=city>\nTaipei\n</parameter>\n</function>\n</tool_call>";
+    strict_structured_routes(profile, tool).await;
+}
+
+#[tokio::test]
+async fn ergo_structured_answers_and_tools_reach_native_engine_on_all_three_routes() {
+    let profile = ModelProfile::new("test-ergo",
+        ModelEncoding::Ergo(Arc::new(crate::openai::chat::ergo::fixtures::encoding())));
+    let tool = r#"<ctrl3>{"name":"weather","arguments":{"city":"Taipei"}}<ctrl4><ctrl100>"#;
+    strict_structured_routes(profile, tool).await;
+}
+
+async fn strict_structured_routes(profile: ModelProfile, tool: &'static str) {
     let schema = strict_schema();
     let answer = r#"{"city":"Taipei"}"#;
-    let tool = "<tool_call>\n<function=weather>\n<parameter=city>\nTaipei\n</parameter>\n</function>\n</tool_call>";
     for streaming in [false, true] {
         for tools in [false, true] {
             let (app, worker) = serve(profile.clone(), None, vec![if tools { tool } else { answer }; 3], false);

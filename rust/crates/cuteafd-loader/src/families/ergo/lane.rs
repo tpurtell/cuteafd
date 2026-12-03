@@ -83,6 +83,12 @@ impl StepTables {
     pub fn bytes(&self) -> usize {
         self.bank_offset(self.banks())
     }
+
+    /// One pinned ordered-upload source for every admitted plane in every bank.
+    /// The device layout's alignment gaps are not copied or allocated in staging.
+    pub fn ordered_upload_bytes(&self) -> usize {
+        (0..self.banks()).flat_map(|bank|self.planes(bank)).map(|(_,_,bytes)|bytes).sum()
+    }
 }
 
 pub const HEAD_ROWS: usize = 64;
@@ -97,7 +103,7 @@ pub fn head_planes_for_rows(rows: usize, stored: usize, vocab: usize) -> Result<
         "Ergo head rows {rows} outside 1..={MAX_DECODE_ROWS}"
     );
     ensure!(stored >= vocab && vocab > 0, "Ergo head stored width below vocabulary");
-    Ok((rows * stored * 4, rows * vocab * 4))
+    Ok((rows * stored * 4, if stored == vocab {0} else {rows * vocab * 4}))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

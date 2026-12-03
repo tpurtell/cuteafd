@@ -12,6 +12,7 @@ pub(super) enum Weights<'a> {
     Full(Vec<ExpertWeights<'a>>),
     Exl3(Rc<Vec<Exl3Weights<'a>>>),
     Fp8(Vec<Rc<Fp8Weights<'a>>>),
+    ErgoMxfp4(Vec<super::super::fp8::Fp8Layer<'a>>),
     Exlr8(Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>),
 }
 
@@ -20,7 +21,7 @@ impl<'a> Weights<'a> {
         let budgets: Vec<_> = match self {
             Self::Full(weights) => weights.iter().map(|w| w.budget).collect(),
             Self::Exl3(weights) => weights.iter().map(|w| w.budget).collect(),
-            Self::Fp8(_) => return vec![],
+            Self::Fp8(_) | Self::ErgoMxfp4(_) => return vec![],
             Self::Exlr8(weights) => weights.iter().map(|weight| {
                 let mut budget = weight.budget;
                 budget.read_scratch_bytes -= weight.layout.host_bytes();
@@ -47,6 +48,7 @@ impl<'a> Weights<'a> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(weights) => weights.len(),
+            Self::ErgoMxfp4(weights) => weights.len(),
             Self::Exlr8(weights) => weights.len(),
             Self::Exl3(weights) => weights.len(),
             Self::Fp8(experts) => experts.iter().map(|group| group.layers.len()).sum(),
@@ -55,6 +57,7 @@ impl<'a> Weights<'a> {
     pub(super) fn layer_ids(&self) -> Result<Vec<usize>> {
         match self {
             Self::Full(weights) => Ok(weights.iter().map(|weight| weight.layer.layer()).collect()),
+            Self::ErgoMxfp4(weights) => Ok(weights.iter().map(|weight| weight.layer).collect()),
             Self::Exlr8(weights) => Ok(weights.iter().map(|weight| weight.layout.layer).collect()),
             Self::Exl3(weights) => weights.iter().map(|weight| match weight.layout.layer {
                 cuteafd_loader::V41Exl3Layer::Backbone(layer) => Ok(layer),
@@ -106,6 +109,14 @@ impl<'a> Weights<'a> {
                 resident = resident.checked_add(layout.resident_bytes as u64).context("EXLR8 resident sum overflow")?;
                 slices.push(layout.spark_slice()?);
             },
+            Self::ErgoMxfp4(weights) => for weight in weights {
+                ensure!(weight.slice.width == weight.slice.stored_width, "Ergo MXFP4 resident width padded");
+                for plane in weight.up_down_planes()? {
+                    resident = resident.checked_add(u64::try_from(plane.bytes)?)
+                        .context("Ergo MXFP4 resident sum overflow")?;
+                }
+                slices.push(weight.slice.clone());
+            },
             Self::Fp8(experts) => {
                 for group in experts {
                     resident = resident.checked_add(u64::try_from(group.resident_bytes())?)
@@ -135,6 +146,9 @@ impl<'a> Weights<'a> {
             Self::Exlr8(weights) => for (index, weight) in weights.iter().enumerate() {
                 weight.allocation_receipts(&mut inventory, &format!("layer.{index}"))?;
             },
+            Self::ErgoMxfp4(weights) => for weight in weights {
+                weight.allocation_receipts(&mut inventory, &format!("layer.{}", weight.layer))?;
+            },
             Self::Fp8(groups) => for group in groups {
                 for weight in &group.layers {
                     weight.allocation_receipts(&mut inventory, &format!("layer.{}", weight.layer))?;
@@ -161,6 +175,7 @@ impl<'a> Weights<'a> {
                 (input == cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32 as u32,
                     input == cuteafd_transport::ExpertV2Dtype::Bf16 as u32)
             }
+            Self::ErgoMxfp4(_) => (true, false),
             Self::Exl3(_) => match Exl3Worker::input_format(Some(model))? {
                 super::super::exl3::execution::Exl3InputFormat::Bf16 => (false, true),
                 super::super::exl3::execution::Exl3InputFormat::Fp8K32 => (true, false),
@@ -196,6 +211,8 @@ impl<'a> Weights<'a> {
             // EXL3 packs its own tiered layout; the logical intermediate is the
             // checkpoint's own value, reported by the EXL3 weights themselves.
             Self::Exl3(_) | Self::Exlr8(_) => None,
+            Self::ErgoMxfp4(weights) => weights.first().map(|w| w.slice.width as usize)
+                .filter(|width| weights.iter().all(|w| w.slice.width as usize == *width)),
             Self::Fp8(experts) => experts.first().map(|group| group.module.info().slice)
                 .filter(|width| experts.iter().all(|group| group.module.info().slice == *width)),
         }
@@ -256,6 +273,10 @@ impl<'a> Weights<'a> {
                     extent, weights.iter().map(|weight| weight.layer.native_shard().map(|shard| shard.width)).collect::<Result<Vec<_>>>()?.into_iter())?;
                 Execution::Full(execution)
             }
+            Self::Exl3(weights) if weights.first().is_some_and(|w| w.layout.ergo_unit_major) => {
+                Execution::ErgoExl3(super::super::exl3::ergo::SparkWorker::new(
+                    modules.ergo_exl3()?, library, weights, config.world, extent, remaining)?)
+            }
             Self::Exl3(weights) => {
                 let execution = Exl3Worker::with_modules(
                     library,
@@ -273,6 +294,8 @@ impl<'a> Weights<'a> {
                 )?;
                 Execution::Exl3(execution)
             }
+            Self::ErgoMxfp4(weights) => Execution::ErgoMxfp4(super::ergo_mxfp4::Worker::new(
+                modules.ergo_mxfp4()?, library, weights, config.world, extent, remaining)?),
             Self::Fp8(experts) => {
                 let capacity = config.capacity as usize;
                 let scratch_bytes = experts.iter().map(|group| group.owner_scratch_bytes(extent))
@@ -410,6 +433,8 @@ impl ExpertGroupBytes {
 pub(super) enum Execution<'w, 'a> {
     Full(ExpertExecution<'w, 'a>),
     Exl3(Exl3Worker<'a>),
+    ErgoExl3(super::super::exl3::ergo::SparkWorker<'w, 'a>),
+    ErgoMxfp4(super::ergo_mxfp4::Worker<'w, 'a>),
     Fp8(Fp8Groups<'a>),
     Exlr8(super::exlr8::Worker<'w, 'a>),
 }
@@ -418,6 +443,7 @@ impl<'w, 'a> Execution<'w, 'a> {
     /// prepares its own at construction; other backends do not merge yet).
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         match self {
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(()),
             Self::Exl3(execution) => execution.prepare_waves(extent),
             Self::Full(execution) => execution.prepare_waves(extent),
             Self::Exlr8(execution) => execution.prepare_waves(extent),
@@ -432,6 +458,7 @@ impl<'w, 'a> Execution<'w, 'a> {
                 for worker in &mut groups.workers { worker.flush_staged()?; }
                 Ok(())
             }
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(()),
             Self::Exl3(execution) => execution.flush_staged(),
             Self::Full(execution) => execution.flush_staged(),
             Self::Exlr8(execution) => execution.flush_staged(),
@@ -440,6 +467,7 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn has_staged(&self) -> bool {
         match self {
             Self::Fp8(groups) => groups.workers.iter().any(|worker| worker.has_staged()),
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => false,
             Self::Exl3(execution) => execution.has_staged(),
             Self::Full(execution) => execution.has_staged(),
             Self::Exlr8(execution) => execution.has_staged(),
@@ -458,6 +486,7 @@ impl<'w, 'a> Execution<'w, 'a> {
                 }
                 Ok(false)
             }
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(false),
             Self::Exl3(execution) => execution.cancel_staged(input_address),
             Self::Full(execution) => execution.cancel_staged(input_address),
             Self::Exlr8(execution) => execution.cancel_staged(input_address),
@@ -468,6 +497,9 @@ impl<'w, 'a> Execution<'w, 'a> {
         rank: usize) -> Result<Option<cuteafd_transport::worker_selection::InstalledExpertGrouping>> {
         match self {
             Self::Full(execution) => execution.installed_grouping(loaded, rank).map(Some),
+            // The per-expert rank arithmetic has one fixed native M16
+            // route at every row count, not a legacy capacity-tier selector.
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => Ok(None),
             Self::Exl3(execution) => execution.installed_grouping(loaded, rank).map(Some),
             Self::Fp8(execution) => execution.installed_grouping(loaded, rank).map(Some),
             Self::Exlr8(execution) => execution.grouping(loaded, rank).map(Some),
@@ -477,6 +509,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn defer(&mut self, units: usize, staging_rows: usize, owner: cuteafd_core::ExecutionOwner) -> Result<()> {
         match self {
             Self::Full(execution) => execution.defer(units, staging_rows, owner)?,
+            Self::ErgoExl3(execution) => execution.defer(units, staging_rows, owner)?,
+            Self::ErgoMxfp4(execution) => execution.defer(units, staging_rows, owner)?,
             Self::Exl3(execution) => execution.defer(units, staging_rows, owner)?,
             Self::Fp8(groups) => {
                 ensure!(groups.pending_groups.is_empty(), "cannot resize an active FP8 owner queue");
@@ -492,6 +526,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn complete(&mut self) -> Result<Option<crate::shared::experts::execution::timing::UnitPace>> {
         match self {
             Self::Exlr8(execution) => execution.complete(),
+            Self::ErgoExl3(execution) => execution.complete(),
+            Self::ErgoMxfp4(execution) => execution.complete(),
             Self::Exl3(execution) => execution.complete(),
             Self::Full(execution) => execution.complete(),
             Self::Fp8(groups) => {
@@ -506,6 +542,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn stream_idle(&self) -> Result<bool> {
         match self {
             Self::Full(execution) => execution.stream_idle(),
+            Self::ErgoExl3(execution) => execution.stream_idle(),
+            Self::ErgoMxfp4(execution) => execution.stream_idle(),
             Self::Exl3(execution) => execution.stream_idle(),
             Self::Fp8(groups) => groups.stream_idle(),
             Self::Exlr8(execution) => execution.stream_idle(),
@@ -515,6 +553,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn synchronize(&self) -> Result<()> {
         match self {
             Self::Full(execution) => execution.synchronize(),
+            Self::ErgoExl3(execution) => execution.synchronize(),
+            Self::ErgoMxfp4(execution) => execution.synchronize(),
             Self::Exl3(execution) => execution.synchronize(),
             Self::Fp8(groups) => groups.workers.first().context("FP8 owner has no groups")?.synchronize(),
             Self::Exlr8(execution) => execution.synchronize(),
@@ -523,6 +563,8 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn unit_ready(&self) -> Result<bool> {
         match self {
             Self::Full(execution) => execution.unit_ready(),
+            Self::ErgoExl3(execution) => execution.unit_ready(),
+            Self::ErgoMxfp4(execution) => execution.unit_ready(),
             Self::Exl3(execution) => execution.unit_ready(),
             Self::Fp8(groups) => groups.pending_groups.front().map_or(Ok(true),
                 |&(group, _)| groups.workers[group].unit_ready()),
@@ -536,6 +578,8 @@ impl<'w, 'a> Execution<'w, 'a> {
                     .get(index)
                     .context("requested expert layer is not resident on this Spark")?,
             ),
+            (Self::ErgoExl3(execution), Weights::Exl3(_)) => execution.bind_layer(index),
+            (Self::ErgoMxfp4(execution), Weights::ErgoMxfp4(_)) => execution.bind_layer(index),
             (Self::Exl3(execution), Weights::Exl3(_)) => execution.bind_layer(index),
             (Self::Fp8(execution), Weights::Fp8(_)) => execution.bind_layer(index),
             (Self::Exlr8(execution), Weights::Exlr8(_)) => execution.bind_layer(index),
@@ -552,6 +596,16 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exlr8(execution) => unsafe { execution.execute_mapped(request, executor_id, exchange, mapped) },
             // SAFETY: each backend queues copies from this retained frame on its owner stream.
             Self::Full(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
+            Self::ErgoMxfp4(execution) => {
+                let Some(slot) = mapped.response_slot else { return Ok(None); };
+                // SAFETY: mapped owners retained through the shared unit fence.
+                unsafe { execution.execute_mapped_request(request, executor_id, exchange, slot, Some(mapped.hidden_payload)) }
+            }
+            Self::ErgoExl3(execution) => {
+                let Some(slot) = mapped.response_slot else { return Ok(None); };
+                // SAFETY: transport retains both mapped owners until the shared unit fence.
+                unsafe { execution.execute_mapped_request(request, executor_id, slot, Some(mapped.hidden_payload)) }
+            }
             Self::Exl3(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
             Self::Fp8(groups) => {
                 // A different package cannot overtake a staged predecessor on
@@ -578,6 +632,8 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Full(execution) => {
                 execution.execute_mapped_request(request, executor_id, exchange, slot, hidden)
             }
+            Self::ErgoExl3(execution) => unsafe { execution.execute_mapped_request(request, executor_id, slot, hidden) },
+            Self::ErgoMxfp4(execution) => unsafe { execution.execute_mapped_request(request, executor_id, exchange, slot, hidden) },
             Self::Exl3(execution) => {
                 execution.execute_mapped_request(request, executor_id, exchange, slot, hidden)
             }
@@ -606,6 +662,7 @@ impl<'w, 'a> Execution<'w, 'a> {
                 max_frame_bytes,
                 sink,
             ),
+            Self::ErgoExl3(_) | Self::ErgoMxfp4(_) => anyhow::bail!("Ergo per-expert partial replies require a mapped whole-plane response"),
             Self::Exl3(execution) => execution.execute_host_chunks(
                 request,
                 executor_id,
@@ -801,25 +858,36 @@ pub(super) fn load_exl3<'a>(
     config: &NativeExpertServiceConfig,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
-    let exl3_directory = config.exl3_directory(catalog)?;
-    Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank,
-        config.exl3_schedule)?;
-    config.validate_exl3_residency(catalog, &exl3_directory)?;
+    let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
+    let workspace = if ergo {
+        // The warmup already validated every required source-locked program.
+        // Use the identical placement physical owner census, including the
+        // entire F32 route plane.
+        spark_execution_workspace(config, |_, _, _, extent| {
+            let bytes = cuteafd_loader::placement::families::ergo::owner_bytes(true, config.world, extent)?;
+            Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
+        })?
+    } else {
+        let exl3_directory = config.exl3_directory(catalog)?;
+        Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank,
+            config.exl3_schedule)?;
+        config.validate_exl3_residency(catalog, &exl3_directory)?;
 
-    let epilogue = Exl3Epilogue::for_catalog(catalog);
-    let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-    let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
-    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, config.exl3_schedule, epilogue, input_format)
-            .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
-        let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
-            .context("EXL3 route staging overflow")?;
-        // A prefill owner's merged waves: segments arena, staged slices and
-        // tables (device) plus row-address descriptors per queued unit.
-        let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
-        let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
-        Ok((device, waves, staging + descriptors))
-    })?;
+        let epilogue = Exl3Epilogue::for_catalog(catalog);
+        let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
+        let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format);
+        spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+            let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, config.exl3_schedule, epilogue, input_format)
+                .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
+            let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
+                .context("EXL3 route staging overflow")?;
+            // A prefill owner's merged waves: segments arena, staged slices and
+            // tables (device) plus row-address descriptors per queued unit.
+            let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
+            let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
+            Ok((device, waves, staging + descriptors))
+        })?
+    };
     let workspace = usize::try_from(workspace.total().context("EXL3 owner workspace overflow")?)?;
     let layers = config.resident_layers(catalog.routed_experts().layers)?;
     let plans = layers.iter().map(|&layer| {

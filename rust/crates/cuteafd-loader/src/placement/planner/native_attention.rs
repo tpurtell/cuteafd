@@ -1,7 +1,7 @@
 //! Native projection export selection shared by CPU placement and preweight loading.
 use super::Refusal;
 use crate::{formats::native_attention::NativeLayout, placement::inventory::ProgramsManifest};
-use cuteafd_ffi::draft_projection::ProjectionOutput;
+use cuteafd_ffi::draft_projection::{ProjectionOutput, ProjectionSchedule};
 use std::collections::BTreeSet;
 
 pub struct NativeProgram<'a> {
@@ -23,6 +23,11 @@ pub struct NativePrograms {
 impl NativePrograms {
     pub fn resolve(requests: &[NativeProgram<'_>], rows: usize, manifest: Option<&ProgramsManifest>)
         -> Result<Self, Refusal> {
+        Self::resolve_scheduled(requests, rows, manifest, ProjectionSchedule::RowTiled)
+    }
+
+    pub fn resolve_scheduled(requests: &[NativeProgram<'_>], rows: usize, manifest: Option<&ProgramsManifest>,
+        schedule: ProjectionSchedule) -> Result<Self, Refusal> {
         let mut programs = BTreeSet::new();
         let mut fp8_scratch_bytes = 0;
         for request in requests {
@@ -36,19 +41,18 @@ impl NativePrograms {
             }
             let name = if fp8 {
                 let stage = if rows <= 64 { 64 } else { 4096 };
-                let suffix = if request.output == ProjectionOutput::F32 { "_f32" } else { "" };
-                format!("native_attention_n{n}_k{k}_m{stage}{suffix}")
-            } else { request.output.program_name(k, n) };
+                cuteafd_ffi::native_attention::name_scheduled(k, n, stage, request.output, schedule)
+            } else { schedule.name(request.output, k, n) };
             if let Some(manifest) = manifest {
                 let refusal = |detail| Refusal::MissingExport { export: name.clone(),
                     geometry: format!("native [{n}, {k}], {:?}", request.output), context: rows as u64, detail };
                 let entry = manifest.get(&name).ok_or_else(|| refusal("absent from PROGRAMS.json".into()))?;
                 if fp8 {
-                    cuteafd_ffi::native_attention::validate_spec(&entry.spec, k, n, rows, request.output)
+                    cuteafd_ffi::native_attention::validate_spec_scheduled(&entry.spec, k, n, rows, request.output, schedule)
                         .map_err(|error| refusal(error.to_string()))?;
                     fp8_scratch_bytes = fp8_scratch_bytes.max(entry.spec.scratch["scratch"]);
                 } else {
-                    cuteafd_ffi::draft_projection::validate_spec(&entry.spec, k, n, rows, request.output)
+                    cuteafd_ffi::draft_projection::validate_scheduled_spec(&entry.spec, k, n, rows, request.output, schedule)
                         .map_err(|error| refusal(error.to_string()))?;
                 }
             } else if fp8 { fp8_scratch_bytes = fp8_scratch_bytes.max(256); }

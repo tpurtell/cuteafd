@@ -207,13 +207,9 @@ pub(super) fn layout(
         }
     };
     let projections = match (|| -> anyhow::Result<_> {
-        let manifest = if model.core.native.is_empty() {
-            None
-        } else {
-            manifest_path
-                .map(|path| input.programs_manifest(path))
-                .transpose()?
-        };
+        let manifest = manifest_path
+            .map(|path| input.programs_manifest(path))
+            .transpose()?;
         crate::families::ergo::weight_layout::projections_with_manifest(
             cfg,
             &model.core,

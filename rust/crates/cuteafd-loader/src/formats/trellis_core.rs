@@ -163,6 +163,17 @@ impl ProjectionScratchLayout {
         Ok(layout)
     }
 
+    /// Single static native prefill schedule writes the accumulator directly;
+    /// no split partial/fused route arena exists.
+    pub fn new_static(k: usize, n: usize, rows: usize) -> Result<Self> {
+        let mut layout = Self::new(k, n, rows)?;
+        layout.extents.remove("partial");
+        let accumulator = layout.extents.remove("accumulator").context("missing accumulator")?;
+        layout.extents.insert("static accumulator", accumulator);
+        layout.bytes()?;
+        Ok(layout)
+    }
+
     /// Scratch layout for a resident weight layout, charging `"fused"` only when
     /// its width and geometry run the fused K8 decode route.
     pub fn for_weight(weight: &CoreWeightLayout, rows: usize) -> Result<Self> {
@@ -200,10 +211,14 @@ impl ProjectionScratchLayout {
     pub fn storage(&self) -> Result<ProjectionStorageLayout> {
         let mut owners = self.extents.clone();
         if !owners.contains_key("partial") {
-            ensure!(owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)
+            let static_chain = owners.len() == 4 && ["rotated", "table", "scales", "static accumulator"]
+                .iter().all(|name| owners.get(name).is_some_and(|bytes| *bytes > 0))
+                && owners.get("table") == Some(&8);
+            ensure!((static_chain || (owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)))
                 && (1..=4096).contains(&self.rows), "dense trellis native partial absent");
             return Ok(ProjectionStorageLayout { owners, route_offsets: BTreeMap::new() });
         }
+        ensure!(!owners.contains_key("static accumulator"), "mixed static and row-selected trellis scratch");
         let partial = owners.remove("partial").context("dense trellis native partial absent")?;
         let fused = owners.remove("fused");
         let arena = fused.map_or(partial, |bytes| partial.max(bytes));
@@ -334,6 +349,20 @@ mod tests {
     fn projection(n: usize, k: usize, split: CoreSplit) -> CoreProjection {
         CoreProjection { stem: "model.projection".into(), bits: 6, codebook: Exl3Codebook::Mcg,
             shape: [n, k], stored_outputs: n, split, source_bytes: 0 }
+    }
+
+    #[test]
+    fn static_scratch_has_no_route_arena_and_cannot_mix_legacy() -> Result<()> {
+        let mut fixed = ProjectionScratchLayout::new_static(8192, 262144, 64)?;
+        let storage = fixed.storage()?;
+        assert_eq!(storage.owners.len(), 4);
+        assert!(storage.route_offsets.is_empty());
+        assert_eq!(storage.owners["static accumulator"], 64 * 262144 * 4);
+        assert!(!storage.owners.contains_key("route arena"));
+        assert!(fixed.bytes()? < ProjectionScratchLayout::new(8192, 262144, 64)?.bytes()?);
+        let broken = ProjectionScratchLayout::new(8192, 262144, 64)?;
+        assert!(fixed.merge(&broken).is_err());
+        Ok(())
     }
 
     #[test]

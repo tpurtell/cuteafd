@@ -2386,124 +2386,35 @@ fn write_ergo_mc_snapshot_uncached(dir: &Path) {
     .unwrap();
 }
 
-/// Installed coordinator packages (`fp8-ergo`, `exl3-ergo-k45-mul1`) and native
-/// BF16/FP8 core projections in `share/PROGRAMS.json` for Ergo placement tests.
+/// Derived real native AOT declarations in `share/PROGRAMS.json` for Ergo
+/// placement tests; the linked registry replaces legacy local packages.
 pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
-    use cuteafd_ffi::draft_projection::ProjectionOutput;
     let share = dir.join("share");
-    let fp8_pkg = share.join("fp8/fp8-ergo");
-    for tp in ["tp1", "tp2"] {
-        let dir = fp8_pkg.join(tp);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(cuteafd_ffi::fp8_moe::FP8_MOE_LIBRARY), b"").unwrap();
-    }
-    let capacities = |scale: u64| {
-        [1u64, 16, 80, 256, 1024, 4096].map(|capacity| {
-            json!({"capacity": capacity, "scratch_bytes": capacity * scale})
-        })
-    };
-    fs::write(
-        fp8_pkg.join("manifest.json"),
-        serde_json::to_vec(&json!({"layouts": {
-            "tp1": {
-                "tp": 1, "hidden": 8192, "intermediate": 4096, "slice": 4096,
-                "experts": 256, "top_k": 8,
-                "abi_version": 6, "projection": "bf16", "activation": "relu2",
-                "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
-                "weights": "mxfp4", "capacities": capacities(65536)
-            },
-            "tp2": {
-                "tp": 2, "hidden": 8192, "intermediate": 4096, "slice": 2048,
-                "experts": 256, "top_k": 8,
-                "abi_version": 6, "projection": "bf16", "activation": "relu2",
-                "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
-                "weights": "mxfp4", "capacities": capacities(32768)
-            }
-        }}))
-        .unwrap(),
-    )
-    .unwrap();
-
-    for (layout, intermediate) in [("rtx-tp1", 4096), ("rtx-tp2", 2048)] {
-        for capacity in crate::placement::inventory::exl3_capacities(4096) {
-            let path = share.join("exl3/exl3-ergo-k45-mul1").join(format!("{layout}/m{capacity}"));
-            fs::create_dir_all(path.join("routes")).unwrap();
-            fs::write(
-                path.join("v41_exl3.json"),
-                serde_json::to_vec(&json!({
-                    "capacity": capacity, "hidden": 8192, "experts": 256,
-                    "intermediate": intermediate, "top_k": 8,
-                    "bits": [4, 5], "codebook": "mul1", "activation": "relu2",
-                    "output_dtype": "fp32", "input_format": "e4m3_k32",
-                    "direct": false,
-                    "route_preparation": {"manifest": "routes/v41_exl3_routes.json"},
-                    "trellis_lut": {"file": "trellis_lut.bin", "bytes": 32},
-                    "buffers": {"scratch": {"allocation": "scratch", "dtype": "f32",
-                        "bytes": capacity * 8192 * 8, "zero_on_create": false}}
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            for file in [
-                "libcuteafd_exl3.so",
-                "trellis_lut.bin",
-                "routes/v41_exl3_routes.json",
-                "routes/libv41_exl3_routes.so",
-            ] {
-                fs::write(path.join(file), b"").unwrap();
-            }
-        }
-    }
-
-    let mut programs = Vec::new();
-    for (n, k) in [
-        (10240, 8192),
-        (8192, 8192),
-        (32768, 8192),
-        (8192, 32768),
-        (5120, 8192),
-        (8192, 4096),
-        (16384, 8192),
-        (8192, 16384),
-        (4096, 8192),
-        (262144, 8192),
-    ] {
-        for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
-            programs.push(json!({
-                "name": output.program_name(k, n),
-                "capacity_rows": 4096,
-                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
-                "scalars": [{"type": "int32"}],
-                "scratch_bytes_at_capacity": {},
-                "geometry": {
-                    "width": k, "outputs": n, "output_dtype": output.torch_dtype(),
-                    "reduction": "ordered_k16", "tiles_by_rows": [[1, 16, 32, 2]]
-                }
-            }));
-            for stage in [64usize, 4096] {
-                let suffix = if output == ProjectionOutput::F32 { "_f32" } else { "" };
-                programs.push(json!({
-                    "name": format!("native_attention_n{n}_k{k}_m{stage}{suffix}"),
-                    "capacity_rows": stage,
-                    "pointers": [{"name":"x"},{"name":"weight"},{"name":"scales"},{"name":"out"},{"name":"scratch"}],
-                    "scalars": [{"type": "int32"}],
-                    "scratch_bytes_at_capacity": {"scratch": 4096},
-                    "geometry": {
-                        "input_features": k, "output_features": n,
-                        "output_dtype": output.torch_dtype(),
-                        "max_rows": stage, "decode_rows": 64,
-                        "scale_block": 128, "storage": "row_major_e4m3",
-                        "reduction": "canonical_fp8_gemv64_w8a16"
-                    }
-                }));
-            }
-        }
-    }
+    fs::create_dir_all(&share).unwrap();
+    // Header-only records taken from the CPU SM120 static core export. The
+    // checkpoint/AOT contract test compares every retained field to the producer.
+    let mut programs: Vec<serde_json::Value> = serde_json::from_str(
+        include_str!("fixtures/ergo-sm120-static-projections.json")).unwrap();
+    // The compact native FP8 path must use the actual CPU-exported fixed
+    // W8A16 route, not an invented live-row-tiled declaration.
+    programs.extend(serde_json::from_str::<Vec<serde_json::Value>>(
+        include_str!("fixtures/ergo-sm120-static-fp8.json")).unwrap());
+    // Exact E2 CPU SM120 W4A4 BF16 local partial declarations from
+    // combined descriptor receipt at ec101ea80e69d9.
+    programs.extend(serde_json::from_str::<Vec<serde_json::Value>>(
+        include_str!("fixtures/ergo-sm120-mxfp4-partials.json")).unwrap());
+    // Actual #4752 SM120 grouped K4 MUL1 AOT receipt, not legacy package claims.
+    programs.extend(serde_json::from_str::<Vec<serde_json::Value>>(
+        include_str!("fixtures/ergo-sm120-exl3-grouped.json")).unwrap());
+    let trellis: serde_json::Value = serde_json::from_str(
+        include_str!("fixtures/ergo-sm120-static-trellis.json")).unwrap();
+    programs.extend(trellis["programs"].as_array().unwrap().iter().cloned());
     let manifest = share.join("PROGRAMS.json");
     fs::write(
         &manifest,
         serde_json::to_vec(&json!({
             "programs": programs,
+            "families": trellis["families"],
             "capacities": {"max_context": 1048576}
         }))
         .unwrap(),

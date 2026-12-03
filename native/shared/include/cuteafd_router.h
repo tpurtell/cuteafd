@@ -34,6 +34,10 @@ int32_t cuteafd_dsv4_router_select(float* logits,const float* bias,const int32_t
 int32_t cuteafd_router_select(float* logits,const float* bias,const int32_t* tid2eid,
     const uint32_t* tokens,uint32_t* ids,float* routing,int32_t rows,int32_t experts,int32_t topk,
     float route_scale,int32_t sigmoid,void* stream);
+// Ergo: sigmoid logits [rows,256] in place. Choose eight by corrected score,
+// return U32 ids and F32 weights rounded to BF16 after the routing gain.
+int32_t cuteafd_ergo_router_select(float* logits,const float* bias,uint32_t* ids,
+    float* weights,int32_t rows,void* stream);
 // Softmax top-k (Qwen): `logits` FP32 [rows,experts] (read only; rounded to
 // BF16 first when `round_bf16`), top-k by logit, weights the top-k softmax
 // probabilities renormalized (rounded to BF16 when `round_bf16`) times

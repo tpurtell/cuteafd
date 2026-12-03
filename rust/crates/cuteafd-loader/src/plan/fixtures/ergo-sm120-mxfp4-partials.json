@@ -1,0 +1,198 @@
+[
+  {
+    "name": "ergo_mxfp4_bf16_w2048_partials_bf16",
+    "family": "ergo_mxfp4",
+    "op": "ergo_mxfp4_partials",
+    "params": {
+      "max_rows": 4096,
+      "slice": 2048,
+      "input_format": "bf16",
+      "partial_format": "bf16"
+    },
+    "geometry": {
+      "hidden": 8192,
+      "intermediate": 4096,
+      "slice": 2048,
+      "experts": 256,
+      "top_k": 8,
+      "max_rows": 4096,
+      "weights": "mxfp4",
+      "activations": "a4",
+      "activation": "relu2",
+      "input_format": "bf16",
+      "partial_format": "bf16",
+      "row_bytes": 16384
+    },
+    "pointers": [
+      {
+        "name": "x",
+        "dtype": "bfloat16",
+        "shape": "[rows,8192]",
+        "role": "in"
+      },
+      {
+        "name": "ids",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "in"
+      },
+      {
+        "name": "up",
+        "dtype": "uint8",
+        "shape": "[256,2048,4096]",
+        "role": "in"
+      },
+      {
+        "name": "up_scale",
+        "dtype": "uint8",
+        "shape": "[256,2048,256]",
+        "role": "in"
+      },
+      {
+        "name": "down",
+        "dtype": "uint8",
+        "shape": "[256,8192,1024]",
+        "role": "in"
+      },
+      {
+        "name": "down_scale",
+        "dtype": "uint8",
+        "shape": "[256,8192,64]",
+        "role": "in"
+      },
+      {
+        "name": "row_map",
+        "dtype": "uint32",
+        "shape": "[region_rows]",
+        "role": "in"
+      },
+      {
+        "name": "out",
+        "dtype": "bfloat16",
+        "shape": "[region_rows,8,8192]",
+        "role": "out"
+      },
+      {
+        "name": "scratch",
+        "dtype": "uint8",
+        "shape": "[scratch_bytes]",
+        "role": "scratch"
+      }
+    ],
+    "scalars": [
+      {
+        "name": "region_rows",
+        "type": "int32"
+      },
+      {
+        "name": "rows",
+        "type": "int32"
+      }
+    ],
+    "scratch_bytes_at_capacity": {
+      "scratch": 53751760
+    },
+    "capacity_rows": 4096,
+    "prior_header_sha256": "3ea586ca875054a5ea9a46ec433b7db8fcd85a4461f4b11e087fd58987e7c2de",
+    "prior_object_sha256": "1b603ea0de086057164ed04b7adaebbafd8545f26e031f7cb98889a19701a379",
+    "prior_capacity": 4096
+  },
+  {
+    "name": "ergo_mxfp4_bf16_w4096_partials_bf16",
+    "family": "ergo_mxfp4",
+    "op": "ergo_mxfp4_partials",
+    "params": {
+      "max_rows": 4096,
+      "slice": 4096,
+      "input_format": "bf16",
+      "partial_format": "bf16"
+    },
+    "geometry": {
+      "hidden": 8192,
+      "intermediate": 4096,
+      "slice": 4096,
+      "experts": 256,
+      "top_k": 8,
+      "max_rows": 4096,
+      "weights": "mxfp4",
+      "activations": "a4",
+      "activation": "relu2",
+      "input_format": "bf16",
+      "partial_format": "bf16",
+      "row_bytes": 16384
+    },
+    "pointers": [
+      {
+        "name": "x",
+        "dtype": "bfloat16",
+        "shape": "[rows,8192]",
+        "role": "in"
+      },
+      {
+        "name": "ids",
+        "dtype": "int32",
+        "shape": "[rows,8]",
+        "role": "in"
+      },
+      {
+        "name": "up",
+        "dtype": "uint8",
+        "shape": "[256,4096,4096]",
+        "role": "in"
+      },
+      {
+        "name": "up_scale",
+        "dtype": "uint8",
+        "shape": "[256,4096,256]",
+        "role": "in"
+      },
+      {
+        "name": "down",
+        "dtype": "uint8",
+        "shape": "[256,8192,2048]",
+        "role": "in"
+      },
+      {
+        "name": "down_scale",
+        "dtype": "uint8",
+        "shape": "[256,8192,128]",
+        "role": "in"
+      },
+      {
+        "name": "row_map",
+        "dtype": "uint32",
+        "shape": "[region_rows]",
+        "role": "in"
+      },
+      {
+        "name": "out",
+        "dtype": "bfloat16",
+        "shape": "[region_rows,8,8192]",
+        "role": "out"
+      },
+      {
+        "name": "scratch",
+        "dtype": "uint8",
+        "shape": "[scratch_bytes]",
+        "role": "scratch"
+      }
+    ],
+    "scalars": [
+      {
+        "name": "region_rows",
+        "type": "int32"
+      },
+      {
+        "name": "rows",
+        "type": "int32"
+      }
+    ],
+    "scratch_bytes_at_capacity": {
+      "scratch": 89403344
+    },
+    "capacity_rows": 4096,
+    "prior_header_sha256": "8fbe5641aba3e8ece5030bbf9bd032c389960d0b25c5796a07b7955176f25e40",
+    "prior_object_sha256": "0da45150176aae702f40c2eb2c89e427f870bead410a062dd82e428730de3980",
+    "prior_capacity": 4096
+  }
+]

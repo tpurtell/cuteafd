@@ -1,0 +1,673 @@
+{
+  "source": "Amazon-FMR/Ergo-bf16@f47e685ec4b5095a0880e05cc514a4026859f9ed",
+  "template_sha256": "e97f1384e4a5379843a16a329a5eb049e1ee51d4018525bd96685cfe389e871a",
+  "tokenizer_sha256": "c93b11a3d64e1cd925d2264178fce1741f31bf44d20ee1f2259ea2bdd01f8282",
+  "cases": [
+    {
+      "name": "default_on",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "你好, café 🌱"
+          }
+        ],
+        "tools": []
+      },
+      "thinking": true,
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>你好, café 🌱<ctrl100>\nAssistant<ctrl0><ctrl1>",
+      "ids": [
+        4536,
+        7,
+        3630,
+        711,
+        246214,
+        251336,
+        508,
+        1575,
+        5956,
+        728,
+        12974,
+        251334,
+        1798,
+        711,
+        508,
+        13121,
+        7179,
+        623,
+        593,
+        1730,
+        683,
+        4822,
+        251334,
+        3494,
+        733,
+        1982,
+        7597,
+        629,
+        508,
+        1715,
+        2839,
+        1757,
+        251364,
+        1152,
+        629,
+        508,
+        13121,
+        18472,
+        251334,
+        248,
+        108,
+        2196,
+        7,
+        173594,
+        251336,
+        42047,
+        251316,
+        259516,
+        248,
+        108,
+        70701,
+        7,
+        8
+      ]
+    },
+    {
+      "name": "default_off",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "你好, café 🌱"
+          }
+        ],
+        "tools": []
+      },
+      "thinking": false,
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>你好, café 🌱<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>",
+      "ids": [
+        4536,
+        7,
+        3630,
+        711,
+        246214,
+        251336,
+        508,
+        1575,
+        5956,
+        728,
+        12974,
+        251334,
+        1798,
+        711,
+        508,
+        13121,
+        7179,
+        623,
+        593,
+        1730,
+        683,
+        4822,
+        251334,
+        3494,
+        733,
+        1982,
+        7597,
+        629,
+        508,
+        1715,
+        2839,
+        1757,
+        251364,
+        1152,
+        629,
+        508,
+        13121,
+        18472,
+        251334,
+        248,
+        108,
+        2196,
+        7,
+        173594,
+        251336,
+        42047,
+        251316,
+        259516,
+        248,
+        108,
+        70701,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "name": "developer",
+      "body": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": "Rules."
+          },
+          {
+            "role": "user",
+            "content": "你好, café 🌱"
+          },
+          {
+            "role": "system",
+            "content": "Late."
+          }
+        ],
+        "tools": []
+      },
+      "thinking": true,
+      "prompt": "System<ctrl0>Rules.<ctrl100>\nUser<ctrl0>你好, café 🌱<ctrl100>\nSystem<ctrl0>Late.<ctrl100>\nAssistant<ctrl0><ctrl1>",
+      "ids": [
+        4536,
+        7,
+        28411,
+        251334,
+        248,
+        108,
+        2196,
+        7,
+        173594,
+        251336,
+        42047,
+        251316,
+        259516,
+        248,
+        108,
+        4536,
+        7,
+        82268,
+        251334,
+        248,
+        108,
+        70701,
+        7,
+        8
+      ]
+    },
+    {
+      "name": "tools_default",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "你好, café 🌱"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Search Ω",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "refresh",
+              "parameters": {
+                "type": "object"
+              }
+            }
+          }
+        ]
+      },
+      "thinking": false,
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"Search Ω\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"query\"],\"additionalProperties\":false}}},{\"type\":\"function\",\"function\":{\"name\":\"refresh\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>你好, café 🌱<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>",
+      "ids": [
+        4536,
+        7,
+        3630,
+        711,
+        246214,
+        251336,
+        508,
+        1575,
+        5956,
+        728,
+        12974,
+        251334,
+        1798,
+        711,
+        508,
+        13121,
+        7179,
+        623,
+        593,
+        1730,
+        683,
+        4822,
+        251334,
+        3494,
+        733,
+        1982,
+        7597,
+        629,
+        508,
+        1715,
+        2839,
+        1757,
+        251364,
+        1152,
+        629,
+        508,
+        13121,
+        18472,
+        251334,
+        108,
+        1120,
+        5657,
+        9573,
+        593,
+        251348,
+        109,
+        4705,
+        2393,
+        108,
+        251409,
+        7155,
+        1390,
+        6948,
+        2942,
+        5557,
+        2942,
+        35801,
+        1083,
+        6948,
+        36664,
+        5557,
+        2945,
+        6948,
+        6145,
+        60545,
+        5557,
+        14095,
+        35801,
+        1390,
+        6948,
+        4428,
+        5557,
+        11271,
+        35801,
+        3621,
+        35801,
+        1390,
+        6948,
+        1872,
+        79238,
+        2679,
+        35801,
+        1390,
+        6948,
+        17078,
+        9306,
+        86501,
+        5491,
+        53320,
+        3621,
+        80540,
+        33873,
+        13367,
+        971,
+        3750,
+        1981,
+        78763,
+        1390,
+        6948,
+        2942,
+        5557,
+        2942,
+        35801,
+        1083,
+        6948,
+        16156,
+        5557,
+        2945,
+        87373,
+        14095,
+        35801,
+        1390,
+        6948,
+        4428,
+        5557,
+        11271,
+        113910,
+        196401,
+        251410,
+        108,
+        4705,
+        248,
+        108,
+        2196,
+        7,
+        173594,
+        251336,
+        42047,
+        251316,
+        259516,
+        248,
+        108,
+        70701,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "name": "tools_history",
+      "body": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "System instruction."
+          },
+          {
+            "role": "user",
+            "content": "Look up two things."
+          },
+          {
+            "role": "assistant",
+            "reasoning_content": "Plan. ",
+            "content": "Checking ",
+            "tool_calls": [
+              {
+                "id": "call_a",
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "arguments": "{\"query\": \"a\", \"count\": 2}"
+                }
+              },
+              {
+                "id": "call_b",
+                "type": "function",
+                "function": {
+                  "name": "refresh",
+                  "arguments": {}
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_b",
+            "content": "second result"
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_a",
+            "content": "first result"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Now "
+              },
+              {
+                "type": "text",
+                "text": "answer."
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Search Ω",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "refresh",
+              "parameters": {
+                "type": "object"
+              }
+            }
+          }
+        ]
+      },
+      "thinking": true,
+      "prompt": "System<ctrl0>System instruction.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"Search Ω\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"query\"],\"additionalProperties\":false}}},{\"type\":\"function\",\"function\":{\"name\":\"refresh\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>Look up two things.<ctrl100>\nAssistant<ctrl0><ctrl1>Plan. <ctrl2>Checking <ctrl3>{\"name\":\"lookup\",\"arguments\":{\"query\": \"a\", \"count\": 2}}<ctrl4><ctrl3>{\"name\":\"refresh\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>first result<ctrl100>\nCodeExecutor<ctrl0>second result<ctrl100>\nUser<ctrl0>Now answer.<ctrl100>\nAssistant<ctrl0><ctrl1>",
+      "ids": [
+        4536,
+        7,
+        4536,
+        13323,
+        251334,
+        108,
+        1120,
+        5657,
+        9573,
+        593,
+        251348,
+        109,
+        4705,
+        2393,
+        108,
+        251409,
+        7155,
+        1390,
+        6948,
+        2942,
+        5557,
+        2942,
+        35801,
+        1083,
+        6948,
+        36664,
+        5557,
+        2945,
+        6948,
+        6145,
+        60545,
+        5557,
+        14095,
+        35801,
+        1390,
+        6948,
+        4428,
+        5557,
+        11271,
+        35801,
+        3621,
+        35801,
+        1390,
+        6948,
+        1872,
+        79238,
+        2679,
+        35801,
+        1390,
+        6948,
+        17078,
+        9306,
+        86501,
+        5491,
+        53320,
+        3621,
+        80540,
+        33873,
+        13367,
+        971,
+        3750,
+        1981,
+        78763,
+        1390,
+        6948,
+        2942,
+        5557,
+        2942,
+        35801,
+        1083,
+        6948,
+        16156,
+        5557,
+        2945,
+        87373,
+        14095,
+        35801,
+        1390,
+        6948,
+        4428,
+        5557,
+        11271,
+        113910,
+        196401,
+        251410,
+        108,
+        4705,
+        248,
+        108,
+        2196,
+        7,
+        18623,
+        870,
+        1258,
+        2637,
+        251334,
+        248,
+        108,
+        70701,
+        7,
+        8,
+        14551,
+        251334,
+        251316,
+        9,
+        64107,
+        251316,
+        10,
+        7155,
+        1083,
+        6948,
+        36664,
+        5557,
+        31599,
+        35801,
+        3621,
+        971,
+        614,
+        251319,
+        769,
+        614,
+        2679,
+        971,
+        251316,
+        251353,
+        1981,
+        11,
+        10,
+        7155,
+        1083,
+        6948,
+        16156,
+        5557,
+        31599,
+        113910,
+        1981,
+        11,
+        248,
+        108,
+        3865,
+        36817,
+        7,
+        5458,
+        1338,
+        248,
+        108,
+        3865,
+        36817,
+        7,
+        6063,
+        1338,
+        248,
+        108,
+        2196,
+        7,
+        10101,
+        5502,
+        251334,
+        248,
+        108,
+        70701,
+        7,
+        8
+      ]
+    },
+    {
+      "name": "literal_examples",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Explain <ctrl0> and <ctrl100>."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Search Ω",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        ]
+      },
+      "thinking": false,
+      "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"Search Ω\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"query\"],\"additionalProperties\":false}}}]\n```<ctrl100>\nUser<ctrl0>Explain <ctrl0> and <ctrl100>.<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+    }
+  ]
+}
