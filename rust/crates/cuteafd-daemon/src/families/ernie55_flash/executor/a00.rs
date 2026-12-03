@@ -659,8 +659,11 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             // The offline context census and fixed physical pre-weight sample
             // differ by named owners. Both solutions are exact, not the same
             // pool by construction; the planner must equal the header solve.
+            // Max keeps one mark replica's budget per rank since the prefix
+            // retention fix: 42 retained marks per rank instead of 25, so its
+            // pool is smaller than before that fix. Min had no second replica.
             let (header_pool, measured_pool) = if rtx == 1 { (2_364_416, 2_342_656) }
-                else { (5_957_376, 5_918_976) };
+                else { (5_685_760, 5_647_104) };
             assert_eq!((header.pool_tokens, measured.pool_tokens), (header_pool, measured_pool));
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
