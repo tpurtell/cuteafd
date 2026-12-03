@@ -83,13 +83,24 @@ fn distinct_pair(wave: usize, stream: usize) -> (usize, usize) {
     ((stream + wave) % STYLES.len(), (stream * 7 + wave * 5) % TOPICS.len())
 }
 
-/// One concurrent wave of `width` streams with distinct prompts, shared by the
-/// sweep and the basic card. Waves 0 (timed) and 1 (warm-up) use different sets.
-pub(crate) fn distinct_batch(client: &crate::client::Client, width: usize, tokens: u64, wave_index: usize)
+/// The request texts of one concurrent wave of `width` streams with distinct
+/// prompts, shared by the concurrency panel and the basic card. Waves 0 (timed)
+/// and 1 (warm-up) use different sets. `tag(stream)` leads each stream's text:
+/// a random [`nonce`], or a fixed `crate::text::decode_nonce` where the rate
+/// must compare across launches.
+pub(crate) fn distinct_texts(width: usize, wave_index: usize, tag: impl Fn(usize) -> String) -> Vec<String> {
+    (0..width).map(|i| format!("[{}] {}", tag(i), distinct_prompt(wave_index, i))).collect()
+}
+
+/// Sends one wave of request texts at once, thinking off.
+pub(crate) fn send_wave(client: &crate::client::Client, texts: &[String], tokens: u64) -> Vec<Result<common::Timed>> {
+    wave(client, texts.iter().map(|text| plain(client, text, tokens)).collect())
+}
+
+/// [`distinct_texts`] with random nonces, sent as one wave.
+fn distinct_batch(client: &crate::client::Client, width: usize, tokens: u64, wave_index: usize)
     -> Vec<Result<common::Timed>> {
-    let bodies = (0..width)
-        .map(|i| plain(client, &format!("[{}] {}", nonce(), distinct_prompt(wave_index, i)), tokens)).collect();
-    wave(client, bodies)
+    send_wave(client, &distinct_texts(width, wave_index, |_| nonce()), tokens)
 }
 
 /// Decode-only settings; omitted fields preserve the historical greedy body.

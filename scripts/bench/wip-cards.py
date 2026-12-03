@@ -93,6 +93,23 @@ IMAGE_PREFIX_PROBES = {'image-prefix', 'image-prefix-partial'}
 IMAGE_PROBES = {'image'} | IMAGE_PREFIX_PROBES
 SCOPED_PANELS = {'hardware', 'configuration', 'decode_content', 'concurrency', 'spec_lossless_set'}
 LOWER_IS_BETTER = {'kl', 'readiness_s'}  # also every 'prefill N TTFT s'
+
+
+def prompt_identity(row, metric):
+    """The exact-prompt hash behind a row's decode metric (`prompt_identity`),
+    or None when its card or sweep predates fixed decode prompts."""
+    return (row.get('prompt_identity') or {}).get(metric)
+
+
+def record_prompt_identity(row, metric, sha, prompts):
+    """Keeps a decode metric's fixed-prompt identity: the timed request text's
+    hash and the prompt set (cuteafd-bench `text::DECODE_PROMPTS`) behind it."""
+    if sha:
+        row.setdefault('prompt_identity', {})[metric] = sha
+    if prompts:
+        row['decode_prompts'] = prompts
+
+
 FAILURE = re.compile(r'(?i)(\berror\b|\bpanicked\b|\bfatal\b|\bfailed\b|undefined symbol|no such file|refus|exited:|timed out|out of memory|traceback)')
 @functools.lru_cache(maxsize=None)
 def bench_panels(binary='cuteafd'):
@@ -2540,6 +2557,10 @@ def summarize_job(job, exit_code):
         quality = baseline.get('quality') or {}
         checks = quality.get('checks', [])
         fidelity = next((c for c in checks if c['id'] == 'fidelity'), {})
+        record_prompt_identity(row, 'C1', next((d.get('prompt_sha256') for d in card.get('decode', []) if d['content'] == 'code'), None),
+                               card.get('decode_prompts'))
+        record_prompt_identity(row, 'C8', next((c.get('prompt_sha256') for c in card.get('concurrency', []) if c['width'] == 8), None),
+                               card.get('decode_prompts'))
         row.update(C1=next((d['tok_s'] for d in card.get('decode', []) if d['content'] == 'code'), None), C8=next((c['aggregate_tok_s'] for c in card.get('concurrency', []) if c['width'] == 8), None), **{'8K': (card.get('prefill') or {}).get('tok_s'), '8K w/tail': (card.get('prefill_tail') or {}).get('tok_s')}, kl=fidelity.get('metrics', {}).get('kl'), top1=fidelity.get('metrics', {}).get('top1'), cache=next((c for c in checks if c['id'] in ('cache_exact', 'cache')), None), spec=next((c for c in checks if 'spec' in c['id']), None), pool=(card.get('capacity') or {}).get('kv_tokens'), readiness_s=report.get('server', {}).get('readiness_s'), report=str(reports[0]), quality=quality.get('status'))
         # Report/panel statuses serialize as 'failed'; Rust CheckStatus as 'fail'.
         failed = {'fail', 'failed'}
@@ -2634,6 +2655,8 @@ def summarize_job(job, exit_code):
                 key = (f"sustained C{point['c']}" if point['phase'] == 'sustained' else
                        'post-load C1' if point['phase'] == 'post_load' else f"sweep C{point['c']}")
                 row[key] = point['aggregate_tok_s']
+                if point['phase'] != 'sustained':
+                    record_prompt_identity(row, key, point.get('prompt_sha256'), sweep.get('decode_prompts'))
             verify = sweep.get('verify')
             if verify:
                 row['verify_shapes'] = verify_rows(verify)
@@ -2921,15 +2944,22 @@ def summary_math(rows, arm_names, metrics=METRICS):
             medians.append(dict(card=card, arm=arm, **{m: statistics.median([r[m] for r in group if isinstance(r.get(m), (float, int))]) if any(isinstance(r.get(m), (float, int)) for r in group) else None for m in metrics}))
         for candidate, baseline in arm_pairs(arm_names):
             for m in metrics:
-                deltas, percentages = [], []
+                deltas, percentages, unmatched = [], [], []
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
                     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                        # A decode rate follows its prompt's greedy text and draft
+                        # acceptance: pair only arms that sent the same prompts
+                        # (both fixed and equal, or both from earlier builds).
+                        if prompt_identity(pair[baseline], m) != prompt_identity(pair[candidate], m):
+                            unmatched.append(repeat)
+                            continue
                         deltas.append(b - a)
                         if a:
                             percentages.append(100 * (b - a) / a)
-                paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None))
+                paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
+                                   **({'unmatched_prompt_repeats': unmatched} if unmatched else {})))
     return medians, paired
 
 
@@ -3007,6 +3037,16 @@ def write_summary(state, rows, arms):
                   for r in rows if r.get('matched_panel_window')]
     if warm_paths:
         text += 'Matched prelude paths: ' + ', '.join(warm_paths) + '.\n\n'
+    prompt_sets = sorted({r['decode_prompts'] for r in rows if r.get('decode_prompts')})
+    if prompt_sets:
+        text += ('Decode prompts: fixed set ' + ', '.join(prompt_sets) + ' (the same C1 text in every launch; '
+                 'per-metric prompt hashes are in summary.json `rows[].prompt_identity`).\n\n')
+    unmatched = [p for p in paired if p.get('unmatched_prompt_repeats')]
+    if unmatched:
+        text += ('Unmatched decode prompts, left out of Paired %: ' + ', '.join(
+            f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(map(str, p['unmatched_prompt_repeats']))}"
+            for p in unmatched) + '. The arms sent different prompts (one build predates fixed decode prompts, '
+            'or the prompt set changed), so their greedy text and draft acceptance differ.\n\n')
     multipass = sorted({r['headline_pass'] for r in rows if r.get('headline_pass')})
     if multipass:
         text += ('Headline speed is the final same-server pass (pass ' + '/'.join(map(str, multipass)) + ' of each '
