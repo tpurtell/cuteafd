@@ -123,31 +123,38 @@ servers. Greedy and sampled figures must be compared separately.
 ### ERNIE graph admission
 
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
-and a measured intake shape use the measured C1 working set for the two
+and a measured intake shape use that shape's measured working set for the two
 supported topologies. The measured shapes are the C-stage 128 x 1 unit and
 each topology's automatic prefill: 1024 x 1 on 2 RTX + 0 Sparks, three
-2752-row waves on 1 RTX + 2 Sparks. Matched graphs-on censuses at 128 and at
-the automatic shape captured the same decode/verify graph geometry and the
-same capture, hit, miss and charged counts: graphs hold only decode and verify
-sections, whatever the prefill unit. Both have 84 MiB live graph heap per coordinator rank,
-14 MiB largest completed-cycle growth; single native capture growth was
-4 MiB on 1 RTX + 2 Sparks and 2 MiB on each rank of 2 RTX + 0 Sparks.
-The shared working-set resolver gives soft 180 MiB, hard 188 MiB (min)
-or 184 MiB per rank (max). Admission charges the hard reserve once before
-KV growth/automatic expert onboarding. No startup pins/prewarm; only rank-local
-target FFN route/land decode and verify sections capture. Prefill, scoring,
-collectives, experts, attention and draft remain eager. Donors start at soft cap.
-Unmeasured views/formats/row geometries require a positive 2 MiB-aligned
-explicit `GPU_GRAPH_RESERVE` total per rank, fixed `POOL_TOKENS>=2097152`
-and explicit `RTX_EXPERT_LAYERS`, or `DECODE_GRAPHS=off` (no graph charge).
-The extra/cap graph reserve keys do not apply. Retained host (two device
-staging marks, host captures and restores between graph launches) has its
-own census at each topology's automatic shape: matched host-off and
-`HOST_CACHE_BYTES=auto` runs (1024 x 1 max, 2752 x 3 min; 125 host hits, no
-restore failures) captured the same geometry with the same W1, 14 MiB largest
-step and single-capture growth, so it charges the same reserve. At the C-stage
-128 x 1 unit retained host is unmeasured and takes the rule above, or
-`HOST_CACHE_BYTES=0`.
+2752-row waves on 1 RTX + 2 Sparks. Graphs hold only decode and verify
+sections, whatever the prefill unit, and the matched censuses captured the
+same graph geometry at every shape. The reserve covers the measured charged
+steady W1 per coordinator rank, not the smaller sum of instantiated graphs:
+
+| Shape | Retained host | W1 | Soft | Hard reserve |
+| --- | --- | ---: | ---: | ---: |
+| 2 RTX, 1024 x 1 | off | 446 MiB | 542 MiB | 550 MiB per rank |
+| 2 RTX, 1024 x 1 | auto | 448 MiB | 544 MiB | 552 MiB per rank |
+| 1 RTX + 2 Sparks, 2752 x 3 | off | 462 MiB | 558 MiB | 566 MiB |
+| 1 RTX + 2 Sparks, 2752 x 3 | auto | 472 MiB | 568 MiB | 576 MiB |
+| 128 x 1 (C-stage) | off | 84 MiB | 180 MiB | 188 MiB (min), 184 MiB per rank (max) |
+
+The automatic shapes use a 14 MiB largest step and 4 MiB single-capture
+growth; their W1 is provisional and a later census refines it. The C-stage
+unit keeps its measured set (single capture 4 MiB on min, 2 MiB per rank on
+max) and is unmeasured with retained host. The shared working-set resolver
+sets soft = W1 + max(20% of W1, 100 MB, 2 x step), rounded up to 2 MiB, and
+hard = soft + twice the capture growth. Admission charges the hard reserve
+once before KV growth/automatic expert onboarding, so the pool is smaller
+than under the earlier 188/184 MiB charge. No startup pins/prewarm; only
+rank-local target FFN route/land decode and verify sections capture. Prefill,
+scoring, collectives, experts, attention and draft remain eager. Donors start
+at soft cap. Unmeasured views/formats/row geometries, and retained host at
+the C-stage unit, require a positive 2 MiB-aligned explicit
+`GPU_GRAPH_RESERVE` total per rank, fixed `POOL_TOKENS>=2097152` and explicit
+`RTX_EXPERT_LAYERS`, or `DECODE_GRAPHS=off` (no graph charge), or
+`HOST_CACHE_BYTES=0` where retained host is the gap. The extra/cap graph
+reserve keys do not apply.
 
 With Sparks (1 RTX + 2 Sparks) prefill runs the shared contract: three units
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
@@ -171,8 +178,8 @@ host quota are admitted from the same selected geometry in the plan and at
 startup; live pinned owners, future selector pins and deferred score bytes
 share one host admission. Captured graphs hold no mark or snapshot storage
 (only rank-local FFN route/land sections), so graphs and retained host combine;
-at the automatic prefill shape graph mode charges the same reserve as host off
-(see ERNIE graph admission).
+at the automatic prefill shape graph mode charges retained host's own measured
+reserve (see ERNIE graph admission).
 
 ## Optional performance levers
 

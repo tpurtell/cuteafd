@@ -130,8 +130,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Inkling2, 1, &[398 * MIB]),
     (GraphFamily::Inkling2, 2, &[454 * MIB, 240 * MIB]),
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),
-    (GraphFamily::Ernie55Flash, 1, &[188 * MIB]),
-    (GraphFamily::Ernie55Flash, 2, &[184 * MIB, 184 * MIB]),
+    (GraphFamily::Ernie55Flash, 1, &[576 * MIB]),
+    (GraphFamily::Ernie55Flash, 2, &[552 * MIB, 552 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

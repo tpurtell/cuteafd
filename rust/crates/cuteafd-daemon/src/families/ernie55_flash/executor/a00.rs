@@ -910,9 +910,12 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             assert!(header.target_ranks.iter().all(|rank| (rank.cache.marks == 2) == host_on));
             let graph_owners = header.devices.iter().flat_map(|d| &d.items).filter(|i| i.group == GRAPH_GROWTH).count();
             assert_eq!(graph_owners, if graphs { rtx } else { 0 });
-            // The same charged graph reserve with and without retained host.
+            // Retained host charges its own, larger measured working set.
             if graphs && !host_on { host_off_reserve = Some(header.graph_reserve.clone()); }
-            if graphs && host_on { assert_eq!(Some(&header.graph_reserve), host_off_reserve.as_ref()); }
+            if graphs && host_on {
+                let eager = host_off_reserve.as_ref().context("host-off graph reserve precedes host-on")?;
+                assert!(header.graph_reserve.iter().zip(eager).all(|(host, off)| host.bytes > off.bytes));
+            }
             let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?,
                 Some(&manifest)).map_err(anyhow::Error::msg)?;
             assert!(measured.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));

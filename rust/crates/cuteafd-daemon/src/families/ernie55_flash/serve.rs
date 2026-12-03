@@ -366,20 +366,23 @@ mod tests {
                 assert!(args.decode_graphs);
                 Ok(args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?.0)
             };
-            // The shipping default shape: retained host charges the host-off working set.
+            // The shipping default shape: retained host charges its own measured working set.
             let off=request(&["--host-cache-bytes","0"])?;
             let on=request(&["--host-cache-bytes","auto"])?;
             let census=fit::measured_k8_graph_working_set(gpus,sparks,true).context("measured host census")?;
-            assert_eq!(Some(census),fit::measured_k8_graph_working_set(gpus,sparks,false));
+            let host_off=fit::measured_k8_graph_working_set(gpus,sparks,false).context("measured host-off census")?;
+            assert!(census.w1>host_off.w1);
             assert!(on.host_cache_enabled && on.pool.requested.is_none());
             assert!(matches!(on.onboard,cuteafd_loader::placement::Onboard::Auto));
             assert_eq!(on.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
             assert_eq!(on.graph_reserve.len(),gpus);
-            assert_eq!(on.graph_reserve,off.graph_reserve);
-            for (rank,policy) in on.graph_reserve.iter().enumerate() {
+            for (rank,(policy,eager)) in on.graph_reserve.iter().zip(&off.graph_reserve).enumerate() {
                 assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
                     None,None,None,rank,census)?);
+                assert_eq!(*eager,cuteafd_loader::placement::graph_reserve::resolve_working_set(
+                    None,None,None,rank,host_off)?);
             }
+            assert!(on.graph_reserve.iter().all(|policy|policy.bytes==(if gpus==1 { 576 } else { 552 })<<20));
             // The C-stage 128 x 1 unit is measured only with the host tier off.
             let unit=["--prefill-rows","128","--prefill-waves","1"];
             assert!(!request(&[&unit[..],&["--host-cache-bytes","0"]].concat())?.graph_reserve.is_empty());
@@ -428,13 +431,14 @@ mod tests {
             assert!(args.request(&cfg, CoreView::Original, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default()).is_err());
         }
-        // The automatic shapes (max 1024 x 1, min 2752 x 3) take the same measured reserve.
+        // The automatic shapes (max 1024 x 1, min 2752 x 3) charge their measured
+        // steady W1 (446 and 462 MiB with the host tier off): 550 and 566 MiB.
         for (shape, gpus, sparks, hard_mib, unit, waves) in [
-            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 188, 2752, 3),
-            (vec!["--split-device", "1"], 2, 0, 184, 1024, 1),
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 566, 2752, 3),
+            (vec!["--split-device", "1"], 2, 0, 550, 1024, 1),
         ] {
             let mut extra = shape;
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--host-cache-bytes", "0"]);
             let args = args(&extra)?;
             let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -477,7 +481,7 @@ mod tests {
                 let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                     vec![], Default::default())?;
                 assert_eq!(prefill.unit_rows, if rows.is_some() { 128 } else { 1024 });
-                assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+                assert!(request.graph_reserve.iter().all(|r| r.bytes == (if rows.is_some() { 184 } else { 550 }) << 20));
             }
         }
         // An eager wider dSpark intake unit is admitted without graphs.

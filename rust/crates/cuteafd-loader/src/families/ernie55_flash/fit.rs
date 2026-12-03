@@ -377,39 +377,55 @@ pub const MEASURED_GRAPH_SHAPES: &[(usize, usize, usize, usize)] = &[
     (1, 2, 128, 1), (1, 2, 2752, 3),
 ];
 
-/// Measured K8/FP8/bundled dSpark graph charge for the two qualified
-/// topologies only. The caller must also check the actual checkpoint and
-/// execution geometry (including a measured intake shape), as
-/// FitRequest::graph_working_set does. `host` selects the retained-host
-/// shape, which is never charged from the host-off census.
+/// Measured K8/FP8/bundled dSpark graph working set of a qualified
+/// topology's automatic (shipping) intake shape, with retained host off or
+/// on. The caller must also check the actual checkpoint and execution
+/// geometry, as FitRequest::graph_working_set does.
 pub fn measured_k8_graph_working_set(gpus: usize, sparks: usize, host: bool)
     -> Option<crate::placement::graph_reserve::WorkingSet> {
-    if !serving_topology(gpus, sparks) { return None; }
-    if host {
-        return HOST_GRAPH_CENSUS.iter().find(|((g, s, _, _), _)| (*g, *s) == (gpus, sparks)).map(|(_, set)| *set);
-    }
-    Some(k8_graph_working_set(gpus))
+    let shape = match (gpus, sparks) {
+        (2, 0) => (2, 0, TP2_DRAFT_UNIT_ROWS, 1),
+        (1, 2) => (1, 2, 2752, 3),
+        _ => return None,
+    };
+    graph_census(shape, host)
 }
 
-const fn k8_graph_working_set(gpus: usize) -> crate::placement::graph_reserve::WorkingSet {
+/// The census entry of one (gpus, sparks, unit rows, waves) shape.
+fn graph_census(shape: (usize, usize, usize, usize), host: bool) -> Option<crate::placement::graph_reserve::WorkingSet> {
+    GRAPH_CENSUS.iter().find(|(measured, _)| *measured == shape).and_then(|(_, sets)| sets[usize::from(host)])
+}
+
+/// C-stage native graph census at the 128 x 1 unit (#3323 max, #3380 min):
+/// the sum of the instantiated graphs.
+const fn c_stage_working_set(gpus: usize) -> crate::placement::graph_reserve::WorkingSet {
     crate::placement::graph_reserve::WorkingSet {
         w1: 84 << 20, step_growth: 14 << 20,
         capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
     }
 }
 
-/// Graph working set with the retained host tier on (two device staging
-/// marks, host captures and restores between graph launches), per measured
-/// (gpus, sparks, unit rows, waves) shape. The matched host-off/host-auto
-/// censuses at the shipping shapes (bounded repeated client, host hits with
-/// no restore failures) found the same capture geometry and the same W1,
-/// largest step and largest single capture in both arms, so each entry is
-/// the host-off working set. Other shapes with retained host are unmeasured:
-/// they need an explicit per-rank GPU_GRAPH_RESERVE with a fixed pool and
-/// expert layers, HOST_CACHE_BYTES=0, or DECODE_GRAPHS=off.
-const HOST_GRAPH_CENSUS: &[((usize, usize, usize, usize), crate::placement::graph_reserve::WorkingSet)] = &[
-    ((2, 0, TP2_DRAFT_UNIT_ROWS, 1), k8_graph_working_set(2)),
-    ((1, 2, 2752, 3), k8_graph_working_set(1)),
+/// A shipping shape's working set: `w1_mib` is the measured charged steady W1
+/// per rank, which the reserve must cover, not the smaller native-instantiate sum.
+const fn steady_working_set(w1_mib: u64) -> crate::placement::graph_reserve::WorkingSet {
+    crate::placement::graph_reserve::WorkingSet { w1: w1_mib << 20, step_growth: 14 << 20, capture_growth: 4 << 20 }
+}
+
+/// Graph working sets per measured (gpus, sparks, unit rows, waves) shape, as
+/// [retained host off, retained host on (two device staging marks, host
+/// captures and restores between graph launches)]. The automatic shapes carry
+/// the provisional charged steady W1 of the matched host-off/host-auto
+/// censuses; the working-set soft-cap rule (resolve_working_set) applies
+/// unchanged, and a later census refines these values. The C-stage 128 x 1
+/// unit keeps its measured set and was run with the host tier off only.
+/// Unmeasured entries and shapes need an explicit per-rank GPU_GRAPH_RESERVE
+/// with a fixed pool and expert layers, HOST_CACHE_BYTES=0 where that is the
+/// gap, or DECODE_GRAPHS=off.
+const GRAPH_CENSUS: &[((usize, usize, usize, usize), [Option<crate::placement::graph_reserve::WorkingSet>; 2])] = &[
+    ((2, 0, 128, 1), [Some(c_stage_working_set(2)), None]),
+    ((2, 0, TP2_DRAFT_UNIT_ROWS, 1), [Some(steady_working_set(446)), Some(steady_working_set(448))]),
+    ((1, 2, 128, 1), [Some(c_stage_working_set(1)), None]),
+    ((1, 2, 2752, 3), [Some(steady_working_set(462)), Some(steady_working_set(472))]),
 ];
 
 
@@ -473,13 +489,10 @@ impl FitRequest {
         crate::placement::inventory::GraphSet::budget(&budgets).items(rank).into_iter().next()
     }
 
-    /// C-stage native graph census: #3323 max and #3380 min.
-    /// Both have all 672 section keys (42 layers x 8 widths x 2 sites).
-    /// Min single-capture growth was 4 MiB; max each rank 2 MiB.
-    /// Admitted only at a measured intake shape (MEASURED_GRAPH_SHAPES); any
-    /// other unit or depth needs its own census or an explicit per-rank
-    /// GPU_GRAPH_RESERVE.
-    /// Both ran with the host tier off; retained host uses HOST_GRAPH_CENSUS.
+    /// The measured working set of this request's intake shape and host tier
+    /// (GRAPH_CENSUS). All shapes have the 672 section keys (42 layers x 8
+    /// widths x 2 sites). Any other unit, depth or host mode needs its own
+    /// census or an explicit per-rank GPU_GRAPH_RESERVE.
     fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::placement::graph_reserve::WorkingSet> {
         let gpus = self.gpu_bytes.len();
@@ -490,11 +503,7 @@ impl FitRequest {
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
-        let shape = (gpus, self.spark_bytes.len(), self.stage_rows, self.prefill_waves as usize);
-        if self.host_cache_enabled {
-            return HOST_GRAPH_CENSUS.iter().find(|(measured, _)| *measured == shape).map(|(_, set)| *set);
-        }
-        measured_k8_graph_working_set(gpus, self.spark_bytes.len(), false)
+        graph_census((gpus, self.spark_bytes.len(), self.stage_rows, self.prefill_waves as usize), self.host_cache_enabled)
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {
@@ -1335,13 +1344,31 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
-        // The same census is admitted at exactly the measured shipping shape of
-        // this topology; every other unit or depth stays unmeasured.
+        // The shipping shape of this topology charges its own working set,
+        // the measured charged steady W1 (462 MiB min, 446 MiB per rank max)
+        // under the standing soft-cap rule: W1 + max(20%, 100 MB, 2 x 14 MiB
+        // step) rounded to 2 MiB, plus twice the 4 MiB capture growth.
+        // Every other unit or depth stays unmeasured.
         let shipping = if sparks > 0 { (3u64, 2752usize) } else { (1, TP2_DRAFT_UNIT_ROWS) };
-        let default = FitRequest { prefill_waves: shipping.0, stage_rows: shipping.1, ..measured.clone() };
-        assert_eq!(default.graph_working_set(&cfg, CoreView::K8Compact), Some(census));
+        let shipping_census = measured_k8_graph_working_set(gpus, sparks, false).unwrap();
+        assert_eq!((shipping_census.w1, shipping_census.step_growth, shipping_census.capture_growth),
+            (if gpus == 1 { 462 << 20 } else { 446 << 20 }, 14 << 20, 4 << 20));
+        assert!(shipping_census.w1 > census.w1);
+        let default = FitRequest { prefill_waves: shipping.0, stage_rows: shipping.1,
+            graph_reserve: (0..gpus).map(|rank|
+                crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, shipping_census))
+                .collect::<std::result::Result<_, _>>()?, ..measured.clone() };
+        assert_eq!(default.graph_working_set(&cfg, CoreView::K8Compact), Some(shipping_census));
+        // The C-stage reserve is not the shipping shape's, nor the reverse.
+        assert!(FitRequest { prefill_waves: shipping.0, stage_rows: shipping.1, ..measured.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(FitRequest { graph_reserve: default.graph_reserve.clone(), ..measured.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         let admitted = default.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
-        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        assert_eq!(admitted.graph_reserve[0].base_bytes, if gpus == 1 { 558 << 20 } else { 542 << 20 });
+        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 566 << 20 } else { 550 << 20 });
+        // Every census key is a measured shape and the reverse.
+        assert!(GRAPH_CENSUS.iter().map(|(shape, _)| *shape).eq(MEASURED_GRAPH_SHAPES.iter().copied()));
         for rows in [512, 1024, 2048, 2752, 4096].into_iter().filter(|&rows| sparks > 0 || rows != TP2_DRAFT_UNIT_ROWS) {
             let wide = FitRequest { stage_rows: rows, ..measured.clone() };
             assert_eq!(wide.graph_working_set(&cfg, CoreView::K8Compact), None, "{rows}x1");
@@ -1383,7 +1410,9 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         let (rows, waves) = if gpus == 1 { (2752, 3) } else { (TP2_DRAFT_UNIT_ROWS, 1) };
         let shipping = FitRequest { stage_rows: rows, prefill_waves: waves, ..measured.clone() };
         let host_census = measured_k8_graph_working_set(gpus, sparks, true).unwrap();
-        assert_eq!(Some(host_census), measured_k8_graph_working_set(gpus, sparks, false));
+        // Retained host has its own charged steady W1: 472 MiB min, 448 MiB per rank max.
+        assert_eq!(host_census, crate::placement::graph_reserve::WorkingSet {
+            w1: if gpus == 1 { 472 << 20 } else { 448 << 20 }, ..shipping_census });
         assert_eq!(FitRequest { host_cache_enabled: true, ..shipping.clone() }
             .graph_working_set(&cfg, CoreView::K8Compact), Some(host_census));
         let host_policies = (0..gpus).map(|rank| crate::placement::graph_reserve::resolve_working_set(
