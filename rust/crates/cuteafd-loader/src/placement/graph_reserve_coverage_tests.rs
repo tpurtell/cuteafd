@@ -171,7 +171,7 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let sparks = if ranks == 1 { 2 } else { 0 };
         let measured = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks, false).unwrap();
         push(Ernie55Flash, vec![working(measured); ranks]);
-        // The retained-host census joins the envelope once it is measured.
+        // The retained-host census of the same shipping shape charges the larger steady W1.
         if let Some(host) = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks, true) {
             push(Ernie55Flash, vec![working(host); ranks]);
         }
