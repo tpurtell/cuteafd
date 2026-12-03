@@ -244,17 +244,23 @@ impl<'a> TargetPhases<'a> {
     }
 }
 
-/// Plain 32-bit host metadata words.
-pub(super) trait Word: Copy {}
+/// Plain 32-bit host metadata words. Sealed: only i32 and u32 (no padding,
+/// every byte initialized) can ever reach the raw byte view below.
+pub(super) trait Word: Copy + sealed::Word {}
 impl Word for i32 {}
 impl Word for u32 {}
+mod sealed {
+    pub trait Word {}
+    impl Word for i32 {}
+    impl Word for u32 {}
+}
 
 /// The native-endian bytes of host metadata, borrowed in place (the same
 /// bytes as `to_ne_bytes` per word). Ordered staging copies them into its
 /// retained pinned storage before returning, so an upload needs no heap
 /// buffer of its own.
 pub(super) fn word_bytes<T: Word>(words: &[T]) -> &[u8] {
-    // SAFETY: `Word` is only implemented for 32-bit integers: no padding,
+    // SAFETY: the sealed `Word` is only implemented for 32-bit integers: no padding,
     // every byte initialized, and u8 has no alignment; the result borrows `words`.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
 }

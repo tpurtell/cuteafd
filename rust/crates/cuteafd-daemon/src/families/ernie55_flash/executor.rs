@@ -1926,8 +1926,13 @@ impl Drop for PairExecutor<'_, '_> {
     }
 }
 
-/// Both source halves are ready on the rank stream. Interleave columns
-/// byte-for-byte for every mHC copy, then the pair fences before slot reuse.
+/// Both source halves are ready on the rank stream: the local half by stream
+/// order, the peer half (read in place from this rank's receive slot) behind
+/// the device wait on its push. Interleave columns byte-for-byte for every
+/// mHC copy. This read is the slot's last reader until the peer pushes into
+/// it again; the pair's receive ledger orders that push after this read by a
+/// later device wait or, where none does, a bilateral fence (`receive`). The
+/// draft wave's entry joins the same way, behind `enter_external`.
 pub(super) fn join_embedding_halves(halves: [Buffer; 2], residual: Buffer, rows: usize, stream: &Stream<'_>) -> Result<()> {
     let columns = 2048 * 2;
     ensure!((1..=4096).contains(&rows) && residual.device_id == stream.device.id
