@@ -148,6 +148,16 @@ unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply
 only in envelope fallback). `DECODE_GRAPHS=off` disables graphs with zero
 charge. Graph+host retention is refused.
 
+With Sparks (1 RTX + 2 Sparks) prefill runs the shared contract: three units
+cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
+dSpark; each wave holds an ordinary unit slot, a Spark return slot and a dSpark
+tap slot, all charged by the planner. `PREFILL_WAVES` 1-4 and `PREFILL_ROWS`
+pin other shapes. That automatic shape has no measured graph working set yet:
+the measured one is `PREFILL_ROWS=128` with `PREFILL_WAVES=1`, so graphs on
+other shapes need the explicit reserve above or `DECODE_GRAPHS=off`. Without
+Sparks (2 RTX) prefill holds one unit: 128 rows with dSpark unless
+`PREFILL_ROWS` widens it.
+
 ### ERNIE retained host mode
 
 ERNIE keeps host retention off by default. With exact prefix frontiers, opt-in
