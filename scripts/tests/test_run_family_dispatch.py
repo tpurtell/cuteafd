@@ -8351,8 +8351,33 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     assert ("cuteafd expertd-native" in result.stderr) == (sparks > 0)
 
 
+@pytest.mark.parametrize("topology,rtx,sparks,layers", [("min", 1, 2, 19), ("max", 2, 0, 42)])
+@pytest.mark.parametrize("extra,graphs", [
+    ("DECODE_GRAPHS=off\n", "false"),
+    # The retained-host graph census run: an explicit reserve with a fixed pool and layers.
+    ("GPU_GRAPH_RESERVE=1480589312\nPOOL_TOKENS=2097152\nRTX_EXPERT_LAYERS={layers}\n", "true"),
+])
+def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, layers, extra, graphs):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
+    keys = _real_planner_keys(example.read_text(), drop=("HOST_CACHE_BYTES", "POOL_TOKENS")) + extra.format(layers=layers)
+    result = _family_launch_result(tmp_path, config, "test/ernie", keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    # HOST_CACHE_BYTES defaults to auto for serving and the plan alike.
+    assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
+    assert f"--decode-graphs {graphs}" in serve
+    if graphs == "false":
+        assert "--rtx-expert-layers auto" in serve and "--pool-tokens" not in serve
+    else:
+        assert f"--rtx-expert-layers {layers}" in serve and "--pool-tokens 2097152" in serve
+        assert "CUTEAFD_GPU_GRAPH_RESERVE=1480589312" in result.stderr
+
+
 @pytest.mark.parametrize("extra,message", [
-    ("HOST_CACHE_BYTES=auto\n", "graphs and retained host cannot be combined"),
+    ("", "retained-host graph mode has no measured working set"),
+    ("HOST_CACHE_BYTES=auto\n", "retained-host graph mode has no measured working set"),
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
     ("GATEWAY=on\n", "requires GATEWAY=off"),

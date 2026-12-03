@@ -67,14 +67,6 @@ impl ServeArgs {
             "ERNIE requires GPU embedding and device token selection");
         ensure!(self.prefix.prefix_partial == Toggle::Off,
             "ERNIE requires exact prefix");
-        ensure!(!self.decode_graphs || !self.prefix.host_cache_bytes.enabled(),
-            "ERNIE graphs and retained host cache cannot be combined; pass --decode-graphs false to use --host-cache-bytes");
-        if self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_cache_entries > 0 {
-            ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
-                "ERNIE retained host cache requires --pool-tokens >= 2097152");
-            ensure!(!matches!(self.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto),
-                "ERNIE retained host cache requires explicit --rtx-expert-layers");
-        }
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement)?;
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
@@ -277,12 +269,12 @@ mod tests {
             (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2),
             (vec!["--split-device", "1"], 2, 0),
         ] {
-            for drafter in [false, true] {
+            for (drafter, host) in [(false, "0"), (true, "0"), (false, "auto"), (true, "1GiB"), (true, "auto")] {
                 let rows = if drafter { "128" } else { "1024" };
                 let mut extra = shape.clone();
                 extra.extend(["--decode-graphs", "false", "--dspark", if drafter { "true" } else { "false" }, "--decode-rows", "32",
                     "--prefill-rows", rows, "--prefill-waves", "1", "--prefix-cache-entries", "5",
-                    "--prefix-cache-mark-mib", "768", "--max-context-tokens", "32768",
+                    "--prefix-cache-mark-mib", "768", "--max-context-tokens", "32768", "--host-cache-bytes", host,
                     "--pool-tokens", "2097152", "--rtx-expert-layers", "auto", "--core-view", "k8-compact"]);
                 let args = args(&extra)?;
                 let caps = vec![96 << 30; gpus];
@@ -298,7 +290,8 @@ mod tests {
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
-                layout.host_cache_bytes = Some(0); layout.decode_graphs = false;
+                layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
+                layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
                 layout.mimo_prefix_entries = 5; layout.mimo_prefix_mark_bytes = 768 << 20;
                 layout.context_tokens = 32768; layout.pool_tokens = Some(2097152);
@@ -308,39 +301,75 @@ mod tests {
                 assert_eq!(prefill, plan);
                 let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT)?;
                 assert_eq!(format!("{served:?}"), format!("{expected:?}"));
+                assert_eq!(served.host_cache_enabled, host != "0");
             }
         }
         Ok(())
     }
 
     #[test]
-    fn ernie_private_retained_host_requires_fixed_placement_and_exact_marks() -> Result<()> {
+    fn ernie_private_retained_host_keeps_auto_placement_and_exact_marks() -> Result<()> {
+        use crate::shared::prefix::budget::HostMemory;
         use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
         use cuteafd_engine::prefix::{FamilyLayout,MarkStore,PageOwners};
         let cfg=cfg()?;
-        for (topology,gpus,sparks,onboard) in [
-            (vec!["--peers","10.55.0.1:19000,10.55.0.2:19000"],1,2,"19"),
-            (vec!["--split-device","1"],2,0,"42"),
+        let memory=HostMemory { total:256<<30, available:256<<30 };
+        for (topology,gpus,sparks) in [
+            (vec!["--peers","10.55.0.1:19000,10.55.0.2:19000"],1,2),
+            (vec!["--split-device","1"],2,0),
         ] {
-            let mut base=topology.clone();
-            base.extend(["--decode-graphs","false","--pool-tokens","2097152","--rtx-expert-layers",onboard,
-                "--prefix-cache-entries","5","--host-cache-bytes","1GiB","--dspark","true"]);
-            let args=args(&base)?;
-            let (request,_)=args.request(&cfg,args.attention.core_view,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
-            assert!(request.host_cache_enabled);
-            assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
-            let geometry=TargetCacheGeometry::host_geometry(&cfg,gpus,true,KvFormats::DEFAULT)?;
-            let layout=FamilyLayout { page_rows:geometry.unit_rows as usize,pages:8192,
-                page_bytes:geometry.page_bytes as usize,mark_bytes:geometry.mark_bytes as usize,
-                draft_bytes:geometry.draft_bytes as usize,draft_page_bytes:0,
-                rule:cuteafd_core::prefix::ReuseRule::EXACT,mark_store:MarkStore::Arena,page_owners:PageOwners::Uniform };
-            // Explicit bytes do not sample the host; the same slab layout
-            // sizes the CPU projection and the actual retained adapter.
-            let runtime=args.prefix.resolve_host_config(layout,32768,8)?.context("host config missing")?;
-            assert_eq!(runtime.bytes,1<<30);
-            assert_eq!(runtime.chunk_bytes,geometry.chunk_bytes());
-            assert_eq!(runtime.bytes,geometry.resolve(Some(1<<30),32768,8,256<<30,geometry.chunk_bytes()).unwrap());
-            assert!(geometry.resolve(None,32768,8,256<<30,geometry.chunk_bytes()).unwrap()>=runtime.bytes);
+            for host in ["1GiB","auto"] {
+                // Automatic pool and expert layers (the CLI defaults).
+                let mut base=topology.clone();
+                base.extend(["--decode-graphs","false","--prefix-cache-entries","5","--host-cache-bytes",host,"--dspark","true"]);
+                let args=args(&base)?;
+                let (request,_)=args.request(&cfg,args.attention.core_view,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
+                assert!(request.host_cache_enabled && request.graph_reserve.is_empty());
+                assert!(request.pool.requested.is_none() && matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
+                assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+                let geometry=TargetCacheGeometry::host_geometry(&cfg,gpus,true,KvFormats::DEFAULT)?;
+                let layout=FamilyLayout { page_rows:geometry.unit_rows as usize,pages:8192,
+                    page_bytes:geometry.page_bytes as usize,mark_bytes:geometry.mark_bytes as usize,
+                    draft_bytes:geometry.draft_bytes as usize,draft_page_bytes:0,
+                    rule:cuteafd_core::prefix::ReuseRule::EXACT,mark_store:MarkStore::Arena,page_owners:PageOwners::Uniform };
+                // The planner's host ledger and the retained adapter resolve the
+                // same quota from the same slab geometry and host total.
+                let explicit=(host=="1GiB").then_some(1u64<<30);
+                let runtime=args.prefix.resolve_host_config_with(layout,32768,8,|| Ok(memory))?.context("host config missing")?;
+                assert_eq!(runtime.chunk_bytes,geometry.chunk_bytes().min(runtime.bytes));
+                assert_eq!(Some(runtime.bytes),geometry.resolve(explicit,32768,8,memory.total,geometry.chunk_bytes()));
+                assert!(runtime.bytes>0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_graphs_with_retained_host_use_their_own_census() -> Result<()> {
+        let cfg=cfg()?;
+        for (shape,gpus,sparks) in [
+            (vec!["--peers","10.55.0.1:19000,10.55.0.2:19000"],1,2),
+            (vec!["--split-device","1"],2,0),
+        ] {
+            let mut extra=shape;
+            extra.extend(["--core-view","k8-compact","--decode-rows","64","--prefill-rows","128","--host-cache-bytes","auto"]);
+            let args=args(&extra)?;
+            assert!(args.decode_graphs);
+            let result=args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default());
+            match fit::measured_k8_graph_working_set(gpus,sparks,true) {
+                Some(census) => {
+                    let (request,_)=result?;
+                    assert!(request.host_cache_enabled && request.pool.requested.is_none());
+                    assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
+                    assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+                    for (rank,policy) in request.graph_reserve.iter().enumerate() {
+                        assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
+                            None,None,None,rank,census)?);
+                    }
+                }
+                // Never charged from the host-off census.
+                None => assert!(format!("{:#}",result.unwrap_err()).contains("retained-host graph mode has no measured working set")),
+            }
         }
         Ok(())
     }
@@ -424,8 +453,6 @@ mod tests {
             vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
             vec!["--split-device", "1", "--decode-graphs", "true"],
             vec!["--split-device", "1", "--decode-graphs", "true", "--pool-tokens", "2097152"],
-            vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB"],
-            vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
             vec!["--split-device", "1", "--decode-graphs", "true", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "19"],
