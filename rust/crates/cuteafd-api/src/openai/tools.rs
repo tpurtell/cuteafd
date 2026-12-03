@@ -53,6 +53,9 @@ pub(super) enum ToolSyntax {
     InklingJson,
     /// Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
     Hy4Xml,
+    /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
+    /// raw string values, JSON otherwise (XGrammar's `minimax_xml` parameter style).
+    ErnieXml,
 }
 
 pub(super) struct ToolConstraints {
@@ -186,6 +189,9 @@ impl ToolConstraints {
                         "content":{"type":"json_schema", "json_schema":schema, "style":"glm_xml", "any_order":false},
                         "end":"</tool_call>"})
                 }
+                ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
+                    "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
+                    "end":"</invoke>"}),
                 ToolSyntax::Hy4Xml => {
                     json!({"type":"tag", "begin":format!("<tool_call:opensource>{}", tool.name),
                         "content":{"type":"regex", "pattern":"(<arg_key:opensource>[^<]+</arg_key:opensource><arg_value:opensource>[^<]*</arg_value:opensource>)*"},
@@ -262,6 +268,16 @@ impl ToolConstraints {
                         "at_least_one":true, "stop_after_first":!parallel},
                     "end":"</tool_calls:opensource>"});
                 let triggered = json!({"type":"triggered_tags", "triggers":["<tool_calls:opensource>"],
+                    "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
+                (calls, triggered)
+            }
+            // The checkpoint encoder ends each invoke with a newline inside the block.
+            ToolSyntax::ErnieXml => {
+                let calls = json!({"type":"tag", "begin":"<ernie:tool_call>\n",
+                    "content":{"type":"tags_with_separator", "tags":tags, "separator":"\n",
+                        "at_least_one":true, "stop_after_first":!parallel},
+                    "end":"\n</ernie:tool_call>"});
+                let triggered = json!({"type":"triggered_tags", "triggers":["<ernie:tool_call>"],
                     "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
                 (calls, triggered)
             }

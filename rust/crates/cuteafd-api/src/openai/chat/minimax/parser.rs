@@ -204,7 +204,8 @@ fn object(nodes: Vec<Node<'_>>, schema: &Value, root: &Value, depth: usize) -> R
     Ok(Value::Object(result))
 }
 
-fn accepts_string(schema: &Value, root: &Value, depth: usize) -> bool {
+/// Whether an XML scalar may stay a string under `schema` (strings win scalar unions).
+pub(crate) fn accepts_string(schema: &Value, root: &Value, depth: usize) -> bool {
     if depth > 64 { return true; }
     let schema = resolve(schema, root, 0);
     let direct = match &schema["type"] {
