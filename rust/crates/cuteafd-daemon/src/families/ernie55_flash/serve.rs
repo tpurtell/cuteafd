@@ -393,6 +393,8 @@ mod tests {
             vec!["--mla-kv-cache", "bf16"],
             vec!["--mla-kv-cache", "i8"],
             vec!["--decode-rows", "32"],
+            vec!["--prefill-rows", "64"],
+            vec!["--prefill-rows", "1024"],
             vec!["--max-sequences", "65"],
             vec!["--max-sequences", "64", "--decode-rows", "32"],
         ] {
@@ -404,17 +406,21 @@ mod tests {
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
         // The C1 working set covers the same per-row keys at any valid sequence
-        // limit sharing the measured 64-row decode; graphs capture only decode
-        // and verify sections, so any admitted single intake unit keeps it.
+        // limit sharing the measured 64-row decode and one 128-row intake.
         for c in ["8", "16"] {
-            for rows in ["64", "128", "1024", "4096"] {
-                let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c,
-                    "--prefill-rows", rows])?;
-                let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
-                    vec![], Default::default())?;
-                assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
-                assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
-            }
+            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
+            let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                vec![], Default::default())?;
+            assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+        }
+        // An eager wider dSpark intake unit is admitted without graphs.
+        for rows in ["512", "1024", "4096"] {
+            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--decode-graphs", "false",
+                "--prefill-rows", rows])?;
+            let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                vec![], Default::default())?;
+            assert_eq!(prefill.unit_rows, rows.parse::<u64>()?);
+            assert!(request.drafter && request.graph_reserve.is_empty());
         }
         Ok(())
     }
