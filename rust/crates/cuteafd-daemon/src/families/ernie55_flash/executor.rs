@@ -842,6 +842,7 @@ pub(crate) struct PairExecutor<'w, 'a> {
     meet: F32Meet<'a>,
     head: Handoff<'a>,
     fence: [Event<'a>; 2],
+    ledger: receive::Ledger,
     ranks: [RankExecutor<'w, 'a>; 2],
     experts: [crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2],
     prefix: TargetPrefix<'a>,
@@ -935,6 +936,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             meet,
             head,
             fence,
+            ledger: receive::Ledger::new(),
             ranks,
             experts,
             prefix,
@@ -953,6 +955,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     /// wait is submitted. Device event waits capture that recorded generation;
     /// the next section cannot overwrite a receive plane while the peer reads
     /// it. No host synchronization or additional receive buffer is needed.
+    /// The ledger accounts for the fence; callers go through `enter`.
     fn fence_section(&mut self) -> Result<()> {
         for rank in 0..2 {
             self.fence[rank].record(&self.ranks[rank].stream)?;
@@ -969,6 +972,26 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     .cuda_stream_wait_event(stream.raw, other)
             })?;
         }
+        Ok(())
+    }
+
+    /// Queue the next section's exchange: fence both streams first only when
+    /// one of its leading pushes would land on a receive plane whose last
+    /// reader no device wait has yet ordered (`receive`).
+    fn enter(&mut self, shape: receive::Shape) -> Result<()> {
+        if self.ledger.enter(&shape)? {
+            self.fence_section()?;
+        }
+        Ok(())
+    }
+
+    /// Before an exchange owner the ledger does not model (the draft wave):
+    /// fence if anything is uncovered, and assume nothing is covered after.
+    fn enter_external(&mut self) -> Result<()> {
+        if self.ledger.dirty() {
+            self.fence_section()?;
+        }
+        self.ledger.forget();
         Ok(())
     }
 
@@ -1125,8 +1148,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
     fn begin_resident(&mut self, unit_slot: usize, input: &UnitInput) -> Result<()> {
         self.ranks[0].check_unit_input(input)?;
+        self.enter(receive::Shape::BEGIN)?;
         let rows = input.tokens.len();
-        let slot = PairTransportAdmission::VHA;
+        let slot = receive::BEGIN_SLOT;
         // residual_next is dead until the first attention post. Use it as
         // the packed local gather source; the peer receives its own copy.
         for (rank, lane) in self.ranks.iter().enumerate() {
@@ -1142,7 +1166,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             let halves = if rank == 0 { [local, peer] } else { [peer, local] };
             join_embedding_halves(halves, lane.slot(unit_slot)?.buffer("residual")?, rows, &lane.stream)?;
         }
-        self.fence_section()
+        Ok(())
     }
 
     unsafe fn attention_resident(&mut self, slot: usize, input: &UnitInput, layer: usize) -> Result<()> {
@@ -1153,11 +1177,15 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
     unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize, deferred: bool) -> Result<()> {
         let cfg = self.ranks[0].cfg;
+        self.enter(match cfg.mla_owner(layer, 2) {
+            Some(owner) => receive::Shape::mla(owner)?,
+            None => receive::Shape::HCA,
+        })?;
         let ranks = [
             self.ranks[0].rank_view(slot, false)?,
             self.ranks[1].rank_view(slot, false)?,
         ];
-        let exchange = Some((&self.exchange, &self.meet, [PairTransportAdmission::VHA, PairTransportAdmission::OUTPUT]));
+        let exchange = Some((&self.exchange, &self.meet, receive::ATTENTION_SLOTS));
         // The ordinary and deferred paths share the identical compute call.
         if deferred {
             let mut a = self.ranks[0].draft.as_ref().context("ERNIE deferred lead owner")?.deferred.try_borrow_mut()?;
@@ -1166,7 +1194,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         } else {
             unsafe { forward::ordinary_attention(cfg, layer, &input.batch, &ranks, exchange)?; }
         }
-        self.fence_section()
+        Ok(())
     }
 
     unsafe fn ffn_resident(
@@ -1176,6 +1204,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         layer: usize,
     ) -> Result<()> {
         let cfg = self.ranks[0].cfg;
+        self.enter(if layer < cfg.first_dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?;
         let ranks = [
             self.ranks[0].rank_view(slot, true)?,
             self.ranks[1].rank_view(slot, true)?,
@@ -1187,7 +1216,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     layer,
                     rows,
                     &ranks,
-                    Some((&self.exchange, &self.meet, PairTransportAdmission::OUTPUT)),
+                    Some((&self.exchange, &self.meet, receive::DENSE_SLOT)),
                 )?;
             }
         } else {
@@ -1203,15 +1232,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     &mut self.experts,
                     &self.exchange,
                     &self.meet,
-                    [
-                        PairTransportAdmission::OUTPUT,
-                        PairTransportAdmission::LATENT,
-                    ],
+                    receive::ROUTED_SLOTS,
                     &mut abort,
                 )?;
             }
         }
-        self.fence_section()
+        Ok(())
     }
 
     fn finish_resident(&self, slot: usize, input: &UnitInput) -> Result<Option<DeviceLogits>> {
@@ -1274,6 +1300,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
 mod dspark;
 mod pair_prefill;
+mod receive;
 pub(crate) mod spark;
 pub(crate) mod startup;
 pub(crate) mod backend;
