@@ -1487,8 +1487,6 @@ if [[ "$family" == ernie55_flash ]]; then
     auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
     *) release_die "ERNIE has no media execution owner" ;;
   esac
-  [[ "$(get GATEWAY off)" == off ]] || release_die "ERNIE text serving requires GATEWAY=off"
-  cfg[GATEWAY]=off
   [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
   [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "ERNIE requires unrestricted prefill packing"
