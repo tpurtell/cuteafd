@@ -241,7 +241,8 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
         assert!(deployment.spark_roles.iter().all(|role| role.experts && role.layers == remote));
         let working = crate::placement::SparkWorkingSet { spark_ranks: sparks,
             rtx_layers: routed[..onboarded].to_vec(), spark_layers: routed[onboarded..].to_vec(),
-            prefill_lanes: 1 };
+            prefill_lanes: report.prefill_waves.unwrap() };
+        assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(2752), Some(3)));
         for device in layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark) {
             let rank = device.index as usize;
             let assigned = crate::placement::SparkAssignment::resident_from_catalog(catalog, &working,
@@ -570,7 +571,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             layout.host_cache_bytes = Some(0);
             layout.decode_graphs = false;
             layout.native_mtp_layers = cfg.dspark_stages();
-            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true), PrefillOverrides::default()).unwrap();
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks), PrefillOverrides::default()).unwrap();
             let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT).unwrap();
             let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             assert_eq!(selected.ranks.len(), rtx);
@@ -622,9 +623,10 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
     }
 }
 
-/// Wider single intake units with the bundled dSpark: every candidate fits
-/// min and max through the shared planner fit, charges taps for the whole
-/// unit, and a device sized for the 128-row unit refuses the wider ones.
+/// Wider single intake units with the bundled dSpark (one pinned wave):
+/// every candidate fits min and max through the shared planner fit, charges
+/// taps for the whole unit, and a device sized for the 128-row unit refuses
+/// the wider ones.
 #[test]
 #[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
@@ -639,6 +641,7 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
         layout.decode_graphs = false;
         layout.native_mtp_layers = 3;
         layout.prefill_rows = rows;
+        layout.prefill_lanes = 1;
         if let Some(cap) = cap { layout.rtx_bytes = vec![cap; rtx]; }
         if let Some((pool, layers)) = pinned {
             layout.pool_tokens = Some(pool);
@@ -659,7 +662,7 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
             let used = device_fit(layout);
             for rank in 0..rtx {
                 assert_eq!(item(layout, rank, "dSpark tap and KV staging"),
-                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize)?.bytes() as u64);
+                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1)?.bytes() as u64);
             }
             eprintln!("ernie55 {rtx}x RTX + {sparks} Sparks k8 dSpark unit {rows}: pool {} onboarded {:?} taps {} swa {} {used:?}",
                 layout.pool_tokens, report.onboard_layers, item(layout, 0, "dSpark tap and KV staging"),
@@ -678,6 +681,130 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
         assert!(!wide.fits || wide.memory_layout.as_ref().unwrap().devices.is_empty(),
             "{rtx}x{sparks}: 4096-row unit fit a 128-row cap");
         eprintln!("ernie55 {rtx}x{sparks} refused 4096 at {cap} B: {:?}", wide.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+/// Min on the shared prefill contract: three waves of the reserve unit with
+/// or without the drafter. The planner's layout equals the solve of the
+/// request the serve path builds, and every per-wave owner in it equals the
+/// physical layout startup allocates: ordinary slots, tap slots, ordered H2D
+/// staging, SparkLink return slots and Spark worker executions. Prints the
+/// coordinator ledger beside the one-wave shapes. Max keeps one unit.
+#[test]
+#[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<()> {
+    use crate::families::ernie55_flash::{execution, fit, KvFormats};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact)?;
+    let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected)?);
+    // The allocating startup solves from its own opened view of the same checkpoint.
+    let startup = PlanInput::open_view(&selected)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(startup.checkpoint())?;
+    let manifest: Option<std::path::PathBuf> = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, name: &str|
+        device.items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
+    // (rtx, sparks, drafter, pinned shape, expected shape)
+    let arms: [(usize, usize, bool, Option<(u64, u64)>, (u64, u64)); 8] = [
+        (1, 2, true, Some((128, 1)), (128, 1)), (1, 2, true, Some((2752, 1)), (2752, 1)),
+        (1, 2, true, None, (2752, 3)), (1, 2, false, None, (2752, 3)),
+        (1, 2, true, Some((128, 3)), (128, 3)), (1, 2, true, Some((2048, 4)), (2048, 4)),
+        (2, 0, true, None, (128, 1)), (2, 0, false, None, (4096, 1)),
+    ];
+    for (rtx, sparks, drafter, pinned, expected) in arms {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = manifest.clone();
+        layout.host_cache_bytes = Some(0);
+        layout.decode_graphs = false;
+        layout.native_mtp_layers = if drafter { 3 } else { 0 };
+        // Fixed budgets and serving settings, so the planner and the request agree by construction only.
+        layout.rtx_bytes = vec![101_375_541_248; rtx];
+        layout.spark_bytes = 0;
+        layout.spark_rank_bytes = vec![123_651_461_120; sparks];
+        layout.concurrency = 16;
+        layout.mimo_prefix_entries = 20;
+        layout.mimo_prefix_mark_bytes = 2 << 30;
+        if let Some((rows, waves)) = pinned {
+            layout.prefill_rows = rows;
+            layout.prefill_lanes = waves;
+        }
+        // The serve path: the launch flags through the shared shape rule.
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides {
+            unit_rows: pinned.map(|p| p.0), waves: pinned.map(|p| p.1), ..Default::default() })?;
+        assert_eq!((prefill.unit_rows, prefill.waves), expected, "{rtx}x{sparks} drafter={drafter} {pinned:?}");
+        let report = input.plan(&options)?;
+        let planned = report.memory_layout.as_ref().unwrap();
+        assert!(!planned.devices.is_empty() && report.fits && report.placement_supported,
+            "{rtx}x{sparks} drafter={drafter} {pinned:?}: {:?}", report.hints);
+        assert_eq!((report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows),
+            (Some(prefill.unit_rows), Some(prefill.waves), Some(prefill.span_rows)));
+        let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, options.layout.as_ref().unwrap(),
+            sparks, report.decode_rows, prefill, KvFormats::DEFAULT)?;
+        assert_eq!((request.prefill_waves, request.stage_rows as u64), (prefill.waves, prefill.unit_rows.max(u64::from(report.decode_rows))));
+        let solved = fit::solve(&cfg, &startup, &inventory, &request, manifest.as_deref()).map_err(anyhow::Error::msg)?;
+        // Planner == startup solve, every device and item.
+        assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&solved.devices)?);
+        assert_eq!((planned.pool_tokens, report.onboard_layers), (solved.pool_tokens, Some(solved.onboarded)));
+        assert!(solved.pool_tokens >= 2 << 20, "{rtx}x{sparks} {expected:?}: pool {}", solved.pool_tokens);
+        device_fit(planned);
+        let (rows, waves) = (request.stage_rows, prefill.waves as usize);
+        for (rank, target) in solved.target_ranks.iter().enumerate() {
+            let device = &solved.devices[rank];
+            let work = target.workspace;
+            // Ordinary slots: one physical unit layout per wave, nothing else replicated.
+            assert_eq!((work.ordinary_slots, work.ordinary), (waves, execution::ordinary_unit_layout(rows, rtx)?.bytes()));
+            assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
+            assert_eq!(group(device, "target section workspace"), work.attention as u64);
+            assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves)?);
+            if drafter {
+                let draft = &solved.draft_ranks[rank];
+                assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
+                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);
+                assert_eq!(group(device, "dSpark tap and KV staging"), draft.context.bytes() as u64);
+            } else {
+                assert!(solved.draft_ranks.is_empty() && group(device, "dSpark tap and KV staging") == 0);
+            }
+        }
+        match &solved.spark {
+            Some(spark) => {
+                // Spark admission and exchange slot counts follow the same waves.
+                assert_eq!(spark.working.prefill_lanes, prefill.waves);
+                assert_eq!(usize::from(spark.executions.prefill.buffered_units), waves);
+                let link = spark.link()?;
+                let geometry = link.geometry();
+                assert_eq!((geometry.intake.waves, geometry.intake.rows), (waves, u64::from(spark.executions.capacity())));
+                assert!(spark.executions.capacity() as usize >= rows);
+                assert_eq!(group(&solved.devices[0], "target SparkLink"),
+                    *link.envelope().get(&crate::placement::planner::Location::coordinator(0)).unwrap());
+            }
+            None => assert_eq!((sparks, waves), (0, 1)),
+        }
+        let rtx0 = &solved.devices[0];
+        eprintln!("ernie55 ledger {rtx}x RTX + {sparks} Sparks k8 dspark={drafter} unit {rows} x {waves}: pool {} onboarded {} \
+            rtx0 used {} ordinary {} section {} taps {} swa-stage {} link {} target-exl3 {} spark0 used {}",
+            solved.pool_tokens, solved.onboarded, rtx0.used_bytes(), group(rtx0, "target ordinary units"),
+            group(rtx0, "target section workspace"), group(rtx0, "dSpark tap and KV staging"),
+            group(rtx0, "HCA SWA unit staging"), group(rtx0, "target SparkLink"),
+            rtx0.items.iter().filter(|i| i.group.starts_with("target EXL3 ")).map(|i| i.bytes).sum::<u64>(),
+            solved.devices.iter().find(|d| d.kind == DeviceKind::Spark).map_or(0, |d| d.used_bytes()));
+    }
+    // Refusals: no second unit without Sparks, no fourth 2752-row wave, no fifth wave.
+    for (rtx, sparks, rows, waves) in [(2, 0, 0, 2), (1, 2, 2752, 4), (1, 2, 4096, 3), (1, 2, 64, 5)] {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = manifest.clone();
+        layout.host_cache_bytes = Some(0);
+        layout.decode_graphs = false;
+        layout.native_mtp_layers = 3;
+        layout.prefill_rows = rows;
+        layout.prefill_lanes = waves;
+        let report = input.plan(&options)?;
+        assert!(!report.fits || !report.placement_supported
+            || report.memory_layout.as_ref().is_none_or(|layout| layout.devices.is_empty()),
+            "{rtx}x{sparks} {rows}x{waves} was planned");
     }
     Ok(())
 }

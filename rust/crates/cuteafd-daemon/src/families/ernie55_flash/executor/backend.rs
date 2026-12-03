@@ -103,7 +103,8 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
         };
         // dSpark taps are admitted for the whole intake unit (fit::draft_tap_rows).
         let width = self.limits().taps.map_or(width, |taps| width.min(taps));
-        let waves = if rank.draft.is_some() || matches!(&*pair, Target::Spark(_)) { 1 } else { rank.ordinary.len() };
+        // The admitted waves, with or without the drafter: every ordinary slot holds a unit.
+        let waves = rank.ordinary.len();
         if scoring && !width.is_multiple_of(64) {
             // Decode/head capacity may be as small as one row and need not
             // have the physical alignment of a prefill staging unit.
