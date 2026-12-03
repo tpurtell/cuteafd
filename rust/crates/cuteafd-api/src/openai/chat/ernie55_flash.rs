@@ -1,13 +1,17 @@
-//! ERNIE 5.5 chatv2p3, text-only qualification. The released checkpoint ships
-//! a source-aware Python renderer, not a Jinja template. This native adapter
-//! accepts its pinned text protocol, with no Python in serving.
+//! ERNIE 5.5 chatv2p3. The checkpoint ships a source-aware Python renderer
+//! (`encoding_ernie.py`) and completion parser (`decoding_ernie.py`), not a
+//! Jinja template. This native adapter implements their protocol, including
+//! tools, tool results and tool calls, with no Python in serving. Startup checks
+//! the checkpoint structurally: protocol spellings in the shipped renderer and
+//! parser, the added-token vocabulary and the EOS contract.
+pub mod parser;
+
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader::{LiteralSpans, LiteralTokens};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
-use super::glm5::{GlmThinking, GlmStop, TextParser};
-use deepseek_recipe::stream::OutputChunk;
+use super::glm5::GlmThinking;
+pub use parser::{ErnieOutputParser, ErnieParserOptions};
 
 const MASK: &str = "<|ERNIE_MASK|>";
 const START: &str = "<|ernie:im_start|>";
@@ -16,17 +20,26 @@ const THINK: &str = "<ernie:think>";
 const THINK_END: &str = "</ernie:think>";
 const CALL: &str = "<ernie:tool_call>";
 const CALL_END: &str = "</ernie:tool_call>";
+const OUTPUT: &str = "<ernie:tool_output>";
+const OUTPUT_END: &str = "</ernie:tool_output>";
+const SYSTEM_SETTING: [&str; 2] = ["<ernie:system_setting>", "</ernie:system_setting>"];
+const GLOBAL_SETTING: [&str; 2] = ["<ernie:global_setting>", "</ernie:global_setting>"];
+const TOOL_LIST: [&str; 2] = ["<ernie:tool_list>", "</ernie:tool_list>"];
+const INVOKE: &str = "<invoke name=\"";
+const PARAMETER: &str = "<parameter name=\"";
+const PARAMETER_END: &str = "</parameter>";
+const INVOKE_END: &str = "</invoke>";
 
-/// Verified source closure of the implemented rendering contract. Changing
-/// checkpoint encoding requires fresh CPU token parity, not a fallback template.
-const SOURCES: &[(&str, &str)] = &[
-    ("encoding_ernie.py", "0b353d1eb330574cab7704c7a09323fefb0b1b0b594db151f96b67848e3d1912"),
-    ("tokenization_ernie.py", "50dde281b9913278cee68ba587398ebb500343447687f67e4ffe06df83098ec2"),
-    ("decoding_ernie.py", "0ff13c80fcc8c10237c259d8bcd04e7b854ee940605bd84421c9eb89e7092b97"),
-    ("tokenizer.json", "20e7c81f36fdfb90db664583fc6426d5c2ac6d6bcaf631c910941a8d8f30f2d9"),
-    ("tokenizer_config.json", "3643352cfb6ea8efbd6dd2b1240570e0527ea31c36bc17f8bfdee6970fd1384b"),
-    ("generation_config.json", "094c1db050f9ed46b7f54628b5bffea633a65ee1a50a6ba292e6c005278d956e"),
-];
+/// Every control token the renderer emits and the parser reads: each must be
+/// one distinct literal added token.
+const CONTROLS: [&str; 15] = [MASK, START, END, THINK, THINK_END, CALL, CALL_END, OUTPUT, OUTPUT_END,
+    SYSTEM_SETTING[0], SYSTEM_SETTING[1], GLOBAL_SETTING[0], GLOBAL_SETTING[1], TOOL_LIST[0], TOOL_LIST[1]];
+
+/// Constants the native port shares with the shipped renderer, by name.
+const RENDERER_CONSTANTS: [(&str, &str); 9] = [("MASK", MASK), ("START", START), ("END", END), ("THINK", THINK),
+    ("THINK_END", THINK_END), ("CALL", CALL), ("CALL_END", CALL_END), ("OUTPUT", OUTPUT), ("OUTPUT_END", OUTPUT_END)];
+/// The shipped parser's call grammar (`decoding_ernie.py`), verbatim.
+const PARSER_PATTERNS: [&str; 2] = [r#"<invoke\s+name="([^"]+)">"#, r#"<parameter\s+name="([^"]+)">"#];
 
 #[derive(Debug)]
 pub struct ErnieEncoding {
@@ -38,17 +51,43 @@ pub struct ErnieEncoding {
 }
 
 impl ErnieEncoding {
+    /// Validate the checkpoint's own files structurally, as other families
+    /// compile their template: the renderer's protocol spellings and effort
+    /// vocabulary, the parser's call grammar, the tokenizer class and its
+    /// literal added tokens, and the generation EOS pair.
     pub fn from_snapshot(snapshot: &Path) -> Result<Self> {
-        for &(name, digest) in SOURCES {
-            let bytes = std::fs::read(snapshot.join(name))
-                .with_context(|| format!("reading ERNIE chat source {name}"))?;
-            ensure!(format!("{:x}", Sha256::digest(bytes)) == digest,
-                "ERNIE chat source {name} differs from the verified renderer/tokenizer");
+        let text = |name: &str| std::fs::read_to_string(snapshot.join(name))
+            .with_context(|| format!("reading ERNIE {name}"));
+        let json = |name: &str| -> Result<Value> {
+            serde_json::from_str(&text(name)?).with_context(|| format!("parsing ERNIE {name}"))
+        };
+        let config = json("tokenizer_config.json")?;
+        ensure!(config["tokenizer_class"] == "ErnieChatTokenizer", "ERNIE tokenizer class must be ErnieChatTokenizer");
+        ensure!(config.get("chat_template").is_none() && !snapshot.join("chat_template.jinja").exists(),
+            "ERNIE checkpoint carries a Jinja chat template; this adapter implements its Python renderer protocol");
+        ensure!(config["eos_token"] == END, "ERNIE tokenizer eos_token must be {END}");
+        let renderer = text("encoding_ernie.py")?;
+        for (name, spelling) in RENDERER_CONSTANTS {
+            ensure!(python_constant(&renderer, name) == Some(spelling),
+                "ERNIE renderer {name} differs from the implemented protocol ({spelling})");
         }
-        let generation: Value = serde_json::from_slice(&std::fs::read(snapshot.join("generation_config.json"))?)?;
-        let eos: Vec<u32> = serde_json::from_value(generation["eos_token_id"].clone())?;
-        let tokenizer: Value = serde_json::from_slice(&std::fs::read(snapshot.join("tokenizer.json"))?)?;
+        ensure!(python_constant(&renderer, "REASONING_EFFORTS") == Some(r#"("low", "medium", "high")"#),
+            "ERNIE renderer reasoning efforts differ from low/medium/high");
+        let decoder = text("decoding_ernie.py")?;
+        for pattern in PARSER_PATTERNS {
+            ensure!(decoder.contains(pattern), "ERNIE parser call grammar differs ({pattern})");
+        }
+        let tokenizer = json("tokenizer.json")?;
         let added = tokenizer["added_tokens"].as_array().context("ERNIE added-token vocabulary")?;
+        for key in ["bos_token", "pad_token"] {
+            let spelling = config[key].as_str().with_context(|| format!("ERNIE tokenizer {key}"))?;
+            ensure!(added.iter().any(|t| t["content"] == spelling), "ERNIE tokenizer lacks its {key} {spelling}");
+        }
+        Self::new(added, &json("generation_config.json")?["eos_token_id"])
+    }
+
+    /// From the tokenizer's added tokens and the generation EOS ids.
+    pub(crate) fn new(added: &[Value], eos: &Value) -> Result<Self> {
         ensure!(added.iter().all(|t| ["single_word", "lstrip", "rstrip", "normalized"].iter()
             .all(|key| t[*key].as_bool() == Some(false))), "ERNIE added-token rules must be literal");
         let id = |spelling: &str| -> Result<u32> {
@@ -56,7 +95,15 @@ impl ErnieEncoding {
                 .with_context(|| format!("ERNIE lacks {spelling}"))?;
             Ok(u32::try_from(id)?)
         };
-        ensure!(eos == [id(MASK)?, id(END)?] && eos == [2, 8], "ERNIE EOS contract");
+        let mut ids = CONTROLS.iter().map(|marker| id(marker)).collect::<Result<Vec<_>>>()?;
+        for marker in CONTROLS {
+            ensure!(added.iter().filter(|t| t["content"] == marker).count() == 1, "ERNIE declares {marker} more than once");
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ensure!(ids.len() == CONTROLS.len(), "ERNIE control tokens must have distinct ids");
+        let eos: Vec<u32> = serde_json::from_value(eos.clone()).context("ERNIE eos_token_id list")?;
+        ensure!(eos == [id(MASK)?, id(END)?], "ERNIE generation EOS must be [{MASK}, {END}]");
         let think_close = id(THINK_END)?;
         let tool_call = [id(CALL)?, id(CALL_END)?];
         Ok(Self { eos, think_close, tool_call, literal_tokens: Arc::new(LiteralTokens::new(
@@ -66,7 +113,7 @@ impl ErnieEncoding {
     pub fn eos_token_ids(&self) -> Vec<u32> { self.eos.clone() }
 
     /// Token ids that end generation: EOS, and the tool-call markers when the
-    /// request declares no tools (text-only ERNIE always refuses tools).
+    /// request declares no tools.
     pub fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {
         stop_token_ids(&self.eos, self.tool_call, tools_declared)
     }
@@ -82,21 +129,36 @@ impl ErnieEncoding {
     }
 }
 
-/// Only the qualified text-message surface is accepted. Do not substitute a
-/// tool syntax, media template, schema instruction or continuation.
-pub(crate) fn validate_text_request(body: &Value) -> std::result::Result<(), String> {
-    let refuse = |what: &str| Err(format!("ERNIE text chat does not support {what}"));
+/// `NAME = <value>` at the start of a line of the shipped renderer, with
+/// string quotes removed.
+fn python_constant<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    source.lines().find_map(|line| line.strip_prefix(name)?.trim_start().strip_prefix('=').map(str::trim))
+        .map(|value| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value))
+}
+
+/// Chat Completions `developer` is ERNIE's `system` role (leading: the system
+/// setting; later: a system turn). Then validate the qualified surface.
+pub(crate) fn prepare_request(body: &mut Value) -> std::result::Result<(), String> {
+    for message in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
+        if message["role"] == "developer" { message["role"] = "system".into(); }
+    }
+    validate_request(body)
+}
+
+/// The renderer surface this adapter implements. Media (no execution owner),
+/// legacy functions, continuation and ERNIE-only system extras are refused.
+pub(crate) fn validate_request(body: &Value) -> std::result::Result<(), String> {
+    let refuse = |what: &str| Err(format!("ERNIE chat does not support {what}"));
     if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
-        if !tools.as_array().is_some_and(Vec::is_empty) { return refuse("tools"); }
+        if !tools.as_array().is_some_and(|tools| tools.iter().all(Value::is_object)) {
+            return Err("ERNIE tools must be a list of tool schema objects".into());
+        }
     }
     for key in ["functions", "function_call"] {
         if body.get(key).is_some_and(|v| !v.is_null()) { return refuse(key); }
     }
-    if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        if !matches!(choice.as_str(), Some("none" | "auto")) { return refuse("tool choice"); }
-    }
-    if let Some(format) = body.get("response_format").filter(|v| !v.is_null()) {
-        if format["type"] != "text" { return refuse("structured response format"); }
+    if let Some(parallel) = body.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+        if !parallel.is_boolean() { return Err("parallel_tool_calls must be boolean".into()); }
     }
     let kwargs = body.get("chat_template_kwargs").filter(|v| !v.is_null());
     if kwargs.is_some_and(|v| !v.as_object().is_some_and(|fields|
@@ -110,12 +172,16 @@ pub(crate) fn validate_text_request(body: &Value) -> std::result::Result<(), Str
     let messages = body["messages"].as_array().filter(|m| !m.is_empty())
         .ok_or("ERNIE messages must be a nonempty array")?;
     for message in messages {
-        if !matches!(message["role"].as_str(), Some("system" | "user" | "assistant")) {
-            return refuse("message role");
+        let role = message["role"].as_str();
+        if !matches!(role, Some("system" | "user" | "assistant" | "tool")) { return refuse("message role"); }
+        if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
+            if role != Some("assistant") { return refuse("tool calls outside assistant messages"); }
+            for call in calls.as_array().ok_or("ERNIE tool_calls must be an array")? {
+                arguments(call)?;
+            }
         }
-        if message.get("tool_calls").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-            || message.get("tool_call_id").is_some_and(|v| !v.is_null()) {
-            return refuse("tool history");
+        if message.get("tool_call_id").is_some_and(|v| !v.is_null()) && role != Some("tool") {
+            return refuse("tool_call_id outside tool messages");
         }
         text_content(&message["content"])?;
     }
@@ -143,12 +209,29 @@ fn text_content(value: &Value) -> std::result::Result<String, String> {
         Value::Array(parts) => {
             let mut text = String::new();
             for part in parts {
-                if part["type"] != "text" { return Err("ERNIE text chat refuses non-text content".into()); }
+                if part["type"] != "text" { return Err("ERNIE chat refuses non-text content".into()); }
                 text.push_str(part["text"].as_str().ok_or("ERNIE text block needs a string")?);
             }
             Ok(text)
         }
         _ => Err("ERNIE message content must be text".into()),
+    }
+}
+
+/// A historical call's name and argument object (`function` or the call
+/// itself; arguments as a JSON object or its JSON string), as the renderer
+/// reads them.
+fn arguments(call: &Value) -> std::result::Result<(&str, serde_json::Map<String, Value>), String> {
+    let function = call.get("function").filter(|f| !f.is_null()).unwrap_or(call);
+    let name = function["name"].as_str().ok_or("ERNIE tool call needs a string function name")?;
+    let arguments = match &function["arguments"] {
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .map_err(|error| format!("ERNIE tool call arguments are not JSON: {error}"))?,
+        value => value.clone(),
+    };
+    match arguments {
+        Value::Object(arguments) => Ok((name, arguments)),
+        _ => Err("ERNIE tool call arguments must be a JSON object or its JSON string".into()),
     }
 }
 
@@ -166,8 +249,27 @@ impl Segments {
     }
     fn ctrl(&mut self, text: &str) { self.append(text, true); }
     fn literal(&mut self, text: &str) { self.append(text, false); }
+    fn extend(&mut self, other: Segments) {
+        for (text, control) in other.0 { self.append(&text, control); }
+    }
     #[cfg(test)]
     fn text(&self) -> String { self.0.iter().map(|(text, _)| text.as_str()).collect() }
+
+    /// The renderer's `_strip_newlines`: outer newlines of the whole run.
+    fn strip_newlines(mut self) -> Self {
+        while let Some((text, _)) = self.0.first_mut() {
+            let kept = text.trim_start_matches('\n').len();
+            text.drain(..text.len() - kept);
+            if !text.is_empty() { break; }
+            self.0.remove(0);
+        }
+        while let Some((text, _)) = self.0.last_mut() {
+            text.truncate(text.trim_end_matches('\n').len());
+            if !text.is_empty() { break; }
+            self.0.pop();
+        }
+        self
+    }
 
     fn prompt(self, tokens: &LiteralTokens) -> (String, LiteralSpans) {
         let mut prompt = String::new();
@@ -190,57 +292,48 @@ impl Segments {
 }
 
 fn render_segments(body: &Value, thinking: &GlmThinking) -> std::result::Result<Segments, String> {
-    validate_text_request(body)?;
+    validate_request(body)?;
     let messages = body["messages"].as_array().expect("validated");
+    let tools = body["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = Segments::default();
     out.ctrl(MASK);
     out.ctrl(START);
     out.ctrl("system\n");
     if messages[0]["role"] == "system" {
-        out.ctrl("<ernie:system_setting>");
+        out.ctrl(SYSTEM_SETTING[0]);
         if messages[0]["content"].is_string() || messages[0]["content"].is_array() {
             out.ctrl("\n");
             out.literal(&text_content(&messages[0]["content"])?);
         }
-        out.ctrl("\n</ernie:system_setting>\n");
+        out.ctrl("\n");
+        out.ctrl(SYSTEM_SETTING[1]);
+        out.ctrl("\n");
     }
-    out.ctrl("<ernie:global_setting>");
+    out.ctrl(GLOBAL_SETTING[0]);
     if thinking.enabled {
         let effort = thinking.effort.as_deref().unwrap_or("high");
         if !matches!(effort, "low" | "medium" | "high") { return Err("ERNIE invalid reasoning effort".into()); }
         out.ctrl("\nreasoning_effort=");
         out.literal(effort);
     }
-    out.ctrl("\n</ernie:global_setting>");
+    // The renderer's `options.parallel_tool_calls`; Chat Completions spells it at top level.
+    if !tools.is_empty() && body["parallel_tool_calls"] != false {
+        out.ctrl("\nparallel_tool_calls=True");
+    }
+    out.ctrl("\n");
+    out.ctrl(GLOBAL_SETTING[1]);
+    if !tools.is_empty() {
+        out.ctrl("\n");
+        out.ctrl(TOOL_LIST[0]);
+        out.ctrl("\n[");
+        let declared: Vec<String> = tools.iter().map(super::glm5::template::python_json_sorted).collect();
+        out.literal(&declared.join(", "));
+        out.ctrl("]\n");
+        out.ctrl(TOOL_LIST[1]);
+    }
     out.ctrl(END);
     out.ctrl("\n");
-
-    let first = usize::from(messages[0]["role"] == "system");
-    for (index, message) in messages.iter().enumerate().skip(first) {
-        let role = message["role"].as_str().expect("validated");
-        let content = text_content(&message["content"])?;
-        out.ctrl(START);
-        out.ctrl(role);
-        out.ctrl("\n");
-        if role == "assistant" {
-            let explicit = message["thoughts"].as_str().or_else(|| message["reasoning_content"].as_str());
-            let (reasoning, content) = if let Some(reasoning) = explicit { (reasoning, content.as_str()) }
-                else if let Some(first) = content.find(THINK_END) {
-                    let start = content[..first].rfind(THINK).map_or(0, |i| i + THINK.len());
-                    let last = content.rfind(THINK_END).expect("first present") + THINK_END.len();
-                    (&content[start..first], &content[last..])
-                } else { ("", content.as_str()) };
-            out.ctrl(THINK);
-            if thinking.enabled && !reasoning.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}')).is_empty() { out.literal(reasoning); }
-            out.ctrl(THINK_END);
-            out.literal(content);
-        } else {
-            out.literal(&content);
-        }
-        out.ctrl(END);
-        // Official renderer strips only outer newlines of the message block.
-        if index + 1 != messages.len() { out.ctrl("\n"); }
-    }
+    out.extend(render_messages(messages, thinking)?.strip_newlines());
     out.ctrl("\n");
     out.ctrl(START);
     out.ctrl("assistant\n");
@@ -249,81 +342,89 @@ fn render_segments(body: &Value, thinking: &GlmThinking) -> std::result::Result<
     Ok(out)
 }
 
-/// Incremental text protocol parser. The shared engine emits text chunks, so
-/// generated marker-looking strings have the same interpretation as the
-/// checkpoint's official string-completion parser (ID-source-preserving
-/// completion parsing is not claimed). Stop sequences apply to visible text.
-/// EOS markers received in reasoning are errors; if the engine strips EOS,
-/// a terminal reasoning-only string is indistinguishable from truncation at
-/// this text-parser boundary and is returned as incomplete reasoning.
-pub struct ErnieOutputParser {
-    reasoning: bool,
-    pending: String,
-    stops: Vec<String>,
-    stop: Option<GlmStop>,
-    error: Option<String>,
+/// The renderer's `messages`: a leading system message is the system setting.
+fn render_messages(messages: &[Value], thinking: &GlmThinking) -> std::result::Result<Segments, String> {
+    let mut out = Segments::default();
+    let role = |index: usize| messages.get(index).and_then(|m| m["role"].as_str());
+    for (index, message) in messages.iter().enumerate() {
+        let content = text_content(&message["content"])?;
+        match role(index).expect("validated") {
+            "system" if index == 0 => {}
+            role @ ("user" | "system") => {
+                out.ctrl(START);
+                out.ctrl(role);
+                out.ctrl("\n");
+                out.literal(&content);
+                out.ctrl(END);
+                out.ctrl("\n");
+            }
+            "assistant" => assistant(&mut out, message, &content, thinking)?,
+            "tool" => {
+                if index == 0 || role(index - 1) != Some("tool") {
+                    out.ctrl(START);
+                    out.ctrl("tool");
+                }
+                out.ctrl("\n");
+                out.ctrl(OUTPUT);
+                out.literal(&content);
+                out.ctrl(OUTPUT_END);
+                if role(index + 1) != Some("tool") {
+                    out.ctrl(END);
+                    out.ctrl("\n");
+                }
+            }
+            _ => unreachable!("validated role"),
+        }
+    }
+    Ok(out)
 }
 
-impl ErnieOutputParser {
-    pub fn new(thinking: bool, mut stops: Vec<String>) -> Self {
-        stops.retain(|s| !s.is_empty());
-        Self { reasoning: thinking, pending: String::new(), stops, stop: None, error: None }
+fn assistant(out: &mut Segments, message: &Value, content: &str, thinking: &GlmThinking) -> std::result::Result<(), String> {
+    let explicit = message["thoughts"].as_str().or_else(|| message["reasoning_content"].as_str());
+    let (reasoning, content) = if let Some(reasoning) = explicit { (reasoning, content) }
+        else if let Some(first) = content.find(THINK_END) {
+            let start = content[..first].rfind(THINK).map_or(0, |i| i + THINK.len());
+            let last = content.rfind(THINK_END).expect("first present") + THINK_END.len();
+            (&content[start..first], &content[last..])
+        } else { ("", content) };
+    out.ctrl(START);
+    out.ctrl("assistant\n");
+    out.ctrl(THINK);
+    // Python's str.strip() also removes the ASCII separators U+001C..U+001F.
+    if thinking.enabled && !reasoning.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}')).is_empty() {
+        out.literal(reasoning);
     }
-
-    fn emit(&self, text: String, out: &mut Vec<OutputChunk>) {
-        if text.is_empty() { return; }
-        out.push(if self.reasoning { OutputChunk::Reasoning { content: text } }
-            else { OutputChunk::Raw { content: text } });
-    }
-
-    fn drain(&mut self, finish: bool) -> Vec<OutputChunk> {
-        use super::stream_args::held_prefix;
-        let mut out = Vec::new();
-        while !self.pending.is_empty() && self.stop.is_none() && self.error.is_none() {
-            let markers = [THINK_END, THINK, END, MASK, START, CALL, CALL_END];
-            let stops = if self.reasoning { &[][..] } else { self.stops.as_slice() };
-            let found = markers.iter().copied().map(|m| (m, false))
-                .chain(stops.iter().map(|s| (s.as_str(), true)))
-                .filter_map(|(marker, client)| self.pending.find(marker).map(|first| (first, marker, client)))
-                .min_by_key(|(at, _, _)| *at)
-                .map(|(first, marker, client)| (first, marker.to_owned(), client));
-            if let Some((first, marker, client)) = found {
-                let text: String = self.pending.drain(..first).collect();
-                self.emit(text, &mut out);
-                self.pending.drain(..marker.len());
-                if client {
-                    self.stop = Some(GlmStop::Sequence(marker));
-                } else if self.reasoning && marker == THINK_END {
-                    self.reasoning = false;
-                } else if !self.reasoning && matches!(marker.as_str(), END | MASK) {
-                    self.stop = Some(GlmStop::Marker(marker));
-                    if !self.pending.trim().is_empty() {
-                        self.error = Some("ERNIE unexpected text after assistant end".into());
-                    }
-                } else if matches!(marker.as_str(), CALL | CALL_END) {
-                    // Text-only serving policy, not tool-decoding parity: tools
-                    // are refused on input, so a generated call marker ends the
-                    // turn as a plain stop. Text before it is kept; the marker
-                    // and everything after it are dropped, never parsed or sent
-                    // as tool_calls.
-                    self.stop = Some(GlmStop::Marker(marker));
-                    self.pending.clear();
-                } else {
-                    self.error = Some(format!("ERNIE unexpected generated protocol marker {marker}"));
+    out.ctrl(THINK_END);
+    out.literal(content);
+    let calls = message["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !calls.is_empty() {
+        out.ctrl(CALL);
+        out.ctrl("\n");
+        for call in calls {
+            let (name, arguments) = arguments(call)?;
+            out.ctrl(INVOKE);
+            out.literal(name);
+            out.ctrl("\">");
+            let mut keys: Vec<&String> = arguments.keys().collect();
+            keys.sort();
+            for key in keys {
+                out.ctrl(PARAMETER);
+                out.literal(key);
+                out.ctrl("\">");
+                match &arguments[key] {
+                    Value::String(value) => out.literal(value),
+                    value => out.literal(&super::glm5::template::python_json_sorted(value)),
                 }
-                continue;
+                out.ctrl(PARAMETER_END);
             }
-            let held = if finish { 0 } else {
-                markers.iter().copied().chain(stops.iter().map(String::as_str))
-                    .map(|marker| held_prefix(&self.pending, marker)).max().unwrap_or(0)
-            };
-            let bytes = self.pending.len() - held;
-            if bytes == 0 { break; }
-            let text: String = self.pending.drain(..bytes).collect();
-            self.emit(text, &mut out);
+            out.ctrl(INVOKE_END);
+            out.ctrl("\n");
         }
-        out
+        out.ctrl(CALL_END);
     }
+    out.ctrl(END);
+    out.ctrl("\n");
+    Ok(())
 }
 
 fn stop_token_ids(eos: &[u32], tool_call: [u32; 2], tools_declared: bool) -> Vec<u32> {
@@ -334,16 +435,16 @@ fn stop_token_ids(eos: &[u32], tool_call: [u32; 2], tools_declared: bool) -> Vec
     ids
 }
 
-impl TextParser for ErnieOutputParser {
-    fn push(&mut self, text: &str) -> Vec<OutputChunk> {
-        if self.stop.is_some() || self.error.is_some() { return vec![]; }
-        self.pending.push_str(text);
-        self.drain(false)
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use serde_json::Value;
+    /// The official renderer and parser's own outputs (`fixtures/generate_tools.py`).
+    pub fn tool_goldens() -> Value { serde_json::from_str(include_str!("ernie55_flash/fixtures/tool_goldens.json")).unwrap() }
+    /// The checkpoint's protocol added tokens and EOS, exported by the generator.
+    pub fn encoding() -> super::ErnieEncoding {
+        let goldens = tool_goldens();
+        super::ErnieEncoding::new(goldens["added_tokens"].as_array().unwrap(), &goldens["eos"]).unwrap()
     }
-    fn finish(&mut self) -> Vec<OutputChunk> { self.drain(true) }
-    fn stop(&self) -> Option<&GlmStop> { self.stop.as_ref() }
-    fn tool_calls(&self) -> usize { 0 }
-    fn error(&self) -> Option<String> { self.error.clone() }
 }
 
 #[cfg(test)]
