@@ -29,7 +29,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
     let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
     let drafter = opts.native_mtp_layers > 0;
-    let limits = fit::serving_prefill_limits(drafter);
+    let limits = fit::serving_prefill_limits(drafter, ranks);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
