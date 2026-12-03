@@ -131,17 +131,15 @@ pub fn spark_component(bytes: u64) -> u64 {
     MemoryPolicy::current().component(DeviceKind::Spark, bytes)
 }
 
-/// The startup breakdown of one device from its layout items: cap, weights,
-/// workspaces, the named reserve components (runtime, graph and reserved
-/// items, plus the policy's named reserve) and KV.
-pub fn breakdown(device: impl Into<String>, kind: DeviceKind, cap_bytes: u64, named_reserve: u64,
-    items: &[cuteafd_core::memory_layout::Item]) -> cuteafd_core::memory_policy::DeviceBreakdown {
+/// Categorize already-admitted items once. A shared-planner budget carries
+/// named policy reserve outside its items; an allocating family layout carries
+/// those rows inline. Do not resolve the memory policy again in the latter case.
+fn categorize(device: String, cap_bytes: u64, items: &[cuteafd_core::memory_layout::Item],
+    include_policy_reserve: bool) -> cuteafd_core::memory_policy::DeviceBreakdown {
     use cuteafd_core::memory_layout::Category;
     use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
-    let policy = MemoryPolicy::current();
-    let overridden = policy.reserve_override(kind).is_some();
-    let mut breakdown = DeviceBreakdown { device: device.into(), cap_bytes, weights_bytes: 0, workspace_bytes: 0,
-        reserve: Vec::new(), reserve_overridden: overridden, kv_bytes: 0, other_bytes: 0 };
+    let mut breakdown = DeviceBreakdown { device, cap_bytes, weights_bytes: 0, workspace_bytes: 0,
+        reserve: Vec::new(), reserve_overridden: false, kv_bytes: 0, other_bytes: 0 };
     let mut components = std::collections::BTreeMap::<String, u64>::new();
     for item in items {
         let sum = match item.category {
@@ -152,7 +150,7 @@ pub fn breakdown(device: impl Into<String>, kind: DeviceKind, cap_bytes: u64, na
             Category::Runtime | Category::Reserved => {
                 // Named by the item group's leading label (sources carry long evidence).
                 let name = item.group.split([':', ';', '(']).next().unwrap_or(&item.group).trim();
-                if !matches!(name, "family reserve" | "release padding" | "GPU_RESERVE" | "SPARK_RESERVE") {
+                if include_policy_reserve || !matches!(name, "family reserve" | "release padding" | "GPU_RESERVE" | "SPARK_RESERVE") {
                     let entry = components.entry(name.to_owned()).or_default();
                     *entry = entry.saturating_add(item.bytes);
                 }
@@ -161,12 +159,44 @@ pub fn breakdown(device: impl Into<String>, kind: DeviceKind, cap_bytes: u64, na
         };
         *sum = sum.saturating_add(item.bytes);
     }
+    breakdown.reserve = components.into_iter().map(|(name, bytes)| ReserveComponent { name, bytes }).collect();
+    breakdown
+}
+
+/// Breakdown of an allocating layout whose items already include every
+/// reservation. In particular, the fit's lazy graph growth owner is the shared
+/// reconciliation graph reserve, not a second charge or a ready allocation.
+pub fn breakdown_allocating_layout(device: &cuteafd_core::memory_layout::DeviceLayout, reserve_overridden: bool)
+    -> cuteafd_core::memory_policy::DeviceBreakdown {
+    use cuteafd_core::memory_layout::{Category, ItemLifetime};
+    let mut items = device.items.clone();
+    for item in &mut items {
+        if item.category == Category::Runtime && item.lifetime == ItemLifetime::PostReadyReserve
+            && item.group == super::inventory::GRAPH_GROWTH {
+            item.group = "graph reserve".into();
+        }
+    }
+    let mut breakdown = categorize(device.name(), device.capacity_bytes, &items, true);
+    // A zero-byte override has no item; its policy flag is still meaningful.
+    breakdown.reserve_overridden = reserve_overridden;
+    breakdown
+}
+
+/// The startup breakdown of one device from its layout items: cap, weights,
+/// workspaces, the named reserve components (runtime, graph and reserved
+/// items, plus the policy's named reserve) and KV.
+pub fn breakdown(device: impl Into<String>, kind: DeviceKind, cap_bytes: u64, named_reserve: u64,
+    items: &[cuteafd_core::memory_layout::Item]) -> cuteafd_core::memory_policy::DeviceBreakdown {
+    use cuteafd_core::memory_policy::ReserveComponent;
+    let policy = MemoryPolicy::current();
+    let overridden = policy.reserve_override(kind).is_some();
+    let mut breakdown = categorize(device.into(), cap_bytes, items, false);
+    breakdown.reserve_overridden = overridden;
     let named = match (overridden, kind) {
         (true, DeviceKind::Gpu) => "GPU_RESERVE",
         (true, DeviceKind::Spark) => "SPARK_RESERVE",
         (false, _) => "family reserve",
     };
-    breakdown.reserve = components.into_iter().map(|(name, bytes)| ReserveComponent { name, bytes }).collect();
     // Sparks carry no family reserve; only an explicit SPARK_RESERVE is named there.
     if kind == DeviceKind::Gpu || overridden {
         let padding = if kind == DeviceKind::Gpu { policy.release_padding() } else { 0 };
@@ -304,6 +334,18 @@ pub fn log_placement(placement: &super::Placement, request: &super::PlacementReq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocating_breakdown_keeps_zero_override_without_reconstructing_policy_padding() {
+        use cuteafd_core::memory_layout::{Basis, Category, DeviceKind as Layout, DeviceLayout, Item};
+        let device = DeviceLayout { kind: Layout::Rtx, index: 0, capacity_bytes: 1000,
+            worker_budget_bytes: 0, kv_tokens: 256,
+            items: vec![Item::new(Category::Kv, "pool", "", 900, Basis::Exact)] };
+        let row = breakdown_allocating_layout(&device, true);
+        assert_eq!(row.kv_bytes, 900);
+        assert!(row.reserve.is_empty() && row.reserve_overridden);
+        assert_eq!(row.other_bytes, 0);
+    }
 
     #[test]
     fn family_constants_default_to_zero_and_policy_overrides() {

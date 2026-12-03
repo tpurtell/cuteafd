@@ -20,6 +20,75 @@ fn measured_request(request: &fit::FitRequest, inventory: &RuntimeInventory) -> 
     request.clone().record_preweight(samples)
 }
 
+/// Hash only the two selected artifacts, not paths, arbitrary launch
+/// arguments, or environment. Provenance is diagnostic: a failed hash is
+/// explicitly unknown and must not change an otherwise admitted launch.
+fn artifact_hash(path: &Path, kind: &'static str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let read = || -> Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        Ok(format!("{:x}", digest.finalize()))
+    };
+    match read() {
+        Ok(hash) => Some(hash),
+        Err(error) => {
+            tracing::warn!(artifact = kind, %error, "ERNIE memory reconciliation artifact hash unavailable");
+            None
+        }
+    }
+}
+
+/// Publish the one allocating fit, after measured preweight/refit, before
+/// constructing resident arenas or admitting remote workers. Ready and First
+/// are sampled by the existing shared hooks, never by a family-local sampler.
+fn publish_allocating_fit(fit: &fit::Fit, request: &fit::FitRequest, measured: &RuntimeInventory,
+    view: cuteafd_loader::plan::checkpoint::CoreView, native_library: &Path, manifest: &Path) {
+    use serde_json::json;
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    let spark_world = fit.spark.as_ref().map_or(0, |spark| spark.working.spark_ranks);
+    let onboard_layers: Vec<_> = (0..fit.target_ranks.len()).map(|rank| fit.resident_experts.get(rank)
+        .map(|owner| owner.layers.as_slice()).unwrap_or(&[])).collect();
+    let prefill = json!({"rows": request.stage_rows, "waves": request.prefill_waves,
+        "basis": "admitted ordinary unit capacity"});
+    let target_shapes: Vec<_> = fit.target_ranks.iter().enumerate().map(|(rank, target)| json!({
+        "rank": rank, "pages": target.cache.pages, "state_slots": target.cache.slots,
+        "mark_slots": target.cache.marks, "ordinary_slots": target.workspace.ordinary_slots,
+        "owned_mla_layers": target.cache.kv.owned_mla_layers,
+        "hca_layers": target.cache.kv.hca_layers, "dspark_stages": target.cache.kv.dspark_stages,
+    })).collect();
+    let provenance = json!({
+        "schema_version": 1, "family": "ernie55_flash",
+        "source_commit": env!("CUTEAFD_BUILD_COMMIT"), "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+        "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        "native_sha256": artifact_hash(native_library, "native"),
+        "programs_sha256": artifact_hash(manifest, "PROGRAMS manifest"),
+        "layout": format!("{}; {} RTX + {spark_world} Sparks; {} dSpark ranks",
+            view.name(), fit.target_ranks.len(), fit.draft_ranks.len()),
+        "devices": measured.gpus, "device_sample_phase": "after native preload before weight allocation",
+        "spark_world": spark_world, "onboard_layers": onboard_layers,
+        "spark_layers": fit.spark.as_ref().map(|spark| &spark.working.spark_layers),
+        "spark_executions": fit.spark.as_ref().map(|spark| &spark.executions),
+        "draft_world": fit.draft_ranks.len(), "draft_whole_outer": fit.draft_ranks.first().map(|draft| draft.whole_outer),
+        "prefill": prefill, "decode_rows": request.decode_rows, "target_shapes": target_shapes,
+        "pool_tokens": fit.pool_tokens, "context_tokens": fit.served_context,
+        "host_cache_bytes": fit.host_cache_bytes, "mla_kv_cache": request.formats.mla.label(),
+        "draft_kv_cache": request.formats.draft.label(),
+        "graph_basis": "admitted per-rank lazy executable budgets",
+        "graph_reserve": fit.graph_reserve, "selected_programs": fit.programs,
+    });
+    let mut inputs = crate::shared::memory_report::allocating_layout_inputs(&fit.devices,
+        provenance, &MemoryPolicy::current());
+    inputs["family"] = json!("ernie55_flash");
+    inputs["context_tokens"] = json!(fit.served_context);
+    inputs["pool_tokens"] = json!(fit.pool_tokens);
+    inputs["kv_geometry"] = json!({"pages": fit.target_ranks.first().map(|rank| rank.cache.pages),
+        "tokens_per_page": fit.host_geometry.unit_rows, "capacity_tokens": fit.pool_tokens,
+        "status": "admitted allocating fit geometry; live occupancy not captured"});
+    cuteafd_ffi::memory_ledger::fault::set_inputs(inputs);
+}
+
 /// # Safety
 /// The native library, program manifest and linked packages are trusted
 /// artifacts. The session must finish its borrowed GPU consumers before it
@@ -71,6 +140,9 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest))
         .map_err(anyhow::Error::msg)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
+    if request.device_sampling.is_some() {
+        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), native_library, program_manifest);
+    }
     let [left, right] = solved.target_ranks.as_slice() else {
         anyhow::bail!("ERNIE resident fit must describe both target ranks");
     };
@@ -382,6 +454,7 @@ pub(crate) unsafe fn serve_target(
         scheduler::schedule(engine, &input.checkpoint().snapshot, receive, stats, max_sequences,
             draft, draft_length, eos, decode_share, &prefix,
             loop_abort, select, &mut media, None, || {
+                engine.settle_ready()?;
                 engine.require_live()?;
                 prefix.reserve.config(engine.geometry().max_context)?;
                 RuntimeInventory::measure(engine.library(), &physical, InventoryPhase::PostLoad, |_| Ok(()))?
@@ -440,6 +513,9 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let request = measured_request(request, &measured)?;
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest)).map_err(anyhow::Error::msg)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
+    if request.device_sampling.is_some() {
+        publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), native_library, program_manifest);
+    }
     let [target] = solved.target_ranks.as_slice() else { anyhow::bail!("ERNIE Spark target rank count") };
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
     let link = experts::open(&library, gpu, peers, input, &solved)?;
@@ -466,6 +542,41 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     drop(executor);
     drop(target_modules);
     result
+}
+
+#[test]
+fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
+    let source = include_str!("startup.rs");
+    for (name, next) in [("pub(crate) unsafe fn with_resident_pair<", "/// Compare the shared scheduler"),
+        ("pub(crate) unsafe fn with_spark_target<", "#[test]")] {
+        let body = source.split_once(name).unwrap().1.split_once(next).unwrap().0;
+        let publish = body.find("publish_allocating_fit(&solved").unwrap();
+        assert!(body.find("RuntimeInventory::measure(").unwrap() < publish);
+        assert!(body.find("fit::solve(").unwrap() < publish);
+        assert!(publish < body.find("experts::open(").unwrap());
+        assert!(publish < body.find("RankWeights::load(").unwrap());
+        if let Some(local) = body.find("PreparedPairExperts::new(") {
+            assert!(publish < local);
+        }
+    }
+    let serve = source.split_once("pub(crate) unsafe fn serve_target(").unwrap().1
+        .split_once("pub(crate) unsafe fn with_spark_target<").unwrap().0;
+    assert!(serve.find("engine.settle_ready()?").unwrap() < serve.find("initialized(engine.admitted_fit())").unwrap());
+    let http = include_str!("../serve.rs");
+    assert_eq!(http.matches("memory_report::log("ready")").count(), 1);
+    assert!(!http.contains("reconcile::capture("));
+    assert!(!serve.contains("reconcile::capture("));
+}
+
+#[test]
+fn ernie_artifact_hash_is_content_identity_or_unknown() -> Result<()> {
+    let artifact = tempfile::NamedTempFile::new()?;
+    std::fs::write(artifact.path(), b"abc")?;
+    assert_eq!(artifact_hash(artifact.path(), "test").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    let missing = artifact.path().with_extension("missing");
+    assert!(artifact_hash(&missing, "test").is_none());
+    Ok(())
 }
 
 #[test]

@@ -217,6 +217,73 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ernie_allocating_layout_uses_physical_ranks_and_distinguishes_unknown_spark_samples() {
+        use cuteafd_core::{memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, ItemLifetime},
+            memory_policy::{DeviceBreakdown, MemoryPolicy}};
+        // Fixed accounting inputs, not a checkpoint or hardware reference.
+        let gpu = |index| DeviceLayout { kind: DeviceKind::Rtx, index,
+            capacity_bytes: 1000, worker_budget_bytes: 0, kv_tokens: 256, items: vec![
+                Item::new(Category::Weights, "target", "", 500, Basis::Exact),
+                Item::new(Category::Kv, "pool", "", 100, Basis::Exact),
+                Item::new(Category::Runtime, "retained host mapping page tables", "", 20, Basis::Calibrated),
+                Item::new(Category::Runtime, "allocation granularity", "", 30, Basis::Calibrated),
+                Item::new(Category::Runtime, "graph growth", "", 200, Basis::Calibrated)
+                    .with_lifetime(ItemLifetime::PostReadyReserve),
+                Item::new(Category::Reserved, "release padding", "", 50, Basis::Formula)
+                    .with_lifetime(ItemLifetime::PostReadyReserve),
+            ] };
+        let spark = DeviceLayout { kind: DeviceKind::Spark, index: 0,
+            capacity_bytes: 1000, worker_budget_bytes: 1000, kv_tokens: 0,
+            items: vec![Item::new(Category::Experts, "resident", "", 500, Basis::Exact)] };
+        let devices = [gpu(0), gpu(1), spark];
+        let policy = MemoryPolicy::default();
+        let provenance = json!({"schema_version": 1, "family": "ernie55_flash",
+            "devices": [{"device": 3, "total_bytes": 1100}, {"device": 1, "total_bytes": 1100}],
+            "spark_world": 1});
+        let inputs = super::super::allocating_layout_inputs(&devices, provenance, &policy);
+        for device in &devices {
+            let owners: DeviceBreakdown = serde_json::from_value(inputs[format!("device.{}", device.name())].clone()).unwrap();
+            assert_eq!(owners.weights_bytes + owners.workspace_bytes + owners.kv_bytes + owners.other_bytes
+                + owners.reserve_bytes(), device.used_bytes());
+        }
+        let aggregate: DeviceBreakdown = serde_json::from_value(inputs["device.rtx0"].clone()).unwrap();
+        assert_eq!(aggregate.reserve.iter().filter(|r| r.name == "graph reserve").count(), 1);
+        assert!(!aggregate.reserve.iter().any(|r| r.name == "graph growth"));
+        assert!(aggregate.reserve.iter().any(|r| r.name == "retained host mapping page tables" && r.bytes == 20));
+        assert!(aggregate.reserve.iter().any(|r| r.name == "allocation granularity" && r.bytes == 30));
+        let domains = inputs["memory_dashboard_plan"]["domains"].as_array().unwrap();
+        assert_eq!(domains.len(), 3);
+        assert_eq!(domains[0]["budget"]["headroom"], 0);
+        assert_eq!(domains[0]["items"].as_array().unwrap().len(), devices[0].items.len());
+        for stage in ["ready", "first_request"] {
+            let sampled = std::cell::RefCell::new(Vec::new());
+            let result = capture_with(stage, &inputs, &BTreeMap::new(), &|physical| {
+                sampled.borrow_mut().push(physical);
+                Ok((physical == 3).then_some((350, 1100, 50)))
+            }, &|physical, sample| {
+                assert_eq!(sample.is_some(), physical == 3);
+                (physical == 3).then_some((50, 80))
+            }).unwrap();
+            assert_eq!(sampled.into_inner(), [3, 1]);
+            assert_eq!(result["stage"], stage);
+            let rows = result["devices"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            let rank0 = rows.iter().find(|row| row["device"] == "rtx0").unwrap();
+            assert_eq!(rank0["measured_bytes"], 700);
+            assert_eq!(rank0["padding_bytes"], 50);
+            assert_eq!(rank0["charged_bytes"], 850);
+            assert_eq!(rank0["graph_reserve_bytes"], 200);
+            assert_eq!(rank0["graph_arena_bytes"], 50);
+            assert_eq!(rank0["delta_vs_measured"], 0);
+            let rank1 = rows.iter().find(|row| row["device"] == "rtx1").unwrap();
+            assert!(rank1["measured_bytes"].is_null() && rank1["graph_arena_bytes"].is_null());
+            let spark = rows.iter().find(|row| row["device"] == "spark0").unwrap();
+            assert!(spark["measured_bytes"].is_null() && spark["charged_bytes"].is_null());
+            assert!(spark["unavailable_reason"].is_string());
+        }
+    }
+
     /// No registered device identity means there is no physical sample to take.
     #[test]
     fn a_family_that_publishes_no_provenance_has_no_sample() {
