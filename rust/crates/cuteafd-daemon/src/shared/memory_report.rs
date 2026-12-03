@@ -28,6 +28,37 @@ pub(crate) fn register_inputs(matches: &clap::ArgMatches, policy: &cuteafd_core:
     memory_ledger::fault::set_inputs(Value::Object(inputs));
 }
 
+/// A family whose allocating layout already contains every charged owner can
+/// publish it without a shared-solver replan. Keep the exact inline reserve
+/// rows; dashboard headroom is zero because it is already in the item list.
+pub(crate) fn allocating_layout_inputs(devices: &[cuteafd_core::memory_layout::DeviceLayout],
+    provenance: Value, policy: &cuteafd_core::memory_policy::MemoryPolicy) -> Value {
+    use cuteafd_core::{memory_layout::DeviceKind as Layout, memory_policy::DeviceKind};
+    let mut inputs = Map::new();
+    let domains: Vec<_> = devices.iter().map(|device| {
+        let kind = match device.kind { Layout::Rtx => DeviceKind::Gpu, Layout::Spark => DeviceKind::Spark };
+        let id = device.name();
+        let breakdown = cuteafd_loader::placement::reserve::breakdown_allocating_layout(
+            device, policy.reserve_override(kind).is_some());
+        // These are allocation ceilings, not raw physical occupancy. The RTX
+        // physical sample comes separately from preweight provenance; Spark
+        // raw totals and post-request samples may not be available.
+        let physical = match device.kind {
+            Layout::Rtx => provenance["devices"].get(device.index as usize)
+                .and_then(|sample| sample["total_bytes"].as_u64()),
+            Layout::Spark => Some(device.capacity_bytes),
+        };
+        inputs.insert(format!("device.{id}"), json!(breakdown));
+        json!({"id": id, "budget": {"physical_bytes": physical,
+            "logical_bytes": device.capacity_bytes, "headroom": 0,
+            "basis": "allocating fit ceiling, not measured occupancy"},
+            "items": device.items, "phase": "Growth"})
+    }).collect();
+    inputs.insert("memory_dashboard_plan".into(), json!({"domains": domains}));
+    inputs.insert("memory_reconciliation_provenance".into(), provenance);
+    Value::Object(inputs)
+}
+
 /// Reuse the launcher's existing instance/run mounts; never write into source cwd.
 pub(crate) fn dump_location(matches: &clap::ArgMatches) -> Option<(String, std::path::PathBuf)> {
     dump_location_with(matches, std::env::var_os("CUTEAFD_PROFILE_DIR").map(std::path::PathBuf::from))

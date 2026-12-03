@@ -87,6 +87,16 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
         Self::from_target(Target::Spark(spark),fit,preweight)
     }
+    /// Initialization alone owns this drain, including the graph-disabled
+    /// path. The scheduler has not admitted any API request at this point.
+    pub(crate) fn settle_ready(&self) -> Result<()> {
+        let target = self.target.borrow();
+        for rank in target.ranks() {
+            rank.stream.drain()?;
+            rank.cache.drain()?;
+        }
+        Ok(())
+    }
     pub(crate) fn admitted_fit(&self) -> &Fit { self.fit }
     fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
         let library = target.ranks()[0].stream.device.library;
