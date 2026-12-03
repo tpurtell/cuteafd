@@ -8360,7 +8360,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
-    assert "--gateway off" in serve and "--listen 127.0.0.1:8000" in serve
+    assert "--gateway" not in serve and "--listen 127.0.0.1:8000" in serve
     # The serve command takes the planner's admitted unit and waves.
     assert f"--prefill-rows {rows}" in serve and f"--prefill-waves {waves}" in serve
     assert ("--prefill-waves 1" in plan) == ("PREFILL_WAVES=1" in extra)
@@ -8399,7 +8399,6 @@ def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, la
 @pytest.mark.parametrize("extra,message", [
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
-    ("GATEWAY=on\n", "requires GATEWAY=off"),
     ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
     ("PREFILL_WAVES=5\nDECODE_GRAPHS=off\n", "PREFILL_WAVES must be 1 to 4"),
 ])

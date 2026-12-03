@@ -407,12 +407,15 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     let effort = turn.reasoning.effort.as_deref().map(|e| match (e, &profile.encoding) {
         // The V4.1 adapter knows low/high/xhigh/max; medium is its high.
         ("medium", ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41) => "high",
-        // The Mistral template knows low/medium/high only.
-        ("xhigh" | "max", ModelEncoding::Mistral(_)) => "high",
-        ("minimal", ModelEncoding::Mistral(_)) => "low",
+        // The Mistral template and ERNIE renderer know low/medium/high only.
+        ("xhigh" | "max", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "high",
+        ("minimal", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "low",
         (e, _) => e,
     });
-    match turn.reasoning.enabled {
+    // ERNIE's effort vocabulary has no "none": it is the explicit thinking switch.
+    let enabled = turn.reasoning.enabled.or_else(|| (matches!(profile.encoding, ModelEncoding::Ernie55Flash(_))
+        && effort == Some("none")).then_some(false));
+    match enabled {
         Some(enabled) => {
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
             if enabled { if let Some(e) = effort.filter(|e| !matches!(*e, "none")) { body["reasoning_effort"] = json!(e); } }
