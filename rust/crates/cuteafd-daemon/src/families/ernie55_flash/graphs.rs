@@ -71,8 +71,9 @@ impl<'a> TargetGraphs<'a> {
     }
 
     pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved, first_touch: FirstTouchGate) -> Result<()> {
-        ensure!(self.limits.slots == 1 && !self.bank.borrow().cache_attached(),
-            "ERNIE private graph bank requires one fresh serialized unit");
+        // Decode and verify capture on slot 0 only; further slots are eager prefill units.
+        ensure!(self.limits.slots >= 1 && !self.bank.borrow().cache_attached(),
+            "ERNIE private graph bank requires a fresh serialized decode unit");
         *self.first_touch.borrow_mut() = first_touch;
         let d = self.stream.device;
         self.bank.borrow_mut().attach_device(d.library, d.id, policy.bytes, Site {
@@ -108,6 +109,7 @@ impl<'a> TargetGraphs<'a> {
         // change the decode bank or its first-touch state.
         if !capture_cycle(self.cycle.get()) || !self.bank.borrow().cache_attached() { return work(); }
         self.limits.validate(key)?;
+        ensure!(key.slot == 0, "ERNIE decode graph section outside the serialized decode slot");
         let stream = &self.stream;
         if self.eager.borrow().contains(&key) { return work(); }
         if self.touched.borrow_mut().insert(key) {

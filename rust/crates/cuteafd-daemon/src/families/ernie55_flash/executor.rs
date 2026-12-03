@@ -154,8 +154,10 @@ pub(crate) fn prefill_routes(
         .collect())
 }
 
-/// A single serialized lane. All workspaces are stable for its lifetime, and
+/// One lane on one stream. All workspaces are stable for its lifetime, and
 /// the cache registers this stream as a reader before allocating live state.
+/// Each admitted ordinary slot holds one unit in flight: everything a unit
+/// keeps across hooks lives in its slot, and the section scratch is hook-local.
 /// The caller may retain the cache Rc for the shared exact prefix owner.
 pub(crate) struct RankExecutor<'w, 'a> {
     forward: Forward<'w, 'a>,
@@ -377,21 +379,28 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         })
     }
 
+    /// The one serialized unit of a decode, verify or score pass, on slot 0.
     pub fn begin<'r, 'i>(&'r mut self, input: &'i UnitInput) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
-        self.begin_input(UnitData::Borrowed(input))
+        self.begin_input(0, UnitData::Borrowed(input))
     }
 
+    /// A unit on its own ordinary slot. The submission owner holds the lane
+    /// exclusively and never begins a slot that is still in flight.
     fn begin_input<'r, 'i>(
-        &'r mut self,
+        &'r self,
+        slot: usize,
         input: UnitData<'i>,
     ) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
         self.check_input(input.get())?;
+        self.slot(slot)?;
         let unit = ActiveUnit {
             owner: self,
+            slot,
             input,
             at: 0,
             flipped: false,
             head_count: 0, head_first: 0,
+            released: false,
         };
         unit.embed()?;
         Ok(unit)
@@ -496,20 +505,20 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     ) -> Result<()> {
         self.check_local_experts(experts)?;
         let limits = self.batch_limits();
+        let waves = self.ordinary.len();
         let mut submission =
-            PrefillSubmission::new(placements, sources, logit_rows, units, 1, limits, pool)?;
+            PrefillSubmission::new(placements, sources, logit_rows, units, waves, limits, pool)?;
         {
             let first_dense = self.cfg.first_dense;
             let mut hooks = LocalPrefill {
-                executor: Some(self),
-                active: None,
-                current: None,
+                executor: &*self,
+                slots: (0..waves).map(|_| None).collect(),
                 experts,
                 submission: &mut submission,
                 consume,
                 first_dense,
             };
-            run_prefill_units(&mut hooks, units, 1)?;
+            run_prefill_units(&mut hooks, units, waves)?;
         }
         submission.publish(placements, || self.stream.drain())
     }
@@ -556,18 +565,21 @@ impl Drop for RankExecutor<'_, '_> {
     }
 }
 
-/// Live unit borrows the exclusive lane. A dropped or failed unit drains
-/// queued local work before releasing scratch; dropping is not a commit of
-/// prefix state. The caller must discard/restore an incomplete request.
-/// Any separate expert owner must finish its uses before this unit is dropped;
-/// the local stream drain does not complete work submitted by that owner.
+/// Live unit owns one ordinary slot of the lane. A dropped or failed unit
+/// drains queued local work before releasing its slot; dropping is not a
+/// commit of prefix state. The caller must discard/restore an incomplete
+/// request. Any separate expert owner must finish its uses before this unit
+/// is dropped; the local stream drain does not complete work submitted by
+/// that owner (a Spark submission quiesces its exchange first).
 pub(crate) struct ActiveUnit<'r, 'w, 'a, 'i> {
-    owner: &'r mut RankExecutor<'w, 'a>,
+    owner: &'r RankExecutor<'w, 'a>,
+    slot: usize,
     input: UnitData<'i>,
     at: usize,
     flipped: bool,
     head_count: usize,
     head_first: usize,
+    released: bool,
 }
 
 /// Decode borrows the append metadata while retaining its independent
@@ -589,19 +601,16 @@ impl UnitData<'_> {
 
 impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
     fn embed(&self) -> Result<()> {
-        self.owner.embed_tokens(0, &self.input.get().tokens, self.owner.slot(0)?.buffer("residual")?)
+        self.owner.embed_tokens(self.slot, &self.input.get().tokens, self.owner.slot(self.slot)?.buffer("residual")?)
     }
 
-    // Only the committing prefill hook calls this, after the preceding unit
-    // has drained and its callback relinquished the output views.
-    fn restart(&mut self, input: UnitInput) -> Result<()> {
-        ensure!(self.next().is_none(), "ERNIE previous unit is incomplete");
-        self.owner.check_input(&input)?;
-        self.input = UnitData::Owned(input);
-        self.at = 0;
-        self.flipped = false;
-        self.head_count = 0;
-        self.embed()
+    fn input(&self) -> &UnitInput {
+        self.input.get()
+    }
+
+    /// Hook-local F32 scratch of the Spark rank-plane sum.
+    fn sum_scratch(&self) -> Result<Buffer> {
+        self.owner.section.ordinary_compute("latent_partial").unwrap_or_else(|| self.b("latent_partial"))
     }
 
     pub fn next(&self) -> Option<Stage> {
@@ -616,7 +625,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         Ok(())
     }
     fn b(&self, name: &str) -> Result<Buffer> {
-        self.owner.slot(0)?.buffer(name)
+        self.owner.slot(self.slot)?.buffer(name)
     }
     fn residual(&self) -> Result<Buffer> {
         self.b(if self.flipped {
@@ -633,7 +642,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         })
     }
     fn rank(&self) -> Result<OrdinaryRank<'_, 'w, 'a>> {
-        self.owner.rank_view(0, self.flipped)
+        self.owner.rank_view(self.slot, self.flipped)
     }
     pub fn stream(&self) -> &Stream<'_> {
         &self.owner.stream
@@ -732,7 +741,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
             first.checked_add(selected.len()).is_some_and(|end| end <= self.owner.head_rows) && selected.iter().all(|&r| r < self.rows()),
             "ERNIE head selection"
         );
-        let o = &self.owner;
+        let o = self.owner;
         if !selected.is_empty() {
             let b = |name| o.head_unit.buffer(name);
             o.prepare_head(self.residual()?, &selected)?;
@@ -768,6 +777,16 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         transformed_view(view(logits, self.head_first * vocab * 4, self.head_count * vocab * 4)?, self.head_count, vocab, &self.owner.stream).map(Some)
     }
 
+    /// Release a committed prefill unit's slot without a host drain. Its
+    /// successor in the slot and the submission's final drain are ordered
+    /// behind its queued work on the same stream; a failed submission still
+    /// drains through its remaining units and its terminal teardown.
+    fn release(mut self) -> Result<()> {
+        ensure!(self.next().is_none(), "ERNIE unit released with incomplete stages");
+        self.released = true;
+        Ok(())
+    }
+
     /// Packed prefill callbacks consume these contiguous member rows before
     /// the next `begin` reuses the persistent head workspace.
     pub fn complete_members(&self) -> Result<Vec<(usize, DeviceLogits)>> {
@@ -777,9 +796,11 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
 
 impl Drop for ActiveUnit<'_, '_, '_, '_> {
     fn drop(&mut self) {
-        self.owner
-            .stream
-            .drain_or_abort("ERNIE ordinary active unit teardown");
+        if !self.released {
+            self.owner
+                .stream
+                .drain_or_abort("ERNIE ordinary active unit teardown");
+        }
     }
 }
 
@@ -1056,7 +1077,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         &mut self,
         input: &UnitInput,
     ) -> Result<Option<DeviceLogits>> {
-        for rank in &self.ranks { rank.draft_begin(input.tokens.len(), false)?; }
+        for rank in &self.ranks { rank.draft_begin(0, input.tokens.len(), false)?; }
         self.begin_resident(0, input)?;
         for layer in 0..self.ranks[0].cfg.layers {
             // SAFETY: the caller initialized the visible cache and retained
@@ -1069,7 +1090,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 }
             }
         }
-        self.commit_full_draft(&input.batch)?;
+        self.commit_full_draft(0, &input.batch, true)?;
         self.finish_resident(0, input)
     }
 
@@ -1168,6 +1189,17 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         self.finish_resident_at(slot, input, 0)
     }
     fn finish_resident_at(&self, slot: usize, input: &UnitInput, first: usize) -> Result<Option<DeviceLogits>> {
+        self.finish_unit(slot, input, first, true)
+    }
+    /// A committed prefill unit. One without head rows hands nothing to the
+    /// host, so it does not drain: its successor is ordered behind it on both
+    /// rank streams (and their section fences), and the submission drains
+    /// once before any frontier is published. A unit with head rows drains
+    /// both ranks and settles its draft commits before its logits are read.
+    fn finish_prefill_unit(&self, slot: usize, input: &UnitInput) -> Result<Option<DeviceLogits>> {
+        self.finish_unit(slot, input, 0, false)
+    }
+    fn finish_unit(&self, slot: usize, input: &UnitInput, first: usize, settled: bool) -> Result<Option<DeviceLogits>> {
         let cfg = self.ranks[0].cfg;
         let [a, b] = &self.ranks;
         let selected = input
@@ -1201,8 +1233,11 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             }
             Some(transformed_view(buffers.transformed, selected.len(), cfg.vocab, &a.stream)?)
         };
-        for r in &self.ranks {
-            r.stream.drain()?;
+        if settled || logits.is_some() {
+            for r in &self.ranks {
+                r.stream.drain()?;
+                r.settle_draft()?;
+            }
         }
         self.require_live()?;
         Ok(logits)
@@ -1301,29 +1336,24 @@ fn member_logits(
         .collect()
 }
 
-/// A single retained unit is sufficient for completely resident TP1. A
-/// successful commit releases the logical slot; the exclusive device lease
-/// stays held until the whole submission has drained. No expert ticket can
-/// be produced in this all-local route inventory.
+/// Completely resident TP1 on the shared scheduler. Each admitted ordinary
+/// slot holds one unit; a successful commit releases it. The exclusive
+/// device lease stays held until the whole submission has drained. No expert
+/// ticket can be produced in this all-local route inventory.
 struct LocalPrefill<'e, 'w, 'a, 'p, 'x> {
-    executor: Option<&'e mut RankExecutor<'w, 'a>>,
-    active: Option<ActiveUnit<'e, 'w, 'a, 'static>>,
-    current: Option<usize>,
+    executor: &'e RankExecutor<'w, 'a>,
+    slots: Vec<Option<(usize, ActiveUnit<'e, 'w, 'a, 'static>)>>,
     experts: &'e mut crate::shared::experts::rtx::exl3::Exl3Tp2<'x>,
     submission: &'e mut PrefillSubmission<'p>,
     consume: &'e mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
     first_dense: usize,
 }
 
-impl<'e, 'w, 'a> LocalPrefill<'e, 'w, 'a, '_, '_> {
-    fn unit(&mut self, unit: &Unit) -> Result<&mut ActiveUnit<'e, 'w, 'a, 'static>> {
-        ensure!(
-            unit.slot == 0 && self.current == Some(unit.index),
-            "ERNIE local prefill slot ownership"
-        );
-        self.active
-            .as_mut()
-            .context("ERNIE local prefill has no active unit")
+/// The unit that owns `unit.slot`, by identity: a slot never serves another unit.
+fn slot_unit<'s, T>(slots: &'s mut [Option<(usize, T)>], unit: &Unit) -> Result<&'s mut T> {
+    match slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")? {
+        Some((index, active)) if *index == unit.index => Ok(active),
+        _ => anyhow::bail!("ERNIE prefill slot ownership"),
     }
 }
 
@@ -1335,43 +1365,25 @@ impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
     }
 
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        ensure!(
-            unit.slot == 0 && self.current.is_none(),
-            "ERNIE local prefill slot is busy"
-        );
+        let slot = self.slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")?;
+        ensure!(slot.is_none(), "ERNIE local prefill slot is busy");
         let input = self.submission.unit_input(unit)?;
-        if let Some(active) = self.active.as_mut() {
-            active.restart(input)?;
-        } else {
-            self.active = Some(
-                self.executor
-                    .take()
-                    .context("ERNIE local prefill owner")?
-                    .begin_input(UnitData::Owned(input))?,
-            );
-        }
-        self.current = Some(unit.index);
+        *slot = Some((unit.index, self.executor.begin_input(unit.slot, UnitData::Owned(input))?));
         Ok(())
     }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         // SAFETY: the enclosing submission requires admitted initialized
         // cache state, and the shared schedule orders causal predecessors.
-        unsafe { self.unit(unit)?.attention(layer) }
+        unsafe { slot_unit(&mut self.slots, unit)?.attention(layer) }
     }
 
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let active = slot_unit(&mut self.slots, unit)?;
         if layer < self.first_dense {
-            self.unit(unit)?.dense(layer)
+            active.dense(layer)
         } else {
-            ensure!(
-                unit.slot == 0 && self.current == Some(unit.index),
-                "ERNIE local prefill slot ownership"
-            );
-            self.active
-                .as_mut()
-                .context("ERNIE local prefill has no active unit")?
-                .local_routed(layer, self.experts)
+            active.local_routed(layer, self.experts)
         }
     }
 
@@ -1384,14 +1396,18 @@ impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.unit(unit)?.head()
+        slot_unit(&mut self.slots, unit)?.expect(Stage::Head)
     }
 
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
-        let members = self.unit(unit)?.complete_members()?;
+        // End and Commit can be separated by other units: project the shared
+        // head in commit order and consume it before the next unit can.
+        let active = slot_unit(&mut self.slots, unit)?;
+        active.head()?;
+        let members = active.complete_members()?;
         (self.consume)(&members)?;
         self.submission.complete_unit(unit)?;
-        self.current = None;
+        self.slots[unit.slot] = None;
         Ok(())
     }
 }
