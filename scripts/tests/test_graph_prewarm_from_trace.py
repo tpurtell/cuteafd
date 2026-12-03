@@ -2390,7 +2390,22 @@ def test_ernie55_flash_keeps_dspark_sections_lazy():
         **left["graphs"][0],
         "shape": "Key { layer: 2, rows: 8, section: DraftRoute, prev_ffn: false }",
     })
+    # Permanently-eager small sections (nodes == 2, captures == 0, hits == 0, capture_bytes is None)
+    # such as TP2 Tail without deferred FFN are ignored without failing generation.
+    left["graphs"].append({
+        **left["graphs"][0],
+        "shape": "Key { layer: 0, rows: 1, section: Tail, prev_ffn: false }",
+        "hits": 0,
+        "captures": 0,
+        "nodes": 2,
+        "capture_bytes": None,
+    })
     assert MODULE.generate_ernie55_flash([left, right], "exl3-k4-mc-2rtx-0spark") == expected
+    # A replayed or captured section missing capture_bytes still fails closed.
+    bad = ernie55_trace(0)
+    bad["graphs"][0]["capture_bytes"] = None
+    with pytest.raises(ValueError, match="lacks measured capture bytes"):
+        MODULE.generate_ernie55_flash([bad], "exl3-k4-mc-1rtx-2spark")
 
 
 def inkling_graph_trace(device, decode_hits, verify_hits):

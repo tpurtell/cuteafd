@@ -362,9 +362,9 @@ mod tests {
     #[test]
     fn ernie_measured_default_graph_admission_is_topology_specific() -> Result<()> {
         let cfg = cfg()?;
-        for (shape, gpus, sparks, hard_mib) in [
-            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 188),
-            (vec!["--split-device", "1"], 2, 0, 184),
+        for (shape, gpus, sparks, expected) in [
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, vec![(180u64, 188u64)]),
+            (vec!["--split-device", "1"], 2, 0, vec![(234u64, 282u64), (232u64, 280u64)]),
         ] {
             let mut extra = shape.clone();
             extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"]);
@@ -374,9 +374,9 @@ mod tests {
             assert!(parsed.decode_graphs && request.pool.requested.is_none());
             assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
             assert_eq!(request.graph_reserve.len(), gpus);
-            for policy in &request.graph_reserve {
+            for (policy, &(soft_mib, hard_mib)) in request.graph_reserve.iter().zip(&expected) {
                 assert_eq!(policy.source, "working-set reserve");
-                assert_eq!(policy.base_bytes, 180 << 20);
+                assert_eq!(policy.base_bytes, soft_mib << 20);
                 assert_eq!(policy.bytes, hard_mib << 20);
             }
             // Other core views fall back to the topology's family envelope.
@@ -389,7 +389,7 @@ mod tests {
                     vec![115 << 30; sparks], Default::default())?;
                 assert!(fallback_req.pool.requested.is_none());
                 assert!(matches!(fallback_req.onboard, cuteafd_loader::placement::Onboard::Auto));
-                for policy in &fallback_req.graph_reserve {
+                for (policy, &(_, hard_mib)) in fallback_req.graph_reserve.iter().zip(&expected) {
                     assert_eq!(policy.source, "family × ranks envelope");
                     assert_eq!(policy.bytes, hard_mib << 20);
                 }
@@ -422,7 +422,11 @@ mod tests {
                 vec![], Default::default())?;
             assert!(request.pool.requested.is_none());
             assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
-            assert!(request.graph_reserve.iter().all(|r| r.source == "family × ranks envelope" && r.bytes == 184 << 20), "{extra:?}");
+            assert_eq!(
+                request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
+                vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],
+                "{extra:?}",
+            );
         }
         // Invalid sequence/row combinations still fail even with envelope fallback.
         for bad in [
@@ -435,13 +439,16 @@ mod tests {
             assert!(parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
-        // The C1 working set covers the same per-row keys at any valid sequence
+        // The measured working set covers the same per-row keys at any valid sequence
         // limit sharing the measured 64-row decode and one 128-row intake.
         for c in ["8", "16"] {
             let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
             let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default())?;
-            assert!(request.graph_reserve.iter().all(|r| r.source == "working-set reserve" && r.bytes == 184 << 20));
+            assert_eq!(
+                request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
+                vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
+            );
         }
         Ok(())
     }

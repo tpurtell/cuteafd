@@ -2008,7 +2008,13 @@ def generate_ernie55_flash(traces, layout):
             if int(graph.get("nodes") or 0) < 2 or graph.get("spans_devices", False):
                 raise ValueError(f"invalid local ERNIE 5.5 Flash section topology {key}")
             capture = graph.get("capture_bytes")
-            if capture is None or int(capture) < 0:
+            if capture is None:
+                if int(graph.get("captures") or 0) == 0 and qwen_replay(graph) == 0:
+                    # Small sections (e.g. nodes == 2 Tail without deferred FFN) are
+                    # permanently eager in decode_graph::device and never capture.
+                    continue
+                raise ValueError(f"ERNIE 5.5 Flash section {key} lacks measured capture bytes")
+            if int(capture) < 0:
                 raise ValueError(f"ERNIE 5.5 Flash section {key} lacks measured capture bytes")
             if key in identities:
                 raise ValueError(f"duplicate ERNIE 5.5 Flash exact geometry {key} on device {device}")

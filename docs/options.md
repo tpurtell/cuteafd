@@ -123,12 +123,12 @@ servers. Greedy and sampled figures must be compared separately.
 ### ERNIE graph admission
 
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
-and one 128-row intake unit use the measured C1 working set (`ernie55_graphs`)
-for the two supported topologies. Both have 84 MiB live graph heap per
-coordinator rank, 14 MiB largest completed-cycle growth; single native capture
-growth was 4 MiB on 1 RTX + 2 Sparks and 2 MiB on each rank of 2 RTX + 0
-Sparks. The shared working-set resolver gives soft 180 MiB, hard 188 MiB (1x)
-or 184 MiB per rank (2x). Admission charges the hard reserve once before KV
+and one 128-row intake unit use the measured working-set census (`ernie55_graphs`)
+for the two supported topologies: `1 RTX + 2 Sparks` (`84 MiB` live graph heap,
+`14 MiB` step growth, `4 MiB` capture growth -> soft `180 MiB`, hard `188 MiB`)
+and `2 RTX + 0 Sparks` (`138/136 MiB` live graph heap on ranks 0/1 across all
+bucketed target + dSpark shapes, `24 MiB` single-step capture burst -> soft
+`234/232 MiB`, hard `282/280 MiB`). Admission charges the hard reserve once before KV
 growth/automatic expert onboarding. No startup pins/prewarm; rank-local decode
 and verify target sections (`HCA` and `MLA` pre/post-selector, dense layer 0,
 routed FFN frontend and local/TP2 EXL3 enqueue, `FfnLand`, head `Tail`) and
@@ -140,8 +140,8 @@ non-deferred `commit_hca`, `mla_select`, `tap`/`project`/`prepare`/`publish`,
 `WaveIo` staging/collect, TP2 `PeerExchange`/`F32Meet`/`Handoff`, and Spark
 exchange `send`/`land` stay eager outside capture. Donors start at soft cap.
 Unmeasured core views, KV formats, `--dspark false`, or non-default row
-capacities fall back to the shared `family × ranks` envelope (188 MiB per rank
-on 1 RTX, 184 MiB per rank on 2 RTX) and still support `POOL_TOKENS=auto` and
+capacities fall back to the shared `family × ranks` envelope (`188 MiB` on
+1 RTX, `282/280 MiB` on ranks 0/1 of 2 RTX) and still support `POOL_TOKENS=auto` and
 `RTX_EXPERT_LAYERS=auto`. `GPU_GRAPH_RESERVE` overrides the per-rank reserve; the
 launcher keeps `GPU_GRAPH_RESERVE_EXTRA` and `GPU_GRAPH_RESERVE_EXTRA_CAP`
 unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply

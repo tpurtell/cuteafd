@@ -18,8 +18,15 @@ impl ErnieGraphLayout {
     }
 }
 
-/// Measured C-stage K8/FP8/bundled dSpark C1 working-set census across both
-/// qualified coordinator topologies (`1x RTX + 2 Sparks`, `2x RTX + 0 Sparks`).
+/// Measured K8/FP8/bundled dSpark working-set census across both qualified
+/// coordinator topologies (`1x RTX + 2 Sparks`, `2x RTX + 0 Sparks`).
+///
+/// `TwoRtxResident` (`2x RTX PRO 6000 + 0 Sparks`, full `#225` target + dSpark
+/// CUDA graphs, `PROFILE=census` + `GRAPH_TRACE`, C1..C16 + `spec_lossless` +
+/// `shared_prefix`, 2026-12-03): rank 0 charged `138 MiB` (`144,703,488 B`,
+/// 833 execs / 21,785 nodes), rank 1 charged `136 MiB` (`142,606,336 B`,
+/// 824 execs / 22,015 nodes), largest single-step capture burst `24 MiB`
+/// (`25,165,824 B`), resolving to `234/232 MiB` soft and `282/280 MiB` hard.
 const CENSUS: &[(ErnieGraphLayout, usize, WorkingSet)] = &[
     (
         ErnieGraphLayout::OneRtxTwoSparks,
@@ -34,18 +41,18 @@ const CENSUS: &[(ErnieGraphLayout, usize, WorkingSet)] = &[
         ErnieGraphLayout::TwoRtxResident,
         0,
         WorkingSet {
-            w1: 84 << 20,
-            step_growth: 14 << 20,
-            capture_growth: 2 << 20,
+            w1: 138 << 20,
+            step_growth: 24 << 20,
+            capture_growth: 24 << 20,
         },
     ),
     (
         ErnieGraphLayout::TwoRtxResident,
         1,
         WorkingSet {
-            w1: 84 << 20,
-            step_growth: 14 << 20,
-            capture_growth: 2 << 20,
+            w1: 136 << 20,
+            step_growth: 24 << 20,
+            capture_growth: 24 << 20,
         },
     ),
 ];
@@ -75,18 +82,18 @@ mod tests {
 
     #[test]
     fn measured_census_resolves_expected_soft_and_hard_caps() {
-        for (layout, rank, capture_mib, hard_mib) in [
-            (ErnieGraphLayout::OneRtxTwoSparks, 0, 4, 188),
-            (ErnieGraphLayout::TwoRtxResident, 0, 2, 184),
-            (ErnieGraphLayout::TwoRtxResident, 1, 2, 184),
+        for (layout, rank, w1_mib, step_mib, capture_mib, soft_mib, hard_mib) in [
+            (ErnieGraphLayout::OneRtxTwoSparks, 0, 84, 14, 4, 180, 188),
+            (ErnieGraphLayout::TwoRtxResident, 0, 138, 24, 24, 234, 282),
+            (ErnieGraphLayout::TwoRtxResident, 1, 136, 24, 24, 232, 280),
         ] {
             let ws = working_set(Some(layout), rank).unwrap();
-            assert_eq!(ws.w1, 84 << 20);
-            assert_eq!(ws.step_growth, 14 << 20);
+            assert_eq!(ws.w1, w1_mib << 20);
+            assert_eq!(ws.step_growth, step_mib << 20);
             assert_eq!(ws.capture_growth, capture_mib << 20);
             let policy = graph_reserve::resolve_working_set(None, None, None, rank, ws).unwrap();
             assert_eq!(policy.source, "working-set reserve");
-            assert_eq!(policy.base_bytes, 180 << 20);
+            assert_eq!(policy.base_bytes, soft_mib << 20);
             assert_eq!(policy.bytes, hard_mib << 20);
         }
     }
@@ -101,7 +108,13 @@ mod tests {
                     assert!(measured.bytes > 0);
                     let fallback = reserve_policy(None, gpus, rank, true).unwrap();
                     assert_eq!(fallback.source, "family × ranks envelope");
-                    assert_eq!(fallback.bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+                    let expect_mib = match (gpus, rank) {
+                        (1, 0) => 188,
+                        (2, 0) => 282,
+                        (2, 1) => 280,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(fallback.bytes, expect_mib << 20);
                     assert_eq!(
                         reserve_policy(measured_layout, gpus, rank, false).unwrap(),
                         graph_reserve::disabled(rank),

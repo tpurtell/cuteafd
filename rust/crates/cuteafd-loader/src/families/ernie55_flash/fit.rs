@@ -1188,10 +1188,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         };
         for view in [CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
             let admitted = envelope.clone().for_eager_serving(&cfg, view, graph_opts)?;
-            assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+            assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         }
         // Cap-only and extra+cap envelope overrides admit cleanly, while tampered bytes/extra fail closed.
-        let base_env_mib = if gpus == 1 { 188 } else { 184 };
+        let base_env_mib = if gpus == 1 { 188 } else { 282 };
         let cap_only = FitRequest {
             graph_reserve: (0..gpus)
                 .map(|rank| resolve_envelope(None, None, Some("67108864"), rank, envelope_bytes(GraphFamily::Ernie55Flash, gpus, rank)))
@@ -1238,19 +1238,24 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
         // working-set policy object cannot be attached to an unmeasured core or row geometry.
-        let census = graph.graph_working_set(&cfg, CoreView::K8Compact).unwrap();
+        let layout = graph.graph_layout(&cfg, CoreView::K8Compact);
         let measured = FitRequest { onboard: Onboard::Auto,
             pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-            graph_reserve: (0..gpus).map(|rank|
-                crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census))
-                .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
+            graph_reserve: (0..gpus).map(|rank| {
+                let census = crate::serving_capacity::ernie55_graphs::working_set(layout, rank).unwrap();
+                crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census)
+            }).collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
-        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
+        if gpus == 2 {
+            assert_eq!(admitted.graph_item(1).unwrap().bytes, 280 << 20);
+        }
         let explicit = FitRequest {
-            graph_reserve: (0..gpus).map(|rank|
+            graph_reserve: (0..gpus).map(|rank| {
+                let census = crate::serving_capacity::ernie55_graphs::working_set(layout, rank).unwrap();
                 crate::placement::graph_reserve::resolve_working_set(
-                    Some("268435456"), None, None, rank, census))
-                .collect::<std::result::Result<_, _>>()?, ..measured.clone() };
+                    Some("268435456"), None, None, rank, census)
+            }).collect::<std::result::Result<_, _>>()?, ..measured.clone() };
         let explicit = explicit.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert!(matches!(explicit.onboard, Onboard::Auto));
         assert!(explicit.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == 256 << 20));
