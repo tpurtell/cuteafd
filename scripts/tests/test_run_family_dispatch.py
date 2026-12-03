@@ -8334,7 +8334,7 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # (max 1024 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 1024, 1, True),
-    ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\n", 128, 1, True),
+    ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\nCONSOLE_TEXT=off\n", 128, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\n", 2048, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
     ("min", 1, 2, "", 2752, 3, True),
@@ -8369,6 +8369,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert f"--rtx {rtx}" in plan and f"--spark-ranks {sparks}" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
     assert ("cuteafd expertd-native" in result.stderr) == (sparks > 0)
+    assert f"CUTEAFD_CONSOLE_TEXT={'false' if 'CONSOLE_TEXT=off' in extra else 'true'}" in serve
 
 
 @pytest.mark.parametrize("topology,rtx,sparks,layers", [("min", 1, 2, 19), ("max", 2, 0, 42)])

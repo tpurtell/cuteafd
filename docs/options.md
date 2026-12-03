@@ -623,6 +623,10 @@ embedding and vocabulary head owners; both target ranks retain their
 deferred verify rollback buffers. This avoids cross-rank proposal
 handoffs but may reduce the admitted pool or resident routed layers.
 The whole-lead mode remains an opt-in until measured.
+The live console reports the admitted RTX/Spark layer placement, MLA-DSA
+owners, HCA cache replication, dSpark placement and shared scheduler steps.
+`CONSOLE_TEXT=on` (default) enables generated token text for unlocked viewers;
+`CONSOLE_TEXT=off` disables it even for unlocked viewers.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes fall back to the shared family × ranks
 envelope (188 MiB per rank on 1 RTX, 282/280 MiB on ranks 0/1 of 2 RTX) as above.
