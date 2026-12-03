@@ -318,12 +318,22 @@ fn ernie_unresolved_calls_are_content_and_invalid_schemas_refused() {
         json!({"type":"object","properties":{"a":{"type":"string"},"b":{"$ref":"#/properties/a"}}}),
         json!({"type":"object","properties":{"a":{"$ref":"other.json#/x"}}}),
         json!({"type":"object","$defs":{"s":{"$anchor":"s","type":"string"}},"properties":{"a":{"$ref":"#s"}}}),
+        // A property-local set could shadow the root's for a detached validator.
+        json!({"type":"object","$defs":{"m":{"type":"string"}},
+            "properties":{"a":{"$ref":"#/$defs/m","$defs":{"m":{"type":"integer"}}}}}),
+        // Draft 4 scopes by the legacy `id`.
+        json!({"$schema":"http://json-schema.org/draft-04/schema#","type":"object",
+            "properties":{"a":{"id":"inner","type":"string"}}}),
     ] {
         assert!(refused(parameters.clone()).contains("unsupported reference layout"), "{parameters}");
     }
     // Property names and literal values that look like keywords are data.
     let tool = ToolDefinition { name: "f".into(), description: None, strict: None, parameters: json!({"type":"object",
         "definitions":{"k":{"type":"string"}},"properties":{"$id":{"$ref":"#/definitions/k"}}}) };
+    ErnieOutputParser::new(ErnieParserOptions { tools: Some(vec![tool]), ..Default::default() }).unwrap();
+    // Nested definitions without any reference resolve nothing differently.
+    let tool = ToolDefinition { name: "f".into(), description: None, strict: None, parameters: json!({"type":"object",
+        "properties":{"a":{"type":"string","$defs":{"unused":{"type":"integer"}}}}}) };
     ErnieOutputParser::new(ErnieParserOptions { tools: Some(vec![tool]), ..Default::default() }).unwrap();
     assert!(super::parser::unsupported_reference(&json!({"properties":{"x":{"const":{"$ref":"y","$id":"z"},
         "enum":[{"$ref":"w"}],"default":{"$id":"v"}}}})).is_none());
