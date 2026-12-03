@@ -1432,6 +1432,41 @@ async fn installed_ernie_structured_gateway_matches_native_api_surface() {
     }
 }
 
+/// ERNIE refuses tool schemas its decoder would resolve differently (the
+/// Draft 4 dialect, definitions below the root beside references). The
+/// gateway routes build through the native chat path, so Messages and
+/// Responses refuse them with the same 400 as Chat Completions, before any
+/// inference; the same tool with a plain schema is served on all three.
+#[tokio::test]
+async fn ernie_schema_refusals_apply_on_every_route() {
+    let profile = ModelProfile::new("test-ernie",
+        ModelEncoding::Ernie55Flash(Arc::new(crate::openai::chat::ernie55_flash::fixtures::encoding())));
+    let call = "<ernie:tool_call>\n<invoke name=\"weather\"><parameter name=\"city\">Taipei</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>";
+    let refused = [
+        json!({"$schema":"http://json-schema.org/draft-04/schema#","type":"object",
+            "properties":{"city":{"type":"string"}}}),
+        json!({"type":"object","$defs":{"k":{"type":"string"}},
+            "properties":{"city":{"$ref":"#/$defs/k","$defs":{"k":{"type":"integer"}}}}}),
+    ];
+    for (schema, expected) in refused.into_iter().map(|schema| (schema, StatusCode::BAD_REQUEST))
+        .chain([(strict_schema(), StatusCode::OK)]) {
+        let (app, worker) = serve(profile.clone(), None, vec![call; 3], false);
+        let chat = json!({"model":"test-ernie","messages":[{"role":"user","content":"Weather in Taipei?"}],
+            "thinking":{"type":"disabled"},"tools":[{"type":"function","function":{"name":"weather","parameters":schema}}]});
+        let messages = json!({"model":"test-ernie","messages":[{"role":"user","content":"Weather in Taipei?"}],
+            "max_tokens":64,"tools":[{"name":"weather","input_schema":schema}]});
+        let responses = json!({"model":"test-ernie","input":"Weather in Taipei?","reasoning":{"effort":"none"},"store":false,
+            "tools":[{"type":"function","name":"weather","parameters":schema}]});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, expected, "{path} {schema}: {text}");
+        }
+        if expected == StatusCode::BAD_REQUEST {
+            assert!(worker.constraints.lock().unwrap().is_empty(), "refused schemas never reach inference");
+        }
+    }
+}
+
 /// `/v1/models` declares tool support, so the benchmark need not infer it.
 #[tokio::test]
 async fn models_declare_tool_support() {
