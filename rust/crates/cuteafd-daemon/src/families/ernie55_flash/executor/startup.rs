@@ -563,7 +563,7 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
         .split_once("pub(crate) unsafe fn with_spark_target<").unwrap().0;
     assert!(serve.find("engine.settle_ready()?").unwrap() < serve.find("initialized(engine.admitted_fit())").unwrap());
     let http = include_str!("../serve.rs");
-    assert_eq!(http.matches("memory_report::log("ready")").count(), 1);
+    assert_eq!(http.matches(r#"memory_report::log("ready")"#).count(), 1);
     assert!(!http.contains("reconcile::capture("));
     assert!(!serve.contains("reconcile::capture("));
 }
