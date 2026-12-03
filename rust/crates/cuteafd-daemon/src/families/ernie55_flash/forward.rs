@@ -1026,19 +1026,29 @@ pub(crate) unsafe fn ordinary_resident_pair_ffn(
     ensure!(peer.abort_word(0)?.is_some() && peer.abort_word(1)?.is_some(), "ERNIE TP2 exchange must be terminal-abortable");
     let [shared_slot, latent_slot] = slots;
     let [a, b] = ranks;
-    // Queue both full-rank producers before any collective consumes their
-    // partials. Native EXL3 retains BF16 ingress and F32 token sums.
+    // Each rank stream: route, shared push, experts, shared wait/add, latent
+    // push, shared egress, latent wait/add, land. The shared partial is final
+    // after the route section, so its copy is queued ahead of the experts and
+    // the peer's arrives while both halves run; the shared egress then runs
+    // while the latent copies cross. Arithmetic and rank order are unchanged.
+    // Native EXL3 retains BF16 ingress and F32 token sums.
     unsafe {
         let route = [a.route(layer, rows)?, b.route(layer, rows)?];
+        let shared = [a.b("partial")?, b.b("partial")?];
+        meet.publish(peer, shared_slot, rows * 4096, shared)?;
         super::experts::enqueue_resident_pair(experts, layer, rows, route,
             [a.section.stream(), b.section.stream()], abort)?;
-        meet.sum(peer, shared_slot, rows * 4096, [a.b("partial")?, b.b("partial")?],
-            [a.b("sum")?, b.b("sum")?])?;
-        meet.sum(peer, latent_slot, rows * 2048, [a.b("latent_partial")?, b.b("latent_partial")?],
-            [a.b("latent_sum")?, b.b("latent_sum")?])?;
+        for (rank, r) in ranks.iter().enumerate() {
+            meet.land(peer, rank, shared_slot, rows * 4096, shared[rank], r.b("sum")?)?;
+        }
+        let latent = [a.b("latent_partial")?, b.b("latent_partial")?];
+        meet.publish(peer, latent_slot, rows * 2048, latent)?;
         for r in ranks {
             r.forward.weights.egress(&format!("model.layers.{layer}.block_sparse_moe.shared_experts.w2"),
                 rows, r.b("sum")?, r.b("shared_output")?, r.section.stream())?;
+        }
+        for (rank, r) in ranks.iter().enumerate() {
+            meet.land(peer, rank, latent_slot, rows * 2048, latent[rank], r.b("latent_sum")?)?;
             r.land(layer, rows)?;
         }
     }
@@ -1072,45 +1082,67 @@ impl<'a> F32Meet<'a> {
         local: [Buffer; 2],
         out: [Buffer; 2],
     ) -> Result<()> {
+        unsafe {
+            self.publish(exchange, slot, count, local)?;
+            for rank in 0..2 {
+                self.land(exchange, rank, slot, count, local[rank], out[rank])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bytes(exchange: &PeerExchange<'_>, rank: usize, count: usize, views: &[Buffer]) -> Result<usize> {
         let bytes = count
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("ERNIE F32 meet extent"))?;
         ensure!(
-            bytes > 0 && bytes <= exchange.slot_bytes(),
+            rank < 2 && bytes > 0 && bytes <= exchange.slot_bytes(),
             "ERNIE F32 meet slot extent"
         );
-        for rank in 0..2 {
-            ensure!(
-                [local[rank], out[rank]]
-                    .iter()
-                    .all(|b| b.device_id == exchange.device(rank)
-                        && b.bytes >= bytes
-                        && !b.ptr.is_null()),
-                "ERNIE F32 meet rank views"
-            );
-        }
+        ensure!(
+            views.iter().all(|b| b.device_id == exchange.device(rank) && b.bytes >= bytes && !b.ptr.is_null()),
+            "ERNIE F32 meet rank views"
+        );
+        Ok(bytes)
+    }
+
+    /// First half of `sum`: queue both ranks' partials into the other
+    /// rank's receive slot, before either rank waits.
+    ///
+    /// # Safety
+    /// Both partials are final on their rank streams; each is left unchanged
+    /// until its `land`. The slot is exclusive until both lands complete.
+    pub unsafe fn publish(&self, exchange: &PeerExchange<'_>, slot: usize, count: usize,
+        local: [Buffer; 2]) -> Result<()> {
+        let bytes = Self::bytes(exchange, 0, count, &local[..1])?;
+        Self::bytes(exchange, 1, count, &local[1..])?;
         for rank in 0..2 {
             exchange.push(rank, slot, local[rank].ptr, bytes)?;
         }
-        for rank in 0..2 {
-            exchange.wait(rank, slot)?;
-            let peer = Buffer {
-                ptr: exchange.recv(rank, slot)?,
-                bytes,
-                device_id: exchange.device(rank),
-                flags: 0,
-            };
-            let (a, b) = if rank == 0 {
-                (local[rank], peer)
-            } else {
-                (peer, local[rank])
-            };
-            // SAFETY: matching device wait precedes the rank-ordered add.
-            exchange.on(rank, || unsafe {
-                self.adds[rank].launch(a, b, out[rank], count, exchange.stream(rank))
-            })?;
-        }
         Ok(())
+    }
+
+    /// Second half of `sum` on one rank: wait for the peer's partial, then
+    /// add in rank order (rank 0 first), so the bits match `sum`.
+    ///
+    /// # Safety
+    /// `publish` for this slot was queued on both ranks; `local` is the
+    /// rank's published partial and `out` survives the queued add.
+    pub unsafe fn land(&self, exchange: &PeerExchange<'_>, rank: usize, slot: usize, count: usize,
+        local: Buffer, out: Buffer) -> Result<()> {
+        let bytes = Self::bytes(exchange, rank, count, &[local, out])?;
+        exchange.wait(rank, slot)?;
+        let peer = Buffer {
+            ptr: exchange.recv(rank, slot)?,
+            bytes,
+            device_id: exchange.device(rank),
+            flags: 0,
+        };
+        let (a, b) = if rank == 0 { (local, peer) } else { (peer, local) };
+        // SAFETY: matching device wait precedes the rank-ordered add.
+        exchange.on(rank, || unsafe {
+            self.adds[rank].launch(a, b, out, count, exchange.stream(rank))
+        })
     }
 }
 
