@@ -1069,11 +1069,6 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
-        // Plan's shared auto default differs from the ERNIE runtime's host-off default.
-        // Preserve an explicitly configured auto or positive quota (graph admission refuses it).
-        if !args.explicit_settings.contains("host_cache_bytes") && get("HOST_CACHE_BYTES").is_none() {
-            args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
-        }
         anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
             && matches!(args.audio, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off),
             "ERNIE has no media execution owner");
