@@ -619,7 +619,7 @@ the checkpoint's bundled dSpark; `off` disables it, no external drafter.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes use explicit totals or eager off as above.
 `HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers and
-runs with decode graphs at the automatic prefill shape (same graph reserve).
+runs with decode graphs at the automatic prefill shape (its own measured graph reserve).
 The min layout requires current per-rank Spark memory samples.
 Serving listens on `ADDR=127.0.0.1:8000` by default; non-loopback requires API
 key authentication. Chat tool calling, `developer`/`tool` roles, structured
