@@ -210,6 +210,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the pinned LFM3 snapshot and a measured private fidelity run"]
+    fn lfm3_calibrated_w4a4_keeps_the_measured_absolute_verdict() {
+        let path = std::env::var_os("LFM3_TEST_FIDELITY_RUN").unwrap();
+        let run: crate::fidelity::Run = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let snapshot = run.settings["snapshot"].as_str().unwrap();
+        assert!(Path::new(snapshot).ends_with("models--LiquidAI--LFM3-1.7B-NVFP4/snapshots/cfe4b5eabe33e828256f760f72c0af600ceff0ad"));
+        let mut info = ServerInfo { model: run.checkpoint.clone(), family: run.family.clone(), ..Default::default() };
+        info.configuration.snapshot = Some(snapshot.into());
+        assert_eq!(info.family.as_deref(), Some("lfm3"));
+        assert!(calibrated_w4a4(&info));
+        let verdict = crate::fidelity::verdict(&run);
+        let mut check = Check::new("fidelity", "Absolute fidelity");
+        check.status = if verdict.pass { CheckStatus::Pass } else { CheckStatus::Fail };
+        check.set("verdict", json!(verdict));
+        let original = check.metrics.clone();
+        apply_fidelity(&info, &mut check);
+        assert_eq!(check.status, CheckStatus::Info);
+        assert_eq!(check.note.as_deref(), Some(CALIBRATED_W4A4));
+        assert_eq!(check.metrics, original);
+        eprintln!("raw={} card={:?} note={:?}", verdict.pass, check.status, check.note);
+    }
+
+    #[test]
     fn minimax_generated_aggregate_is_a_gate_even_with_w4a4_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let mut report = nvfp4_card(tmp.path(), experts("NVFP4"));
