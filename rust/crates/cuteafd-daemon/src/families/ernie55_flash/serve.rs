@@ -1,4 +1,5 @@
-//! ERNIE text serving through the ordinary shared scheduler.
+//! ERNIE serving through the ordinary shared scheduler and the shared API
+//! (chat, tools, constrained decoding and the gateway routes).
 use super::executor::startup::{self, Topology};
 use crate::shared::{prefix::{HostBudget, PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
 use anyhow::{Context, Result, ensure};
@@ -61,7 +62,6 @@ impl ServeArgs {
             && (self.peers.is_empty() || self.peers[0] != self.peers[1]), "ERNIE duplicate or invalid physical rank");
         ensure!(self.listen.ip().is_loopback() || self.api.api_key_file.is_some(),
             "ERNIE non-loopback serving requires --api-key-file");
-        ensure!(self.api.gateway == "off", "ERNIE text serving requires --gateway off");
         self.prefill_packing.require_unrestricted("ERNIE")?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
             "ERNIE requires GPU embedding and device token selection");
@@ -254,7 +254,7 @@ mod tests {
 
     fn args(extra: &[&str]) -> Result<ServeArgs> {
         let mut argv = vec!["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
-            "--gateway", "off", "--prefix-partial", "off"];
+            "--prefix-partial", "off"];
         if !extra.contains(&"--max-sequences") { argv.extend(["--max-sequences", "8"]); }
         argv.extend(extra);
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command

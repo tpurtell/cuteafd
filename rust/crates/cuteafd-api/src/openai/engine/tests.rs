@@ -30,6 +30,8 @@ fn families() -> Vec<Family> {
         Family { name: "v4", profile: ModelProfile::new("deepseek-ai/DeepSeek-V4-Flash-0731", ModelEncoding::DeepseekV4), snapshot: None },
         Family { name: "glm-fixture", profile: ModelProfile::new("test-glm", ModelEncoding::Glm(Arc::new(glm5::fixtures::encoding()))), snapshot: None },
         Family { name: "qwen-fixture", profile: ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))), snapshot: None },
+        Family { name: "ernie-fixture", profile: ModelProfile::new("test-ernie",
+            ModelEncoding::Ernie55Flash(Arc::new(crate::openai::chat::ernie55_flash::fixtures::encoding()))), snapshot: None },
     ]
 }
 
@@ -47,7 +49,7 @@ fn serve(profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: V
     serve_with_gateway(profile, snapshot, replies, hold, true)
 }
 
-/// `serve`, with the gateway mounted or not (ERNIE serves `--gateway off`).
+/// `serve`, with the gateway mounted or not (`--gateway off`).
 fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>,
     hold: bool, gateway: bool) -> (axum::Router, Worker) {
     if let Some(snapshot) = &snapshot { profile = profile.with_tokenizer(snapshot).unwrap(); }
@@ -305,6 +307,8 @@ async fn tool_calls_round_trip_through_every_protocol() {
             "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"),
         (ModelProfile::new("test-glm", ModelEncoding::Glm(Arc::new(glm5::fixtures::encoding()))),
             "<tool_call>read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>"),
+        (ModelProfile::new("test-ernie", ModelEncoding::Ernie55Flash(Arc::new(crate::openai::chat::ernie55_flash::fixtures::encoding()))),
+            "Reading.<ernie:tool_call>\n<invoke name=\"read_file\"><parameter name=\"path\">a.txt</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>"),
         (ModelProfile::new("deepseek-ai/DeepSeek-V4.1-Flash", ModelEncoding::DeepseekV41),
             "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read_file\">\n<｜DSML｜parameter name=\"path\" string=\"true\">a.txt</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"),
     ];
@@ -1166,7 +1170,7 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
 }
 
 /// The benchmark's chat count (`BENCH_COUNT_PATH`) is the served chat path's
-/// exact encode with the gateway off (as ERNIE serves) and on, for a sized
+/// exact encode with the gateway off and on, for a sized
 /// prompt like the card's 8K prefill; the gateway's Messages count is
 /// unchanged and agrees, and gateway-off serving still has no Messages route.
 #[tokio::test]
@@ -1277,28 +1281,73 @@ async fn bench_chat_count_is_refused_without_the_api_key() {
     assert!(crate::openai::auth::key_exempt(&axum::http::Method::POST, "/v1/bench/runs"));
 }
 
-/// ERNIE serves `--gateway off`: the card's exact 8K prefill sizes its prompt
-/// through the benchmark chat count, which must equal the served encode.
+/// The card's exact 8K prefill sizes its ERNIE prompt through the benchmark
+/// chat count, which must equal the served encode with the gateway off or on.
 #[tokio::test]
 #[ignore = "requires the installed pinned ERNIE tokenizer/chat snapshot (CUTEAFD_SNAPSHOT)"]
-async fn installed_ernie_gateway_off_bench_count_is_the_served_8k_encode() {
+async fn installed_ernie_bench_count_is_the_served_8k_encode() {
     use crate::openai::chat::ernie55_flash::ErnieEncoding;
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT").unwrap());
     let encoding = ModelEncoding::Ernie55Flash(Arc::new(ErnieEncoding::from_snapshot(&snapshot).unwrap()));
-    let (app, worker) = serve_with_gateway(ModelProfile::new("ernie-test", encoding), Some(snapshot), vec![], false, false);
-    let text = format!("[bench-0000000017] Summarize in one word.\n\n{}",
-        "The quick brown fox jumps over the lazy dog; fn main() { println!(\"hello\"); } ".repeat(420));
-    let chat = json!({"model":"ernie-test","messages":[{"role":"user","content":text}],
-        "max_tokens":1,"temperature":0,"thinking":{"type":"disabled"}});
-    let (status, reply) = post(&app, crate::openai::BENCH_COUNT_PATH, chat.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    let counted = serde_json::from_str::<Value>(&reply).unwrap()["input_tokens"].as_u64().unwrap();
-    let (status, served) = post(&app, "/v1/chat/completions", chat).await;
-    assert_eq!(status, StatusCode::OK, "{served}");
-    let served = worker.token_ids.lock().unwrap()[0].len() as u64;
-    eprintln!("ERNIE gateway-off bench count {counted}, served encode {served}");
-    assert!((7000..10000).contains(&counted), "about 8K tokens: {counted}");
-    assert_eq!(counted, served);
+    for gateway in [false, true] {
+        let (app, worker) = serve_with_gateway(ModelProfile::new("ernie-test", encoding.clone()), Some(snapshot.clone()), vec![], false, gateway);
+        let text = format!("[bench-0000000017] Summarize in one word.\n\n{}",
+            "The quick brown fox jumps over the lazy dog; fn main() { println!(\"hello\"); } ".repeat(420));
+        let chat = json!({"model":"ernie-test","messages":[{"role":"user","content":text}],
+            "max_tokens":1,"temperature":0,"thinking":{"type":"disabled"}});
+        let (status, reply) = post(&app, crate::openai::BENCH_COUNT_PATH, chat.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let counted = serde_json::from_str::<Value>(&reply).unwrap()["input_tokens"].as_u64().unwrap();
+        let (status, served) = post(&app, "/v1/chat/completions", chat).await;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        let served = worker.token_ids.lock().unwrap()[0].len() as u64;
+        eprintln!("ERNIE gateway={gateway} bench count {counted}, served encode {served}");
+        assert!((7000..10000).contains(&counted), "about 8K tokens: {counted}");
+        assert_eq!(counted, served);
+    }
+}
+
+/// ERNIE on the shared gateway's Realtime socket: session tools reach the
+/// rendered prompt and a generated call returns as a function_call item.
+#[tokio::test]
+async fn ernie_realtime_session_tools_round_trip() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let profile = ModelProfile::new("test-ernie",
+        ModelEncoding::Ernie55Flash(Arc::new(crate::openai::chat::ernie55_flash::fixtures::encoding())));
+    let reply = "<ernie:tool_call>\n<invoke name=\"read_file\"><parameter name=\"path\">a.txt</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>";
+    let (app, worker) = serve(profile, None, vec![reply], false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime?model=test-ernie")).await.unwrap();
+    let schema = json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]});
+    for event in [
+        json!({"type":"session.update","session":{"instructions":"be brief","output_modalities":["text"],
+            "tools":[{"type":"function","name":"read_file","description":"Read a file.","parameters":schema}],
+            "tool_choice":"auto","reasoning":{"effort":"none"},"audio":{"input":{"turn_detection":null}}}}),
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Read a.txt"}]}}),
+        json!({"type":"response.create"}),
+    ] {
+        socket.send(Message::Text(event.to_string())).await.unwrap();
+    }
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Text(text) = message {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(value["type"], "error", "{value}");
+                if value["type"] == "response.done" { return value; }
+            }
+        }
+        panic!("realtime socket closed before response.done");
+    }).await.unwrap();
+    let prompt = worker.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("<ernie:tool_list>") && prompt.contains("\"read_file\"") && prompt.contains("Read a.txt"), "{prompt}");
+    let call = done["response"]["output"].as_array().unwrap().iter().find(|o| o["type"] == "function_call").expect("function_call");
+    assert_eq!(call["name"], "read_file");
+    assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), json!({"path":"a.txt"}));
+    server.abort();
 }
 
 /// The installed ERNIE adapter starts as text-only; after its native API
