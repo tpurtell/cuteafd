@@ -1363,19 +1363,24 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         for rank in &self.ranks {
             rank.upload_step_metadata(&step)?;
         }
-        // The graphed step is an exchange owner the receive ledger does not
-        // model: its captured sections keep their own planes and fence both
-        // streams after every section. Enter it fenced and leave the ledger
-        // knowing nothing, so the next modeled section fences first.
-        self.enter_external()?;
-        self.begin_resident_tokens(unit_slot, &step.tokens, PairTransportAdmission::VHA)?;
-        self.fence_section()?;
+        // The graphed step runs the modeled sections (`receive`): the same
+        // exchange ops and planes per rank, with captured compute between
+        // them. Only eager ops touch the exchange; the one captured read of
+        // a receive plane (the MLA non-owner post) is on OUTPUT, as modeled.
+        self.enter(receive::Shape::BEGIN)?;
+        self.begin_resident_tokens(unit_slot, &step.tokens, receive::BEGIN_SLOT)?;
         let cfg = self.ranks[0].cfg;
         let has_draft = self.ranks[0].draft.is_some();
         let mut prev_ffn: Option<(usize, bool)> = None;
         let mut mla_ordinals = [0usize; 2];
         let mut hca_ordinal = 0usize;
         for layer in 0..cfg.layers {
+            // Each section enters the receive ledger before its first push: any
+            // fence is an eager event wait between graph launches, never captured.
+            self.enter(match cfg.mla_owner(layer, 2) {
+                Some(owner) => receive::Shape::mla(owner)?,
+                None => receive::Shape::HCA,
+            })?;
             if let Some(owner) = cfg.mla_owner(layer, 2) {
                 let owned_layer = mla_ordinals[owner];
                 mla_ordinals[owner] += 1;
@@ -1434,7 +1439,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     delta
                 };
                 let bytes = bucket_rows * 4096 * 2;
-                let slot = PairTransportAdmission::OUTPUT;
+                let slot = receive::ATTENTION_SLOTS[1];
                 self.exchange.push(owner, slot, local_delta.ptr, bytes)?;
                 self.exchange.wait(other, slot)?;
                 let remote_delta = Buffer {
@@ -1473,7 +1478,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         }
                     }
                 }
-                self.fence_section()?;
+                // The routed FFN section enters only after the captured post that
+                // reads the non-owner's OUTPUT plane is queued (an MLA-section read).
+                self.enter(receive::Shape::ROUTED)?;
                 let partial = [
                     self.ranks[0].rank_view(unit_slot, true)?.b("partial")?,
                     self.ranks[1].rank_view(unit_slot, true)?.b("partial")?,
@@ -1491,10 +1498,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, PairTransportAdmission::OUTPUT, bucket_rows * 4096, partial, sum)?;
-                    self.meet.sum(&self.exchange, PairTransportAdmission::LATENT, bucket_rows * 2048, lat_partial, lat_sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], bucket_rows * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
                 }
-                self.fence_section()?;
                 prev_ffn = Some((layer, false));
             } else {
                 let hca_index = hca_ordinal;
@@ -1556,7 +1562,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("vha_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, PairTransportAdmission::VHA, bucket_rows * 16 * 512, vha_partial, vha_sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], bucket_rows * 16 * 512, vha_partial, vha_sum)?;
                 }
                 for r in 0..2 {
                     let attn = self.ranks[r].rank_view(unit_slot, false)?;
@@ -1576,9 +1582,11 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, PairTransportAdmission::OUTPUT, bucket_rows * 4096, partial, sum)?;
+                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], bucket_rows * 4096, partial, sum)?;
                 }
-                self.fence_section()?;
+                // The FFN section: every attention read above is queued; its first
+                // push follows the captured egress/post/route launch below.
+                self.enter(if dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?;
                 {
                     let PairExecutor { ranks, experts, exchange, .. } = self;
                     let experts = experts.as_mut().context("ERNIE missing resident graph experts")?;
@@ -1622,7 +1630,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, true)?.b("sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, PairTransportAdmission::OUTPUT, bucket_rows * 4096, partial, sum)?;
+                    let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };
+                    self.meet.sum(&self.exchange, shared, bucket_rows * 4096, partial, sum)?;
                     if !dense {
                         let lat_partial = [
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
@@ -1632,10 +1641,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
                             self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                         ];
-                        self.meet.sum(&self.exchange, PairTransportAdmission::LATENT, bucket_rows * 2048, lat_partial, lat_sum)?;
+                        self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
                     }
                 }
-                self.fence_section()?;
                 prev_ffn = Some((layer, dense));
             }
             if has_draft && (40..=42).contains(&layer) {
@@ -1738,9 +1746,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         self.begin_resident_tokens(unit_slot, &input.tokens, receive::BEGIN_SLOT)
     }
 
-    /// Swap the embedding column halves through receive plane `slot`. The
-    /// caller orders the plane: the ledger (`enter`) on the modeled path, its
-    /// own fences on the graphed one.
+    /// Swap the embedding column halves through receive plane `slot`. Both
+    /// the modeled and the graphed entry order the plane through the ledger
+    /// (`enter(Shape::BEGIN)`) and pass its `BEGIN_SLOT`.
     fn begin_resident_tokens(&mut self, unit_slot: usize, tokens: &[u32], slot: usize) -> Result<()> {
         let rows = tokens.len();
         // residual_next is dead until the first attention post. Use it as

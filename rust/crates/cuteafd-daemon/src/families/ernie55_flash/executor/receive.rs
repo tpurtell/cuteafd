@@ -10,6 +10,26 @@
 //! Every section below states its exchange operations in each rank's stream
 //! order; the ledger keeps, per rank, the slots read since that rank's last
 //! push (its uncovered reads) and fences exactly when such a push would land.
+//!
+//! Graphed decode and verify (`execute_resident_graphed`) run the same
+//! sections with captured compute between their exchange ops:
+//! - Every push, wait, meet add and fence is an eager launch between graph
+//!   launches, never captured, so a replay issues exactly what the first run
+//!   did, and the ledger's decisions depend only on the section order.
+//! - The only captured reader of a receive plane is the MLA non-owner's
+//!   post (in its `HcaPostAndRoute` launch), which reads the OUTPUT plane
+//!   after the eager wait. Its pointer is baked at capture and is the plane
+//!   the MLA shape names; the FFN section enters after that launch.
+//! - Captured launches that merge the previous FFN's finish into the next
+//!   attention (`MlaPre`, `HcaPre`, `HcaProduce`, `Tail`) read rank-local
+//!   sums written by eager meet adds, never a receive plane.
+//! - The planes graphed steps choose are those of the eager meets and the
+//!   eager entry swap: the routed shared meet on VHA, the entry on OUTPUT,
+//!   as on the modeled path. Choosing them changes no captured graph.
+//! A graphed step thus fences once in steady state (the dense layer)
+//! instead of after each of its 87 sections, and prefill, graphed steps and
+//! the draft wave (still unmodeled, entered through `enter_external`) share
+//! one ledger.
 use anyhow::{Result, ensure};
 use cuteafd_loader::families::ernie55_flash::execution::PairTransportAdmission as Slots;
 
@@ -426,8 +446,8 @@ mod tests {
     fn section_shapes_follow_the_exchange_code() {
         let executor = include_str!("../executor.rs");
         let forward = include_str!("../forward.rs");
-        // The embedding swap itself is shared with the graphed step, which
-        // passes its own plane; the modeled entry passes the ledger's.
+        // The embedding swap itself is shared with the graphed step; both
+        // entries pass the ledger's plane.
         in_order(body(executor, "fn begin_resident("), &["self.enter(receive::Shape::BEGIN)?",
             "self.begin_resident_tokens(unit_slot, &input.tokens, receive::BEGIN_SLOT)"]);
         in_order(body(executor, "fn begin_resident_tokens("), &["self.exchange.push(rank, slot,",
@@ -470,88 +490,134 @@ mod tests {
             "exchange.recv(rank, slot)?", "self.adds[rank].launch("]);
     }
 
-    /// A graphed decode or verify step is an exchange owner the ledger does
-    /// not model: it keeps its own planes (the embedding swap on VHA, the
-    /// shared meet on OUTPUT) and fences both streams after every section.
-    /// Its ops here follow `execute_resident_graphed`.
-    fn graphed_step(cfg: &Ernie55FlashConfig, events: &mut Vec<Event>) -> Result<()> {
-        const BEGIN: Shape = Shape { ranks: [&[Push(Slots::VHA), Wait(Slots::VHA), Read(Slots::VHA)]; 2] };
-        const ROUTED: Shape = Shape { ranks: [&[Push(Slots::OUTPUT), Wait(Slots::OUTPUT), Read(Slots::OUTPUT),
-            Push(Slots::LATENT), Wait(Slots::LATENT), Read(Slots::LATENT)]; 2] };
-        events.extend([Event::Section(BEGIN), Event::Fence]);
-        for layer in 0..cfg.layers {
-            events.extend([Event::Section(attention(cfg, layer)?), Event::Fence]);
-            events.extend([Event::Section(if layer < cfg.first_dense { Shape::DENSE } else { ROUTED }), Event::Fence]);
-        }
-        Ok(())
+    /// The planes the graphed step used before it joined the ledger: the
+    /// embedding swap on VHA and the routed shared meet on OUTPUT.
+    const OLD_GRAPHED_BEGIN: Shape = Shape { ranks: [&[Push(Slots::VHA), Wait(Slots::VHA), Read(Slots::VHA)]; 2] };
+    const OLD_GRAPHED_ROUTED: Shape = Shape { ranks: [&[Push(Slots::OUTPUT), Wait(Slots::OUTPUT), Read(Slots::OUTPUT),
+        Push(Slots::LATENT), Wait(Slots::LATENT), Read(Slots::LATENT)]; 2] };
+
+    /// One graphed decode or verify step as `execute_resident_graphed` queues
+    /// it: the entry, then per layer the attention section (its captured
+    /// pre/post launches carry only rank-local work, except the MLA
+    /// non-owner's captured post, which reads OUTPUT after the eager wait)
+    /// and the FFN section entered after it. Verify (deferred commits)
+    /// changes only captured compute, never an exchange op.
+    fn graphed_step(cfg: &Ernie55FlashConfig) -> Result<Vec<Option<Shape>>> {
+        pass(cfg)
     }
 
-    /// `enter_external`: fence if anything is uncovered, then know nothing.
-    fn enter_external(ledger: &mut Ledger, events: &mut Vec<Event>) -> bool {
-        let fenced = ledger.dirty();
-        if fenced { events.push(Event::Fence); }
-        ledger.forget();
-        fenced
+    /// Queue `step` through `ledger`; the fences it took.
+    fn step_fences(ledger: &mut Ledger, events: &mut Vec<Event>, step: Vec<Option<Shape>>) -> Result<usize> {
+        let (more, fences) = with_ledger(ledger, step)?;
+        events.extend(more);
+        Ok(fences)
     }
 
-    /// One modeled pass through the ledger; whether each section fenced first.
-    fn modeled_pass(cfg: &Ernie55FlashConfig, ledger: &mut Ledger, events: &mut Vec<Event>) -> Result<Vec<bool>> {
-        pass(cfg)?.into_iter().flatten().map(|shape| {
-            let fenced = ledger.enter(&shape)?;
-            if fenced { events.push(Event::Fence); }
-            events.push(Event::Section(shape));
-            Ok(fenced)
-        }).collect()
-    }
-
-    /// Graphed steps and modeled sections bracket each other: a graphed step
-    /// after modeled sections enters through a fence, the ledger then knows
-    /// nothing, and the first modeled section after a graphed step fences
-    /// before any of its work. No receive plane races across either boundary.
+    /// Graphed decode and verify steps share the ledger with prefill and the
+    /// draft wave. In steady state a graphed step fences once (the dense
+    /// layer) instead of after all 87 sections; after an unmodeled owner it
+    /// also fences its entry. No receive plane races across any boundary.
     #[test]
-    fn graphed_steps_and_modeled_sections_bracket_each_other() -> Result<()> {
+    fn graphed_steps_share_the_ledger_with_prefill_and_draft_waves() -> Result<()> {
         let cfg = cfg()?;
         let mut ledger = Ledger::new();
         let mut events = Vec::new();
-        // Prefill (modeled), two graphed decode steps, prefill again, a graphed step.
-        let first = modeled_pass(&cfg, &mut ledger, &mut events)?;
-        assert!(first[0], "nothing is known at the first section");
-        assert!(enter_external(&mut ledger, &mut events), "a graphed step after modeled sections enters fenced");
-        graphed_step(&cfg, &mut events)?;
-        assert!(ledger.dirty(), "the ledger knows nothing after a graphed step");
-        assert!(enter_external(&mut ledger, &mut events), "so does the next graphed step");
-        graphed_step(&cfg, &mut events)?;
-        let after = modeled_pass(&cfg, &mut ledger, &mut events)?;
-        assert!(after[0], "the first modeled section after a graphed step fences first");
-        // Then the ledger prunes again: only the entry and the dense layer fence.
-        assert_eq!(after.iter().filter(|fenced| **fenced).count(), 2);
-        assert!(enter_external(&mut ledger, &mut events));
-        graphed_step(&cfg, &mut events)?;
-        assert_eq!(hazards(&events), Vec::<String>::new());
-        // Whatever modeled section comes first after an unmodeled owner, it fences.
-        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::REMOTE_ROUTE, Shape::REMOTE_LAND, Shape::mla(0)?, Shape::mla(1)?] {
-            let mut ledger = Ledger::new();
-            ledger.enter(&Shape::BEGIN)?;
-            ledger.forget();
-            assert!(ledger.dirty() && ledger.enter(&shape)?, "{shape:?}");
+        // Packed prefill (three units in flight), then graphed decode steps.
+        let routes = vec![FfnRoute::Local; cfg.layers];
+        let units = sequence_units(4096, 1024, 3, cfg.layers)?;
+        let prefill = prefill_schedule(&routes, &units, 3)?.iter().filter_map(|step| match *step {
+            Step::Begin { .. } => Some(Ok(Some(Shape::BEGIN))),
+            Step::Attention { layer, .. } => Some(attention(&cfg, layer).map(Some)),
+            Step::Local { layer, .. } => Some(Ok(Some(ffn(&cfg, layer)))),
+            _ => None,
+        }).collect::<Result<Vec<_>>>()?;
+        step_fences(&mut ledger, &mut events, prefill.clone())?;
+        for _ in 0..3 {
+            assert_eq!(step_fences(&mut ledger, &mut events, graphed_step(&cfg)?)?, 1, "steady graphed decode");
         }
+        // A draft wave (unmodeled owner), a graphed verify, graphed decodes.
+        assert_eq!(step_fences(&mut ledger, &mut events, vec![None])?, 1);
+        assert_eq!(step_fences(&mut ledger, &mut events, graphed_step(&cfg)?)?, 2, "verify after the draft wave");
+        assert_eq!(step_fences(&mut ledger, &mut events, graphed_step(&cfg)?)?, 1);
+        // Prefill again straight after a graphed step, then a graphed step.
+        step_fences(&mut ledger, &mut events, prefill)?;
+        assert_eq!(step_fences(&mut ledger, &mut events, graphed_step(&cfg)?)?, 1);
+        assert_eq!(hazards(&events), Vec::<String>::new());
+        // The steady fence is the dense layer's: the entry and every other
+        // section of a graphed step enter unfenced.
+        let mut fenced = Vec::new();
+        for section in graphed_step(&cfg)?.into_iter().flatten() { fenced.push(ledger.enter(&section)?); }
+        assert_eq!(fenced.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i).collect::<Vec<_>>(), vec![2]);
+        // Unfenced graphed steps race; the old planes through the ledger
+        // would still fence at every attention-to-FFN boundary (44 a step).
+        let bare = graphed_step(&cfg)?.into_iter().flatten().map(Event::Section).collect::<Vec<_>>();
+        assert!(!hazards(&bare).is_empty());
+        let old = |cfg: &Ernie55FlashConfig| -> Result<Vec<Option<Shape>>> {
+            let mut out = vec![Some(OLD_GRAPHED_BEGIN)];
+            for layer in 0..cfg.layers {
+                out.push(Some(attention(cfg, layer)?));
+                out.push(Some(if layer < cfg.first_dense { Shape::DENSE } else { OLD_GRAPHED_ROUTED }));
+            }
+            Ok(out)
+        };
+        let mut ledger = Ledger::new();
+        let mut events = Vec::new();
+        step_fences(&mut ledger, &mut events, old(&cfg)?)?;
+        assert_eq!(step_fences(&mut ledger, &mut events, old(&cfg)?)?, 44);
+        assert_eq!(hazards(&events), Vec::<String>::new());
         Ok(())
     }
 
-    /// The graphed pair step in the code: it enters through `enter_external`,
-    /// never through the ledger, fences after its embedding swap and after
-    /// every later exchange use, and so leaves the ledger unknown.
+    /// Spans of every `graphs.run(` call in `body`, to the matching paren.
+    fn captured(body: &str) -> Vec<&str> {
+        body.match_indices("graphs.run(").map(|(at, needle)| {
+            let mut depth = 0usize;
+            let open = at + needle.len() - 1;
+            let close = body[open..].char_indices().find_map(|(i, c)| {
+                match c { '(' => depth += 1, ')' => { depth -= 1; if depth == 0 { return Some(open + i); } } _ => {} }
+                None
+            }).expect("balanced graphs.run call");
+            &body[at..=close]
+        }).collect()
+    }
+
+    /// The graphed step in the code: it enters the ledger before each
+    /// section's first push, with the ledger's planes, and every exchange op
+    /// and fence is eager, outside any captured launch, so replays issue the
+    /// same pushes, waits and fences as the first run.
     #[test]
-    fn graphed_pair_step_stays_outside_the_ledger_between_fences() {
+    fn graphed_pair_step_enters_the_ledger_with_eager_exchange_ops() {
         let executor = include_str!("../executor.rs");
         let graphed = body(executor, "unsafe fn execute_resident_graphed(");
-        in_order(graphed, &["self.enter_external()?",
-            "self.begin_resident_tokens(unit_slot, &step.tokens, PairTransportAdmission::VHA)?",
-            "self.fence_section()?"]);
-        assert!(!graphed.contains("self.enter(") && !graphed.contains("self.ledger"));
-        let last_exchange = graphed.rfind("self.meet.sum(").unwrap().max(graphed.rfind("self.exchange.push(").unwrap());
-        assert!(graphed[last_exchange..].contains("self.fence_section()?"), "the last exchange use is fenced");
-        assert!(graphed.matches("self.fence_section()?").count() >= 5);
+        in_order(graphed, &["self.enter(receive::Shape::BEGIN)?",
+            "self.begin_resident_tokens(unit_slot, &step.tokens, receive::BEGIN_SLOT)?",
+            "for layer in 0..cfg.layers {", "self.enter(match cfg.mla_owner(layer, 2) {",
+            "Some(owner) => receive::Shape::mla(owner)?", "None => receive::Shape::HCA",
+            // MLA: the owner pushes its delta on OUTPUT; the non-owner waits
+            // and its captured post reads the plane; then the routed FFN.
+            "if let Some(owner) = cfg.mla_owner(layer, 2) {", "let slot = receive::ATTENTION_SLOTS[1];",
+            "self.exchange.push(owner, slot,", "self.exchange.wait(other, slot)?", "self.exchange.recv(other, slot)?",
+            "Section::HcaPostAndRoute", "attn.post(bucket_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
+            "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0],", "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1],",
+            // HCA: VHA meet, captured finish, output meet, then the FFN.
+            "} else {", "self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0],", "Section::HcaFinish",
+            "self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1],",
+            "self.enter(if dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?",
+            "Section::HcaPostAndRoute", "let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };",
+            "self.meet.sum(&self.exchange, shared,", "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1],"]);
+        assert_eq!(graphed.matches("self.enter(").count(), 4);
+        assert_eq!(graphed.matches("self.meet.sum(").count(), 6);
+        assert_eq!(graphed.matches("self.exchange.push(").count() + graphed.matches("self.exchange.wait(").count(), 2);
+        for absent in ["fence_section", "enter_external", "self.ledger", "PairTransportAdmission::"] {
+            assert!(!graphed.contains(absent), "{absent}");
+        }
+        let launches = captured(graphed);
+        assert!(launches.len() >= 9);
+        for launch in launches {
+            for eager in ["meet.", "exchange.push", "exchange.wait", "exchange.recv", "fence", "enter("] {
+                assert!(!launch.contains(eager), "{eager} inside a captured launch: {launch}");
+            }
+        }
         in_order(body(executor, "fn enter_external("), &["if self.ledger.dirty()", "self.fence_section()?",
             "self.ledger.forget()"]);
     }
