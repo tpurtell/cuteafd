@@ -48,7 +48,7 @@ async fn prefill_purge_precedes_each_warm_up_and_timed_request() {
         let purge = || { purged_at.lock().unwrap().push(seen.load(Ordering::SeqCst)); Ok(()) };
         let options = cuteafd_bench::sweep::PrefillOptions { repeat: true, purge: Some(&purge), idle_seconds: 0.03 };
         let started = std::time::Instant::now();
-        let sweep = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-test-key"), &[], false, false, &[256, 512], &options, false,
+        let sweep = cuteafd_bench::sweep::run_windowed(&base, Some("sweep-test-key"), 1, &[], false, false, &[256, 512], &options, false,
             cuteafd_bench::sweep::TOKENS, Some(Box::new(move || {
                 record.lock().unwrap().push(counter.load(Ordering::SeqCst));
                 Ok(())
