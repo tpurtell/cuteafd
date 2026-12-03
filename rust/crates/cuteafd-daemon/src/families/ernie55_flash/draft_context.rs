@@ -690,4 +690,108 @@ mod tests {
         assert_eq!(fixture.events()?.matches('S').count(), ready_s);
         Ok(())
     }
+
+    /// One prompt stream cut into units of `width` rows. Each member is a
+    /// (slot, first position, rows) span appended in stream order; a unit
+    /// carries the parts of every member inside it (mixed member spans).
+    fn cut(members: &[(usize, u64, usize)], width: usize) -> Vec<Vec<Append>> {
+        let total: usize = members.iter().map(|m| m.2).sum();
+        let mut units = Vec::new();
+        for unit in (0..total).step_by(width) {
+            let end = (unit + width).min(total);
+            let mut base = 0;
+            let mut appends = Vec::new();
+            for &(slot, start, rows) in members {
+                let (lo, hi) = (base.max(unit), (base + rows).min(end));
+                if lo < hi {
+                    appends.push(Append { slot, start: start + (lo - base) as u64, first: lo - unit, rows: hi - lo });
+                }
+                base += rows;
+            }
+            units.push(appends);
+        }
+        units
+    }
+
+    /// Deterministic finite BF16 KV row for (slot, position): identical bytes
+    /// whatever unit carries the row.
+    fn kv_row(slot: usize, position: u64) -> Vec<u8> {
+        (0..512u64).flat_map(|col| {
+            let mut x = (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ position.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ col;
+            x ^= x >> 31; x = x.wrapping_mul(0x94D0_49BB_1331_11EB); x ^= x >> 29;
+            let value = ((x % 4001) as f32 - 2000.0) / 512.0;
+            ((value.to_bits() >> 16) as u16).to_ne_bytes()
+        }).collect()
+    }
+
+    /// Hardware ring proof (#217): the native FP8 ring writer leaves the same
+    /// physical ring bytes and frontiers for wide units as for 128-row units,
+    /// including wrap, mixed member spans, partial tails, live continuation
+    /// and a cold mid-sequence start of at least one full window.
+    #[test]
+    #[ignore = "requires CUTEAFD_NATIVE_LIB and a GPU"]
+    fn native_ring_bytes_match_across_unit_widths() -> Result<()> {
+        use crate::shared::memory::device::Allocation;
+        // SAFETY: the runner supplies the sealed native library of this build.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let device = Device { id: 0, library: &library };
+        let stream = Stream::new(device)?;
+        let writer = device.run(|| library.v41_dspark_cache())?;
+        let ring_bytes = SLOTS * V41DsparkCache::SLOT_BYTES;
+        let source = Allocation::new(device, 4096 * 1024, Tag::prefix("ernie55_flash/test-ring-proof-source"))?;
+        let descriptors = Allocation::new(device, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::prefix("ernie55_flash/test-ring-proof-writes"))?;
+        let ring = Allocation::new(device, ring_bytes, Tag::prefix("ernie55_flash/test-ring-proof-ring"))?;
+        // (members, live frontiers before the prompt)
+        let cases: Vec<(Vec<(usize, u64, usize)>, Vec<(usize, u64)>)> = vec![
+            (vec![(0, 0, 8192 + 39)], vec![]),                                  // partial tail
+            (vec![(3, 1000, 300)], vec![(3, 1000)]),                            // live continuation, wrap
+            (vec![(1, 0, 1500), (7, 0, 77), (9, 0, 900), (2, 0, 128)], vec![]), // mixed member spans
+            (vec![(5, 256, 3000), (6, 64, 70)], vec![(5, 256), (6, 64)]),       // live, short live member
+            (vec![(11, 5000, 300)], vec![]),                                    // cold mid-sequence, >= one window
+            (vec![(12, 777, 128)], vec![]),                                     // cold exactly one window
+        ];
+        let run = |members: &[(usize, u64, usize)], live: &[(usize, u64)], width: usize| -> Result<(Vec<u8>, [Option<u64>; SLOTS])> {
+            let mut frontiers = [None; SLOTS];
+            for &(slot, end) in live { frontiers[slot] = Some(end); }
+            library.copy_h2d(ring.buffer, &vec![0u8; ring_bytes])?;
+            for appends in cut(members, width) {
+                let rows = appends.iter().map(|a| a.first + a.rows).max().unwrap();
+                let mut bytes = vec![0u8; rows * 1024];
+                for a in &appends {
+                    for r in 0..a.rows {
+                        bytes[(a.first + r) * 1024..(a.first + r + 1) * 1024].copy_from_slice(&kv_row(a.slot, a.start + r as u64));
+                    }
+                }
+                library.copy_h2d(source.buffer, &bytes)?;
+                let writes = Writes::plan(&frontiers, width.max(128), rows, &appends)?;
+                let mut encoded = vec![0u8; cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES];
+                writes.encode(&mut encoded)?;
+                library.copy_h2d(descriptors.buffer, &encoded)?;
+                device.run(|| unsafe { writer.launch(source.buffer, descriptors.buffer, ring.buffer, rows as u32, SLOTS as u32, stream.raw) })?;
+                stream.drain()?;
+                frontiers = writes.next;
+            }
+            let mut image = vec![0u8; ring_bytes];
+            library.copy_d2h_quiescent(&mut image, ring.buffer)?;
+            Ok((image, frontiers))
+        };
+        for (members, live) in &cases {
+            let (narrow, narrow_frontiers) = run(members, live, 128)?;
+            assert!(narrow.iter().any(|b| *b != 0), "{members:?}: ring writer wrote nothing");
+            for width in [256, 512, 1024, 2048, 2752, 4096] {
+                let (wide, wide_frontiers) = run(members, live, width)?;
+                assert_eq!(wide_frontiers, narrow_frontiers, "{members:?} width {width}: frontiers");
+                let first = wide.iter().zip(&narrow).position(|(a, b)| a != b);
+                assert!(first.is_none(), "{members:?} width {width}: ring byte {first:?} differs");
+            }
+            eprintln!("ring proof {members:?}: equal at 128/256/512/1024/2048/2752/4096");
+        }
+        // Live gaps are refused before any write, at every width.
+        let mut frontiers = [None; SLOTS];
+        frontiers[3] = Some(1000);
+        for width in [128, 4096] {
+            assert!(Writes::plan(&frontiers, width, 128, &[Append { slot: 3, start: 1001, first: 0, rows: 128 }]).is_err());
+        }
+        Ok(())
+    }
 }
