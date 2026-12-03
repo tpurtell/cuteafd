@@ -1492,7 +1492,8 @@ if [[ "$family" == ernie55_flash ]]; then
   [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
   [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "ERNIE requires unrestricted prefill packing"
-  [[ "$(get PREFILL_WAVES 1)" == 1 ]] || release_die "ERNIE requires exactly one prefill wave"
+  # 1 RTX + Sparks runs the shared prefill depth; the planner admits the waves (one unit without Sparks).
+  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-4]$ ]] || release_die "ERNIE PREFILL_WAVES must be 1 to 4"
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)$(get SPARK_DECODE_REPLY_FORMAT)" ]] ||
     release_die "ERNIE Spark replies require native FP32 (do not set a reply format override)"
   [[ -z "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]] || release_die "ERNIE uses only its bundled dSpark"
@@ -2260,8 +2261,13 @@ if [[ $family == ernie55_flash ]]; then
   [[ "$decode_graphs" == off || "$(get HOST_CACHE_BYTES 0)" == 0 ]] ||
     release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
   if [[ "$decode_graphs" == on && -z "$(get GPU_GRAPH_RESERVE)" ]]; then
+    # The graph working set was measured at one 128-row intake unit. That is the
+    # automatic shape without Sparks; with Sparks (three reserve units) it must be pinned.
+    ernie_measured_rows=128 ernie_measured_waves=1
+    [[ "$ranks" == 0 ]] || ernie_measured_rows='' ernie_measured_waves=''
     [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
-       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS 128)" == 128 ]] ||
+       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS "$ernie_measured_rows")" == 128 &&
+       "$(get PREFILL_WAVES "$ernie_measured_waves")" == 1 ]] ||
       release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
   fi
 fi

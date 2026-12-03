@@ -65,23 +65,87 @@ pub(super) struct DraftContext<'a> {
     stream: Rc<Stream<'a>>,
     scratch: DeviceArena<'a, arena_class::ReadWrite>,
     rings: DeviceArena<'a, arena_class::FixedPool>,
-    /// Admitted tap rows: one whole target intake unit.
+    /// Admitted tap rows: one whole target intake unit per tap slot.
     capacity: usize,
     write_host: HostAllocation<'a>,
-    upload_fence: super::UploadFence<'a>,
     writer: V41DsparkCache<'a>,
     frontiers: [Option<u64>; SLOTS],
     poisoned: bool,
-    flight: Flight,
+    flights: Flights,
+    /// Ring writes queued by an ordered commit whose completion has not been observed.
+    unsettled: bool,
+    /// Fences the pinned descriptor image: an ordered commit's upload is
+    /// awaited by event before the image is rewritten, never by a stream drain.
+    upload_fence: super::UploadFence<'a>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Flight {
     #[default] Idle,
-    Capturing { rows: usize, next: [usize; STAGES] },
+    Capturing { rows: usize, positions: usize, next: [usize; STAGES] },
     Projected(usize),
 }
-pub(super) struct Commit<'p, 'a> { ctx: &'p mut DraftContext<'a>, rows: usize, writes: Writes }
+
+/// One flight per admitted prefill wave. A unit's taps and positions stay in
+/// its own slot from capture until its commit; nothing in flight is shared.
+/// The projection and KV staging is single and belongs to the one slot being
+/// committed, so at most one flight is projected at a time.
+#[derive(Debug)]
+struct Flights(Vec<Flight>);
+impl Flights {
+    fn new(slots: usize) -> Self { Self(vec![Flight::Idle; slots]) }
+    fn idle(&self) -> bool { self.0.iter().all(|flight| *flight == Flight::Idle) }
+    fn reset(&mut self) { self.0.fill(Flight::Idle); }
+    fn get(&mut self, slot: usize) -> Result<&mut Flight> {
+        self.0.get_mut(slot).context("ERNIE tap slot exceeds the admitted prefill waves")
+    }
+    fn begin(&mut self, slot: usize, rows: usize, capacity: usize) -> Result<()> {
+        let flight = self.get(slot)?;
+        ensure!(*flight == Flight::Idle && (1..=capacity).contains(&rows), "ERNIE tap capacity or staging ownership");
+        *flight = Flight::Capturing { rows, positions: 0, next: [0; STAGES] };
+        Ok(())
+    }
+    /// The slot rows receiving the next contiguous positions.
+    fn positions(&mut self, slot: usize, first: usize, rows: usize) -> Result<Range<usize>> {
+        let Flight::Capturing { rows: total, positions, .. } = self.get(slot)? else { anyhow::bail!("ERNIE no open tap capture"); };
+        let end = first.checked_add(rows).context("ERNIE target tap extent")?;
+        ensure!(rows > 0 && first == *positions && end <= *total, "ERNIE target tap position order");
+        *positions = end;
+        Ok(first..end)
+    }
+    /// The slot rows receiving tap `index`: after their positions and the earlier taps.
+    fn tap(&mut self, slot: usize, index: usize, first: usize, rows: usize) -> Result<Range<usize>> {
+        let Flight::Capturing { rows: total, positions, next } = self.get(slot)? else { anyhow::bail!("ERNIE no open tap capture"); };
+        let end = first.checked_add(rows).context("ERNIE target tap extent")?;
+        ensure!(rows > 0 && index < STAGES && first == next[index] && end <= *total && *positions >= end
+            && (index == 0 || next[index - 1] >= end), "ERNIE target tap wave order");
+        next[index] = end;
+        Ok(first..end)
+    }
+    /// Complete rows of `slot`, with the shared projection staging free.
+    fn captured(&mut self, slot: usize) -> Result<usize> {
+        ensure!(!self.0.iter().any(|flight| matches!(flight, Flight::Projected(_))),
+            "ERNIE draft projection staging belongs to an uncommitted unit");
+        let Flight::Capturing { rows, positions, next } = *self.get(slot)? else { anyhow::bail!("ERNIE no open target taps"); };
+        ensure!(positions == rows && next == [rows; STAGES], "ERNIE incomplete target taps");
+        Ok(rows)
+    }
+    fn project(&mut self, slot: usize) -> Result<()> {
+        let rows = self.captured(slot)?;
+        *self.get(slot)? = Flight::Projected(rows);
+        Ok(())
+    }
+    fn staged(&mut self, slot: usize) -> Result<usize> {
+        let Flight::Projected(rows) = *self.get(slot)? else { anyhow::bail!("ERNIE draft KV has not been projected"); };
+        Ok(rows)
+    }
+    fn publish(&mut self, slot: usize) -> Result<()> {
+        self.staged(slot)?;
+        *self.get(slot)? = Flight::Idle;
+        Ok(())
+    }
+}
+pub(super) struct Commit<'p, 'a> { ctx: &'p mut DraftContext<'a>, slot: usize, rows: usize, writes: Writes }
 
 fn subview(buffer: Buffer, range: Range<usize>) -> Result<Buffer> {
     ensure!(range.start < range.end && range.end <= buffer.bytes, "ERNIE tap row view");
@@ -100,17 +164,19 @@ impl<'a> DraftContext<'a> {
     pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_layout: &WeightArenaLayout, descriptors: usize) -> Result<Self> {
         use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
         let device = stream.device;
-        let capacity = context.view("positions").context("ERNIE tap positions plane")?.bytes() / 4;
-        ensure!(*ring_layout == draft_ring_arena(rank)? && *context == draft_context_arena(rank, capacity)?,
+        let capacity = context.view("positions.0").context("ERNIE tap positions plane")?.bytes() / 4;
+        let slots = (0..).take_while(|slot| context.view(&format!("positions.{slot}")).is_some()).count();
+        ensure!(*ring_layout == draft_ring_arena(rank)? && *context == draft_context_arena(rank, capacity, slots)?,
             "ERNIE tap/ring admission differs from its physical plan");
+        let upload_fence = super::UploadFence::new(device)?;
         device.run(|| {
             let scratch = workspace_arena(device.library, context.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-taps"))?;
             let rings = DeviceArena::new(device, ring_layout.clone(), ArenaTag::drafter_kv("ernie55_flash/dspark-rings"))?;
             let writer = device.library.v41_dspark_cache()?;
             ensure!(descriptors == cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, "ERNIE pinned descriptor size");
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
-            let upload_fence = super::UploadFence::new(device)?;
-            let mut out = Self { device, stream, scratch, rings, capacity, write_host, upload_fence, writer, frontiers: [None; SLOTS], poisoned: false, flight: Flight::Idle };
+            let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, frontiers: [None; SLOTS], poisoned: false,
+                flights: Flights::new(slots), unsettled: false, upload_fence };
             for stage in 0..STAGES {
                 let ring = out.ring(stage)?;
                 // SAFETY: cold and restored physical images include every byte, even invalid ring rows.
@@ -148,7 +214,6 @@ impl<'a> DraftContext<'a> {
             self.stream.drain()
         });
         self.finish_copy(result)?;
-        self.upload_fence.clear();
         self.frontiers[slot] = None;
         Ok(())
     }
@@ -159,12 +224,14 @@ impl<'a> DraftContext<'a> {
         subview(self.ring(stage)?, slot * width..(slot + 1) * width)
     }
 
+    /// The outcome of a drain of this context's stream: either way no
+    /// descriptor upload is still in flight.
     fn finish_copy(&mut self, result: Result<()>) -> Result<()> {
         if result.is_err() {
             self.poisoned = true;
             self.stream.drain_or_abort("ERNIE draft prefix transfer");
-            self.upload_fence.clear();
         }
+        self.upload_fence.clear();
         result
     }
 
@@ -172,7 +239,15 @@ impl<'a> DraftContext<'a> {
     /// invalid rows, and an explicit end/valid-length/cursor record. Prefix
     /// readers and writers share this same stream; returns after its drain.
     pub fn transfer_mark(&mut self, slot: usize, end: u64, mark: Buffer, capture: bool) -> Result<()> {
-        ensure!(matches!(self.flight, Flight::Idle), "ERNIE draft prefix during staged writes");
+        ensure!(self.flights.idle(), "ERNIE draft prefix during staged writes");
+        // The transfer reuses the pinned descriptor image and reads the rings.
+        self.settle()?;
+        if let Err(error) = self.upload_fence.wait_before_reuse() {
+            self.poisoned = true;
+            self.stream.drain_or_abort("ERNIE draft staging upload fence");
+            self.upload_fence.clear();
+            return Err(error);
+        }
         let current = self.frontier(slot)?;
         let header = cursor_image(end);
         let ring_bytes = V41DsparkCache::SLOT_BYTES;
@@ -182,12 +257,6 @@ impl<'a> DraftContext<'a> {
         let meta = subview(mark, header_start..mark.bytes)?;
         let device = self.device;
         let stream = self.stream.raw;
-        if let Err(error) = self.upload_fence.wait_before_reuse() {
-            self.poisoned = true;
-            self.stream.drain_or_abort("ERNIE draft staging upload fence");
-            self.upload_fence.clear();
-            return Err(error);
-        }
         if !capture {
             // A failed transport still poisons and drains. A stale cursor is a
             // read-only validation failure before any live ring is modified.
@@ -196,7 +265,6 @@ impl<'a> DraftContext<'a> {
                 self.stream.drain()
             });
             self.finish_copy(header_read)?;
-            self.upload_fence.clear();
             ensure!(self.write_host.bytes()[..header.len()] == header, "ERNIE draft prefix cursor mismatch");
         }
         let result = device.run(|| unsafe {
@@ -213,69 +281,83 @@ impl<'a> DraftContext<'a> {
             self.stream.drain()
         });
         self.finish_copy(result)?;
-        self.upload_fence.clear();
         if !capture { self.frontiers[slot] = Some(end); }
         Ok(())
     }
 
-    pub fn begin(&mut self, rows: usize) -> Result<()> {
-        ensure!(!self.poisoned && matches!(self.flight, Flight::Idle) && (1..=self.capacity).contains(&rows),
-            "ERNIE tap capacity or staging ownership");
-        self.flight = Flight::Capturing { rows, next: [0; STAGES] };
-        Ok(())
+    /// Admitted tap slots: the prefill waves that may be in flight.
+    pub fn slots(&self) -> usize { self.flights.0.len() }
+
+    pub fn begin(&mut self, slot: usize, rows: usize) -> Result<()> {
+        ensure!(!self.poisoned, "ERNIE draft staging poisoned");
+        self.flights.begin(slot, rows, self.capacity)
     }
 
     pub fn cancel_staging(&mut self) -> Result<()> {
         ensure!(!self.poisoned, "ERNIE draft staging poisoned");
         let result = self.stream.drain();
         self.finish_copy(result)?;
-        self.upload_fence.clear();
-        self.flight = Flight::Idle;
+        self.unsettled = false;
+        self.flights.reset();
+        Ok(())
+    }
+
+    /// Observe the completion of ring writes queued by ordered commits. A
+    /// failure poisons the rank: its host frontiers already name those writes.
+    pub fn settle(&mut self) -> Result<()> {
+        ensure!(!self.poisoned, "ERNIE draft staging poisoned");
+        if !self.unsettled { return Ok(()); }
+        let result = self.stream.drain();
+        self.finish_copy(result)?;
+        self.unsettled = false;
         Ok(())
     }
 
     /// # Safety
-    /// A complete target residual for this physical wave and its position
-    /// vector are retained on the context stream until both reads finish.
-    pub unsafe fn capture(&mut self, layer: usize, residual: Buffer, positions: Buffer,
-        first: usize, rows: usize) -> Result<()> {
+    /// The position vector of this physical wave is retained on the context
+    /// stream, ordered before any later rewrite, until the read finishes.
+    pub unsafe fn capture_positions(&mut self, slot: usize, positions: Buffer, first: usize, rows: usize) -> Result<()> {
+        ensure!(!self.poisoned && positions.device_id == self.device.id && positions.bytes >= rows.saturating_mul(4),
+            "ERNIE target tap position device or extent");
+        let saved = self.plane(&format!("positions.{slot}"))?;
+        let range = self.flights.positions(slot, first, rows)?;
+        let saved = subview(saved, range.start * 4..range.end * 4)?;
+        // SAFETY: disjoint slot-owned destination and the caller's retained source on this stream.
+        self.device.run(|| unsafe { self.device.library.copy_d2d_async(saved, positions, rows * 4, self.stream.raw) })
+    }
+
+    /// # Safety
+    /// A complete target residual for this physical wave is retained on the
+    /// context stream until the read finishes. Its positions were captured.
+    pub unsafe fn capture(&mut self, slot: usize, layer: usize, residual: Buffer, first: usize, rows: usize) -> Result<()> {
         ensure!(!self.poisoned && (40..=42).contains(&layer) && rows > 0, "ERNIE target tap layer");
         let index = layer - 40;
-        let Flight::Capturing { rows: total, next } = &self.flight else { anyhow::bail!("ERNIE no open tap capture"); };
-        let end = first.checked_add(rows).context("ERNIE target tap extent")?;
-        ensure!(first == next[index] && end <= *total && (index == 0 || next[index-1] >= end),
-            "ERNIE target tap wave order");
         let source = subview(residual, 0..rows * 4 * 4096 * 2)?;
-        let dst = subview(self.plane("taps")?, first * 3 * 4096 * 2..end * 3 * 4096 * 2)?;
-        ensure!(source.device_id == self.device.id && positions.device_id == self.device.id && positions.bytes >= rows * 4,
-            "ERNIE target tap device or extent");
+        ensure!(source.device_id == self.device.id, "ERNIE target tap device");
+        let taps = self.plane(&format!("taps.{slot}"))?;
+        let range = self.flights.tap(slot, index, first, rows)?;
+        let dst = subview(taps, range.start * 3 * 4096 * 2..range.end * 3 * 4096 * 2)?;
         self.device.run(|| unsafe {
-            if index == 0 {
-                let saved = subview(self.plane("positions")?, first*4..end*4)?;
-                self.device.library.copy_d2d_async(saved, positions, rows * 4, self.stream.raw)?;
-            }
             self.device.library.glm_dflash_tap_mean(source.ptr, dst.ptr, rows, 4096, 4, 3 * 4096, index * 4096, self.stream.raw)
-        })?;
-        if let Flight::Capturing { next, .. } = &mut self.flight { next[index] = end; }
-        Ok(())
+        })
     }
 
     /// # Safety
-    /// All target tap sources and the borrowed plain 8M MLA phase table
-    /// are ordered on the context stream.
-    pub unsafe fn project(&mut self, weights: &DraftWeights<'a>, plain_phase: Buffer) -> Result<()> {
-        let Flight::Capturing { rows, next } = self.flight else { anyhow::bail!("ERNIE no open target taps"); };
-        ensure!(!self.poisoned && next == [rows; STAGES] && plain_phase.bytes.is_multiple_of(256),
-            "ERNIE incomplete target taps or phase");
+    /// All target tap sources of `slot` and the borrowed plain 8M MLA phase
+    /// table are ordered on the context stream.
+    pub unsafe fn project(&mut self, slot: usize, weights: &DraftWeights<'a>, plain_phase: Buffer) -> Result<()> {
+        ensure!(!self.poisoned && plain_phase.bytes.is_multiple_of(256), "ERNIE draft staging poisoned or phase extent");
+        let rows = self.flights.captured(slot)?;
         let ctx = self;
         let phase_rows = plain_phase.bytes / 256;
-        let positions = ctx.plane("positions")?;
+        let positions = ctx.plane(&format!("positions.{slot}"))?;
+        let taps = ctx.plane(&format!("taps.{slot}"))?;
         let w = &weights.projections;
         let scratch = weights.projection_scratch.as_ref();
         ctx.device.run(|| unsafe {
             let raw = ctx.plane("projection")?;
             let main = ctx.plane("main_x")?;
-            w.project("model.mtp.feature_projection", rows, ctx.plane("taps")?, raw, scratch, &ctx.stream)?;
+            w.project("model.mtp.feature_projection", rows, taps, raw, scratch, &ctx.stream)?;
             ctx.device.library.cuda_ds4_rmsnorm_bf16_rne_async(raw, w.tensor("model.mtp.feature_norm.weight")?,
                 main, rows as i32, 4096, 1e-6, ctx.stream.raw)?;
             let projection = ctx.plane("kv_projection")?;
@@ -287,22 +369,25 @@ impl<'a> DraftContext<'a> {
             }
             Ok(())
         })?;
-        ctx.flight = Flight::Projected(rows);
-        Ok(())
+        ctx.flights.project(slot)
     }
 
-    pub fn prepare(&mut self, appends: &[Append]) -> Result<Commit<'_, 'a>> {
-        let Flight::Projected(rows) = self.flight else { anyhow::bail!("ERNIE draft KV has not been projected"); };
+    pub fn prepare(&mut self, slot: usize, appends: &[Append]) -> Result<Commit<'_, 'a>> {
         ensure!(!self.poisoned, "ERNIE draft KV staging poisoned");
+        let rows = self.flights.staged(slot)?;
         let writes = Writes::plan(&self.frontiers, self.capacity, rows, appends)?;
-        Ok(Commit { ctx: self, rows, writes })
+        Ok(Commit { ctx: self, slot, rows, writes })
     }
 }
 
 impl Commit<'_, '_> {
-    /// Queues all three stage cursors on the context stream without draining.
-    /// The host staging descriptor buffer is event-fenced against reuse; an error
-    /// poisons and drains the rank.
+    /// Queues all three stage cursors on the context stream without draining
+    /// and publishes the frontiers: every ring reader, the next projection
+    /// and the prefix transfer run on this same stream, after the writes, so
+    /// commits made in unit order are applied in unit order. The host staging
+    /// descriptor buffer is event-fenced against reuse; an error poisons and
+    /// drains the rank. A prefill owner settles before its submission's
+    /// frontier becomes visible.
     pub fn publish(self) -> Result<()> {
         let ctx = self.ctx;
         let device = ctx.device;
@@ -330,8 +415,8 @@ impl Commit<'_, '_> {
             return Err(error);
         }
         ctx.frontiers = self.writes.next;
-        ctx.flight = Flight::Idle;
-        Ok(())
+        ctx.unsettled = true;
+        ctx.flights.publish(self.slot)
     }
 }
 
@@ -351,7 +436,7 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128)?,
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1)?,
             &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
         let payload = STAGES * V41DsparkCache::SLOT_BYTES;
         let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
@@ -415,6 +500,98 @@ mod tests {
         Ok(())
     }
 
+    /// Each prefill wave owns a tap slot from capture to its ordered commit.
+    #[test]
+    fn tap_slots_fly_independently_and_commit_one_projection_at_a_time() -> Result<()> {
+        let mut flights = Flights::new(3);
+        assert!(flights.idle());
+        for (slot, rows) in [(0, 2752), (1, 2752), (2, 2688)] { flights.begin(slot, rows, 2752)?; }
+        // A busy slot, an unadmitted slot and an oversized unit are refused.
+        assert!(flights.begin(0, 128, 2752).is_err());
+        assert!(flights.begin(3, 128, 2752).is_err());
+        assert!(Flights::new(1).begin(0, 2816, 2752).is_err());
+        // Interleaved capture in schedule order: unit k taps layer L before unit k+1.
+        for index in 0..STAGES {
+            for (slot, rows) in [(0, 2752), (1, 2752), (2, 2688)] {
+                if index == 0 {
+                    // A tap never precedes its positions.
+                    assert!(flights.tap(slot, 0, 0, rows).is_err());
+                    assert_eq!(flights.positions(slot, 0, rows)?, 0..rows);
+                    assert!(flights.positions(slot, 0, rows).is_err());
+                }
+                assert!(flights.tap(slot, index, 0, rows + 64).is_err());
+                if index + 1 < STAGES { assert!(flights.tap(slot, index + 1, 0, rows).is_err()); }
+                assert_eq!(flights.tap(slot, index, 0, rows)?, 0..rows);
+                assert!(flights.tap(slot, index, 0, rows).is_err());
+            }
+            // Nothing is committed while a later tap is outstanding.
+            if index + 1 < STAGES { assert!(flights.captured(0).is_err()); }
+        }
+        assert!(flights.staged(0).is_err());
+        flights.project(0)?;
+        // The single projection staging belongs to slot 0 until it publishes.
+        assert!(flights.project(1).is_err() && flights.captured(2).is_err());
+        assert!(flights.publish(1).is_err());
+        assert_eq!(flights.staged(0)?, 2752);
+        flights.publish(0)?;
+        // The freed slot takes the next unit while the other two are still in flight.
+        flights.begin(0, 64, 2752)?;
+        assert_eq!(flights.0[1], Flight::Capturing { rows: 2752, positions: 2752, next: [2752; STAGES] });
+        flights.project(1)?;
+        flights.publish(1)?;
+        flights.project(2)?;
+        assert_eq!(flights.staged(2)?, 2688);
+        flights.publish(2)?;
+        assert!(!flights.idle());
+        flights.reset();
+        assert!(flights.idle());
+        // Verify waves append into one slot, positions with the first tap.
+        let mut verify = Flights::new(1);
+        verify.begin(0, 24, 128)?;
+        for (first, rows) in [(0, 8), (8, 16)] {
+            assert_eq!(verify.positions(0, first, rows)?, first..first + rows);
+            for index in 0..STAGES { verify.tap(0, index, first, rows)?; }
+        }
+        verify.project(0)?;
+        Ok(())
+    }
+
+    /// Commits publish in unit order: a later unit of a sequence cannot write
+    /// the ring before its predecessor, whichever slot holds its taps.
+    #[test]
+    fn slot_commits_extend_each_frontier_only_in_unit_order() -> Result<()> {
+        let frontiers = [None; SLOTS];
+        let units = [Append { slot: 7, start: 0, first: 0, rows: 2752 },
+            Append { slot: 7, start: 2752, first: 0, rows: 2752 },
+            Append { slot: 7, start: 5504, first: 0, rows: 2688 }];
+        // Out of order: unit 2 first is a cold mid-sequence window, then unit 1 is a gap.
+        let early = Writes::plan(&frontiers, 2752, 2688, &[units[2]])?.next;
+        assert!(Writes::plan(&early, 2752, 2752, &[units[1]]).is_err());
+        assert!(Writes::plan(&early, 2752, 2752, &[units[0]]).is_err());
+        let mut next = frontiers;
+        for (unit, rows) in units.iter().zip([2752, 2752, 2688]) {
+            next = Writes::plan(&next, 2752, rows, &[*unit])?.next;
+        }
+        assert_eq!(next[7], Some(8192));
+        Ok(())
+    }
+
+    /// The commit keeps the pinned descriptor image behind its upload fence,
+    /// never a stream drain, and leaves the final completion to `settle`.
+    #[test]
+    fn commit_fences_its_descriptor_upload_and_the_transfer_settles_first() {
+        let source = include_str!("draft_context.rs").split("#[cfg(test)]").next().unwrap();
+        let publish = source.split("pub fn publish(self)").nth(1).unwrap();
+        let order = ["ctx.upload_fence.wait_before_reuse()", "self.writes.encode(ctx.write_host.bytes_mut())",
+            "copy_h2d_async(descriptors", "ctx.upload_fence.record(&ctx.stream)", "ctx.writer.launch(",
+            "ctx.frontiers = self.writes.next", "ctx.unsettled = true", "ctx.flights.publish(self.slot)"];
+        let mut rest = publish;
+        for step in order { rest = rest.split_once(step).unwrap_or_else(|| panic!("missing or misordered {step}")).1; }
+        let transfer = source.split("pub fn transfer_mark(").nth(1).unwrap().split("pub fn begin(").next().unwrap();
+        assert!(transfer.find("self.flights.idle()").unwrap() < transfer.find("self.settle()?").unwrap());
+        assert!(transfer.find("self.settle()?").unwrap() < transfer.find("write_host").unwrap());
+    }
+
     /// A wider admitted unit stages taps for the whole unit. Each slot's span
     /// continues its frontier exactly as consecutive 128-row units would, the
     /// writer keeps only the final window, and a cold span needs a full window.
@@ -454,16 +631,16 @@ mod tests {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128)?,
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1)?,
             &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
         let before_s = fixture.events()?.matches('S').count();
         let before_l = fixture.events()?.matches('L').count();
         for step in 0..2u64 {
-            ctx.flight = Flight::Projected(16);
+            ctx.flights.0[0] = Flight::Projected(16);
             let spans: Vec<_> = (0..16).map(|slot| Append {
                 slot, start: step, first: slot, rows: 1,
             }).collect();
-            ctx.prepare(&spans)?.publish()?;
+            ctx.prepare(0, &spans)?.publish()?;
             assert!(ctx.upload_fence.is_pending());
             for slot in 0..16 {
                 assert_eq!(ctx.frontier(slot)?, Some(step + 1));
@@ -495,11 +672,11 @@ mod tests {
         fixture.immediate_copies(&library)?;
         let ready_s = fixture.events()?.matches('S').count();
         for step in 2..4u64 {
-            ctx.flight = Flight::Projected(16);
+            ctx.flights.0[0] = Flight::Projected(16);
             let spans: Vec<_> = (0..16).map(|slot| Append {
                 slot, start: step, first: slot, rows: 1,
             }).collect();
-            ctx.prepare(&spans)?.publish()?;
+            ctx.prepare(0, &spans)?.publish()?;
         }
         ctx.upload_fence.wait_before_reuse()?;
         assert_eq!(fixture.events()?.matches('S').count(), ready_s);
