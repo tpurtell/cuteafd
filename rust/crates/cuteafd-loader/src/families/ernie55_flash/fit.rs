@@ -380,23 +380,31 @@ pub fn measured_k8_graph_working_set(gpus: usize, sparks: usize, host: bool)
     -> Option<crate::placement::graph_reserve::WorkingSet> {
     if !serving_topology(gpus, sparks) { return None; }
     if host {
-        return HOST_GRAPH_CENSUS.iter().find(|(g, s, _)| (*g, *s) == (gpus, sparks)).and_then(|(_, _, set)| *set);
+        return HOST_GRAPH_CENSUS.iter().find(|((g, s, _, _), _)| (*g, *s) == (gpus, sparks)).map(|(_, set)| *set);
     }
-    Some(crate::placement::graph_reserve::WorkingSet {
-        w1: 84 << 20, step_growth: 14 << 20,
-        capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
-    })
+    Some(k8_graph_working_set(gpus))
 }
 
-/// C1 graph working set per (RTX, Sparks) with the retained host tier on:
-/// two device staging marks, with host captures and restores between graph
-/// launches. `None` is unmeasured: graph mode with retained host then needs
-/// an explicit per-rank GPU_GRAPH_RESERVE with a fixed pool and expert layers,
-/// or HOST_CACHE_BYTES=0, or DECODE_GRAPHS=off. Entries hold the same
-/// prefill shape graph_working_set admits for the host-off census, measured
-/// in the same run.
-const HOST_GRAPH_CENSUS: [(usize, usize, Option<crate::placement::graph_reserve::WorkingSet>); 2] =
-    [(1, 2, None), (2, 0, None)];
+const fn k8_graph_working_set(gpus: usize) -> crate::placement::graph_reserve::WorkingSet {
+    crate::placement::graph_reserve::WorkingSet {
+        w1: 84 << 20, step_growth: 14 << 20,
+        capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
+    }
+}
+
+/// Graph working set with the retained host tier on (two device staging
+/// marks, host captures and restores between graph launches), per measured
+/// (gpus, sparks, unit rows, waves) shape. The matched host-off/host-auto
+/// censuses at the shipping shapes (bounded repeated client, host hits with
+/// no restore failures) found the same capture geometry and the same W1,
+/// largest step and largest single capture in both arms, so each entry is
+/// the host-off working set. Other shapes with retained host are unmeasured:
+/// they need an explicit per-rank GPU_GRAPH_RESERVE with a fixed pool and
+/// expert layers, HOST_CACHE_BYTES=0, or DECODE_GRAPHS=off.
+const HOST_GRAPH_CENSUS: &[((usize, usize, usize, usize), crate::placement::graph_reserve::WorkingSet)] = &[
+    ((2, 0, TP2_DRAFT_UNIT_ROWS, 1), k8_graph_working_set(2)),
+    ((1, 2, 2752, 3), k8_graph_working_set(1)),
+];
 
 
 /// The common eager serving admission parameters, independent of CLI and
@@ -476,7 +484,11 @@ impl FitRequest {
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
-        measured_k8_graph_working_set(gpus, self.spark_bytes.len(), self.host_cache_enabled)
+        let shape = (gpus, self.spark_bytes.len(), self.stage_rows, self.prefill_waves as usize);
+        if self.host_cache_enabled {
+            return HOST_GRAPH_CENSUS.iter().find(|(measured, _)| *measured == shape).map(|(_, set)| *set);
+        }
+        measured_k8_graph_working_set(gpus, self.spark_bytes.len(), false)
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {
@@ -1356,35 +1368,35 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         assert!(FitRequest { drafter: false, ..measured.clone() }
             .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
-        // The host-off census is never charged for the retained-host shape.
-        let host_census = measured_k8_graph_working_set(gpus, sparks, true);
-        assert_eq!(host_census, FitRequest { host_cache_enabled: true, ..measured.clone() }
-            .graph_working_set(&cfg, CoreView::K8Compact));
-        assert!(measured.clone().for_eager_serving(&cfg, CoreView::K8Compact,
-            EagerServing { host_cache_enabled: true, ..graph_opts }).is_err());
+        // Retained host is charged only at its own measured shapes: the
+        // shipping default, not the C-stage 128 x 1 unit host-off admits.
         let host_graph_opts = EagerServing { host_cache_enabled: true, ..graph_opts };
-        match host_census {
-            Some(census) => {
-                let policies = (0..gpus).map(|rank| crate::placement::graph_reserve::resolve_working_set(
-                    None, None, None, rank, census)).collect::<std::result::Result<Vec<_>, _>>()?;
-                let admitted = FitRequest { graph_reserve: policies.clone(), ..measured.clone() }
-                    .for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
-                assert!(admitted.host_cache_enabled && admitted.graph_reserve == policies);
-                assert!(matches!(admitted.onboard, Onboard::Auto) && admitted.pool.requested.is_none());
-            }
-            None => {
-                // Unmeasured: an explicit total needs a fixed pool and layers.
-                let explicit = FitRequest { graph_reserve: (0..gpus).map(|rank|
-                    crate::placement::graph_reserve::resolve_working_set(Some("268435456"), None, None, rank, census))
-                    .collect::<std::result::Result<_, _>>()?, ..measured.clone() };
-                assert!(explicit.clone().for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts).is_err());
-                let mut fixed = FitRequest { onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }), ..explicit };
-                fixed.pool.requested = Some(2 << 20);
-                let admitted = fixed.for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
-                assert!(admitted.host_cache_enabled);
-                assert!(admitted.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == 256 << 20));
-            }
-        }
+        assert_eq!(FitRequest { host_cache_enabled: true, ..measured.clone() }
+            .graph_working_set(&cfg, CoreView::K8Compact), None);
+        assert!(measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts).is_err());
+        let (rows, waves) = if gpus == 1 { (2752, 3) } else { (TP2_DRAFT_UNIT_ROWS, 1) };
+        let shipping = FitRequest { stage_rows: rows, prefill_waves: waves, ..measured.clone() };
+        let host_census = measured_k8_graph_working_set(gpus, sparks, true).unwrap();
+        assert_eq!(Some(host_census), measured_k8_graph_working_set(gpus, sparks, false));
+        assert_eq!(FitRequest { host_cache_enabled: true, ..shipping.clone() }
+            .graph_working_set(&cfg, CoreView::K8Compact), Some(host_census));
+        let host_policies = (0..gpus).map(|rank| crate::placement::graph_reserve::resolve_working_set(
+            None, None, None, rank, host_census)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let admitted = FitRequest { graph_reserve: host_policies.clone(), ..shipping.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
+        assert!(admitted.host_cache_enabled && admitted.graph_reserve == host_policies);
+        assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+        assert!(matches!(admitted.onboard, Onboard::Auto) && admitted.pool.requested.is_none());
+        // Unmeasured host shape: an explicit total with a fixed pool and layers.
+        let explicit = FitRequest { graph_reserve: (0..gpus).map(|rank|
+            crate::placement::graph_reserve::resolve_working_set(Some("268435456"), None, None, rank, census))
+            .collect::<std::result::Result<_, _>>()?, ..measured.clone() };
+        assert!(explicit.clone().for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts).is_err());
+        let mut fixed = FitRequest { onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }), ..explicit };
+        fixed.pool.requested = Some(2 << 20);
+        let admitted = fixed.for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
+        assert!(admitted.host_cache_enabled);
+        assert!(admitted.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == 256 << 20));
         graph.pool.requested = Some((2 << 20) - UNIT_TOKENS);
         assert!(graph.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
     }

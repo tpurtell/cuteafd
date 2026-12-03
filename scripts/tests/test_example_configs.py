@@ -1204,8 +1204,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
         "MODEL_REVISION": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
         "CORE_VIEW": "k8-compact",
         "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
-        "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
-        "HOST_CACHE_BYTES": "0", "GATEWAY": "off",
+        "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto", "GATEWAY": "off",
     }
     if sparks == "2":
         for rank in range(2):
@@ -1213,8 +1212,8 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
             expected[f"SPARK_{rank}_LANE_A"] = f"192.0.2.{rank+1}"
     else:
         expected["EXPERT_BACKEND"] = "local"
-    # Exact set: omitting KV/drafter/graph/onboard keys deliberately tests the
-    # public FP8/dSpark/measured graph/auto-onboarding defaults.
+    # Exact set: omitting KV/drafter/graph/onboard/host keys deliberately tests the
+    # public FP8/dSpark/measured graph/auto-onboarding/retained-host defaults.
     assert keys(EXAMPLES / name) == expected
     assert name in QUALIFICATION
 
