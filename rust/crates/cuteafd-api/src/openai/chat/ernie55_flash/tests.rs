@@ -305,9 +305,28 @@ fn ernie_unresolved_calls_are_content_and_invalid_schemas_refused() {
         let parsed = parse(false, tools.clone(), vec![], stream, &[text, END]);
         assert_eq!((parsed.content.as_str(), parsed.calls.len(), parsed.error), (text, 0, None), "stream={stream}");
     }
-    let invalid = ToolDefinition { name: "f".into(), description: None, parameters: json!({"type":5}), strict: None };
-    let error = ErnieOutputParser::new(ErnieParserOptions { tools: Some(vec![invalid]), ..Default::default() }).unwrap_err();
-    assert!(error.contains("not a valid JSON schema"), "{error}");
+    let refused = |parameters: Value| {
+        let tool = ToolDefinition { name: "f".into(), description: None, parameters, strict: None };
+        ErnieOutputParser::new(ErnieParserOptions { tools: Some(vec![tool]), ..Default::default() }).unwrap_err()
+    };
+    assert!(refused(json!({"type":5})).contains("not a valid JSON schema"));
+    // Only local $defs/definitions references resolve as the decoder's
+    // root-scoped property validators do; other layouts are refused.
+    for parameters in [
+        json!({"type":"object","$id":"https://example.com/tool","properties":{"a":{"type":"string"}}}),
+        json!({"type":"object","properties":{"a":{"$id":"inner","type":"string"}}}),
+        json!({"type":"object","properties":{"a":{"type":"string"},"b":{"$ref":"#/properties/a"}}}),
+        json!({"type":"object","properties":{"a":{"$ref":"other.json#/x"}}}),
+        json!({"type":"object","$defs":{"s":{"$anchor":"s","type":"string"}},"properties":{"a":{"$ref":"#s"}}}),
+    ] {
+        assert!(refused(parameters.clone()).contains("unsupported reference layout"), "{parameters}");
+    }
+    // Property names and literal values that look like keywords are data.
+    let tool = ToolDefinition { name: "f".into(), description: None, strict: None, parameters: json!({"type":"object",
+        "definitions":{"k":{"type":"string"}},"properties":{"$id":{"$ref":"#/definitions/k"}}}) };
+    ErnieOutputParser::new(ErnieParserOptions { tools: Some(vec![tool]), ..Default::default() }).unwrap();
+    assert!(super::parser::unsupported_reference(&json!({"properties":{"x":{"const":{"$ref":"y","$id":"z"},
+        "enum":[{"$ref":"w"}],"default":{"$id":"v"}}}})).is_none());
 }
 
 #[test]
@@ -450,6 +469,24 @@ fn ernie_constraints_use_the_shared_structural_tag_path() {
         let error = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body).err().expect("refused");
         assert!(error.message.contains("admits a string and another JSON type"), "{property}: {}", error.message);
         assert!(request(json!({"tools":[tool]})).constraint.is_none());
+    }
+    // Root patternProperties: refused when a pattern governs a declared
+    // parameter (or does not compile); dropped losslessly otherwise.
+    for (pattern, refused) in [("^ci", true), ("[", true), ("^x-", false)] {
+        let parameters = json!({"type":"object","properties":{"city":{"type":"string","maxLength":20}},
+            "patternProperties":{pattern:{"type":"integer"}}});
+        let tool = json!({"type":"function","function":{"name":"f","parameters":parameters}});
+        let body = json!({"model":"ernie-test","messages":[{"role":"user","content":"Go"}],"tools":[tool],"tool_choice":"required"});
+        match build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body) {
+            // An invalid pattern is already refused as an invalid schema.
+            Err(error) => assert!(refused && (error.message.contains("patternProperties") || error.message.contains("regex")),
+                "{pattern}: {}", error.message),
+            Ok(built) => {
+                assert!(!refused, "{pattern}");
+                let grammar = format(&built)["elements"][2]["content"]["tags"][0]["content"]["json_schema"].clone();
+                assert_eq!(grammar["properties"], parameters["properties"], "declared constraints kept");
+            }
+        }
     }
     // A regex format is enforced, never rendered.
     let regex = request(json!({"response_format":{"type":"regex","regex":"[0-9]+"}}));

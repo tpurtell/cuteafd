@@ -2620,6 +2620,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -2746,6 +2779,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">boat</parameter><parameter name=\"count\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -2861,6 +2927,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">9</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -2972,6 +3071,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -3103,6 +3235,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">bike</parameter><parameter name=\"count\">1</parameter><parameter name=\"label\">null</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -3214,6 +3379,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -3345,6 +3543,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">2</parameter><parameter name=\"code\">ab</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -3472,6 +3703,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">walk</parameter><parameter name=\"count\">2</parameter><parameter name=\"code\">42</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -3583,6 +3847,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -3714,6 +4011,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"ratio\">0.5</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -3837,6 +4167,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -3971,6 +4334,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"stop\">{\"name\": \"Café\", \"minutes\": 10}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -4101,6 +4497,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"stop\">{\"minutes\": 10}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -4212,6 +4641,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -4343,6 +4805,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"level\">1</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -4466,6 +4961,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -4597,6 +5125,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter><parameter name=\"count\">2</parameter><parameter name=\"extra\">x</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -4712,6 +5273,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"plan\"><parameter name=\"mode\">car</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -4823,6 +5417,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -4952,6 +5579,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"note\"><parameter name=\"n\">3</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -5067,6 +5727,39 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"note\"><parameter name=\"data\">{\"a\": 1}</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
@@ -5178,6 +5871,39 @@
               "properties": {
                 "text": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
                 }
               }
             }
@@ -5307,12 +6033,500 @@
               }
             }
           }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
         }
       ],
       "text": "<ernie:tool_call>\n<invoke name=\"tag\"></invoke>\n</ernie:tool_call><|ernie:im_end|>",
       "truncated": false,
       "error": "CompletionParseError",
       "message": "Arguments for tool 'tag' do not match its schema"
+    },
+    {
+      "name": "defs_reference",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"route\"><parameter name=\"mode\">walk</parameter><parameter name=\"hops\">2</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "",
+      "complete": true,
+      "unparsed_tool_text": "",
+      "tool_calls": [
+        {
+          "name": "route",
+          "arguments": {
+            "mode": "walk",
+            "hops": 2
+          }
+        }
+      ]
+    },
+    {
+      "name": "defs_reference_enum_violation",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"route\"><parameter name=\"mode\">boat</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'route' do not match its schema"
+    },
+    {
+      "name": "defs_reference_range_violation",
+      "thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "plan",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode",
+                "count"
+              ],
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike",
+                    "car"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 3
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "maxItems": 3
+                },
+                "stop": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "minutes": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "unit": {
+                  "const": "km"
+                },
+                "level": {
+                  "enum": [
+                    1,
+                    "high"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "note",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "tag",
+            "parameters": {
+              "type": "object",
+              "minProperties": 1,
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "route",
+            "parameters": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "$defs": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "walk",
+                    "bike"
+                  ]
+                },
+                "hops": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "properties": {
+                "mode": {
+                  "$ref": "#/$defs/mode"
+                },
+                "hops": {
+                  "$ref": "#/$defs/hops"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "text": "<ernie:tool_call>\n<invoke name=\"route\"><parameter name=\"mode\">bike</parameter><parameter name=\"hops\">-1</parameter></invoke>\n</ernie:tool_call><|ernie:im_end|>",
+      "truncated": false,
+      "error": "CompletionParseError",
+      "message": "Arguments for tool 'route' do not match its schema"
     }
   ]
 }
