@@ -387,13 +387,12 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     fn embed_tokens(&self, slot: usize, tokens: &[u32], destination: Buffer) -> Result<()> {
         let b = self.slot(slot)?.buffer("tokens")?;
         let stream = &self.stream;
-        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
         stream.device.run(|| unsafe {
             // SAFETY: retained staging, valid ids and same lane stream.
             stream
                 .device
                 .library
-                .copy_h2d_reserved(b, &bytes, stream.raw)?;
+                .copy_h2d_reserved(b, super::mla::word_bytes(tokens), stream.raw)?;
             self.forward
                 .embed(b, destination, tokens.len(), stream)
         })

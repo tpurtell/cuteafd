@@ -244,6 +244,21 @@ impl<'a> TargetPhases<'a> {
     }
 }
 
+/// Plain 32-bit host metadata words.
+pub(super) trait Word: Copy {}
+impl Word for i32 {}
+impl Word for u32 {}
+
+/// The native-endian bytes of host metadata, borrowed in place (the same
+/// bytes as `to_ne_bytes` per word). Ordered staging copies them into its
+/// retained pinned storage before returning, so an upload needs no heap
+/// buffer of its own.
+pub(super) fn word_bytes<T: Word>(words: &[T]) -> &[u8] {
+    // SAFETY: `Word` is only implemented for 32-bit integers: no padding,
+    // every byte initialized, and u8 has no alignment; the result borrows `words`.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
+}
+
 /// Reuse the existing packed workspace arena for one serialized attention section.
 /// The owner is permanent for the stage, including reserved metadata staging.
 pub(crate) struct AttentionUnit<'a> {
@@ -334,12 +349,11 @@ impl<'a> AttentionUnit<'a> {
         );
         self.stream.device.run(|| {
             let upload = |name, data: &[i32]| -> Result<()> {
-                let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
                 // SAFETY: reserved stream-ordered staging owned by this section.
                 unsafe {
                     self.stream.device.library.copy_h2d_reserved(
                         self.buffer(name)?,
-                        &bytes,
+                        word_bytes(data),
                         self.stream.raw,
                     )
                 }
@@ -383,13 +397,12 @@ impl<'a> AttentionUnit<'a> {
                 ("sequence_ids", &batch.sequence_ids),
                 ("pages", &batch.pages),
             ] {
-                let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
                 // SAFETY: reserved staging, stream ordered exclusive workspace,
                 // copied into retained pinned storage before returning.
                 unsafe {
                     self.stream.device.library.copy_h2d_reserved(
                         self.buffer(name)?,
-                        &bytes,
+                        word_bytes(data),
                         self.stream.raw,
                     )?;
                 }
@@ -408,6 +421,17 @@ impl Drop for AttentionUnit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_words_borrow_their_native_bytes() {
+        let signed = [0, 1, -1, i32::MIN, i32::MAX, 0x0102_0304];
+        assert_eq!(word_bytes(&signed), signed.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>());
+        let unsigned = [0u32, 7, u32::MAX, 201215];
+        assert_eq!(word_bytes(&unsigned), unsigned.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>());
+        let pairs = [[1i32, 2], [-3, 4]];
+        assert_eq!(word_bytes(pairs.as_flattened()).len(), 16);
+        assert!(word_bytes::<i32>(&[]).is_empty());
+    }
 
     #[test]
     #[ignore = "requires an offline ERNIE native export receipt"]
