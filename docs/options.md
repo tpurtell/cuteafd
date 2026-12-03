@@ -172,7 +172,8 @@ host quota are admitted from the same selected geometry in the plan and at
 startup; live pinned owners, future selector pins and deferred score bytes
 share one host admission. Captured graphs hold no mark or snapshot storage
 (only rank-local FFN route/land sections), so graphs and retained host combine;
-graph mode charges the retained-host census (see ERNIE graph admission).
+at the automatic prefill shape graph mode charges the same reserve as host off
+(see ERNIE graph admission).
 
 ## Optional performance levers
 

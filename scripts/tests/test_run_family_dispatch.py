@@ -8334,13 +8334,14 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # min three 2752-row reserve units) and the C-stage 128 x 1 unit.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 1024, 1, True),
-    ("max", 2, 0, "PREFILL_ROWS=128\n", 128, 1, True),
+    # The C-stage unit is measured with the host tier off only.
+    ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\n", 128, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
     ("min", 1, 2, "", 2752, 3, True),
     ("min", 1, 2, "DECODE_GRAPHS=off\n", 2752, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=1024\nDECODE_GRAPHS=off\n", 1024, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=2752\nPREFILL_WAVES=1\nDECODE_GRAPHS=off\n", 2752, 1, False),
-    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\n", 128, 1, True),
+    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\nHOST_CACHE_BYTES=0\n", 128, 1, True),
 ])
 def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, waves, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
@@ -8351,7 +8352,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "fp8"),
-                        ("--draft-kv-cache", "fp8"), ("--host-cache-bytes", "0")]:
+                        ("--draft-kv-cache", "fp8"),
+                        ("--host-cache-bytes", "0" if "HOST_CACHE_BYTES=0" in extra else "auto")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     flags = ("true", "on") if graphs else ("false", "off")
