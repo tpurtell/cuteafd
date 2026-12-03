@@ -89,6 +89,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     pub(super) fn propose_draft(&mut self, sequences: &mut [DraftSeq<'_, Placement, Request>], timing: &mut DraftTiming) -> Result<Vec<Vec<u32>>> {
         self.require_live()?;
         ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE propose during target verify");
+        // The wave reuses the VHA plane and its own meets outside the ledger.
+        self.enter_external()?;
         let [left, right] = &mut self.ranks;
         let phases = [left.phases.mla.buffer, right.phases.mla.buffer];
         let [a,b] = [&mut left.draft, &mut right.draft].map(|lane| lane.as_mut());
