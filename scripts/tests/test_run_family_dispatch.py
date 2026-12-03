@@ -8334,13 +8334,14 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # min three 2752-row reserve units) and the C-stage 128 x 1 unit.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 1024, 1, True),
-    ("max", 2, 0, "PREFILL_ROWS=128\n", 128, 1, True),
+    # The C-stage unit is measured with the host tier off only.
+    ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\n", 128, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
     ("min", 1, 2, "", 2752, 3, True),
     ("min", 1, 2, "DECODE_GRAPHS=off\n", 2752, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=1024\nDECODE_GRAPHS=off\n", 1024, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=2752\nPREFILL_WAVES=1\nDECODE_GRAPHS=off\n", 2752, 1, False),
-    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\n", 128, 1, True),
+    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\nHOST_CACHE_BYTES=0\n", 128, 1, True),
 ])
 def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, waves, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
@@ -8351,7 +8352,8 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "fp8"),
-                        ("--draft-kv-cache", "fp8"), ("--host-cache-bytes", "0")]:
+                        ("--draft-kv-cache", "fp8"),
+                        ("--host-cache-bytes", "0" if "HOST_CACHE_BYTES=0" in extra else "auto")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     flags = ("true", "on") if graphs else ("false", "off")
@@ -8369,8 +8371,10 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
 
 @pytest.mark.parametrize("topology,rtx,sparks,layers", [("min", 1, 2, 19), ("max", 2, 0, 42)])
 @pytest.mark.parametrize("extra,graphs", [
+    # The shipping default: measured graphs with retained host at the automatic shape.
+    ("", "true"),
     ("DECODE_GRAPHS=off\n", "false"),
-    # The retained-host graph census run: an explicit reserve with a fixed pool and layers.
+    # The census run: an explicit reserve with a fixed pool and layers.
     ("GPU_GRAPH_RESERVE=1480589312\nPOOL_TOKENS=2097152\nRTX_EXPERT_LAYERS={layers}\n", "true"),
 ])
 def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, layers, extra, graphs):
@@ -8384,15 +8388,16 @@ def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, la
     # HOST_CACHE_BYTES defaults to auto for serving and the plan alike.
     assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
     assert f"--decode-graphs {graphs}" in serve
-    if graphs == "false":
+    if "GPU_GRAPH_RESERVE" not in extra:
         assert "--rtx-expert-layers auto" in serve and "--pool-tokens" not in serve
+        assert "CUTEAFD_GPU_GRAPH_RESERVE" not in result.stderr
     else:
         assert f"--rtx-expert-layers {layers}" in serve and "--pool-tokens 2097152" in serve
         assert "CUTEAFD_GPU_GRAPH_RESERVE=1480589312" in result.stderr
 
 
 @pytest.mark.parametrize("extra,message", [
-    # At the measured host-off shape, the default and explicit retained host lack their own census.
+    # Retained host is measured at the automatic shape only, not the C-stage 128 x 1 unit.
     ("PREFILL_ROWS=128\nPREFILL_WAVES=1\n", "retained-host graph mode has no measured working set"),
     ("PREFILL_ROWS=128\nPREFILL_WAVES=1\nHOST_CACHE_BYTES=auto\n", "retained-host graph mode has no measured working set"),
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),

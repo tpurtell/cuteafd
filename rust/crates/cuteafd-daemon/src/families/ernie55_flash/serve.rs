@@ -358,29 +358,33 @@ mod tests {
             (vec!["--peers","10.55.0.1:19000,10.55.0.2:19000"],1,2),
             (vec!["--split-device","1"],2,0),
         ] {
-            // The measured host-off graph shape; the same shape with retained host.
-            let mut extra=shape;
-            extra.extend(["--core-view","k8-compact","--decode-rows","64","--prefill-rows","128","--prefill-waves","1"]);
-            let off=args(&[extra.clone(),vec!["--host-cache-bytes","0"]].concat())?;
-            assert!(!off.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?.0.graph_reserve.is_empty());
-            extra.extend(["--host-cache-bytes","auto"]);
-            let args=args(&extra)?;
-            assert!(args.decode_graphs);
-            let result=args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default());
-            match fit::measured_k8_graph_working_set(gpus,sparks,true) {
-                Some(census) => {
-                    let (request,_)=result?;
-                    assert!(request.host_cache_enabled && request.pool.requested.is_none());
-                    assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
-                    assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
-                    for (rank,policy) in request.graph_reserve.iter().enumerate() {
-                        assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
-                            None,None,None,rank,census)?);
-                    }
-                }
-                // Never charged from the host-off census.
-                None => assert!(format!("{:#}",result.unwrap_err()).contains("retained-host graph mode has no measured working set")),
+            let request=|extra:&[&str]| -> Result<fit::FitRequest> {
+                let mut argv=shape.clone();
+                argv.extend(["--core-view","k8-compact","--decode-rows","64"]);
+                argv.extend(extra);
+                let args=args(&argv)?;
+                assert!(args.decode_graphs);
+                Ok(args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?.0)
+            };
+            // The shipping default shape: retained host charges the host-off working set.
+            let off=request(&["--host-cache-bytes","0"])?;
+            let on=request(&["--host-cache-bytes","auto"])?;
+            let census=fit::measured_k8_graph_working_set(gpus,sparks,true).context("measured host census")?;
+            assert_eq!(Some(census),fit::measured_k8_graph_working_set(gpus,sparks,false));
+            assert!(on.host_cache_enabled && on.pool.requested.is_none());
+            assert!(matches!(on.onboard,cuteafd_loader::placement::Onboard::Auto));
+            assert_eq!(on.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+            assert_eq!(on.graph_reserve.len(),gpus);
+            assert_eq!(on.graph_reserve,off.graph_reserve);
+            for (rank,policy) in on.graph_reserve.iter().enumerate() {
+                assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
+                    None,None,None,rank,census)?);
             }
+            // The C-stage 128 x 1 unit is measured only with the host tier off.
+            let unit=["--prefill-rows","128","--prefill-waves","1"];
+            assert!(!request(&[&unit[..],&["--host-cache-bytes","0"]].concat())?.graph_reserve.is_empty());
+            let refused=request(&[&unit[..],&["--host-cache-bytes","auto"]].concat()).unwrap_err();
+            assert!(format!("{refused:#}").contains("retained-host graph mode has no measured working set"));
         }
         Ok(())
     }
