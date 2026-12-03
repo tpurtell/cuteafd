@@ -3,6 +3,7 @@
 pub mod deepseek;
 pub mod glm5;
 pub mod ernie55_flash;
+pub mod ergo;
 pub mod hy4_flash;
 pub mod kimi;
 pub mod muse;

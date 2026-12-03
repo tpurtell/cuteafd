@@ -35,13 +35,25 @@ pub(super) fn load<'a>(
     resident: usize,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
+    let mut layers = groups.iter()
+        .flat_map(|group| group.layers.iter().map(|&layer| (layer, group.slicing)))
+        .collect::<Vec<_>>();
+    layers.sort_unstable_by_key(|&(layer, _)| layer);
+    load_layers(library, catalog, config, &layers, resident, stream)
+}
+
+/// Native expert push is independent of the selected execution package.
+/// The exact layer/slice descriptors, not a code module, own the arena.
+pub(super) fn load_layers<'a>(
+    library: &'a NativeLibrary,
+    catalog: &OfficialV41Catalog,
+    config: &NativeExpertServiceConfig,
+    layers: &[(usize, cuteafd_loader::formats::fp8_experts::Slicing)],
+    resident: usize,
+    stream: &mut TcpStream,
+) -> Result<Option<Vec<Fp8Layer<'a>>>> {
     let Some(((plan, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
-        let mut layers = groups
-            .iter()
-            .flat_map(|group| group.layers.iter().map(|&layer| (layer, group.slicing)))
-            .collect::<Vec<_>>();
-        layers.sort_unstable_by_key(|&(layer, _)| layer);
-        let plan = RankPlan::new(catalog, &layers, config.world, config.rank, resident)?;
+        let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(
             checked

@@ -3,7 +3,7 @@
 //! Models both native MXFP4 (`Amazon-FMR/Ergo`) and EXL3-K4-MC (`original`,
 //! `k8-compact`, `k6-compact`, `fp8-compact`) via one shared recipe.
 use super::{
-    combine_tables_bytes, executor, host_transport, intake, ring_rows, rope_tables,
+    combine_tables_bytes, executor, ring_rows, rope_tables,
     spark_endpoint, spark_reserve_bytes_for_rows, step_tables, tp2_exchange_bytes,
     tp2_partial_bytes, LocalPackage, ERGO, LANES, PAGE_ROWS,
 };
@@ -430,7 +430,7 @@ fn coordinator_expert_cost(
         let (_, bytes) = residency
             .device_arena_layout()
             .map_err(|error| invalid(&format!("Ergo EXL3 expert arena: {error}")))?;
-        return Ok(bytes as u64);
+        return Ok(bytes as u64 + cuteafd_ffi::ergo::EXL3_GROUPED_ADDRESS_BYTES as u64);
     }
     if let Some(fp8) = catalog.fp8() {
         use crate::formats::fp8_experts::Slicing;
@@ -578,10 +578,11 @@ impl<'a> ProductionInput<'a> {
         )
         .and_then(|planes| planes.bytes())
         .map_err(anyhow_refusal)? as u64;
-        let tables =
-            step_tables(unit_rows, slots_usize, context, waves)
-                .map_err(anyhow_refusal)?
-                .bytes() as u64;
+        let step_layout = step_tables(unit_rows, slots_usize, context, waves)
+            .map_err(anyhow_refusal)?;
+        let tables = step_layout.bytes() as u64;
+        let step_upload_bytes = step_layout.ordered_upload_bytes() as u64;
+        let combine_upload_bytes = super::combine_ordered_upload_bytes(unit_rows) as u64 * waves as u64;
         if projections.len() != gpus {
             return Err(invalid("projection rank count differs from budgets"));
         }
@@ -617,17 +618,10 @@ impl<'a> ProductionInput<'a> {
         .map_err(anyhow_refusal)?;
 
         let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats);
-        let (_, planes) =
-            intake(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
-                .map_err(anyhow_refusal)?;
         let transport = if spark_ranks > 0 {
-            Some(
-                host_transport(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
-                    .map_err(anyhow_refusal)?,
-            )
-        } else {
-            None
-        };
+            Some(super::prepared_spark_link(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
+                .map_err(anyhow_refusal)?)
+        } else { None };
         let head_gpu = u8::try_from(gpus - 1).map_err(|_| Refusal::Overflow("Ergo GPUs"))?;
 
         let mut components = crate::placement::planner::serving::ServingOwners {
@@ -773,6 +767,22 @@ impl<'a> ProductionInput<'a> {
                 "Ergo step metadata",
                 maximum_pages,
             ));
+            components.extend(buffer(
+                format!("ergo.host.step_upload.{gpu}"),
+                Location::PINNED,
+                step_upload_bytes,
+                Lifetime::RESIDENT,
+                Category::Staging,
+                "Ergo ordered step metadata staging",
+                maximum_pages,
+            ));
+            if gpu == 0 {
+                components.extend(buffer(
+                    "ergo.host.token_upload.0".into(), Location::PINNED,
+                    (unit_rows * 4) as u64, Lifetime::RESIDENT, Category::Staging,
+                    "Ergo ordered token IDs upload", maximum_pages,
+                ));
+            }
             if let Some(scratch) = &projections[gpu].scratch {
                 let bytes = scratch.bytes().map_err(anyhow_refusal)? as u64;
                 components.extend(buffer(
@@ -879,6 +889,15 @@ impl<'a> ProductionInput<'a> {
             maximum_pages,
         ));
         components.extend(buffer(
+            "ergo.host.combine_upload".into(),
+            Location::PINNED,
+            combine_upload_bytes,
+            Lifetime::RESIDENT,
+            Category::Staging,
+            "Ergo ordered combine table staging",
+            maximum_pages,
+        ));
+        components.extend(buffer(
             "ergo.head_logits".into(),
             Location::coordinator(head_gpu),
             (stored + trimmed) as u64,
@@ -887,7 +906,7 @@ impl<'a> ProductionInput<'a> {
             "Ergo head logits",
             maximum_pages,
         ));
-        if global.head.is_none() {
+        if global.head.is_none() && global.head_native.is_none() && bf16_target_head != serving::BlasHead::Native {
             components.extend(buffer(
                 "ergo.head_workspace".into(),
                 Location::coordinator(head_gpu),
@@ -1040,6 +1059,10 @@ impl<'a> ProductionInput<'a> {
             routed_count
         };
         let mut sum = [0u64; 2];
+        let mut mx_load_host = 0u64;
+        let mut exl3_load_pinned = 0u64;
+        let mut exl3_load_host = 0u64;
+        let mut exl3_pack = [0u64; 2];
         for count in 0..=max_case_count {
             if count > 0 {
                 let layer = first_routed + count - 1;
@@ -1048,20 +1071,25 @@ impl<'a> ProductionInput<'a> {
                     sum[gpu] = sum[gpu]
                         .checked_add(bytes)
                         .ok_or(Refusal::Overflow("Ergo expert arena"))?;
+                    if let Some(fp8)=catalog.fp8() {
+                        let tensors=fp8.for_coordinator();
+                        let load=tensors.layer_load(layer,gpus,gpu,tensors.exact_slicing(gpus))
+                            .map_err(anyhow_refusal)?;
+                        mx_load_host=mx_load_host.max(load.host as u64);
+                    } else if let Some(exl3)=catalog.exl3() {
+                        let plan=exl3.residency(crate::V41Exl3Layer::Backbone(layer),gpus,gpu)
+                            .map_err(anyhow_refusal)?;
+                        let (device,pinned,host)=super::local_exl3_load_bytes(catalog,&plan)
+                            .map_err(anyhow_refusal)?;
+                        exl3_pack[gpu]=exl3_pack[gpu].max(device as u64);
+                        exl3_load_pinned=exl3_load_pinned.max(pinned as u64);
+                        exl3_load_host=exl3_load_host.max(host as u64);
+                    }
                 }
             }
             let mut expert_components = Vec::new();
             for gpu in 0..gpus {
-                let graph = if decode_graphs {
-                    crate::placement::graph_reserve::current_envelope(
-                        crate::placement::graph_reserve::GraphFamily::Muse,
-                        gpus,
-                        gpu,
-                    )
-                    .map_err(|error| anyhow_refusal(error.into()))?
-                } else {
-                    crate::placement::graph_reserve::disabled(gpu)
-                };
+                let graph=super::graph_policy(gpus,gpu,decode_graphs).map_err(anyhow_refusal)?;
                 expert_components.push(Component {
                     activation: Activation::always(),
                     bytes: ByteCurve::fixed(graph.bytes, maximum_pages),
@@ -1069,23 +1097,31 @@ impl<'a> ProductionInput<'a> {
                         location: Location::coordinator(gpu as u8),
                         bytes: graph.bytes,
                         lifetime: Lifetime::RESIDENT,
-                        assumed: false,
+                        assumed: decode_graphs && graph.base_source != "user override",
                         source: crate::placement::graph_reserve::source(&format!(
-                            "ergo.graphs.{gpu}"
+                            "ergo.graphs.{gpu}{}",if decode_graphs && graph.base_source!="user override" {
+                                " (unmeasured planning envelope)"}else{""}
                         )),
                     }),
                 });
                 let expert_arena = if count == 0 {
                     0
                 } else {
-                    partial_base[gpu]
-                        .checked_add(sum[gpu])
-                        .ok_or(Refusal::Overflow("Ergo expert arena"))?
+                    sum[gpu]
                 };
                 let workspace_bytes = if count == 0 { 0 } else { workspace_base[gpu] };
-                peaks[count][gpu] = expert_arena
-                    .checked_add(workspace_bytes)
-                    .ok_or(Refusal::Overflow("Ergo expert arena"))?;
+                let partial = if count == 0 { 0 } else {
+                    partial_base[gpu] + if pair {
+                        let base=crate::serving_capacity::PeerStorageLayout::new(4,unit_rows*cfg.hidden*4,crate::serving_capacity::peer_wait_diagnostics()).map_err(anyhow_refusal)?;
+                        let full=crate::serving_capacity::PeerStorageLayout::new(5,unit_rows*cfg.hidden*cfg.topk*2,crate::serving_capacity::peer_wait_diagnostics()).map_err(anyhow_refusal)?;
+                        (full.control_bytes + full.progress_bytes - base.control_bytes - base.progress_bytes) as u64
+                    } else {0}
+                };
+                peaks[count][gpu] = expert_arena.checked_add(workspace_bytes)
+                    .and_then(|bytes|bytes.checked_add(partial))
+                    .ok_or(Refusal::Overflow("Ergo expert arena and local partials"))?;
+                expert_components.extend(buffer(format!("ergo.local_partials.{gpu}.{count}"),Location::coordinator(gpu as u8),
+                    partial, Lifetime::RESIDENT, Category::Transport,"Ergo local routed partial storage",maximum_pages));
                 let end = first_routed + count;
                 let group = if pair {
                     format!("TP2 expert layer halves {first_routed}..{end}")
@@ -1101,6 +1137,12 @@ impl<'a> ProductionInput<'a> {
                     &group,
                     maximum_pages,
                 )?);
+                if count>0 && exl3_pack[gpu]>0 {
+                    let load = Lifetime {first:Phase::Load,last:Phase::Load};
+                    expert_components.extend(buffer(format!("ergo.local_mount.pack.{gpu}.{count}"),
+                        Location::coordinator(gpu as u8),exl3_pack[gpu],load,Category::Staging,
+                        "Ergo native packed-unit permutation scratch",maximum_pages));
+                }
                 if workspace_bytes > 0 {
                     let owner = Allocation::buffer(
                         format!("ergo.experts.workspace.{gpu}.{count}"),
@@ -1122,31 +1164,23 @@ impl<'a> ProductionInput<'a> {
                     ));
                 }
             }
-            if let Some(transport) = transport.filter(|_| spark_ranks > 0 && count < routed_count) {
-                for (id, group, bytes) in [
-                    ("rings", "transport/rdma-rings", transport.rings),
-                    ("egress", "transport/egress", transport.egress),
-                    ("intake", "spark-intake", transport.intake),
-                ] {
-                    expert_components.extend(buffer(
-                        format!("ergo.host.{id}.{count}"),
-                        Location::PINNED,
-                        bytes,
-                        Lifetime::RESIDENT,
-                        Category::Staging,
-                        group,
-                        maximum_pages,
-                    ));
+            // Ranks and layer projections mount one at a time via the shared
+            // Fp8Layer loader. Reader staging + whole packed projection have
+            // one simultaneous maximum; the native library has one bounded
+            // synchronous upload window, sealed before readiness.
+            if count>0 && (mx_load_host>0 || exl3_load_host>0) {
+                let load = Lifetime {first:Phase::Load,last:Phase::Load};
+                expert_components.extend(buffer(format!("ergo.local_mount.host.{count}"),Location::HOST,
+                    mx_load_host.max(exl3_load_host),load,Category::Staging,"Ergo sequential local packed projection mount",maximum_pages));
+                if exl3_load_pinned>0 {
+                    expert_components.extend(buffer(format!("ergo.local_mount.pinned.{count}"), Location::PINNED,
+                        exl3_load_pinned,load,Category::Staging,"Ergo double-bank EXL3 mount readers",maximum_pages));
                 }
-                expert_components.extend(buffer(
-                    format!("ergo.partial_planes.{count}"),
-                    Location::coordinator(0),
-                    planes,
-                    Lifetime::RESIDENT,
-                    Category::Transport,
-                    "Ergo Spark partial reply planes",
-                    maximum_pages,
-                ));
+                expert_components.extend(buffer(format!("ergo.local_mount.upload.{count}"),Location::PINNED,
+                    cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64,load,Category::Staging,"Ergo bounded shared sync upload",maximum_pages));
+            }
+            if let Some(transport) = transport.as_ref().filter(|_| count < routed_count) {
+                expert_components.extend(transport.components(maximum_pages)?);
             }
             for rank in 0..spark_ranks {
                 let location = Location {
@@ -1808,12 +1842,8 @@ mod tests {
             assert!(local_only.spark.spark_layers.is_empty());
             for loc in [Location::HOST, Location::PINNED] {
                 let host_items = local_only.solved.items(loc).unwrap();
-                for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
-                    assert!(
-                        !host_items.iter().any(|item| item.group == group),
-                        "all-local placement at {unit_rows} rows must not charge {group}"
-                    );
-                }
+                assert!(!host_items.iter().any(|item| item.group.starts_with("ergo.spark-link:")),
+                    "all-local placement at {unit_rows} rows must not charge the shared link envelope");
             }
             assert!(
                 !local_only
@@ -1821,7 +1851,7 @@ mod tests {
                     .items(Location::coordinator(0))
                     .unwrap()
                     .iter()
-                    .any(|item| item.group == "Ergo Spark partial reply planes"),
+                    .any(|item| item.group == "Spark intake"),
                 "all-local placement at {unit_rows} rows must not charge Spark partial reply planes"
             );
         }
@@ -1832,19 +1862,15 @@ mod tests {
         assert_eq!(partial.spark.spark_ranks, 4);
         assert_eq!(partial.spark.spark_layers.len(), 51);
         let pinned_items = partial.solved.items(Location::PINNED).unwrap();
-        for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
-            assert!(
-                pinned_items.iter().any(|item| item.group == group && item.bytes > 0),
-                "partial Spark placement must charge {group}"
-            );
-        }
+        assert!(pinned_items.iter().any(|item| item.group.starts_with("ergo.spark-link:") && item.bytes > 0),
+            "partial Spark placement must charge the shared link envelope");
         assert!(
             partial
                 .solved
                 .items(Location::coordinator(0))
                 .unwrap()
                 .iter()
-                .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0),
+                .any(|item| item.group == "Spark intake" && item.bytes > 0),
             "partial Spark placement must charge Spark partial reply planes"
         );
     }

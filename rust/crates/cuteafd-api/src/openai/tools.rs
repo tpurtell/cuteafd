@@ -51,6 +51,8 @@ pub(super) enum ToolSyntax {
     MiniMaxXml,
     /// Inkling native channel containing {name, args}.
     InklingJson,
+    /// Ergo <ctrl3>{"name":...,"arguments":{...}}<ctrl4>, repeated calls.
+    ErgoJson,
     /// Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
     Hy4Xml,
     /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
@@ -238,6 +240,16 @@ impl ToolConstraints {
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
             validators.insert(tool.name.clone(), validator);
             tags.push(match syntax {
+                ToolSyntax::ErgoJson => {
+                    let args = if schema.get("type").is_none() && schema.as_object().is_some_and(|s| s.is_empty()) {
+                        json!({"type":"object"})
+                    } else { schema };
+                    json!({"type":"tag", "begin":"<ctrl3>",
+                        "content":{"type":"ds41_json_schema", "strict":true, "json_schema":{
+                            "type":"object", "properties":{"name":{"const":tool.name}, "arguments":args},
+                            "required":["name","arguments"], "additionalProperties":false}},
+                        "end":"<ctrl4>"})
+                }
                 ToolSyntax::InklingJson => {
                     // xgrammar v0.2.3 widens multi-branch allOf to any JSON.
                     // Explicit parameter schemas are already validated as objects;
@@ -301,6 +313,12 @@ impl ToolConstraints {
             return Ok(Some(Self { required, format: None, triggered: None, parallel, validators }));
         }
         let (format, triggered) = match syntax {
+            ToolSyntax::ErgoJson => (
+                json!({"type":"tags_with_separator", "tags":tags, "separator":"", "at_least_one":true,
+                    "stop_after_first":!parallel}),
+                json!({"type":"triggered_tags", "triggers":["<ctrl3>"], "tags":tags, "at_least_one":false,
+                    "stop_after_first":!parallel}),
+            ),
             ToolSyntax::InklingJson => {
                 let calls = json!({"type":"tags_with_separator", "tags":tags, "separator":"",
                     "at_least_one":true, "stop_after_first":!parallel});

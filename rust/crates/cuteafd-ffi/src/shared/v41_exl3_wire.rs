@@ -11,6 +11,30 @@ pub struct V41Exl3Wire<'a> {
     _owner_thread: PhantomData<Rc<()>>,
 }
 impl NativeLibrary {
+    /// Pack one exact Ergo K4 rank projection from the shared loader's native
+    /// K16/N16 source order to the E2 H128-unit-major rank operand.
+    ///
+    /// # Safety
+    /// Both distinct aligned buffers must belong to the current stream device
+    /// and remain live through completion; consumers must wait for the result.
+    pub unsafe fn ergo_exl3_pack_units(
+        &self, source: CuteafdDeviceBuffer, packed: CuteafdDeviceBuffer,
+        width: usize, down: bool, stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(crate::ergo::EXL3_WIDTHS.contains(&width), "unsupported Ergo rank width {width}");
+        let bytes = crate::ergo::HIDDEN * width / 2;
+        ensure!(source.device_id == packed.device_id && source.device_id == self.cuda_get_device()?
+            && source.bytes >= bytes && packed.bytes >= bytes,
+            "Ergo packed rank buffer extent/device mismatch");
+        type Pack = unsafe extern "C" fn(*const u8, u64, *mut u8, u64, u32, u32, *mut c_void) -> i32;
+        // SAFETY: the native library owns this typed symbol; caller retains the buffers.
+        let pack: Pack = unsafe { *self.lib.get(b"cuteafd_ergo_exl3_pack_units")? };
+        let status = unsafe { pack(source.ptr.cast(), source.bytes as u64, packed.ptr.cast(), packed.bytes as u64,
+            width as u32, u32::from(down), stream) };
+        ensure!(status == 0, "Ergo EXL3 resident packing failed: {status}");
+        Ok(())
+    }
+
     pub fn v41_exl3_wire(&self) -> Result<V41Exl3Wire<'_>> {
         let initialize = unsafe { *self.lib.get::<unsafe extern "C" fn(*mut *mut c_void) -> i32>(b"cuteafd_exl3_wire_initialize")? };
         let decode = unsafe { *self.lib.get(b"cuteafd_exl3_wire_decode")? };

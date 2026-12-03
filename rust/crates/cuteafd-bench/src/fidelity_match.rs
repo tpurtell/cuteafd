@@ -30,6 +30,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "tencent/Hy4-flash", siblings: &["tencent/Hy4-flash"], revision: dataset::HY4_REVISION, config: dataset::HY4_CONFIG },
     Publication { root: "tencent/Hy4", siblings: &["tencent/Hy4", "tencent/Hy4-FP8"], revision: dataset::HY4_FULL_REVISION, config: dataset::HY4_FULL_CONFIG },
     Publication { root: dataset::ERNIE55_FLASH_ROOT, siblings: &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"], revision: dataset::ERNIE55_FLASH_REVISION, config: dataset::ERNIE55_FLASH_CONFIG },
+    Publication { root: dataset::ERGO_ROOT, siblings: &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"], revision: dataset::ERGO_REVISION, config: dataset::ERGO_CONFIG },
     Publication { root: dataset::INKLING2_MINI_ROOT, siblings: &[dataset::INKLING2_MINI_ROOT], revision: dataset::INKLING2_MINI_REVISION, config: dataset::INKLING2_MINI_CONFIG },
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
@@ -57,6 +58,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("tencent/Hy4-flash", &["tencent/Hy4-flash"]),
     ("tencent/Hy4", &["tencent/Hy4", "tencent/Hy4-FP8"]),
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
+    (dataset::ERGO_ROOT, &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
 ];
@@ -306,6 +308,47 @@ mod tests {
     }
     fn add(hub: &Path, model: &str, yaml: &str) -> PathBuf {
         snapshot(hub, model, Some(yaml), json!({"architectures":["GlmMoeDsaForCausalLM"]}))
+    }
+
+    #[test]
+    fn ergo_pinned_publication_maps_only_official_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        for model in [dataset::ERGO_ROOT, "Amazon-FMR/Ergo"] {
+            let selection = resolve_in(model, None, tmp.path()).unwrap();
+            assert_eq!(selection.reference_root, dataset::ERGO_ROOT);
+            assert_eq!(selection.revision, dataset::ERGO_REVISION);
+            assert_eq!(selection.config, dataset::ERGO_CONFIG);
+            assert_eq!(dataset::named_publication(model), Some((dataset::ERGO_REVISION, dataset::ERGO_CONFIG)));
+            assert!(dataset::same_base_checkpoint(dataset::ERGO_ROOT, model));
+        }
+        // A third-party name is not sufficient; the published MC's actual
+        // quantized base_model card must establish ancestry when it exists.
+        assert!(resolve_in("wrldsuksgo2mars/Ergo-EXL3-K4-MC", None, tmp.path()).is_err());
+        assert!(resolve_in("someone/Ergo-MXFP4", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    #[ignore = "CPU only: requires actual pinned MXFP4 snapshot and sealed BF16 reference"]
+    fn prepared_ergo_mxfp4_resolves_actual_bf16_reference() {
+        let snapshot = PathBuf::from(std::env::var_os("CUTEAFD_ERGO_MXFP4_SNAPSHOT").unwrap());
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_ERGO_REFERENCE_CONFIG").unwrap());
+        assert_eq!(snapshot.file_name().unwrap(), "746d7568105afa62f08e88f7632cef007897e1be");
+        assert_eq!(snapshot.parent().unwrap().parent().unwrap().file_name().unwrap(), "models--Amazon-FMR--Ergo");
+        let hub = snapshot.parent().unwrap().parent().unwrap().parent().unwrap();
+        let selection = resolve_in("Amazon-FMR/Ergo", Some(&snapshot), hub).unwrap();
+        assert_eq!(selection.reference_match, "base_model");
+        assert_eq!(selection.reference_root, dataset::ERGO_ROOT);
+        assert_eq!((selection.revision.as_str(), selection.config.as_str()), (dataset::ERGO_REVISION, dataset::ERGO_CONFIG));
+        assert_eq!(selection.resolved_chain, vec![vec!["Amazon-FMR/Ergo".to_owned(), dataset::ERGO_ROOT.to_owned()]]);
+        let manifest = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let reference = dataset::load(&root, &manifest).unwrap();
+        assert_eq!(reference.checkpoint, dataset::ERGO_ROOT);
+        assert_eq!(reference.windows.len(), 64);
+        assert_eq!(reference.windows.iter().map(|w| w.positions.len()).sum::<usize>(), 32768);
+        assert_eq!(reference.windows.iter().map(|w| w.positions.iter().filter(|p| w.roles[p.pos] == "gen").count()).sum::<usize>(), 21695);
+        let precision = crate::fidelity_precision::resolve("Amazon-FMR/Ergo", Some(&snapshot), &json!([]), dataset::ERGO_ROOT, Some(&selection)).unwrap();
+        assert_eq!((precision.expert_bpw, precision.format.as_str()), (4.0, "mxfp4"));
+        assert!(!precision.reference_root_format);
     }
 
     #[test]

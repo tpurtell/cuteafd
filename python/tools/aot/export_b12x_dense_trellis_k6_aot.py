@@ -242,9 +242,24 @@ ERNIE55F_TARGET_SHAPES = (
     ("ernie55f_dense_down_tp2", 7168, 4096, 2),
 )
 ERNIE55F_SHAPES = (*ERNIE55F_TARGET_SHAPES, ("ernie55f_draft_feature", 12288, 4096, 1))
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES}
-F32_OUTPUTS = (163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416)
-F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2)})
+# Ergo MC retains one calibrated payload per fused QKV, dense/shared up/down
+# and vocabulary matrix. Q/K/V disjoint source bands are packed by the rank
+# owner into one output slice; nothing is padded or dequantized.
+ERGO_SHAPES = (
+    ("ergo_qkv", 8192, 10240, 1),
+    ("ergo_qkv_tp2", 8192, 5120, 1),
+    ("ergo_wo_shared", 8192, 8192, 1),
+    ("ergo_wo_shared_down_tp2", 4096, 8192, 2),
+    ("ergo_shared_up_tp2", 8192, 4096, 1),
+    ("ergo_dense_up", 8192, 32768, 1),
+    ("ergo_dense_up_tp2", 8192, 16384, 1),
+    ("ergo_dense_down", 32768, 8192, 1),
+    ("ergo_dense_down_tp2", 16384, 8192, 2),
+    ("ergo_lm_head", 8192, 262144, 1),
+)
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES}
+F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416)
+F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2)})
 
 
 def output_dtype(k, n, side, f32_outputs=F32_OUTPUTS):
@@ -269,7 +284,7 @@ def shapes_for(families):
     result, seen = [], set()
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
-                                                if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f") else ())):
+                                                if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -293,14 +308,14 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 def _codebooks(name):
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith(("hy4f_", "hy4_", "ernie55f_")):
+    if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_")):
         return ("mul1",)
     return ("mcg", "mul1")
 
 
 def row_policies(families=("kimik3",)):
     result = []
-    for item in shapes_for(families):
+    for item in shapes_for(tuple(f for f in families if f != "ergo")):
         name, k, n, side = item[:4]
         bits = _bits(item)
         has_fused = bits == 8 and (k, n, side) not in FUSED_K8_EXCLUDED
@@ -318,6 +333,44 @@ def row_policies(families=("kimik3",)):
     return result
 
 
+def static_row_policies(families):
+    if "ergo" not in families:
+        return []
+    return [
+        dict(shape=name, input_features=k, output_features=n, sharded_side=side,
+             codebook="mul1", bits=_bits(item),
+             native_program=f"trellis_{name}_mul1{_suffix(item)}_static",
+             native_input=f"trellis_input_k{k}_bf16",
+             output_program=f"trellis_output_n{n}_{output_dtype(k,n,side)}")
+        for item in shapes_for(("ergo",)) for name,k,n,side in [item[:4]]
+    ]
+
+
+def static_programs():
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_static_aot
+    from b12x.integration.cuteafd.trellis_transform import (
+        compile_trellis_input_aot, compile_trellis_output_aot,
+    )
+    shapes = shapes_for(("ergo",))
+    result = []
+    for item in shapes:
+        name,k,n,side = item[:4]
+        params = dict(input_features=k, output_features=n, bits=_bits(item),
+                      sharded_side=side, max_rows=4096)
+        result.append((f"trellis_{name}_mul1{_suffix(item)}_static",
+                       "trellis_linear_static", params,
+                       partial(compile_trellis_linear_static_aot, **params)))
+    for k in sorted({item[1] for item in shapes}):
+        params = dict(features=k, input_dtype="bf16", output_dtype="bf16", max_rows=4096)
+        result.append((f"trellis_input_k{k}_bf16", "trellis_input", params,
+                       partial(compile_trellis_input_aot, **params)))
+    for n,dtype in sorted({(item[2], output_dtype(*item[1:4])) for item in shapes}):
+        params = dict(features=n, output_dtype=dtype, max_rows=4096)
+        result.append((f"trellis_output_n{n}_{dtype}", "trellis_output", params,
+                       partial(compile_trellis_output_aot, **params)))
+    return result
+
+
 def grouped_policy(name, k, n, book, bits=6):
     groups = GROUPED_SHAPES[name]
     return dict(groups=groups, max_rows=GROUPED_MAX_ROWS,
@@ -330,7 +383,7 @@ def programs(*, families=("kimik3",), input_dtype="f16"):
     # Keep all Kimi compile calls in their original order. Other families append
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
-    for family in families:
+    for family in (f for f in families if f != "ergo"):
         shapes = tuple(shape for shape in shapes_for((family,)) if _key(shape) not in seen_shapes)
         seen_shapes.update(_key(shape) for shape in shapes)
         for item in programs_for_shapes(shapes, input_dtype=input_dtype):
@@ -344,6 +397,14 @@ def programs(*, families=("kimik3",), input_dtype="f16"):
             if name not in seen_names:
                 params = dict(features=n, output_dtype="f32", max_rows=4096)
                 result.append((name, "trellis_output", params, partial(compile_trellis_output_aot, **params)))
+                seen_names.add(name)
+    if "ergo" in families:
+        if input_dtype != "bf16":
+            raise ValueError("Ergo static compact core requires BF16 ingress")
+        for item in static_programs():
+            if item[0] not in seen_names:
+                result.append(item)
+                seen_names.add(item[0])
     return result
 
 

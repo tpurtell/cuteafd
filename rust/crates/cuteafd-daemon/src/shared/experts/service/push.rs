@@ -25,6 +25,10 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         let available = library.cuda_allocatable_memory_info()
             .context("query Spark push allocatable memory for admission")?.0;
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
+        let pack_scratch = plan.residencies.iter().map(|r| r.packing_scratch_bytes()).max().unwrap_or(0);
+        // Startup packing finishes and frees the one projection scratch before
+        // executing any runtime waves, so it shares the admitted runtime headroom.
+        ensure!(pack_scratch <= headroom, "Ergo packed transform exceeds admitted startup headroom");
         let peak = admit_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget,
             headroom, available)?;
         tracing::info!(rank = config.rank, resident_bytes = plan.layout.bytes(),
@@ -127,7 +131,8 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
         let delivered = push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?;
         let initialize = plan.residencies.iter().enumerate().map(|(region, residency)|
             push_initialize::Layer::Exl3 { region, residency }).collect::<Vec<_>>();
-        let ready = Rc::new(push_initialize::initialize(delivered, &initialize, Some(&plan.validation), 0)?);
+        let pack_scratch = plan.residencies.iter().map(|r| r.packing_scratch_bytes()).max().unwrap_or(0);
+        let ready = Rc::new(push_initialize::initialize(delivered, &initialize, Some(&plan.validation), pack_scratch)?);
         plan.residencies.into_iter().zip(budgets).enumerate().map(|(region, (layout, &budget))|
             Exl3Weights::from_push(ready.clone(), region, layout, budget)).collect::<Result<Vec<_>>>()
     });

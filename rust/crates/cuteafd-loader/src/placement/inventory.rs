@@ -239,6 +239,7 @@ pub use cuteafd_core::RuntimeSample;
 #[derive(Debug, Clone, Default)]
 pub struct ProgramsManifest {
     entries: std::collections::BTreeMap<String, ProgramEntry>,
+    static_trellis: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,13 +251,16 @@ impl ProgramsManifest {
     pub fn from_manifest(manifest: &Value) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         let programs = manifest["programs"].as_array().context("PROGRAMS.json has no program list")?;
+        let static_trellis = manifest["families"]["dense_trellis_k6"].get("static_row_policies")
+            .map(|_| manifest["families"]["dense_trellis_k6"].clone());
         let mut entries = std::collections::BTreeMap::new();
         for entry in programs {
-            let Some(name) = entry["name"].as_str().filter(|name| Self::is_native(name)) else { continue; };
+            let Some(name) = entry["name"].as_str().filter(|name| Self::is_native(name) || (static_trellis.is_some()
+                && Self::is_static_trellis(name))) else { continue; };
             let parsed = ProgramEntry::from_manifest(entry).with_context(|| format!("native program {name}"))?;
             ensure!(entries.insert(name.to_owned(), parsed).is_none(), "duplicate native program {name}");
         }
-        Ok(Self { entries })
+        Ok(Self { entries, static_trellis })
     }
 
     /// Reuse an already parsed runtime program table without rereading its manifest.
@@ -267,11 +271,32 @@ impl ProgramsManifest {
             anyhow::ensure!(entries.insert(spec.name.clone(), ProgramEntry { spec: spec.clone() }).is_none(),
                 "duplicate native program {}", spec.name);
         }
-        Ok(Self { entries })
+        Ok(Self { entries, static_trellis: None })
     }
 
     fn is_native(name: &str) -> bool {
         name.starts_with("draft_bf16_k") || name.starts_with("native_attention_n")
+    }
+
+    fn is_static_trellis(name: &str) -> bool {
+        name.starts_with("dense_trellis_k6_trellis_input_")
+            || name.starts_with("dense_trellis_k6_trellis_output_")
+            || (name.starts_with("dense_trellis_k6_trellis_") && name.ends_with("_static"))
+    }
+
+    pub fn static_trellis(&self, geometry: cuteafd_ffi::dense_trellis::DenseTrellisGeometry,
+        codebook: &str) -> anyhow::Result<Vec<String>> {
+        use anyhow::Context;
+        use cuteafd_ffi::dense_trellis::{DenseTrellisPolicy, validate_static_manifest};
+        let policy = DenseTrellisPolicy::from_static_metadata(
+            self.static_trellis.as_ref().context("missing static trellis family")?,
+            geometry.input, geometry.output, geometry.side, geometry.bits, codebook)?;
+        let names = vec![policy.native_input, policy.native, policy.output_program];
+        let records = names.iter().map(|name| self.get(name).map(|entry| &entry.spec)
+            .with_context(|| format!("missing static trellis program {name}")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        validate_static_manifest([records[0], records[1], records[2]], geometry, codebook)?;
+        Ok(names)
     }
 
     pub fn get(&self, name: &str) -> Option<&ProgramEntry> { self.entries.get(name) }

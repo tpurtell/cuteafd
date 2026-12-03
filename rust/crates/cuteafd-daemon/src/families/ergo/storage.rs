@@ -1,0 +1,420 @@
+//! Allocating views of the admitted Ergo LanePlanes and StepTables. One backing
+//! each; the planner owns every extent. Wave slots preserve the five span
+//! planes, while the other scratch planes are reused by the shared pipeline.
+use crate::shared::{
+    memory::{
+        Tag,
+        device::{Allocation, Device},
+    },
+    prefix::view,
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader::families::ergo::{
+    cache::{PAGE_ROWS, SWA_RING_STEP},
+    lane::{ALIGN, LanePlanes, StepTables},
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::c_void,
+};
+
+pub(crate) struct LaneStorage<'a> {
+    backing: Allocation<'a>,
+    layout: LanePlanes,
+    at: BTreeMap<&'static str, usize>,
+}
+impl<'a> LaneStorage<'a> {
+    pub(crate) fn allocate(device: Device<'a>, layout: LanePlanes) -> Result<Self> {
+        let mut offset = 0usize;
+        let mut at = BTreeMap::new();
+        for (&name, &bytes) in &layout.planes {
+            at.insert(name, offset);
+            offset = offset
+                .checked_add(bytes.next_multiple_of(ALIGN))
+                .context("Ergo lane extent overflow")?;
+        }
+        ensure!(
+            offset == layout.bytes()?,
+            "Ergo lane backing differs from planner"
+        );
+        Ok(Self {
+            backing: Allocation::new(device, offset, Tag::workspace("ergo/lane"))?,
+            layout,
+            at,
+        })
+    }
+    pub(crate) fn plane(&self, name: &str, wave: usize) -> Result<Buffer> {
+        ensure!(wave < self.layout.waves, "Ergo wave outside allocated span");
+        let base = *self
+            .at
+            .get(name)
+            .with_context(|| format!("Ergo lane has no {name} plane"))?;
+        let total = self.layout.planes[name];
+        let (offset, bytes) = if LanePlanes::SPAN.contains(&name) {
+            ensure!(
+                total % self.layout.waves == 0,
+                "Ergo span extent differs from wave count"
+            );
+            let unit = total / self.layout.waves;
+            (base + wave * unit, unit)
+        } else {
+            (base, total)
+        };
+        view(self.backing.buffer, offset, bytes)
+    }
+}
+
+/// One token-contiguous sequence in the step. Pages are reserved by the common
+/// cache before scheduling (COW already resolved). No allocation or policy here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sequence<'p> {
+    pub slot: usize,
+    pub start: usize,
+    pub rows: usize,
+    pub pages: &'p [u32],
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Metadata {
+    pub positions: Vec<i64>,
+    pub ring_slots: Vec<i64>,
+    pub seq_first: Vec<i32>,
+    pub page_slots: Vec<i64>,
+    pub step_slots: Vec<i64>,
+    pub page_table: Vec<i32>,
+    // The positive admitted pitch is the physical extent in both modes.
+    // The FFI maps shared prefill to native address pitch zero.
+    pub table_stride: usize,
+    pub shared: bool,
+}
+impl Metadata {
+    pub(crate) fn build(
+        layout: &StepTables,
+        sequences: &[Sequence<'_>],
+        ring_rows: usize,
+        slots: usize,
+        pages: usize,
+        context: usize,
+        prefill: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !sequences.is_empty() && ring_rows > 0 && (!prefill || sequences.len() == 1),
+            "Ergo step geometry"
+        );
+        let count = sequences
+            .iter()
+            .try_fold(0usize, |sum, s| sum.checked_add(s.rows))
+            .context("Ergo step row overflow")?;
+        ensure!(
+            (1..=if prefill {
+                layout.rows
+            } else {
+                layout.decode_rows
+            })
+                .contains(&count),
+            "Ergo step exceeds admitted rows"
+        );
+        let mut out = Self {
+            positions: Vec::with_capacity(count),
+            ring_slots: Vec::with_capacity(count),
+            seq_first: Vec::with_capacity(count),
+            page_slots: Vec::with_capacity(count),
+            step_slots: Vec::with_capacity(count),
+            page_table: Vec::new(),
+            table_stride: layout.stride,
+            shared: prefill,
+        };
+        let mut seen = HashSet::new();
+        for s in sequences {
+            ensure!(
+                s.rows > 0 && s.slot < slots && seen.insert(s.slot),
+                "Ergo sequence slot invalid/repeated"
+            );
+            ensure!(
+                prefill || s.rows <= SWA_RING_STEP as usize,
+                "Ergo decode exceeds rollback storage"
+            );
+            let end = s
+                .start
+                .checked_add(s.rows)
+                .context("Ergo frontier overflow")?;
+            ensure!(
+                end <= context
+                    && end.div_ceil(PAGE_ROWS as usize) <= s.pages.len()
+                    && s.pages.len() <= layout.stride
+                    && s.pages.iter().all(|&p| (p as usize) < pages),
+                "Ergo step extends past admitted page table/context"
+            );
+            let base = s
+                .slot
+                .checked_mul(ring_rows)
+                .context("Ergo ring base overflow")?;
+            let first = i32::try_from(out.positions.len())?;
+            let mut table = s
+                .pages
+                .iter()
+                .map(|&p| i32::try_from(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            table.resize(layout.stride, -1);
+            for p in s.start..end {
+                out.positions.push(i64::try_from(p)?);
+                out.ring_slots.push(i64::try_from(
+                    base.checked_add(p % ring_rows)
+                        .context("Ergo ring offset overflow")?,
+                )?);
+                out.seq_first.push(first);
+                out.page_slots.push(
+                    i64::from(s.pages[p / PAGE_ROWS as usize]) * PAGE_ROWS as i64
+                        + (p % PAGE_ROWS as usize) as i64,
+                );
+                out.step_slots.push(i64::try_from(out.step_slots.len())?);
+                if !prefill {
+                    out.page_table.extend_from_slice(&table);
+                }
+            }
+            if prefill {
+                out.page_table = table;
+            }
+        }
+        Ok(out)
+    }
+    pub(crate) fn rows(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+pub(crate) struct StepStorage<'a> {
+    backing: Allocation<'a>,
+    layout: StepTables,
+    stream: *mut c_void,
+}
+impl<'a> StepStorage<'a> {
+    pub(crate) fn allocate(
+        device: Device<'a>,
+        layout: StepTables,
+        stream: *mut c_void,
+    ) -> Result<Self> {
+        ensure!(
+            !stream.is_null(),
+            "Ergo metadata requires its compute stream"
+        );
+        let owned = Self {
+            backing: Allocation::new(device, layout.bytes(), Tag::workspace("ergo/step-metadata"))?,
+            layout,
+            stream,
+        };
+        device.run(|| {
+            let mut bytes = 0;
+            for bank in 0..owned.layout.banks() {
+                for (name, _, extent) in owned.layout.planes(bank) {
+                    let plane = owned.plane(bank, name)?;
+                    // SAFETY: live rank-local destination and bound stream, no work queued yet.
+                    unsafe {
+                        device.library.reserve_h2d_ordered(plane, stream)?;
+                    }
+                    bytes += extent;
+                }
+            }
+            ensure!(
+                bytes == owned.layout.ordered_upload_bytes(),
+                "Ergo metadata staging differs from planner"
+            );
+            Ok(())
+        })?;
+        Ok(owned)
+    }
+    pub(crate) fn plane(&self, bank: usize, name: &str) -> Result<Buffer> {
+        ensure!(
+            bank < self.layout.banks(),
+            "Ergo metadata bank outside admission"
+        );
+        let (_, at, bytes) = self
+            .layout
+            .planes(bank)
+            .into_iter()
+            .find(|(n, _, _)| *n == name)
+            .with_context(|| format!("Ergo step has no {name} plane"))?;
+        view(
+            self.backing.buffer,
+            self.layout.bank_offset(bank) + at,
+            bytes,
+        )
+    }
+    /// The ordered helper retains source until completion; all device readers
+    /// see the table before compute. No new device backing per request.
+    pub(crate) fn upload(&self, bank: usize, m: &Metadata, stream: *mut c_void) -> Result<()> {
+        ensure!(
+            stream == self.stream && m.shared == (bank != self.layout.decode_bank()),
+            "Ergo metadata bank/phase mismatch"
+        );
+        let device = self.backing.device;
+        device.run(|| {
+            let mut i64_bytes = Vec::new();
+            let mut i32_bytes = Vec::new();
+            for (name, values) in [
+                ("positions", &m.positions),
+                ("ring_slots", &m.ring_slots),
+                ("page_slots", &m.page_slots),
+                ("step_slots", &m.step_slots),
+            ] {
+                i64_bytes.clear();
+                i64_bytes.extend(values.iter().flat_map(|v| v.to_ne_bytes()));
+                let buffer = self.plane(bank, name)?;
+                ensure!(
+                    i64_bytes.len() <= buffer.bytes,
+                    "Ergo metadata source exceeds plane"
+                );
+                // SAFETY: rank-local admitted buffer, ordered upload retains its source.
+                unsafe {
+                    device
+                        .library
+                        .copy_h2d_reserved(buffer, &i64_bytes, stream)?;
+                }
+            }
+            for (name, values) in [("seq_first", &m.seq_first), ("page_table", &m.page_table)] {
+                i32_bytes.clear();
+                i32_bytes.extend(values.iter().flat_map(|v| v.to_ne_bytes()));
+                let buffer = self.plane(bank, name)?;
+                ensure!(
+                    i32_bytes.len() <= buffer.bytes,
+                    "Ergo metadata source exceeds plane"
+                );
+                // SAFETY: as above, checked extent of the selected metadata bank.
+                unsafe {
+                    device
+                        .library
+                        .copy_h2d_reserved(buffer, &i32_bytes, stream)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn swa_precommit_never_overwrites_visible_committed_window() -> Result<()> {
+        // Test actual loader ring geometry, not numerical CUDA behavior. Native
+        // MimoRingCommit writes only the newest step row per slot for long
+        // prefill; short decode append preserves all old visible ring rows.
+        let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(
+            &cuteafd_loader::plan::testing::ergo_config(),
+        )?;
+        let ring = cuteafd_loader::families::ergo::cache::swa_ring(&cfg)?;
+        assert_eq!((ring.window, ring.step, ring.rows), (512, 64, 576));
+        let slots = |runs: Vec<cuteafd_core::prefix::RingRun>| {
+            runs.into_iter()
+                .flat_map(|r| r.slot..r.slot + r.rows)
+                .collect::<HashSet<_>>()
+        };
+        for base in [0u64, 1, 63, 64, 511, 512, 575, 576, 577, 1024, 1 << 20] {
+            let visible = slots(ring.visible(base));
+            for rows in 1..=64 {
+                let future = slots(ring.proposal(base, rows).unwrap());
+                assert!(visible.is_disjoint(&future));
+                for kept in 0..=rows {
+                    let rejected = slots(ring.proposal(base + kept, rows - kept).unwrap());
+                    assert!(slots(ring.visible(base + kept)).is_disjoint(&rejected));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn decode_metadata_has_stable_pitch_and_ring_addresses() -> Result<()> {
+        let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(
+            &cuteafd_loader::plan::testing::ergo_config(),
+        )?;
+        let layout = StepTables::new(2752, 64, 4096, 3)?;
+        let ring = cuteafd_loader::families::ergo::cache::swa_ring(&cfg)?.rows as usize;
+        let a = (0..12).collect::<Vec<_>>();
+        let b = (20..40).collect::<Vec<_>>();
+        let meta = Metadata::build(
+            &layout,
+            &[
+                Sequence {
+                    slot: 1,
+                    start: 575,
+                    rows: 4,
+                    pages: &a,
+                },
+                Sequence {
+                    slot: 3,
+                    start: 63,
+                    rows: 2,
+                    pages: &b,
+                },
+            ],
+            ring,
+            4,
+            64,
+            4096,
+            false,
+        )?;
+        assert_eq!(meta.positions, [575, 576, 577, 578, 63, 64]);
+        assert_eq!(meta.seq_first, [0, 0, 0, 0, 4, 4]);
+        assert_eq!(meta.ring_slots, [1151, 576, 577, 578, 1791, 1792]);
+        assert_eq!(meta.page_slots, [575, 576, 577, 578, 1343, 1344]);
+        assert_eq!(meta.table_stride, 64);
+        assert_eq!(meta.page_table.len(), 64 * 6);
+        assert_eq!(
+            &meta.page_table[4 * 64..4 * 64 + b.len()],
+            &b.iter().map(|&p| p as i32).collect::<Vec<_>>()
+        );
+        let single = Metadata::build(
+            &layout,
+            &[Sequence {
+                slot: 1,
+                start: 575,
+                rows: 4,
+                pages: &a,
+            }],
+            ring,
+            4,
+            64,
+            4096,
+            true,
+        )?;
+        assert_eq!(single.positions, &meta.positions[..4]);
+        assert_eq!(single.ring_slots, &meta.ring_slots[..4]);
+        assert_eq!(single.page_slots, &meta.page_slots[..4]);
+        assert_eq!(single.page_table.len(), 64);
+        assert!(
+            Metadata::build(
+                &layout,
+                &[Sequence {
+                    slot: 2,
+                    start: 0,
+                    rows: 65,
+                    pages: &a
+                }],
+                ring,
+                4,
+                64,
+                4096,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            Metadata::build(
+                &layout,
+                &[Sequence {
+                    slot: 2,
+                    start: 0,
+                    rows: 1,
+                    pages: &[64]
+                }],
+                ring,
+                4,
+                64,
+                4096,
+                false
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}
