@@ -1452,10 +1452,10 @@ async fn ernie_schema_refusals_apply_on_every_route() {
         .chain([(strict_schema(), StatusCode::OK)]) {
         let (app, worker) = serve(profile.clone(), None, vec![call; 3], false);
         let chat = json!({"model":"test-ernie","messages":[{"role":"user","content":"Weather in Taipei?"}],
-            "tools":[{"type":"function","function":{"name":"weather","parameters":schema}}]});
+            "thinking":{"type":"disabled"},"tools":[{"type":"function","function":{"name":"weather","parameters":schema}}]});
         let messages = json!({"model":"test-ernie","messages":[{"role":"user","content":"Weather in Taipei?"}],
             "max_tokens":64,"tools":[{"name":"weather","input_schema":schema}]});
-        let responses = json!({"model":"test-ernie","input":"Weather in Taipei?","store":false,
+        let responses = json!({"model":"test-ernie","input":"Weather in Taipei?","reasoning":{"effort":"none"},"store":false,
             "tools":[{"type":"function","name":"weather","parameters":schema}]});
         for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
             let (status, text) = post(&app, path, body).await;
