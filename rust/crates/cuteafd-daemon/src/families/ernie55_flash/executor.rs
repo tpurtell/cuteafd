@@ -461,25 +461,48 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         self.begin_input(0, UnitData::Borrowed(input))
     }
 
-    /// A unit on its own ordinary slot. The submission owner holds the lane
-    /// exclusively and never begins a slot that is still in flight.
+    /// The serialized single unit: nothing else is in flight on the lane, so
+    /// a failed embed may drain it from this temporary owner.
     fn begin_input<'r, 'i>(
+        &'r self,
+        slot: usize,
+        input: UnitData<'i>,
+    ) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
+        let unit = self.claim(slot, input)?;
+        unit.embed()?;
+        Ok(unit)
+    }
+
+    /// A unit on its own ordinary slot, with no device work queued yet. The
+    /// submission owner holds the lane exclusively, never claims a slot that
+    /// is still in flight, and installs the unit in its slot table before
+    /// `embed` (`install_then`): a unit's Drop drains the lane, which must
+    /// follow the submission's terminal guard whenever waves are outstanding.
+    fn claim<'r, 'i>(
         &'r self,
         slot: usize,
         input: UnitData<'i>,
     ) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
         self.check_input(input.get())?;
         self.slot(slot)?;
-        let unit = ActiveUnit {
+        Ok(ActiveUnit {
             owner: self,
             slot,
             input,
             at: 0,
             flipped: false,
             head_count: 0, head_first: 0, drain_on_drop: true,
-        };
-        unit.embed()?;
-        Ok(unit)
+        })
+    }
+
+    /// Drain the lane once. The draft context commits on this same stream, so
+    /// the one observed completion also settles its ordered commits.
+    fn drain_settled(&self) -> Result<()> {
+        let drained = self.stream.drain();
+        match &self.draft {
+            Some(lane) => lane.context.try_borrow_mut()?.settled(drained),
+            None => drained,
+        }
     }
 
     fn check_local_experts(
@@ -939,6 +962,12 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
     pub fn complete(&self) -> Result<Option<DeviceLogits>> {
         ensure!(self.next().is_none(), "ERNIE unit has incomplete stages");
         self.owner.stream.drain()?;
+        self.completed()
+    }
+
+    /// The head view after the caller observed this lane's drain.
+    fn completed(&self) -> Result<Option<DeviceLogits>> {
+        ensure!(self.next().is_none(), "ERNIE unit has incomplete stages");
         if self.head_count == 0 {
             return Ok(None);
         }
@@ -1941,6 +1970,19 @@ struct LocalPrefill<'e, 'w, 'a, 'p, 'x> {
     first_dense: usize,
 }
 
+/// Begin a unit: claim it, install it in its free slot, and only then run its
+/// first fallible device work. A unit that fails or panics while starting is
+/// already owned by the submission's slot table, so the submission's terminal
+/// guard (cancel and quiesce) runs before that unit's Drop drains the lane.
+/// `claim` queues no device work and returns no owner when it fails.
+fn install_then<T>(slots: &mut [Option<(usize, T)>], unit: &Unit, claim: impl FnOnce() -> Result<T>,
+    start: impl FnOnce(&mut T) -> Result<()>) -> Result<()> {
+    let slot = slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")?;
+    ensure!(slot.is_none(), "ERNIE prefill slot is busy");
+    let (_, owner) = slot.insert((unit.index, claim()?));
+    start(owner)
+}
+
 /// The unit that owns `unit.slot`, by identity: a slot never serves another unit.
 fn slot_unit<'s, T>(slots: &'s mut [Option<(usize, T)>], unit: &Unit) -> Result<&'s mut T> {
     match slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")? {
@@ -1957,11 +1999,9 @@ impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
     }
 
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        let slot = self.slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")?;
-        ensure!(slot.is_none(), "ERNIE local prefill slot is busy");
         let input = self.submission.unit_input(unit)?;
-        *slot = Some((unit.index, self.executor.begin_input(unit.slot, UnitData::Owned(input))?));
-        Ok(())
+        let executor = self.executor;
+        install_then(&mut self.slots, unit, || executor.claim(unit.slot, UnitData::Owned(input)), |active| active.embed())
     }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {

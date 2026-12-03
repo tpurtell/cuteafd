@@ -620,8 +620,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             // The one completion point of the submission: the lane, every
             // ordered draft commit and the wire, before any frontier moves.
             submission.publish(placements, || {
-                self.rank.stream.drain()?;
-                self.rank.settle_draft()?;
+                self.rank.drain_settled()?;
                 self.healthy()
             })
         })();
@@ -892,13 +891,14 @@ impl PrefillHooks for SparkPrefill<'_, '_, '_, '_> {
 
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
         self.pass.cancellation.check()?;
-        let slot = self.slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")?;
-        ensure!(slot.is_none(), "ERNIE Spark prefill slot in use");
         let input = self.submission.unit_input(unit)?;
         self.rank.draft_begin(unit.slot, input.tokens.len(), false)?;
-        let active = self.rank.begin_input(unit.slot, UnitData::Owned(input))?;
-        *slot = Some((unit.index, Wave { active, route: None, ended: false }));
-        Ok(())
+        let rank = self.rank;
+        // Older units' waves may be outstanding: the unit is in its slot before
+        // its embed can fail, so a failure quiesces the exchange before any drain.
+        install_then(&mut self.slots, unit,
+            || Ok(Wave { active: rank.claim(unit.slot, UnitData::Owned(input))?, route: None, ended: false }),
+            |wave| wave.active.embed())
     }
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
@@ -979,13 +979,15 @@ impl PrefillHooks for SparkPrefill<'_, '_, '_, '_> {
             let mut ctx = lane.context.try_borrow_mut()?;
             let write = ctx.prepare(unit.slot, &spans)?;
             self.pass.cancellation.check()?;
-            // Queued in unit order on the lane's stream, ahead of this unit's head:
-            // a unit whose logits are read now drains them with its head below.
+            // Queued in unit order on the lane's stream, ahead of this unit's head.
             write.publish()?;
         }
         wave.active.head()?;
         if heads {
-            let members = wave.active.complete_members()?;
+            // A unit whose logits are read now: one drain completes its ring
+            // writes and its head, and settles the draft, before any consumer.
+            self.rank.drain_settled()?;
+            let members = member_logits(&wave.active.input().heads, wave.active.completed()?);
             self.pass.cancellation.check()?;
             for (member, logits) in members {
                 self.pass.cancellation.check()?;
@@ -1160,6 +1162,63 @@ mod tests {
         }
     }
 
+    /// The hooks' field order with the real slot table shape.
+    struct Begun<'r, 'l> {
+        _pass: InFlight<'r, Recorder<'l>>,
+        slots: Vec<Option<(usize, SlotOwner<'l>)>>,
+    }
+
+    /// A unit that fails or panics while beginning, with older units' waves
+    /// outstanding, is already in the slot table: the guard cancels and
+    /// quiesces before that unit or any other drains the lane. A refused
+    /// claim never creates an owner.
+    #[test]
+    fn failed_begin_quiesces_outstanding_waves_before_any_drain() {
+        let unit = |index: usize| Unit { index, sequence: 0, segments: Vec::new(), rows: index * 64..(index + 1) * 64,
+            layers: 0..1, slot: index % 3, barrier: false };
+        for case in ["embed fails", "embed panics", "claim fails", "slot busy"] {
+            let log = std::cell::RefCell::new(Vec::new());
+            let (commands, inbox) = std::sync::mpsc::channel();
+            let commands = Arc::new(commands);
+            let cancellation = SparkCancellation::new(Arc::downgrade(&commands));
+            let mut link = Recorder(&log, false);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                // The hooks' field order: the guard, then the slot table.
+                let mut hooks = Begun {
+                    _pass: InFlight { link: &mut link, cancellation: &cancellation, complete: false },
+                    slots: (0..3).map(|_| None).collect(),
+                };
+                let slots = &mut hooks.slots;
+                // Unit 0 is in flight with a wave on the Sparks.
+                install_then(slots, &unit(0), || Ok(SlotOwner(&log)), |_| Ok(()))?;
+                let begun = match case {
+                    "embed fails" => install_then(slots, &unit(1), || Ok(SlotOwner(&log)),
+                        |_| anyhow::bail!("embed failed")),
+                    "embed panics" => install_then(slots, &unit(1), || Ok(SlotOwner(&log)),
+                        |_| panic!("embed panicked with waves in flight")),
+                    "claim fails" => install_then(slots, &unit(1), || anyhow::bail!("unit geometry refused"), |_| Ok(())),
+                    _ => install_then(slots, &unit(3), || -> Result<SlotOwner<'_>> { panic!("busy slot was claimed") }, |_| Ok(())),
+                };
+                // The failing unit is owned by the table, not by a temporary.
+                assert_eq!(slots.iter().flatten().count(), if case.starts_with("embed") { 2 } else { 1 });
+                assert!(log.borrow().is_empty(), "{case}: an owner was dropped before the guard");
+                begun
+            }));
+            assert!(!matches!(outcome, Ok(Ok(()))), "{case}");
+            assert_eq!(outcome.is_err(), case == "embed panics");
+            let drains = if case.starts_with("embed") { 2 } else { 1 };
+            let mut expected = vec!["quiesce"];
+            expected.extend(std::iter::repeat_n("slot", drains));
+            assert_eq!(*log.borrow(), expected, "{case}");
+            assert!(matches!(inbox.try_recv(), Ok(spark_waves::Command::Cancel)));
+        }
+        // The Spark hooks begin through this path, never through a temporary owner.
+        let source = include_str!("spark.rs").split("#[cfg(test)]").next().unwrap();
+        let begin = source.split("fn begin_unit(&mut self").nth(1).unwrap().split("fn attention(").next().unwrap();
+        assert!(begin.contains("install_then(&mut self.slots, unit,") && !begin.contains("begin_input("));
+        assert!(begin.find("rank.claim(unit.slot").unwrap() < begin.find("wave.active.embed()").unwrap());
+    }
+
     /// The hooks keep the guard ahead of the slots, take the wave exchange
     /// only through it, and run on the shared executor with no private loop.
     #[test]
@@ -1195,14 +1254,17 @@ mod tests {
         let commit = source.split("fn commit_unit(&mut self").nth(1).unwrap().split("impl Drop for SparkExecutor").next().unwrap();
         let mut rest = commit;
         for step in ["ensure!(wave.ended", "full_spans(", "project_draft(unit.slot)", "ctx.prepare(unit.slot, &spans)",
-            "write.publish()", "wave.active.head()", "complete_members()", "(self.consume)(member, logits)",
+            "write.publish()", "wave.active.head()", "self.rank.drain_settled()", "wave.active.completed()", "(self.consume)(member, logits)",
             "self.submission.complete_unit(unit)", "self.slots[unit.slot].take()", "wave.active.release()"] {
             rest = rest.split_once(step).unwrap_or_else(|| panic!("commit step missing or out of order: {step}")).1;
         }
+        // One drain per head unit, none otherwise: no second drain of the same stream.
+        assert!(!commit.contains("complete_members()") && commit.matches(".drain").count() == 1);
         // The submission settles the lane, the ordered commits and the wire before any frontier moves.
         let publish = source.split("submission.publish(placements, || {").nth(1).unwrap();
         let mut rest = publish;
-        for step in ["self.rank.stream.drain()?", "self.rank.settle_draft()?", "self.healthy()"] {
+        assert!(!publish.split("self.healthy()").next().unwrap().contains("stream.drain()"));
+        for step in ["self.rank.drain_settled()?", "self.healthy()"] {
             rest = rest.split_once(step).unwrap_or_else(|| panic!("publication step missing or out of order: {step}")).1;
         }
     }
