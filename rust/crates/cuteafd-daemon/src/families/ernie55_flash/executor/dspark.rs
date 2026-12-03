@@ -109,28 +109,55 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
-    pub(super) fn draft_begin(&self, rows: usize, verify: bool) -> Result<()> {
+    /// Open the tap slot of one unit: its ordinary slot during prefill, slot 0 for decode and verify.
+    pub(super) fn draft_begin(&self, slot: usize, rows: usize, verify: bool) -> Result<()> {
         if let Some(lane) = &self.draft {
-            lane.context.try_borrow_mut()?.begin(rows)?;
+            lane.context.try_borrow_mut()?.begin(slot, rows)?;
             if verify { lane.deferred.try_borrow_mut()?.begin(rows)?; }
         }
         Ok(())
     }
 
-    /// Capture the target output after its FFN and mHC residual publication.
-    pub(super) unsafe fn tap_draft(&self, layer: usize, residual: cuteafd_ffi::CuteafdDeviceBuffer,
-        first: usize, rows: usize) -> Result<()> {
-        if let Some(lane) = self.draft.as_ref().filter(|_| (40..=42).contains(&layer)) {
-            unsafe { lane.context.try_borrow_mut()?.capture(layer, residual, self.section.buffer("positions")?, first, rows)?; }
+    /// Save the unit's positions into its tap slot. The section's position
+    /// plane is hook-local: call inside the unit's own layer-40 hooks, before
+    /// another unit's attention can upload its metadata.
+    pub(super) unsafe fn tap_positions(&self, slot: usize, first: usize, rows: usize) -> Result<()> {
+        if let Some(lane) = &self.draft {
+            unsafe { lane.context.try_borrow_mut()?.capture_positions(slot, self.section.buffer("positions")?, first, rows)?; }
         }
         Ok(())
     }
 
-    pub(super) unsafe fn project_draft(&self) -> Result<()> {
-        if let Some(lane) = &self.draft {
-            unsafe { lane.context.try_borrow_mut()?.project(&lane.weights, self.phases.mla.buffer)?; }
+    /// Capture the target output after its FFN and mHC residual publication.
+    pub(super) unsafe fn tap_residual(&self, slot: usize, layer: usize, residual: cuteafd_ffi::CuteafdDeviceBuffer,
+        first: usize, rows: usize) -> Result<()> {
+        if let Some(lane) = self.draft.as_ref().filter(|_| (40..=42).contains(&layer)) {
+            unsafe { lane.context.try_borrow_mut()?.capture(slot, layer, residual, first, rows)?; }
         }
         Ok(())
+    }
+
+    /// Positions and residual of a serialized single unit (decode and verify):
+    /// no other unit can rewrite the section between its attention and FFN.
+    pub(super) unsafe fn tap_draft(&self, layer: usize, residual: cuteafd_ffi::CuteafdDeviceBuffer,
+        first: usize, rows: usize) -> Result<()> {
+        if layer == 40 { unsafe { self.tap_positions(0, first, rows)?; } }
+        unsafe { self.tap_residual(0, layer, residual, first, rows) }
+    }
+
+    pub(super) unsafe fn project_draft(&self, slot: usize) -> Result<()> {
+        if let Some(lane) = &self.draft {
+            unsafe { lane.context.try_borrow_mut()?.project(slot, &lane.weights, self.phases.mla.buffer)?; }
+        }
+        Ok(())
+    }
+
+    /// Observe every ordered draft commit of a submission before its frontier is published.
+    pub(super) fn settle_draft(&self) -> Result<()> {
+        match &self.draft {
+            Some(lane) => lane.context.try_borrow_mut()?.settle(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -149,15 +176,18 @@ pub(super) fn full_spans(batch: &super::super::cache::HcaBatch) -> Result<Vec<su
 }
 
 impl<'w,'a> PairExecutor<'w,'a> {
-    pub(super) fn commit_full_draft(&self, batch: &super::super::cache::HcaBatch) -> Result<()> {
+    /// Project and publish one unit's taps on both ranks. The ring writes
+    /// are queued in unit order on each rank's own stream, where every ring
+    /// reader and the next unit follow them; a prefill submission settles once.
+    pub(super) fn commit_full_draft(&self, slot: usize, batch: &super::super::cache::HcaBatch) -> Result<()> {
         let [a,b] = &self.ranks;
         let Some(left) = &a.draft else { return Ok(()); };
         let right = b.draft.as_ref().context("missing ERNIE peer draft")?;
         let spans = full_spans(batch)?;
-        for rank in [a,b] { unsafe { rank.project_draft()?; } }
+        for rank in [a,b] { unsafe { rank.project_draft(slot)?; } }
         let mut ca = left.context.try_borrow_mut()?;
         let mut cb = right.context.try_borrow_mut()?;
-        let (wa,wb) = (ca.prepare(&spans)?, cb.prepare(&spans)?);
+        let (wa,wb) = (ca.prepare(slot, &spans)?, cb.prepare(slot, &spans)?);
         self.require_live()?;
         wa.publish()?;
         wb.publish()?;
@@ -172,7 +202,7 @@ impl<'w,'a> PairExecutor<'w,'a> {
         let pass = SpecVerify::new(sequences, self.ranks[0].batch_limits(), pool)?;
         let mut guard = super::PairSubmission { owner: self, complete: false };
         let pair = &mut *guard.owner;
-        for rank in &pair.ranks { rank.draft_begin(pass.rows(), true)?; }
+        for rank in &pair.ranks { rank.draft_begin(0, pass.rows(), true)?; }
         let waves = pass.waves()?;
         if pair.ranks[0].graphs.active() && waves.len() == 1 && waves[0].first == 0 {
             let wave = &waves[0];
@@ -201,7 +231,7 @@ impl<'w,'a> PairExecutor<'w,'a> {
                 pair.finish_resident_at(0, &wave.input, wave.first)?.context("ERNIE missing verify wave head")?;
             }
         }
-        for rank in &pair.ranks { unsafe { rank.project_draft()?; } }
+        for rank in &pair.ranks { unsafe { rank.project_draft(0)?; } }
         let lead = &pair.ranks[0];
         let logits = super::transformed_view(lead.head_unit.buffer("transformed")?, pass.rows(), lead.cfg.vocab, &lead.stream)?;
         pair.require_live()?;
@@ -219,7 +249,7 @@ impl<'w,'a> PairExecutor<'w,'a> {
         pass.accept(verified, |accepted, windows| {
             let mut ca = a.context.try_borrow_mut()?;
             let mut cb = b.context.try_borrow_mut()?;
-            let (wa,wb) = (ca.prepare(windows)?, cb.prepare(windows)?);
+            let (wa,wb) = (ca.prepare(0, windows)?, cb.prepare(0, windows)?);
             let mut da = a.deferred.try_borrow_mut()?;
             let mut db = b.deferred.try_borrow_mut()?;
             unsafe { super::super::deferred::accept(&mut [(&mut da,&r0.forward,&r0.cache),(&mut db,&r1.forward,&r1.cache)], accepted, || pair.require_live())?; }

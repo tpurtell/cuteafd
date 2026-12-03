@@ -92,7 +92,7 @@ impl ServeArgs {
         ensure!(gpu_bytes.len() == self.devices().len() && spark_bytes.len() == self.peers.len(),
             "ERNIE physical rank budget count differs from launch");
         ensure!(!self.dspark || cfg.dspark_stages() > 0, "ERNIE checkpoint has no bundled dSpark");
-        let prefill = prefill_shape(self.peers.len(), fit::serving_prefill_limits(self.dspark),
+        let prefill = prefill_shape(self.peers.len(), fit::serving_prefill_limits(self.dspark, self.peers.len()),
             PrefillOverrides { unit_rows: self.prefill_rows.map(|n| n as u64),
                 waves: self.prefill_waves.map(u64::from), span_rows: self.prefill_span_rows.map(|n| n as u64),
                 reserve_rows: None })?;
@@ -277,10 +277,17 @@ mod tests {
             (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2),
             (vec!["--split-device", "1"], 2, 0),
         ] {
-            for (drafter, rows) in [(false, "1024"), (true, "128"), (true, "1024"), (true, "2752")] {
+            // Min takes the planned waves with the drafter on or off; max holds one unit.
+            let arms: &[(bool, &str, &str)] = if sparks == 0 {
+                &[(false, "1024", "1"), (true, "128", "1"), (true, "1024", "1"), (true, "2752", "1")]
+            } else {
+                &[(false, "1024", "1"), (true, "128", "1"), (true, "2752", "1"), (true, "2752", "3"),
+                    (false, "2752", "3"), (true, "2048", "4"), (true, "128", "3")]
+            };
+            for &(drafter, rows, waves) in arms {
                 let mut extra = shape.clone();
                 extra.extend(["--decode-graphs", "false", "--dspark", if drafter { "true" } else { "false" }, "--decode-rows", "32",
-                    "--prefill-rows", rows, "--prefill-waves", "1", "--prefix-cache-entries", "5",
+                    "--prefill-rows", rows, "--prefill-waves", waves, "--prefix-cache-entries", "5",
                     "--prefix-cache-mark-mib", "768", "--max-context-tokens", "32768",
                     "--pool-tokens", "2097152", "--rtx-expert-layers", "auto", "--core-view", "k8-compact"]);
                 let args = args(&extra)?;
@@ -302,8 +309,8 @@ mod tests {
                 layout.mimo_prefix_entries = 5; layout.mimo_prefix_mark_bytes = 768 << 20;
                 layout.context_tokens = 32768; layout.pool_tokens = Some(2097152);
                 layout.onboard = Some(OnboardSetting::Auto);
-                let plan = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides {
-                    unit_rows: Some(rows.parse()?), waves: Some(1), ..Default::default() })?;
+                let plan = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides {
+                    unit_rows: Some(rows.parse()?), waves: Some(waves.parse()?), ..Default::default() })?;
                 assert_eq!(prefill, plan);
                 let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT)?;
                 assert_eq!(format!("{served:?}"), format!("{expected:?}"));
@@ -476,6 +483,12 @@ mod tests {
             vec!["--split-device", "1", "--prefill-rows", "96"],
             vec!["--split-device", "1", "--prefill-rows", "4160"],
             vec!["--split-device", "1", "--prefill-rows", "2048", "--prefill-span-rows", "4096"],
+            // Min: waves beyond the exchange, three units beyond the reserve, and
+            // graphs at the automatic three waves without a measured working set.
+            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-waves", "5"],
+            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-rows", "4096", "--prefill-waves", "3"],
+            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64"],
+            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"],
         ] {
             let args = args(&bad)?;
             assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],

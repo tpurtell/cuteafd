@@ -2139,10 +2139,11 @@ spark_capacity = size_bytes(value("--spark-memory-cap")) if value("--spark-memor
 placement_ready = report.get("placement_supported", True) and report.get("fits", True)
 shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qwen4", "mistral_large4"}
 # The planner's fixed depth (prefill_waves::depth): three units with Sparks.
-waves = int(value("--prefill-waves", "0")) or (1 if not shared or ranks == 0 else 3)
+waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family == "ernie55_flash") or ranks == 0 else 3)
 if family == "mimo_v2":
     waves = 3
-unit = int(value("--prefill-rows", "0")) or (128 if family == "ernie55_flash" and value("--speculator") == "dspark" else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
+# ERNIE without Sparks keeps the qualified 128-row dSpark unit; with Sparks it cuts the shared reserve.
+unit = int(value("--prefill-rows", "0")) or (128 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
 span = int(value("--prefill-span-rows", "0")) or (16384 if family == "mimo_v2" else unit * waves)
 default_lanes = ("2" if gpus >= 2 else "1") if family == "deepseek_v41" else "1"
 decode_lanes = int(value("--decode-lanes", default_lanes))
@@ -8329,12 +8330,20 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     assert "inkling2_mini_*_m256" in result.stderr
 
 
-@pytest.mark.parametrize("rows", [None, 1024])
-@pytest.mark.parametrize("topology,rtx,sparks", [("min", 1, 2), ("max", 2, 0)])
-def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, rows):
+# The measured graph working set covers one 128-row intake unit: max's automatic shape, and
+# min's only when pinned. Min's automatic shape is the shared depth of three reserve units.
+@pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
+    ("max", 2, 0, "", 128, 1, True),
+    ("max", 2, 0, "PREFILL_ROWS=1024\nDECODE_GRAPHS=off\n", 1024, 1, False),
+    ("min", 1, 2, "DECODE_GRAPHS=off\n", 2752, 3, False),
+    ("min", 1, 2, "PREFILL_ROWS=1024\nDECODE_GRAPHS=off\n", 1024, 3, False),
+    ("min", 1, 2, "PREFILL_ROWS=2752\nPREFILL_WAVES=1\nDECODE_GRAPHS=off\n", 2752, 1, False),
+    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\n", 128, 1, True),
+])
+def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, waves, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
-    keys = _real_planner_keys(example.read_text()) + (f"PREFILL_ROWS={rows}\n" if rows else "")
+    keys = _real_planner_keys(example.read_text()) + extra
     result = _family_launch_result(tmp_path, config, "test/ernie", keys, root_launcher=True)
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
@@ -8343,12 +8352,14 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, rows):
                         ("--draft-kv-cache", "fp8"), ("--host-cache-bytes", "0")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
-    assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
+    flags = ("true", "on") if graphs else ("false", "off")
+    assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
     assert "--gateway off" in serve and "--listen 127.0.0.1:8000" in serve
-    # The measured decode graph census holds for a wider explicit intake unit.
-    assert f"--prefill-rows {rows or 128}" in serve and "--prefill-waves 1" in serve
+    # The serve command takes the planner's admitted unit and waves.
+    assert f"--prefill-rows {rows}" in serve and f"--prefill-waves {waves}" in serve
+    assert ("--prefill-waves 1" in plan) == ("PREFILL_WAVES=1" in extra)
     assert f"--rtx {rtx}" in plan and f"--spark-ranks {sparks}" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
     assert ("cuteafd expertd-native" in result.stderr) == (sparks > 0)
@@ -8360,6 +8371,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, rows):
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
     ("GATEWAY=on\n", "requires GATEWAY=off"),
     ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
+    ("PREFILL_WAVES=5\nDECODE_GRAPHS=off\n", "PREFILL_WAVES must be 1 to 4"),
 ])
 def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, message):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())

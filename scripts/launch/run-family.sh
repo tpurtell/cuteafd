@@ -1492,7 +1492,8 @@ if [[ "$family" == ernie55_flash ]]; then
   [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
   [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "ERNIE requires unrestricted prefill packing"
-  [[ "$(get PREFILL_WAVES 1)" == 1 ]] || release_die "ERNIE requires exactly one prefill wave"
+  # 1 RTX + Sparks runs the shared prefill depth; the planner admits the waves (one unit without Sparks).
+  [[ "$(get PREFILL_WAVES 1)" =~ ^[1-4]$ ]] || release_die "ERNIE PREFILL_WAVES must be 1 to 4"
   [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)$(get SPARK_DECODE_REPLY_FORMAT)" ]] ||
     release_die "ERNIE Spark replies require native FP32 (do not set a reply format override)"
   [[ -z "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]] || release_die "ERNIE uses only its bundled dSpark"

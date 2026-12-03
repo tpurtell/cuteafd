@@ -406,13 +406,16 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
     struct Args { #[command(flatten)] prefix: PrefixArgs }
     let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")))? )?;
-    for (gpus, sparks, drafter, decode_rows, unit_rows, entries, mark_mib) in [
-        (1, 2, false, 16, 1024, 7, 768),
-        (1, 2, true, 32, 128, 5, 512),
-        (2, 0, false, 32, 2048, 3, 1024),
-        (2, 0, true, 16, 64, 9, 2048),
-        (1, 2, true, 64, 1024, 5, 512),
-        (2, 0, true, 64, 2752, 3, 1024),
+    for (gpus, sparks, drafter, decode_rows, unit_rows, waves, entries, mark_mib) in [
+        (1, 2, false, 16, 1024, 1, 7, 768),
+        (1, 2, true, 32, 128, 1, 5, 512),
+        (2, 0, false, 32, 2048, 1, 3, 1024),
+        (2, 0, true, 16, 64, 1, 9, 2048),
+        (1, 2, true, 64, 1024, 1, 5, 512),
+        (2, 0, true, 64, 2752, 1, 3, 1024),
+        // The shared depth on min, with and without the drafter.
+        (1, 2, true, 64, 2752, 3, 5, 512),
+        (1, 2, false, 64, 2752, 3, 5, 512),
     ] {
         let mut prefix = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off",
             "--prefix-cache-entries", &entries.to_string(), "--prefix-cache-mark-mib", &mark_mib.to_string()])?.prefix;
@@ -430,14 +433,14 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         layout.context_tokens = 32768;
         layout.pool_tokens = Some(2 << 20);
         layout.target_pool_tokens = Some(3 << 20);
-        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides {
-            unit_rows: Some(unit_rows), waves: Some(1), ..Default::default()
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides {
+            unit_rows: Some(unit_rows), waves: Some(waves), ..Default::default()
         })?;
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             drafter, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
-            device_sampling: None, prefill_waves: 1, stage_rows: unit_rows as usize,
+            device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 4];

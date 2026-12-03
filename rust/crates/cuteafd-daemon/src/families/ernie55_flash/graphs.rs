@@ -213,7 +213,8 @@ struct Limits {
 }
 impl Limits {
     fn validate(self, key: Key) -> Result<()> {
-        ensure!(self.slots == 1, "ERNIE graph bank expects single ordinary decode unit");
+        // Sections capture the serialized decode unit on slot 0; further ordinary slots are eager prefill units.
+        ensure!(self.slots >= 1, "ERNIE graph bank expects an ordinary decode unit");
         if let Some(max_layer) = key.section.draft_max_layers() {
             ensure!(
                 key.rows > 0 && key.rows <= MEMBERS && key.layer < max_layer,
@@ -277,9 +278,10 @@ impl<'a> TargetGraphs<'a> {
     }
 
     pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved) -> Result<()> {
+        // Decode and verify capture on slot 0 only; further slots are eager prefill units.
         ensure!(
-            self.limits.slots == 1 && !self.bank.borrow().cache_attached(),
-            "ERNIE private graph bank requires one fresh serialized unit"
+            self.limits.slots >= 1 && !self.bank.borrow().cache_attached(),
+            "ERNIE private graph bank requires a fresh serialized decode unit"
         );
         let d = self.stream.device;
         self.bank.borrow_mut().attach_device(

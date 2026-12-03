@@ -1,8 +1,11 @@
-//! Eager, one-slot ordinary target. Each remote routed stage retains its
-//! request inputs and the return slot until the final FP32 read on the lane.
+//! Eager ordinary target with remote routed layers on the shared Spark wave
+//! exchange. Prefill runs the shared unit executor: each unit in flight owns
+//! an ordinary slot, its route views and its tap slot, and its wave's return
+//! slot until the final FP32 read on the lane. Decode and verify run one
+//! serialized unit on slot 0.
 use super::*;
 use crate::shared::{experts::{rtx::{exl3::Exl3Tp2, RtxExpertLayer}, staging::RouteStaging},
-    spark_intake::SparkLink, spark_waves};
+    spark_intake::SparkLink, spark_waves::{self, WaveTicket}};
 use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor, ExpertV2Dtype,
     ExpertV2SourceKind, expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16};
 
@@ -37,14 +40,25 @@ impl SparkCancellation {
     }
 }
 
-/// Declared after ActiveUnit, so error and panic teardown releases waits
-/// before that unit drains its stream and drops its route views.
-struct InFlight<'r, 'a> {
-    link: &'r mut SparkLink<'a>,
+/// The exchange a submission's waves are outstanding on.
+trait Quiesce {
+    fn terminal_quiesce(&mut self) -> Result<()>;
+}
+impl Quiesce for SparkLink<'_> {
+    fn terminal_quiesce(&mut self) -> Result<()> { SparkLink::terminal_quiesce(self) }
+}
+
+/// The one terminal guard of a submission. It is dropped before every unit of
+/// the submission (declared after the serialized ActiveUnit, and before the
+/// slots of a prefill), so error and panic teardown cancels the pass and
+/// releases the exchange's device waits before any unit drains its stream and
+/// drops its slot's route views.
+struct InFlight<'r, L: Quiesce> {
+    link: &'r mut L,
     cancellation: &'r SparkCancellation,
     complete: bool,
 }
-impl Drop for InFlight<'_, '_> {
+impl<L: Quiesce> Drop for InFlight<'_, L> {
     fn drop(&mut self) {
         if !self.complete {
             self.cancellation.cancel();
@@ -55,12 +69,45 @@ impl Drop for InFlight<'_, '_> {
     }
 }
 
+/// Route one unit's rows and queue its expert wave into the exchange's next
+/// return slot. The engine thread does not wait.
+///
+/// # Safety
+/// `route` views belong to the unit's ordinary slot, were produced on
+/// `stream`, and stay retained until the wave has landed and been summed.
+unsafe fn send_wave(link: &mut SparkLink<'_>, sequence: &mut u64, kind: ExpertV2SourceKind, layer: usize,
+    batch: &super::super::cache::HcaBatch, rows: usize, route: &forward::RouteViews,
+    stream: *mut std::ffi::c_void) -> Result<WaveTicket> {
+    let request = sequence.checked_add(1).context("ERNIE Spark request id overflow")?;
+    *sequence = request;
+    let descriptors = batch.positions.iter().zip(&batch.sequence_ids).enumerate()
+        .map(|(row, (&position, &sequence))| Ok(ExpertProtocolV2RowDescriptor {
+            row_id: row as u64, source_kind: kind, source_request_id: u64::try_from(sequence)? + 1,
+            token_position: u64::try_from(position)?, route_offset: u32::try_from(row * 10)?,
+            route_count: 10,
+        })).collect::<Result<Vec<_>>>()?;
+    let eligible = spark_waves::combined_reply_eligible(descriptors.iter().map(|r|
+        (r.source_request_id, kind == ExpertV2SourceKind::Prefill)));
+    let exchange = link.exchange()?;
+    let layout = RouteStaging::new(rows, 10, 4096)?;
+    // SAFETY: the caller's contract; all copies and math use the unit's stream.
+    unsafe { exchange.send(rows, exchange.compact_payload(rows), layout,
+        [route.ids, route.weights, route.latent], stream, eligible, Box::new(move |routes, bytes| {
+            let mut request = ExpertProtocolV2Request::new_bytes(request, 1, layer as u32,
+                2048, ExpertV2Dtype::Bf16, descriptors, routes, bytes)?;
+            request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            Ok(request)
+        })) }
+}
+
 pub(crate) struct SparkExecutor<'w, 'a> {
     pub(super) rank: RankExecutor<'w, 'a>,
     local: Option<Exl3Tp2<'a>>,
     link: DeviceOwner<'a, SparkLink<'a>>,
     add: cuteafd_ffi::F32Add<'a>,
     sequence: u64,
+    /// The shared executor's route inventory: remote routed layers are waves.
+    routes: Vec<FfnRoute>,
     cancellation: SparkCancellation,
     released: bool,
     pending: Option<PendingOrdinaryDecode>,
@@ -78,8 +125,14 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             ensure!(remote.contains(&layer) != resident, "ERNIE layer {layer} needs one routed owner");
         }
         let add = device.run(|| device.library.f32_add())?;
-        let cancellation = SparkCancellation::new(link.exchange()?.cancellation()?);
-        Ok(Self { rank, local, link, add, sequence: 0, cancellation, released: false, pending: None, speculative: None })
+        let routes = prefill_routes(rank.cfg, &rank.cfg.routed_layers().into_iter().map(|layer|
+            if remote.contains(&layer) { FfnRoute::Spark } else { FfnRoute::Local }).collect::<Vec<_>>())?;
+        // Every ordinary slot's wave needs its own return slot on the exchange.
+        let exchange = link.exchange()?;
+        ensure!(rank.ordinary.len() <= exchange.waves(),
+            "ERNIE ordinary slots {} exceed the Spark exchange's {} return slots", rank.ordinary.len(), exchange.waves());
+        let cancellation = SparkCancellation::new(exchange.cancellation()?);
+        Ok(Self { rank, local, link, add, sequence: 0, routes, cancellation, released: false, pending: None, speculative: None })
     }
 
     pub(super) fn propose_draft(&mut self, sequences: &mut [crate::shared::qwen::scheduler::DraftSeq<'_,
@@ -158,7 +211,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         self.healthy()?;
         let device = self.rank.stream.device;
         let _scope = device.enter()?;
-        if first.is_none() { self.rank.draft_begin(input.tokens.len(), false)?; }
+        if first.is_none() { self.rank.draft_begin(0, input.tokens.len(), false)?; }
         let graphed = self.rank.graphs.active()
             && first.unwrap_or(0) == 0
             && contiguous_head_rows(&input.heads, input.tokens.len());
@@ -166,7 +219,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             return unsafe { self.unit_graphed(input, kind, first.is_some(), consume) };
         }
         let mut active = self.rank.begin(input)?;
-        let mut pass = InFlight { link: &mut self.link, cancellation: &self.cancellation, complete: false };
+        let mut pass = InFlight { link: &mut *self.link, cancellation: &self.cancellation, complete: false };
         let work = (|| -> Result<()> {
             while let Some(stage) = active.next() {
                 match stage {
@@ -177,33 +230,15 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             active.local_routed(layer, local)?;
                         } else {
                         let route = active.route(layer)?;
-                        let scratch = active.owner.section.ordinary_compute("latent_partial")
-                            .unwrap_or_else(|| active.b("latent_partial"))?;
+                        let scratch = active.sum_scratch()?;
                         let rows = active.rows();
                         let stream = active.stream().raw;
-                        let sequence = self.sequence.checked_add(1).context("ERNIE Spark request id overflow")?;
-                        self.sequence = sequence;
-                        let descriptors = input.batch.positions.iter().zip(&input.batch.sequence_ids).enumerate()
-                            .map(|(row, (&position, &sequence))| Ok(ExpertProtocolV2RowDescriptor {
-                                row_id: row as u64, source_kind: kind, source_request_id: u64::try_from(sequence)? + 1,
-                                token_position: u64::try_from(position)?, route_offset: u32::try_from(row * 10)?,
-                                route_count: 10,
-                            })).collect::<Result<Vec<_>>>()?;
-                        let eligible = spark_waves::combined_reply_eligible(descriptors.iter().map(|r|
-                            (r.source_request_id, kind == ExpertV2SourceKind::Prefill)));
-                        let exchange = pass.link.exchange()?;
-                        let layout = RouteStaging::new(rows, 10, 4096)?;
                         // SAFETY: the active unit owns slot 0, and all copies and math
                         // use its stream. The ticket is consumed before the slot is reused.
-                        let ticket = unsafe { exchange.send(rows, exchange.compact_payload(rows), layout,
-                            [route.ids, route.weights, route.latent], stream, eligible, Box::new(move |routes, bytes| {
-                                let mut request = ExpertProtocolV2Request::new_bytes(sequence, 1, layer as u32,
-                                    2048, ExpertV2Dtype::Bf16, descriptors, routes, bytes)?;
-                                request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-                                Ok(request)
-                            }))? };
+                        let ticket = unsafe { send_wave(&mut *pass.link, &mut self.sequence, kind, layer,
+                            &input.batch, rows, &route, stream)? };
                         unsafe {
-                            exchange.land_sum_f32(ticket, route.sum, scratch, &self.add, stream)?;
+                            pass.link.exchange()?.land_sum_f32(ticket, route.sum, scratch, &self.add, stream)?;
                             active.land(layer)?;
                         }
                         }
@@ -219,9 +254,9 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             }
             if let Some(lane) = active.owner.draft.as_ref().filter(|_| first.is_none()) {
                 let spans = super::dspark::full_spans(&input.batch)?;
-                unsafe { active.owner.project_draft()?; }
+                unsafe { active.owner.project_draft(0)?; }
                 let mut ctx = lane.context.try_borrow_mut()?;
-                let write = ctx.prepare(&spans)?;
+                let write = ctx.prepare(0, &spans)?;
                 self.cancellation.check()?;
                 write.publish()?;
             }
@@ -286,7 +321,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let cfg = rank.cfg;
         let has_draft = rank.draft.is_some();
         let mut pass = InFlight {
-            link,
+            link: &mut **link,
             cancellation,
             complete: false,
         };
@@ -523,9 +558,9 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             if !deferred {
                 if let Some(lane) = rank.draft.as_ref() {
                     let spans = super::dspark::full_spans(&input.batch)?;
-                    unsafe { rank.project_draft()?; }
+                    unsafe { rank.project_draft(0)?; }
                     let mut ctx = lane.context.try_borrow_mut()?;
-                    let write = ctx.prepare(&spans)?;
+                    let write = ctx.prepare(0, &spans)?;
                     pass.cancellation.check()?;
                     write.publish()?;
                 }
@@ -548,6 +583,11 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         work
     }
 
+    /// Prefill on the shared unit executor: up to one unit per admitted
+    /// ordinary slot in flight, each remote routed layer a Spark wave sent in
+    /// one hook and landed in a later one, so the RTX runs the other units'
+    /// attention and resident layers while a wave is on the Sparks.
+    ///
     /// # Safety
     /// Every placement is exclusively owned and its visible KV is initialized.
     pub unsafe fn prefill(&mut self, placements: &mut [&mut super::super::cache::Placement],
@@ -556,14 +596,34 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let result = (|| {
             self.healthy()?;
             ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE prefill during pending verify");
+            let waves = self.rank.ordinary.len();
             let mut submission = PrefillSubmission::new(placements, sources, logit_rows, units,
-                1, self.rank.batch_limits(), pool)?;
-            for unit in units {
-                let input = submission.unit_input(unit)?;
-                unsafe { self.unit(&input, ExpertV2SourceKind::Prefill, &mut consume)?; }
-                submission.complete_unit(unit)?;
+                waves, self.rank.batch_limits(), pool)?;
+            let device = self.rank.stream.device;
+            let _scope = device.enter()?;
+            {
+                let mut hooks = SparkPrefill {
+                    pass: InFlight { link: &mut *self.link, cancellation: &self.cancellation, complete: false },
+                    slots: (0..waves).map(|_| None).collect(),
+                    rank: &self.rank,
+                    local: self.local.as_mut(),
+                    add: &self.add,
+                    sequence: &mut self.sequence,
+                    routes: &self.routes,
+                    submission: &mut submission,
+                    consume: &mut consume,
+                };
+                let work = run_prefill_units(&mut hooks, units, waves);
+                hooks.pass.complete = work.is_ok();
+                work?;
             }
-            submission.publish(placements, || { self.rank.stream.drain()?; self.healthy() })
+            // The one completion point of the submission: the lane, every
+            // ordered draft commit and the wire, before any frontier moves.
+            submission.publish(placements, || {
+                self.rank.stream.drain()?;
+                self.rank.settle_draft()?;
+                self.healthy()
+            })
         })();
         self.finish(result)
     }
@@ -609,13 +669,13 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             self.healthy()?;
             ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE Spark verify already pending");
             let pass = super::super::request::SpecVerify::new(seq, self.rank.batch_limits(), pool)?;
-            self.rank.draft_begin(pass.rows(), true)?;
+            self.rank.draft_begin(0, pass.rows(), true)?;
             for wave in pass.waves()? {
                 self.rank.draft.as_ref().context("ERNIE missing Spark coordinator draft")?.deferred.try_borrow_mut()?
                     .start_wave(wave.first,wave.input.tokens.len())?;
                 unsafe { self.unit_mode(&wave.input, ExpertV2SourceKind::Decode, Some(wave.first), &mut |_,_| Ok(()))?; }
             }
-            unsafe { self.rank.project_draft()?; }
+            unsafe { self.rank.project_draft(0)?; }
             self.healthy()?;
             let logits = super::transformed_view(self.rank.head_unit.buffer("transformed")?, pass.rows(), self.rank.cfg.vocab, &self.rank.stream)?;
             self.speculative = Some(pass);
@@ -631,7 +691,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             let lane = self.rank.draft.as_ref().context("ERNIE missing Spark coordinator draft")?;
             pass.accept(verified, |accepted, windows| {
                 let mut ctx = lane.context.try_borrow_mut()?;
-                let write = ctx.prepare(windows)?;
+                let write = ctx.prepare(0, windows)?;
                 let mut buffer = lane.deferred.try_borrow_mut()?;
                 unsafe { super::super::deferred::accept(&mut [(&mut buffer,&self.rank.forward,&self.rank.cache)], accepted, || self.healthy())?; }
                 write.publish()?;
@@ -787,6 +847,157 @@ unsafe fn send_and_land_spark(
     Ok(())
 }
 
+/// One prefill submission on the shared unit executor. `pass` is declared
+/// before `slots`: on any exit that did not complete, the guard cancels and
+/// quiesces the exchange before a unit drains the stream or releases its slot.
+struct SparkPrefill<'r, 'w, 'a, 'p> {
+    pass: InFlight<'r, SparkLink<'a>>,
+    slots: Vec<Option<(usize, Wave<'r, 'w, 'a>)>>,
+    rank: &'r RankExecutor<'w, 'a>,
+    local: Option<&'r mut Exl3Tp2<'a>>,
+    add: &'r cuteafd_ffi::F32Add<'a>,
+    sequence: &'r mut u64,
+    routes: &'r [FfnRoute],
+    submission: &'r mut PrefillSubmission<'p>,
+    consume: &'r mut dyn FnMut(usize, DeviceLogits) -> Result<()>,
+}
+
+/// A unit in flight and what it keeps across hooks, all in its own slot: the
+/// residual pair and FFN operands (its ordinary unit), the route views of the
+/// wave it has on the Sparks, and its drafter taps.
+struct Wave<'r, 'w, 'a> {
+    active: ActiveUnit<'r, 'w, 'a, 'static>,
+    /// Set by send, consumed by land: ids, weights, latent and the F32 sum.
+    route: Option<forward::RouteViews>,
+    ended: bool,
+}
+
+impl SparkPrefill<'_, '_, '_, '_> {
+    /// Drafter tap of a completed layer, into the unit's own tap slot.
+    fn tap(rank: &RankExecutor<'_, '_>, layer: usize, unit: &Unit, active: &ActiveUnit<'_, '_, '_, '_>) -> Result<()> {
+        if rank.draft.is_some() && (40..=42).contains(&layer) {
+            // SAFETY: the slot's residual is retained on the lane's stream until its commit.
+            unsafe { rank.tap_residual(unit.slot, layer, active.residual()?, 0, active.rows())?; }
+        }
+        Ok(())
+    }
+}
+
+impl PrefillHooks for SparkPrefill<'_, '_, '_, '_> {
+    type Ticket = WaveTicket;
+
+    fn route(&self, layer: usize) -> FfnRoute {
+        self.routes[layer]
+    }
+
+    fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        self.pass.cancellation.check()?;
+        let slot = self.slots.get_mut(unit.slot).context("ERNIE prefill slot exceeds admitted inventory")?;
+        ensure!(slot.is_none(), "ERNIE Spark prefill slot in use");
+        let input = self.submission.unit_input(unit)?;
+        self.rank.draft_begin(unit.slot, input.tokens.len(), false)?;
+        let active = self.rank.begin_input(unit.slot, UnitData::Owned(input))?;
+        *slot = Some((unit.index, Wave { active, route: None, ended: false }));
+        Ok(())
+    }
+
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let wave = slot_unit(&mut self.slots, unit)?;
+        // SAFETY: the submission requires admitted initialized cache state; the
+        // shared schedule orders this sequence's earlier units at this layer,
+        // and one stream carries every unit's reads and writes of the HCA
+        // pending planes, SWA rings and MLA records in that order.
+        unsafe { wave.active.attention(layer)?; }
+        if layer == 40 {
+            // SAFETY: the section holds this unit's positions until another attention hook.
+            unsafe { self.rank.tap_positions(unit.slot, 0, wave.active.rows())?; }
+        }
+        Ok(())
+    }
+
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let wave = slot_unit(&mut self.slots, unit)?;
+        match wave.active.next() {
+            Some(Stage::Dense(at)) if at == layer => wave.active.dense(layer)?,
+            Some(Stage::Route(at)) if at == layer => {
+                let local = self.local.as_deref_mut().filter(|lane| lane.layers().contains(&layer))
+                    .context("ERNIE resident routed layer lacks its RTX owner")?;
+                wave.active.local_routed(layer, local)?;
+            }
+            stage => anyhow::bail!("ERNIE prefill local layer {layer} at stage {stage:?}"),
+        }
+        Self::tap(self.rank, layer, unit, &wave.active)
+    }
+
+    fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<WaveTicket> {
+        self.pass.cancellation.check()?;
+        let wave = slot_unit(&mut self.slots, unit)?;
+        ensure!(wave.route.is_none(), "ERNIE unit already has a wave on the Sparks");
+        let route = wave.active.route(layer)?;
+        let (rows, stream) = (wave.active.rows(), wave.active.stream().raw);
+        // SAFETY: the route views are this slot's; they stay in the slot until
+        // land_experts consumes them, and the slot is released only at commit.
+        let ticket = unsafe { send_wave(&mut *self.pass.link, &mut *self.sequence, ExpertV2SourceKind::Prefill, layer,
+            &wave.active.input().batch, rows, &route, stream)? };
+        wave.route = Some(route);
+        Ok(ticket)
+    }
+
+    fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: WaveTicket) -> Result<()> {
+        let wave = slot_unit(&mut self.slots, unit)?;
+        let route = wave.route.take().context("ERNIE Spark wave lands without its route views")?;
+        let scratch = wave.active.sum_scratch()?;
+        let stream = wave.active.stream().raw;
+        // SAFETY: the wave landed into its own return slot, ordered on this
+        // stream; the sum is the unit's slot-owned plane and the scratch is hook-local.
+        unsafe {
+            self.pass.link.exchange()?.land_sum_f32(ticket, route.sum, scratch, self.add, stream)?;
+            wave.active.land(layer)?;
+        }
+        Self::tap(self.rank, layer, unit, &wave.active)
+    }
+
+    fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+        let wave = slot_unit(&mut self.slots, unit)?;
+        ensure!(!wave.ended && wave.route.is_none(), "ERNIE prefill unit ended with a wave outstanding");
+        wave.active.expect(Stage::Head)?;
+        wave.ended = true;
+        Ok(())
+    }
+
+    /// In unit order. The unit's drafter rings are projected and published
+    /// before its logits are produced or consumed and before its completion
+    /// is acknowledged to the submission; only then is the slot released.
+    fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+        let wave = slot_unit(&mut self.slots, unit)?;
+        ensure!(wave.ended, "ERNIE prefill unit committed before its last layer");
+        let heads = !wave.active.input().heads.is_empty();
+        if let Some(lane) = &self.rank.draft {
+            let spans = super::dspark::full_spans(&wave.active.input().batch)?;
+            // SAFETY: this slot's taps and positions were captured on the lane's stream.
+            unsafe { self.rank.project_draft(unit.slot)?; }
+            let mut ctx = lane.context.try_borrow_mut()?;
+            let write = ctx.prepare(unit.slot, &spans)?;
+            self.pass.cancellation.check()?;
+            // Queued in unit order on the lane's stream, ahead of this unit's head:
+            // a unit whose logits are read now drains them with its head below.
+            write.publish()?;
+        }
+        wave.active.head()?;
+        if heads {
+            let members = wave.active.complete_members()?;
+            self.pass.cancellation.check()?;
+            for (member, logits) in members {
+                self.pass.cancellation.check()?;
+                (self.consume)(member, logits)?;
+            }
+        }
+        self.submission.complete_unit(unit)?;
+        let (_, wave) = self.slots[unit.slot].take().context("ERNIE prefill committed a free slot")?;
+        wave.active.release()
+    }
+}
+
 impl Drop for SparkExecutor<'_, '_> {
     fn drop(&mut self) {
         if !self.released {
@@ -813,5 +1024,186 @@ mod tests {
         drop(commands);
         assert!(inbox.recv().is_err());
         assert!(observer.check().is_err());
+    }
+
+    fn cfg() -> Result<Ernie55FlashConfig> {
+        Ok(Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(
+            "../../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?)
+    }
+
+    /// Min's route inventory: dense layers and `onboarded` resident routed layers local, the rest waves.
+    fn routes(cfg: &Ernie55FlashConfig, onboarded: usize) -> Result<Vec<FfnRoute>> {
+        let routed = cfg.layers - cfg.first_dense;
+        prefill_routes(cfg, &(0..routed).map(|i| if i < onboarded { FfnRoute::Local } else { FfnRoute::Spark }).collect::<Vec<_>>())
+    }
+
+    /// An 8K prompt on min at the shared depth: three 2752-row units in
+    /// flight, each remote layer sent and landed in separate steps. The
+    /// schedule keeps every order the executor relies on, and other units'
+    /// work is queued on the RTX while a wave is on the Sparks.
+    #[test]
+    fn three_wave_schedule_orders_layers_landings_and_commits() -> Result<()> {
+        use crate::shared::prefill_pipeline::{Step, prefill_schedule, sequence_units};
+        let cfg = cfg()?;
+        for (span, unit_rows, waves, onboarded) in [(8192, 2752, 3, 19), (8192, 2752, 3, 0), (16384, 2752, 3, 19),
+            (8192, 2752, 1, 19), (8192, 2048, 4, 19), (3000, 2752, 3, 19), (64, 2752, 3, 19)] {
+            let routes = routes(&cfg, onboarded)?;
+            let units = sequence_units(span, unit_rows, waves, cfg.layers)?;
+            assert!(units.iter().all(|unit| unit.slot == unit.index % waves && unit.rows.len() <= unit_rows));
+            let steps = prefill_schedule(&routes, &units, waves)?;
+            let remote = routes.iter().filter(|&&route| route == FfnRoute::Spark).count();
+            assert_eq!(steps.iter().filter(|step| matches!(step, Step::Send { .. })).count(), units.len() * remote);
+            let mut attended = vec![0usize; units.len()];
+            let mut live = Vec::<usize>::new();
+            let mut slot_owner = vec![None; waves];
+            let mut outstanding = std::collections::VecDeque::<(usize, usize)>::new();
+            let (mut committed, mut overlapped) = (0, 0);
+            for (at, step) in steps.iter().enumerate() {
+                match *step {
+                    Step::Begin { unit } => {
+                        // A slot takes a new unit only after its previous owner committed.
+                        assert!(slot_owner[units[unit].slot].replace(unit).is_none());
+                        live.push(unit);
+                        assert!(live.len() <= waves);
+                    }
+                    Step::Attention { layer, unit } => {
+                        // Same-sequence layer-L state (HCA pending planes, SWA ring, MLA
+                        // records): unit k has attended L before unit k+1 does.
+                        assert_eq!(attended[unit], layer);
+                        assert!(unit == 0 || attended[unit - 1] > layer, "unit {unit} layer {layer}");
+                        assert!(!outstanding.iter().any(|&(waiting, _)| waiting == unit));
+                        attended[unit] += 1;
+                    }
+                    Step::Local { layer, unit } => {
+                        assert!(routes[layer] == FfnRoute::Local && attended[unit] == layer + 1);
+                        if !outstanding.is_empty() { overlapped += 1; }
+                    }
+                    Step::Send { layer, unit } => {
+                        assert!(routes[layer] == FfnRoute::Spark && attended[unit] == layer + 1);
+                        assert!(outstanding.len() < waves);
+                        outstanding.push_back((unit, layer));
+                    }
+                    // Waves land in dispatch order, each into its own unit's slot.
+                    Step::Land { layer, unit } => assert_eq!(outstanding.pop_front(), Some((unit, layer))),
+                    Step::End { unit } => assert!(attended[unit] == cfg.layers
+                        && !outstanding.iter().any(|&(waiting, _)| waiting == unit)),
+                    Step::Commit { unit } => {
+                        // Units commit in order, after their last layer, and free their slot.
+                        assert_eq!(unit, committed);
+                        assert!(steps[..at].contains(&Step::End { unit }));
+                        committed += 1;
+                        live.retain(|&other| other != unit);
+                        assert_eq!(slot_owner[units[unit].slot].take(), Some(unit));
+                    }
+                }
+            }
+            assert!(committed == units.len() && outstanding.is_empty() && live.is_empty());
+            // With several units and resident layers, RTX-only work is issued behind outstanding waves.
+            if waves > 1 && units.len() > 1 { assert!(overlapped > 0, "{span}/{unit_rows}x{waves}"); }
+            if waves == 1 {
+                // One wave is the serialized order: a unit finishes before the next begins.
+                let begins = steps.iter().enumerate().filter(|(_, s)| matches!(s, Step::Begin { .. })).map(|(i, _)| i);
+                for (unit, begin) in begins.enumerate().skip(1) {
+                    assert!(steps[..begin].contains(&Step::Commit { unit: unit - 1 }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct Recorder<'l>(&'l std::cell::RefCell<Vec<&'static str>>, bool);
+    impl Quiesce for Recorder<'_> {
+        fn terminal_quiesce(&mut self) -> Result<()> {
+            self.0.borrow_mut().push("quiesce");
+            ensure!(!self.1, "exchange refused to quiesce");
+            Ok(())
+        }
+    }
+    struct SlotOwner<'l>(&'l std::cell::RefCell<Vec<&'static str>>);
+    impl Drop for SlotOwner<'_> {
+        fn drop(&mut self) { self.0.borrow_mut().push("slot"); }
+    }
+    /// The field order of the prefill hooks: the guard, then the slots.
+    struct Submission<'r, 'l> {
+        pass: InFlight<'r, Recorder<'l>>,
+        _slots: Vec<Option<SlotOwner<'l>>>,
+    }
+
+    /// One guard per submission: an unfinished pass is marked terminal, the
+    /// worker is told to release its waits and the exchange is quiesced
+    /// before any slot is dropped; a completed pass touches nothing.
+    #[test]
+    fn unfinished_submission_cancels_and_quiesces_before_dropping_any_slot() {
+        for (complete, panic, refuse) in [(false, false, false), (false, true, false), (false, false, true), (true, false, false)] {
+            let log = std::cell::RefCell::new(Vec::new());
+            let (commands, inbox) = std::sync::mpsc::channel();
+            let commands = Arc::new(commands);
+            let cancellation = SparkCancellation::new(Arc::downgrade(&commands));
+            let mut link = Recorder(&log, refuse);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut submission = Submission {
+                    pass: InFlight { link: &mut link, cancellation: &cancellation, complete: false },
+                    _slots: (0..3).map(|_| Some(SlotOwner(&log))).collect(),
+                };
+                if panic { panic!("hook panicked with waves in flight"); }
+                submission.pass.complete = complete;
+            }));
+            assert_eq!(outcome.is_err(), panic);
+            if complete {
+                assert_eq!(*log.borrow(), ["slot"; 3]);
+                assert!(inbox.try_recv().is_err());
+            } else {
+                assert_eq!(*log.borrow(), ["quiesce", "slot", "slot", "slot"]);
+                assert!(matches!(inbox.try_recv(), Ok(spark_waves::Command::Cancel)));
+                assert!(cancellation.check().is_err());
+            }
+        }
+    }
+
+    /// The hooks keep the guard ahead of the slots, take the wave exchange
+    /// only through it, and run on the shared executor with no private loop.
+    #[test]
+    fn prefill_runs_the_shared_executor_with_slot_owned_waves() {
+        let source = include_str!("spark.rs").split("#[cfg(test)]").next().unwrap();
+        let hooks = source.split("struct SparkPrefill<").nth(1).unwrap().split_once('}').unwrap().0;
+        assert!(hooks.find("pass: InFlight<").unwrap() < hooks.find("slots: Vec<").unwrap());
+        let prefill = source.split("pub unsafe fn prefill(").nth(1).unwrap().split("pub fn cancellation(").next().unwrap();
+        assert!(prefill.contains("run_prefill_units(&mut hooks, units, waves)"));
+        assert!(prefill.contains("let waves = self.rank.ordinary.len();"));
+        assert!(!prefill.contains("for unit in units") && !prefill.contains("self.unit("));
+        // Send and land are separate hooks on the shared wave exchange.
+        let send = source.split("fn send_experts(").nth(1).unwrap().split("fn land_experts(").next().unwrap();
+        assert!(send.contains("send_wave(&mut *self.pass.link") && !send.contains("land_sum_f32"));
+        assert!(send.find("wave.active.route(layer)").unwrap() < send.find("wave.route = Some(route)").unwrap());
+        let land = source.split("fn land_experts(").nth(1).unwrap().split("fn end_unit(").next().unwrap();
+        assert!(land.find("wave.route.take()").unwrap() < land.find("land_sum_f32(ticket, route.sum").unwrap());
+        assert!(land.find("land_sum_f32").unwrap() < land.find("wave.active.land(layer)").unwrap());
+        assert!(source.contains("exchange.send(rows, exchange.compact_payload(rows), layout,"));
+        // Taps go to the unit's own slot: positions inside its layer-40 attention hook.
+        let attention = source.split("fn attention(&mut self").nth(1).unwrap().split("fn local_ffn(").next().unwrap();
+        assert!(attention.find("wave.active.attention(layer)").unwrap() < attention.find("tap_positions(unit.slot").unwrap());
+        assert!(source.contains("rank.tap_residual(unit.slot, layer, active.residual()?"));
+        assert!(!source.split("impl PrefillHooks for SparkPrefill").nth(1).unwrap().contains("tap_draft("));
+    }
+
+    /// Commit, in unit order: project and publish this unit's drafter rings,
+    /// then produce and hand out its logits, then acknowledge the unit to
+    /// the submission (whose frontier and marks follow), then free the slot.
+    #[test]
+    fn commit_publishes_the_draft_before_logits_and_completion() {
+        let source = include_str!("spark.rs").split("#[cfg(test)]").next().unwrap();
+        let commit = source.split("fn commit_unit(&mut self").nth(1).unwrap().split("impl Drop for SparkExecutor").next().unwrap();
+        let mut rest = commit;
+        for step in ["ensure!(wave.ended", "full_spans(", "project_draft(unit.slot)", "ctx.prepare(unit.slot, &spans)",
+            "write.publish()", "wave.active.head()", "complete_members()", "(self.consume)(member, logits)",
+            "self.submission.complete_unit(unit)", "self.slots[unit.slot].take()", "wave.active.release()"] {
+            rest = rest.split_once(step).unwrap_or_else(|| panic!("commit step missing or out of order: {step}")).1;
+        }
+        // The submission settles the lane, the ordered commits and the wire before any frontier moves.
+        let publish = source.split("submission.publish(placements, || {").nth(1).unwrap();
+        let mut rest = publish;
+        for step in ["self.rank.stream.drain()?", "self.rank.settle_draft()?", "self.healthy()"] {
+            rest = rest.split_once(step).unwrap_or_else(|| panic!("publication step missing or out of order: {step}")).1;
+        }
     }
 }

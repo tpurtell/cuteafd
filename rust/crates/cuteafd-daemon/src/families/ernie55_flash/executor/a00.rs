@@ -535,7 +535,10 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             prefix.resolve_entries(16);
             layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
             layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
-            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides::default())?;
+            // The automatic shape: the shared depth of three reserve units on min, one unit on max.
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides::default())?;
+            assert_eq!((prefill.unit_rows, prefill.waves), match (sparks, drafter) {
+                (0, true) => (128, 1), (0, false) => (4096, 1), _ => (2752, 3) });
             let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
             let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
@@ -544,7 +547,24 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             ensure!(report.runtime == Some(cuteafd_loader::plan::family::RuntimeStatus::Serving)
                 && report.fits && report.placement_supported, "ERNIE supported topology must fit");
             assert_eq!(report.prefill_unit_rows, Some(prefill.unit_rows));
-            assert_eq!(report.prefill_waves, Some(1));
+            assert_eq!(report.prefill_waves, Some(prefill.waves));
+            // Startup allocates exactly the planner's per-wave owners.
+            let waves = prefill.waves as usize;
+            let rank0 = &fit.target_ranks[0];
+            assert_eq!(rank0.workspace.ordinary_slots, waves);
+            let group = |name: &str| fit.devices[0].items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
+            assert_eq!(group("target ordinary units"), (rank0.workspace.ordinary * waves) as u64);
+            if let Some(draft) = fit.draft_ranks.first() {
+                assert_eq!((draft.tap_rows, draft.tap_slots), (request.stage_rows.max(128), waves));
+                assert_eq!(draft.context, fit::draft_context_arena(0, draft.tap_rows, waves)?);
+                assert_eq!(group("dSpark tap and KV staging"), draft.context.bytes() as u64);
+            }
+            if let Some(spark) = &fit.spark {
+                assert_eq!(spark.working.prefill_lanes, prefill.waves);
+                assert_eq!(usize::from(spark.executions.prefill.buffered_units), waves);
+                let link = spark.link()?.geometry();
+                assert_eq!((link.intake.waves, link.intake.rows), (waves, u64::from(spark.executions.capacity())));
+            }
             assert_eq!(planned.pool_tokens, fit.pool_tokens);
             assert_eq!(report.onboard_layers, Some(fit.onboarded));
             assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&fit.devices)?);
@@ -604,7 +624,11 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         prefix.resolve_entries(16);
         layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
-        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true), PrefillOverrides::default())?;
+        // The graph census was measured at one 128-row intake unit: pin that shape on both topologies.
+        layout.prefill_rows = 128;
+        layout.prefill_lanes = 1;
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
+            PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
         let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
         let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
@@ -746,7 +770,11 @@ fn published_min_max_private_host_fit() -> Result<()> {
         let mut prefix=args.prefix.clone(); prefix.resolve_entries(16);
         layout.mimo_prefix_entries=prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes=prefix.prefix_cache_mark_mib as u64*(1<<20);
-        let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true),PrefillOverrides::default())?;
+        // Fixed placement from the prior receipts, which ran one 128-row intake unit.
+        layout.prefill_rows=128;
+        layout.prefill_lanes=1;
+        let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true,sparks),
+            PrefillOverrides { unit_rows:Some(128),waves:Some(1),..Default::default() })?;
         let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
         let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
         let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
