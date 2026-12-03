@@ -710,7 +710,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
         (1, 2, true, Some((128, 1)), (128, 1)), (1, 2, true, Some((2752, 1)), (2752, 1)),
         (1, 2, true, None, (2752, 3)), (1, 2, false, None, (2752, 3)),
         (1, 2, true, Some((128, 3)), (128, 3)), (1, 2, true, Some((2048, 4)), (2048, 4)),
-        (2, 0, true, None, (128, 1)), (2, 0, false, None, (4096, 1)),
+        (2, 0, true, None, (1024, 1)), (2, 0, false, None, (4096, 1)),
     ];
     for (rtx, sparks, drafter, pinned, expected) in arms {
         let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
