@@ -56,7 +56,7 @@ pub(super) struct Model {
     core: CoreInventory,
 }
 
-fn is_exl3_routed_expert_tensor(name: &str) -> bool {
+pub(crate) fn is_exl3_routed_expert_tensor(name: &str) -> bool {
     let Some((_, rest)) = indexed(name, PREFIX) else {
         return false;
     };

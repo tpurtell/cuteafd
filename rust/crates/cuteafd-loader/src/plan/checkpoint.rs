@@ -224,22 +224,34 @@ impl Checkpoint {
                 .filter(|tensor| !tensor.meta.name[prefix.len()..].contains('.')
                     && self.contains_tensor(&tensor.meta.name)).cloned());
         }
-        let mut bare = None;
-        if self.contains_tensor(stem) {
+        let find_exact = |name: &str| -> Option<CheckpointTensor> {
+            if !self.contains_tensor(name) {
+                return None;
+            }
             for headers in [self.tensors.as_slice(), self.classification_headers()] {
-                if let Ok(at) = headers.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(stem)) {
-                    bare = Some(headers[at].clone());
-                    break;
+                if let Ok(at) = headers.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name)) {
+                    return Some(headers[at].clone());
                 }
             }
-        }
+            None
+        };
+        let bare = find_exact(stem);
+        let bare_scale = stem
+            .rsplit_once('.')
+            .filter(|(_, leaf)| matches!(*leaf, "up_proj" | "down_proj"))
+            .and_then(|_| find_exact(&format!("{stem}_scale")));
         let named_weight = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.weight"));
         let packed = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.weight_packed"));
         let trellis = tensors.iter().any(|tensor| tensor.meta.name == format!("{stem}.trellis"));
         ensure!(usize::from(named_weight) + usize::from(bare.is_some()) + usize::from(packed) + usize::from(trellis) <= 1,
             "{stem}: checkpoint contains conflicting native, packed or EXL3 storage");
+        ensure!(bare_scale.is_none() || bare.is_some(),
+            "{stem}: orphan underscore scale header without bare weight tensor");
         if let Some(ref bare_tensor) = bare {
             tensors.push(bare_tensor.clone());
+            if let Some(scale_tensor) = bare_scale {
+                tensors.push(scale_tensor);
+            }
         }
         let weight = tensors.iter().find(|tensor| tensor.meta.name == format!("{stem}.weight"))
             .or(bare.as_ref());
@@ -315,7 +327,15 @@ impl Checkpoint {
                 }
                 continue;
             }
-            let headers = read_safetensors_metadata(&path)?;
+            let headers = match read_safetensors_metadata(&path) {
+                Ok(headers) => headers,
+                Err(_) => {
+                    if !checkpoint.missing_shards.contains(&shard) {
+                        checkpoint.missing_shards.push(shard);
+                    }
+                    continue;
+                }
+            };
             validate_index_headers(&shard, &names.iter().map(String::as_str).collect(), &headers)?;
             for meta in headers {
                 if names.contains(&meta.name) {
@@ -338,6 +358,18 @@ impl Checkpoint {
     /// outside `tensors` and role payload bytes. Every selected header must be readable.
     pub fn open_view_for_role(view: &CheckpointView, role: &str, needed: impl Fn(&str) -> bool) -> Result<Self> {
         Self::open_view_filtered(view, Some(role), needed, None)
+    }
+
+    /// Reads configuration, quantization metadata, and the index for `view`
+    /// without opening any safetensors shard files.
+    pub(crate) fn open_metadata_view(view: &CheckpointView) -> Result<Self> {
+        Self::open_view_filtered_with_native(view, None, |_| false, false, None)
+    }
+
+    /// Spark role open: reads only shards holding `needed` routed-expert tensors,
+    /// without probing or opening coordinator core/classification shards.
+    pub(crate) fn open_view_for_spark_role(view: &CheckpointView, role: &str, needed: impl Fn(&str) -> bool) -> Result<Self> {
+        Self::open_view_filtered_with_native(view, Some(role), needed, false, None)
     }
 
     pub fn open_for_role(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool) -> Result<Self> {
@@ -365,7 +397,12 @@ impl Checkpoint {
     }
 
     fn open_view_filtered(view: &CheckpointView, role: Option<&str>, needed: impl Fn(&str) -> bool,
-        mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
+        validation: Option<&mut Result<(), String>>) -> Result<Self> {
+        Self::open_view_filtered_with_native(view, role, needed, role.is_some(), validation)
+    }
+
+    fn open_view_filtered_with_native(view: &CheckpointView, role: Option<&str>, needed: impl Fn(&str) -> bool,
+        native_headers: bool, mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
         let snapshot = view.snapshot();
         let config = view.config()?;
         if CheckpointFormat::detect_view(view)? == CheckpointFormat::Exlr8 {
@@ -392,7 +429,7 @@ impl Checkpoint {
         };
         // Native headers classify eager family cores even when this role never
         // reads their payloads. Share the role's once-per-shard header pass.
-        let native = if role.is_some() { view.native_core_names().collect::<BTreeSet<_>>() }
+        let native = if native_headers { view.native_core_names().collect::<BTreeSet<_>>() }
             else { BTreeSet::new() };
         // Group once instead of scanning the complete index for every shard.
         let mut shards = BTreeMap::<&String, BTreeSet<&str>>::new();
@@ -1230,6 +1267,94 @@ mod sliced_tests {
         let required = BTreeSet::from(["absent.weight".to_string()]);
         assert!(Checkpoint::open_required(dir.path(), "coordinator", &required).unwrap_err()
             .to_string().contains("absent from weight_map"));
+    }
+
+    #[test]
+    fn projection_includes_bare_underscore_scale_and_sums_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        write_safetensors(&dir.path().join("model.safetensors"), &[
+            t("layers.1.feed_forward.up_proj", "U8", &[4, 8, 8]),
+            t("layers.1.feed_forward.up_proj_scale", "U8", &[4, 8, 1]),
+            t("layers.1.feed_forward.down_proj", "U8", &[4, 8, 4]),
+            t("layers.1.feed_forward.down_proj_scale", "U8", &[4, 8, 1]),
+            t("layers.1.feed_forward.shared_up_proj", "BF16", &[8, 8]),
+            t("layers.2.feed_forward.up_proj_scale", "U8", &[4, 8, 1]),
+        ]);
+        let cp = Checkpoint::open(dir.path()).unwrap();
+        let up = cp.projection("layers.1.feed_forward.up_proj").unwrap();
+        assert_eq!(up.storage, ProjectionStorage::Native {
+            dtype: cuteafd_core::DType::U8,
+            shape: vec![4, 8, 8],
+        });
+        assert_eq!(
+            up.tensors.iter().map(|t| t.meta.name.as_str()).collect::<Vec<_>>(),
+            ["layers.1.feed_forward.up_proj", "layers.1.feed_forward.up_proj_scale"]
+        );
+        assert_eq!(up.source_bytes, 4 * 8 * 8 + 4 * 8);
+
+        let down = cp.projection("layers.1.feed_forward.down_proj").unwrap();
+        assert_eq!(
+            down.tensors.iter().map(|t| t.meta.name.as_str()).collect::<Vec<_>>(),
+            ["layers.1.feed_forward.down_proj", "layers.1.feed_forward.down_proj_scale"]
+        );
+        assert_eq!(down.source_bytes, 4 * 8 * 4 + 4 * 8);
+
+        let shared = cp.projection("layers.1.feed_forward.shared_up_proj").unwrap();
+        assert_eq!(shared.tensors.len(), 1);
+        assert_eq!(shared.source_bytes, 8 * 8 * 2);
+
+        // Orphan underscore scale without its bare weight fails closed.
+        assert!(cp.projection("layers.2.feed_forward.up_proj").is_err());
+    }
+
+    #[test]
+    fn inventory_view_defers_truncated_classification_shard_to_role_open() {
+        use crate::plan::files::{open_role_view, ReadRole};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::plan::testing::ergo_config();
+        let mut experts = Vec::new();
+        for layer in 1..64 {
+            let b = format!("layers.{layer}.feed_forward");
+            experts.push(t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+            experts.push(t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+            experts.push(t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+            experts.push(t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+        }
+        let shared = crate::plan::testing::ergo_common_and_core_tensors();
+        let mut weight_map = BTreeMap::new();
+        for (name, ..) in &experts {
+            weight_map.insert(name.clone(), "experts.safetensors".to_string());
+        }
+        for (name, ..) in &shared {
+            weight_map.insert(name.clone(), "shared.safetensors".to_string());
+        }
+        crate::plan::testing::write_safetensors(&dir.path().join("experts.safetensors"), &experts);
+        std::fs::write(dir.path().join("shared.safetensors"), b"TRUNCATED").unwrap();
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&json!({ "weight_map": weight_map })).unwrap(),
+        )
+        .unwrap();
+
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let inv = Checkpoint::inventory_view(&view).unwrap();
+        assert_eq!(inv.missing_shards, vec!["shared.safetensors".to_string()]);
+
+        // Spark role only needs complete routed-expert shards and opens cleanly.
+        let spark_cp = open_role_view(&view, ReadRole::Spark { rank: 0, world: 4 }).unwrap();
+        assert!(!spark_cp.tensors.is_empty());
+
+        // Coordinator role requires shared.safetensors and still fails closed.
+        let err = open_role_view(
+            &view,
+            ReadRole::Coordinator { local_experts: false, speculator: false },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("shared.safetensors"), "{err}");
     }
 }
 

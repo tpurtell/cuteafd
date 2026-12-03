@@ -167,7 +167,7 @@ impl CoreInventory {
                 Some(meta.clone())
             } else if let Some(shard) = checkpoint.weight_map.get(&name) {
                 let path = checkpoint.snapshot.join(shard);
-                if path.is_file() {
+                if !checkpoint.missing_shards.iter().any(|s| s == shard) && path.is_file() {
                     Some(
                         crate::read_safetensors_metadata(&path)?
                             .into_iter()

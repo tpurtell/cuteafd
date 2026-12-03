@@ -1243,3 +1243,257 @@ fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
         k8_report.hints
     );
 }
+
+#[test]
+fn omitted_prefix_entries_with_host_cache_off_resolves_default_mark_budget() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    let mut auto_opts = with_cluster(2, 4, &manifest);
+    {
+        let layout = auto_opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.concurrency = 4;
+        layout.host_cache_bytes = Some(0);
+        // Omitted `--prefix-cache-entries` leaves `mimo_prefix_entries == u64::MAX`.
+        layout.mimo_prefix_entries = u64::MAX;
+        layout.mimo_prefix_mark_bytes = 64 * GIB;
+    }
+    let resolved_entries = auto_opts.layout.as_ref().unwrap().prefix_entries("ergo");
+    assert_ne!(resolved_entries, u64::MAX);
+
+    let mut explicit_opts = auto_opts.clone();
+    explicit_opts.layout.as_mut().unwrap().mimo_prefix_entries = resolved_entries;
+
+    let auto_report = input.plan(&auto_opts).unwrap();
+    let explicit_report = input.plan(&explicit_opts).unwrap();
+    let prefix_bytes = |report: &PlanReport| -> u64 {
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices[0]
+            .items
+            .iter()
+            .filter(|item| item.category == Category::Prefix)
+            .map(|item| item.bytes)
+            .sum()
+    };
+    let mut full_budget_opts = auto_opts.clone();
+    full_budget_opts.layout.as_mut().unwrap().mimo_prefix_entries = 1_000_000;
+    let full_budget_report = input.plan(&full_budget_opts).unwrap();
+    assert!(auto_report.fits, "{:?}", auto_report.hints);
+    assert!(explicit_report.fits, "{:?}", explicit_report.hints);
+    assert!(!full_budget_report.fits, "oversized prefix-entry count should exhaust 64 GiB budget and refuse");
+    assert_eq!(prefix_bytes(&auto_report), prefix_bytes(&explicit_report));
+
+    // Also invoke Ergo's placement directly with `mimo_prefix_entries == u64::MAX`
+    // (bypassing `plan::mod` normalization) to verify it calls `opts.prefix_entries("ergo")`.
+    let raw_input = PlanInput::open(dir.path()).unwrap();
+    let model = super::Model::open(raw_input.checkpoint()).unwrap();
+    let mut direct_auto = auto_opts.layout.clone().unwrap();
+    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let direct_mem = super::placement::layout(
+        &model,
+        &raw_input,
+        &mut direct_report,
+        &mut direct_auto,
+        auto_opts.placement,
+    );
+    let direct_prefix: u64 = direct_mem.devices[0]
+        .items
+        .iter()
+        .filter(|item| item.category == Category::Prefix)
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(direct_prefix, prefix_bytes(&explicit_report));
+}
+
+#[test]
+fn exl3_local_package_validates_runtime_libraries_and_relu2_activation() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+
+    let mut auto_6 = with_cluster(2, 6, &manifest);
+    auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
+    let mut need_onboard = with_cluster(2, 4, &manifest);
+    need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
+    let mut pin_1 = auto_6.clone();
+    pin_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+
+    let m80 = dir.path().join("share/exl3/exl3-ergo-k45-mul1/rtx-tp2/m80");
+    let assert_fallback_and_refusal = |needle: &str| {
+        let fallback = input.plan(&auto_6).unwrap();
+        assert!(
+            fallback.fits && fallback.placement_supported && fallback.onboard_layers == Some(0),
+            "expected all-Spark fallback on {needle}: {:?}",
+            fallback.hints
+        );
+        for opts in [&need_onboard, &pin_1] {
+            let refused = input.plan(opts).unwrap();
+            assert!(
+                !refused.fits && refused.hints.iter().any(|h| h.what.contains(needle)),
+                "expected refusal mentioning {needle}: {:?}",
+                refused.hints
+            );
+        }
+    };
+
+    // 1. Missing m{capacity}/libcuteafd_exl3.so falls back to all-Spark and refuses onboarding.
+    let core_so = m80.join("libcuteafd_exl3.so");
+    std::fs::remove_file(&core_so).unwrap();
+    assert_fallback_and_refusal("libcuteafd_exl3.so");
+    std::fs::write(&core_so, b"").unwrap();
+
+    // 2. Missing m{capacity}/routes/libv41_exl3_routes.so fails onboarding too.
+    let routes_so = m80.join("routes/libv41_exl3_routes.so");
+    std::fs::remove_file(&routes_so).unwrap();
+    assert_fallback_and_refusal("libv41_exl3_routes.so");
+    std::fs::write(&routes_so, b"").unwrap();
+
+    // 3. Wrong activation ("silu") and omitted activation key both fail onboarding.
+    let meta_path = m80.join("v41_exl3.json");
+    let valid_meta = std::fs::read(&meta_path).unwrap();
+    let mut silu: serde_json::Value = serde_json::from_slice(&valid_meta).unwrap();
+    silu["activation"] = serde_json::json!("silu");
+    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("relu2");
+
+    silu.as_object_mut().unwrap().remove("activation");
+    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("relu2");
+}
+
+#[test]
+fn state_slots_overflow_refuses_cleanly_before_admission() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let raw_input = PlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.host_cache_bytes = Some(0);
+        layout.state_slots = Some(1_152_921_504_606_846_977);
+    }
+    // End-to-end plan rejects oversized state_slots (either u32 conversion or overflow refusal).
+    let budgeted = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    if let Ok(report) = budgeted.plan(&opts) {
+        assert!(!report.fits && !report.placement_supported);
+    }
+
+    // Direct Ergo placement catches u64 multiplication overflow before admission.
+    let model = super::Model::open(raw_input.checkpoint()).unwrap();
+    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let mut direct_opts = opts.layout.unwrap();
+    let memory = super::placement::layout(
+        &model,
+        &raw_input,
+        &mut direct_report,
+        &mut direct_opts,
+        opts.placement,
+    );
+    assert!(memory.devices.is_empty());
+    assert!(!direct_report.fits && !direct_report.placement_supported);
+    assert!(
+        direct_report
+            .hints
+            .iter()
+            .any(|h| h.what.to_ascii_lowercase().contains("overflow")),
+        "expected overflow refusal, got {:?}",
+        direct_report.hints
+    );
+}
+
+#[test]
+fn ergo_spark_role_catalog_ignores_present_corrupt_coordinator_shards() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    // 1. MXFP4 Spark host with corrupt coordinator shard present on disk.
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in mxfp4_fixture_tensors() {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    testing::write_safetensors(&mxfp4_dir.path().join("experts.safetensors"), &experts);
+    std::fs::write(mxfp4_dir.path().join("coord.safetensors"), b"NOT_SAFETENSORS").unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    let orig_view = CheckpointView::select(mxfp4_dir.path(), CoreView::Original).unwrap();
+    let mxfp4_cat = crate::read_ergo_spark_catalog_view(&orig_view, 0, 4).unwrap();
+    assert!(mxfp4_cat.per_expert_output_norm());
+    assert_eq!(mxfp4_cat.fp8().unwrap().for_layer(1).unwrap().slice(4).unwrap(), 1024);
+
+    // 2. EXL3 K8Compact Spark host with malformed coordinator shards present on disk.
+    let (mc_dir, _) = mc_snapshot();
+    for coord_shard in [
+        "shared.safetensors",
+        "core.safetensors",
+        "core.k6.safetensors",
+        "core.k8.safetensors",
+    ] {
+        std::fs::write(mc_dir.path().join(coord_shard), b"CORRUPT_HEADER").unwrap();
+    }
+    let k8_view = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let exl3_cat = crate::read_ergo_spark_catalog_view(&k8_view, 0, 6).unwrap();
+    assert!(exl3_cat.per_expert_output_norm());
+    assert!(
+        exl3_cat
+            .exl3_spark_residency(crate::V41Exl3Layer::Backbone(1), 6, 0)
+            .unwrap()
+            .bytes()
+            > 0
+    );
+
+    // Corrupting a routed-expert shard still fails closed.
+    std::fs::write(mc_dir.path().join("experts-00001.safetensors"), b"BAD").unwrap();
+    assert!(crate::read_ergo_spark_catalog_view(&k8_view, 0, 6).is_err());
+}
+
+#[test]
+fn ergo_mxfp4_catalog_rejects_consistent_non_mxfp4_routed_tensors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors = testing::ergo_common_and_core_tensors();
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        tensors.push(testing::t(format!("{b}.up_proj"), "BF16", &[256, 4096, 8192]));
+        tensors.push(testing::t(format!("{b}.down_proj"), "BF16", &[256, 8192, 4096]));
+    }
+    testing::write_snapshot(dir.path(), &testing::ergo_config(), &tensors, Some(1));
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+
+    let direct_err = crate::read_expert_catalog(dir.path()).unwrap_err().to_string();
+    assert!(direct_err.contains("MXFP4"), "{direct_err}");
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(!report.fits);
+    assert!(
+        report.hints.iter().any(|h| h.what.contains("MXFP4")),
+        "{:?}",
+        report.hints
+    );
+}

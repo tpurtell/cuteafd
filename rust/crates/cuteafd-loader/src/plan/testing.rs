@@ -2427,20 +2427,31 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
     for (layout, intermediate) in [("rtx-tp1", 4096), ("rtx-tp2", 2048)] {
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
             let path = share.join("exl3/exl3-ergo-k45-mul1").join(format!("{layout}/m{capacity}"));
-            fs::create_dir_all(&path).unwrap();
+            fs::create_dir_all(path.join("routes")).unwrap();
             fs::write(
                 path.join("v41_exl3.json"),
                 serde_json::to_vec(&json!({
                     "capacity": capacity, "hidden": 8192, "experts": 256,
                     "intermediate": intermediate, "top_k": 8,
-                    "bits": [4, 5], "codebook": "mul1", "output_dtype": "fp32",
-                    "input_format": "e4m3_k32", "trellis_lut": {"bytes": 32},
+                    "bits": [4, 5], "codebook": "mul1", "activation": "relu2",
+                    "output_dtype": "fp32", "input_format": "e4m3_k32",
+                    "direct": false,
+                    "route_preparation": {"manifest": "routes/v41_exl3_routes.json"},
+                    "trellis_lut": {"file": "trellis_lut.bin", "bytes": 32},
                     "buffers": {"scratch": {"allocation": "scratch", "dtype": "f32",
                         "bytes": capacity * 8192 * 8, "zero_on_create": false}}
                 }))
                 .unwrap(),
             )
             .unwrap();
+            for file in [
+                "libcuteafd_exl3.so",
+                "trellis_lut.bin",
+                "routes/v41_exl3_routes.json",
+                "routes/libv41_exl3_routes.so",
+            ] {
+                fs::write(path.join(file), b"").unwrap();
+            }
         }
     }
 

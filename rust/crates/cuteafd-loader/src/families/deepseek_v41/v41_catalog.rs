@@ -740,7 +740,7 @@ pub fn read_official_v41_spark_catalog(snapshot: &Path, rank: usize, world: usiz
 }
 
 /// Ergo Spark worker inventory: opens only routed-expert shards (`ReadRole::Spark`)
-/// so workers provisioned from role-filtered downloads do not touch coordinator shards.
+/// directly from `view`'s index so workers never touch or fail on coordinator shards.
 pub fn read_ergo_spark_catalog_view(
     view: &crate::plan::checkpoint::CheckpointView,
     rank: usize,
@@ -752,27 +752,18 @@ pub fn read_ergo_spark_catalog_view(
     );
     let config = view.config()?;
     let shape = ergo_expert_shape(&config)?;
-    let role_cp = crate::plan::files::open_role_view(
-        view,
-        crate::plan::files::ReadRole::Spark { rank, world },
-    )?;
     let norm_name = format!(
         "layers.{}.feed_forward.expert_output_norm.scale",
         shape.first_layer
     );
-    ensure!(
-        role_cp.weight_map.contains_key(&norm_name),
-        "Ergo Spark catalog requires indexed {norm_name}"
-    );
     match config["quantization_config"]["quant_method"].as_str() {
         Some("mxfp4") => {
-            let fp8 = crate::formats::fp8_experts::Fp8ExpertTensors::read(view.snapshot(), shape)?;
             ensure!(
-                fp8.format() == crate::formats::fp8_experts::ExpertFormat::Mxfp4,
-                "Ergo MXFP4 Spark catalog expected MXFP4 experts, found {:?}",
-                fp8.format()
+                view.weight_map().is_some_and(|map| map.contains_key(&norm_name)),
+                "Ergo Spark catalog requires indexed {norm_name}"
             );
-            Ok(OfficialV41Catalog {
+            let fp8 = crate::formats::fp8_experts::Fp8ExpertTensors::read_ergo_spark_view(view, shape)?;
+            let catalog = OfficialV41Catalog {
                 source: CatalogSource::Selected(view.clone()),
                 reader: Default::default(),
                 exl3_arena_bytes: Default::default(),
@@ -784,9 +775,24 @@ pub fn read_ergo_spark_catalog_view(
                 exl3: None,
                 nvfp4: None,
                 fp8: Some(fp8),
-            })
+            };
+            ensure_ergo_mxfp4_format(&catalog)?;
+            Ok(catalog)
         }
         Some("exl3") => {
+            let role_cp = crate::plan::Checkpoint::open_view_for_spark_role(
+                view,
+                &format!("spark{rank} (TP{world})"),
+                |name| {
+                    crate::plan::families::ergo::is_exl3_routed_expert_tensor(name)
+                        && hf_layer(name)
+                            .is_some_and(|layer| (shape.first_layer..shape.layers).contains(&layer))
+                },
+            )?;
+            ensure!(
+                role_cp.weight_map.contains_key(&norm_name),
+                "Ergo Spark catalog requires indexed {norm_name}"
+            );
             let mut catalog = deepseek_v4_exl3_catalog_input_with_role(
                 view.snapshot(),
                 &role_cp.weight_map,
@@ -1229,6 +1235,15 @@ fn ergo_expert_shape(config: &serde_json::Value) -> Result<RoutedExpertShape> {
     })
 }
 
+fn ensure_ergo_mxfp4_format(catalog: &OfficialV41Catalog) -> Result<()> {
+    let actual = catalog.fp8().map(|fp8| fp8.format());
+    ensure!(
+        actual == Some(crate::formats::fp8_experts::ExpertFormat::Mxfp4),
+        "Ergo MXFP4 catalog expected MXFP4 experts, found {actual:?}"
+    );
+    Ok(())
+}
+
 /// Ergo routed experts (layers `num_dense_blocks..layers`, ungated 2-projection ReLU^2):
 /// official stacked 3D MXFP4 (`up_proj`/`down_proj` + UE8M0 K32 scales) or EXL3 MUL1.
 fn read_ergo_expert_catalog(
@@ -1238,7 +1253,11 @@ fn read_ergo_expert_catalog(
 ) -> Result<OfficialV41Catalog> {
     let shape = ergo_expert_shape(config)?;
     match config["quantization_config"]["quant_method"].as_str() {
-        Some("mxfp4") => fp8_catalog(snapshot, shape),
+        Some("mxfp4") => {
+            let catalog = fp8_catalog(snapshot, shape)?;
+            ensure_ergo_mxfp4_format(&catalog)?;
+            Ok(catalog)
+        }
         Some("exl3") => {
             let catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint)?;
             if let Some(exl3) = catalog.exl3() {

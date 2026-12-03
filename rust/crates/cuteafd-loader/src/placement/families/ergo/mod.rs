@@ -421,6 +421,53 @@ pub fn local_package(
                 "Ergo {layout} EXL3 capacity/geometry/tiers/output mismatch in {}",
                 directory.display()
             );
+            ensure!(
+                shape.activation == cuteafd_core::ExpertActivation::Relu2
+                    && value["activation"].as_str() == Some("relu2"),
+                "Ergo {layout} EXL3 package expected ReLU^2 (\"relu2\") activation, found {:?} in {}",
+                value["activation"].as_str(),
+                directory.display()
+            );
+            let core_object = directory.join("libcuteafd_exl3.so");
+            ensure!(
+                core_object.is_file(),
+                "Ergo {layout} EXL3 package missing {}",
+                core_object.display()
+            );
+            let lut_file = value["trellis_lut"]["file"]
+                .as_str()
+                .with_context(|| format!("Ergo {layout} m{capacity} missing trellis LUT file name"))?;
+            let lut_path = directory.join(lut_file);
+            ensure!(
+                lut_path.is_file(),
+                "Ergo {layout} EXL3 package missing {}",
+                lut_path.display()
+            );
+            if value["direct"].as_bool() != Some(true) {
+                let route_manifest = value["route_preparation"]["manifest"]
+                    .as_str()
+                    .with_context(|| {
+                        format!(
+                            "Ergo {layout} EXL3 package missing packed route export manifest in {}",
+                            directory.display()
+                        )
+                    })?;
+                let route_manifest_path = directory.join(route_manifest);
+                ensure!(
+                    route_manifest_path.is_file(),
+                    "Ergo {layout} EXL3 package missing {}",
+                    route_manifest_path.display()
+                );
+                let routes_object = route_manifest_path
+                    .parent()
+                    .unwrap_or(&directory)
+                    .join("libv41_exl3_routes.so");
+                ensure!(
+                    routes_object.is_file(),
+                    "Ergo {layout} EXL3 package missing {}",
+                    routes_object.display()
+                );
+            }
             Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;

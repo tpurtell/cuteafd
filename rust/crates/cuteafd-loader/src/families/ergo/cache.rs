@@ -225,28 +225,46 @@ impl ErgoStateLayout {
             .enumerate()
             .filter_map(|(layer, kind)| (*kind == ErgoAttention::Sliding).then_some(layer))
             .collect();
-        Ok(Self {
+        let layout = Self {
             ring: cache.ring,
             row_bytes: cache.sliding_record_bytes,
             sliding,
             sequences,
-        })
+        };
+        layout.active_bytes()?;
+        layout.mark_bytes()?;
+        Ok(layout)
     }
 
-    fn ring_bytes(&self) -> u64 {
-        self.ring.rows * self.row_bytes
+    fn ring_bytes(&self) -> Result<u64, CacheGeometryError> {
+        self.ring
+            .rows
+            .checked_mul(self.row_bytes)
+            .ok_or(CacheGeometryError::Overflow("Ergo sliding ring"))
     }
 
-    pub fn active_bytes(&self) -> u64 {
-        self.sliding.len() as u64 * self.sequences * self.ring_bytes()
+    pub fn active_bytes(&self) -> Result<u64, CacheGeometryError> {
+        let ring = self.ring_bytes()?;
+        (self.sliding.len() as u64)
+            .checked_mul(self.sequences)
+            .and_then(|rings| rings.checked_mul(ring))
+            .ok_or(CacheGeometryError::Overflow("Ergo active sliding rings"))
     }
 
-    pub fn mark_bytes(&self) -> u64 {
-        self.sliding.len() as u64 * self.ring.window * self.row_bytes
+    pub fn mark_bytes(&self) -> Result<u64, CacheGeometryError> {
+        (self.sliding.len() as u64)
+            .checked_mul(self.ring.window)
+            .and_then(|rows| rows.checked_mul(self.row_bytes))
+            .ok_or(CacheGeometryError::Overflow("Ergo sliding marks"))
     }
 
-    pub fn ring_offset(&self, sliding: usize, sequence: u64) -> u64 {
-        (sliding as u64 * self.sequences + sequence) * self.ring_bytes()
+    pub fn ring_offset(&self, sliding: usize, sequence: u64) -> Result<u64, CacheGeometryError> {
+        let ring = self.ring_bytes()?;
+        (sliding as u64)
+            .checked_mul(self.sequences)
+            .and_then(|base| base.checked_add(sequence))
+            .and_then(|index| index.checked_mul(ring))
+            .ok_or(CacheGeometryError::Overflow("Ergo sliding ring offset"))
     }
 
     pub fn capture(
@@ -278,11 +296,15 @@ impl ErgoStateLayout {
             return Err(invalid("sequence slot outside the admitted rings"));
         }
         let overflow = || CacheGeometryError::Overflow("Ergo mark copy");
-        let base = slot.checked_mul(self.mark_bytes()).ok_or_else(overflow)?;
+        let base = slot.checked_mul(self.mark_bytes()?).ok_or_else(overflow)?;
         let mut copies = Vec::new();
         for index in 0..self.sliding.len() {
-            let ring = self.ring_offset(index, sequence);
-            let mark = base + index as u64 * self.ring.window * self.row_bytes;
+            let ring = self.ring_offset(index, sequence)?;
+            let layer_mark = (index as u64)
+                .checked_mul(self.ring.window)
+                .and_then(|rows| rows.checked_mul(self.row_bytes))
+                .ok_or_else(overflow)?;
+            let mark = base.checked_add(layer_mark).ok_or_else(overflow)?;
             for run in self.ring.visible(frontier) {
                 let at_ring = StateAt::Ring(ring + run.slot * self.row_bytes);
                 let at_mark = StateAt::Mark(mark + run.offset * self.row_bytes);
@@ -328,9 +350,30 @@ mod tests {
             assert_eq!(cache.sliding_record_bytes, expected, "ranks={ranks} {format:?}");
             assert_eq!(cache.geometry.ranks[0].persistent_unit_bytes, 16 * 64 * expected);
             let state = ErgoStateLayout::new(&cfg, &cache, 2).unwrap();
-            assert_eq!(state.active_bytes(), 48 * 2 * 576 * expected);
-            assert_eq!(state.mark_bytes(), 48 * 512 * expected);
+            assert_eq!(state.active_bytes().unwrap(), 48 * 2 * 576 * expected);
+            assert_eq!(state.mark_bytes().unwrap(), 48 * 512 * expected);
         }
+        let cache = ErgoCacheLayout::with_formats(
+            &cfg,
+            2,
+            GqaRowServingLayout::Fp8,
+            GqaRowServingLayout::Fp8,
+        )
+        .unwrap();
+        assert!(matches!(
+            ErgoStateLayout::new(&cfg, &cache, 1_152_921_504_606_846_977),
+            Err(CacheGeometryError::Overflow(_))
+        ));
+        let mut mutated = ErgoStateLayout::new(&cfg, &cache, 2).unwrap();
+        mutated.sequences = 1_152_921_504_606_846_977;
+        assert!(matches!(
+            mutated.active_bytes(),
+            Err(CacheGeometryError::Overflow(_))
+        ));
+        assert!(matches!(
+            mutated.ring_offset(1, 0),
+            Err(CacheGeometryError::Overflow(_))
+        ));
         for bad in [GqaRowServingLayout::I4, GqaRowServingLayout::I8I4] {
             assert!(ErgoCacheLayout::with_formats(&cfg, 1, bad, GqaRowServingLayout::Fp8).is_err());
             assert!(ErgoCacheLayout::with_formats(&cfg, 2, GqaRowServingLayout::Fp8, bad).is_err());

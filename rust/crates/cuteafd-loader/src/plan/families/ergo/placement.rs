@@ -135,11 +135,12 @@ pub(super) fn layout(
     }
 
     let slots = opts.resolved_state_slots("ergo");
+    let prefix_entries = opts.prefix_entries("ergo");
     let mark_bytes = shared::total_mark_bytes(cfg, gpus, opts.ergo_kv.sliding);
     let mark_slots = opts.prefix_slots.unwrap_or_else(|| {
         cuteafd_core::prefix::mark_slots_with_host(
             slots,
-            opts.mimo_prefix_entries,
+            prefix_entries,
             mark_bytes,
             opts.mimo_prefix_mark_bytes,
             opts.host_cache_bytes != Some(0),
@@ -299,7 +300,7 @@ pub(super) fn layout(
         available,
         reserve: 8 << 30,
         prefix_bytes: opts.host_cache_bytes,
-        prefix_entries: opts.mimo_prefix_entries,
+        prefix_entries,
         device_sampling: true,
     };
 

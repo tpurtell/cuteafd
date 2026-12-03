@@ -402,11 +402,42 @@ impl Fp8ExpertTensors {
         Self::read_selected(snapshot, shape, Some(layers))
     }
 
+    /// Open only routed-expert shards for the selected `CheckpointView`, without
+    /// opening or probing coordinator core shards.
+    pub(crate) fn read_ergo_spark_view(
+        view: &crate::plan::checkpoint::CheckpointView,
+        shape: RoutedExpertShape,
+    ) -> Result<Self> {
+        let checkpoint = crate::plan::checkpoint::Checkpoint::open_metadata_view(view)?;
+        ensure!(
+            !checkpoint.weight_map.is_empty(),
+            "{} has no weight_map index for Spark experts",
+            view.snapshot().display()
+        );
+        Self::read_selected_with_checkpoint(
+            view.snapshot(),
+            shape,
+            None,
+            checkpoint.weight_map.clone(),
+            &checkpoint,
+        )
+    }
+
     fn read_selected(snapshot: &Path, shape: RoutedExpertShape, layers: Option<&std::collections::BTreeSet<usize>>) -> Result<Self> {
         let index = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("model.safetensors.index.json"), 64 * 1024 * 1024)?;
         let weight_map: BTreeMap<String, String> = serde_json::from_value(
             index.get("weight_map").cloned().context("index has no weight_map")?)?;
         let checkpoint = crate::plan::checkpoint::Checkpoint::inventory(snapshot)?;
+        Self::read_selected_with_checkpoint(snapshot, shape, layers, weight_map, &checkpoint)
+    }
+
+    fn read_selected_with_checkpoint(
+        snapshot: &Path,
+        shape: RoutedExpertShape,
+        layers: Option<&std::collections::BTreeSet<usize>>,
+        weight_map: BTreeMap<String, String>,
+        checkpoint: &crate::plan::checkpoint::Checkpoint,
+    ) -> Result<Self> {
         let quant = checkpoint.quantization();
         let recipe = quant.map(|root| root.get("quantization").unwrap_or(root));
         let compressed_nvfp4 = recipe.is_some_and(|q|

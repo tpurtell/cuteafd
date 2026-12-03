@@ -191,7 +191,17 @@ impl HostInput {
         cache: &crate::families::ergo::cache::ErgoCacheLayout,
     ) -> Result<HostAdmission, Refusal> {
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, cache, slots)
-            .map_err(|error| invalid(&error.to_string()))?;
+            .map_err(state_geometry_refusal)?;
+        let mark_bytes = state
+            .mark_bytes()
+            .and_then(|bytes| {
+                bytes
+                    .checked_mul(cache.ranks as u64)
+                    .ok_or(crate::serving_capacity::CacheGeometryError::Overflow(
+                        "Ergo host marks",
+                    ))
+            })
+            .map_err(state_geometry_refusal)?;
         let geometry = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: PAGE_ROWS,
             page_bytes: cache
@@ -200,7 +210,7 @@ impl HostInput {
                 .iter()
                 .map(|rank| rank.persistent_unit_bytes)
                 .sum(),
-            mark_bytes: state.mark_bytes() * cache.ranks as u64,
+            mark_bytes,
             draft_bytes: 0,
             draft_page_bytes: 0,
         };
@@ -305,6 +315,13 @@ pub struct ErgoRecipe<'a> {
     pub peaks: Vec<[u64; 2]>,
     pub local: LocalPackage,
     pub head_backend: serving::BlasHead,
+}
+
+fn state_geometry_refusal(error: crate::serving_capacity::CacheGeometryError) -> Refusal {
+    match error {
+        crate::serving_capacity::CacheGeometryError::Overflow(what) => Refusal::Overflow(what),
+        other => invalid(&other.to_string()),
+    }
 }
 
 fn buffer(
@@ -535,7 +552,7 @@ impl<'a> ProductionInput<'a> {
         )
         .map_err(|error| invalid(&error.to_string()))?;
         let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, &cache, slots)
-            .map_err(|error| invalid(&error.to_string()))?;
+            .map_err(state_geometry_refusal)?;
         let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache)?;
         budgets.push(host.budget());
 
@@ -556,8 +573,8 @@ impl<'a> ProductionInput<'a> {
         let decode_rows_usize =
             usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Ergo decode rows"))?;
 
-        let rings = state.active_bytes();
-        let marks = state.mark_bytes();
+        let rings = state.active_bytes().map_err(state_geometry_refusal)?;
+        let marks = state.mark_bytes().map_err(state_geometry_refusal)?;
         let lane = crate::families::ergo::lane::LanePlanes::with_sliding_format(
             cfg,
             gpus,
@@ -700,9 +717,14 @@ impl<'a> ProductionInput<'a> {
                 let payload = cuteafd_core::GqaRowKvLayout::Fp8
                     .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
                 let rank_record = cache.sliding_record_bytes;
-                let rows = cfg.sliding_layers() as u64
-                    * ring_rows(cfg).map_err(anyhow_refusal)?
-                    * slots;
+                let rows = (cfg.sliding_layers() as u64)
+                    .checked_mul(ring_rows(cfg).map_err(anyhow_refusal)?)
+                    .and_then(|layers_rows| layers_rows.checked_mul(slots))
+                    .ok_or(Refusal::Overflow("Ergo sliding ring rows"))?;
+                let total_bytes = rows
+                    .checked_mul(rank_record)
+                    .and_then(|bytes| bytes.checked_sub(payload))
+                    .ok_or(Refusal::Overflow("Ergo sliding ring scale plane"))?;
                 components.push(scale_alias(
                     format!("ergo.rings.{gpu}.scales"),
                     format!("ergo.rings.{gpu}"),
@@ -711,16 +733,19 @@ impl<'a> ProductionInput<'a> {
                     payload,
                     rank_record,
                     cfg.kv_heads / gpus,
-                    ByteCurve::fixed(rows * rank_record - payload, maximum_pages),
+                    ByteCurve::fixed(total_bytes, maximum_pages),
                     ByteCurve::fixed(rows, maximum_pages),
                     maximum_pages,
                 ));
             }
             if mark_slots > 0 {
+                let total_marks = marks
+                    .checked_mul(mark_slots)
+                    .ok_or(Refusal::Overflow("Ergo prefix marks"))?;
                 components.extend(buffer(
                     format!("ergo.marks.{gpu}"),
                     location,
-                    marks * mark_slots,
+                    total_marks,
                     Lifetime::RESIDENT,
                     Category::Prefix,
                     &format!("Ergo exact sliding marks, {mark_slots} slots"),
