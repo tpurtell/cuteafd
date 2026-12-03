@@ -28,6 +28,10 @@ impl<'a> PairRemote<'a> {
         Ok(Self { link, add, cancellation, layers, sequence: 0, released: false })
     }
 
+    pub(super) fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+        self.link.selected_admission()
+    }
+
     pub(super) fn cancellation(&self) -> super::spark::SparkCancellation { self.cancellation.clone() }
     pub(super) fn contains(&self, layer: usize) -> bool { self.layers.contains(&layer) }
     pub(super) fn device(&self) -> i32 { self.link.device.id }

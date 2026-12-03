@@ -1637,6 +1637,13 @@ impl<'a> SparkLink<'a> {
         Ok(link)
     }
 
+    /// Selected retained owner candidate; this is passive metadata from the
+    /// already constructed exchange, not a new transport probe.
+    pub(crate) fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+        self.exchange.as_ref().map(|waves|
+            (self.intake.mode.planner_mode(), waves.has_pinned_landing()))
+    }
+
     /// Return slots.
     pub(crate) fn waves(&self) -> usize { self.intake.waves() }
     pub(crate) fn slots(&self) -> usize { self.intake.slots() }

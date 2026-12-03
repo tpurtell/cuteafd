@@ -31,6 +31,12 @@ impl<'w,'a> Target<'_,'w,'a> {
     fn ranks(&self) -> &[super::RankExecutor<'w,'a>] {
         match self { Self::Pair(pair) => &pair.ranks, Self::Spark(spark) => std::slice::from_ref(&spark.rank) }
     }
+    fn selected_admission(&self) -> Option<(cuteafd_loader::placement::SparkIntakeMode, bool)> {
+        match self {
+            Self::Pair(pair) => pair.remote.as_ref().and_then(|remote| remote.selected_admission()),
+            Self::Spark(spark) => spark.selected_admission(),
+        }
+    }
     fn prefix(&self) -> Result<TargetPrefix<'a>> {
         match self { Self::Pair(pair) => Ok(pair.prefix()), Self::Spark(spark) => spark.prefix() }
     }
@@ -69,23 +75,25 @@ impl<'w,'a> Target<'_,'w,'a> {
 pub(crate) struct TargetBackend<'e, 'w, 'a> {
     target: RefCell<Target<'e, 'w, 'a>>,
     fit: &'e Fit,
+    preweight: cuteafd_ffi::memory_ledger::Snapshot,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
 }
 impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
-    pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit) -> Self {
-        Self::from_target(Target::Pair(pair),fit)
+    pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
+        Self::from_target(Target::Pair(pair),fit,preweight)
     }
-    pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit) -> Self {
-        Self::from_target(Target::Spark(spark),fit)
+    pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
+        Self::from_target(Target::Spark(spark),fit,preweight)
     }
     pub(crate) fn admitted_fit(&self) -> &Fit { self.fit }
-    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit) -> Self {
+    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
         let library = target.ranks()[0].stream.device.library;
         Self {
             target: RefCell::new(target),
             fit,
+            preweight,
             library,
             profile: RefCell::default(),
             graph_cycles: RefCell::new(None),
@@ -262,6 +270,11 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             &self.fit.selector,
         )?;
+        // Passive reconciliation before graph attachment; never turns a
+        // measured discrepancy into a new fit margin or a readiness refusal.
+        startup::physical_ready_receipt(self.fit,
+            &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
+            pair.selected_admission(), &self.preweight);
         if !self.fit.graph_reserve.is_empty() {
             let mut cycles = self.graph_cycles.borrow_mut();
             ensure!(cycles.is_none() && pair.ranks().len() == self.fit.graph_reserve.len(),

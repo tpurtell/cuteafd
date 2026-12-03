@@ -31,7 +31,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     peers: &[std::net::SocketAddr],
     native_library: &Path,
     program_manifest: &Path,
-    session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit) -> Result<T>,
+    session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit, cuteafd_ffi::memory_ledger::Snapshot) -> Result<T>,
 ) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1]
@@ -66,6 +66,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
         }
         Ok(())
     })?;
+    let preweight = cuteafd_ffi::memory_ledger::snapshot();
     let request = measured_request(request, &measured)?;
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest))
         .map_err(anyhow::Error::msg)?;
@@ -117,7 +118,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     }
     let lanes = expert_modules.map(|modules| modules.load()).transpose()?;
     let mut pair = PairExecutor::new(ranks, lanes, remote, head_rows, transport)?;
-    session(&mut pair, &solved)
+    session(&mut pair, &solved, preweight)
 }
 
 /// Compare the shared scheduler's selector with the allocating fit before it
@@ -152,6 +153,72 @@ pub(crate) fn selector_ready(
     }
     ensure!(actual.is_empty(), "unexpected ERNIE selector owners");
     Ok(())
+}
+
+/// Ready-side physical reconciliation, after retained host and selector
+/// owners are constructed but before graph growth. Independent tails here are
+/// calculated from the actual ledger requests, not measured driver deltas.
+pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
+    selected: Option<(cuteafd_loader::placement::SparkIntakeMode, bool)>,
+    preweight: &cuteafd_ffi::memory_ledger::Snapshot) {
+    use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Snapshot, Space};
+    use cuteafd_loader::placement::planner::independent_backing_slack;
+    let snapshot = memory_ledger::snapshot();
+    let independent = |receipt: &Snapshot, device| -> u64 {
+        receipt.granularity.get(&(Space::Device, device)).map_or(0, |g|
+            (g.tail - ((g.small_bytes.div_ceil(2 << 20) * (2 << 20)) - g.small_bytes)) as u64)
+    };
+    let link = (|| -> Result<_> {
+        match (&fit.spark, selected) {
+            (None, None) => Ok(Vec::new()),
+            (Some(spark), Some((mode, pinned))) => Ok(fit::link_backings(spark.link()?.selected(mode, pinned)?)),
+            _ => anyhow::bail!("ERNIE Ready Spark candidate unavailable"),
+        }
+    })();
+    let link = match link {
+        Ok(owners) => owners,
+        Err(error) => {
+            tracing::warn!(%error, ?selected, "ERNIE Ready physical receipt incomplete");
+            return;
+        }
+    };
+    let host_chunk = fit.host_geometry.chunk_bytes().min(fit.host_cache_bytes).max(1);
+    let chunks = (fit.host_cache_bytes / host_chunk) as usize;
+    let mapping_owner = MeasuredOwner::PinnedHostMapping { chunks };
+    for (rank, &device) in physical.iter().enumerate() {
+        let Some(backings) = fit.physical_backings.get(rank) else {
+            tracing::warn!(rank, device, "ERNIE Ready physical inventory lacks rank");
+            continue;
+        };
+        let backings = backings.iter().chain(link.iter().filter(|_| rank == 0));
+        let named_tails = backings.map(|backing| Ok((backing.backing.as_str(),
+            independent_backing_slack(backing.requests.iter().copied())?)))
+            .collect::<Result<Vec<_>>>();
+        let named_tails = match named_tails {
+            Ok(tails) => tails,
+            Err(error) => {
+                tracing::warn!(rank, device, %error, "ERNIE Ready physical tail calculation failed");
+                continue;
+            }
+        };
+        let expected_tail: u64 = named_tails.iter().map(|(_, bytes)| *bytes).sum();
+        let actual_tail = i128::from(independent(&snapshot, device)) - i128::from(independent(preweight, device));
+        let expected_map = fit.devices[rank].items.iter().filter(|item|
+            item.group == "retained host mapping page tables").map(|item| item.bytes).sum::<u64>();
+        let observed_mapping = |s: &Snapshot| s.unclaimed.get(&(Space::Device, device))
+            .and_then(|owners| owners.get(&mapping_owner).copied());
+        let actual_map = if chunks == 0 { Some(0) } else {
+            observed_mapping(&snapshot).map(|bytes| bytes as i128 - observed_mapping(preweight).unwrap_or(0) as i128)
+        };
+        if i128::from(expected_tail) != actual_tail || actual_map != Some(i128::from(expected_map)) {
+            tracing::warn!(rank, device, ?selected, chunks, expected_tail, actual_tail,
+                expected_map, ?actual_map, ?named_tails,
+                "ERNIE Ready physical receipt differs (mapping is measured; independent tails are ledger-derived)");
+        } else {
+            tracing::info!(rank, device, ?selected, chunks, expected_tail, actual_tail, expected_map, ?actual_map,
+                "ERNIE Ready physical receipt matches");
+        }
+    }
 }
 
 pub(crate) fn serving_cache<'a>(
@@ -207,10 +274,10 @@ pub(crate) unsafe fn with_resident_backend<T>(
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
     // SAFETY: caller supplies trusted packages. The backend and rank guard
     // drop before the executor drains and releases any device storage.
-    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, |pair, fit| {
+    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, |pair, fit, preweight| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
-        session(&super::backend::TargetBackend::new(pair, fit))
+        session(&super::backend::TargetBackend::new(pair, fit, preweight))
     }) }
 }
 
@@ -325,10 +392,10 @@ pub(crate) unsafe fn serve_target(
     match topology {
         Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, run) },
         Topology::Spark { coordinator, peers } => unsafe {
-            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, |spark, fit| {
+            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, |spark, fit, preweight| {
                 let device = spark.rank.stream.device;
                 let _current = device.enter()?;
-                run(&super::backend::TargetBackend::for_spark(spark, fit))
+                run(&super::backend::TargetBackend::for_spark(spark, fit, preweight))
             })
         }
     }
@@ -339,7 +406,7 @@ pub(crate) unsafe fn serve_target(
 /// borrowed cache and GPU consumers until each pass has drained.
 pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
     gpu: i32, peers: &[std::net::SocketAddr], native_library: &Path, program_manifest: &Path,
-    session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit) -> Result<T>) -> Result<T> {
+    session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit, cuteafd_ffi::memory_ledger::Snapshot) -> Result<T>) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(gpu >= 0 && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len()
         && (1..=8).contains(&peers.len()), "ERNIE eager Spark target topology");
@@ -369,6 +436,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         }
         Ok(())
     })?;
+    let preweight = cuteafd_ffi::memory_ledger::snapshot();
     let request = measured_request(request, &measured)?;
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest)).map_err(anyhow::Error::msg)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
@@ -394,7 +462,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         _ => anyhow::bail!("ERNIE Spark target resident expert count"),
     };
     let mut executor = super::spark::SparkExecutor::new(rank, local, link, remote)?;
-    let result = session(&mut executor, &solved);
+    let result = session(&mut executor, &solved, preweight);
     drop(executor);
     drop(target_modules);
     result

@@ -1666,6 +1666,8 @@ impl<'a> Waves<'a> {
     }
 
 
+    pub(crate) fn has_pinned_landing(&self) -> bool { self.pinned != 0 }
+
     /// Return slots of the current cut.
     pub(crate) fn waves(&self) -> usize { self.geometry.cut().waves }
 
