@@ -2936,6 +2936,13 @@ def arm_pairs(arm_names):
     return [(candidate, arm_names[0]) for candidate in arm_names[1:]]
 
 
+def median_identities(rows, card, arm, metric):
+    """Prompt identities of every row behind one arm's median of `metric`
+    (paired or not): {None} for earlier builds, one hash for a fixed set."""
+    return {prompt_identity(r, metric) for r in rows if r['card'] == card and r['arm'] == arm and r['status'] == 'pass'
+            and not r['simulated'] and isinstance(r.get(metric), (int, float))}
+
+
 def summary_math(rows, arm_names, metrics=METRICS):
     medians, paired = [], []
     for card in sorted({r['card'] for r in rows}):
@@ -2962,8 +2969,14 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         deltas.append(b - a)
                         if a:
                             percentages.append(100 * (b - a) / a)
+                # The arms' medians also include unpaired repeats: their ratio
+                # compares like prompts only if each arm's rows share one prompt
+                # identity and it is the same for both arms.
+                before, after = median_identities(rows, card, baseline, m), median_identities(rows, card, candidate, m)
+                mixed = bool(before and after) and (len(before) > 1 or len(after) > 1 or before != after)
                 paired.append(dict(card=card, baseline=baseline, candidate=candidate, metric=m, pairs=len(deltas), median_delta=statistics.median(deltas) if deltas else None, median_percent=statistics.median(percentages) if percentages else None,
-                                   **({'unmatched_prompt_repeats': unmatched} if unmatched else {})))
+                                   **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
+                                   **({'unmatched_medians': True} if mixed else {})))
     return medians, paired
 
 
@@ -3046,6 +3059,11 @@ def write_summary(state, rows, arms):
         text += ('Decode prompts: fixed set ' + ', '.join(prompt_sets) + ' (the same C1 text in every launch; '
                  'per-metric prompt hashes are in summary.json `rows[].prompt_identity`).\n\n')
     unmatched = [p for p in paired if p.get('unmatched_prompt_repeats')]
+    mixed = [p for p in paired if p.get('unmatched_medians') and not p.get('unmatched_prompt_repeats')]
+    if mixed:
+        text += ('Unmatched decode prompts behind the medians (no Ratio): ' + ', '.join(
+            f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']}" for p in mixed)
+            + '. An arm\'s passing repeats used other prompts than the other arm\'s, or mixed prompt sets.\n\n')
     if unmatched:
         text += ('Unmatched decode prompts, left out of Paired %: ' + ', '.join(
             f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(map(str, p['unmatched_prompt_repeats']))}"
@@ -3079,7 +3097,7 @@ def write_summary(state, rows, arms):
                                  and p['baseline'] == base and p['metric'] == metric), {})
                     # The medians span repeats whose arms sent different decode
                     # prompts: their ratio is not a speed change, so it is not shown.
-                    shown = 'unmatched' if pair.get('unmatched_prompt_repeats') else cell(ratio)
+                    shown = 'unmatched' if pair.get('unmatched_prompt_repeats') or pair.get('unmatched_medians') else cell(ratio)
                     cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {pair.get('pairs', 0)}")
                 note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
