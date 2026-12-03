@@ -101,7 +101,8 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
         } else {
             limits.rows
         };
-        let width = if rank.draft.is_some() { width.min(128) } else { width };
+        // dSpark taps are admitted for the whole intake unit (fit::draft_tap_rows).
+        let width = self.limits().taps.map_or(width, |taps| width.min(taps));
         let waves = if rank.draft.is_some() || matches!(&*pair, Target::Spark(_)) { 1 } else { rank.ordinary.len() };
         if scoring && !width.is_multiple_of(64) {
             // Decode/head capacity may be as small as one row and need not
@@ -215,7 +216,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     }
     fn limits(&self) -> Limits {
         let geometry = self.geometry();
-        let taps = (!self.fit.draft_ranks.is_empty()).then_some(128);
+        let taps = self.fit.draft_ranks.first().map(|draft| draft.tap_rows);
         let rows = geometry.prefill_rows.min(taps.unwrap_or(usize::MAX));
         Limits {
             rows,
