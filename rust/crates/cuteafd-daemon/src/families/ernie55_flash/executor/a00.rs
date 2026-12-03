@@ -820,3 +820,96 @@ fn published_min_max_private_host_fit() -> Result<()> {
     }
     Ok(())
 }
+
+// Installed K8 headers and native manifest only: host off/auto x graphs
+// off/on x min/max, at the measured 128-row unit and at the shipping shapes
+// (min 2752 x 3 waves, max one 1024-row unit), with automatic pool and expert
+// layers. The planner's devices, pool, onboarding and host quota equal the
+// scheduler's header solve and its retained-host resolution over the same
+// fixed host total. Graph mode charges only the census of its own shape and
+// host tier; an unmeasured one refuses in both.
+#[test]
+#[ignore = "reads installed sealed checkpoint headers and native workspace manifests only"]
+fn published_min_max_host_graph_auto_fit() -> Result<()> {
+    use crate::shared::{prefix::{PrefixArgs, budget::HostMemory}, token_io::SelectPlacement};
+    use clap::Parser;
+    use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
+    use cuteafd_loader::{families::ernie55_flash::fit,
+        placement::{OnboardSetting, inventory::GRAPH_GROWTH}, plan::testing::SimCluster,
+        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    #[derive(Parser)]
+    struct Args { #[command(flatten)] prefix: PrefixArgs }
+    let input = PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let memory = HostMemory { total: 256 << 30, available: 256 << 30 };
+    let rank0 = fit::Preweight { total: 101_973_491_712, free: 101_286_412_288, modules: 100_663_296 };
+    let rank1 = fit::Preweight { total: 101_970_345_984, free: 101_274_877_952, modules: 100_663_296 };
+    let cases = [(1, 2, vec![rank1], 128, 1), (1, 2, vec![rank1], 2752, 3),
+        (2, 0, vec![rank0, rank1], 128, 1), (2, 0, vec![rank0, rank1], 1024, 1)];
+    for (rtx, sparks, samples, unit_rows, waves) in cases {
+        for (host, graphs) in [("0", false), ("auto", false), ("0", true), ("auto", true)] {
+            let args = Args::try_parse_from(["test", "--host-cache-bytes", host, "--prefix-partial", "off"])?;
+            let mut options = SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = samples.iter().map(|rank| rank.total).collect();
+            layout.spark_rank_bytes = if sparks == 2 { vec![125_805_453_312, 125_844_910_080] } else { vec![] };
+            layout.spark_bytes = 0;
+            layout.host_cache_bytes = (host == "0").then_some(0);
+            layout.decode_graphs = graphs;
+            layout.native_mtp_layers = cfg.dspark_stages();
+            layout.concurrency = 16;
+            layout.context_tokens = 0;
+            layout.pool_tokens = None;
+            layout.target_pool_tokens = Some(2 << 20);
+            layout.onboard = Some(OnboardSetting::Auto);
+            layout.workspace_manifest = Some(manifest.clone());
+            let mut prefix = args.prefix.clone();
+            prefix.resolve_entries(16);
+            layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
+            layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
+            layout.prefill_rows = unit_rows;
+            layout.prefill_lanes = waves;
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
+                PrefillOverrides { unit_rows: Some(unit_rows), waves: Some(waves), ..Default::default() })?;
+            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT);
+            let report = input.plan(&options)?;
+            let host_on = host != "0";
+            // Graphs are admitted at every shape with retained host off or on:
+            // the layout keys the working set, not the intake or the host tier.
+            let request = super::startup::prepare_eager_request(&cfg, CoreView::K8Compact, built?, 16,
+                &mut prefix, SelectPlacement::Device, graphs)?;
+            assert!(request.pool.requested.is_none() && request.onboard == Onboard::Auto);
+            assert_eq!(request.host_cache_enabled, host_on);
+            let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+            let planned = report.memory_layout.as_ref().context("missing ERNIE planned fit")?;
+            assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
+            assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+            assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&header.devices)?);
+            assert_eq!((planned.pool_tokens, report.onboard_layers), (header.pool_tokens, Some(header.onboarded)));
+            assert!(header.pool_tokens >= 2 << 20);
+            assert!(header.target_ranks.iter().all(|rank| (rank.cache.marks == 2) == host_on));
+            let graph_owners = header.devices.iter().flat_map(|d| &d.items).filter(|i| i.group == GRAPH_GROWTH).count();
+            assert_eq!(graph_owners, if graphs { rtx } else { 0 });
+            let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?,
+                Some(&manifest)).map_err(anyhow::Error::msg)?;
+            assert!(measured.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
+            assert_eq!(measured.host_geometry, header.host_geometry);
+            let family = FamilyLayout { page_rows: header.host_geometry.unit_rows as usize,
+                pages: usize::try_from(header.pool_tokens / UNIT_TOKENS)?,
+                page_bytes: header.host_geometry.page_bytes as usize, mark_bytes: header.host_geometry.mark_bytes as usize,
+                draft_bytes: header.host_geometry.draft_bytes as usize, draft_page_bytes: 0,
+                rule: cuteafd_core::prefix::ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform };
+            let runtime = prefix.resolve_host_config_with(family, usize::try_from(header.served_context)?, 16, || Ok(memory))?;
+            assert_eq!(runtime.as_ref().map_or(0, |config| config.bytes), report.host_budget_bytes);
+            assert_eq!(runtime.is_some(), host_on);
+            println!("{}", json!({"rtx":rtx,"sparks":sparks,"unit_rows":unit_rows,"waves":waves,
+                "host":host,"graphs":graphs,"pool_tokens":header.pool_tokens,"measured_pool_tokens":measured.pool_tokens,
+                "onboarded":header.onboarded,"marks":request.prefix_mark_slots,
+                "host_quota":report.host_budget_bytes,"graph_reserve":header.graph_reserve,
+                "planner_equals_scheduler":true,"projection_only":true}));
+        }
+    }
+    Ok(())
+}

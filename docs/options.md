@@ -147,7 +147,9 @@ capacities fall back to the shared `family × ranks` envelope (`188 MiB` on
 launcher keeps `GPU_GRAPH_RESERVE_EXTRA` and `GPU_GRAPH_RESERVE_EXTRA_CAP`
 unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply
 only in envelope fallback). `DECODE_GRAPHS=off` disables graphs with zero
-charge. Graph+host retention is refused.
+charge. Retained host (two device staging marks) charges the same reserve:
+decode and verify graphs capture no host offload, so graphs and retained
+host combine with automatic pool and expert layers.
 
 With Sparks (1 RTX + 2 Sparks) prefill runs the shared contract: three units
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
@@ -161,16 +163,16 @@ Sparks (2 RTX) prefill holds one unit: 128 rows with dSpark unless
 
 ### ERNIE retained host mode
 
-ERNIE keeps host retention off by default. With exact prefix frontiers, opt-in
-`--host-cache-bytes` (positive size or `auto`) and nonzero prefix entries
-require explicit `--pool-tokens` of at least 2,097,152 and explicit
-`--rtx-expert-layers` (no automatic placement shrink). The shared retained
-host tier stores each rank's HCA pages/marks, layer-owned MLA/indexer pages,
-and a separate dSpark ring/cursor slab. Its two device staging marks and
-host quota are admitted from the same selected geometry; live pinned owners,
-future selector pins and deferred score bytes share one host admission.
-Graphs and host retention cannot be enabled together; that combination and
-public activation remain unqualified.
+`HOST_CACHE_BYTES` defaults to `auto` with exact prefix frontiers; `0` or
+zero prefix entries turn it off. Pool and expert layers stay automatic
+(`POOL_TOKENS`, `RTX_EXPERT_LAYERS`), as with the tier off. The shared
+retained host tier stores each rank's HCA pages/marks, layer-owned MLA/indexer
+pages, and a separate dSpark ring/cursor slab. Its two device staging marks and
+host quota are admitted from the same selected geometry in the plan and at
+startup; live pinned owners, future selector pins and deferred score bytes
+share one host admission. Captured graphs hold no mark or snapshot storage
+(only rank-local FFN route/land sections), so graphs and retained host combine;
+graph mode charges the retained-host census (see ERNIE graph admission).
 
 ## Optional performance levers
 
@@ -609,8 +611,9 @@ rows. Larger units or multiple waves refuse. `SPECULATOR=auto` selects
 the checkpoint's bundled dSpark; `off` disables it, no external drafter.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes fall back to the shared family × ranks
-envelope (188 MiB per rank on 1 RTX, 184 MiB per rank on 2 RTX) as above.
-`HOST_CACHE_BYTES=0` (default); graph and retained host modes cannot combine.
+envelope (188 MiB per rank on 1 RTX, 282/280 MiB on ranks 0/1 of 2 RTX) as above.
+`HOST_CACHE_BYTES=auto` (default) keeps automatic pool and expert layers and
+runs with decode graphs under the same graph reserve.
 The min layout requires current per-rank Spark memory samples.
 Text-only OpenAI-compatible serving uses `GATEWAY=off` and
 `ADDR=127.0.0.1:8000` by default; non-loopback requires API key authentication.

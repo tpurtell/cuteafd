@@ -38,7 +38,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
-            "Use exact prefix. Graphs and retained host are mutually exclusive; retained host requires a fixed >=2M pool, explicit RTX expert layers, and sufficient host quota."),
+            "Use exact prefix. Retained host needs a quota that holds one exact conversation."),
     };
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,

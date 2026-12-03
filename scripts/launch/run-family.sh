@@ -2064,7 +2064,7 @@ case $family in
     family_args+=(--prefix-cache-entries "$effective_prefix_entries")
     [[ "$(get HOST_CACHE_BYTES auto)" == 0 ]] || family_args+=(--host-cache-bytes "$(get HOST_CACHE_BYTES auto)") ;;
   ernie55_flash)
-    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES 0)") ;;
+    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES auto)") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
@@ -2258,8 +2258,6 @@ if [[ $family == ernie55_flash ]]; then
   family_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
     --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
-  [[ "$decode_graphs" == off || "$(get HOST_CACHE_BYTES 0)" == 0 ]] ||
-    release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE

@@ -406,7 +406,9 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
     struct Args { #[command(flatten)] prefix: PrefixArgs }
     let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"), "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")))? )?;
-    for (gpus, sparks, drafter, decode_rows, unit_rows, waves, entries, mark_mib) in [
+    // Retained host off, automatic and fixed; the planner and the scheduler
+    // resolve the same two staging marks and keep automatic placement.
+    for ((gpus, sparks, drafter, decode_rows, unit_rows, waves, entries, mark_mib), host) in [
         (1, 2, false, 16, 1024, 1, 7, 768),
         (1, 2, true, 32, 128, 1, 5, 512),
         (2, 0, false, 32, 2048, 1, 3, 1024),
@@ -416,15 +418,15 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         // The shared depth on min, with and without the drafter.
         (1, 2, true, 64, 2752, 3, 5, 512),
         (1, 2, false, 64, 2752, 3, 5, 512),
-    ] {
-        let mut prefix = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off",
+    ].into_iter().flat_map(|row| ["0", "auto", "4GiB"].map(|host| (row, host))) {
+        let mut prefix = Args::try_parse_from(["test", "--host-cache-bytes", host, "--prefix-partial", "off",
             "--prefix-cache-entries", &entries.to_string(), "--prefix-cache-mark-mib", &mark_mib.to_string()])?.prefix;
         let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256).plan_options();
         let layout = options.layout.as_mut().unwrap();
         layout.rtx_bytes = vec![96 << 30; gpus];
         layout.spark_bytes = 115 << 30;
         layout.spark_rank_bytes = vec![115 << 30; sparks];
-        layout.host_cache_bytes = Some(0);
+        layout.host_cache_bytes = match host { "0" => Some(0), "4GiB" => Some(4 << 30), _ => None };
         layout.decode_graphs = false;
         layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
         layout.concurrency = 8;
@@ -458,6 +460,10 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         // Both are independently constructed from the user-facing settings,
         // including non-default rows, marks and fixed CPU-only budget fixtures.
         assert_eq!(format!("{planner:?}"), format!("{scheduler:?}"));
+        assert_eq!(scheduler.host_cache_enabled, host != "0");
+        if scheduler.host_cache_enabled {
+            assert_eq!(scheduler.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+        }
     }
     Ok(())
 }
