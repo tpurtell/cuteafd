@@ -135,5 +135,5 @@ and pool-first auto onboarding. Use the checkout’s matching release image pair
 (or an ERNIE-capable WIP slot before the release is published):
 [min: 1 RTX + 2 Sparks](ernie55-flash-exl3-k4-mc-min.config),
 [max: 2 RTX, 0 Sparks](ernie55-flash-exl3-k4-mc-max.config).
-The host tier is off; do not combine retained host with decode graphs. Replace
-the example Spark host/address values for the minimum layout.
+The retained host tier is on (`HOST_CACHE_BYTES=auto`) alongside decode graphs.
+Replace the example Spark host/address values for the minimum layout.

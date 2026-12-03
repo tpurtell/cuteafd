@@ -2267,10 +2267,9 @@ if [[ $family == ernie55_flash ]]; then
     [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
        "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && ( "$ernie_shape" == 128x1 || "$ernie_shape" == "$ernie_auto_shape" ) ]] ||
       release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
-    # Retained host has its own graph census (fit::HOST_GRAPH_CENSUS); drop
-    # this check when that census is measured.
-    [[ "$(get HOST_CACHE_BYTES auto)" == 0 || "$effective_prefix_entries" == 0 ]] ||
-      release_die "ERNIE retained-host graph mode has no measured working set; set explicit GPU_GRAPH_RESERVE with POOL_TOKENS and RTX_EXPERT_LAYERS, HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
+    # Retained host was measured at the automatic shape only (fit::HOST_GRAPH_CENSUS).
+    [[ "$(get HOST_CACHE_BYTES auto)" == 0 || "$effective_prefix_entries" == 0 || "$ernie_shape" == "$ernie_auto_shape" ]] ||
+      release_die "ERNIE retained-host graph mode has no measured working set at $ernie_shape; use the automatic prefill shape, HOST_CACHE_BYTES=0, explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
   fi
 fi
 if [[ $family == minimax_m3 ]]; then
