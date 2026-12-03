@@ -827,9 +827,8 @@ fn published_min_max_private_host_fit() -> Result<()> {
 // (min 2752 x 3 waves, max one 1024-row unit), with automatic pool and expert
 // layers. The planner's devices, pool, onboarding and host quota equal the
 // scheduler's header solve and its retained-host resolution over the same
-// fixed host total. Graph mode charges only the census of its own shape and
-// host tier: retained host at the shipping shapes charges the same working
-// set as host off; at the C-stage 128 x 1 unit it is unmeasured and refuses.
+// fixed host total. Graph mode charges the layout's working set at every
+// shape, the same with retained host as with host off.
 #[test]
 #[ignore = "reads installed sealed checkpoint headers and native workspace manifests only"]
 fn published_min_max_host_graph_auto_fit() -> Result<()> {

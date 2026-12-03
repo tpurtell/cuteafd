@@ -539,13 +539,9 @@ mod tests {
             vec!["--split-device", "1", "--prefill-rows", "96"],
             vec!["--split-device", "1", "--prefill-rows", "4160"],
             vec!["--split-device", "1", "--prefill-rows", "2048", "--prefill-span-rows", "4096"],
-            // Min: waves beyond the exchange, three units beyond the reserve, and
-            // graphs at unmeasured shapes (128 x 3, 2752 x 1).
+            // Min: waves beyond the exchange and three units beyond the reserve.
             vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-waves", "5"],
             vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--decode-graphs", "false", "--prefill-rows", "4096", "--prefill-waves", "3"],
-            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"],
-            vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000", "--core-view", "k8-compact", "--decode-rows", "64",
-                "--prefill-rows", "2752", "--prefill-waves", "1"],
         ] {
             let args = args(&bad)?;
             assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],

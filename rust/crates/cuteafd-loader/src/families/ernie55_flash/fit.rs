@@ -305,8 +305,8 @@ pub struct FitRequest {
     pub stage_rows: usize,
     /// Device mark slots (the shared prefix cache controls retention).
     pub prefix_mark_slots: usize,
-    /// Retained host snapshots use exactly two staging marks when enabled,
-    /// and graph mode charges the retained-host census.
+    /// Retained host snapshots use exactly two staging marks when enabled.
+    /// Graph mode charges the same per-layout working set either way.
     pub host_cache_enabled: bool,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
@@ -440,12 +440,6 @@ impl FitRequest {
             self.gpu_bytes.len(),
             self.spark_bytes.len(),
         )
-    }
-
-    #[cfg(test)]
-    fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
-        -> Option<crate::placement::graph_reserve::WorkingSet> {
-        crate::serving_capacity::ernie55_graphs::working_set(self.graph_layout(cfg, view), 0)
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {

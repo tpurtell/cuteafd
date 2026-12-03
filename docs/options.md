@@ -156,11 +156,9 @@ cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
 dSpark; each wave holds an ordinary unit slot, a Spark return slot and a dSpark
 tap slot, all charged by the planner. `PREFILL_WAVES` 1-4 and `PREFILL_ROWS`
 pin other shapes. Without Sparks (2 RTX) prefill holds one unit: 1024 rows
-with dSpark unless `PREFILL_ROWS` changes it. Both automatic shapes (2752 x 3
-and 1024 x 1) have a measured graph working set, with retained host off and
-on; the C-stage `PREFILL_ROWS=128` with `PREFILL_WAVES=1` is measured with
-retained host off only. Graphs on any other shape need the explicit reserve
-above or `DECODE_GRAPHS=off`.
+with dSpark unless `PREFILL_ROWS` changes it. Decode graphs charge the
+topology's working set above at every admitted prefill shape, with retained
+host off or on.
 
 ### ERNIE retained host mode
 
@@ -608,8 +606,7 @@ GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;
 `heads` and `context` are refused.
 
-One serialized prefill unit; bundled dSpark's tap owner bounds it to 128
-rows. Larger units or multiple waves refuse. `SPECULATOR=auto` selects
+Prefill shapes are described under ERNIE graph admission. `SPECULATOR=auto` selects
 the checkpoint's bundled dSpark; `off` disables it, no external drafter.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes fall back to the shared family × ranks

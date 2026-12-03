@@ -8330,18 +8330,20 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     assert "inkling2_mini_*_m256" in result.stderr
 
 
-# The measured graph working set covers each topology's automatic shape (max 1024 x 1,
-# min three 2752-row reserve units) and the C-stage 128 x 1 unit.
+# Graphs charge the topology's working set at every prefill shape: the automatic ones
+# (max 1024 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 1024, 1, True),
-    # The C-stage unit is measured with the host tier off only.
     ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\n", 128, 1, True),
+    ("max", 2, 0, "PREFILL_ROWS=2048\n", 2048, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
     ("min", 1, 2, "", 2752, 3, True),
     ("min", 1, 2, "DECODE_GRAPHS=off\n", 2752, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=1024\nDECODE_GRAPHS=off\n", 1024, 3, False),
     ("min", 1, 2, "PREFILL_ROWS=2752\nPREFILL_WAVES=1\nDECODE_GRAPHS=off\n", 2752, 1, False),
     ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\nHOST_CACHE_BYTES=0\n", 128, 1, True),
+    ("min", 1, 2, "PREFILL_ROWS=128\nPREFILL_WAVES=1\n", 128, 1, True),
+    ("min", 1, 2, "PREFILL_ROWS=2752\nPREFILL_WAVES=1\n", 2752, 1, True),
 ])
 def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, waves, graphs):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
