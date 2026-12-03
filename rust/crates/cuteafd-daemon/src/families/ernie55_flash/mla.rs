@@ -16,11 +16,11 @@ use cuteafd_ffi::programs::ProgramSpec;
 use cuteafd_loader::families::ernie55_flash::programs::mla_contracts as contracts;
 
 #[cfg(test)]
-pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: usize) -> Result<()> {
+pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: usize, sms: usize) -> Result<()> {
     use cuteafd_core::PhysicalKvLayout;
     for contract in MlaKvLayout::ALL.iter().flat_map(|&format|
         [576, 640].into_iter().flat_map(move |stride| contracts(format, stride))) {
-        contract.validate(programs.spec(&contract.name)?, rows, context)?;
+        contract.validate(programs.spec_for_sms(&contract.name, sms)?, rows, context)?;
     }
     Ok(())
 }
