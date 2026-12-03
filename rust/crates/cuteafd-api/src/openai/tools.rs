@@ -183,8 +183,19 @@ fn ernie_unresolvable(parameters: &Value) -> Option<String> {
         .is_none_or(|kinds| kinds.contains("string") && kinds.len() > 1)).map(|(name, _)| name.clone())
 }
 
+/// A root `patternProperties` pattern that matches a declared parameter (or
+/// does not compile): the grammar could not keep its constraint.
+fn ernie_pattern_overlap(parameters: &Value) -> Option<String> {
+    let patterns = parameters.get("patternProperties").and_then(Value::as_object)?;
+    let names: Vec<&String> = parameters.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k).collect();
+    patterns.keys().find(|pattern| regex::Regex::new(pattern)
+        .map_or(true, |regex| names.iter().any(|name| regex.is_match(name)))).cloned()
+}
+
 /// The grammar's parameter object: the tool's own schema, declared names only
 /// (a valid subset; the decoder resolves undeclared names without a schema).
+/// Root `patternProperties` and `additionalProperties` then govern no emitted
+/// name, so dropping them loses nothing; overlapping patterns are refused.
 fn ernie_grammar_schema(parameters: &Value) -> Value {
     let mut schema = if parameters.is_object() { parameters.clone() } else { json!({}) };
     let object = schema.as_object_mut().expect("object");
@@ -211,6 +222,10 @@ impl ToolConstraints {
             let strict = tool.strict.unwrap_or(false);
             strict_requested |= strict;
             if syntax == ToolSyntax::ErnieXml && constrained {
+                if let Some(pattern) = ernie_pattern_overlap(&tool.parameters) {
+                    anyhow::bail!("tool {}: patternProperties {pattern:?} applies to declared parameters, which ERNIE's \
+                        constrained grammar cannot express; declare those constraints on the parameters", tool.name);
+                }
                 if let Some(name) = ernie_unresolvable(&tool.parameters) {
                     anyhow::bail!("tool {}: parameter {name} admits a string and another JSON type, which ERNIE's \
                         decoder cannot tell apart under constrained decoding; give it one type", tool.name);

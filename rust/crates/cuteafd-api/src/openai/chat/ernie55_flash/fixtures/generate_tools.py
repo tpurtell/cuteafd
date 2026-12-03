@@ -110,7 +110,11 @@ PLAN = {"type": "function", "function": {"name": "plan", "strict": True, "parame
 NOTE = {"type": "function", "function": {"name": "note", "parameters": {"type": "object"}}}
 TAG = {"type": "function", "function": {"name": "tag", "parameters": {
     "type": "object", "minProperties": 1, "properties": {"text": {"type": "string"}}}}}
-TYPED = [PLAN, NOTE, TAG]
+ROUTE = {"type": "function", "function": {"name": "route", "parameters": {
+    "type": "object", "required": ["mode"],
+    "$defs": {"mode": {"type": "string", "enum": ["walk", "bike"]}, "hops": {"type": "integer", "minimum": 0}},
+    "properties": {"mode": {"$ref": "#/$defs/mode"}, "hops": {"$ref": "#/$defs/hops"}}}}}
+TYPED = [PLAN, NOTE, TAG, ROUTE]
 
 
 def call(name, **params):
@@ -142,6 +146,9 @@ SCHEMA_OUTPUTS = [
     ("loose_object_ambiguous", call("note", data='{"a": 1}')),
     ("min_properties_met", call("tag", text="hi")),
     ("min_properties_unmet", call("tag")),
+    ("defs_reference", call("route", mode="walk", hops="2")),
+    ("defs_reference_enum_violation", call("route", mode="boat")),
+    ("defs_reference_range_violation", call("route", mode="bike", hops="-1")),
 ]
 
 ARGS_DAYS = '<parameter name="city">Paris</parameter><parameter name="days">3</parameter>'
