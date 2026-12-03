@@ -169,8 +169,10 @@ impl Model {
                 continue;
             }
             let Some(meta) = headers.get(name.as_str()) else {
+                let quantized_core = crate::families::ergo::core::split(&cfg, stem).is_some()
+                    && checkpoint.contains_tensor(&format!("{stem}.trellis"));
                 ensure!(
-                    checkpoint.contains_tensor(name),
+                    checkpoint.contains_tensor(name) || quantized_core,
                     "Ergo checkpoint lacks {name}"
                 );
                 complete = false;
@@ -452,7 +454,7 @@ impl FamilyModel for Model {
     }
 
     fn native_serving_admission(&self) -> bool {
-        true
+        false
     }
 
     fn spec(&self) -> &ModelSpec {

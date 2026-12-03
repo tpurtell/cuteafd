@@ -29,6 +29,8 @@ pub struct SparkRecipe {
     pub rule: cuteafd_core::tp_units::UnitRule,
     pub required_layouts: Vec<String>,
     pub native_artifacts: Vec<cuteafd_core::tp_units::NativeArtifact>,
+    /// True when the package entry is backed by `scripts/build/spark-package-ranges.json`.
+    pub exported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -212,6 +214,29 @@ pub fn has_exported_spark_package(package: &str) -> bool {
     !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
 }
 
+/// Exported recipes admitted for Spark serving execution. Unlike `spark_recipe`,
+/// provisional pre-export sizing policies are refused until package exports land.
+pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) -> Result<SparkRecipe, SparkRecipeRefusal> {
+    if package.contains(" + ") {
+        let mut packages = package.split(" + ");
+        let first_key = packages.next().expect("nonempty package list");
+        let first = spark_serving_recipe(first_key, intermediate, world)?;
+        for key in packages {
+            let other = spark_serving_recipe(key, intermediate, world)?;
+            if !first.same_ownership(&other) || (first_key.contains(":exl3-") && key != first_key) {
+                return Err(SparkRecipeRefusal::IncompatiblePackages { package: package.into(), world });
+            }
+        }
+        return Ok(first);
+    }
+    let recipe = spark_recipe(package, intermediate, world)?;
+    if !recipe.exported {
+        let key = package.split_whitespace().next().unwrap_or(package);
+        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    }
+    Ok(recipe)
+}
+
 /// Registered recipes only: optional installation checks cannot widen this set.
 /// Step-5 TP6 geometry is registered for qualification; its hardware gate is pending.
 /// Package availability is separate from the CPU-qualified transport range.
@@ -220,12 +245,13 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if package.contains(" + ") {
         let mut packages = package.split(" + ");
         let first_key = packages.next().expect("nonempty package list");
-        let first = spark_recipe(first_key, intermediate, world)?;
+        let mut first = spark_recipe(first_key, intermediate, world)?;
         for key in packages {
             let other = spark_recipe(key, intermediate, world)?;
             if !first.same_ownership(&other) || (first_key.contains(":exl3-") && key != first_key) {
                 return Err(SparkRecipeRefusal::IncompatiblePackages { package: package.into(), world });
             }
+            first.exported &= other.exported;
         }
         return Ok(first);
     }
@@ -254,7 +280,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     }
     let coverage_key = format!("{family}:{}", if exl3 { "exl3" } else if nvfp4 { "nvfp4" } else { format });
     let coverage = cuteafd_core::tp_units::spark_package_entry(&coverage_key);
-    let (policy, worlds, packaged_intermediate) = if !coverage["native_layout"].is_null() {
+    let exported = !coverage["native_layout"].is_null();
+    let (policy, worlds, packaged_intermediate) = if exported {
         let policy = cuteafd_core::tp_units::native_layout(family, format);
         let worlds = coverage["worlds"].as_array().map(|values| values.iter()
             .filter_map(|value| value.as_u64().map(|value| value as usize)).collect::<Vec<_>>()).unwrap_or_default();
@@ -327,7 +354,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         let mut unique = stored_widths.clone(); unique.sort_unstable_by(|a, b| b.cmp(a)); unique.dedup();
         unique.into_iter().map(|width| format!("tp{world}-w{width}")).collect()
     } else { vec![format!("tp{world}")] };
-    Ok(SparkRecipe { slicing: if exact { Slicing::Blocks(block) } else { Slicing::Padded }, widths, stored_widths, rule, required_layouts, native_artifacts })
+    Ok(SparkRecipe { slicing: if exact { Slicing::Blocks(block) } else { Slicing::Padded }, widths, stored_widths, rule, required_layouts, native_artifacts, exported })
 }
 
 #[cfg(test)]
@@ -364,6 +391,9 @@ mod tests {
         assert!(!has_exported_spark_package("ergo:mxfp4"));
         assert!(!has_exported_spark_package("ergo:exl3-k45-mul1"));
         assert!(has_exported_spark_package("muse:exl3-k45"));
+        let muse = spark_recipe("muse:exl3-k45", 4096, 4).unwrap();
+        assert!(muse.exported);
+        assert_eq!(spark_serving_recipe("muse:exl3-k45", 4096, 4).unwrap(), muse);
 
         let (mxfp4_policy, mxfp4_worlds, intermediate) = pre_export_ergo_policy(true);
         assert_eq!(intermediate, 4096);
@@ -373,6 +403,11 @@ mod tests {
             assert!(mxfp4_policy.exact_storage(world));
             let recipe = spark_recipe("ergo:mxfp4", 4096, world).unwrap();
             assert_eq!(recipe.slicing, Slicing::Blocks(32));
+            assert!(!recipe.exported);
+            assert!(matches!(
+                spark_serving_recipe("ergo:mxfp4", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
         }
 
         let (exl3_policy, exl3_worlds, _) = pre_export_ergo_policy(false);
@@ -389,6 +424,11 @@ mod tests {
             assert!(exl3_policy.exact_storage(world));
             let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
             assert_eq!(recipe.slicing, Slicing::Blocks(128));
+            assert!(!recipe.exported);
+            assert!(matches!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
             assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
             assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
         }

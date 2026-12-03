@@ -173,6 +173,13 @@ impl OfficialV41Catalog {
             exl3: None, nvfp4: None, fp8: None }
     }
 
+    pub(super) fn has_indexed_tensor(&self, name: &str) -> bool {
+        match &self.source {
+            CatalogSource::Selected(view) => view.weight_map().is_some_and(|map| map.contains_key(name)),
+            CatalogSource::Legacy => false,
+        }
+    }
+
     pub(crate) fn shard_file(&self, shard: &str) -> std::io::Result<crate::expert_reader::ShardFile> {
         if let Some(fp8) = &self.fp8 { return fp8.shard_file(shard); }
         self.reader.open(&self.snapshot.join(shard))
@@ -732,6 +739,79 @@ pub fn read_official_v41_spark_catalog(snapshot: &Path, rank: usize, world: usiz
         |name| name.starts_with("layers.") && name.contains(".ffn.experts."))
 }
 
+/// Ergo Spark worker inventory: opens only routed-expert shards (`ReadRole::Spark`)
+/// so workers provisioned from role-filtered downloads do not touch coordinator shards.
+pub fn read_ergo_spark_catalog_view(
+    view: &crate::plan::checkpoint::CheckpointView,
+    rank: usize,
+    world: usize,
+) -> Result<OfficialV41Catalog> {
+    ensure!(
+        rank < world && (1..=8).contains(&world),
+        "Ergo Spark rank {rank} outside TP{world}"
+    );
+    let config = view.config()?;
+    let shape = ergo_expert_shape(&config)?;
+    let role_cp = crate::plan::files::open_role_view(
+        view,
+        crate::plan::files::ReadRole::Spark { rank, world },
+    )?;
+    let norm_name = format!(
+        "layers.{}.feed_forward.expert_output_norm.scale",
+        shape.first_layer
+    );
+    ensure!(
+        role_cp.weight_map.contains_key(&norm_name),
+        "Ergo Spark catalog requires indexed {norm_name}"
+    );
+    match config["quantization_config"]["quant_method"].as_str() {
+        Some("mxfp4") => {
+            let fp8 = crate::formats::fp8_experts::Fp8ExpertTensors::read(view.snapshot(), shape)?;
+            ensure!(
+                fp8.format() == crate::formats::fp8_experts::ExpertFormat::Mxfp4,
+                "Ergo MXFP4 Spark catalog expected MXFP4 experts, found {:?}",
+                fp8.format()
+            );
+            Ok(OfficialV41Catalog {
+                source: CatalogSource::Selected(view.clone()),
+                reader: Default::default(),
+                exl3_arena_bytes: Default::default(),
+                format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+                config: None,
+                experts: shape,
+                snapshot: view.snapshot().to_path_buf(),
+                tensors: Vec::new(),
+                exl3: None,
+                nvfp4: None,
+                fp8: Some(fp8),
+            })
+        }
+        Some("exl3") => {
+            let mut catalog = deepseek_v4_exl3_catalog_input_with_role(
+                view.snapshot(),
+                &role_cp.weight_map,
+                shape,
+                &[4, 5],
+                Some(&role_cp),
+                true,
+            )?;
+            let exl3 = catalog
+                .exl3()
+                .context("Ergo EXL3 Spark catalog missing EXL3 manifest")?;
+            ensure!(
+                exl3.codebook() == crate::Exl3Codebook::Mul1,
+                "Ergo EXL3 routed experts require MUL1 codebook (found {})",
+                exl3.codebook().marker()
+            );
+            catalog.source = CatalogSource::Selected(view.clone());
+            Ok(catalog)
+        }
+        other => anyhow::bail!(
+            "Ergo routed experts serve from native MXFP4 or EXL3 MUL1 checkpoints, found {other:?}"
+        ),
+    }
+}
+
 /// Inventory for a role that reads only the tensors `needed` selects. The
 /// index is checked in full, but only shards holding a needed tensor are
 /// opened and validated, so a host may omit the rest (e.g. the
@@ -1129,20 +1209,14 @@ fn read_muse_spark_expert_catalog(snapshot: &Path, config: &serde_json::Value,
     exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint)
 }
 
-/// Ergo routed experts (layers `num_dense_blocks..layers`, ungated 2-projection ReLU^2):
-/// official stacked 3D MXFP4 (`up_proj`/`down_proj` + UE8M0 K32 scales) or EXL3 MUL1.
-fn read_ergo_expert_catalog(
-    snapshot: &Path,
-    config: &serde_json::Value,
-    checkpoint: Option<&crate::plan::Checkpoint>,
-) -> Result<OfficialV41Catalog> {
+fn ergo_expert_shape(config: &serde_json::Value) -> Result<RoutedExpertShape> {
     let cfg = crate::families::ergo::ErgoConfig::from_hf(config)?;
     let first_layer = cfg.dense.iter().position(|dense| !dense).context("Ergo config has no MoE layer")?;
     ensure!(
         cfg.dense[first_layer..].iter().all(|dense| !dense),
         "Ergo MoE layers must follow the dense prefix"
     );
-    let shape = RoutedExpertShape {
+    Ok(RoutedExpertShape {
         layers: cfg.layers,
         first_layer,
         experts: cfg.experts,
@@ -1152,7 +1226,17 @@ fn read_ergo_expert_catalog(
         draft_stages: 0,
         draft_experts: 0,
         activation: cuteafd_core::ExpertActivation::Relu2,
-    };
+    })
+}
+
+/// Ergo routed experts (layers `num_dense_blocks..layers`, ungated 2-projection ReLU^2):
+/// official stacked 3D MXFP4 (`up_proj`/`down_proj` + UE8M0 K32 scales) or EXL3 MUL1.
+fn read_ergo_expert_catalog(
+    snapshot: &Path,
+    config: &serde_json::Value,
+    checkpoint: Option<&crate::plan::Checkpoint>,
+) -> Result<OfficialV41Catalog> {
+    let shape = ergo_expert_shape(config)?;
     match config["quantization_config"]["quant_method"].as_str() {
         Some("mxfp4") => fp8_catalog(snapshot, shape),
         Some("exl3") => {
@@ -1569,6 +1653,12 @@ fn deepseek_v4_exl3_catalog(
 fn deepseek_v4_exl3_catalog_input(snapshot: &Path, weight_map: &BTreeMap<String, String>,
     backbone: RoutedExpertShape, tiers: &[usize], checkpoint: Option<&crate::plan::Checkpoint>)
     -> Result<OfficialV41Catalog> {
+    deepseek_v4_exl3_catalog_input_with_role(snapshot, weight_map, backbone, tiers, checkpoint, false)
+}
+
+fn deepseek_v4_exl3_catalog_input_with_role(snapshot: &Path, weight_map: &BTreeMap<String, String>,
+    backbone: RoutedExpertShape, tiers: &[usize], checkpoint: Option<&crate::plan::Checkpoint>, routed_only: bool)
+    -> Result<OfficialV41Catalog> {
     let headers = match checkpoint {
         Some(checkpoint) => checkpoint.tensors.iter().map(|tensor| (tensor.shard.clone(), tensor.meta.clone())).collect(),
         None => read_index_headers(snapshot, weight_map)?,
@@ -1582,8 +1672,13 @@ fn deepseek_v4_exl3_catalog_input(snapshot: &Path, weight_map: &BTreeMap<String,
             &default_view
         }
     };
-    let manifest = crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view(
-        view, backbone, headers.iter().map(|(_, tensor)| tensor), tiers)?;
+    let manifest = if routed_only {
+        crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_spark_manifest_view(
+            view, backbone, headers.iter().map(|(_, tensor)| tensor), tiers)?
+    } else {
+        crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view(
+            view, backbone, headers.iter().map(|(_, tensor)| tensor), tiers)?
+    };
     let mut tensors = Vec::with_capacity(headers.len());
     let mut routed = 0usize;
     for (shard, tensor) in headers {

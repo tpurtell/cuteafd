@@ -2393,7 +2393,9 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
     let share = dir.join("share");
     let fp8_pkg = share.join("fp8/fp8-ergo");
     for tp in ["tp1", "tp2"] {
-        fs::create_dir_all(fp8_pkg.join(tp)).unwrap();
+        let dir = fp8_pkg.join(tp);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(cuteafd_ffi::fp8_moe::FP8_MOE_LIBRARY), b"").unwrap();
     }
     let capacities = |scale: u64| {
         [1u64, 16, 80, 256, 1024, 4096].map(|capacity| {
@@ -2404,11 +2406,15 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
         fp8_pkg.join("manifest.json"),
         serde_json::to_vec(&json!({"layouts": {
             "tp1": {
+                "tp": 1, "hidden": 8192, "intermediate": 4096, "slice": 4096,
+                "experts": 256, "top_k": 8,
                 "abi_version": 6, "projection": "bf16", "activation": "relu2",
                 "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
                 "weights": "mxfp4", "capacities": capacities(65536)
             },
             "tp2": {
+                "tp": 2, "hidden": 8192, "intermediate": 4096, "slice": 2048,
+                "experts": 256, "top_k": 8,
                 "abi_version": 6, "projection": "bf16", "activation": "relu2",
                 "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
                 "weights": "mxfp4", "capacities": capacities(32768)

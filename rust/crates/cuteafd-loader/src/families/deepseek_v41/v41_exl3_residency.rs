@@ -171,7 +171,7 @@ impl OfficialV41Catalog {
     pub fn per_expert_output_norm_descriptor(&self) -> Option<ExpertOutputNormDescriptor> {
         let first_layer = self.routed_experts().first_layer;
         let ergo_name = format!("layers.{first_layer}.feed_forward.expert_output_norm.scale");
-        if self.tensor(&ergo_name).is_ok() {
+        if self.tensor(&ergo_name).is_ok() || self.has_indexed_tensor(&ergo_name) {
             return Some(ExpertOutputNormDescriptor {
                 tensor_pattern: "layers.{layer}.feed_forward.expert_output_norm.scale".into(),
                 add_one: false,

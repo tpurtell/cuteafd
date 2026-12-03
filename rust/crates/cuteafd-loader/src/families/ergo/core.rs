@@ -149,10 +149,17 @@ impl CoreInventory {
                 "Ergo {HEAD}: target head requires K6/K8 trellis or native BF16/FP8"
             );
         } else {
+            let trellis_name = format!("{HEAD}.trellis");
+            let trellis_missing = checkpoint
+                .weight_map
+                .get(&trellis_name)
+                .is_some_and(|shard| {
+                    checkpoint.missing_shards.iter().any(|s| s == shard)
+                        || !checkpoint.snapshot.join(shard).is_file()
+                });
             ensure!(
-                !["weight_packed", "trellis"]
-                    .iter()
-                    .any(|suffix| checkpoint.contains_tensor(&format!("{HEAD}.{suffix}"))),
+                !checkpoint.contains_tensor(&format!("{HEAD}.weight_packed"))
+                    && (trellis_missing || !checkpoint.contains_tensor(&trellis_name)),
                 "Ergo {HEAD}: conflicting or unsupported selected target head storage"
             );
             let name = format!("{HEAD}.weight");
@@ -170,6 +177,13 @@ impl CoreInventory {
                 } else {
                     None
                 }
+            } else if let Some(trellis_shard) = checkpoint.weight_map.get(&format!("{HEAD}.trellis")) {
+                ensure!(
+                    checkpoint.missing_shards.iter().any(|shard| shard == trellis_shard)
+                        || !checkpoint.snapshot.join(trellis_shard).is_file(),
+                    "Ergo {HEAD}: quantized target head shard {trellis_shard} lacks readable headers"
+                );
+                None
             } else {
                 anyhow::bail!("Ergo selected native head is not indexed");
             };
@@ -276,14 +290,16 @@ impl CoreInventory {
                     let stem = format!("{root}.{module}.{leaf}");
                     inventory.projections.contains_key(&stem) || inventory.native.contains_key(&stem)
                 });
-                let missing_in_absent_shard = !checkpoint.missing_shards.is_empty()
-                    && leaves.iter().any(|leaf| {
-                        let stem = format!("{root}.{module}.{leaf}");
-                        [format!("{stem}.trellis"), format!("{stem}.weight"), stem]
-                            .into_iter()
-                            .filter_map(|tensor| checkpoint.weight_map.get(&tensor))
-                            .any(|shard| checkpoint.missing_shards.contains(shard))
-                    });
+                let missing_in_absent_shard = leaves.iter().any(|leaf| {
+                    let stem = format!("{root}.{module}.{leaf}");
+                    [format!("{stem}.trellis"), format!("{stem}.weight"), stem]
+                        .into_iter()
+                        .filter_map(|tensor| checkpoint.weight_map.get(&tensor))
+                        .any(|shard| {
+                            checkpoint.missing_shards.contains(shard)
+                                || !checkpoint.snapshot.join(shard).is_file()
+                        })
+                });
                 if !missing_in_absent_shard {
                     ensure!(
                         present == 0 || present == leaves.len() || mixed_complete,

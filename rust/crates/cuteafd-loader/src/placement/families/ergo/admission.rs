@@ -1015,7 +1015,7 @@ impl<'a> ProductionInput<'a> {
         };
 
         let mut peaks = vec![[0u64; 2]; routed_count + 1];
-        let max_case_count = if matches!(local, LocalPackage::Missing(_)) {
+        let max_case_count = if local.is_unavailable() {
             0
         } else {
             routed_count
@@ -1427,19 +1427,17 @@ impl ErgoRecipe<'_> {
 
 impl Recipe for ErgoRecipe<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        let missing_package = matches!(&self.local, LocalPackage::Missing(_));
-        if let LocalPackage::Missing(package) = &self.local {
+        let missing_package = self.local.is_unavailable();
+        if let Some(reason) = self.local.refusal_message() {
             if self.spark_ranks == 0 {
                 return Err(invalid(&format!(
-                    "{}; all-local placement requires an installed coordinator package",
-                    LocalPackage::refusal(package)
+                    "{reason}; all-local placement requires a valid installed coordinator package"
                 )));
             }
             if let Pin::Exact(n) = request.onboard {
                 if n > 0 {
                     return Err(invalid(&format!(
-                        "{}; an explicit {n} RTX expert layers was requested",
-                        LocalPackage::refusal(package)
+                        "{reason}; an explicit {n} RTX expert layers was requested"
                     )));
                 }
             }
@@ -1627,7 +1625,20 @@ impl PreparedErgo<'_> {
             host,
         } = self;
         let started = std::time::Instant::now();
-        let solved = solve_sampled(request, budgets, &recipe, &pool)?;
+        let solved = match solve_sampled(request, budgets, &recipe, &pool) {
+            Ok(solved) => solved,
+            Err(error) => {
+                if let Some(reason) = local.refusal_message() {
+                    let detail = error.to_string();
+                    if !detail.contains(&reason) {
+                        return Err(invalid(&format!(
+                            "{reason}; all-Spark fallback refused: {error}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        };
         let solve_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
         let (placement, spark) = recipe.execution(&solved)?;
         let embedding = solved.decisions.embedding.unwrap_or(EmbeddingHome::Device(0));
@@ -1663,19 +1674,6 @@ mod tests {
         let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
         let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
         let catalog = input.expert_catalog().unwrap();
-        let prefill = PrefillPlan {
-            unit_rows: 1024,
-            waves: 1,
-            span_rows: 1024,
-        };
-        let projections = crate::families::ergo::weight_layout::projections_with_manifest(
-            &cfg,
-            &core,
-            2,
-            prefill.unit_rows as usize,
-            None,
-        )
-        .unwrap();
         let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
         let context = 262_144u64;
         let mut pool_facts = crate::placement::PoolFacts::new(
@@ -1721,13 +1719,26 @@ mod tests {
             b.extend((0..4).map(|rank| spark_budget(rank, spark_cap)));
             b
         };
-        let run_case = |onboard: Onboard| {
+        let run_case = |unit_rows: u64, onboard: Onboard| {
+            let prefill = PrefillPlan {
+                unit_rows,
+                waves: 1,
+                span_rows: unit_rows,
+            };
+            let projections = crate::families::ergo::weight_layout::projections_with_manifest(
+                &cfg,
+                &core,
+                2,
+                prefill.unit_rows as usize,
+                None,
+            )
+            .unwrap();
             let prepared = ProductionInput {
                 full_format: cache.full_format,
                 sliding_format: cache.sliding_format,
                 cfg: &cfg,
                 core: &core,
-                projections: projections.clone(),
+                projections,
                 catalog,
                 budgets: make_budgets(),
                 host,
@@ -1763,32 +1774,34 @@ mod tests {
         };
 
         // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
-        // and charges zero Spark transport or partial-reply planes.
-        let local_only = run_case(Onboard::Auto);
-        assert_eq!(local_only.placement.onboard_layers, 63);
-        assert_eq!(local_only.spark.spark_ranks, 0);
-        assert!(local_only.spark.spark_layers.is_empty());
-        for loc in [Location::HOST, Location::PINNED] {
-            let host_items = local_only.solved.items(loc).unwrap();
-            for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
-                assert!(
-                    !host_items.iter().any(|item| item.group == group),
-                    "all-local placement must not charge {group}"
-                );
+        // and charges zero Spark transport or partial-reply planes (including 4096-row >64 MiB frames).
+        for unit_rows in [1024u64, 4096u64] {
+            let local_only = run_case(unit_rows, Onboard::Auto);
+            assert_eq!(local_only.placement.onboard_layers, 63);
+            assert_eq!(local_only.spark.spark_ranks, 0);
+            assert!(local_only.spark.spark_layers.is_empty());
+            for loc in [Location::HOST, Location::PINNED] {
+                let host_items = local_only.solved.items(loc).unwrap();
+                for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+                    assert!(
+                        !host_items.iter().any(|item| item.group == group),
+                        "all-local placement at {unit_rows} rows must not charge {group}"
+                    );
+                }
             }
+            assert!(
+                !local_only
+                    .solved
+                    .items(Location::coordinator(0))
+                    .unwrap()
+                    .iter()
+                    .any(|item| item.group == "Ergo Spark partial reply planes"),
+                "all-local placement at {unit_rows} rows must not charge Spark partial reply planes"
+            );
         }
-        assert!(
-            !local_only
-                .solved
-                .items(Location::coordinator(0))
-                .unwrap()
-                .iter()
-                .any(|item| item.group == "Ergo Spark partial reply planes"),
-            "all-local placement must not charge Spark partial reply planes"
-        );
 
         // Contrasting partial Spark placement (12 local, 51 on Sparks) charges transport + partials.
-        let partial = run_case(Onboard::Layers(12));
+        let partial = run_case(1024, Onboard::Layers(12));
         assert_eq!(partial.placement.onboard_layers, 12);
         assert_eq!(partial.spark.spark_ranks, 4);
         assert_eq!(partial.spark.spark_layers.len(), 51);

@@ -785,11 +785,18 @@ fn check_concurrency_plan_cell(
         assert_eq!(u64::from(cache.state_slots), cuteafd_core::concurrency::state_slots(c));
         let status = report.runtime.expect("planned shape must report its runtime qualification");
         if status == family::RuntimeStatus::Planned && !report.native_serving_admitted {
-            assert!(!report.fits && !report.placement_supported && !report.wip_launchable(),
+            assert!(!report.wip_launchable() && !report.executable(),
                 "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
-            assert!(report.hints.iter().any(|hint|
-                hint.what == "planned family has no executable serving admission in this build"),
-                "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            if report.sizing_admitted {
+                assert!(report.fits && report.placement_supported && report.solver_placement.is_some(),
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            } else {
+                assert!(!report.fits && !report.placement_supported,
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+                assert!(report.hints.iter().any(|hint|
+                    hint.what == "planned family has no executable serving admission in this build"),
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            }
         } else {
             assert!(report.fits && report.placement_supported,
                 "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));

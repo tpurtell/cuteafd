@@ -380,6 +380,16 @@ pub(crate) fn read_storage_metadata(path: &std::path::Path, limit: u64,
 
 pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
     derived: Option<&Exl3StorageMap>) -> anyhow::Result<Value> {
+    parse_storage_metadata_for_role(path, bytes, derived, false)
+}
+
+pub(crate) fn parse_routed_storage_metadata(path: &std::path::Path, bytes: &[u8],
+    derived: &Exl3StorageMap) -> anyhow::Result<Value> {
+    parse_storage_metadata_for_role(path, bytes, Some(derived), true)
+}
+
+fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
+    derived: Option<&Exl3StorageMap>, routed_only: bool) -> anyhow::Result<Value> {
     use anyhow::{ensure, Context};
     use serde::de::{IgnoredAny, MapAccess, Visitor, Error};
     // Missing optional fields are allowed, but explicit null still needs validation.
@@ -422,7 +432,7 @@ pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
             de.deserialize_map(Entries)
         }
     }
-    fn check_storage(file: &str, storage: Storage, derived: &Exl3StorageMap) -> anyhow::Result<()> {
+    fn check_storage(file: &str, storage: Storage, derived: &Exl3StorageMap, routed_only: bool) -> anyhow::Result<()> {
         ensure!(!storage.0.is_empty(), "tensor_storage missing or empty");
         let actual: std::collections::HashMap<&str, &Exl3Module> = derived.iter().map(|(name, module)| (name.as_str(), module)).collect();
         let mut seen = std::collections::HashSet::with_capacity(actual.len());
@@ -433,6 +443,9 @@ pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
                 ensure!(format == "exl3", "{file} at {name}: quant_format {format} (expected exl3)");
             } else if !actual.contains_key(name.as_str()) && !entry.stored_tensors.as_ref()
                 .is_some_and(|tensors| tensors.contains_key(&format!("{name}.trellis"))) {
+                continue;
+            }
+            if routed_only && !actual.contains_key(name.as_str()) && !crate::formats::exl3_contract::routed(&name) {
                 continue;
             }
             let module = actual.get(name.as_str()).with_context(|| format!("{file} disagrees with the safetensors headers at {name}: the map lists this module; the checkpoint has no such EXL3 tensors"))?;
@@ -467,7 +480,7 @@ pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
         }
         Ok(())
     }
-    struct Metadata<'a> { file: &'a str, derived: Option<&'a Exl3StorageMap> }
+    struct Metadata<'a> { file: &'a str, derived: Option<&'a Exl3StorageMap>, routed_only: bool }
     impl<'de> Visitor<'de> for Metadata<'_> {
         type Value = Value;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("quantization metadata object") }
@@ -480,7 +493,7 @@ pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
                     storage = true;
                     if let Some(derived) = self.derived {
                         let storage = map.next_value::<Storage>()?;
-                        check_storage(self.file, storage, derived).map_err(M::Error::custom)?;
+                        check_storage(self.file, storage, derived, self.routed_only).map_err(M::Error::custom)?;
                         fields.insert(key, Value::Bool(true));
                     } else { map.next_value::<IgnoredAny>()?; }
                 } else {
@@ -496,7 +509,7 @@ pub(crate) fn parse_storage_metadata(path: &std::path::Path, bytes: &[u8],
     }
     let mut de = serde_json::Deserializer::from_slice(&bytes);
     let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("metadata");
-    let result = serde::Deserializer::deserialize_map(&mut de, Metadata { file: label, derived })
+    let result = serde::Deserializer::deserialize_map(&mut de, Metadata { file: label, derived, routed_only })
         .with_context(|| format!("parsing {}", path.display()))?;
     de.end()?;
     Ok(result)

@@ -277,7 +277,11 @@ pub fn read_projections(
         }
     }
     for (shard, mut names) in shards {
-        for meta in crate::read_safetensors_metadata(&checkpoint.snapshot.join(shard))? {
+        let path = checkpoint.snapshot.join(shard);
+        if checkpoint.missing_shards.iter().any(|missing| missing == shard) || !path.is_file() {
+            continue;
+        }
+        for meta in crate::read_safetensors_metadata(&path)? {
             if names.remove(meta.name.as_str()) {
                 selected.push(crate::plan::checkpoint::CheckpointTensor { shard: shard.into(), meta });
             }

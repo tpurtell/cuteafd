@@ -382,6 +382,25 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
     headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
     tiers: &[usize],
 ) -> Result<V41Exl3Manifest> {
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false)
+}
+
+pub(crate) fn read_deepseek_v4_exl3_spark_manifest_view<'a>(
+    view: &crate::plan::checkpoint::CheckpointView,
+    backbone: crate::RoutedExpertShape,
+    headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    tiers: &[usize],
+) -> Result<V41Exl3Manifest> {
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true)
+}
+
+fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
+    view: &crate::plan::checkpoint::CheckpointView,
+    backbone: crate::RoutedExpertShape,
+    headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    tiers: &[usize],
+    routed_only: bool,
+) -> Result<V41Exl3Manifest> {
     let snapshot = view.snapshot();
     let config = view.config()?;
     let headers = headers.into_iter().collect::<Vec<_>>();
@@ -390,7 +409,7 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
     // (Step-5's last target layer is dense).
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
-    let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers)?;
+    let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers, routed_only)?;
     let compact = &config["quantization_config"];
     crate::formats::exl3_contract::check_native_quantization_config(compact)?;
     if compact.get("native_quantization_config").is_some() {
@@ -415,7 +434,7 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
 /// copy), an exllamav3 `quantization_config.json`, or none (the compact
 /// `config.json` block alone).
 fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, config: &Value,
-    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata])
+    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool)
     -> Result<Exl3StorageSource> {
     let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
     use sha2::{Digest, Sha256};
@@ -437,13 +456,22 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
     }
     if let Some(path) = present.first() {
         let file = path.file_name().unwrap().to_string_lossy();
-        let mut manifest = crate::formats::exl3_storage::parse_storage_metadata(
-            path, first.as_ref().unwrap(), Some(derived))?;
+        let bytes = first.as_ref().unwrap();
+        let mut manifest = if routed_only {
+            crate::formats::exl3_storage::parse_routed_storage_metadata(path, bytes, derived)?
+        } else {
+            crate::formats::exl3_storage::parse_storage_metadata(path, bytes, Some(derived))?
+        };
         normalize_legacy_names(&mut manifest);
         let flavor = if manifest.get("checkpoint_format").is_some() {
-            check_gptqmodel_manifest(compact, &manifest, derived, backbone_layers).with_context(|| format!("checking {file}"))?;
-            crate::formats::exl3_contract::check_retained_native_tensors(&manifest, derived, headers)
-                .with_context(|| format!("checking {file}"))?;
+            if routed_only {
+                crate::formats::exl3_contract::check_routed_gptqmodel_manifest(compact, &manifest, derived, backbone_layers)
+                    .with_context(|| format!("checking {file}"))?;
+            } else {
+                check_gptqmodel_manifest(compact, &manifest, derived, backbone_layers).with_context(|| format!("checking {file}"))?;
+                crate::formats::exl3_contract::check_retained_native_tensors(&manifest, derived, headers)
+                    .with_context(|| format!("checking {file}"))?;
+            }
             Exl3StorageSource::GptqModel
         } else {
             check_exllamav3_manifest(compact, &manifest).with_context(|| format!("checking {file}"))?;
@@ -451,7 +479,11 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
         };
         source.get_or_insert(flavor);
     }
-    check_header_widths(compact, derived, backbone_layers)?;
+    if routed_only {
+        crate::formats::exl3_contract::check_routed_header_widths(compact, derived, backbone_layers)?;
+    } else {
+        check_header_widths(compact, derived, backbone_layers)?;
+    }
     match source {
         Some(source) => Ok(source),
         None => {

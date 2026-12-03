@@ -208,6 +208,7 @@ pub fn combine_tables_bytes(capacity: usize) -> usize {
 pub enum LocalPackage {
     Installed(u64),
     Missing(String),
+    Invalid(String),
     /// Offline planning without `PROGRAMS.json`: carries a conservative
     /// workspace upper bound so onboarded layers never charge zero workspace.
     Unknown(u64),
@@ -217,7 +218,7 @@ impl LocalPackage {
     pub fn workspace(&self) -> u64 {
         match self {
             Self::Installed(bytes) | Self::Unknown(bytes) => *bytes,
-            Self::Missing(_) => 0,
+            Self::Missing(_) | Self::Invalid(_) => 0,
         }
     }
 
@@ -225,16 +226,29 @@ impl LocalPackage {
         matches!(self, Self::Unknown(_))
     }
 
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Missing(_) | Self::Invalid(_))
+    }
+
     fn refusal(package: &str) -> String {
         format!("image lacks {package}; rebuild with the Ergo coordinator scope")
     }
 
+    pub fn refusal_message(&self) -> Option<String> {
+        match self {
+            Self::Missing(package) => Some(Self::refusal(package)),
+            Self::Invalid(reason) => Some(format!(
+                "installed coordinator expert package invalid: {reason}"
+            )),
+            Self::Installed(_) | Self::Unknown(_) => None,
+        }
+    }
+
     pub fn check(&self, placed: &Placement) -> Result<()> {
-        if let Self::Missing(package) = self {
+        if let Some(reason) = self.refusal_message() {
             ensure!(
                 placed.onboard_layers == 0,
-                "{} (the placement onboards {} RTX expert layers)",
-                Self::refusal(package),
+                "{reason} (the placement onboards {} RTX expert layers)",
                 placed.onboard_layers
             );
         }
@@ -294,15 +308,25 @@ pub fn local_package(
     let shape = catalog.routed_experts();
 
     if let Some(fp8) = catalog.fp8() {
+        ensure!(
+            shape.intermediate % gpus == 0,
+            "Ergo intermediate {} does not divide across {gpus} coordinator GPUs",
+            shape.intermediate
+        );
         let name = fp8.format().package_name("ergo");
+        let layout = format!("tp{gpus}");
         let root = [parent.join("fp8"), lib_dir.join("fp8")]
             .into_iter()
             .map(|r| r.join(&name))
-            .find(|p| p.join("manifest.json").is_file())
-            .ok_or_else(|| anyhow::Error::new(MissingLocalPackage(format!("{name}/tp{gpus}"))))?;
+            .find(|p| {
+                p.join("manifest.json").is_file()
+                    && p.join(&layout)
+                        .join(cuteafd_ffi::fp8_moe::FP8_MOE_LIBRARY)
+                        .is_file()
+            })
+            .ok_or_else(|| anyhow::Error::new(MissingLocalPackage(format!("{name}/{layout}"))))?;
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("manifest.json"))?)?;
-        let layout = format!("tp{gpus}");
         let expected_weights = match fp8.format() {
             crate::formats::fp8_experts::ExpertFormat::Mxfp4 => "mxfp4",
             crate::formats::fp8_experts::ExpertFormat::Fp8Block128 => "fp8",
@@ -313,6 +337,26 @@ pub fn local_package(
         let scratch = inventory::fp8moe_scratch_bytes(&value, &layout, rows)?
             .with_context(|| format!("missing {name} {layout} scratch for {rows} rows"))?;
         let info = &value["layouts"][&layout];
+        let expected_slice = shape.intermediate / gpus;
+        ensure!(
+            info["tp"].as_u64() == Some(gpus as u64)
+                && info["hidden"].as_u64() == Some(shape.hidden as u64)
+                && info["intermediate"].as_u64() == Some(shape.intermediate as u64)
+                && info["slice"].as_u64() == Some(expected_slice as u64)
+                && info["experts"].as_u64() == Some(shape.experts as u64)
+                && info["top_k"].as_u64() == Some(shape.topk as u64),
+            "{name} {layout}: geometry mismatch (expected tp={gpus}, hidden={}, intermediate={}, slice={expected_slice}, experts={}, top_k={}, found tp={:?}, hidden={:?}, intermediate={:?}, slice={:?}, experts={:?}, top_k={:?})",
+            shape.hidden,
+            shape.intermediate,
+            shape.experts,
+            shape.topk,
+            info["tp"].as_u64(),
+            info["hidden"].as_u64(),
+            info["intermediate"].as_u64(),
+            info["slice"].as_u64(),
+            info["experts"].as_u64(),
+            info["top_k"].as_u64(),
+        );
         ensure!(
             shape.activation == cuteafd_core::ExpertActivation::Relu2
                 && info["activation"].as_str() == Some("relu2"),
@@ -360,8 +404,11 @@ pub fn local_package(
         .filter(|&c| c <= compiled)
         .map(|capacity| {
             let directory = package.join(format!("m{capacity}"));
-            let value: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(directory.join("v41_exl3.json"))?)?;
+            let manifest_file = directory.join("v41_exl3.json");
+            let bytes = std::fs::read(&manifest_file)
+                .with_context(|| format!("reading {}", manifest_file.display()))?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing {}", manifest_file.display()))?;
             exl3.codebook().check_aot_manifest(&value)?;
             ensure!(
                 value["hidden"].as_u64() == Some(shape.hidden as u64)
@@ -404,7 +451,7 @@ pub fn local_workspace(
         Ok((_, workspace)) => Ok(LocalPackage::Installed(workspace)),
         Err(error) => match error.downcast::<MissingLocalPackage>() {
             Ok(MissingLocalPackage(package)) => Ok(LocalPackage::Missing(package)),
-            Err(error) => Err(error),
+            Err(error) => Ok(LocalPackage::Invalid(format!("{error:#}"))),
         },
     }
 }
@@ -449,19 +496,28 @@ pub fn spark_endpoint(
         ingress: cuteafd_core::SparkIngress::Fp8K32,
         partial_reply_bytes: Some(u64::try_from(reply)?),
     };
-    let rings = cuteafd_core::SparkRings {
+    let mut rings = cuteafd_core::SparkRings {
         max_frame_bytes: base.max_frame_bytes,
         depth: base.depth,
         slot_bytes: base.slot_bytes,
         alignment: base.alignment,
     };
-    let frame = endpoint
+    let compact_wire_bound = geometry
+        .compact_wire_bytes_for(
+            endpoint.capacity,
+            endpoint.ingress.request_row_bytes(geometry.hidden as usize),
+        )
+        .map(|(req, resp)| req.max(resp))
+        .context("Ergo Spark compact wire frame")?;
+    let required_frame = endpoint
         .frame_bytes(geometry, rings)
-        .context("Ergo Spark endpoint frame")?;
+        .context("Ergo Spark endpoint frame")?
+        .max(compact_wire_bound);
     ensure!(
-        frame <= NIC_MAX_MESSAGE_BYTES,
-        "Ergo Spark partial reply frame of {frame} bytes exceeds NIC {NIC_MAX_MESSAGE_BYTES}-byte RC message limit"
+        required_frame <= NIC_MAX_MESSAGE_BYTES,
+        "Ergo Spark partial reply frame of {required_frame} bytes exceeds NIC {NIC_MAX_MESSAGE_BYTES}-byte RC message limit"
     );
+    rings.max_frame_bytes = rings.max_frame_bytes.max(required_frame);
     Ok((endpoint, rings))
 }
 

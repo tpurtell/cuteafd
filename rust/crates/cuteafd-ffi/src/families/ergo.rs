@@ -656,8 +656,9 @@ impl<'a> TpCombine<'a> {
     ///   **strictly disjoint from `b.out`**, and unmodified through `stream`
     ///   completion.
     /// - `row_map[0..b.region_rows]` entries (`u32`) are unsigned token row
-    ///   indices: values `< b.rows` write combined output to `b.out[row, :]`,
-    ///   while sentinel values `>= b.rows` skip writing.
+    ///   indices: valid entries (`< b.rows`) must be pairwise distinct (unique
+    ///   across active slots so distinct region rows never race writing
+    ///   `b.out[row, :]`), while sentinel values `>= b.rows` skip writing.
     /// - `ids[0..b.rows, 0..TOPK]` entries (`u32`) for active rows are valid
     ///   expert indices in `0..EXPERTS` (`0..256`); sentinel values `>= EXPERTS`
     ///   skip reading `rank_regions` and `scale`.
@@ -733,8 +734,9 @@ impl<'a> QkvPost<'a> {
     ///   `stream` completion.
     /// - Non-negative `positions[0..b.rows]` (`i64`) on `Swa` layers must be in
     ///   bounds of `b.cos`/`b.sin`; negative entries (`< 0`) mark inactive rows
-    ///   without table reads. Non-negative `slots[0..b.rows]` (`i64`) must
-    ///   index allocated `record_bytes` slots in `b.cache`; negative entries
+    ///   without table reads. Non-negative `slots[0..b.rows]` (`i64`) must be
+    ///   pairwise distinct and index allocated `record_bytes` slots in `b.cache`
+    ///   so active rows never race writing the same cache record; negative entries
     ///   skip writing to `b.cache`.
     pub unsafe fn launch(&self, b: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
         self.validate_launch(b)?;
@@ -983,7 +985,17 @@ fn validate_qkv_post_launch_on(
 ) -> Result<()> {
     ensure!((1..=i32::MAX as usize).contains(&b.rows), "ergo_qkv_post: invalid rows {}", b.rows);
     let qkv_cols = (heads + 2 * kv_heads) * HEAD_DIM;
-    let rotary_bytes = if kind == AttentionKind::Swa { ROTARY_PAIRS * 4 } else { 0 };
+    let (cos_check, sin_check) = if kind == AttentionKind::Swa {
+        (
+            OperandCheck::dyn_read(b.cos, ROTARY_PAIRS * 4, 16),
+            OperandCheck::dyn_read(b.sin, ROTARY_PAIRS * 4, 16),
+        )
+    } else {
+        (
+            OperandCheck::read(b.cos, 0, 16),
+            OperandCheck::read(b.sin, 0, 16),
+        )
+    };
     let qkv_bytes = b.rows.checked_mul(qkv_cols).and_then(|v| v.checked_mul(2)).context("qkv overflow")?;
     let query_bytes = b.rows.checked_mul(heads * HEAD_DIM * 2).context("query overflow")?;
     let idx_bytes = b.rows.checked_mul(8).context("index overflow")?;
@@ -992,8 +1004,8 @@ fn validate_qkv_post_launch_on(
         OperandCheck::read(b.q_weight, HEAD_DIM * 4, 16),
         OperandCheck::read(b.k_weight, HEAD_DIM * 4, 16),
         OperandCheck::read(b.positions, idx_bytes, 8),
-        OperandCheck::read(b.cos, rotary_bytes, 16),
-        OperandCheck::read(b.sin, rotary_bytes, 16),
+        cos_check,
+        sin_check,
         OperandCheck::read(b.slots, idx_bytes, 8),
         OperandCheck::write(b.query, query_bytes, 16),
         OperandCheck::dyn_inout(b.cache, record_bytes, 16),
@@ -2154,6 +2166,33 @@ mod tests {
         };
         assert!(validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(tail_query)).is_err());
         validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &make_qkv_post(disjoint_query)).unwrap();
+        // SWA cos/sin tables are positions-indexed; writer aliases past row 0 must fail too.
+        let big_cos = buf(0x380_0000, 16 * ROTARY_PAIRS * 4);
+        let big_sin = buf(0x390_0000, 16 * ROTARY_PAIRS * 4);
+        let cos_tail_query = buf(big_cos.ptr as usize + 4 * ROTARY_PAIRS * 4, rows * heads * HEAD_DIM * 2);
+        let sin_tail_cache = buf(big_sin.ptr as usize + 5 * ROTARY_PAIRS * 4, PAGE_ROWS * 4 * record_bytes);
+        let swa_cos_alias = QkvPostBatch {
+            cos: big_cos,
+            sin: big_sin,
+            query: cos_tail_query,
+            ..make_qkv_post(disjoint_query)
+        };
+        assert!(validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &swa_cos_alias).is_err());
+        let swa_sin_cache_alias = QkvPostBatch {
+            cos: big_cos,
+            sin: big_sin,
+            cache: sin_tail_cache,
+            ..make_qkv_post(disjoint_query)
+        };
+        assert!(validate_qkv_post_launch(heads, kv_heads, AttentionKind::Swa, record_bytes, &swa_sin_cache_alias).is_err());
+        validate_qkv_post_launch(
+            heads,
+            kv_heads,
+            AttentionKind::Swa,
+            record_bytes,
+            &QkvPostBatch { cos: big_cos, sin: big_sin, ..make_qkv_post(disjoint_query) },
+        )
+        .unwrap();
 
         // 2. AttentionFull: multi-row page_table extent + oversized kv pool alias check.
         let kv_pool = buf(0x400_0000, PAGE_ROWS * 16 * record_bytes);

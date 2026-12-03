@@ -184,6 +184,9 @@ impl Checkpoint {
             let declaration = role(name);
             let (role, supported) = (declaration.name, declaration.supported);
             ensure!(supported, "{name}: role {role} cannot execute block FP8 in family {family}");
+            if self.weight_map.get(name).is_some_and(|shard| self.missing_shards.contains(shard)) {
+                continue;
+            }
             let header = self.header(name).with_context(|| format!("{name}: role {role} in family {family}: selected BF16 header missing"))?;
             ensure!(header.dtype == cuteafd_core::DType::Bf16 && header.shape.len() == 2
                 && declaration.stored_shape([header.shape[0], header.shape[1]]).is_ok(),
@@ -305,7 +308,14 @@ impl Checkpoint {
         }
         let mut classification = Vec::new();
         for (shard, names) in required {
-            let headers = read_safetensors_metadata(&snapshot.join(&shard))?;
+            let path = snapshot.join(&shard);
+            if !path.is_file() {
+                if !checkpoint.missing_shards.contains(&shard) {
+                    checkpoint.missing_shards.push(shard);
+                }
+                continue;
+            }
+            let headers = read_safetensors_metadata(&path)?;
             validate_index_headers(&shard, &names.iter().map(String::as_str).collect(), &headers)?;
             for meta in headers {
                 if names.contains(&meta.name) {
@@ -315,6 +325,8 @@ impl Checkpoint {
                 }
             }
         }
+        checkpoint.missing_shards.sort();
+        checkpoint.missing_shards.dedup();
         checkpoint.tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         classification.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         checkpoint.view.as_mut().unwrap().classification_headers = std::sync::Arc::new(classification);
@@ -396,13 +408,14 @@ impl Checkpoint {
         let mut shard_bytes = 0u64;
         for (shard, names) in shards {
             let path = snapshot.join(shard);
+            let role_needs_shard = names.iter().any(|name| needed(name));
             let tensor = names.first().context("selected shard has no tensor")?;
             let requirement = || format!("role {} needs tensor {tensor} in shard {shard} at snapshot {}",
                 role.unwrap_or("planner"), snapshot.display());
             let metadata = match path.metadata() {
                 Ok(metadata) if metadata.is_file() => metadata,
                 _ => {
-                    ensure!(role.is_none(), "{}: absent or unreadable", requirement());
+                    ensure!(role.is_none() || !role_needs_shard, "{}: absent or unreadable", requirement());
                     missing_shards.push(shard.clone());
                     continue;
                 }
@@ -410,7 +423,7 @@ impl Checkpoint {
             let headers = match read_safetensors_metadata(&path) {
                 Ok(headers) => headers,
                 Err(error) => {
-                    ensure!(role.is_none(), "{}: {error:#}", requirement());
+                    ensure!(role.is_none() || !role_needs_shard, "{}: {error:#}", requirement());
                     missing_shards.push(shard.clone());
                     continue;
                 }

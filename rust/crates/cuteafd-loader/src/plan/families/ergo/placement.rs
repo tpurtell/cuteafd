@@ -418,6 +418,10 @@ pub(super) fn layout(
                 "Ergo coordinator expert workspace: {estimate} B conservative estimate (PROGRAMS.json absent; onboarded plan is qualified pending installed package manifest)"
             ));
         }
+    } else if let Some(reason) = admitted.local.refusal_message() {
+        memory.notes.push(format!(
+            "Ergo coordinator expert package unavailable ({reason}); using all-Spark placement"
+        ));
     }
     let record = opts.ergo_kv.full.record_bytes(cfg.kv_heads, cfg.head_dim);
     let ring_bytes = shared::ring_rows(cfg).unwrap_or(0)
@@ -537,6 +541,36 @@ pub(super) fn layout(
             experts as f64 / GIB as f64
         ));
     }
+    if !opts.inventory && report.fits && report.placement_supported {
+        report.sizing_admitted = true;
+        let serving_recipe_ready = if active_sparks == 0 {
+            true
+        } else {
+            let package = if is_exl3 {
+                super::PACKAGE_EXL3
+            } else {
+                super::PACKAGE_MXFP4
+            };
+            crate::plan::experts::spark_serving_recipe(
+                package,
+                cfg.moe_intermediate,
+                active_sparks,
+            )
+            .is_ok()
+        };
+        let blocker = if active_sparks > 0 && !is_exl3 {
+            "sizing-only layout: Ergo MXFP4 Spark partial-reply execution and exported Spark packages are not yet enabled (not launchable in this build)"
+        } else if !serving_recipe_ready {
+            "sizing-only layout: Ergo EXL3 Spark packages are not yet exported in the build registry and runtime serving is not yet enabled (not launchable in this build)"
+        } else {
+            "sizing-only layout: Ergo serving runtime is not yet enabled (not launchable in this build)"
+        };
+        memory.notes.push(blocker.into());
+        report.hints.push(crate::plan::Hint {
+            what: blocker.into(),
+            how: "Memory-fit placement and KV pool sizing are valid; launching stays disabled until exported packages and serving execution are enabled.".into(),
+        });
+    }
     memory
 }
 
@@ -606,7 +640,9 @@ fn ergo_spark_io(
         return Ok(());
     }
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
-    let rings = crate::plan::layout::spark_ring_geometry(LANES as usize);
+    let (endpoint, spark_rings) = shared::spark_endpoint(cfg, prefill, policy, decode_rows)?;
+    let mut rings = crate::plan::layout::spark_ring_geometry(LANES as usize);
+    rings.max_frame_bytes = spark_rings.max_frame_bytes;
     crate::plan::layout::charge_spark_io(
         device,
         working,
@@ -616,7 +652,6 @@ fn ergo_spark_io(
         rings,
         0,
     )?;
-    let (endpoint, spark_rings) = shared::spark_endpoint(cfg, prefill, policy, decode_rows)?;
     let exact = working.rank_endpoints_io(
         device.index as usize,
         geometry,

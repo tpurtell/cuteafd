@@ -334,6 +334,9 @@ pub struct PlanReport {
     /// Successful native runtime-owner admission, never inferred from inventory layouts.
     #[serde(skip)]
     pub(crate) native_serving_admitted: bool,
+    /// Sizing-only placement succeeded without enabling serving launch.
+    #[serde(skip)]
+    pub(crate) sizing_admitted: bool,
     /// Why the family's runtime refuses this configuration, when it does.
     pub config_error: Option<String>,
     pub spec: Option<ModelSpec>,
@@ -984,6 +987,7 @@ fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut PlanRe
         cache.state_slots = u32::try_from(options.state_slots.unwrap_or(cuteafd_core::concurrency::state_slots(concurrency)))?;
     }
     let prior_admission = std::mem::take(&mut report.native_serving_admitted);
+    let prior_sizing = std::mem::take(&mut report.sizing_admitted);
     match model.placement(input, report, options, requested) {
         Some(Ok(mut memory)) => {
             for device in &mut memory.devices {
@@ -997,6 +1001,7 @@ fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut PlanRe
         },
         Some(Err(error)) => {
             report.native_serving_admitted = prior_admission;
+            report.sizing_admitted = prior_sizing;
             report.refuse_placement(format!("native placement refused: {error:#}"),
                 "Supply the native exports and a shape supported by the family's executor.");
             Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0,
@@ -1004,6 +1009,7 @@ fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut PlanRe
         }
         None => {
             report.native_serving_admitted = prior_admission;
+            report.sizing_admitted = prior_sizing;
             let family = report.family.as_deref().unwrap_or("unknown");
             let drafter = matches!(family, "dflash2" | "dspark");
             let what = if drafter { format!("{family}: a drafter checkpoint has no memory layout of its own") }
@@ -1081,6 +1087,7 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
         numerics_deviations: Vec::new(),
         runtime: None,
         native_serving_admitted: false,
+        sizing_admitted: false,
         config_error: None,
         spec: None,
         cache_requirements: None,
@@ -1542,7 +1549,10 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
     }
     finalize_media_report(&mut report, checkpoint, family, spec)?;
-    if family.runtime() == RuntimeStatus::Planned && !report.native_serving_admitted {
+    if family.runtime() == RuntimeStatus::Planned
+        && !report.native_serving_admitted
+        && !report.sizing_admitted
+    {
         report.fits = false;
         report.placement_supported = false;
         report.hints.push(Hint {

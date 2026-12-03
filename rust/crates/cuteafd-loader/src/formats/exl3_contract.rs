@@ -58,9 +58,24 @@ fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {
 pub(crate) fn check_header_widths(
     quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize,
 ) -> Result<()> {
+    check_header_widths_with_role(quant, derived, backbone_layers, false)
+}
+
+pub(crate) fn check_routed_header_widths(
+    quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize,
+) -> Result<()> {
+    check_header_widths_with_role(quant, derived, backbone_layers, true)
+}
+
+fn check_header_widths_with_role(
+    quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize, routed_only: bool,
+) -> Result<()> {
     for key in ["core_bits", "head_bits", "mtp_bits", "drafter_bits"] {
         let Some(value) = quant.get(key) else { continue };
         let width = bits(key, value, if key == "head_bits" { 16 } else { 8 })?;
+        if routed_only {
+            continue;
+        }
         let mut modules = derived.iter().filter(|(name, _)| match key {
             // ERNIE's model.mtp stages have native routed EXL3 K4 experts
             // alongside separately compacted (K6/K8) dense draft projections.
@@ -102,8 +117,10 @@ pub(crate) fn check_header_widths(
     }
     if let Some(value) = quant.get("lm_head") {
         let declared = value.as_bool().context("EXL3 lm_head must be boolean")?;
-        ensure!(declared == derived.keys().any(|name| head(name)),
-            "EXL3 lm_head={declared} disagrees with the vocabulary headers");
+        if !routed_only {
+            ensure!(declared == derived.keys().any(|name| head(name)),
+                "EXL3 lm_head={declared} disagrees with the vocabulary headers");
+        }
     }
     Ok(())
 }
@@ -203,6 +220,18 @@ pub(crate) fn check_retained_native_tensors(
 pub(crate) fn check_gptqmodel_manifest(
     compact: &Value, manifest: &Value, derived: &Exl3StorageMap, backbone_layers: usize,
 ) -> Result<()> {
+    check_gptqmodel_manifest_with_role(compact, manifest, derived, backbone_layers, false)
+}
+
+pub(crate) fn check_routed_gptqmodel_manifest(
+    compact: &Value, manifest: &Value, derived: &Exl3StorageMap, backbone_layers: usize,
+) -> Result<()> {
+    check_gptqmodel_manifest_with_role(compact, manifest, derived, backbone_layers, true)
+}
+
+fn check_gptqmodel_manifest_with_role(
+    compact: &Value, manifest: &Value, derived: &Exl3StorageMap, backbone_layers: usize, routed_only: bool,
+) -> Result<()> {
     for field in ["quant_method", "method", "format", "checkpoint_format"] {
         ensure!(manifest.get(field).and_then(Value::as_str) == Some("exl3"),
             "EXL3 manifest requires {field}=exl3");
@@ -277,7 +306,7 @@ pub(crate) fn check_gptqmodel_manifest(
     check_native_quantization_config(manifest)?;
     ensure!(compact.get("native_quantization_config") == manifest.get("native_quantization_config"),
         "compact/full EXL3 metadata disagree at native_quantization_config");
-    check_header_widths(manifest, derived, backbone_layers)?;
+    check_header_widths_with_role(manifest, derived, backbone_layers, routed_only)?;
     let compact = compact.as_object().context("missing compact EXL3 config")?;
     ensure!(compact.get("quant_method") == Some(&Value::from("exl3")), "config must declare EXL3 quantization");
     for (key, value) in compact {
