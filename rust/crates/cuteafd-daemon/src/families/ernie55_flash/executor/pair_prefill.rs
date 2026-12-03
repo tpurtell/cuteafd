@@ -57,7 +57,8 @@ impl PairExecutor<'_, '_> {
     ) -> Result<()> {
         self.require_live()?;
         ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE prefill during pending verify");
-        let waves = if self.ranks[0].draft.is_some() { 1 } else { self.ranks[0].ordinary.len() };
+        // The admitted ordinary slots, with or without the drafter: its taps are slot-owned.
+        let waves = self.ranks[0].ordinary.len();
         let mut submission = PrefillSubmission::new(
             placements,
             sources,
@@ -80,9 +81,12 @@ impl PairExecutor<'_, '_> {
             };
             run_prefill_units(&mut hooks, units, waves)?;
         }
+        // The one required completion point of a submission: both rank
+        // streams and every ordered draft commit, before any frontier moves.
         submission.publish(placements, || {
             for rank in &guard.owner.ranks {
                 rank.stream.drain()?;
+                rank.settle_draft()?;
             }
             guard.owner.require_live()
         })?;
@@ -167,7 +171,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         let slot = self.slots.get_mut(unit.slot).context("ERNIE pair prefill slot")?;
         ensure!(slot.is_none(), "ERNIE pair prefill slot in use");
         let input = self.submission.unit_input(unit)?;
-        for rank in &self.pair.ranks { rank.draft_begin(input.tokens.len(), false)?; }
+        for rank in &self.pair.ranks { rank.draft_begin(unit.slot, input.tokens.len(), false)?; }
         self.pair.begin_resident(unit.slot, &input)?;
         *slot = Some(ActiveInput { index: unit.index, input, ended: false });
         Ok(())
@@ -177,7 +181,14 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         let input = active_input(&self.slots, unit)?;
         // SAFETY: prefill_resident retains both ranks and requires initialized
         // cache records. The shared scheduler orders every predecessor.
-        unsafe { self.pair.attention_resident(unit.slot, input, layer) }
+        unsafe {
+            self.pair.attention_resident(unit.slot, input, layer)?;
+            if layer == 40 {
+                // The section still holds this unit's positions on each rank stream.
+                for rank in &self.pair.ranks { rank.tap_positions(unit.slot, 0, input.tokens.len())?; }
+            }
+        }
+        Ok(())
     }
 
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
@@ -186,7 +197,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         unsafe {
             self.pair.ffn_resident(unit.slot, rows, layer)?;
             if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
-                for rank in &self.pair.ranks { rank.tap_draft(layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
+                for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
             }
         }
         Ok(())
@@ -214,8 +225,9 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         ensure!(active.index == unit.index && active.ended, "ERNIE pair prefill commit order");
         // End and Commit can be separated by other units. Retain this slot's
         // residual until its commit, then finish and consume the shared head
-        // before another unit can replace its logits.
-        self.pair.commit_full_draft(&active.input.batch)?;
+        // before another unit can replace its logits. In unit order the draft
+        // rings are queued first on each rank stream; nothing here drains.
+        self.pair.commit_full_draft(unit.slot, &active.input.batch)?;
         let logits = self.pair.finish_resident(unit.slot, &active.input)?;
         (self.consume)(&member_logits(&active.input.heads, logits))?;
         self.submission.complete_unit(unit)?;
