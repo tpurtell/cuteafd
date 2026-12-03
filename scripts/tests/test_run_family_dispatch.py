@@ -8344,7 +8344,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
-    assert "--gateway off" in serve and "--listen 127.0.0.1:8000" in serve
+    assert "--gateway" not in serve and "--listen 127.0.0.1:8000" in serve
     assert "--prefill-rows 128" in serve and "--prefill-waves 1" in serve
     assert f"--rtx {rtx}" in plan and f"--spark-ranks {sparks}" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
@@ -8355,7 +8355,6 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     ("HOST_CACHE_BYTES=auto\n", "graphs and retained host cannot be combined"),
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
-    ("GATEWAY=on\n", "requires GATEWAY=off"),
     ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
     ("CORE_VIEW=original\n", "unmeasured graph mode"),
 ])

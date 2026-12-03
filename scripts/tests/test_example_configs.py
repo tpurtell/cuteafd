@@ -1205,7 +1205,7 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
         "CORE_VIEW": "k8-compact",
         "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
         "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
-        "HOST_CACHE_BYTES": "0", "GATEWAY": "off",
+        "HOST_CACHE_BYTES": "0",
     }
     if sparks == "2":
         for rank in range(2):
