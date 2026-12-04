@@ -136,7 +136,13 @@ pub(super) fn layout(
         }
     };
     let is_exl3 = catalog.exl3().is_some();
-    if effective_ranks > 0 {
+    let native = crate::families::ergo::NativeSparkFormat::from_exl3(is_exl3);
+    if effective_ranks > 0 && !native.supports(effective_ranks)
+        && matches!(onboard, Onboard::Layers(n) if n < routed_layers) {
+        return refused(report, native.refusal(effective_ranks),
+            "Choose a supported native Spark world or an all-local layout.");
+    }
+    if effective_ranks > 0 && native.supports(effective_ranks) {
         let package = if is_exl3 {
             super::PACKAGE_EXL3
         } else {
@@ -151,7 +157,7 @@ pub(super) fn layout(
                 if is_exl3 {
                     "Use an exported Ergo EXL3 Spark world (1, 2, 4, 6, 7, or 8)."
                 } else {
-                    "Use 2..=8 Spark ranks for native MXFP4, or serve EXL3-MC."
+                    "Use native MXFP4 TP4 or TP6, or serve EXL3-MC."
                 },
             );
         }

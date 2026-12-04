@@ -189,6 +189,8 @@ pub(crate) struct StepStorage<'a> {
     stream: *mut c_void,
 }
 impl<'a> StepStorage<'a> {
+    pub(crate) fn layout(&self) -> StepTables { self.layout }
+
     pub(crate) fn allocate(
         device: Device<'a>,
         layout: StepTables,
@@ -322,6 +324,34 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn one_million_context_sixteen_slots_has_exact_decode_metadata_bank() -> Result<()> {
+        use cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS;
+        let slots=16;
+        let context=1<<20;
+        let layout=StepTables::new(2752,MAX_DECODE_ROWS,context,3)?;
+        assert_eq!(layout.stride,16384);
+        let decode=layout.planes(layout.decode_bank());
+        let size=|name|decode.iter().find(|(n,_,_)|*n==name).unwrap().2;
+        assert_eq!(size("page_table"),4<<20);
+        assert_eq!(layout.planes(0).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,64<<10);
+        assert_eq!(size("positions"),MAX_DECODE_ROWS*8);
+        assert_eq!(size("seq_first"),MAX_DECODE_ROWS*4);
+        let pages=(0..layout.stride as u32).collect::<Vec<_>>();
+        let sequences=(0..slots).map(|slot|Sequence{slot,start:context as usize-4,rows:4,pages:&pages}).collect::<Vec<_>>();
+        let meta=Metadata::build(&layout,&sequences,576,slots,layout.stride,context as usize,false)?;
+        assert_eq!(meta.rows(),MAX_DECODE_ROWS);
+        assert_eq!(meta.page_table.len()*4,size("page_table"));
+        assert_eq!(meta.positions.len()*8,size("positions"));
+        assert_eq!(meta.seq_first.len()*4,size("seq_first"));
+        assert!(StepTables::new(2752,MAX_DECODE_ROWS+1,context,3).is_err());
+        // Reduced resolved scheduler capacity reduces every decode plane.
+        let smaller=StepTables::new(2752,32,context,3)?;
+        assert_eq!(smaller.planes(smaller.decode_bank()).iter().find(|(n,_,_)|*n=="page_table").unwrap().2,2<<20);
+        assert!(Metadata::build(&smaller,&sequences,576,slots,layout.stride,context as usize,false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn decode_metadata_has_stable_pitch_and_ring_addresses() -> Result<()> {
         let cfg = cuteafd_loader::families::ergo::ErgoConfig::from_hf(

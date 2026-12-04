@@ -57,6 +57,8 @@ pub(super) fn validate_exports<'a>(
     world: usize,
     capacity: usize,
 ) -> Result<()> {
+    let native = cuteafd_loader::families::ergo::NativeSparkFormat::Mxfp4;
+    ensure!(native.supports(world), "{}", native.refusal(world));
     for width in widths(world)? {
         for prefill in [false, true] {
             Mxfp4Rank::load(

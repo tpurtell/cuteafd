@@ -309,6 +309,8 @@ pub struct ErgoRecipe<'a> {
     pub prefill: PrefillShape,
     pub attention: Vec<LayerMode>,
     pub spark_ranks: usize,
+    /// Attached but unexecutable remote world; permit all-local only.
+    pub unavailable_spark_world: Option<String>,
     pub embedding_homes: Vec<EmbeddingHome>,
     pub partial_reply_policy: ErgoPartialPolicy,
     pub cases: Vec<Case<Vec<Component>>>,
@@ -507,6 +509,12 @@ impl<'a> ProductionInput<'a> {
                 "Ergo runs on one or two RTX with at most eight Spark ranks",
             ));
         }
+        let native = crate::families::ergo::NativeSparkFormat::from_exl3(catalog.exl3().is_some());
+        let unavailable_spark_world = (spark_ranks > 0 && !native.supports(spark_ranks))
+            .then(|| native.refusal(spark_ranks));
+        // No transport or remote weights may be priced for a world with no
+        // executable rank programs. All-local remains a legal candidate.
+        let spark_ranks = if unavailable_spark_world.is_some() { 0 } else { spark_ranks };
         let maximum_pool_tokens = pool.maximum_tokens();
         if slots == 0 || context == 0 || context > cfg.max_position as u64 {
             return Err(invalid(&format!(
@@ -559,7 +567,6 @@ impl<'a> ProductionInput<'a> {
             .map_err(anyhow_refusal)?;
         let global = GlobalLayout::new(cfg, core).map_err(anyhow_refusal)?;
         let maximum_pages = maximum_pool_tokens.div_ceil(PAGE_ROWS);
-        let slots_usize = usize::try_from(slots).map_err(|_| Refusal::Overflow("Ergo slots"))?;
         let unit_rows =
             usize::try_from(prefill.unit_rows).map_err(|_| Refusal::Overflow("Ergo prefill rows"))?;
         let waves =
@@ -578,7 +585,7 @@ impl<'a> ProductionInput<'a> {
         )
         .and_then(|planes| planes.bytes())
         .map_err(anyhow_refusal)? as u64;
-        let step_layout = step_tables(unit_rows, slots_usize, context, waves)
+        let step_layout = step_tables(unit_rows, decode_rows_usize, context, waves)
             .map_err(anyhow_refusal)?;
         let tables = step_layout.bytes() as u64;
         let step_upload_bytes = step_layout.ordered_upload_bytes() as u64;
@@ -1264,6 +1271,7 @@ impl<'a> ProductionInput<'a> {
             },
             attention,
             spark_ranks,
+            unavailable_spark_world,
             embedding_homes,
             partial_reply_policy: partial_policy,
             cases,
@@ -1481,6 +1489,11 @@ impl ErgoRecipe<'_> {
 impl Recipe for ErgoRecipe<'_> {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         let missing_package = self.local.is_unavailable();
+        if let Some(reason) = &self.unavailable_spark_world {
+            if missing_package || matches!(request.onboard, Pin::Exact(n) if n < self.routed_count as u64) {
+                return Err(invalid(reason));
+            }
+        }
         if let Some(reason) = self.local.refusal_message() {
             if self.spark_ranks == 0 {
                 return Err(invalid(&format!(
@@ -1688,6 +1701,11 @@ impl PreparedErgo<'_> {
         let solved = match solve_sampled(request, budgets, &recipe, &pool) {
             Ok(solved) => solved,
             Err(error) => {
+                if let Some(reason) = &recipe.unavailable_spark_world {
+                    if !error.to_string().contains(reason) {
+                        return Err(invalid(&format!("{reason}; all-local fallback refused: {error}")));
+                    }
+                }
                 if let Some(reason) = local.refusal_message() {
                     let detail = error.to_string();
                     if !detail.contains(&reason) {
@@ -1760,7 +1778,7 @@ mod tests {
             device_sampling: true,
         };
         let spark_cap = 115 * GIB;
-        let make_budgets = || {
+        let make_budgets = |ranks: usize| {
             let mut b = (0..2)
                 .map(|gpu| {
                     planned_budget(
@@ -1776,10 +1794,10 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            b.extend((0..4).map(|rank| spark_budget(rank, spark_cap)));
+            b.extend((0..ranks).map(|rank| spark_budget(rank as u8, spark_cap)));
             b
         };
-        let run_case = |unit_rows: u64, onboard: Onboard| {
+        let run_case = |unit_rows: u64, ranks: usize, onboard: Onboard| {
             let prefill = PrefillPlan {
                 unit_rows,
                 waves: 1,
@@ -1800,7 +1818,7 @@ mod tests {
                 core: &core,
                 projections,
                 catalog,
-                budgets: make_budgets(),
+                budgets: make_budgets(ranks),
                 host,
                 prefill,
                 bf16_target_head: serving::BlasHead::Gemm,
@@ -1830,13 +1848,12 @@ mod tests {
                     Some(ResidentWeights(512 * GIB)),
                     SparkReplyFormats::default(),
                 ))
-                .unwrap()
         };
 
         // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
         // and charges zero Spark transport or partial-reply planes (including 4096-row >64 MiB frames).
         for unit_rows in [1024u64, 4096u64] {
-            let local_only = run_case(unit_rows, Onboard::Auto);
+            let local_only = run_case(unit_rows, 4, Onboard::Auto).unwrap();
             assert_eq!(local_only.placement.onboard_layers, 63);
             assert_eq!(local_only.spark.spark_ranks, 0);
             assert!(local_only.spark.spark_layers.is_empty());
@@ -1856,8 +1873,23 @@ mod tests {
             );
         }
 
+        // Unexported attached MXFP4 worlds have no remote case in the
+        // authoritative recipe. Both automatic and pinned all-local remain valid.
+        for ranks in [2,8] {
+            for onboard in [Onboard::Auto, Onboard::Layers(63)] {
+                let local = run_case(1024, ranks, onboard).unwrap();
+                assert_eq!(local.placement.onboard_layers,63);
+                assert_eq!(local.spark.spark_ranks,0);
+                assert!(local.spark_budget.resident.is_empty());
+                assert!(!local.solved.items(Location::PINNED).unwrap().iter()
+                    .any(|item|item.group.starts_with("ergo.spark-link:")));
+            }
+            let refused = run_case(1024, ranks, Onboard::Layers(62)).err().expect("remote suffix must refuse");
+            assert!(refused.to_string().contains(&format!("Ergo Spark TP{ranks} refused")));
+        }
+
         // Contrasting partial Spark placement (12 local, 51 on Sparks) charges transport + partials.
-        let partial = run_case(1024, Onboard::Layers(12));
+        let partial = run_case(1024, 4, Onboard::Layers(12)).unwrap();
         assert_eq!(partial.placement.onboard_layers, 12);
         assert_eq!(partial.spark.spark_ranks, 4);
         assert_eq!(partial.spark.spark_layers.len(), 51);

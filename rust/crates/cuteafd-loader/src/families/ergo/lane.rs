@@ -23,7 +23,7 @@ pub const STEP_PLANES: [&str; 6] = [
 impl StepTables {
     pub fn new(rows: usize, decode_rows: usize, context: u64, waves: usize) -> Result<Self> {
         ensure!(
-            (1..=rows).contains(&decode_rows) && context > 0 && (1..=4).contains(&waves),
+            (1..=rows.min(MAX_DECODE_ROWS)).contains(&decode_rows) && context > 0 && (1..=4).contains(&waves),
             "Ergo step table geometry"
         );
         let stride = usize::try_from(context.div_ceil(super::cache::PAGE_ROWS))?;
@@ -44,17 +44,15 @@ impl StepTables {
     }
 
     pub fn planes(&self, bank: usize) -> Vec<(&'static str, usize, usize)> {
-        let table_rows = if bank == self.decode_bank() {
-            self.decode_rows
-        } else {
-            1
-        };
+        let decode = bank == self.decode_bank();
+        let rows = if decode { self.decode_rows } else { self.rows };
+        let table_rows = if decode { self.decode_rows } else { 1 };
         let extents = [
-            self.rows * 8,
-            self.rows * 8,
-            self.rows * 4,
-            self.rows * 8,
-            self.rows * 8,
+            rows * 8,
+            rows * 8,
+            rows * 4,
+            rows * 8,
+            rows * 8,
             table_rows * self.stride * 4,
         ];
         let mut at = 0;
@@ -91,7 +89,6 @@ impl StepTables {
     }
 }
 
-pub const HEAD_ROWS: usize = 64;
 pub const MAX_DECODE_ROWS: usize = 64;
 
 /// Ergo `D=128` attention kernels (full and SWA) run with zero auxiliary scratch.
