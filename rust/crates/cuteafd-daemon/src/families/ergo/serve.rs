@@ -114,6 +114,8 @@ pub(crate) struct ServeArgs {
     pub token_select: SelectPlacement,
     #[command(flatten)]
     pub api: ApiArgs,
+    #[command(flatten)]
+    pub console: crate::shared::console::ConsoleArgs,
 }
 impl ServeArgs {
     fn devices(&self) -> Vec<i32> {
@@ -544,10 +546,10 @@ fn start(
         .collect::<Result<Vec<_>>>()?;
     super::ready::publish_inputs(
         &args.snapshot,
-        &args.native_lib,
+        library.loaded_path(),
         &args.manifest,
         &inventory,
-        &admitted.placement,
+        &admitted,
         shape,
         active_sparks,
         prefill,
@@ -809,7 +811,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         .await
         .context("Ergo worker exited before readiness")??;
     let limits = args.prefix.reserve.limits(context)?;
-    let hub = crate::shared::console::hub(false, || {
+    let hub = crate::shared::console::hub(args.console.console_text, || {
         super::ready::console_layout(
             model,
             args.snapshot.clone(),
@@ -863,6 +865,9 @@ mod tests {
         assert!(automatic.embed_placement.is_none());
         assert_eq!(automatic.rtx_expert_layers, OnboardSetting::Auto);
         automatic.validate()?;
+        let mut no_text = base.to_vec();
+        no_text.extend(["--console-text", "false"]);
+        assert!(!Cmd::try_parse_from(no_text)?.args.console.console_text);
         let mut with_host = base.to_vec();
         with_host.extend([
             "--embedding-placement",
