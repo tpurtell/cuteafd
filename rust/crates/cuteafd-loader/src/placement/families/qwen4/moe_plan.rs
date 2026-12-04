@@ -462,9 +462,7 @@ impl<'a> QwenMoe<'a> {
                 let life = rank.lifetime();
                 for (label, rows) in s.slots() {
                     let slot_id = rank.slot_id(label);
-                    if rank.remote {
-                        rank.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
-                    }
+                    rank.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
                     match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
                         Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
                         // Output extent is fixed by the ABI even when the compiled scratch is unavailable.

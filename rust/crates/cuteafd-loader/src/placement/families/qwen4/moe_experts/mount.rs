@@ -238,7 +238,8 @@ impl ExpertArena {
         }
     }
 
-    /// Price the BF16 route destination only for an F32-wire worker. The exchange already owns its F32 input.
+    /// Price the BF16 destination of selected weights that arrive as F32: the shared router's
+    /// on an RTX rank, the shared exchange's on a Spark. The producer owns its F32 input.
     pub fn add_wire_route_owner(
         &self,
         contract: &mut Contract,
@@ -247,10 +248,6 @@ impl ExpertArena {
         lifetime: Lifetime,
         activation: Activation,
     ) -> Result<()> {
-        ensure!(
-            matches!(self.location.device, Device::Spark(_)),
-            "wire routes require a Spark rank"
-        );
         add_owner(
             contract,
             format!("{}.{}.wire_routes_bf16", super::PACKAGE, slot),
@@ -464,9 +461,11 @@ mod tests {
         assert_eq!(wire_route_bytes(8192)?, 131_072);
         arena.location = Location::coordinator(1);
         assert!(arena.validate_mount().is_err());
-        assert!(arena
-            .add_wire_route_owner(&mut contract, "slot", 64, Lifetime::TARGET, activation)
-            .is_err());
+        arena.add_wire_route_owner(&mut contract, "slot", 64, Lifetime::TARGET, activation)?;
+        let ComponentKind::Allocation { template, .. } = &contract.components.last().unwrap().kind else {
+            panic!("allocation required")
+        };
+        assert_eq!((template.location, template.bytes), (Location::coordinator(1), 1024));
         Ok(())
     }
 

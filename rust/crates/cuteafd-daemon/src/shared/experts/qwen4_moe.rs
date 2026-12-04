@@ -257,6 +257,20 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         Ok(Self::resident(device, plan, capacity, layers))
     }
 
+    pub(crate) fn device(&self) -> Device<'a> {
+        self.device
+    }
+
+    /// `(world, rank)` of this set's tensor-parallel shard.
+    pub(crate) fn rank(&self) -> (usize, usize) {
+        self.rank
+    }
+
+    /// Strictly increasing absolute layer IDs.
+    pub(crate) fn layers(&self) -> Vec<usize> {
+        self.layers.keys().copied().collect()
+    }
+
     pub(crate) fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         for (layer, weight) in &self.layers {
             match &weight.weights {
@@ -299,61 +313,55 @@ fn check(buffer: CuteafdDeviceBuffer, device: i32, bytes: usize, align: usize) -
 }
 
 impl<'a> ExpertSlot<'a> {
-    pub(crate) fn allocate(
-        device: Device<'a>,
-        plans: &[ExpertArena],
-        offline: &OfflinePrograms,
-        capacity: usize,
-    ) -> Result<Self> {
-        let size = SlotWorkspace::for_arenas(offline, plans, arch(device)?, capacity)?;
-        let map = plans
-            .first()
-            .and_then(|p| p.layers.first())
-            .context("empty expert slot")?
-            .map();
-        let rank = (map.world, map.rank);
-        for plan in plans {
-            plan.validate_mount()?;
-            ensure!(
-                plan.layers.iter().all(|l| (l.map().world, l.map().rank) == rank),
-                "mixed tensor-parallel rank in expert slot"
-            );
-        }
-        let scratch = Allocation::new(
-            device,
-            usize::try_from(size.scratch_bytes)?,
-            Tag::workspace("qwen4moe/slot/scratch"),
-        )?;
-        let output = Allocation::new(
-            device,
-            usize::try_from(size.output_bytes)?,
-            Tag::workspace("qwen4moe/slot/output"),
-        )?;
+    /// One slot for the resident sets a serialized stream alternates between (target and MTP).
+    /// `f32_routes` adds the BF16 destination of selected weights that arrive as F32: the
+    /// shared router's on an RTX rank, the shared exchange's on a Spark.
+    pub(crate) fn allocate(sets: &[&ResidentExperts<'a, '_>], f32_routes: bool) -> Result<Self> {
+        let first = sets.first().context("empty expert slot")?;
+        let (device, capacity, rank) = (first.device, first.capacity, first.rank);
+        ensure!(
+            sets.iter().all(|set| set.device.id == device.id
+                && std::ptr::eq(set.device.library, device.library)
+                && set.capacity == capacity
+                && set.rank == rank),
+            "mixed device, capacity or tensor-parallel rank in expert slot"
+        );
+        let scratch = sets
+            .iter()
+            .flat_map(|set| set.layers.values())
+            .map(|layer| layer.scratch)
+            .max()
+            .context("expert slot has no bound layers")?;
+        let scratch = Allocation::new(device, scratch, Tag::workspace("qwen4moe/slot/scratch"))?;
+        let output = Allocation::new(device, capacity * 2048 * 2, Tag::workspace("qwen4moe/slot/output"))?;
+        let wire_routes = if f32_routes {
+            Some(Allocation::new(
+                device,
+                wire_route_bytes(capacity)?,
+                Tag::workspace("qwen4moe/slot/wire_routes_bf16"),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             device,
             capacity,
             rank,
             scratch,
             output,
-            wire_routes: None,
+            wire_routes,
         })
     }
 
-    /// Called only for the F32 ingress route agreed by the shared Spark exchange.
-    pub(crate) fn allocate_wire(
-        device: Device<'a>,
-        plans: &[ExpertArena],
-        offline: &OfflinePrograms,
-        capacity: usize,
-    ) -> Result<Self> {
-        ensure!(arch(device)? == 121, "wire route slot requires a serving Spark");
-        let mut slot = Self::allocate(device, plans, offline, capacity)?;
-        slot.wire_routes = Some(Allocation::new(
-            device,
-            wire_route_bytes(capacity)?,
-            Tag::workspace("qwen4moe/slot/wire_routes_bf16"),
-        )?);
-        Ok(slot)
+    /// The rank-combined BF16 result plane of the last launch.
+    pub(crate) fn output(&self) -> CuteafdDeviceBuffer {
+        self.output.buffer
+    }
+
+    pub(crate) fn workspace_bytes(&self) -> usize {
+        self.scratch.buffer.bytes
+            + self.output.buffer.bytes
+            + self.wire_routes.as_ref().map_or(0, |routes| routes.buffer.bytes)
     }
 
     pub(crate) fn inventory(&self, inventory: &mut Inventory<'_>, slot: &str) -> Result<()> {
@@ -479,30 +487,52 @@ impl<'a> ExpertSlot<'a> {
             "wire selected different expert geometry"
         );
         let rows = request.rows() as usize;
+        ensure!(
+            request.hidden().len() == rows * 2048 * 2,
+            "wire hidden geometry differs from H2048"
+        );
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            self.launch_f32_routes(
+                resident,
+                request.layer() as usize,
+                rows,
+                x_bf16,
+                ids_i32,
+                wire_weights_f32,
+                stream,
+            )
+        }
+    }
+
+    /// Launch rows whose selected weights are F32. They narrow to the checkpoint's BF16
+    /// selected weights on the same stream, into the slot's route destination.
+    ///
+    /// # Safety
+    /// All buffers respect launch's lifetime and aliasing requirements, and the F32 routes
+    /// are disjoint from the slot. The slot owns the BF16 routes until its last execution
+    /// completes.
+    pub(crate) unsafe fn launch_f32_routes(
+        &mut self,
+        resident: &ResidentExperts<'a, '_>,
+        layer: usize,
+        rows: usize,
+        x_bf16: CuteafdDeviceBuffer,
+        ids_i32: CuteafdDeviceBuffer,
+        weights_f32: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<CuteafdDeviceBuffer> {
         let inputs = RoutedRows {
             x_bf16,
             ids_i32,
             weights_bf16: self
                 .wire_routes
                 .as_ref()
-                .context("F32 wire routes require a wire slot")?
+                .context("F32 routes require a slot with a BF16 route destination")?
                 .buffer,
         };
-        ensure!(
-            request.hidden().len() == rows * 2048 * 2,
-            "wire hidden geometry differs from H2048"
-        );
         // SAFETY: enqueue validates every view before narrowing routes and launching on this stream.
-        unsafe {
-            self.enqueue(
-                resident,
-                request.layer() as usize,
-                rows,
-                &inputs,
-                Some(wire_weights_f32),
-                stream,
-            )
-        }
+        unsafe { self.enqueue(resident, layer, rows, &inputs, Some(weights_f32), stream) }
     }
 }
 
