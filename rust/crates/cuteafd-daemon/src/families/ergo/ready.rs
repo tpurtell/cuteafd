@@ -168,45 +168,6 @@ pub(crate) fn selector_ready(
     Ok(())
 }
 
-/// A real post-load CUDA sample bounds actual occupied bytes against the same
-/// sampled-baseline allocating fit. The allocation ledger also retains every
-/// named owner (the common Ready/First report emits complete provenance).
-/// Not a GPU numerical or latency qualification.
-pub(crate) fn check_usage(
-    library: &cuteafd_ffi::NativeLibrary,
-    physical: &[i32],
-    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
-) -> Result<()> {
-    use crate::shared::inventory::InventoryPhase;
-    use cuteafd_ffi::memory_ledger::{self, Space};
-    use cuteafd_loader::placement::planner::{Phase, reconcile_usage};
-    let measured =
-        RuntimeInventory::measure(library, physical, InventoryPhase::PostLoad, |_| Ok(()))?;
-    let ledger = memory_ledger::snapshot();
-    for (rank, gpu) in measured.gpus.iter().enumerate() {
-        let observed = gpu
-            .total_bytes
-            .checked_sub(gpu.free_bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid Ergo Ready physical sample"))?;
-        reconcile_usage(plan, &format!("rtx{rank}"), Phase::Ready, observed)?;
-        let charge = plan
-            .phases
-            .iter()
-            .find(|p| p.budget == format!("rtx{rank}") && p.phase == Phase::Ready)
-            .ok_or_else(|| anyhow::anyhow!("Ergo allocating Ready phase missing"))?;
-        tracing::info!(
-            rank,
-            device = gpu.device,
-            observed,
-            owned = charge.owned,
-            opaque = charge.opaque,
-            tracked = ledger.total(Space::Device, gpu.device),
-            "Ergo measured Ready usage bounded by allocating fit"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
