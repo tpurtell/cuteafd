@@ -1497,15 +1497,16 @@ impl Opened {
                 let slot_bound = |slot: &str| -> Result<u64> {
                     let prefix = format!("qwen4moe.rtx0.{slot}.");
                     let mut bytes = 0u64;
-                    let mut count = 0;
-                    for allocation in &known.facts.allocations {
-                        if allocation.location == Location::coordinator(0)
-                            && allocation.view.is_none() && allocation.id.starts_with(&prefix) {
-                            bytes = bytes.checked_add(allocation.bytes).context("workspace diagnostic budget overflow")?;
-                            count += 1;
-                        }
+                    for name in ["record-page-map", "pool-page-map", "program-scratch", "index-topk-scratch",
+                        "router-topk-and-sampler", "activation-and-auxiliary-planes"] {
+                        let id = format!("{prefix}{name}");
+                        let mut matching = known.facts.allocations.iter().filter(|a| a.id == id
+                            && a.location == Location::coordinator(0) && a.view.is_none()
+                            && a.category == cuteafd_core::memory_layout::Category::Workspace);
+                        let allocation = matching.next().with_context(|| format!("missing diagnostic owner {id}"))?;
+                        ensure!(matching.next().is_none() && allocation.bytes > 0, "invalid diagnostic owner {id}");
+                        bytes = bytes.checked_add(allocation.bytes).context("workspace diagnostic budget overflow")?;
                     }
-                    ensure!(count == 6 && bytes > 0, "incomplete diagnostic workspace owner budget: {slot}");
                     Ok(bytes)
                 };
                 engine::probe_local_moe_workspaces(devices[0], &programs[0], model.geometry(),

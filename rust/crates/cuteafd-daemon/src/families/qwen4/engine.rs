@@ -999,7 +999,10 @@ pub(super) fn probe_local_moe_workspaces<'a>(
             "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,
             "before": before, "prefill_retained": prefill_sample,
             "prefill_planes": prefill_planes, "both_retained": both_sample,
-            "decode_planes": decode_planes, "after": after, "tracked_ledger": ledger,
+            "decode_planes": decode_planes,
+            "planned_device_bounds": {"prefill": bounds.prefill_device, "decode": bounds.decode_device},
+            "raw_free_restored": before["raw_free_bytes"] == after["raw_free_bytes"],
+            "after": after, "tracked_ledger": ledger,
             "physical_transient_peak_bytes": null,
             "owners_qualified": false,
         }))

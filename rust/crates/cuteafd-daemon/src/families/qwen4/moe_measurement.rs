@@ -173,6 +173,7 @@ pub(super) fn workspace_history(
         "space": space.label(), "device": device, "tracked_total_peak_bytes": n,
         "prefill_retained_bytes": at_prefill.get(&(space, device)).copied().unwrap_or(0),
         "both_retained_bytes": at_both.get(&(space, device)).copied().unwrap_or(0),
+        "tracked_peak_above_both_retained_bytes": n.saturating_sub(at_both.get(&(space, device)).copied().unwrap_or(0)),
     })).collect();
     Ok(serde_json::json!({
         "tracked_cleanup_verified": true, "prefill_device_bytes": prefill_device,
@@ -194,6 +195,7 @@ pub(super) fn write_preweight_observation(
     core: &CorePrograms,
     workspace_probe: Option<impl FnOnce() -> Result<serde_json::Value>>,
 ) -> Result<()> {
+    ensure!(!path.exists(), "observation output already exists: {}", path.display());
     let provenance = actual_provenance(devices, snapshot, view)?;
     let workspace_observation = workspace_probe.map(|probe| probe()).transpose()?;
     let mut raw = Vec::new();
@@ -243,4 +245,46 @@ pub(super) fn write_preweight_observation(
     file.sync_all()?;
     tracing::info!(path = %path.display(), "Qwen4 MoE partial pre-weight observation written; not a qualified owner witness");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_ffi::memory_ledger::{AllocationEvent as Event, AllocationHistory, AllocationRecord, Key, Space, Tag};
+
+    // Pure CPU lifetimes, not a physical measurement or a receipt fixture.
+    // This exercises the same replay's exact retention and cleanup boundaries.
+    #[test]
+    fn qwen4_workspace_history_reconciles_slots_and_rejects_unobserved_release() -> Result<()> {
+        let owner = "qwen4/moe-workspace-observation";
+        let record = |address: usize, words: usize| AllocationRecord {
+            address,
+            key: Key { space: Space::Device, device: 0, tag: Tag::workspace("qwen4/step-workspace"),
+                scope: "workspace", owner: Some(owner), tensor: None, format: None },
+            bytes: words * size_of::<u64>(), endpoint: None,
+        };
+        let prefill = record(1, 2);
+        let decode = record(2, 4);
+        let temporary = record(3, 5);
+        let events = vec![Event::Allocated(prefill), Event::Allocated(decode), Event::Allocated(temporary),
+            Event::Freed(temporary), Event::Freed(decode), Event::Freed(prefill)];
+        let history = |events| AllocationHistory {
+            initial: Vec::new(), events, final_allocations: Vec::new(),
+        };
+        let replay = |events| workspace_history(history(events), (1, &[prefill]), (4, &[prefill, decode]),
+            0, prefill.bytes as u64, decode.bytes as u64);
+        let valid = replay(events.clone())?;
+        assert_eq!(valid["tracked_cleanup_verified"], true);
+        let peak = &valid["pool_peaks"][0];
+        assert_eq!(peak["tracked_total_peak_bytes"], prefill.bytes + decode.bytes + temporary.bytes);
+        assert_eq!(peak["tracked_peak_above_both_retained_bytes"], temporary.bytes);
+        let mut missing_release = events.clone();
+        missing_release[3] = Event::UnobservedRelease(temporary);
+        assert!(replay(missing_release).is_err());
+        assert!(workspace_history(history(events.clone()), (1, &[prefill]), (4, &[prefill]),
+            0, prefill.bytes as u64, decode.bytes as u64).is_err());
+        assert!(workspace_history(history(events), (1, &[prefill]), (4, &[prefill, decode]),
+            0, prefill.bytes as u64, 0).is_err());
+        Ok(())
+    }
 }
