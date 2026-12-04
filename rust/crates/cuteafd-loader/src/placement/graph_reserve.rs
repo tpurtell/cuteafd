@@ -60,13 +60,13 @@ pub fn v41_current(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decod
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphFamily {
     Muse, Kimi, Mimo, Qwen35, Step5, V4, V41, MiniMax, Glm5, Ml4, GlmFlash, Qwen4, Hy4Flash, Hy4,
-    Inkling2, Inkling2Mini, Ernie55Flash,
+    Inkling2, Inkling2Mini, Ernie55Flash, Ergo,
 }
 
 impl GraphFamily {
-    pub const ALL: [Self; 17] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
+    pub const ALL: [Self; 18] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
         Self::V41, Self::MiniMax, Self::Glm5, Self::Ml4, Self::GlmFlash, Self::Qwen4, Self::Hy4Flash, Self::Hy4,
-        Self::Inkling2, Self::Inkling2Mini, Self::Ernie55Flash];
+        Self::Inkling2, Self::Inkling2Mini, Self::Ernie55Flash, Self::Ergo];
 }
 
 const MIB: u64 = 1 << 20;
@@ -99,6 +99,8 @@ const MIB: u64 = 1 << 20;
 /// - ERNIE 5.5 Flash: exact K8/FP8/bundled dSpark census (1x+2 Sparks and
 ///   2x+0 Sparks); unmeasured checkpoints, KV formats, or options fall back to
 ///   this envelope.
+/// - Ergo: provisional pre-census planning envelope (`ergo_graphs`), until GPU
+///   `W1` trace measurements establish a hardware census.
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -132,6 +134,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),
     (GraphFamily::Ernie55Flash, 1, &[188 * MIB]),
     (GraphFamily::Ernie55Flash, 2, &[282 * MIB, 280 * MIB]),
+    (GraphFamily::Ergo, 1, &crate::serving_capacity::ergo_graphs::PROVISIONAL_1X),
+    (GraphFamily::Ergo, 2, &crate::serving_capacity::ergo_graphs::PROVISIONAL_2X),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

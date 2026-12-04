@@ -3,7 +3,7 @@
 //! Models both native MXFP4 (`Amazon-FMR/Ergo`) and EXL3-K4-MC (`original`,
 //! `k8-compact`, `k6-compact`, `fp8-compact`) via one shared recipe.
 use super::{
-    combine_tables_bytes, executor, ring_rows, rope_tables,
+    combine_tables_bytes, executor, local_partial_bytes, ring_rows, rope_tables,
     spark_endpoint, spark_reserve_bytes_for_rows, step_tables, tp2_exchange_bytes,
     tp2_partial_bytes, LocalPackage, ERGO, LANES, PAGE_ROWS,
 };
@@ -150,7 +150,7 @@ pub const HOST_RUNTIME: crate::placement::inventory::MemoryFigure =
         attribution: crate::placement::inventory::FigureAttribution::Estimated {
             derivation: "1.5 GiB ordinary coordinator RSS budget before runtime measurement",
         },
-        evidence: "Muse-templated coordinator ordinary RSS bound prior to Ergo runtime probe",
+        evidence: "Estimated coordinator ordinary RSS bound prior to Ergo runtime probe",
         producing_commit: "unmeasured",
         identity: crate::placement::inventory::FigureIdentity {
             declared_graphs: "Ergo serving",
@@ -917,7 +917,7 @@ impl<'a> ProductionInput<'a> {
             components.extend(buffer(
                 "ergo.head_workspace".into(),
                 Location::coordinator(head_gpu),
-                crate::serving_capacity::GLMF_HEAD_WORKSPACE,
+                cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
                 Lifetime::RESIDENT,
                 Category::Workspace,
                 "Ergo native target head workspace",
@@ -993,8 +993,11 @@ impl<'a> ProductionInput<'a> {
 
         // Spark inventory + coordinator expert arena cases per onboard count `0..=routed_count`.
         let is_exl3 = catalog.exl3().is_some();
-        let tp2_partial = tp2_partial_bytes(cfg, unit_rows) as u64;
-        let partial_base = if pair { [tp2_partial; 2] } else { [tp2_partial / 2, 0] };
+        let partial_base = if pair {
+            [tp2_partial_bytes(cfg, unit_rows) as u64; 2]
+        } else {
+            [local_partial_bytes(cfg, unit_rows) as u64, 0]
+        };
         let workspace_base = if pair {
             [local.workspace(); 2]
         } else {
@@ -1107,7 +1110,7 @@ impl<'a> ProductionInput<'a> {
                         assumed: decode_graphs && graph.base_source != "user override",
                         source: crate::placement::graph_reserve::source(&format!(
                             "ergo.graphs.{gpu}{}",if decode_graphs && graph.base_source!="user override" {
-                                " (unmeasured planning envelope)"}else{""}
+                                " (provisional planning envelope)"}else{""}
                         )),
                     }),
                 });
@@ -1119,8 +1122,18 @@ impl<'a> ProductionInput<'a> {
                 let workspace_bytes = if count == 0 { 0 } else { workspace_base[gpu] };
                 let partial = if count == 0 { 0 } else {
                     partial_base[gpu] + if pair {
-                        let base=crate::serving_capacity::PeerStorageLayout::new(4,unit_rows*cfg.hidden*4,crate::serving_capacity::peer_wait_diagnostics()).map_err(anyhow_refusal)?;
-                        let full=crate::serving_capacity::PeerStorageLayout::new(5,unit_rows*cfg.hidden*cfg.topk*2,crate::serving_capacity::peer_wait_diagnostics()).map_err(anyhow_refusal)?;
+                        let base = crate::serving_capacity::PeerStorageLayout::new(
+                            6,
+                            unit_rows * cfg.hidden * 4,
+                            crate::serving_capacity::peer_wait_diagnostics(),
+                        )
+                        .map_err(anyhow_refusal)?;
+                        let full = crate::serving_capacity::PeerStorageLayout::new(
+                            10,
+                            unit_rows * cfg.hidden * cfg.topk * 2,
+                            crate::serving_capacity::peer_wait_diagnostics(),
+                        )
+                        .map_err(anyhow_refusal)?;
                         (full.control_bytes + full.progress_bytes - base.control_bytes - base.progress_bytes) as u64
                     } else {0}
                 };
