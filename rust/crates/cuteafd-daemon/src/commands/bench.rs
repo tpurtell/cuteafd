@@ -210,7 +210,7 @@ fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::place
 /// Serve commands and their family ids.
 fn family_of(command: &str) -> Option<&'static str> {
     // Internal HTTP qualification, not generic family dispatch.
-    if command == "lfm3-serve" { return Some("lfm3"); }
+    if matches!(command, "serve-lfm3" | "lfm3-serve") { return Some("lfm3"); }
     if command == "serve-ernie55f" { return Some("ernie55_flash"); }
     crate::commands::family::FAMILIES.iter().find(|(_, serve, _)| *serve == command).map(|(id, _, _)| *id)
 }
@@ -449,15 +449,17 @@ mod tests {
 
     #[test]
     fn lfm3_private_bench_captures_snapshot_and_native_cache_formats() {
-        for split in [false, true] {
-            let mut argv = vec!["cuteafd", "lfm3-serve", "--snapshot", "/private/target",
-                "--gqa-kv-cache", "i8:i4", "--swa-kv-cache", "i8"];
-            if split { argv.extend(["--split-device", "1"]); }
-            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
-            let context = serve_context(&matches, None).unwrap().unwrap();
-            assert_eq!(context.snapshot.as_deref(), Some(std::path::Path::new("/private/target")));
-            for (name, value) in [("gqa-kv-cache", "i8:i4"), ("swa-kv-cache", "i8"), ("attention-placement", "heads")] {
-                assert!(context.settings.iter().any(|s| s.name == name && s.value.as_deref() == Some(value)), "{name}");
+        for cmd in ["serve-lfm3", "lfm3-serve"] {
+            for split in [false, true] {
+                let mut argv = vec!["cuteafd", cmd, "--snapshot", "/private/target",
+                    "--gqa-kv-cache", "i8:i4", "--swa-kv-cache", "i8"];
+                if split { argv.extend(["--split-device", "1"]); }
+                let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+                let context = serve_context(&matches, None).unwrap().unwrap();
+                assert_eq!(context.snapshot.as_deref(), Some(std::path::Path::new("/private/target")));
+                for (name, value) in [("gqa-kv-cache", "i8:i4"), ("swa-kv-cache", "i8"), ("attention-placement", "heads")] {
+                    assert!(context.settings.iter().any(|s| s.name == name && s.value.as_deref() == Some(value)), "{name}");
+                }
             }
         }
         assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "lfm3"));

@@ -11,6 +11,7 @@ pub struct Placement<'a> {
 }
 
 pub struct Tables {
+    pub decode: bool,
     pub positions: Vec<i64>,
     pub full_slots: Vec<i64>,
     pub ring_slots: Vec<i64>,
@@ -23,6 +24,39 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// Slice a contiguous unit window from ungraphed multi-unit prefill tables.
+    pub fn slice(&self, rows: Range<usize>) -> Result<Self> {
+        ensure!(
+            !self.decode
+                && rows.start < rows.end
+                && rows.end <= self.positions.len(),
+            "invalid LFM3 prefill table slice"
+        );
+        let start_i32 = i32::try_from(rows.start)?;
+        let start_i64 = i64::try_from(rows.start)?;
+        let pages = if self.table_stride == 0 {
+            self.pages.clone()
+        } else {
+            self.pages[rows.start * self.table_stride..rows.end * self.table_stride].to_vec()
+        };
+        Ok(Self {
+            decode: false,
+            positions: self.positions[rows.clone()].to_vec(),
+            full_slots: self.full_slots[rows.clone()].to_vec(),
+            ring_slots: self.ring_slots[rows.clone()].to_vec(),
+            state_slots: self.state_slots[rows.clone()].to_vec(),
+            first: self.first[rows.clone()]
+                .iter()
+                .map(|&f| (f - start_i32).max(0))
+                .collect(),
+            step_slots: self.step_slots[rows.clone()]
+                .iter()
+                .map(|&s| if s >= 0 { (s - start_i64).max(0) } else { -1 })
+                .collect(),
+            pages,
+            table_stride: self.table_stride,
+        })
+    }
     /// Stable short-context graph strides. Broadcast singleton tables retain stride zero.
     pub fn decode_stride(&mut self, pool_pages: usize, context: usize) -> Result<()> {
         if self.table_stride == 0 {
@@ -65,6 +99,7 @@ impl Tables {
         );
         bounds(padded_rows)?;
         let mut tables = Self {
+            decode: false,
             positions: vec![-1; padded_rows],
             full_slots: vec![-1; padded_rows],
             ring_slots: vec![-1; padded_rows],
@@ -255,6 +290,52 @@ mod tests {
             }
         }
         assert_eq!(reassembled, [1, 1, 1, 2, 2, 32, 32, 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn slicing_prefill_tables_reanchors_unit_offsets_for_broadcast_and_packed_tables() -> Result<()> {
+        let unit = |sequence, rows, tokens| UnitSegment {
+            sequence,
+            rows,
+            tokens,
+            prompt_end: false,
+            snapshot: false,
+            head: false,
+        };
+        let ring = cuteafd_core::prefix::swa_ring(256, 64, 64).unwrap();
+        let pages = [10, 11, 12];
+        let single = Tables::new(&[unit(0, 0..6, 0..6)], 6, 1024, ring, 16, 2, |_| {
+            Ok(Placement { slot: 1, pages: &pages })
+        })?;
+        let part = single.slice(4..6)?;
+        assert_eq!(part.positions, [4, 5]);
+        assert_eq!(part.first, [0, 0]);
+        assert_eq!(part.step_slots, [0, 1]);
+        assert_eq!(part.table_stride, 0);
+        assert_eq!(part.pages, single.pages);
+
+        let packed = Tables::new(
+            &[unit(0, 0..3, 0..3), unit(1, 3..5, 63..65)],
+            6,
+            1024,
+            ring,
+            16,
+            2,
+            |id| {
+                Ok(Placement {
+                    slot: id,
+                    pages: &pages,
+                })
+            },
+        )?;
+        let tail = packed.slice(3..6)?;
+        assert_eq!(tail.positions, [63, 64, -1]);
+        assert_eq!(tail.first, [0, 0, 2]);
+        assert_eq!(tail.step_slots, [0, 1, -1]);
+        assert_eq!(tail.table_stride, 2);
+        assert_eq!(tail.pages.len(), 6);
+        assert!(packed.slice(3..3).is_err());
         Ok(())
     }
 }

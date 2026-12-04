@@ -33,6 +33,7 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
     /// The one tag every view of this arena carries.
     pub fn tag(&self) -> Tag { self.tag.tag() }
     pub fn layout(&self) -> &cuteafd_loader::serving_capacity::WeightArenaLayout { &self.layout }
+    pub fn allocation(&self) -> &Allocation<'a> { &self.allocation }
     pub fn view(&self, name: &str, bytes: usize) -> Result<Allocation<'a>> {
         let view = self.layout.view(name).with_context(|| format!("{} lacks weight {name}", self.layout.id()))?;
         ensure!(view.bytes() == bytes, "{name}: weight view differs from admitted extent");

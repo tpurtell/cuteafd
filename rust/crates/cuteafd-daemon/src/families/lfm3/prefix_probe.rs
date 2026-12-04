@@ -14,15 +14,27 @@ use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use sha2::{Digest, Sha256};
 
 pub(super) fn append(engine: &Engine<'_>, p: &mut Placement, tokens: &[u32]) -> Result<()> {
-    append_with_cycle(engine, p, tokens, None)
+    append_with_decode(engine, p, tokens, false)
 }
 
-fn append_with_cycle(
+fn append_with_decode(
     engine: &Engine<'_>,
     p: &mut Placement,
     tokens: &[u32],
-    cycle: Option<Cycle>,
+    decode: bool,
 ) -> Result<()> {
+    let (unit, tables, end) = build_unit(engine, p, tokens, decode)?;
+    engine.forward_mode(&tables, tokens, std::slice::from_ref(&unit), None)?;
+    p.len = end;
+    Ok(())
+}
+
+fn build_unit(
+    engine: &Engine<'_>,
+    p: &Placement,
+    tokens: &[u32],
+    decode: bool,
+) -> Result<(UnitSegment, Tables, usize)> {
     let r = &engine.ranks[0];
     let end = p.len + tokens.len();
     let unit = UnitSegment {
@@ -33,7 +45,7 @@ fn append_with_cycle(
         snapshot: false,
         head: false,
     };
-    let tables = Tables::new(
+    let mut tables = Tables::new(
         std::slice::from_ref(&unit),
         tokens.len(),
         r.work.context,
@@ -47,9 +59,11 @@ fn append_with_cycle(
             })
         },
     )?;
-    engine.forward_mode(&tables, tokens, std::slice::from_ref(&unit), cycle)?;
-    p.len = end;
-    Ok(())
+    tables.decode = decode;
+    if decode {
+        tables.decode_stride(r.cache.layout.pages, r.work.context)?;
+    }
+    Ok((unit, tables, end))
 }
 fn bytes(engine: &Engine<'_>, rank: usize, buf: Buffer) -> Result<Vec<u8>> {
     let stream = &engine.ranks[rank].stream;
@@ -141,25 +155,43 @@ pub(super) fn check(
         );
     }
     for input in continuation.chunks(step) {
-        append(engine, &mut source, input)?;
+        append_with_decode(engine, &mut source, input, check_graphs)?;
         let mut direct = Vec::with_capacity(input.len());
         for i in 0..input.len() {
             direct.push(bytes(engine, 0, engine.head(i..i + 1, input.len())?)?);
         }
-        append_with_cycle(
-            engine,
-            &mut restored,
-            input,
-            check_graphs.then_some(Cycle::Decode),
-        )?;
-        for (i, expected) in direct.iter().enumerate() {
-            let resumed = bytes(engine, 0, engine.head(i..i + 1, input.len())?)?;
+        if check_graphs {
+            let (unit, tables, end) = build_unit(engine, &restored, input, true)?;
+            let logits = engine.verify_and_head(
+                &tables,
+                input,
+                std::slice::from_ref(&unit),
+                0..input.len(),
+                input.len(),
+                Some(Cycle::Decode),
+                "decode",
+                1,
+                input.len(),
+            )?;
+            restored.len = end;
+            let resumed = bytes(engine, 0, logits)?;
             ensure!(
-                &resumed == expected,
+                resumed == direct[0],
                 "LFM3 prefix continuation differs at predictor {}",
-                source.len - input.len() + i
+                source.len - input.len()
             );
-            digest.update(expected);
+            digest.update(&direct[0]);
+        } else {
+            append(engine, &mut restored, input)?;
+            for (i, expected) in direct.iter().enumerate() {
+                let resumed = bytes(engine, 0, engine.head(i..i + 1, input.len())?)?;
+                ensure!(
+                    &resumed == expected,
+                    "LFM3 prefix continuation differs at predictor {}",
+                    source.len - input.len() + i
+                );
+                digest.update(expected);
+            }
         }
     }
     let mut graph_counts = Vec::new();

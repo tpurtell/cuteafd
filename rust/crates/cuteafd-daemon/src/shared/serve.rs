@@ -51,6 +51,7 @@ mod readiness_tests {
             include_str!("../families/qwen4/serve.rs"), include_str!("../families/step5/serve.rs"),
             include_str!("../families/hy4_flash/serve.rs"),
             include_str!("../families/hy4/serve.rs"),
+            include_str!("../families/lfm3/serve.rs"),
             include_str!("../families/deepseek_v41/v41_native_serve.rs"),
             include_str!("../families/deepseek_v41/v41_vision_encoder.rs"),
         ] { assert!(source.contains("shared::serve::forward_initialization(")); }

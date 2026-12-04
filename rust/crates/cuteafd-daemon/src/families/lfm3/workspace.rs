@@ -1,7 +1,7 @@
 //! One admitted row workspace per lane. Conv and GQA reuse a projection plane.
 use super::batch::Tables;
 use crate::shared::{
-    memory::{device::Stream, weight_arena::DeviceArena},
+    memory::{device::Stream, receipts::Inventory, weight_arena::DeviceArena},
     prefix::view,
 };
 use anyhow::{ensure, Context, Result};
@@ -45,6 +45,11 @@ pub struct Workspace<'a> {
 }
 
 impl<'a> Workspace<'a> {
+    pub fn inventory(&self, inv: &mut Inventory<'_>, rank: usize) -> Result<()> {
+        self._arena
+            .allocation()
+            .inventory(inv, &format!("lfm3.r{rank}.workspace"))
+    }
     pub fn new(
         stream: &Stream<'a>,
         lane: usize,

@@ -3,6 +3,7 @@ use crate::shared::{
     experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step},
     memory::{
         device::{Allocation, Device, Stream},
+        receipts::Inventory,
         weight_arena::DeviceWeightArena,
     },
 };
@@ -156,6 +157,40 @@ pub struct Target<'a> {
     pub embed: Allocation<'a>,
     pub final_norm: Allocation<'a>,
     pub blocks: Vec<Block<'a>>,
+}
+
+impl<'a> Target<'a> {
+    pub fn inventory(&self, inv: &mut Inventory<'_>, rank: usize) -> Result<()> {
+        self.embed.inventory(inv, &format!("r{rank}.embed"))?;
+        self.final_norm.inventory(inv, &format!("r{rank}.final_norm"))?;
+        for (layer, block) in self.blocks.iter().enumerate() {
+            let prefix = format!("r{rank}.l{layer}");
+            match &block.operator {
+                Operator::Conv { projection, taps, output } => {
+                    projection.inventory(inv, &format!("{prefix}.conv.in_proj"))?;
+                    taps.inventory(inv, &format!("{prefix}.conv.conv"))?;
+                    output.inventory(inv, &format!("{prefix}.conv.out_proj"))?;
+                }
+                Operator::Gqa { q, k, v, q_norm, k_norm, gate, output, .. } => {
+                    q.inventory(inv, &format!("{prefix}.attn.q_proj"))?;
+                    k.inventory(inv, &format!("{prefix}.attn.k_proj"))?;
+                    v.inventory(inv, &format!("{prefix}.attn.v_proj"))?;
+                    q_norm.inventory(inv, &format!("{prefix}.attn.q_norm"))?;
+                    k_norm.inventory(inv, &format!("{prefix}.attn.k_norm"))?;
+                    gate.inventory(inv, &format!("{prefix}.attn.gate_proj"))?;
+                    output.inventory(inv, &format!("{prefix}.attn.o_proj"))?;
+                }
+            }
+            block.pre.inventory(inv, &format!("{prefix}.pre"))?;
+            block.post.inventory(inv, &format!("{prefix}.post"))?;
+            block.ffn_pre.inventory(inv, &format!("{prefix}.ffn_pre"))?;
+            block.ffn_post.inventory(inv, &format!("{prefix}.ffn_post"))?;
+            for (slot, alloc) in block.ffn.iter().enumerate() {
+                alloc.inventory(inv, &format!("{prefix}.ffn.{slot}"))?;
+            }
+        }
+        Ok(())
+    }
 }
 impl<'a> Weights<'a> {
     /// The resolved views retain their shared device backing independently.

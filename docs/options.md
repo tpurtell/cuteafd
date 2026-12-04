@@ -10,17 +10,19 @@ overrides that default; `--scope` selects families or cards for development buil
 while publication requires `all` and complete image inventories.
 
 The private LFM3 RTX development build uses `CUTEAFD_WIP_LFM3_AOT=ON` (default off).
-Its `lfm3-serve` command listens on `127.0.0.1:8000` by default and accepts a
-local `--snapshot`, `--device`, and optional `--split-device`. Full attention uses
+Its `serve-lfm3` (`lfm3-serve`) command listens on `0.0.0.0:8000` by default and accepts a
+local `--snapshot`, `--device`, optional `--split-device`, `--attention-placement auto|heads`,
+`--prefill-rows`, `--prefill-waves` (`1`), `--decode-rows`, `--decode-graphs` (default `true`),
+and `--model-id` (defaults to the snapshot's HF config identity). Full attention uses
 `--gqa-kv-cache bf16|fp8|i8|i8:i4|i4` and the 256-token window independently uses
 `--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. The offline planner uses the
 corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
 `lfm3-golden --prefix-check-at N` compares retained state and continuation logits
 on a supplied vendor token window. Add `--check-decode-graphs` to compare
-eager and graph-replayed decode on those IDs. This requires an explicit
-`CUTEAFD_GPU_GRAPH_RESERVE` on each selected rank. Use `--ffn-control DIR` with the matching vendor window to
+eager and graph-replayed decode on those IDs (`CUTEAFD_GPU_GRAPH_RESERVE` overrides the
+default bootstrap working-set reserve). Use `--ffn-control DIR` with the matching vendor window to
 compare the first native W4A4 FFN's packed and single-row outputs bitwise and
-measure its difference from the checkpoint producer's CPU ModelOpt control. RTX qualification is tracked under #199.
+measure its difference from the checkpoint producer's CPU ModelOpt control.
 
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they

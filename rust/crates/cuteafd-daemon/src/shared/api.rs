@@ -363,6 +363,9 @@ mod tests {
         let qwen = Arc::new(chat::qwen4::QwenEncoding::new(template, chat::qwen4::QwenTokenIds {
             eos: vec![1], think_close: 2, tool_call: [3, 4], turn_markers: vec![],
         }).unwrap());
+        let lfm3 = Arc::new(chat::lfm3::Lfm3Encoding::new(template, chat::lfm3::Lfm3TokenIds {
+            eos: vec![1], think_close: 2, tool_call: [3, 4], turn_markers: vec![],
+        }, None).unwrap());
         let kimi = Arc::new(chat::kimi::KimiEncoding::from_snapshot(kimi_dir.path()).unwrap());
         let minimax = Arc::new(chat::minimax::MiniMaxEncoding::new(template, chat::minimax::MiniMaxTokenIds {
             eos: vec![1], think: [2, 3], namespace: 4, tool_call: [5, 6], turn_markers: vec![],
@@ -391,6 +394,7 @@ mod tests {
             ("kimi_k3", ModelEncoding::Kimi(kimi)),
             ("qwen4", ModelEncoding::Qwen(qwen.clone())),
             ("qwen3_5", ModelEncoding::Qwen(qwen.clone())),
+            ("lfm3", ModelEncoding::Lfm3(lfm3)),
             ("mimo_v2", ModelEncoding::Qwen(qwen)),
             ("minimax_m3", ModelEncoding::MiniMax(minimax)),
             ("step5", ModelEncoding::Step5(step5)),

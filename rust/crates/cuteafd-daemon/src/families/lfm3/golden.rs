@@ -187,7 +187,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     };
     let mut engine = Engine::open(&programs, &checkpoint, &devices, formats, &cap)?;
     if args.check_decode_graphs {
-        let policy = super::graphs::reserve(devices.len())?;
+        let policy = super::graphs::reserve(devices.len(), true)?;
         ensure!(
             policy.iter().all(|p| p.bytes > 0),
             "graph qualification requires CUTEAFD_GPU_GRAPH_RESERVE on each admitted RTX"
