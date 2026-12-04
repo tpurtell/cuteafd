@@ -117,12 +117,54 @@ struct WireFrame {
 pub struct Incomplete(pub BTreeSet<Unqualified>);
 
 impl Study {
+    /// The solve over the proved owners only: an upper bound on what serving could admit.
+    pub fn known(&self) -> &ResolvedPlan {
+        &self.known
+    }
+
+    /// Owners the shape still lacks; admission refuses while any remains.
+    pub fn unqualified(&self) -> &BTreeSet<Unqualified> {
+        &self.unqualified
+    }
+
     pub fn into_admission(self) -> Result<ResolvedPlan, Incomplete> {
         if self.unqualified.is_empty() {
             Ok(self.known)
         } else {
             Err(Incomplete(self.unqualified))
         }
+    }
+}
+
+/// The sealed qualification inputs of one native qwen4moe build, installed together
+/// beside its PROGRAMS.json: `roles/{coordinator,spark}` with their link receipts,
+/// `roles/native/inventory.json` with the offline expert receipts, and
+/// `core/{abi.json,census.json,sm120/}` for the nonexpert exports.
+pub struct ProgramKit(std::path::PathBuf);
+
+impl ProgramKit {
+    pub const DIRECTORY: &'static str = "qwen4moe";
+
+    /// The kit installed beside `manifest`, if present.
+    pub fn beside(manifest: &Path) -> Option<Self> {
+        let root = manifest.parent()?.join(Self::DIRECTORY);
+        root.is_dir().then_some(Self(root))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.0
+    }
+
+    /// Open both program sets. Spark role receipts are required only when a Spark serves experts.
+    pub fn open(&self, spark: bool) -> Result<(ExpertPrograms, CorePrograms)> {
+        let roles = self.0.join("roles");
+        let native = roles.join("native");
+        let expert = ExpertPrograms::open(&native.join("inventory.json"), &native, &roles, spark)
+            .with_context(|| format!("{}: expert programs", self.0.display()))?;
+        let core = self.0.join("core");
+        let core = CorePrograms::open(&core.join("abi.json"), &core.join("census.json"), &core.join("sm120"))
+            .with_context(|| format!("{}: core programs", self.0.display()))?;
+        Ok((expert, core))
     }
 }
 
