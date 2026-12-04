@@ -26,7 +26,8 @@ cuteafd-loader = { path = "../cuteafd-loader" }
 sha2.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 jiter = { version = "=0.17.0", default-features = false }
 tokio.workspace = true
 tracing.workspace = true

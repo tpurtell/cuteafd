@@ -389,3 +389,81 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         super::speculate::accept(self.engine, verified, speculative)
     }
 }
+
+#[cfg(test)]
+mod launch_argv_tests {
+    use clap::Parser;
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_loader::plan::checkpoint::CoreView;
+
+    #[test]
+    fn qwen4_moe_launcher_argv_parses_across_topologies_and_core_views() {
+        let cases: &[(&str, &[&str], Option<i32>, bool, Option<&str>, CoreView, GqaRowServingLayout)] = &[
+            (
+                "1rtx_local_native_fp8",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "8",
+                    "--max-context-tokens", "auto", "--max-output-tokens", "131072",
+                    "--attention-precision", "bf16", "--embedding-placement", "gpu", "--core-view", "original",
+                    "--prefix-cache-entries", "20", "--host-cache-bytes", "auto", "--decode-graphs", "true",
+                    "--gqa-kv-cache", "fp8", "--pool-tokens", "0", "--local-experts",
+                    "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                true,
+                None,
+                CoreView::Original,
+                GqaRowServingLayout::Fp8,
+            ),
+            (
+                "1rtx_6spark_zero_onboard",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80",
+                    "--peers", "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441",
+                    "--listen", "0.0.0.0:8000", "--max-sequences", "8", "--max-context-tokens", "auto",
+                    "--max-output-tokens", "131072", "--attention-precision", "bf16", "--embedding-placement", "gpu",
+                    "--core-view", "original", "--prefix-cache-entries", "20", "--host-cache-bytes", "auto",
+                    "--decode-graphs", "true", "--gqa-kv-cache", "fp8", "--pool-tokens", "0",
+                    "--rtx-expert-layers", "0", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                None,
+                false,
+                Some("192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441"),
+                CoreView::Original,
+                GqaRowServingLayout::Fp8,
+            ),
+            (
+                "2rtx_local_mc_k8_compact",
+                &[
+                    "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/opt/cuteafd/lib/libcuteafd_native.so",
+                    "--coordinator-weight-budget-gib", "80", "--listen", "0.0.0.0:8000", "--max-sequences", "8",
+                    "--max-context-tokens", "auto", "--max-output-tokens", "131072",
+                    "--attention-precision", "bf16", "--embedding-placement", "gpu", "--core-view", "k8-compact",
+                    "--prefix-cache-entries", "20", "--host-cache-bytes", "auto", "--decode-graphs", "true",
+                    "--prefill-packing", "unrestricted", "--gqa-kv-cache", "i8", "--pool-tokens", "0",
+                    "--device", "0", "--split-device", "1", "--local-experts",
+                    "--decode-rows", "64", "--prefill-rows", "4096", "--prefill-waves", "1",
+                ],
+                Some(1),
+                true,
+                None,
+                CoreView::K8Compact,
+                GqaRowServingLayout::I8,
+            ),
+        ];
+        for &(label, argv, split_device, local_experts, peers, core_view, kv_format) in cases {
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{label}: {err}"));
+            let crate::cli::Commands::ServeQwen4(args) = cli.command else { panic!("{label}: expected ServeQwen4"); };
+            assert_eq!(args.engine.split_device, split_device, "{label}");
+            assert_eq!(args.engine.local_experts, local_experts, "{label}");
+            assert_eq!(args.engine.peers.as_deref(), peers, "{label}");
+            assert_eq!(args.engine.core_view, core_view, "{label}");
+            assert_eq!(args.engine.kv_format, kv_format, "{label}");
+            assert_eq!(args.engine.pool_tokens, 0, "{label}");
+            assert_eq!(args.engine.prefill_rows, 4096, "{label}");
+            assert_eq!(args.engine.prefill_waves, 1, "{label}");
+        }
+    }
+}

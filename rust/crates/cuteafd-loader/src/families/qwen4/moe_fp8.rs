@@ -1,0 +1,565 @@
+//! Header-only inventory of the official Qwen4-35B-A3B-FP8 publication.
+//! The native program registry and placement solver admit serving separately.
+use super::config::{Qwen4Architecture, Qwen4Attention, Qwen4Config};
+use super::NgramHasher;
+use crate::plan::checkpoint::{Checkpoint, ModuleNumerics};
+use cuteafd_core::DType;
+use std::collections::BTreeSet;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum InventoryError {
+    #[error("reading checkpoint headers: {0:#}")]
+    Read(#[from] anyhow::Error),
+    #[error("expected {expected} physical tensor headers, found {actual}")]
+    Count { expected: usize, actual: usize },
+    #[error("unsupported Qwen4-35B-A3B-FP8 configuration: {0}")]
+    Config(String),
+    #[error("missing checkpoint header: {0}")]
+    Missing(String),
+    #[error("{name}: expected {dtype:?} {shape:?}, found {actual_dtype:?} {actual_shape:?}")]
+    Header { name: String, dtype: DType, shape: Vec<usize>, actual_dtype: DType, actual_shape: Vec<usize> },
+    #[error("{name}: expected {expected} payload bytes, found {actual}")]
+    Extent { name: String, expected: u64, actual: u64 },
+    #[error("unclassified checkpoint tensor {0}")]
+    Unexpected(String),
+}
+
+const PLE_VOCAB_BASE: u64 = 10_000_000;
+/// The pinned vendor config class defaults seed to 1234 when omitted on disk.
+const PLE_SEED: u64 = 1234;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SourceBytes {
+    /// Source bytes exclude routed experts and the PLE table/scalar.
+    pub target: u64,
+    pub target_experts: u64,
+    pub ple_table_and_scale: u64,
+    /// Source bytes exclude MTP routed experts and the borrowed target head.
+    pub mtp: u64,
+    pub mtp_experts: u64,
+    pub vision: u64,
+}
+
+#[derive(Debug)]
+pub struct Qwen4MoeFp8 {
+    pub geometry: Qwen4Config,
+    /// Applies to gate, up and down projections of both target and MTP experts.
+    pub routed_numerics: ModuleNumerics,
+    pub source_bytes: SourceBytes,
+    pub ple_table_rows: usize,
+}
+
+impl Qwen4MoeFp8 {
+    pub fn inspect(snapshot: &std::path::Path) -> Result<Self, InventoryError> {
+        Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
+    }
+
+    /// The publication's configuration alone: target, MTP, PLE, vision and storage
+    /// geometry, without reading any tensor header.
+    pub fn configuration(config: &serde_json::Value) -> Result<Qwen4Config, InventoryError> {
+        use InventoryError::Config;
+        let cfg = Qwen4Config::from_moe_hf(config).map_err(|e| Config(e.to_string()))?;
+        let text = config.get("text_config").filter(|value| value.is_object()).unwrap_or(config);
+        let vision = &config["vision_config"];
+        let quant = &config["quantization_config"];
+        for scope in [config, text, quant] {
+            if let Some(required) = scope.get("required_features") {
+                if required.as_array().is_none_or(|items| !items.is_empty()) {
+                    return Err(Config(format!("unrecognized required_features {required}")));
+                }
+            }
+        }
+        if cfg.architecture != Qwen4Architecture::Moe
+            || cfg.layers != 40
+            || cfg.hidden != 2048
+            || (cfg.experts, cfg.topk, cfg.moe_intermediate, cfg.shared_intermediate) != (256, 8, 512, 512)
+            || (cfg.hc_count, cfg.hc_lowrank, cfg.vocab_size, cfg.mtp_layers) != (4, 256, 248320, 1)
+            || cfg.rms_norm_eps != 1e-6
+            || cfg.eos != 248044
+            || text["max_position_embeddings"] != 1048576
+            || text["mtp"]["layer_types"] != serde_json::json!(["full_attention"])
+            || text["mtp"]["num_hidden_layers"] != cfg.mtp_layers
+            || text["mtp"]["hybrid"] != true
+            || text["mtp"]["rope_theta"] != 10000000
+            || !text["mtp"]["mtp_use_hidden_state_from_layer"].is_null()
+            || text["mamba_ssm_dtype"] != "float32"
+            || text["dtype"] != "bfloat16"
+            || text["hidden_act"] != "silu"
+            || text["output_gate_type"] != "sigmoid"
+            || text["attention_bias"] != false
+            || text["full_attention_interval"] != 4
+            || text["mtp_use_dedicated_embeddings"] != false
+            || text["tie_word_embeddings"] != false
+        {
+            return Err(Config("target, MTP or gated MoE geometry".into()));
+        }
+        if (cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.rope_dim) != (16, 2, 256, 64)
+            || cfg.rope_theta != 1e7
+            || (cfg.index_heads, cfg.index_head_dim, cfg.index_block, cfg.index_budget) != (4, 128, 4, 2048)
+            || text["indexer_kv_heads"] != 1
+            || text["linear_value_head_dim"] != 128
+            || text["rope_parameters"]["mrope_section"] != serde_json::json!([11, 11, 10])
+            || text["rope_parameters"]["mrope_interleaved"] != true
+            || text["rope_parameters"]["partial_rotary_factor"] != 0.25
+            || (cfg.gdn_key_heads, cfg.gdn_value_heads, cfg.gdn_head_dim, cfg.conv_kernel) != (16, 32, 128, 4)
+            || cfg.attention.iter().enumerate().any(|(i, a)| (*a == Qwen4Attention::Full) != (i % 4 == 3))
+        {
+            return Err(Config("GDN, QSA or RoPE geometry".into()));
+        }
+        if cfg.ple_layers != [1]
+            || text["ple_layer_ids"] != serde_json::json!([2])
+            || (cfg.ple_dim, cfg.ngram_size, cfg.heads_per_ngram, cfg.ple_conv) != (2048, 3, 8, 4)
+            || text["ngram_vocab_size_base"] != PLE_VOCAB_BASE
+            || text.get("seed").is_some_and(|seed| seed != PLE_SEED)
+            || text["split_ngram_parts"] != 128
+            || text["make_ngram_vocab_size_divisible_by"] != 512
+        {
+            return Err(Config("PLE geometry".into()));
+        }
+        if vision["model_type"] != "qwen4_moe_vision"
+            || vision["in_channels"] != 3
+            || vision["hidden_act"] != "gelu_pytorch_tanh"
+            || vision["deepstack_visual_indexes"] != serde_json::json!([])
+            || vision["depth"] != 27
+            || vision["hidden_size"] != 1152
+            || vision["out_hidden_size"] != cfg.hidden
+            || vision["intermediate_size"] != 4304
+            || vision["num_heads"] != 16
+            || vision["patch_size"] != 16
+            || vision["temporal_patch_size"] != 2
+            || vision["spatial_merge_size"] != 2
+            || vision["num_position_embeddings"] != 2304
+        {
+            return Err(Config("bundled vision tower geometry".into()));
+        }
+        if quant["quant_method"] != "fp8"
+            || quant["activation_scheme"] != "dynamic"
+            || quant["weight_block_size"] != serde_json::json!([128, 128])
+            || quant["act_per_tensor"] != false
+            || quant["weight_per_tensor"] != false
+            || quant["modules_to_convert"] != serde_json::json!(["ple.ple_embedding.ngram_embedding"])
+        {
+            return Err(Config("expected dynamic block FP8 [128,128] and per-tensor PLE embedding".into()));
+        }
+        Ok(cfg)
+    }
+
+    pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
+        use InventoryError::Config;
+        let cfg = Self::configuration(&checkpoint.config)?;
+        let quant = &checkpoint.config["quantization_config"];
+        // Every recognized name is consumed once. This also rejects additional storage on
+        // a projection (e.g. an alternate scale), including entries on missing shards.
+        let exclusions = quant["modules_to_not_convert"]
+            .as_array()
+            .ok_or_else(|| Config("missing modules_to_not_convert".into()))?;
+        let mut excluded = BTreeSet::new();
+        for module in exclusions {
+            let module = module.as_str().ok_or_else(|| Config("non-string modules_to_not_convert entry".into()))?;
+            excluded.insert(module);
+        }
+        for tensor in &checkpoint.tensors {
+            if !checkpoint.weight_map.is_empty() && checkpoint.weight_map.get(&tensor.meta.name) != Some(&tensor.shard)
+            {
+                return Err(InventoryError::Unexpected(tensor.meta.name.clone()));
+            }
+        }
+        let mut headers = Headers { checkpoint, consumed: BTreeSet::new(), excluded };
+        let mut bytes = SourceBytes::default();
+        let h = cfg.hidden;
+        let hc = cfg.hc_width();
+        for name in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
+            bytes.target += headers.check(name, DType::Bf16, &[cfg.vocab_size, h])?;
+        }
+        for (root, count, core, experts) in [
+            ("model.language_model", cfg.layers, &mut bytes.target, &mut bytes.target_experts),
+            ("mtp", cfg.mtp_layers, &mut bytes.mtp, &mut bytes.mtp_experts),
+        ] {
+            *core += headers.mixer(&format!("{root}.hyper_connection_mixer"), &cfg, false)?;
+            for layer in 0..count {
+                let stem = format!("{root}.layers.{layer}");
+                let full = root == "mtp" || cfg.attention[layer] == Qwen4Attention::Full;
+                *core += headers.layer(&stem, &cfg, full)?;
+                *experts += headers.experts(&stem, &cfg)?;
+            }
+        }
+        bytes.mtp += headers.bf16(
+            "mtp",
+            &[
+                ("fc_embedding.weight", &[h, h]),
+                ("fc_hidden.weight", &[h, h]),
+                ("pre_fc_norm_embedding.weight", &[h]),
+                ("pre_fc_norm_hidden.weight", &[hc]),
+            ],
+        )?;
+        let ple = format!("model.language_model.layers.{}.ple", cfg.ple_layers[0]);
+        bytes.target += headers.bf16(
+            &ple,
+            &[
+                ("conv1d.weight", &[hc, 1, cfg.ple_conv]),
+                ("key_proj.weight", &[hc, h]),
+                ("norm_key.weight", &[hc]),
+                ("norm_query.weight", &[hc]),
+                ("norm_conv.weight", &[hc]),
+                ("value_proj.weight", &[h, h]),
+            ],
+        )?;
+        let emb = format!("{ple}.ple_embedding");
+        for (name, size) in [
+            ("layer_multipliers", cfg.ngram_size),
+            ("ngram_heads_offsets", cfg.ple_rows()),
+            ("ngram_heads_vocab_sizes", cfg.ple_rows()),
+        ] {
+            bytes.target += headers.check(&format!("{emb}.{name}"), DType::I64, &[size])?;
+        }
+        // This publication has exactly one PLE layer, so its ordinal among PLE layers is zero.
+        let logical_rows = NgramHasher::from_config(
+            cfg.vocab_size,
+            PLE_VOCAB_BASE,
+            cfg.ngram_size,
+            cfg.heads_per_ngram,
+            0,
+            PLE_SEED,
+            cfg.eos,
+        )
+        .rows();
+        let ple_table_rows = (logical_rows as usize).next_multiple_of(512);
+        let table = format!("{emb}.ngram_embedding");
+        for shard in 0..128 {
+            bytes.ple_table_and_scale += headers.check(
+                &format!("{table}.shard_{shard}.weight"),
+                DType::F8E4M3,
+                &[ple_table_rows / 128, cfg.ple_dim / cfg.ple_rows()],
+            )?;
+        }
+        bytes.ple_table_and_scale += headers.check(&format!("{table}.weight_scale"), DType::Bf16, &[1])?;
+        bytes.vision = headers.vision(h)?;
+        let names = checkpoint.weight_map.keys().chain(checkpoint.tensors.iter().map(|t| &t.meta.name));
+        for name in names {
+            if !headers.consumed.contains(name.as_str()) {
+                return Err(InventoryError::Unexpected(name.clone()));
+            }
+        }
+        const PUBLICATION_TENSORS: usize = 64_361;
+        if checkpoint.tensors.len() != PUBLICATION_TENSORS {
+            return Err(InventoryError::Count { expected: PUBLICATION_TENSORS, actual: checkpoint.tensors.len() });
+        }
+        if let Some(module) = headers.excluded.first() {
+            return Err(Config(format!("modules_to_not_convert names an unexpected module {module}")));
+        }
+        Ok(Self { geometry: cfg, routed_numerics: ModuleNumerics::W8A8, source_bytes: bytes, ple_table_rows })
+    }
+}
+
+struct Headers<'a> {
+    checkpoint: &'a Checkpoint,
+    consumed: BTreeSet<&'a str>,
+    excluded: BTreeSet<&'a str>,
+}
+
+impl Headers<'_> {
+    fn check(&mut self, name: &str, dtype: DType, shape: &[usize]) -> Result<u64, InventoryError> {
+        let t = self.checkpoint.header(name).ok_or_else(|| InventoryError::Missing(name.to_owned()))?;
+        if t.dtype != dtype || t.shape != shape {
+            return Err(InventoryError::Header {
+                name: name.into(),
+                dtype,
+                shape: shape.into(),
+                actual_dtype: t.dtype.clone(),
+                actual_shape: t.shape.clone(),
+            });
+        }
+        let width = crate::tensors::dtype_byte_width(&dtype).map_err(|e| InventoryError::Config(e.to_string()))?;
+        // All expected extents come from the validated, bounded publication geometry.
+        let expected = (shape.iter().product::<usize>() * width) as u64;
+        if t.byte_length != expected {
+            return Err(InventoryError::Extent { name: name.into(), expected, actual: t.byte_length });
+        }
+        if dtype == DType::Bf16 && shape.len() >= 2 {
+            let module = name.strip_suffix(".weight").unwrap_or(name);
+            if !self.excluded.remove(module) {
+                return Err(InventoryError::Config(format!(
+                    "BF16 module {module} missing from modules_to_not_convert"
+                )));
+            }
+        }
+        self.consumed.insert(&t.name);
+        Ok(t.byte_length)
+    }
+
+    fn bf16(&mut self, root: &str, tensors: &[(&str, &[usize])]) -> Result<u64, InventoryError> {
+        tensors
+            .iter()
+            .try_fold(0, |sum, (name, shape)| Ok(sum + self.check(&format!("{root}.{name}"), DType::Bf16, shape)?))
+    }
+
+    fn mixer(&mut self, root: &str, cfg: &Qwen4Config, inject: bool) -> Result<u64, InventoryError> {
+        let w = cfg.hc_width();
+        let mut bytes = self.bf16(
+            root,
+            &[
+                ("hc_norm.weight", &[w]),
+                ("input_mix_weight_down.weight", &[cfg.hc_lowrank, w]),
+                ("input_mix_weight_up.weight", &[w, cfg.hc_lowrank]),
+            ],
+        )?;
+        if inject {
+            bytes += self.bf16(root, &[("block_inject_weight.weight", &[cfg.hc_count, w])])?;
+        }
+        Ok(bytes)
+    }
+
+    fn layer(&mut self, root: &str, cfg: &Qwen4Config, full: bool) -> Result<u64, InventoryError> {
+        let h = cfg.hidden;
+        let i = cfg.shared_intermediate;
+        let mut bytes = self.bf16(
+            root,
+            &[
+                ("mlp.gate.weight", &[cfg.experts, h]),
+                ("mlp.shared_expert.gate_proj.weight", &[i, h]),
+                ("mlp.shared_expert.up_proj.weight", &[i, h]),
+                ("mlp.shared_expert.down_proj.weight", &[h, i]),
+                ("mlp.shared_expert_gate.weight", &[1, h]),
+            ],
+        )?;
+        for site in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            bytes += self.mixer(&format!("{root}.{site}"), cfg, true)?;
+        }
+        if full {
+            let q = cfg.heads * cfg.head_dim;
+            let kv = cfg.kv_heads * cfg.head_dim;
+            bytes += self.bf16(
+                &format!("{root}.self_attn"),
+                &[
+                    ("q_proj.weight", &[2 * q, h]),
+                    ("k_proj.weight", &[kv, h]),
+                    ("v_proj.weight", &[kv, h]),
+                    ("o_proj.weight", &[h, q]),
+                    ("q_norm.weight", &[cfg.head_dim]),
+                    ("k_norm.weight", &[cfg.head_dim]),
+                    ("indexer.index_qk_proj.weight", &[(cfg.index_heads + 1) * cfg.index_head_dim, h]),
+                    ("indexer.k_layernorm.weight", &[cfg.index_head_dim]),
+                    ("indexer.q_layernorm.weight", &[cfg.index_head_dim]),
+                ],
+            )?;
+        } else {
+            let v = cfg.gdn_value_heads;
+            let c = cfg.gdn_conv_width();
+            let out = cfg.gdn_value_width();
+            bytes += self.bf16(
+                &format!("{root}.linear_attn"),
+                &[
+                    ("A_log", &[v]),
+                    ("dt_bias", &[v]),
+                    ("conv1d.weight", &[c, 1, cfg.conv_kernel]),
+                    ("in_proj_a.weight", &[v, h]),
+                    ("in_proj_b.weight", &[v, h]),
+                    ("in_proj_qkv.weight", &[c, h]),
+                    ("in_proj_z.weight", &[out, h]),
+                    ("norm.weight", &[cfg.gdn_head_dim]),
+                    ("out_proj.weight", &[h, out]),
+                ],
+            )?;
+        }
+        Ok(bytes)
+    }
+
+    fn experts(&mut self, root: &str, cfg: &Qwen4Config) -> Result<u64, InventoryError> {
+        // The validated publication dimensions (2048, 512) are exact multiples of the scale block.
+        let (h, i) = (cfg.hidden, cfg.moe_intermediate);
+        let mut bytes = 0;
+        for expert in 0..cfg.experts {
+            for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
+                let name = format!("{root}.mlp.experts.{expert}.{proj}_proj.weight");
+                bytes += self.check(&name, DType::F8E4M3, &[n, k])?;
+                bytes += self.check(&format!("{name}_scale_inv"), DType::F32, &[n / 128, k / 128])?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn vision(&mut self, h: usize) -> Result<u64, InventoryError> {
+        let mut bytes = self.bf16(
+            "model.visual",
+            &[
+                ("patch_embed.proj.weight", &[1152, 3, 2, 16, 16]),
+                ("patch_embed.proj.bias", &[1152]),
+                ("pos_embed.weight", &[2304, 1152]),
+                ("merger.norm.weight", &[1152]),
+                ("merger.norm.bias", &[1152]),
+                ("merger.linear_fc1.weight", &[4608, 4608]),
+                ("merger.linear_fc1.bias", &[4608]),
+                ("merger.linear_fc2.weight", &[h, 4608]),
+                ("merger.linear_fc2.bias", &[h]),
+            ],
+        )?;
+        for block in 0..27 {
+            let root = format!("model.visual.blocks.{block}");
+            for (proj, n, k) in [
+                ("attn.qkv", 3456, 1152),
+                ("attn.proj", 1152, 1152),
+                ("mlp.linear_fc1", 4304, 1152),
+                ("mlp.linear_fc2", 1152, 4304),
+            ] {
+                bytes += self.bf16(&format!("{root}.{proj}"), &[("weight", &[n, k]), ("bias", &[n])])?;
+            }
+            for norm in ["norm1", "norm2"] {
+                bytes += self.bf16(&format!("{root}.{norm}"), &[("weight", &[1152]), ("bias", &[1152])])?;
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context, Result};
+
+    #[test]
+    fn official_text_geometry_is_distinct_from_flash_next() -> Result<()> {
+        // The architecture, model_type and text_config keys are copied verbatim from the
+        // official config.json at 7e689cc8aa1658cac9c3186dacd502852f312385.
+        let config = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
+        assert!(Qwen4Config::from_hf(&config).is_err());
+        let cfg = Qwen4Config::from_moe_hf(&config)?;
+        assert_eq!(cfg.architecture, Qwen4Architecture::Moe);
+        assert_eq!((cfg.layers, cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate), (40, 2048, 256, 8, 512));
+        assert_eq!(cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Gdn).count(), 30);
+        assert_eq!((cfg.gdn_conv_width(), cfg.gdn_value_width(), cfg.attn_in_width()), (8192, 4096, 9856));
+        assert_eq!((cfg.ple_layers.as_slice(), cfg.ple_rows(), cfg.ple_dim), (&[1][..], 16, 2048));
+        assert!(cfg.check_programs().is_err());
+        assert_eq!(crate::plan::launch::describe(&config)?.line(), "qwen4_moe qwen4_moe 0 39");
+        Ok(())
+    }
+
+    #[test]
+    fn moe_requires_each_ple_geometry_field() -> Result<()> {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
+        for key in ["ngram_size", "heads_per_ngram", "ple_conv_kernel_size", "ple_embed_dim"] {
+            let mut missing = config.clone();
+            missing["text_config"].as_object_mut().unwrap().remove(key);
+            assert!(Qwen4Config::from_moe_hf(&missing).unwrap_err().to_string().contains(key));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_publication_reports_first_structural_error() -> Result<()> {
+        use crate::plan::testing::{t, write_safetensors, write_snapshot};
+        use serde::Deserialize;
+        use serde_json::Value;
+
+        // Exact checkpoint excerpts from 7e689cc8: the embedding, first core layer and
+        // first expert, plus the corresponding module exclusions. Only headers are used.
+        #[derive(Deserialize)]
+        struct Excerpt<'a> {
+            vision_config: Value,
+            quantization_config: Value,
+            #[serde(borrow)]
+            headers: Vec<(&'a str, &'a str, Vec<usize>)>,
+        }
+        let excerpt: Excerpt<'static> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))?;
+        let mut config: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
+        config["vision_config"] = excerpt.vision_config;
+        config["quantization_config"] = excerpt.quantization_config;
+        let mut tensors: Vec<_> = excerpt.headers.into_iter().map(|(n, dtype, shape)| t(n, dtype, &shape)).collect();
+        let dir = tempfile::tempdir()?;
+        write_snapshot(dir.path(), &config, &tensors, None);
+        let mut checkpoint = Checkpoint::open_complete_headers(dir.path())?;
+        assert!(matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Missing(n))
+            if n == "model.language_model.layers.0.mlp.experts.1.gate_proj.weight"));
+
+        let weight = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+        let scale = format!("{weight}_scale_inv");
+        for (name, dtype, shape) in [
+            ("lm_head.weight", DType::Bf16, vec![2048, 248320]),
+            (weight, DType::Bf16, vec![512, 2048]),
+            (scale.as_str(), DType::F32, vec![16, 4]),
+        ] {
+            let at = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name)).unwrap();
+            let original = checkpoint.tensors[at].meta.clone();
+            checkpoint.tensors[at].meta.dtype = dtype;
+            checkpoint.tensors[at].meta.shape = shape;
+            assert!(
+                matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Header {name: n, ..}) if n == name)
+            );
+            checkpoint.tensors[at].meta = original;
+        }
+        checkpoint.config["quantization_config"]["modules_to_not_convert"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m != "lm_head");
+        assert!(matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Config(msg))
+            if msg.contains("lm_head") && msg.contains("modules_to_not_convert")));
+
+        // Reuse a genuine extra projection header, physically present but absent from the index.
+        let extra = "model.language_model.layers.0.mlp.experts.1.gate_proj.weight";
+        tensors.push(t(extra, "F8_E4M3", &[512, 2048]));
+        write_safetensors(&dir.path().join("model-00001-of-00001.safetensors"), &tensors);
+        assert!(matches!(Qwen4MoeFp8::inspect(dir.path()), Err(InventoryError::Unexpected(n)) if n == extra));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT to official FP8 revision 7e689cc8"]
+    fn official_headers_and_refusals() -> Result<()> {
+        let snapshot = std::env::var_os("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT").context("set official FP8 snapshot")?;
+        let mut checkpoint = Checkpoint::open_complete_headers(snapshot.as_ref())?;
+        let model = Qwen4MoeFp8::from_checkpoint(&checkpoint)?;
+        assert_eq!(checkpoint.tensors.len(), 64361);
+        assert_eq!(model.geometry.family_id(), "qwen4_moe");
+        assert_eq!(model.routed_numerics, ModuleNumerics::W8A8);
+        assert_eq!(model.ple_table_rows, 160003584);
+        assert_eq!(
+            model.source_bytes,
+            SourceBytes {
+                target: 5650704920,
+                target_experts: 32220119040,
+                ple_table_and_scale: 20480458754,
+                mtp: 106636800,
+                mtp_experts: 805502976,
+                vision: 893142496
+            }
+        );
+        assert!(model.geometry.check_programs().is_err());
+        assert!(crate::plan::family::detect(&checkpoint).is_none());
+        assert!(crate::plan::launch::describe(&checkpoint.config).is_err());
+
+        let first = checkpoint.tensors[0].clone();
+        checkpoint.tensors.insert(0, first);
+        assert!(matches!(
+            Qwen4MoeFp8::from_checkpoint(&checkpoint),
+            Err(InventoryError::Count { expected: 64_361, actual: 64_362 })
+        ));
+        checkpoint.tensors.remove(0);
+
+        let name = "mtp.layers.0.mlp.experts.255.down_proj.weight_scale_inv";
+        let index = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(name)).unwrap();
+        checkpoint.tensors[index].meta.dtype = DType::Bf16;
+        assert!(
+            matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Header { name: n, .. }) if n == name)
+        );
+        checkpoint.tensors[index].meta.dtype = DType::F32;
+        checkpoint.tensors[index].meta.byte_length -= 4;
+        assert!(
+            matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Extent { name: n, .. }) if n == name)
+        );
+        checkpoint.tensors[index].meta.byte_length += 4;
+        let ple = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        let index = checkpoint.tensors.binary_search_by(|t| t.meta.name.as_str().cmp(ple)).unwrap();
+        let scalar = checkpoint.tensors.remove(index);
+        assert!(matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Missing(n)) if n == ple));
+        checkpoint.tensors.insert(index, scalar);
+
+        checkpoint.config["quantization_config"]["required_features"] = serde_json::json!(["unknown-scale-layout"]);
+        assert!(
+            matches!(Qwen4MoeFp8::from_checkpoint(&checkpoint), Err(InventoryError::Config(reason)) if reason.contains("unknown-scale-layout"))
+        );
+        Ok(())
+    }
+}

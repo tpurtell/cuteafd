@@ -145,13 +145,17 @@ impl StreamingTokenDecoder {
 
 impl LoadedTokenizer {
     pub fn from_snapshot(snapshot_path: &Path) -> Result<Self> {
-        let mut tokenizer_path = snapshot_path.join("tokenizer.json");
-        let tokenizer = if !tokenizer_path.is_file() && tiktoken::present(snapshot_path) {
-            tokenizer_path = snapshot_path.join("tiktoken.model");
-            tiktoken::load(snapshot_path)?
-        } else {
-            return Self::from_file(&tokenizer_path);
-        };
+        let path = snapshot_path.join("tokenizer.json");
+        if !path.is_file() && tiktoken::present(snapshot_path) {
+            return Self::from_tiktoken_snapshot(snapshot_path);
+        }
+        Self::from_file(&path)
+    }
+
+    /// Load the checkpoint-native BPE, including when a compatibility tokenizer is also present.
+    pub fn from_tiktoken_snapshot(snapshot_path: &Path) -> Result<Self> {
+        let tokenizer_path = snapshot_path.join("tiktoken.model");
+        let tokenizer = tiktoken::load(snapshot_path)?;
         let pieces = pieces::Pieces::new(&tokenizer);
         Ok(Self {
             tokenizer_path: tokenizer_path.display().to_string(),
@@ -202,16 +206,26 @@ impl LoadedTokenizer {
         }
     }
 
+    /// Tokenize one checkpoint encoder data segment; an added-token spelling is ordinary text here.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self.ordinary_tokenizer().encode_fast(text, false)
+            .map_err(|error| PromptEncodingError(error.to_string()))?.get_ids().to_vec())
+    }
+
+    fn ordinary_tokenizer(&self) -> &tokenizers::Tokenizer {
+        self.literal.get_or_init(|| {
+            let mut tokenizer = self.tokenizer.clone();
+            tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+            tokenizer
+        })
+    }
+
     /// Encode template control tokens normally, and literal spans with no added
     /// vocabulary. `add_special_tokens=false` only disables BOS/EOS insertion;
     /// it still recognizes added tokens, including GLM's non-special image token.
     pub fn encode_prompt(&self, text: &str, literals: &[std::ops::Range<usize>]) -> Result<Vec<u32>> {
         if literals.is_empty() { return self.encode_ids(text); }
-        let literal = self.literal.get_or_init(|| {
-            let mut tokenizer = self.tokenizer.clone();
-            tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
-            tokenizer
-        });
+        let literal = self.ordinary_tokenizer();
         let mut ids = Vec::new();
         let mut end = 0;
         for span in literals {
@@ -319,13 +333,19 @@ pub fn streaming_token_decoder(
     snapshot_path: &Path,
     skip_special_tokens: bool,
 ) -> Result<StreamingTokenDecoder> {
-    Ok(StreamingTokenDecoder {
-        tokenizer: cached_tokenizer(snapshot_path)?,
-        skip_special_tokens,
-        ids: Vec::new(),
-        prefix: String::new(),
-        prefix_index: 0,
-    })
+    Ok(cached_tokenizer(snapshot_path)?.stream_decoder(skip_special_tokens))
+}
+
+impl LoadedTokenizer {
+    pub fn stream_decoder(self: &Arc<Self>, skip_special_tokens: bool) -> StreamingTokenDecoder {
+        StreamingTokenDecoder {
+            tokenizer: Arc::clone(self),
+            skip_special_tokens,
+            ids: Vec::new(),
+            prefix: String::new(),
+            prefix_index: 0,
+        }
+    }
 }
 
 mod pieces;

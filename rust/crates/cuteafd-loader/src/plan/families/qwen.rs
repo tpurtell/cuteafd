@@ -109,52 +109,7 @@ impl Family for Qwen {
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
-        use Component::*;
-        if name == "lm_head.weight" {
-            return Some(TensorRole::new(LmHead));
-        }
-        if name.starts_with("mtp.") {
-            if name.contains(".mlp.experts.") {
-                return Some(TensorRole::new(SpeculatorExpert));
-            }
-            return Some(TensorRole::new(Speculator));
-        }
-        if name.starts_with("model.visual.") || name.starts_with("visual.") {
-            return Some(TensorRole::new(Vision));
-        }
-        let name = name.strip_prefix("model.language_model.")?;
-        match name {
-            "embed_tokens.weight" => return Some(TensorRole::new(Embedding)),
-            "norm.weight" => return Some(TensorRole::new(Norm)),
-            _ => {}
-        }
-        if name.starts_with("hyper_connection_mixer.") {
-            return Some(TensorRole::new(HyperConnection));
-        }
-        let (layer, rest) = indexed(name, "layers.")?;
-        let component = if rest.starts_with("mlp.experts.") {
-            // Fused [experts, ...] tensors: one tensor per projection per layer.
-            RoutedExpert
-        } else if rest.starts_with("ple.ple_embedding.") {
-            MappedTable
-        } else if rest.starts_with("ple.") {
-            TableProjection
-        } else if rest.starts_with("self_attn.indexer.") {
-            Indexer
-        } else if rest.starts_with("self_attn.") || rest.starts_with("linear_attn.") {
-            Attention
-        } else if rest.starts_with("mlp.gate.") {
-            Router
-        } else if rest.starts_with("mlp.shared_expert") {
-            SharedExpert
-        } else if rest.contains("hyper_connection.") {
-            HyperConnection
-        } else if rest.ends_with("layernorm.weight") || rest.ends_with("norm.weight") {
-            Norm
-        } else {
-            Other
-        };
-        Some(TensorRole::layer(component, layer))
+        classify(name)
     }
 
     fn component_hint(&self, component: Component) -> Option<Hint> {
@@ -198,6 +153,57 @@ impl Family for Qwen {
         };
         Some(Hint { what, how })
     }
+}
+
+/// Hybrid Qwen tensor names, shared by Flash Next and Qwen4 MoE: fused or per-expert
+/// routed tensors, the PLE table and projections, hyper-connections, MTP and vision.
+pub(super) fn classify(name: &str) -> Option<TensorRole> {
+    use Component::*;
+    if name == "lm_head.weight" {
+        return Some(TensorRole::new(LmHead));
+    }
+    if name.starts_with("mtp.") {
+        if name.contains(".mlp.experts.") {
+            return Some(TensorRole::new(SpeculatorExpert));
+        }
+        return Some(TensorRole::new(Speculator));
+    }
+    if name.starts_with("model.visual.") || name.starts_with("visual.") {
+        return Some(TensorRole::new(Vision));
+    }
+    let name = name.strip_prefix("model.language_model.")?;
+    match name {
+        "embed_tokens.weight" => return Some(TensorRole::new(Embedding)),
+        "norm.weight" => return Some(TensorRole::new(Norm)),
+        _ => {}
+    }
+    if name.starts_with("hyper_connection_mixer.") {
+        return Some(TensorRole::new(HyperConnection));
+    }
+    let (layer, rest) = indexed(name, "layers.")?;
+    let component = if rest.starts_with("mlp.experts.") {
+        // Fused [experts, ...] tensors: one tensor per projection per layer.
+        RoutedExpert
+    } else if rest.starts_with("ple.ple_embedding.") {
+        MappedTable
+    } else if rest.starts_with("ple.") {
+        TableProjection
+    } else if rest.starts_with("self_attn.indexer.") {
+        Indexer
+    } else if rest.starts_with("self_attn.") || rest.starts_with("linear_attn.") {
+        Attention
+    } else if rest.starts_with("mlp.gate.") {
+        Router
+    } else if rest.starts_with("mlp.shared_expert") {
+        SharedExpert
+    } else if rest.contains("hyper_connection.") {
+        HyperConnection
+    } else if rest.ends_with("layernorm.weight") || rest.ends_with("norm.weight") {
+        Norm
+    } else {
+        Other
+    };
+    Some(TensorRole::layer(component, layer))
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -263,7 +269,7 @@ impl FamilyModel for QwenModel {
             }
             Component::Vision => {
                 self.vision.clone()?;
-                let shape = vision_shape(stem).ok_or_else(|| format!("{stem} is not read by the resident Qwen tower"))?;
+                let shape = vision_shape(stem, self.spec.hidden).ok_or_else(|| format!("{stem} is not read by the resident Qwen tower"))?;
                 return require(operand.is_plain(&[Encoding::Bf16]) && operand.logical == shape, ||
                     format!("{stem} needs BF16 {shape:?}, found {}", describe(operand)));
             },
@@ -349,14 +355,15 @@ fn vision_geometry(config: &serde_json::Value) -> Result<(), String> {
         "Qwen tower config/merger geometry unsupported".into())
 }
 
-fn vision_shape(stem: &str) -> Option<Vec<usize>> {
+/// The resident tower's tensor shapes; the merger projects into the text model's `out_hidden`.
+pub(super) fn vision_shape(stem: &str, out_hidden: usize) -> Option<Vec<usize>> {
     let name = stem.strip_prefix("model.visual.").or_else(|| stem.strip_prefix("visual."))?;
     let shape: &[usize] = match name {
         "patch_embed.proj" => &[1152, 3, 2, 16, 16],
         "pos_embed" => &[2304, 1152],
         "merger.norm" => &[1152],
         "merger.linear_fc1" => &[4608, 4608],
-        "merger.linear_fc2" => &[2560, 4608],
+        "merger.linear_fc2" => return Some(vec![out_hidden, 4608]),
         _ => {
             let (block, rest) = indexed(name, "blocks.")?;
             if block >= 27 { return None; }

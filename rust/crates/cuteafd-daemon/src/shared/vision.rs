@@ -269,7 +269,7 @@ impl TowerSpec {
         let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
         match cfg["model_type"].as_str() {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
-            Some("qwen4_exp") => Self::qwen(snapshot, max_tokens.min(cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS)),
+            Some("qwen4_exp" | "qwen4_moe") => Self::qwen(snapshot, max_tokens.min(cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash(snapshot, max_tokens),
             Some("muse_spark") => Self::muse(snapshot, max_tokens),
             Some("inkling2"|"inkling2_loop"|"step5_vl") => Self::perception(snapshot,max_tokens),

@@ -8535,3 +8535,168 @@ def test_ernie_explicit_loopback_without_key(tmp_path, addr):
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--api-key-file" not in serve
     assert addr in serve
+
+
+def _qwen4_moe_config() -> dict:
+    return json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json").read_text())
+
+
+@pytest.mark.parametrize("rtx,sparks,extra,expect_local,expect_split", [
+    (1, 0, "EXPERT_BACKEND=local\n", True, False),
+    (2, 0, "EXPERT_BACKEND=local\nATTENTION_PLACEMENT=layers\n", True, True),
+    (1, 1, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n", False, False),
+    (1, 2, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n", False, False),
+    (1, 4, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n", False, False),
+    (1, 6, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n", False, False),
+    (1, 8, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\n", False, False),
+    (2, 6, "EXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=0\nATTENTION_PLACEMENT=layers\n", False, True),
+])
+def test_qwen4_moe_dispatch_topologies_and_zero_onboard_sparks(
+    tmp_path, rtx, sparks, extra, expect_local, expect_split
+):
+    config = _qwen4_moe_config()
+    spark_lines = "".join(
+        f"SPARK_{rank}_HOST=spark-{rank}\nSPARK_{rank}_LANE_A=192.0.2.{rank + 1}\n"
+        for rank in range(sparks)
+    )
+    keys = f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n" + spark_lines + extra
+    result = _family_launch_result(
+        tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert f"--rtx {rtx}" in plan
+    assert _kv_flag(plan, "--core-view") == "original"
+    assert _kv_flag(serve, "--core-view") == "original"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--pool-tokens") == "0"
+    assert _kv_flag(serve, "--decode-graphs") == "true"
+    assert _kv_flag(serve, "--prefill-rows") == "4096"
+    assert _kv_flag(serve, "--prefill-waves") == "1"
+    assert "--mtp" not in serve
+    assert ("--local-experts" in serve) == expect_local
+    assert ("--split-device 1" in serve) == expect_split
+    if sparks > 0:
+        assert f"--spark-ranks {sparks}" in plan
+        assert _kv_flag(serve, "--rtx-expert-layers") == "0"
+        assert _kv_flag(serve, "--peers").count(",") == sparks - 1
+        worker_lines = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
+        assert len(worker_lines) == sparks
+        assert all("--core-view original" in line for line in worker_lines)
+    else:
+        assert "expertd-native --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("core_view", ["original", "k8-compact", "k6-compact", "fp8-compact"])
+def test_qwen4_moe_dispatch_routes_native_and_future_mc_core_views(tmp_path, core_view):
+    config = _qwen4_moe_config()
+    keys = (
+        f"CORE_VIEW={core_view}\nRTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\n"
+        "SPARK_0_HOST=spark-0\nSPARK_0_LANE_A=192.0.2.1\n"
+        "SPARK_1_HOST=spark-1\nSPARK_1_LANE_A=192.0.2.2\n"
+    )
+    result = _family_launch_result(
+        tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    workers = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
+    assert _kv_flag(plan, "--core-view") == core_view
+    assert _kv_flag(serve, "--core-view") == core_view
+    assert len(workers) == 2 and all(f"--core-view {core_view}" in line for line in workers)
+
+
+@pytest.mark.parametrize("kv_layout", ["fp8", "bf16", "i8", "i8:i4", "i4"])
+def test_qwen4_moe_dispatch_forwards_gqa_kv_and_single_gpu_layers_placement(tmp_path, kv_layout):
+    config = _qwen4_moe_config()
+    keys = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nATTENTION_PLACEMENT=layers\nGQA_KV_CACHE={kv_layout}\n"
+    result = _family_launch_result(
+        tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan, "--attention-placement") == "layers"
+    assert _kv_flag(plan, "--gqa-kv-cache") == kv_layout
+    assert _kv_flag(serve, "--gqa-kv-cache") == kv_layout
+
+
+def test_qwen4_moe_dispatch_allows_opt_in_mtp_and_refuses_unsupported_settings(tmp_path):
+    config = _qwen4_moe_config()
+    # Explicit MTP opt-in forwards --mtp with resolved depth.
+    ok = _family_launch_result(
+        tmp_path / "mtp", config, "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=mtp\nSPECULATOR_DEPTH=2\n",
+        root_launcher=True,
+    )
+    assert ok.returncode == 0, ok.stderr
+    serve = next(line for line in ok.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(serve, "--mtp") == "2"
+
+    # Refusals must fail before starting any coordinator or worker.
+    refusals = [
+        ("ATTENTION_PLACEMENT=heads\n", "Qwen4 MoE attention placement"),
+        ("ATTENTION_PLACEMENT=context\n", "Qwen4 MoE attention placement"),
+        ("VISION=rtx\n", "Qwen4 MoE bundled media execution is not qualified"),
+        ("AUDIO=rtx\n", "Qwen4 MoE bundled media execution is not qualified"),
+        ("EMBEDDING=host\n", "Qwen4 MoE requires device token embedding"),
+        ("EXPERT_BACKEND=spark\nSPARK_COUNT=9\n", "Qwen4 MoE supports 0–8 Spark ranks"),
+        ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to qwen4_moe"),
+        ("SPECULATOR=dflash2\n", "SPECULATOR=dflash2 does not apply to qwen4_moe"),
+        ("MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE"),
+        ("SWA_KV_CACHE=fp8\n", "SWA_KV_CACHE"),
+        ("DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE"),
+        ("QWEN_FP8_DECODE=on\n", "unused configuration key: QWEN_FP8_DECODE"),
+    ]
+    for index, (bad_keys, message) in enumerate(refusals):
+        res = _family_launch_result(
+            tmp_path / f"bad-{index}", config, "Qwen/Qwen4-35B-A3B-FP8",
+            "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + bad_keys,
+            root_launcher=True,
+        )
+        assert res.returncode == 2 and message in res.stderr, (bad_keys, res.returncode, res.stderr)
+        assert "serve-qwen4 --snapshot" not in res.stderr
+
+
+@pytest.mark.parametrize("example_name,expect_rtx,expect_sparks", [
+    ("qwen4-35b-a3b-fp8-min.config", 1, 0),
+    ("qwen4-35b-a3b-fp8-max.config", 2, 0),
+    ("qwen4-35b-a3b-fp8-1rtx-6spark.config", 1, 6),
+])
+def test_qwen4_moe_draft_example_configs_launch_through_shared_sandbox(
+    tmp_path, example_name, expect_rtx, expect_sparks
+):
+    config = _qwen4_moe_config()
+    raw = (ROOT / "examples/configs" / example_name).read_text().replace("REPLACE-ME-spark-", "spark-")
+    keys = "\n".join(
+        line for line in raw.splitlines()
+        if line and not line.startswith("#") and not line.startswith(("MODEL_ID=", "MODEL_REVISION="))
+    ) + "\n"
+    result = _family_launch_result(
+        tmp_path, config, "Qwen/Qwen4-35B-A3B-FP8", keys, root_launcher=True
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert f"--rtx {expect_rtx}" in plan
+    assert ("--split-device 1" in serve) == (expect_rtx == 2)
+    assert ("--local-experts" in serve) == (expect_sparks == 0)
+    if expect_sparks > 0:
+        assert _kv_flag(serve, "--rtx-expert-layers") == "0"
+        assert _kv_flag(serve, "--peers").count(",") == expect_sparks - 1
+    # Existing dense Qwen4 Flash Next (qwen4_exp) still detects as qwen4 and refuses non-original CORE_VIEW.
+    flash_cfg = {
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "model_type": "qwen4_exp_text", "num_hidden_layers": 2, "mtp_num_hidden_layers": 1,
+            "layer_types": ["linear_attention", "full_attention"],
+        },
+    }
+    bad_view = _family_launch_result(
+        tmp_path / "flash-next-view", flash_cfg, "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n",
+        root_launcher=True,
+    )
+    assert bad_view.returncode == 2 and "CORE_VIEW=k8-compact is unsupported for qwen4" in bad_view.stderr

@@ -98,7 +98,7 @@ fn whole_owners_preserve_checkpoint_shards_on_either_dense_rank() -> Result<()> 
             if let Some(plan) = plan {
                 assert_eq!((plan.world, plan.gpu), (1, 0), "checkpoint shard is not coordinator rank");
                 assert_eq!(plan.layers, [0]);
-                let checked = plan.checked(&catalog, root.path(), 3 + gpus, 3 + gpu)?;
+                let checked = plan.checked(Some(&catalog), root.path(), 3 + gpus, 3 + gpu)?;
                 assert!(!checked.plan.entries.is_empty());
                 assert!(checked.plan.entries.iter().all(|entry| entry.rank as usize == 3 + rank));
                 let residency = &plan.residencies[0];
@@ -131,7 +131,7 @@ fn exlr8_coordinator_plan_uses_actual_world_and_committed_native_inventory() -> 
             assert_eq!((plan.world, plan.gpu, plan.layout.bytes()), (world, rank, budget));
             assert_eq!((plan.exlr8[0].world, plan.exlr8[0].rank), (world, rank));
             assert_eq!(plan.exlr8[0].compact_unit_limit(), 3usize.div_ceil(world));
-            let checked = plan.checked(&catalog, root.path(), world + 4, rank + 4)?;
+            let checked = plan.checked(Some(&catalog), root.path(), world + 4, rank + 4)?;
             assert!(!checked.plan.entries.is_empty());
             assert!(checked.plan.entries.iter().all(|entry| entry.rank as usize == rank + 4));
         }
@@ -302,7 +302,7 @@ fn coordinator_tp2_pair_is_mount_exact_on_two_devices_and_drops_before_retry() -
     let (sparks, world) = (6usize, 8usize);
     for fail in [false, true] {
         let plans = (0..2).map(|gpu| CoordinatorExpertPlan::new(&catalog, &[0, 1], gpu, usize::MAX)).collect::<Result<Vec<_>>>()?;
-        let checked = plans.iter().enumerate().map(|(gpu, plan)| plan.checked(&catalog, root.path(), world, sparks + gpu))
+        let checked = plans.iter().enumerate().map(|(gpu, plan)| plan.checked(Some(&catalog), root.path(), world, sparks + gpu))
             .collect::<Result<Vec<_>>>()?;
         // Independent mount reference: the coordinator's legacy residency reads.
         let expected = plans.iter().map(|plan| plan.residencies.iter().map(|residency| -> Result<Vec<Vec<u8>>> {
@@ -462,7 +462,7 @@ fn combined_rank_lands_dense_operands_and_tp2_halves_exactly() -> Result<()> {
     let base = cursor.next_multiple_of(256);
     let (rank, world) = (6usize, 8usize);
     let plan = CoordinatorExpertPlan::new(&catalog, &[0, 1], 0, usize::MAX)?;
-    let checked_tp2 = plan.checked(&catalog, root.path(), world, rank)?;
+    let checked_tp2 = plan.checked(Some(&catalog), root.path(), world, rank)?;
     let mut arenas = vec![0; world];
     arenas[rank] = base + plan.layout.logical_bytes() as u64;
     let mut builder = Builder::new(root.path(), arenas);
@@ -585,7 +585,7 @@ fn dense_error_mount_group(library: &cuteafd_ffi::NativeLibrary, root: &std::pat
     let sparks = 1;
     if tp2 { for gpu in 0..2 {
         let plan = CoordinatorExpertPlan::new(catalog, &[0, 1], gpu, usize::MAX)?;
-        let checked = plan.checked(catalog, root, sparks + 2, sparks + gpu)?;
+        let checked = plan.checked(Some(catalog), root, sparks + 2, sparks + gpu)?;
         assert!(checked.plan.files.iter().all(|f| cuteafd_loader::push_load::is_push_shard(&root.join(f))),
             "without the dense error the TP2 halves would be offered");
     } }
@@ -788,7 +788,7 @@ pub(crate) fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cutea
         (dense_plan.append)(&mut builder, rank as u32, host_base)?;
         for (index, plan) in tp2.iter().enumerate() {
             let (device, host) = set_layout.offsets(index)?;
-            plan.append_split(&mut builder, catalog.context("expert replay needs the catalog")?, rank as u32,
+            plan.append_split(&mut builder, Some(catalog.context("expert replay needs the catalog")?), rank as u32,
                 base + device, base + host)?;
         }
         Ok(builder.finish()?)
@@ -862,10 +862,10 @@ pub(crate) fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cutea
     });
     let client = PushClient::at(socket.clone(), Duration::from_secs(600))?;
     // As the group driver: the TP2 arena's own checked entries (from offset 0).
-    let tp2_checked = tp2.iter().map(|plan| plan.checked(catalog.context("expert replay needs the catalog")?, root,
+    let tp2_checked = tp2.iter().map(|plan| plan.checked(Some(catalog.context("expert replay needs the catalog")?), root,
         sparks + 2, rank)).collect::<Result<Vec<_>>>()?;
     let tp2 = tp2.into_iter().zip(&tp2_checked).map(|(plan, checked)|
-        Ok((catalog.context("expert catalog")?, plan, checked))).collect::<Result<Vec<_>>>()?;
+        Ok((Some(catalog.context("expert catalog")?), plan, checked))).collect::<Result<Vec<_>>>()?;
     let received = receive_sets_rank(device, tp2, Some(DenseRank { destination: dense, base }), rank, &client,
         &mut worker, (7, 11), 8, DEFAULT_SLOT_BYTES);
     if !server.is_finished() {
@@ -951,7 +951,7 @@ fn independent_expert_sets_share_one_ring_and_retire_separately() -> Result<()> 
         owners: vec![WholeOwner { rank: 0, selections: vec![BackboneFull { layer }], budget: usize::MAX }],
     }).collect());
     selections.validate_ranks(1)?;
-    let plans = selections.plans(&catalog, 0)?;
+    let plans = selections.plans(Some(&catalog), 0)?;
     let envelope = sets_host_envelope(&[plans.as_slice()], &[])?;
     assert_eq!(envelope.expert, [plans.iter().map(|p| p.transient_host_bytes().unwrap() as u64).sum::<u64>()]);
     assert_eq!(envelope.total, (128 << 20) + plans.iter().map(|p| p.host_bytes().unwrap() as u64).sum::<u64>());
@@ -1386,7 +1386,7 @@ fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()
                 let device = Device { library: &library, id: gpu as i32 };
                 let (rank, world, base) = (6 + gpu, 8, 256u64);
                 let plan = CoordinatorExpertPlan::exlr8(&catalog, "mixed", &[3], 2, gpu, usize::MAX)?;
-                let checked_tp2 = plan.checked(&catalog, root.path(), world, rank)?;
+                let checked_tp2 = plan.checked(Some(&catalog), root.path(), world, rank)?;
                 let mut arenas = vec![0; world];
                 arenas[rank] = base + plan.logical_bytes();
                 let mut builder = Builder::new(root.path(), arenas);

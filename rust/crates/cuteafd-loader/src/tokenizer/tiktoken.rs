@@ -1,5 +1,5 @@
 //! A checkpoint that ships a TikToken BPE (`tiktoken.model`) and no
-//! `tokenizer.json` (Kimi K3) as an in-memory `tokenizers::Tokenizer`: the
+//! `tokenizer.json` (Kimi K3, Qwen4 MoE) as an in-memory `tokenizers::Tokenizer`: the
 //! ranks become a byte-level BPE vocabulary whose merges replay TikToken's
 //! rank order, the official split pattern is the pre-tokenizer, and the
 //! reserved special range is filled exactly as the bundled tokenizer does.
@@ -27,13 +27,29 @@ pub(crate) const KIMI_PATTERN: [&str; 8] = [
 /// `num_reserved_special_tokens` in the bundled tokenizer.
 const KIMI_RESERVED: usize = 256;
 
+const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN4_RESERVED: usize = 276;
+
 /// Whether `snapshot` carries a TikToken tokenizer this reader understands.
 pub fn present(snapshot: &Path) -> bool {
-    snapshot.join("tiktoken.model").is_file() && snapshot.join("tokenization_kimi.py").is_file()
+    snapshot.join("tiktoken.model").is_file()
+        && (snapshot.join("tokenization_kimi.py").is_file() || snapshot.join("tokenization_qwen4.py").is_file())
 }
 
 /// The `tokenizer.json` document for the snapshot's TikToken BPE.
 pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
+    if snapshot.join("tokenization_qwen4.py").is_file() {
+        let config: Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+        ensure!(config["model_type"] == "qwen4_moe", "expected Qwen4 MoE architecture");
+        let metadata: Value = serde_json::from_slice(&std::fs::read(snapshot.join("tokenizer_config.json"))?)?;
+        ensure!(metadata["auto_map"]["AutoTokenizer"][0] == "tokenization_qwen4.Qwen4Tokenizer",
+            "expected checkpoint-native Qwen4Tokenizer");
+        use sha2::{Digest, Sha256};
+        let source = std::fs::read(snapshot.join("tokenization_qwen4.py"))?;
+        ensure!(format!("{:x}", Sha256::digest(source)) == "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+            "unrecognized Qwen4 tokenizer source");
+        return from_ranks(snapshot, QWEN4_PATTERN, QWEN4_RESERVED, Some(248044));
+    }
     let source = std::fs::read_to_string(snapshot.join("tokenization_kimi.py"))
         .context("reading tokenization_kimi.py")?;
     for alternative in KIMI_PATTERN {
@@ -42,6 +58,10 @@ pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
     }
     ensure!(source.contains(&format!("num_reserved_special_tokens = {KIMI_RESERVED}")),
         "tokenization_kimi.py reserves a different special-token count");
+    from_ranks(snapshot, &KIMI_PATTERN.join("|"), KIMI_RESERVED, None)
+}
+
+fn from_ranks(snapshot: &Path, pattern: &str, reserved: usize, expected_base: Option<usize>) -> Result<Value> {
     let ranks = read_ranks(&std::fs::read(snapshot.join("tiktoken.model")).context("reading tiktoken.model")?)?;
     let config: Value = serde_json::from_slice(&std::fs::read(snapshot.join("tokenizer_config.json"))
         .context("reading tokenizer_config.json")?)?;
@@ -50,11 +70,12 @@ pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
         .map(|(id, entry)| Ok((id.parse::<usize>()?, entry["content"].as_str().context("added token content")?.to_owned())))
         .collect::<Result<_>>()?;
     let base = ranks.len();
-    ensure!(named.keys().all(|id| (base..base + KIMI_RESERVED).contains(id)),
-        "named special tokens must lie in the reserved range {base}..{}", base + KIMI_RESERVED);
-    Ok(build(&ranks, (base..base + KIMI_RESERVED)
+    ensure!(expected_base.is_none_or(|expected| expected == base), "unexpected base vocabulary of {base} ranks");
+    ensure!(named.keys().all(|id| (base..base + reserved).contains(id)),
+        "named special tokens must lie in the reserved range {base}..{}", base + reserved);
+    Ok(build(&ranks, (base..base + reserved)
         .map(|id| (id, named.get(&id).cloned().unwrap_or_else(|| format!("<|reserved_token_{id}|>"))))
-        .collect(), &KIMI_PATTERN.join("|")))
+        .collect(), pattern))
 }
 
 /// `base64(token) rank` lines; ranks must be exactly 0..n.

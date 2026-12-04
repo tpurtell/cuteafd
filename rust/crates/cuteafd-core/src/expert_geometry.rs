@@ -358,6 +358,8 @@ impl ExpertGeometry {
     pub const GLM5_FLASH: Self = Self { hidden: 4096, experts: 288, topk: 8, intermediate: 2048, layers: 45, activation: ExpertActivation::SiluClamp10 };
     /// Qwen 3.8 Flash Next (qwen4_exp): 48 routed layers, softmax top-10, SiLU unclamped.
     pub const QWEN4: Self = Self { hidden: 2560, experts: 512, topk: 10, intermediate: 640, layers: 48, activation: ExpertActivation::SiluUnclamped };
+    /// Qwen4-35B-A3B (qwen4_moe): 40 routed layers, softmax top-8 of 256, SiLU unclamped.
+    pub const QWEN4_MOE: Self = Self { hidden: 2048, experts: 256, topk: 8, intermediate: 512, layers: 40, activation: ExpertActivation::SiluUnclamped };
     /// Kimi K3 latent MoE: experts see the 3584-wide `routed_expert_down_proj`
     /// output (not the 7168 residual); routed layers 1..93, sigmoid top-16, Situ.
     pub const KIMI_K3: Self = Self { hidden: 3584, experts: 896, topk: 16, intermediate: 3072, layers: 93, activation: ExpertActivation::Situ4_25 };
@@ -408,6 +410,7 @@ impl ExpertGeometry {
             | (4096, 256, 8, 2048)
             | (6144, 384, 8, 2048)
             | (2560, 512, 10, 640)
+            | (2048, 256, 8, 512)
             | (6144, 128, 4, 6144)
             | (4096, 256, 8, 4096) => ExpertActivation::SiluUnclamped,
             (4096, 352, 8, 1536) => ExpertActivation::SiluPostClamp7,
@@ -508,6 +511,7 @@ impl ExpertGeometry {
             (Self::MIMO_V26_PRO, "mimop"),
             (Self::GLM5_FLASH, "glmf"),
             (Self::QWEN4, "qwen4"),
+            (Self::QWEN4_MOE, "qwen4moe"),
             (Self::STEP5, "step5"),
             (Self::KIMI_K3, "kimik3"),
             (Self::MUSE_SPARK, "muse"),
@@ -934,6 +938,7 @@ mod tests {
             (ExpertGeometry::MIMO_V26_PRO, "mimop", None, FfnActivation::SiluBf16Product { limit: None }, false),
             (ExpertGeometry::GLM5_FLASH, "glmf", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
             (ExpertGeometry::QWEN4, "qwen4", None, FfnActivation::SiluBf16Product { limit: None }, false),
+            (ExpertGeometry::QWEN4_MOE, "qwen4moe", None, FfnActivation::SiluBf16Product { limit: None }, false),
             (ExpertGeometry::KIMI_K3, "kimik3", None, FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) }, false),
             (ExpertGeometry::MISTRAL_LARGE4, "ml4", None, FfnActivation::SiluBf16Product { limit: None }, false),
             (ExpertGeometry::MINIMAX_M3, "minimax", Some(7.0), FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 }, false),
@@ -962,6 +967,7 @@ mod tests {
             }
         }
         assert_eq!(ExpertGeometry::from_wire_dims(8192, 256, 8, 4096, 64), ExpertGeometry::ERGO);
+        assert_eq!(ExpertGeometry::from_wire_dims(2048, 256, 8, 512, 40), ExpertGeometry::QWEN4_MOE);
         assert_eq!(ExpertGeometry::ERGO.partial_reply_bound(1), Some(8 * 8192 * 2));
     }
 

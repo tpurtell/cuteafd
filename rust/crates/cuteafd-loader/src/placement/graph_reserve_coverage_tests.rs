@@ -26,7 +26,7 @@ fn model_family(model: &str) -> GraphFamily {
     let family = [("muse-spark", "muse_spark"), ("kimi-k3", "kimi_k3"), ("mimo-v2", "mimo_v2"),
         ("step-5", "step5"), ("deepseek-v4.1", "deepseek_v41"), ("deepseek-v4-", "deepseek_v4"),
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
-        ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
+        ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen4-", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
         ("qwen3.5-", "qwen3_5"), ("hy4-flash", "hy4_flash"), ("hy4-", "hy4"), ("inkling-2-mini", "inkling2_mini"),
         ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))

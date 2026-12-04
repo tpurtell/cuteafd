@@ -179,7 +179,7 @@ def test_cmake_spark_programs_are_the_union_of_the_enabled_spark_needs():
         < cmake.index('if(CUTEAFD_ENABLE_MUSE_AOT)') < cmake.index('if(CUTEAFD_ENABLE_EXLR8_AOT)\n  # Last')
     assert 'set(CUTEAFD_EXLR8_ROLE coordinator)' in cmake and 'set(CUTEAFD_EXLR8_ROLE spark)' in cmake
     # SM121 builds the Spark programs only (never a family table), and only when a Spark need asks.
-    assert ('MATCHES "^121" AND (CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
+    assert ('MATCHES "^121" AND (CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
             '       AND NOT CUTEAFD_FAMILY_PROGRAMS') in cmake
     assert 'SM121 builds only the Spark programs' in cmake
     assert '--exlr8-family "${exlr8_families}")' in cmake
@@ -262,6 +262,42 @@ def test_ernie55_target_geometry_is_explicit_coordinator_scope(tmp_path):
     fields, error = _program_geometry(tmp_path, CUTEAFD_ENABLE_ERNIE55F_AOT='ON',
                                      CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_CONTEXT_SPLIT_AOT='ONLY')
     assert fields is None and 'ERNIE target programs cannot be exported with context-split ONLY' in error
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='needs cmake')
+def test_qwen4_moe_aot_geometry_is_additive_on_sm120_and_sm121(tmp_path):
+    # Coordinator SM120 solo: BF16 core + SM120 routed W8A8 + shared expert_reply.
+    fields, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_QWEN4_MOE_AOT='ON')
+    assert fields == {'GEOMETRY': 'qwen4moe,qwen4moe_fp8,expert_reply', 'DENSE': '', 'ROLE': 'coordinator'}
+    # OFF leaves existing coordinator tables byte-identical.
+    base, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON', CUTEAFD_ENABLE_GLM_AOT='ON')
+    off, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON', CUTEAFD_ENABLE_GLM_AOT='ON',
+                               CUTEAFD_ENABLE_QWEN4_MOE_AOT='OFF')
+    assert off == base
+    combined, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_KIMIK3_AOT='ON', CUTEAFD_ENABLE_GLM_AOT='ON',
+                                    CUTEAFD_ENABLE_QWEN4_MOE_AOT='ON')
+    assert combined['DENSE'] == base['DENSE']
+    assert combined['GEOMETRY'].replace(',qwen4moe,qwen4moe_fp8', '') == base['GEOMETRY']
+    # Spark SM121 solo: routed W8A8 only (never coordinator core), plus shared expert_reply.
+    spark_solo, _ = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_ENABLE_QWEN4_MOE_AOT='ON')
+    assert spark_solo == {'GEOMETRY': 'qwen4moe_fp8,expert_reply', 'DENSE': '', 'ROLE': 'spark'}
+    spark_plus, _ = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_ENABLE_QWEN4_MOE_AOT='ON',
+                                      CUTEAFD_PARTIAL_REPLY_PROGRAMS='ON')
+    assert spark_plus['GEOMETRY'] == 'expert_partial,qwen4moe_fp8,expert_reply' and spark_plus['ROLE'] == 'spark'
+    # Context-split ONLY is refused cleanly.
+    bad, error = _program_geometry(tmp_path, CUTEAFD_ENABLE_QWEN4_MOE_AOT='ON', CUTEAFD_ENABLE_GLM_AOT='ON',
+                                   CUTEAFD_CONTEXT_SPLIT_AOT='ONLY')
+    assert bad is None and 'Qwen4 MoE programs cannot be exported with context-split ONLY' in error
+    # Both build entrypoints forward CUTEAFD_*_QWEN4_MOE_AOT to both coordinator and Spark legs.
+    wip = (ROOT / 'wip.sh').read_text()
+    assert wip.count('CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}') == 2
+    assert 'CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}' in wip
+    build = (ROOT / 'build.sh').read_text()
+    assert build.count('-e "CUTEAFD_RELEASE_QWEN4_MOE_AOT=${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}"') == 2
+    artifacts = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
+    assert '-DCUTEAFD_ENABLE_QWEN4_MOE_AOT="${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}"' in artifacts
+    wip_artifacts = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
+    assert '-DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot"' in wip_artifacts
 
 
 def test_exporter_forwards_role_to_the_fork_and_appends_last():

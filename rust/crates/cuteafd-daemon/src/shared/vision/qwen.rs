@@ -1,14 +1,19 @@
-//! Qwen 3.8 Flash Next's header-only, biased LayerNorm/GELU tower plan.
+//! Qwen's header-only, biased LayerNorm/GELU tower plan.
 use super::*;
 
 impl TowerSpec {
     pub fn qwen(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
         let v = &cfg["vision_config"];
+        let output_width = match cfg["model_type"].as_str() {
+            Some("qwen4_exp") => 2560,
+            Some("qwen4_moe") => 2048,
+            other => return Err(VisionError::Unsupported(format!("Qwen tower model_type {other:?}"))),
+        };
         for (name, want) in [
             ("depth", 27), ("hidden_size", 1152), ("intermediate_size", 4304),
             ("num_heads", 16), ("num_position_embeddings", 2304),
-            ("out_hidden_size", 2560), ("patch_size", 16),
+            ("out_hidden_size", output_width), ("patch_size", 16),
             ("temporal_patch_size", 2), ("spatial_merge_size", 2),
         ] {
             if v[name].as_u64() != Some(want) {
@@ -17,8 +22,7 @@ impl TowerSpec {
                 )));
             }
         }
-        if cfg["model_type"] != "qwen4_exp"
-            || cfg["text_config"]["hidden_size"] != 2560
+        if cfg["text_config"]["hidden_size"].as_u64() != Some(output_width)
             || cfg["text_config"]["hc_count"] != 4
             || v["hidden_act"] != "gelu_pytorch_tanh"
             || !v["deepstack_visual_indexes"].as_array().is_some_and(Vec::is_empty)
@@ -48,7 +52,7 @@ impl TowerSpec {
             Ok(destination as u64)
         };
         let mut native = VisionSpec {
-            abi_version: 2, reserved: 2, max_tokens: max_tokens as u32, output_width: 2560,
+            abi_version: 2, reserved: 2, max_tokens: max_tokens as u32, output_width: output_width as u32,
             hidden: 1152, depth: 27, heads: 16, kv_heads: 16, head_dim: 72,
             intermediate: 4304, patch_size: 16, merger_width: 4608, norm_eps: 1e-6,
             merger_extra: [NO_VISION_OFFSET; 8], q_norm: vec![NO_VISION_OFFSET; depth],
@@ -82,8 +86,8 @@ impl TowerSpec {
         native.merger_norm_bias = put("merger.norm.bias", &[1152], true)?;
         native.merger_fc1 = put("merger.linear_fc1.weight", &[4608, 4608], false)?;
         native.merger_fc1_bias = put("merger.linear_fc1.bias", &[4608], true)?;
-        native.merger_fc2 = put("merger.linear_fc2.weight", &[2560, 4608], false)?;
-        native.merger_fc2_bias = put("merger.linear_fc2.bias", &[2560], true)?;
+        native.merger_fc2 = put("merger.linear_fc2.weight", &[output_width as usize, 4608], false)?;
+        native.merger_fc2_bias = put("merger.linear_fc2.bias", &[output_width as usize], true)?;
         drop(put);
         if reads.len() != tensors.len() {
             let known: BTreeSet<_> = reads.iter().map(|r| r.metadata.name.as_str()).collect();
@@ -105,11 +109,11 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn snapshot() -> tempfile::TempDir {
+    fn snapshot(kind: &str, width: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = serde_json::json!({"model_type":"qwen4_exp","text_config":{"hidden_size":2560,"hc_count":4},"vision_config":{
+        let cfg = serde_json::json!({"model_type":kind,"text_config":{"hidden_size":width,"hc_count":4},"vision_config":{
             "depth":27,"hidden_size":1152,"intermediate_size":4304,"num_heads":16,
-            "num_position_embeddings":2304,"out_hidden_size":2560,"patch_size":16,
+            "num_position_embeddings":2304,"out_hidden_size":width,"patch_size":16,
             "temporal_patch_size":2,"spatial_merge_size":2,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[]}});
         std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
         let mut end = 0u64;
@@ -135,7 +139,7 @@ mod tests {
         for (name, shape) in [
             ("merger.norm.weight",vec![1152]), ("merger.norm.bias",vec![1152]),
             ("merger.linear_fc1.weight",vec![4608,4608]), ("merger.linear_fc1.bias",vec![4608]),
-            ("merger.linear_fc2.weight",vec![2560,4608]), ("merger.linear_fc2.bias",vec![2560]),
+            ("merger.linear_fc2.weight",vec![width,4608]), ("merger.linear_fc2.bias",vec![width]),
         ] { add(name.into(), shape); }
         let bytes = serde_json::to_vec(&header).unwrap();
         let mut f = File::create(dir.path().join("vision.safetensors")).unwrap();
@@ -150,7 +154,7 @@ mod tests {
     }
     #[test]
     fn qwen_headers_match_biased_head72_tower_without_lm_reads() {
-        let dir = snapshot();
+        let dir = snapshot("qwen4_exp", 2560);
         let spec = TowerSpec::from_snapshot(dir.path(), 4096).unwrap();
         super::super::constants::assert_original_table(&spec);
         super::super::tests::assert_ctypes_spec(dir.path(), "qwen4", &spec);
@@ -182,8 +186,33 @@ mod tests {
         assert!(TowerSpec::qwen(dir.path(), 1024).unwrap_err().to_string().contains("intermediate_size"));
     }
     #[test]
+    fn qwen_moe_tower_requires_its_text_and_merger_width() {
+        let dir = snapshot("qwen4_moe", 2048);
+        let spec = TowerSpec::from_snapshot(dir.path(), 1024).unwrap();
+        assert_eq!(spec.native.output_width, 2048);
+        assert_eq!(spec.reads.len(), 333);
+        let p = dir.path().join("config.json");
+        let mut cfg: serde_json::Value = cuteafd_loader::read_json_file(&p).unwrap();
+        cfg["text_config"]["hidden_size"] = 2560.into();
+        std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(TowerSpec::from_snapshot(dir.path(), 1024).is_err());
+        cfg["vision_config"]["out_hidden_size"] = 2560.into();
+        cfg["model_type"] = "qwen4_exp".into();
+        std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(TowerSpec::from_snapshot(dir.path(), 1024).unwrap_err().to_string().contains("merger.linear_fc2.weight"));
+    }
+
+    #[test]
+    #[ignore = "reads the official Qwen4 MoE checkpoint headers"]
+    fn official_qwen_moe_vision_headers() {
+        let dir = std::env::var_os("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT").unwrap();
+        let spec = TowerSpec::from_snapshot(Path::new(&dir), 1024).unwrap();
+        assert_eq!((spec.native.output_width, spec.native.depth, spec.reads.len()), (2048, 27, 333));
+    }
+
+    #[test]
     fn qwen_rejects_unknown_shards_and_inconsistent_norm_shape() {
-        let dir = snapshot();
+        let dir = snapshot("qwen4_exp", 2560);
         let p = dir.path().join("model.safetensors.index.json");
         let mut index: serde_json::Value = cuteafd_loader::read_json_file(&p).unwrap();
         index["weight_map"]["model.visual.extra.weight"] = "../outside.safetensors".into();

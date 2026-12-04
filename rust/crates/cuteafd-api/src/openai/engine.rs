@@ -86,7 +86,7 @@ pub(crate) fn system_placement(profile: &ModelProfile) -> SystemPlacement {
         ModelEncoding::Inkling(encoding) => encoding.render(&body, &super::inkling2::InklingPromptOptions::default()).is_err(),
         ModelEncoding::Hy4Flash(encoding) => encoding.render(&body, &super::hy4_flash::Hy4PromptOptions::default()).is_err(),
         ModelEncoding::MiniMax(encoding) => encoding.render(&body, &super::minimax::MiniMaxPromptOptions::default()).is_err(),
-        ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) => false,
+        ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Qwen4Moe(_) => false,
     };
     if rejects { SystemPlacement::FirstOnly } else { SystemPlacement::Anywhere }
 }
@@ -418,7 +418,9 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     match enabled {
         Some(enabled) => {
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
-            if enabled { if let Some(e) = effort.filter(|e| !matches!(*e, "none")) { body["reasoning_effort"] = json!(e); } }
+            if matches!(profile.encoding, ModelEncoding::Qwen4Moe(_)) {
+                if let Some(e) = effort { body["reasoning_effort"] = json!(e); }
+            } else if enabled { if let Some(e) = effort.filter(|e| !matches!(*e, "none")) { body["reasoning_effort"] = json!(e); } }
         }
         None => if let Some(e) = effort { body["reasoning_effort"] = json!(e); },
     }

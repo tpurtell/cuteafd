@@ -528,7 +528,7 @@ fn coordinator_native_tp2_halves_land_the_mount_staging_bytes() -> Result<()> {
             assert!(make(admitted - 1).is_err());
             assert!(!plan.native.is_empty() && plan.validation.bytes() == 0);
             let world = 6;
-            let checked = plan.checked(&catalog, &root, world, 4 + gpu)?;
+            let checked = plan.checked(Some(&catalog), &root, world, 4 + gpu)?;
             checked.plan.check(&checked.file_sizes, &checked.arenas)?;
             // Land every run of the plan into a host image of the rank.
             let mut image = vec![0u8; plan.layout.logical_bytes()];
@@ -627,7 +627,7 @@ fn coordinator_mixed_native_backbone_and_dspark_tp2_preserves_sources() -> Resul
         assert_eq!(CoordinatorExpertPlan::native_selected(&catalog, &selections, gpu, bytes)?.layout.bytes(), bytes);
         assert!(CoordinatorExpertPlan::native_selected(&catalog, &selections, gpu, bytes - 1).is_err());
         assert!(CoordinatorExpertPlan::native_selected(&catalog, &selections, 1 - gpu, bytes).is_err());
-        let checked = plan.checked(&catalog, root.path(), 8, 6 + gpu)?;
+        let checked = plan.checked(Some(&catalog), root.path(), 8, 6 + gpu)?;
         checked.plan.check(&checked.file_sizes, &checked.arenas)?;
         let mut steps = plan.scales.steps.iter();
         for (region, (&selection, planes)) in selections.iter().zip(&plan.native).enumerate() {
@@ -707,7 +707,7 @@ fn coordinator_nvfp4_whole_and_tp2_plan_scalar_tails_without_mount_reads() -> Re
         let scalars = 2 * catalog.routed_experts().experts * 24;
         assert_eq!(plan.layout.logical_bytes(), bytes + scalars);
         assert_eq!(plan.host_bytes()?, scalars + catalog.routed_experts().experts * 128);
-        let checked = plan.checked(&catalog, root.path(), 6, 4 + rank)?;
+        let checked = plan.checked(Some(&catalog), root.path(), 6, 4 + rank)?;
         checked.plan.check(&checked.file_sizes, &checked.arenas)?;
         let tail = checked.plan.entries.iter().filter(|entry| entry.dst_base >= bytes as u64)
             .map(|entry| {

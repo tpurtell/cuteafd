@@ -67,8 +67,8 @@ pub fn checkpoint_resident_bytes(checkpoint: &Checkpoint, cfg: &Qwen4Config,
         else if let Some(layer) = role.layer { out.layer_bytes[layer] += bytes; }
         else { out.entry_bytes += bytes; }
     }
-    // Shared gate/up/gate row concatenation: 1281 source rows, 1296 resident rows.
-    let padding = (1296usize.saturating_sub(2 * cfg.shared_intermediate + 1) * cfg.hidden * 2) as u64;
+    let shared = crate::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+    let padding = (shared.padding_rows * cfg.hidden * 2) as u64;
     if mtp { out.mtp_bytes += padding; }
     for (layer, bytes) in out.layer_bytes.iter_mut().enumerate() {
         let projections = super::layer_projections(cfg, cfg.attention[layer], Some(layer));

@@ -13,11 +13,13 @@ pub(super) enum Weights<'a> {
     Exl3(Rc<Vec<Exl3Weights<'a>>>),
     Fp8(Vec<Rc<Fp8Weights<'a>>>),
     Exlr8(Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>),
+    Qwen4Moe(super::qwen4_moe::Qwen4MoeWeights<'a>),
 }
 
 impl<'a> Weights<'a> {
     pub(super) fn load_inventory(&self) -> Vec<cuteafd_core::expert_geometry::SparkAllocationTerm> {
         let budgets: Vec<_> = match self {
+            Self::Qwen4Moe(weights) => return weights.load_inventory(),
             Self::Full(weights) => weights.iter().map(|w| w.budget).collect(),
             Self::Exl3(weights) => weights.iter().map(|w| w.budget).collect(),
             Self::Fp8(_) => return vec![],
@@ -50,6 +52,7 @@ impl<'a> Weights<'a> {
             Self::Exlr8(weights) => weights.len(),
             Self::Exl3(weights) => weights.len(),
             Self::Fp8(experts) => experts.iter().map(|group| group.layers.len()).sum(),
+            Self::Qwen4Moe(weights) => weights.len(),
         }
     }
     pub(super) fn layer_ids(&self) -> Result<Vec<usize>> {
@@ -65,12 +68,14 @@ impl<'a> Weights<'a> {
                 ids.sort_unstable();
                 Ok(ids)
             },
+            Self::Qwen4Moe(weights) => Ok(weights.layer_ids()),
         }
     }
 
     pub(super) fn loaded_residency(&self, library: &NativeLibrary, capacity: u32)
         -> Result<(u64, Vec<cuteafd_core::SparkSlice>)> {
         use cuteafd_core::SparkSlice;
+        if let Self::Qwen4Moe(weights) = self { return weights.loaded_residency(library); }
         let mut resident = 0u64;
         let mut slices = Vec::with_capacity(self.len());
         match self {
@@ -117,6 +122,7 @@ impl<'a> Weights<'a> {
                     }
                 }
             }
+            Self::Qwen4Moe(_) => unreachable!("reported above"),
         }
         // Payload views omit alignment gaps. Report the retained physical roots
         // once, for both mount arenas and unchanged ReadyArena push owners.
@@ -140,6 +146,7 @@ impl<'a> Weights<'a> {
                     weight.allocation_receipts(&mut inventory, &format!("layer.{}", weight.layer))?;
                 }
             },
+            Self::Qwen4Moe(_) => unreachable!("reported above"),
         }
         let physical = super::super::weight_layout::backing_bytes(&inventory.receipts)?;
         ensure!(physical >= resident, "Spark physical roots undercount expert payload");
@@ -149,6 +156,7 @@ impl<'a> Weights<'a> {
 
     pub(super) fn validate_ingress(&self, library: &NativeLibrary,
         model: &cuteafd_transport::worker_selection::ModelAdmission) -> Result<()> {
+        if let Self::Qwen4Moe(_) = self { return super::qwen4_moe::Qwen4MoeWeights::validate_ingress(model); }
         if matches!(self, Self::Exlr8(_)) {
             ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32),
                 "EXLR8 backend requires FP8 K32 ingress");
@@ -165,7 +173,7 @@ impl<'a> Weights<'a> {
                 super::super::exl3::execution::Exl3InputFormat::Bf16 => (false, true),
                 super::super::exl3::execution::Exl3InputFormat::Fp8K32 => (true, false),
             },
-            Self::Exlr8(_) => unreachable!("validated above"),
+            Self::Exlr8(_) | Self::Qwen4Moe(_) => unreachable!("validated above"),
             Self::Fp8(experts) => (
                 experts.iter().all(|group| group.wire_input()),
                 experts.iter().all(|group| !group.module.info().nvfp4_input
@@ -195,7 +203,8 @@ impl<'a> Weights<'a> {
             Self::Full(weights) => weights.first().map(|weight| weight.intermediate()),
             // EXL3 packs its own tiered layout; the logical intermediate is the
             // checkpoint's own value, reported by the EXL3 weights themselves.
-            Self::Exl3(_) | Self::Exlr8(_) => None,
+            // Qwen4 MoE stores whole units per present expert; its slices report their width.
+            Self::Exl3(_) | Self::Exlr8(_) | Self::Qwen4Moe(_) => None,
             Self::Fp8(experts) => experts.first().map(|group| group.module.info().slice)
                 .filter(|width| experts.iter().all(|group| group.module.info().slice == *width)),
         }
@@ -247,6 +256,7 @@ impl<'a> Weights<'a> {
                 .context("staged input plane, tables and merged arena exceed device budget")?
         } else { remaining };
         Ok(match self {
+            Self::Qwen4Moe(weights) => Execution::Qwen4Moe(weights.worker(library, config, extent, remaining)?),
             Self::Exlr8(weights) => Execution::Exlr8(super::exlr8::Worker::new(library,
                 modules.exlr8()?, weights, config, remaining)?),
             Self::Full(weights) => {
@@ -412,6 +422,7 @@ pub(super) enum Execution<'w, 'a> {
     Exl3(Exl3Worker<'a>),
     Fp8(Fp8Groups<'a>),
     Exlr8(super::exlr8::Worker<'w, 'a>),
+    Qwen4Moe(super::qwen4_moe::Worker<'w, 'a>),
 }
 impl<'w, 'a> Execution<'w, 'a> {
     /// Allocate a prefill owner's merged-wave staging after `defer` (FP8
@@ -421,7 +432,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.prepare_waves(extent),
             Self::Full(execution) => execution.prepare_waves(extent),
             Self::Exlr8(execution) => execution.prepare_waves(extent),
-            Self::Fp8(_) => Ok(()),
+            Self::Fp8(_) | Self::Qwen4Moe(_) => Ok(()),
         }
     }
 
@@ -435,6 +446,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.flush_staged(),
             Self::Full(execution) => execution.flush_staged(),
             Self::Exlr8(execution) => execution.flush_staged(),
+            Self::Qwen4Moe(_) => Ok(()),
         }
     }
     pub(super) fn has_staged(&self) -> bool {
@@ -443,6 +455,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.has_staged(),
             Self::Full(execution) => execution.has_staged(),
             Self::Exlr8(execution) => execution.has_staged(),
+            Self::Qwen4Moe(_) => false,
         }
     }
     pub(super) fn cancel_staged(&mut self, input_address: usize) -> Result<bool> {
@@ -461,6 +474,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.cancel_staged(input_address),
             Self::Full(execution) => execution.cancel_staged(input_address),
             Self::Exlr8(execution) => execution.cancel_staged(input_address),
+            Self::Qwen4Moe(_) => Ok(false),
         }
     }
 
@@ -471,6 +485,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.installed_grouping(loaded, rank).map(Some),
             Self::Fp8(execution) => execution.installed_grouping(loaded, rank).map(Some),
             Self::Exlr8(execution) => execution.grouping(loaded, rank).map(Some),
+            Self::Qwen4Moe(execution) => execution.installed_grouping(loaded, rank).map(Some),
         }
     }
     /// Mapped requests return queued; each reply waits for its own unit fence.
@@ -484,6 +499,7 @@ impl<'w, 'a> Execution<'w, 'a> {
                 for worker in &mut groups.workers { worker.defer(units, staging_rows, owner)?; }
             },
             Self::Exlr8(execution) => execution.defer(units, staging_rows, owner)?,
+            Self::Qwen4Moe(execution) => execution.defer(units, staging_rows, owner)?,
         }
         Ok(())
     }
@@ -492,6 +508,7 @@ impl<'w, 'a> Execution<'w, 'a> {
     pub(super) fn complete(&mut self) -> Result<Option<crate::shared::experts::execution::timing::UnitPace>> {
         match self {
             Self::Exlr8(execution) => execution.complete(),
+            Self::Qwen4Moe(execution) => execution.complete(),
             Self::Exl3(execution) => execution.complete(),
             Self::Full(execution) => execution.complete(),
             Self::Fp8(groups) => {
@@ -509,6 +526,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.stream_idle(),
             Self::Fp8(groups) => groups.stream_idle(),
             Self::Exlr8(execution) => execution.stream_idle(),
+            Self::Qwen4Moe(execution) => execution.stream_idle(),
         }
     }
     /// Blocking teardown/host fallback only; ordinary completion polls unit fences.
@@ -518,6 +536,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.synchronize(),
             Self::Fp8(groups) => groups.workers.first().context("FP8 owner has no groups")?.synchronize(),
             Self::Exlr8(execution) => execution.synchronize(),
+            Self::Qwen4Moe(execution) => execution.synchronize(),
         }
     }
     pub(super) fn unit_ready(&self) -> Result<bool> {
@@ -527,6 +546,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Fp8(groups) => groups.pending_groups.front().map_or(Ok(true),
                 |&(group, _)| groups.workers[group].unit_ready()),
             Self::Exlr8(execution) => execution.unit_ready(),
+            Self::Qwen4Moe(execution) => execution.unit_ready(),
         }
     }
     pub(super) fn bind_layer(&mut self, weights: &'w Weights<'a>, index: usize) -> Result<()> {
@@ -539,6 +559,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             (Self::Exl3(execution), Weights::Exl3(_)) => execution.bind_layer(index),
             (Self::Fp8(execution), Weights::Fp8(_)) => execution.bind_layer(index),
             (Self::Exlr8(execution), Weights::Exlr8(_)) => execution.bind_layer(index),
+            (Self::Qwen4Moe(execution), Weights::Qwen4Moe(_)) => execution.bind_layer(index),
             _ => anyhow::bail!("expert backend/weight mismatch"),
         }
     }
@@ -550,6 +571,8 @@ impl<'w, 'a> Execution<'w, 'a> {
         match self {
             // SAFETY: the caller retains every mapped owner through the worker drain.
             Self::Exlr8(execution) => unsafe { execution.execute_mapped(request, executor_id, exchange, mapped) },
+            // SAFETY: the worker queues its copies and launches from this retained frame on its owner stream.
+            Self::Qwen4Moe(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
             // SAFETY: each backend queues copies from this retained frame on its owner stream.
             Self::Full(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
             Self::Exl3(execution) => unsafe { execution.execute_mapped_payload(request, executor_id, exchange, mapped) },
@@ -582,6 +605,7 @@ impl<'w, 'a> Execution<'w, 'a> {
                 execution.execute_mapped_request(request, executor_id, exchange, slot, hidden)
             }
             Self::Fp8(execution) => execution.execute_mapped_request(request, executor_id, exchange, slot, hidden),
+            Self::Qwen4Moe(execution) => execution.execute_mapped_request(request, executor_id, exchange, slot, hidden),
             Self::Exlr8(_) => Ok(None),
         }
     }
@@ -618,6 +642,8 @@ impl<'w, 'a> Execution<'w, 'a> {
                 execution.execute_host_chunks(request, executor_id, exchange, row_indices, max_frame_bytes, sink)
             }
             Self::Exlr8(execution) => execution.execute_host_chunks(request, executor_id, exchange,
+                row_indices, max_frame_bytes, sink),
+            Self::Qwen4Moe(execution) => execution.execute_host_chunks(request, executor_id, exchange,
                 row_indices, max_frame_bytes, sink),
         }
     }

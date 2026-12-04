@@ -56,6 +56,7 @@ family_kv_caches() {
     # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16).
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
+    qwen4_moe) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
@@ -286,8 +287,8 @@ EOF
     _spark_slot_keys HOST LANE_A
     return
   fi
-  [[ "$1" == mimo_v2 || "$1" == glm5 ]] || printf '%s\n' PREFILL_BATCH_TOKENS
-  [[ "$1" == glm5 ]] || printf '%s\n' CHAT_TEMPLATE_FROM EXPERT_INPUT
+  [[ "$1" == mimo_v2 || "$1" == glm5 || "$1" == qwen4_moe ]] || printf '%s\n' PREFILL_BATCH_TOKENS
+  [[ "$1" == glm5 || "$1" == qwen4_moe ]] || printf '%s\n' CHAT_TEMPLATE_FROM EXPERT_INPUT
   cat <<'EOF'
 VISION_REPLICAS
 RDMA_BOND_BALANCE
@@ -457,12 +458,28 @@ L2_PREFETCH
 FP8_SCALES
 EOF
       ;;
+    qwen4_moe)
+      cat <<'EOF'
+GPU_GRAPH_RESERVE
+GPU_GRAPH_RESERVE_EXTRA
+GPU_GRAPH_RESERVE_EXTRA_CAP
+SPARK_GRAPH_RESERVE
+GRAPH_TRACE
+PREFILL_PACKING
+PREFILL_ROWS
+PREFILL_WAVES
+SPECULATOR_DEPTH
+MEDIA_CACHE_BYTES
+L2_PREFETCH
+FP8_SCALES
+EOF
+      ;;
   esac
 }
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
 family_prefill_mode() {
   case "$1" in
-    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|deepseek_v4|deepseek_v41) echo units ;;
+    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41) echo units ;;
     glm5|glm5_flash|mimo_v2|ernie55_flash) echo units-span ;;
     *) echo legacy ;;
   esac

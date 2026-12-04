@@ -1,0 +1,155 @@
+{
+  "family": "qwen4moe",
+  "op": "routed_w8a8",
+  "name": "qwen4moe_fp8_LYnRmZ_L9qBeoOBQCork5Nx_So5fJbfMYUAZQ-K6sVc",
+  "capacity_rows": 64,
+  "pointers": [
+    {
+      "name": "x",
+      "dtype": "bfloat16",
+      "shape": "[rows,2048]",
+      "role": "in"
+    },
+    {
+      "name": "ids",
+      "dtype": "int32",
+      "shape": "[rows,8]",
+      "role": "in"
+    },
+    {
+      "name": "weights",
+      "dtype": "bfloat16",
+      "shape": "[rows,8]",
+      "role": "in"
+    },
+    {
+      "name": "first_unit",
+      "dtype": "int16",
+      "shape": "[256]",
+      "role": "in"
+    },
+    {
+      "name": "gate",
+      "dtype": "float8_e4m3fn",
+      "shape": "[205,128,2048]",
+      "role": "in"
+    },
+    {
+      "name": "gate_scale",
+      "dtype": "float32",
+      "shape": "[205,1,16]",
+      "role": "in"
+    },
+    {
+      "name": "up",
+      "dtype": "float8_e4m3fn",
+      "shape": "[205,128,2048]",
+      "role": "in"
+    },
+    {
+      "name": "up_scale",
+      "dtype": "float32",
+      "shape": "[205,1,16]",
+      "role": "in"
+    },
+    {
+      "name": "down",
+      "dtype": "float8_e4m3fn",
+      "shape": "[205,2048,128]",
+      "role": "in"
+    },
+    {
+      "name": "down_scale",
+      "dtype": "float32",
+      "shape": "[205,16,1]",
+      "role": "in"
+    },
+    {
+      "name": "out",
+      "dtype": "bfloat16",
+      "shape": "[rows,2048]",
+      "role": "out"
+    },
+    {
+      "name": "scratch",
+      "dtype": "uint8",
+      "shape": "[scratch_bytes]",
+      "role": "scratch"
+    }
+  ],
+  "scalars": [
+    {
+      "name": "rows",
+      "type": "int32"
+    }
+  ],
+  "scratch_bytes_at_capacity": {
+    "scratch": 2572880
+  },
+  "geometry": {
+    "arch": 120,
+    "object_sha256": "d6d158ebab08c119a61898fae7b9075765e498db4768b4f94d7bfc556f9053dd",
+    "receipt_sha256": "2d89d1999fcbf6a05ea0e0500a8ae4e4dc7f4a8e5f25b7cc61401943e2bab157",
+    "rank_geometry": {
+      "recipe": "qwen4moe:fp8",
+      "hidden": 2048,
+      "intermediate": 512,
+      "experts": 256,
+      "top_k": 8,
+      "units_per_expert": 1,
+      "owned_units": 205,
+      "max_rows": 64,
+      "unit_order": "ascending_expert_then_logical_unit",
+      "activation": "dynamic_e4m3_f32_k128",
+      "weight_scale": "f32_128x128",
+      "wire": "bf16",
+      "tile_m": 16,
+      "scratch_regions": {
+        "local_ids": [
+          0,
+          2048
+        ],
+        "sorted_slots": [
+          2048,
+          512
+        ],
+        "meta": [
+          2560,
+          4176
+        ],
+        "pair_row": [
+          6736,
+          2048
+        ],
+        "pair_pos": [
+          8784,
+          2048
+        ],
+        "x8": [
+          10832,
+          131072
+        ],
+        "x_scales": [
+          141904,
+          4096
+        ],
+        "gate_up": [
+          146000,
+          262144
+        ],
+        "act8": [
+          408144,
+          65536
+        ],
+        "act_scales": [
+          473680,
+          2048
+        ],
+        "down_out": [
+          475728,
+          2097152
+        ]
+      }
+    }
+  }
+}

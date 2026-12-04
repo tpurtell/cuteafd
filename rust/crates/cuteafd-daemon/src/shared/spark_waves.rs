@@ -155,11 +155,37 @@ impl ReplyReduction<'_> {
                 Scalar::I32(i32::try_from(self.hidden)?), Scalar::I32(i32::try_from(self.ranks)?),
                 Scalar::I32(i32::from(!shared.is_null())), Scalar::I32(-1)], stream) }
         } else {
-            // SAFETY: this binding only selects the native reducer for BF16 units.
-            unsafe { library.v41_compact_reducer()?.reduce_planes(self.planes, self.ranks, shared,
-                output, u32::try_from(rows)?, stream) }
+            ensure!(rows > 0, "reply reduction needs at least one row");
+            let reducer = library.v41_compact_reducer()?;
+            for (first, count) in native_reducer_launches(rows) {
+                let offset = first * self.hidden;
+                // SAFETY: every active plane, `shared` and `output` hold `rows` BF16 rows of
+                // `hidden`, so each launch reads and writes its own disjoint row range.
+                unsafe {
+                    reducer.reduce_planes(self.planes.map(|plane| if plane.is_null() { plane } else { plane.add(offset) }),
+                        self.ranks, if shared.is_null() { shared } else { shared.add(offset) }, output.add(offset),
+                        u32::try_from(count)?, stream)?;
+                }
+            }
+            Ok(())
         }
     }
+}
+
+/// Rows one native BF16 plane reduction launch accepts (`reduce_planes`).
+pub(crate) const NATIVE_REDUCER_ROWS: usize = 4096;
+
+/// `(first row, rows)` of the consecutive launches that reduce a wave of `rows`
+/// rank-combined BF16 rows. Rows reduce independently, so the split is exact.
+pub(crate) fn native_reducer_launches(rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    row_launches(rows, NATIVE_REDUCER_ROWS)
+}
+
+/// `(first row, rows)` of consecutive launches over disjoint row ranges, each at most
+/// `cap` rows. Only for row-independent operations, where the split is exact.
+pub(crate) fn row_launches(rows: usize, cap: usize) -> impl Iterator<Item = (usize, usize)> {
+    assert!(cap > 0, "row launch cap must be positive");
+    (0..rows).step_by(cap).map(move |first| (first, (rows - first).min(cap)))
 }
 
 /// The odd/even choice of the first output keeps each addition disjoint

@@ -29,8 +29,11 @@ else:
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
+# Official Qwen4-35B-A3B-FP8 release, for offline scope derivation without local config.json.
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8',)
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
-                        qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3', muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
+                        qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
+                        muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
                         ernie55_flash='ERNIE55F')
 # Families whose bundled vision tower runs the shared BF16 attention exports
@@ -647,6 +650,14 @@ def family_scopes(cards, config_reader):
                 if not 1 <= count <= 8:
                     raise ValueError(f'invalid Spark TP {count}')
                 counts.add(f"ernie55f={count}")
+        if family == 'qwen4_moe':
+            # Qwen4-35B-A3B-FP8 coordinator (46 BF16 core templates + 32 widened SM120
+            # routed W8A8 programs) and Spark (32 widened SM121 routed W8A8 programs)
+            # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
+            # expert packages.
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Spark TP {count}')
+            env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
         # EXLR8 checkpoints retain family coordinator programs without expert packages.
         exlr8 = bool(values.get('EXLR8_MANIFEST'))
         if exlr8:
@@ -737,6 +748,8 @@ def config_family(values):
         return declared
     if model in V41_RELEASES:
         return 'deepseek_v41'
+    if model in QWEN4_MOE_RELEASES:
+        return 'qwen4_moe'
     raise ValueError(f'cannot derive WIP AOT family for {model}: checkpoint config.json is missing; '
                      'download its metadata or set FAMILY in the build config')
 
@@ -789,7 +802,65 @@ def ernie55_target_manifest_ok(manifest):
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
 
 
-def check_programs(family, path):
+def qwen4_moe_role_contract(repo: Path | None = None):
+    """Widened 32-program W8A8 + 46-template core inventory contract for Qwen4-35B-A3B-FP8."""
+    root = Path(__file__).resolve().parents[2] if repo is None else Path(repo)
+    role_ids = json.loads((root / 'rust/crates/cuteafd-loader/tests/fixtures/qwen4_moe_expected_role_ids.json').read_text())
+    core_specs = json.loads((root / 'rust/crates/cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json').read_text())
+    core_names = sorted(row['name'] for row in core_specs)
+    if len(core_names) != 46 or len(set(core_names)) != 46:
+        raise ValueError('invalid Qwen4 MoE 46-template core fixture inventory')
+    contract = {}
+    for role, expected_sm in (('coordinator', 120), ('spark', 121)):
+        spec = role_ids['roles'][role]
+        rows = spec['expected_table_rows']
+        routed = {row['table_name']: [row['receipt_sha256'], row['object_sha256']] for row in rows}
+        if spec['sm'] != expected_sm or len(rows) != 32 or len(routed) != 32:
+            raise ValueError(f'invalid Qwen4 MoE widened 32-program {role} role fixture')
+        contract[role] = {
+            'sm': expected_sm,
+            'core': core_names if role == 'coordinator' else [],
+            'routed': routed,
+        }
+    return contract
+
+
+def qwen4_moe_manifest_ok(manifest, role='coordinator', contract=None):
+    """Seal only the widened 32-program W8A8 (+ 46-template SM120 core) Qwen4 MoE inventory."""
+    role_key = 'spark' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
+    spec = (qwen4_moe_role_contract()[role_key] if contract is None
+            else contract[role_key] if role_key in contract else contract)
+    expected_core = set(spec['core'])
+    expected_routed = spec['routed']
+    expected_sm = spec['sm']
+    programs = [p for p in manifest.get('programs', [])
+                if isinstance(p, dict) and p.get('family') == 'qwen4moe']
+    names = [p.get('name') for p in programs]
+    if len(names) != len(set(names)) or len(names) != len(expected_core) + len(expected_routed):
+        return False
+    core_seen = set()
+    routed_seen = set()
+    for program in programs:
+        name = program.get('name')
+        if name in expected_routed:
+            geom = program.get('geometry') if isinstance(program.get('geometry'), dict) else {}
+            receipt_sha, object_sha = expected_routed[name]
+            if (program.get('op') != 'routed_w8a8'
+                    or geom.get('arch') != expected_sm
+                    or geom.get('receipt_sha256') != receipt_sha
+                    or geom.get('object_sha256') != object_sha):
+                return False
+            routed_seen.add(name)
+        elif name in expected_core:
+            if program.get('op') == 'routed_w8a8':
+                return False
+            core_seen.add(name)
+        else:
+            return False
+    return core_seen == expected_core and routed_seen == set(expected_routed)
+
+
+def check_programs(family, path, role='coordinator'):
     require_mapping(family)
     switch = PROGRAM_SWITCHES.get(family)
     if switch is None:
@@ -799,19 +870,27 @@ def check_programs(family, path):
         programs = manifest.get('programs')
     except (OSError, ValueError, AttributeError):
         programs = None
+    slot_label = 'Spark expert' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
     if not isinstance(programs, list) or not programs:
-        raise ValueError(f'cannot seal coordinator slot for {family}: {path} has no programs; '
+        raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
+    if family == 'qwen4_moe' and not qwen4_moe_manifest_ok(manifest, role=role):
+        detail = ('widened 32-program SM121 W8A8 Spark'
+                  if role in ('spark', 'expert', 'spark-expert')
+                  else 'widened 32-program SM120 W8A8 and 46-template core coordinator')
+        raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} lacks the {detail} '
+                         f'Qwen4 MoE inventory; enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
-    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash'}) or None
+    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe'}) or None
     parser.add_argument('--family', choices=family_choices)
+    parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)
     parser.add_argument('--print-hf-home', action='store_true')
     parser.add_argument('--resolve-revision', action='store_true')
@@ -832,7 +911,7 @@ def main():
         elif args.check_programs:
             if not args.family:
                 parser.error('--check-programs requires --family')
-            check_programs(args.family, args.check_programs)
+            check_programs(args.family, args.check_programs, role=args.role)
         else:
             if not args.config:
                 parser.error('--config is required')

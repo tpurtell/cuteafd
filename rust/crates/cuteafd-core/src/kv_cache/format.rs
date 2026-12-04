@@ -739,7 +739,7 @@ pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, slidin
 pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&str>) -> Result<(), KvFormatError> {
     use KvPrecision::*;
     let inkling = matches!(family, "inkling2" | "inkling2_mini");
-    if !(inkling || matches!(family, "qwen4" | "qwen3_5" | "minimax_m3")) {
+    if !(inkling || matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5" | "minimax_m3")) {
         return Ok(());
     }
     if let Some(global) = set.gqa {
@@ -756,7 +756,7 @@ pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&st
     }
     if let Some(draft) = draft {
         match family {
-            "qwen4" => { draft.parse::<KvPrecision>()?; }
+            "qwen4" | "qwen4_moe" => { draft.parse::<KvPrecision>()?; }
             "minimax_m3" => { GqaPlaneKvLayout::parse_float_draft(draft)?; }
             _ => { parse_single_kv::<GqaPlaneKvLayout>(draft)?; }
         }

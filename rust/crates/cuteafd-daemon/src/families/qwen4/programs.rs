@@ -1,30 +1,85 @@
 //! Checkpoint/AOT geometry agreement before loading Qwen modules or allocating state.
+mod moe;
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen4::{kv_record_program, Qwen4Config};
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, kv_record_operation, Qwen4Config};
 use serde_json::{json, Value};
 
-pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
-    cfg.check_programs()?;
-    for name in programs.names().filter(|name| cuteafd_loader::families::qwen4::selected_program(name, layout)) {
-        validate(cfg, context, programs.spec(name)?)?;
+pub(super) fn prefix(arch: Qwen4Architecture) -> &'static str {
+    match arch {
+        Qwen4Architecture::FlashNext => "qwen4_",
+        Qwen4Architecture::Moe => "qwen4moe_",
     }
+}
+
+// Fixed launch names stay static, including the symbol retained by each GDN replay bank.
+macro_rules! fixed_programs {
+    ($($variant:ident => $op:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        pub(super) enum FixedProgram { $($variant),+ }
+
+        impl FixedProgram {
+            pub(super) fn name(self, arch: Qwen4Architecture) -> &'static str {
+                match (self, arch) {
+                    $((Self::$variant, Qwen4Architecture::FlashNext) => concat!("qwen4_", $op),
+                      (Self::$variant, Qwen4Architecture::Moe) => concat!("qwen4moe_", $op),)+
+                }
+            }
+        }
+    };
+}
+
+fixed_programs! {
+    HcPre => "hc_pre", HcPostPre => "hc_post_pre", HcPost => "hc_post", Head => "head",
+    Feedback => "mtp_feedback", Shared => "shared", Add => "add", Scores => "router_scores",
+    IndexExpand => "index_expand", PleFp8 => "ple_fp8", GdnCommit => "gdn_commit",
+    GdnCommit128 => "gdn_commit_m128", PleCommit => "ple_commit", PleCommit128 => "ple_commit_m128",
+}
+
+pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
+    if arch == Qwen4Architecture::FlashNext {
+        return cuteafd_loader::families::qwen4::selected_program(name, layout);
+    }
+    name.strip_prefix(prefix(arch)).is_some_and(|op| {
+        // Rank-bound routed experts are owned and validated by the expert runtime.
+        !moe::is_routed_receipt(op)
+            && kv_record_operation(op).is_none_or(|record| record == layout)
+    })
+}
+
+pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
+    let names = programs.names().filter(|name| selected(cfg.architecture, name, layout));
+    validate_inventory(cfg, context, layout, names, |name| programs.spec(name))
+}
+
+fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd_core::GqaRowServingLayout,
+    selected_names: impl IntoIterator<Item = &'a str>, spec: impl Fn(&str) -> Result<&'b ProgramSpec>) -> Result<()> {
+    if cfg.architecture == Qwen4Architecture::FlashNext {
+        cfg.check_programs()?;
+    } else {
+        for name in moe::required(layout) { spec(&name)?; }
+    }
+    for name in selected_names { validate(cfg, context, spec(name)?)?; }
     Ok(())
 }
 
-pub(super) fn packed_inventory<'a>(required: impl IntoIterator<Item = &'a str>)
+pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoIterator<Item = &'a str>)
     -> Result<Vec<(&'a str, crate::shared::prefill_packing::ProgramRows)>> {
     use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::*};
     let required = required.into_iter().collect::<Vec<_>>();
     let inventory = required.iter().map(|&name| {
-        let op = name.strip_prefix("qwen4_").ok_or_else(|| anyhow::anyhow!("Qwen program prefix"))?;
+        let op = name.strip_prefix(prefix(arch)).ok_or_else(|| anyhow::anyhow!("Qwen program prefix"))?;
         let role = match op {
-            "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add"
-                | "ple_bf16" | "ple_fp8" | "expert_input_quant" => PackedRows,
-            "head" | "head_fp8" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
+            "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add" | "ple_fp8" => PackedRows,
+            "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
+            "head_fp8" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
+            "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
-            _ if kv_record_program(name).is_some() => SequenceLocal,
-            _ if ["gdn_", "attn_projection_", "index_topk_", "attn_o_"]
+            _ if kv_record_operation(op).is_some() => SequenceLocal,
+            _ if arch == Qwen4Architecture::Moe && op.rsplit_once("_m").is_some_and(|(stem, rows)|
+                matches!(stem, "gdn" | "attn_projection" | "index_topk" | "attn_o")
+                    && matches!(rows, "64" | "128" | "4096")) => SequenceLocal,
+            _ if arch == Qwen4Architecture::FlashNext && ["gdn_", "attn_projection_", "index_topk_", "attn_o_"]
                 .iter().any(|stem| op.starts_with(stem)) => SequenceLocal,
             _ => bail!("Qwen program {name} lacks an explicit packed row role"),
         };
@@ -39,12 +94,13 @@ pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
 }
 
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
-    let op = name.strip_prefix("qwen4_").unwrap_or(name);
+    let prefix = prefix(cfg.architecture);
+    let op = name.strip_prefix(prefix).ok_or_else(|| anyhow::anyhow!("{name}: expected {prefix} program namespace"))?;
     let (stem, rows) = match op.rsplit_once("_m") {
         Some((stem, rows)) => (stem, Some(rows.parse::<usize>()?)),
         None => (op, None),
     };
-    let record = kv_record_program(name);
+    let record = kv_record_operation(op);
     let stem = if let Some(layout) = record { stem.strip_suffix(layout.program_suffix()).expect("record name") } else { stem };
     let (stem, weights) = if let Some(stem) = stem.strip_suffix("_w8") { (stem, json!("only")) }
         else if let Some(stem) = stem.strip_suffix("_fp8").filter(|_| rows.is_some()) { (stem, json!(true)) }
@@ -75,9 +131,12 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "head_fp8" => json!({"hidden":cfg.hidden,"vocab":cfg.vocab_size,"max_rows":64}),
         "mtp_feedback" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
         "router_scores" => json!({"hidden":cfg.hidden,"experts":cfg.experts,"top_k":cfg.topk}),
-        "shared" => json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":2 * cfg.shared_intermediate + 16}),
+        "shared" => {
+            let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+            json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":layout.rows})
+        }
         "add" => json!({"hidden":cfg.hidden}),
-        "expert_input_quant" => json!({"hidden":cfg.hidden,"row_bytes":cfg.hidden + cfg.hidden / 32,
+        "expert_input_quant" if cfg.architecture == Qwen4Architecture::FlashNext => json!({"hidden":cfg.hidden,"row_bytes":cfg.hidden + cfg.hidden / 32,
             "expected_m":80,"amax_floor":1e-4}),
         "ple_bf16" | "ple_fp8" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,
             "rows_per_token":cfg.ple_rows(),"row_dim":cfg.ple_dim / cfg.ple_rows(),"taps":cfg.ple_conv,
@@ -120,11 +179,22 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         geometry["kv_format"] = json!(layout.label());
         geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
     }
+    if cfg.architecture == Qwen4Architecture::Moe {
+        match stem {
+            "router_scores" => geometry["logits_rounding"] = json!("bf16_before_fp32_softmax"),
+            "sparse_gqa" => geometry["reduction"] = json!("direct"),
+            "gdn" => geometry["chunked_min_rows"] = Value::Null,
+            _ => {}
+        }
+    }
     Ok(geometry)
 }
 
 fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()> {
     let expected = expected(cfg, &spec.name)?;
+    if cfg.architecture == Qwen4Architecture::Moe {
+        moe::validate_abi(spec.name.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
+    }
     for (key, value) in expected.as_object().expect("geometry object") {
         let actual = spec.geometry.get(key);
         // JSON preserves integer vs float representation; numerical fields need value equality.
@@ -134,11 +204,11 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
         if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
-            || spec.name.starts_with("qwen4_attn_post") {
+            || spec.name.contains("_attn_post") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
     }
-    if spec.name.starts_with("qwen4_index_topk_") {
+    if spec.name.contains("_index_topk_") {
         ensure!(context > 0 && spec.geometry["max_context"].as_u64().is_some_and(|n| n >= context as u64),
             "{}: compiled index context does not cover {context}", spec.name);
     }
@@ -154,14 +224,37 @@ mod tests {
         use crate::shared::prefill_packing::ProgramRows::*;
         let names = ["qwen4_shared", "qwen4_ple_fp8", "qwen4_gdn_w8_m64", "qwen4_mtp_feedback",
             "qwen4_gdn_commit", "qwen4_ple_commit"];
-        let roles = packed_inventory(names)?;
+        let roles = packed_inventory(Qwen4Architecture::FlashNext, names)?;
         assert_eq!(roles.iter().map(|(_, role)| *role).collect::<Vec<_>>(),
             [PackedRows, PackedRows, SequenceLocal, SequenceLocal, SequenceLocal, SequenceLocal]);
-        assert!(packed_inventory(names.into_iter().chain(["qwen4_new_projection"])).is_err());
-        assert!(packed_inventory(["qwen4_shared", "qwen4_shared"]).is_err());
+        assert!(packed_inventory(Qwen4Architecture::FlashNext, names.into_iter().chain(["qwen4_new_projection"])).is_err());
+        assert!(packed_inventory(Qwen4Architecture::FlashNext, ["qwen4_shared", "qwen4_shared"]).is_err());
         assert_eq!(ple_packed_cap(64, true), 24);
         assert_eq!(ple_packed_cap(16, true), 16);
         assert_eq!(ple_packed_cap(64, false), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_moe_hybrid_state_manifest_shapes_and_namespace() -> Result<()> {
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let hc = expected(&cfg, "qwen4moe_hc_pre")?;
+        assert_eq!((hc["hidden"].as_u64(), hc["streams"].as_u64(), hc["lowrank"].as_u64()),
+            (Some(2048), Some(4), Some(256)));
+        assert_eq!(expected(&cfg, "qwen4moe_shared")?["rows"], 1025);
+        let packed = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(&cfg)?;
+        assert_eq!((packed.rows, packed.padding_rows), (1025, 0));
+        let gdn = expected(&cfg, "qwen4moe_gdn_m64")?;
+        assert_eq!((gdn["key_heads"].as_u64(), gdn["value_heads"].as_u64(), gdn["in_width"].as_u64()),
+            (Some(16), Some(32), Some(12352)));
+        let attn = expected(&cfg, "qwen4moe_attn_post_kv_fp8")?;
+        assert_eq!((attn["heads"].as_u64(), attn["kv_heads"].as_u64(), attn["record_bytes"].as_u64()),
+            (Some(16), Some(2), Some(1040)));
+        assert_eq!(expected(&cfg, "qwen4moe_mtp_feedback")?["streams"], 4);
+        assert!(expected(&cfg, "qwen4_hc_pre").is_err());
+        assert!(expected(&cfg, "qwen4moe_expert_input_quant").is_err());
         Ok(())
     }
 
@@ -198,7 +291,7 @@ mod tests {
                     "index_heads":4,"rope_dim":64,"rope_theta":10000000,"mrope_section":[11,11,10],
                     "record_bytes":bytes,"kv_format":format,"page_rows":64,"eps":1e-6,"max_rows":4096}) };
             validate(&cfg, 262144, &spec)?;
-            assert_eq!(packed_inventory([spec.name.as_str()])?[0].1, SequenceLocal);
+            assert_eq!(packed_inventory(Qwen4Architecture::FlashNext, [spec.name.as_str()])?[0].1, SequenceLocal);
             spec.geometry["record_bytes"] = json!(1040);
             assert!(validate(&cfg, 262144, &spec).is_err());
             for (rows, route) in [(64, "decode"), (128, "decode"), (4096, "prefill")] {
@@ -208,7 +301,7 @@ mod tests {
                     "width":cfg.dense_context().next_multiple_of(64),"softmax_scale":0.0625,
                     "record_bytes":bytes,"kv_format":format,"max_rows":rows,"route":route});
                 validate(&cfg, 262144, &spec)?;
-                assert_eq!(packed_inventory([spec.name.as_str()])?[0].1, SequenceLocal);
+                assert_eq!(packed_inventory(Qwen4Architecture::FlashNext, [spec.name.as_str()])?[0].1, SequenceLocal);
                 spec.geometry["kv_format"] = json!("fp8");
                 assert!(validate(&cfg, 262144, &spec).is_err());
             }
@@ -216,7 +309,7 @@ mod tests {
         for name in ["qwen4_attn_post_kv_i4_m64", "qwen4_sparse_gqa_kv_i8_m256",
             "qwen4_sparse_gqa_kv_i8_i4_m64_extra", "qwen4_sparse_gqa_kv_i8_i8_m64"] {
             assert!(expected(&cfg, name).is_err());
-            assert!(packed_inventory([name]).is_err());
+            assert!(packed_inventory(Qwen4Architecture::FlashNext, [name]).is_err());
         }
         Ok(())
     }

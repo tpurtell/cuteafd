@@ -10,6 +10,8 @@ pub(super) enum WarmModules<'a> {
     Exl3(Option<Vec<Exl3Modules<'a>>>),
     Fp8(Option<Vec<Fp8Group>>),
     Exlr8(&'a cuteafd_ffi::programs::Programs<'a>),
+    /// Qwen4 MoE warms nothing: its rank programs bind from the linked role table.
+    Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
 }
 /// Code and immutable preflight for one homogeneous native group. The module
 /// phase validates every package before warming any of them or loading weights.
@@ -181,6 +183,10 @@ impl<'a> WarmModules<'a> {
         match self { Self::Exlr8(programs) => Ok(*programs),
             _ => anyhow::bail!("EXLR8 module owner/backend mismatch") }
     }
+    pub(super) fn qwen4moe(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
+        match self { Self::Qwen4Moe(programs) => Ok(*programs),
+            _ => anyhow::bail!("Qwen4 MoE module owner/backend mismatch") }
+    }
     pub(super) fn take_fp8(&mut self) -> Result<Vec<Fp8Group>> {
         match self {
             Self::Fp8(modules) => modules.take().context("FP8 modules already consumed"),
@@ -217,7 +223,7 @@ mod tests {
         let first_statement = context.lines().map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with("//")).unwrap();
         assert_eq!(first_statement, "library.cuda_set_device(library.cuda_get_device()?)?;");
-        let modules = context.find("let mut modules = match super::modules::WarmModules::load").unwrap();
+        let modules = context.find("super::modules::WarmModules::load(").unwrap();
         let execution = context.find("weights.execution(&library").unwrap();
         // Warm-up and execution stay on the synchronous GPU owner, not a
         // separate census thread with a different thread-local context.

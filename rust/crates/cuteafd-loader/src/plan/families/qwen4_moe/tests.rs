@@ -1,0 +1,102 @@
+use super::*;
+use crate::plan::format::QuantOperand;
+
+/// The official config.json at 7e689cc8: text configuration plus its vision and quantization sections.
+fn official() -> serde_json::Value {
+    let mut config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+    let excerpt: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_fp8_first_expert.json")).unwrap();
+    config["vision_config"] = excerpt["vision_config"].clone();
+    config["quantization_config"] = excerpt["quantization_config"].clone();
+    config
+}
+
+fn checkpoint(config: serde_json::Value) -> Checkpoint {
+    Checkpoint { view: None, snapshot: "/model".into(), config, quantize_config: None,
+        weight_map: Default::default(), tensors: Vec::new(), missing_shards: Vec::new(), shard_bytes: 0 }
+}
+
+fn bf16(logical: &[usize]) -> QuantOperand {
+    QuantOperand { encoding: Encoding::Bf16, container: "BF16".into(), logical: logical.to_vec(),
+        stored: logical.to_vec(), scale: None, global_scale: None, input_scale: None, companions: Vec::new(),
+        expert_scale: None }
+}
+
+#[test]
+fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
+    let family = crate::plan::family::registry().iter().copied().find(|f| f.id() == "qwen4_moe")
+        .expect("qwen4_moe is registered");
+    let moe = checkpoint(official());
+    assert_eq!(crate::plan::family::detect(&moe).map(|f| f.id()), Some("qwen4_moe"));
+    assert_eq!(crate::plan::family::registry().iter().filter(|f| f.detect(&moe)).count(), 1);
+    let flash = checkpoint(crate::plan::testing::qwen4_config(48));
+    assert_eq!(crate::plan::family::detect(&flash).map(|f| f.id()), Some("qwen4"));
+    assert!(!family.detect(&flash));
+    // Serving stays refused until the recipe's device-measured owners qualify.
+    assert_eq!(family.runtime(), RuntimeStatus::Planned);
+    assert!(matches!(family.decode_lanes(), crate::plan::decode_lanes::LaneSupport::One { reason } if reason.contains("#744")));
+    assert_eq!(family.decode_rows().max_for_gpus(1), 64);
+    assert_eq!(family.decode_rows().max_for_gpus(2), 64);
+    assert_eq!(family.spark_decode(), Some(crate::plan::spark_executions::SparkDecode { rows: 64 }));
+    let limits = family.prefill_limits();
+    assert_eq!((limits.max_waves, limits.max_unit_rows, limits.capacities), (1, 4096, &CAPACITIES[..]));
+    assert!(family.optional(Component::Speculator) && family.optional(Component::Vision));
+    assert!(!family.optional(Component::RoutedExpert));
+}
+
+#[test]
+fn open_parses_the_official_geometry_and_refuses_other_publications() {
+    let model = QWEN4_MOE.open(&checkpoint(official())).unwrap();
+    let spec = model.spec();
+    assert_eq!((spec.family, spec.hidden, spec.vocab, spec.layers.len()), ("qwen4_moe", 2048, 248320, 40));
+    let moe = spec.moe.as_ref().unwrap();
+    assert_eq!((moe.experts, moe.top_k, moe.intermediate, moe.shared_intermediate), (256, 8, 512, 512));
+    assert_eq!(spec.layers.iter().filter(|l| l.attention == AttentionKind::GatedDeltaNet).count(), 30);
+    assert!(matches!(spec.speculator, Some(SpeculatorSpec::NativeMtp { layers: 1 })));
+    assert_eq!(spec.tables[0].layers, [1]);
+    assert!(model.contract_admission());
+    assert!(model.accepts(&TensorRole::new(Component::Speculator), "mtp.fc_hidden", &mut bf16(&[2048, 2048])).is_err());
+    let mut norm = bf16(&[8192]);
+    assert!(model.accepts(&TensorRole::layer(Component::Norm, 0), "model.language_model.layers.0.input_layernorm",
+        &mut norm).is_ok());
+    let mut merger = bf16(&[2048, 4608]);
+    assert!(model.accepts(&TensorRole::new(Component::Vision), "model.visual.merger.linear_fc2", &mut merger).is_ok());
+    let mut merger = bf16(&[2560, 4608]);
+    assert!(model.accepts(&TensorRole::new(Component::Vision), "model.visual.merger.linear_fc2", &mut merger).is_err());
+    assert!(model.experts(&bf16(&[512, 2048])).is_none());
+    // The descriptor reads the same strict configuration as the header inventory.
+    let mut other = official();
+    other["quantization_config"]["weight_block_size"] = serde_json::json!([64, 64]);
+    assert!(QWEN4_MOE.open(&checkpoint(other)).is_err());
+    let mut other = official();
+    other["text_config"]["num_experts"] = 512.into();
+    assert!(QWEN4_MOE.open(&checkpoint(other)).is_err());
+}
+
+#[test]
+fn routed_tensors_classify_per_expert() {
+    let spec = QWEN4_MOE.open(&checkpoint(official())).unwrap().spec().clone();
+    for (name, component, layer) in [
+        ("model.language_model.layers.7.mlp.experts.255.down_proj.weight", Component::RoutedExpert, Some(7)),
+        ("model.language_model.layers.7.mlp.shared_expert_gate.weight", Component::SharedExpert, Some(7)),
+        ("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight", Component::MappedTable, Some(1)),
+        ("mtp.layers.0.mlp.experts.3.gate_proj.weight", Component::SpeculatorExpert, None),
+        ("model.visual.blocks.0.attn.qkv.bias", Component::Vision, None),
+    ] {
+        let role = QWEN4_MOE.classify(&spec, name).unwrap();
+        assert_eq!((role.component, role.layer), (component, layer), "{name}");
+    }
+}
+
+#[test]
+fn placement_needs_the_sealed_kit_beside_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("PROGRAMS.json");
+    assert_eq!(placement::program_kit(Some(&manifest)).err(), Some(dir.path().join("qwen4moe")));
+    std::fs::create_dir(dir.path().join("qwen4moe")).unwrap();
+    let kit = placement::program_kit(Some(&manifest)).unwrap();
+    assert_eq!(kit.root(), dir.path().join("qwen4moe"));
+    // An empty kit refuses: every role and core receipt is digest-pinned.
+    assert!(kit.open(false).is_err());
+}

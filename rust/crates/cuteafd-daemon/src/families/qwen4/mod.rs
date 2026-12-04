@@ -19,7 +19,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::families::qwen4::Qwen4Config;
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Config};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -29,6 +29,9 @@ use std::time::Instant;
 pub(crate) struct EngineArgs {
     #[arg(long, default_value = "bf16")]
     pub(crate) attention_precision: cuteafd_core::attention::AttentionPrecision,
+    /// Select a complete dense-core view; compact widths require an MC checkpoint.
+    #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
+    pub(crate) core_view: cuteafd_loader::plan::checkpoint::CoreView,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -307,11 +310,19 @@ pub(crate) struct Opened {
     /// Complete routed headers for local ownership or exact Spark admission;
     /// bundled MTP experts remain coordinator-local with Spark peers.
     pub experts: Option<cuteafd_loader::OfficialV41Catalog>,
+    /// Qwen4 MoE routed sources: the validated publication inventory and its tensor offsets.
+    pub moe: Option<std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>>,
 }
 
 impl Opened {
     fn fp8(&self) -> Option<&Fp8ExpertTensors> {
         self.experts.as_ref().and_then(|c| c.fp8())
+    }
+
+    /// Whether Spark ranks take BF16 rows: always for Qwen4 MoE, whose ranks reply the
+    /// BF16 combined sum; otherwise as the checkpoint's expert inputs require.
+    pub(super) fn spark_bf16(&self) -> bool {
+        self.cfg.architecture == Qwen4Architecture::Moe || self.checkpoint.spark_input_is_bf16()
     }
 }
 
@@ -587,19 +598,38 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());
-    cfg.check_programs()?;
+    let (geometry, moe) = match cfg.architecture {
+        Qwen4Architecture::FlashNext => {
+            ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                "CORE_VIEW={} is unsupported for {}", args.core_view.name(), cfg.family_id());
+            cfg.check_programs()?;
+            (cuteafd_core::ExpertGeometry::QWEN4, None)
+        }
+        Qwen4Architecture::Moe => {
+            let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?;
+            crate::cli::publish_core_view(&view);
+            // The strict publication inventory: every header, extent and module exclusion.
+            let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
+                &args.snapshot)?;
+            ensure!(sources.inventory().geometry == cfg, "Qwen4 MoE inventory differs from its configuration");
+            (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
+        }
+    };
     // The expert geometry is process-wide and must be fixed before the native
     // library loads (its expert helpers size rows from it).
-    let geometry = cuteafd_core::ExpertGeometry::QWEN4;
     ensure!(geometry.hidden as usize == cfg.hidden && geometry.experts as usize == cfg.experts
         && geometry.topk as usize == cfg.topk && geometry.intermediate as usize == cfg.moe_intermediate,
-        "checkpoint experts do not match the Qwen 3.8 Flash Next geometry");
+        "checkpoint experts do not match the {} geometry", cfg.family_id());
     cuteafd_core::set_expert_geometry(geometry).map_err(|g| anyhow::anyhow!("expert geometry already {g:?}"))?;
-    let experts = expert_catalog(args)?;
+    // Qwen4 MoE routed experts are the unit-major qwen4moe:fp8 package, not a catalog backend.
+    let experts = match cfg.architecture {
+        Qwen4Architecture::FlashNext => expert_catalog(args)?,
+        Qwen4Architecture::Moe => None,
+    };
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
-    Ok(Opened { checkpoint, cfg, library, experts })
+    Ok(Opened { checkpoint, cfg, library, experts, moe })
 }
 
 impl Opened {
@@ -611,6 +641,12 @@ impl Opened {
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
         media: crate::shared::experts::rtx::dense::Records,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        // Admission is the QwenMoe recipe's: it refuses while any owner lacks its device
+        // measurement or schedule, so nothing is allocated for an unqualified shape.
+        ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext,
+            "Qwen4 MoE whole-engine admission is unqualified: the QwenMoe recipe's device-measured owners \
+            (context and module residency, graphs, transfer slots, upload staging, Spark attestation) are not \
+            sampled yet");
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
@@ -653,7 +689,7 @@ impl Opened {
         }
         // The family's own programs (`qwen4_*`), sampled as the runtime inventory: the image also carries
         // every other family's modules, which Qwen never launches.
-        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format);
+        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format);
         let device = self.library.cuda_get_device()?;
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &[device], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
             let (loaded, skipped) = programs.load_matching(|name| selected(name))?;
@@ -777,12 +813,12 @@ impl Opened {
         engine.use_graphs = args.decode_graphs;
         engine.prefill_shape = prefill_shape;
         engine.attention_plan = attention_plan;
-        engine.spark_bf16 = self.checkpoint.spark_input_is_bf16();
+        engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         if args.shared_only {
             engine.set_experts(engine::Experts::SharedOnly);
-        } else if self.experts.is_some() {
-            let experts = self.load_hybrid(args, &[device], &[stream], &admitted_experts)?;
+        } else if self.experts.is_some() || self.moe.is_some() {
+            let experts = self.load_hybrid(args, &[device], &[stream], &[&programs], &admitted_experts)?;
             engine.install_hybrid(experts, &admitted_experts.placement, cuteafd_loader::placement::HopSpec {
                 storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
                 row_bytes: self.cfg.hc_width() as u64 * 2, rows: args.prefill_rows as u64,

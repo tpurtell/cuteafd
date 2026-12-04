@@ -51,6 +51,10 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             let cfg = Qwen4Config::from_hf(config)?;
             ("qwen4", 0, Some(cfg.layers - 1))
         }
+        "qwen4_moe" => {
+            let cfg = Qwen4Config::from_moe_hf(config)?;
+            ("qwen4_moe", 0, Some(cfg.layers - 1))
+        }
         "qwen3_5" => {
             let cfg = crate::families::qwen3_5::Qwen35Config::from_hf(config)?;
             ("qwen3_5", cfg.attention.len(), Some(cfg.attention.len() - 1))

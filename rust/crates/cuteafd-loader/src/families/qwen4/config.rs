@@ -1,5 +1,4 @@
-//! Qwen 3.8 Flash Next model arguments from the Hugging Face `config.json`
-//! (`text_config` of `Qwen4ExpForConditionalGeneration`).
+//! Hybrid Qwen model geometry from the Hugging Face text configuration.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -11,8 +10,15 @@ use crate::plan::checkpoint::read_json;
 pub use crate::families::qwen::HybridAttention as Qwen4Attention;
 use crate::families::qwen::{GdnGeometry, GdnOutputGate};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4Architecture {
+    FlashNext,
+    Moe,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Config {
+    pub architecture: Qwen4Architecture,
     pub vocab_size: usize,
     pub hidden: usize,
     pub layers: usize,
@@ -52,47 +58,77 @@ pub struct Qwen4Config {
 impl Qwen4Config {
     /// The planner's canonical family for this validated configuration.
     pub fn family_id(&self) -> &'static str {
-        crate::plan::Family::id(&crate::plan::families::qwen::QWEN4)
+        match self.architecture {
+            Qwen4Architecture::FlashNext => crate::plan::Family::id(&crate::plan::families::qwen::QWEN4),
+            Qwen4Architecture::Moe => "qwen4_moe",
+        }
     }
 
     pub fn read(snapshot: &Path) -> Result<Self> {
-        Self::from_hf(&read_json(&snapshot.join("config.json"))?)
+        Self::from_config(&read_json(&snapshot.join("config.json"))?)
     }
 
+    /// Either architecture, by the configuration's declared model type.
+    pub fn from_config(root: &Value) -> Result<Self> {
+        if root["model_type"] == "qwen4_moe" {
+            Self::from_moe_hf(root)
+        } else {
+            Self::from_hf(root)
+        }
+    }
+
+    /// Existing Flash Next callers use this entry, including tools with Qwen3.8-specific tables.
     pub fn from_hf(root: &Value) -> Result<Self> {
-        let v = root.get("text_config").unwrap_or(root);
-        ensure!(v["model_type"] == "qwen4_exp_text" || root["model_type"] == "qwen4_exp", "not a qwen4_exp config");
+        let text = root.get("text_config").unwrap_or(root);
+        ensure!(text["model_type"] == "qwen4_exp_text" || root["model_type"] == "qwen4_exp", "not a qwen4_exp config");
+        Self::from_text(text, Qwen4Architecture::FlashNext)
+    }
+
+    /// Official Qwen4-MoE geometry for header inspection, independent of executable exports.
+    pub fn from_moe_hf(root: &Value) -> Result<Self> {
+        ensure!(root["model_type"] == "qwen4_moe" && root["text_config"]["model_type"] == "qwen4_moe_text"
+            && root["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Qwen4MoeForConditionalGeneration")),
+            "qwen4_moe model and text architectures disagree");
+        Self::from_text(&root["text_config"], Qwen4Architecture::Moe)
+    }
+
+    fn from_text(v: &Value, architecture: Qwen4Architecture) -> Result<Self> {
         let int = |value: &Value, key: &str| -> Result<usize> {
-            value[key].as_u64().map(|x| x as usize).with_context(|| format!("qwen4_exp config lacks {key}"))
+            value[key].as_u64().map(|x| x as usize).with_context(|| format!("hybrid Qwen config lacks {key}"))
+        };
+        let ple_int = |key, flash_next_default| match architecture {
+            Qwen4Architecture::Moe => int(v, key),
+            Qwen4Architecture::FlashNext => Ok(int(v, key).unwrap_or(flash_next_default)),
         };
         let layers = int(v, "num_hidden_layers")?;
-        let types = v["layer_types"].as_array().context("qwen4_exp config lacks layer_types")?;
+        let types = v["layer_types"].as_array().context("hybrid Qwen config lacks layer_types")?;
         ensure!(types.len() == layers, "layer_types has {} entries for {layers} layers", types.len());
         let attention = types.iter().map(|t| match t.as_str() {
             Some("linear_attention") => Ok(Qwen4Attention::Gdn),
             Some("full_attention") => Ok(Qwen4Attention::Full),
-            other => anyhow::bail!("unknown qwen4_exp layer type {other:?}"),
+            other => anyhow::bail!("unknown Qwen layer type {other:?}"),
         }).collect::<Result<Vec<_>>>()?;
         let rope = &v["rope_parameters"];
         check_mrope(rope)?;
         let partial = rope["partial_rotary_factor"].as_f64().or(v["partial_rotary_factor"].as_f64()).unwrap_or(1.0);
         let head_dim = int(v, "head_dim")?;
-        ensure!(rope["rope_type"].as_str().unwrap_or("default") == "default", "qwen4_exp RoPE must be the default type");
-        ensure!(v["norm_topk_prob"].as_bool().unwrap_or(true), "qwen4_exp routing must renormalize the top-k");
+        ensure!(rope["rope_type"].as_str().unwrap_or("default") == "default", "hybrid Qwen RoPE must be the default type");
+        ensure!(v["norm_topk_prob"].as_bool().unwrap_or(true), "hybrid Qwen routing must renormalize the top-k");
         ensure!(v["output_gate_type"].as_str().unwrap_or("sigmoid") == "sigmoid",
             "the qwen4 programs are built for sigmoid output gates");
-        ensure!(v["hidden_act"].as_str().unwrap_or("silu") == "silu", "qwen4_exp experts must use SiLU");
+        ensure!(v["hidden_act"].as_str().unwrap_or("silu") == "silu", "hybrid Qwen experts must use SiLU");
         let eos = match &v["eos_token_id"] {
             Value::Array(ids) => ids.first().and_then(Value::as_u64),
             Value::Number(id) => id.as_u64(),
             _ => None,
         }
-        .context("qwen4_exp config lacks eos_token_id (PLE needs it)")? as u32;
+        .context("hybrid Qwen config lacks eos_token_id (PLE needs it)")? as u32;
         let ple_layers = v["ple_layer_ids"].as_array().map(|ids| {
             ids.iter().filter_map(Value::as_u64).map(|id| id as usize).collect::<Vec<_>>()
         }).unwrap_or_default();
         ensure!(ple_layers.iter().all(|&id| id >= 1 && id <= layers), "ple_layer_ids out of range");
         Ok(Self {
+            architecture,
             vocab_size: int(v, "vocab_size")?,
             hidden: int(v, "hidden_size")?,
             layers,
@@ -108,7 +144,7 @@ impl Qwen4Config {
             kv_heads: int(v, "num_key_value_heads")?,
             head_dim,
             rope_dim: (head_dim as f64 * partial) as usize,
-            rope_theta: rope["rope_theta"].as_f64().or(v["rope_theta"].as_f64()).context("qwen4_exp lacks rope_theta")?,
+            rope_theta: rope["rope_theta"].as_f64().or(v["rope_theta"].as_f64()).context("hybrid Qwen lacks rope_theta")?,
             index_heads: int(v, "indexer_n_heads")?,
             index_head_dim: int(v, "indexer_head_dim")?,
             index_budget: int(v, "indexer_budget")?,
@@ -118,10 +154,10 @@ impl Qwen4Config {
             gdn_head_dim: int(v, "linear_key_head_dim")?,
             conv_kernel: int(v, "linear_conv_kernel_dim")?,
             ple_layers: ple_layers.into_iter().map(|id| id - 1).collect(),
-            ngram_size: int(v, "ngram_size").unwrap_or(3),
-            heads_per_ngram: int(v, "heads_per_ngram").unwrap_or(8),
-            ple_dim: int(v, "ple_embed_dim").unwrap_or(0),
-            ple_conv: int(v, "ple_conv_kernel_size").unwrap_or(4),
+            ngram_size: ple_int("ngram_size", 3)?,
+            heads_per_ngram: ple_int("heads_per_ngram", 8)?,
+            ple_dim: ple_int("ple_embed_dim", 0)?,
+            ple_conv: ple_int("ple_conv_kernel_size", 4)?,
             eos,
             mtp_layers: int(v, "mtp_num_hidden_layers").unwrap_or(0),
         })
@@ -165,6 +201,7 @@ impl Qwen4Config {
 
     /// Checks the shapes the qwen4 programs are compiled for.
     pub fn check_programs(&self) -> Result<()> {
+        ensure!(self.architecture == Qwen4Architecture::FlashNext, "qwen4_moe native programs are unavailable");
         ensure!(self.hidden == 2560 && self.hc_count == 4 && self.hc_lowrank == 320,
             "the qwen4 programs are built for hidden 2560 and 4 hyper-connection streams of rank 320");
         ensure!(self.heads == 24 && self.kv_heads == 2 && self.head_dim == 256 && self.rope_dim == 64
@@ -186,11 +223,11 @@ impl Qwen4Config {
 fn check_mrope(rope: &Value) -> Result<()> {
     if let Some(section) = rope.get("mrope_section") {
         ensure!(*section == serde_json::json!([11, 11, 10]),
-            "unsupported qwen4_exp mrope_section {section}: export an interleaved M-RoPE producer for these sections");
+            "unsupported hybrid Qwen mrope_section {section}: export an interleaved M-RoPE producer for these sections");
     }
     if let Some(interleaved) = rope.get("mrope_interleaved") {
         ensure!(interleaved.as_bool() == Some(true),
-            "unsupported qwen4_exp mrope_interleaved {interleaved}: the producer uses interleaved T/H/W");
+            "unsupported hybrid Qwen mrope_interleaved {interleaved}: the producer uses interleaved T/H/W");
     }
     Ok(())
 }

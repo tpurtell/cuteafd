@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 pub mod encoder;
 pub mod experts;
 pub mod host;
+pub mod moe_experts;
+pub mod moe_plan;
 pub use experts::{ExpertCandidate, QwenExperts};
 pub use encoder::QwenEncoders;
 pub use host::QwenHost;

@@ -56,6 +56,8 @@ pub(crate) mod push_exlr8;
 pub(crate) mod push_fp8;
 #[path = "memory/push_native.rs"]
 pub(crate) mod push_native;
+#[path = "memory/push_qwen4moe.rs"]
+pub(crate) mod push_qwen4moe;
 
 pub(crate) struct DeviceAllocation<'a> {
     pub(crate) library: &'a NativeLibrary,

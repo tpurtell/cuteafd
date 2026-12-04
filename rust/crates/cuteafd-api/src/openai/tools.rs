@@ -40,6 +40,7 @@ pub(super) enum ToolSyntax {
     /// Qwen3-Coder `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
     /// (XGrammar's `qwen_xml` style, as its `qwen_3_5` structural tag).
     QwenXml,
+    Qwen4Moe,
     /// Kimi XTML; assisted decoding uses its native JSON-object call form.
     KimiXtml,
     /// Muse `<atem:function_calls>` in a tool-addressed message
@@ -66,6 +67,7 @@ pub(super) struct ToolConstraints {
     /// Free text until a call trigger, then tool calls only.
     pub triggered: Option<Value>,
     parallel: bool,
+    atomic_calls: bool,
     validators: BTreeMap<String, Option<jsonschema::JSONSchema>>,
 }
 
@@ -210,6 +212,7 @@ impl ToolConstraints {
     pub fn new(tools: &[ToolDefinition], choice: ToolChoice, required: bool, parallel: bool, assistance: bool,
         syntax: ToolSyntax) -> Result<Option<Self>> {
         if tools.is_empty() || choice == ToolChoice::None { return Ok(None); }
+        let atomic_calls = syntax == ToolSyntax::Qwen4Moe;
         let mut validators = BTreeMap::new();
         let mut tags = Vec::new();
         let mut strict_requested = false;
@@ -286,6 +289,8 @@ impl ToolConstraints {
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
                     "content":{"type":"ds41_json_schema", "strict":strict, "json_schema":schema}, "end":""}),
+                ToolSyntax::Qwen4Moe if constrained => super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?,
+                ToolSyntax::Qwen4Moe => Value::Null,
                 ToolSyntax::QwenXml => json!({"type":"tag", "begin":format!("<tool_call>\n<function={}>\n", tool.name),
                     "content":{"type":"json_schema", "json_schema":schema, "style":"qwen_xml", "any_order":false},
                     "end":"\n</function>\n</tool_call>"}),
@@ -298,7 +303,7 @@ impl ToolConstraints {
             });
         }
         if optional_minimax_fallback || !(assistance || strict_requested || required) {
-            return Ok(Some(Self { required, format: None, triggered: None, parallel, validators }));
+            return Ok(Some(Self { required, format: None, triggered: None, parallel, atomic_calls, validators }));
         }
         let (format, triggered) = match syntax {
             ToolSyntax::InklingJson => {
@@ -373,6 +378,7 @@ impl ToolConstraints {
                 json!({"type":"triggered_tags", "triggers":["[TOOL_CALLS]"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
+            ToolSyntax::Qwen4Moe => super::chat::qwen4_moe::grammar::calls(tags, parallel),
             ToolSyntax::QwenXml => (
                 json!({"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true,
                     "stop_after_first":!parallel}),
@@ -380,7 +386,7 @@ impl ToolConstraints {
                     "at_least_one":false, "stop_after_first":!parallel}),
             ),
         };
-        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, validators }))
+        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, atomic_calls, validators }))
     }
 
     fn validate(&self, calls: &BTreeMap<u64, Call>, reason: &str) -> Result<()> {
@@ -413,13 +419,17 @@ impl ToolConstraints {
         ensure!(!required || reason == "tool_calls", "native response emitted tool calls without tool_calls finish");
         for (expected, (index, call)) in calls.iter().enumerate() {
             ensure!(*index == expected as u64, "native tool call indices are not contiguous");
-            let validator = self.validators.get(&call.name)
-                .with_context(|| format!("native response selected an unavailable tool: {}", call.name))?;
-            let value = unique_json(&call.arguments).context("native tool arguments are not a complete JSON object")?;
-            ensure!(value.is_object(), "native tool arguments must be an object");
-            if let Some(validator) = validator {
-                ensure!(validator.is_valid(&value), "native arguments do not satisfy the schema for tool {}", call.name);
-            }
+            self.validate_call(call)?;
+        }
+        Ok(())
+    }
+    fn validate_call(&self, call: &Call) -> Result<()> {
+        let validator = self.validators.get(&call.name)
+            .with_context(|| format!("native response selected an unavailable tool: {}", call.name))?;
+        let value = unique_json(&call.arguments).context("native tool arguments are not a complete JSON object")?;
+        ensure!(value.is_object(), "native tool arguments must be an object");
+        if let Some(validator) = validator {
+            ensure!(validator.is_valid(&value), "native arguments do not satisfy the schema for tool {}", call.name);
         }
         Ok(())
     }
@@ -446,12 +456,13 @@ impl CompletionValidator {
             if self.response.is_some() {
                 if let Some(text) = choice["delta"]["content"].as_str() { self.content.push_str(text); }
             }
-            if self.tools.is_some() {
+            if let Some(tools) = &self.tools {
                 for delta in choice["delta"]["tool_calls"].as_array().into_iter().flatten() {
                     let index = delta["index"].as_u64().context("native tool delta has no index")?;
                     let call = self.calls.entry(index).or_default();
                     if let Some(name) = delta["function"]["name"].as_str() { call.name.push_str(name); }
                     if let Some(arguments) = delta["function"]["arguments"].as_str() { call.arguments.push_str(arguments); }
+                    if tools.atomic_calls { tools.validate_call(call)?; }
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {

@@ -40,6 +40,24 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
     }
 }
 
+impl DeviceWeightArena<'_> {
+    /// A synchronous mount may populate slices only before any execution view escapes.
+    pub(crate) fn populate(
+        &mut self,
+        window: &mut super::HostAllocation<'_>,
+        load: impl FnOnce(&mut [u8], &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let owner = std::rc::Rc::get_mut(&mut self.allocation).context("cannot populate a published weight arena")?;
+        ensure!(std::ptr::eq(window.library, owner.device.library), "foreign upload window");
+        let pinned = window.buffer;
+        owner.device.run(|| load(window.bytes_mut(), &mut |start, bytes| {
+            ensure!(bytes.as_ptr() == pinned.ptr.cast::<u8>(), "weight upload must use its pinned window");
+            let end = start.checked_add(bytes.len()).context("weight upload range overflow")?;
+            owner.device.library.copy_host_buffer_h2d(slice(owner.buffer, start..end)?, pinned, bytes.len())
+        }))
+    }
+}
+
 fn allocate_weight_arena<'a>(device: Device<'a>,
     layout: &cuteafd_loader::serving_capacity::WeightArenaLayout, tag: Tag) -> Result<Allocation<'a>> {
     // The failure dump's arena registry reads the same kind the ledger records.

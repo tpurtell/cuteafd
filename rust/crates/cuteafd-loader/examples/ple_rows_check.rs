@@ -1,4 +1,4 @@
-//! Qwen 3.8 PLE mapped gathers against positioned checkpoint row reads:
+//! Qwen hybrid PLE mapped gathers against positioned checkpoint row reads:
 //! byte identity for cold and warm pool calls, plus timings.
 //! Usage: SNAPSHOT [TOKENS].
 use anyhow::{ensure, Context, Result};
@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let count: usize = args.get(2).map_or(Ok(8192), |n| n.parse())?;
     let opened = std::time::Instant::now();
     let checkpoint = Checkpoint::open(snapshot)?;
-    let cfg = Qwen4Config::read(snapshot)?;
+    let cfg = Qwen4Config::from_config(&checkpoint.config)?;
     let layer = *cfg.ple_layers.first().context("no PLE layer")?;
     let prefix = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_");
     let mut shards: Vec<_> = checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with(&prefix)
@@ -26,8 +26,7 @@ fn main() -> Result<()> {
     let table = unsafe { MappedTable::from_tensors(snapshot, &tensors)? };
     println!("mapped {} parts, {} rows x {} B ({:.1} GiB) in {:.3}s", table.part_count(), table.rows(),
         table.row_bytes(), table.bytes() as f64 / (1u64 << 30) as f64, opened.elapsed().as_secs_f64());
-    let hasher = NgramHasher::from_config(cfg.vocab_size, 20_000_000, cfg.ngram_size, cfg.heads_per_ngram, 0, 1234,
-        cfg.eos);
+    let hasher = NgramHasher::from_checkpoint(&checkpoint, &cfg, layer)?;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let tokens: Vec<u32> = (0..count).map(|_| {
         state ^= state << 13;

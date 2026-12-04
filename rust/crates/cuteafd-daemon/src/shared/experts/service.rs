@@ -9,6 +9,7 @@ mod push;
 mod push_fp8;
 mod push_native;
 mod push_exlr8;
+mod qwen4_moe;
 
 use crate::shared::experts::execution::HostExpertExchange;
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
@@ -130,6 +131,92 @@ impl NativeSparkRoles {
     pub(super) fn of(catalog: &OfficialV41Catalog) -> Self {
         if catalog.exl3().is_some() || catalog.fp8().is_some() { Self::None }
         else if catalog.nvfp4().is_some() { Self::Nvfp4 } else { Self::Mxfp4 }
+    }
+}
+
+/// Where a Spark worker reads its routed experts from.
+pub(super) enum Experts {
+    /// Every catalog-backed format: EXL3, FP8, EXLR8 and native MXFP4/NVFP4.
+    Catalog(OfficialV41Catalog),
+    /// Qwen4 MoE's own unit-major FP8 inventory. It has no expert catalog.
+    Qwen4Moe(cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources),
+}
+
+impl Experts {
+    /// The detected family selects the source; only Qwen4 MoE starts without a catalog.
+    fn open(config: &NativeExpertServiceConfig, view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+        family: &str) -> Result<Self> {
+        let mut catalog = match family {
+            "qwen4_moe" => {
+                let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
+                    &config.snapshot)?;
+                let cfg = &sources.inventory().geometry;
+                let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+                ensure!(geometry.hidden as usize == cfg.hidden && geometry.experts as usize == cfg.experts
+                    && geometry.topk as usize == cfg.topk && geometry.intermediate as usize == cfg.moe_intermediate
+                    && geometry.layers as usize == cfg.layers,
+                    "Qwen4 MoE inventory differs from the Qwen4 MoE expert geometry");
+                return Ok(Self::Qwen4Moe(sources));
+            }
+            "deepseek_v41" => cuteafd_loader::read_official_v41_spark_catalog(&config.snapshot, config.rank, config.world)?,
+            "ergo" => cuteafd_loader::read_ergo_spark_catalog_view(view, config.rank, config.world)?,
+            _ => cuteafd_loader::read_expert_catalog_view(view)?,
+        };
+        catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
+        Ok(Self::Catalog(catalog))
+    }
+
+    fn catalog(&self) -> Option<&OfficialV41Catalog> {
+        match self {
+            Self::Catalog(catalog) => Some(catalog),
+            Self::Qwen4Moe(_) => None,
+        }
+    }
+
+    fn geometry(&self) -> Result<cuteafd_core::ExpertGeometry> {
+        match self {
+            Self::Catalog(catalog) => catalog.routed_experts().geometry(),
+            Self::Qwen4Moe(_) => Ok(cuteafd_core::ExpertGeometry::QWEN4_MOE),
+        }
+    }
+
+    /// The launched wire world this checkpoint's Spark experts can serve.
+    fn require_wire(&self, world: SparkWorld) -> Result<()> {
+        match self {
+            Self::Catalog(catalog) => crate::shared::spark_topology::require_wire(world, catalog),
+            // Every rank derives its own unit map (`ExpertHome::Spark`, 1..=8 ranks).
+            Self::Qwen4Moe(_) => {
+                ensure!((1..=8).contains(&world.topology().world_size()), "Qwen4 MoE Spark experts need 1..=8 ranks");
+                Ok(())
+            }
+        }
+    }
+
+    fn native_spark_roles(&self) -> NativeSparkRoles {
+        self.catalog().map_or(NativeSparkRoles::None, NativeSparkRoles::of)
+    }
+
+    fn epilogue(&self) -> crate::shared::experts::exl3::execution::Exl3Epilogue {
+        self.catalog().map_or(crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
+            crate::shared::experts::exl3::execution::Exl3Epilogue::for_catalog)
+    }
+
+    /// Install the coordinator's selection: routed bounds and the launched topology.
+    fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
+        selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
+        match self {
+            Self::Catalog(catalog) => local::admit_worker_selection(config, selection, catalog),
+            Self::Qwen4Moe(sources) => {
+                local::apply_worker_selection(config, selection, 0, sources.inventory().geometry.layers)?;
+                let world = config.spark_world()?;
+                self.require_wire(world)?;
+                ensure!(config.world == world.topology().world_size() && config.rank < config.world,
+                    "Spark worker rank/world differs from its declared topology");
+                ensure!(config.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
+                    "EXLR8 prefill activations require an EXLR8 checkpoint");
+                Ok(())
+            }
+        }
     }
 }
 

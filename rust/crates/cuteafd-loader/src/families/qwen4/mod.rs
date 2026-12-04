@@ -2,6 +2,7 @@
 //! hashing for the generic engine.
 pub mod config;
 pub mod ngram;
+pub mod moe_fp8;
 pub mod resident;
 pub mod weight_layout;
 pub mod rope;
@@ -12,11 +13,16 @@ pub use ngram::{NgramHasher, NgramHistory};
 /// Exact exported writer/reader names identify their physical record layout.
 /// No suffix aliasing: other Qwen programs, and unknown names, are not records.
 pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
+    kv_record_operation(name.strip_prefix("qwen4_")?)
+}
+
+/// Record writer/reader ABI for a previously family-qualified operation.
+pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
     GqaRowServingLayout::ALL.iter().copied().find(|layout| {
         let suffix = layout.program_suffix();
-        name.strip_prefix("qwen4_attn_post") == Some(suffix)
-            || name.strip_prefix("qwen4_sparse_gqa")
+        op.strip_prefix("attn_post") == Some(suffix)
+            || op.strip_prefix("sparse_gqa")
                 .and_then(|rest| rest.strip_prefix(suffix))
                 .is_some_and(|rows| matches!(rows, "_m64" | "_m128" | "_m4096"))
     })

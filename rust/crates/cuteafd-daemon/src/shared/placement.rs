@@ -24,6 +24,8 @@ pub(crate) struct SparkAdmission {
     execution_owners: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
     push_snapshot: Option<std::path::PathBuf>,
     push_manifest: Option<String>,
+    /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
+    qwen4moe: Option<std::ops::Range<usize>>,
     view: cuteafd_loader::plan::checkpoint::CheckpointView,
 }
 
@@ -49,15 +51,10 @@ impl SparkAdmission {
         catalog: Option<&cuteafd_loader::OfficialV41Catalog>, working: &SparkWorkingSet,
         world: usize, model: ModelAdmission, manifest: Option<&str>) -> Result<Self> {
         let snapshot = view.snapshot();
-        ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
-            "Spark admission working-set world differs from launched peers");
-        let identity = WorkerIdentity::from_view(view, geometry,
-            crate::shared::spark_topology::world(world)?, manifest)?;
-        let selection = WorkerSelection::new(identity, &working.spark_layers)?.with_model(model.clone())?;
+        let selection = Self::selection(view, geometry, working, world, &model, manifest)?;
         // Idle workers still acknowledge the identity, but need no storage package.
         let assignments = if working.spark_layers.is_empty() {
-            (0..world).map(|rank| Ok(SparkAssignment { rank: u32::try_from(rank)?, resident_bytes: 0,
-                slices: vec![], io: Default::default() })).collect::<Result<Vec<_>>>()?
+            Self::idle(world)?
         } else if let Some(manifest) = manifest {
             use cuteafd_loader::plan::exlr8::residency::{ExpertSet, Residency};
             let catalog = catalog.context("EXLR8 Spark admission needs native catalog")?;
@@ -113,7 +110,59 @@ impl SparkAdmission {
             Some(snapshot.to_path_buf())
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
-        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned), view: view.clone() })
+        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
+            qwen4moe: None, view: view.clone() })
+    }
+
+    /// Qwen4 MoE ranks, from the model geometry alone (it has no expert catalog): each
+    /// rank's unit-major arena of the selected contiguous target layers, at exactly the
+    /// bytes and sealed unit-map slices its worker loads and reports. On SparkNest the
+    /// ranks join one push group (coordinator GPUs push their own sets separately);
+    /// elsewhere each rank mounts.
+    pub(crate) fn plan_qwen4moe(view: &cuteafd_loader::plan::checkpoint::CheckpointView,
+        cfg: &cuteafd_loader::families::qwen4::Qwen4Config, working: &SparkWorkingSet,
+        world: usize, model: ModelAdmission) -> Result<Self> {
+        use cuteafd_loader::placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome};
+        let geometry = ExpertGeometry::QWEN4_MOE;
+        let selection = Self::selection(view, geometry, working, world, &model, None)?;
+        ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16),
+            "Qwen4 MoE Spark admission requires BF16 endpoints");
+        let mut layers = None;
+        let assignments = match (working.spark_layers.first(), working.spark_layers.last()) {
+            (Some(&first), Some(&last)) => {
+                layers = Some(first..last + 1);
+                ensure!(working.spark_layers.iter().copied().eq(first..=last),
+                    "Qwen4 MoE Spark ranks hold one contiguous target range");
+                (0..world).map(|rank| {
+                    let mut sets = ExpertArena::assigned(cfg, ExpertHome::Spark { world, rank }, first..last + 1, false)?;
+                    ensure!(sets.len() == 1, "Qwen4 MoE Spark rank plans one target set");
+                    let arena = sets.pop().context("Qwen4 MoE Spark target set missing")?;
+                    Ok(SparkAssignment { rank: u32::try_from(rank)?, resident_bytes: arena.layout.bytes() as u64,
+                        slices: arena.layers.iter().map(|layer| layer.spark_slice()).collect::<Result<_, _>>()?,
+                        io: working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)? })
+                }).collect::<Result<Vec<_>>>()?
+            }
+            _ => Self::idle(world)?,
+        };
+        let push_snapshot = (layers.is_some() && crate::shared::experts::rtx::push::PushPolicy::for_snapshot(view.snapshot())?
+            == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
+        let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
+        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
+            qwen4moe: layers, view: view.clone() })
+    }
+
+    fn selection(view: &cuteafd_loader::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
+        working: &SparkWorkingSet, world: usize, model: &ModelAdmission, manifest: Option<&str>) -> Result<WorkerSelection> {
+        ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
+            "Spark admission working-set world differs from launched peers");
+        let identity = WorkerIdentity::from_view(view, geometry,
+            crate::shared::spark_topology::world(world)?, manifest)?;
+        WorkerSelection::new(identity, &working.spark_layers)?.with_model(model.clone())
+    }
+
+    fn idle(world: usize) -> Result<Vec<SparkAssignment>> {
+        (0..world).map(|rank| Ok(SparkAssignment { rank: u32::try_from(rank)?, resident_bytes: 0,
+            slices: vec![], io: Default::default() })).collect()
     }
 
     pub(crate) fn with_execution_owners(mut self, owners: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>) -> Result<Self> {
@@ -169,7 +218,10 @@ impl SparkAdmission {
         let pending = cuteafd_transport::worker_selection::start_model_admission(
             peers, &self.selection, timeout)
             .with_context(|| format!("Spark worker admission start failed (timeout {} s)", timeout.as_secs()))?;
+        ensure!(coordinator.is_none() || self.qwen4moe.is_none(),
+            "Qwen4 MoE coordinator sets push in their own group");
         let pending = if let Some(snapshot) = self.push_snapshot.clone() {
+            let qwen4moe = self.qwen4moe.clone();
             let assignments = self.assignments.clone();
             let layers = self.selection.layers();
             let manifest = self.push_manifest.clone();
@@ -182,6 +234,9 @@ impl SparkAdmission {
             AdmissionWait::Push(PushAdmissionDriver { cancel, thread: Some(std::thread::spawn(move || {
                 let mut pending = pending;
                 pending.push_weights(streams, |offers| {
+                    if let Some(layers) = qwen4moe.clone() {
+                        return super::memory::push_qwen4moe::prepare(&snapshot, layers, &assignments, offers);
+                    }
                     let started = std::time::Instant::now();
                     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
                     tracing::info!(elapsed_ms = started.elapsed().as_millis(),
@@ -439,6 +494,46 @@ mod tests {
                 SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
                 cuteafd_loader::plan::spark_executions::admit_family("glm5_flash",
                     &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?)
+    }
+
+    #[test]
+    fn qwen4_moe_ranks_are_admitted_from_the_geometry_at_their_worker_arenas() -> Result<()> {
+        use cuteafd_loader::placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome};
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("config.json"), b"{}")?;
+        std::fs::write(root.path().join("model.safetensors.index.json"), br#"{"weight_map":{}}"#)?;
+        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(root.path(),
+            cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+        let cfg = cuteafd_loader::families::qwen4::Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?)?;
+        let model = |ingress| -> Result<ModelAdmission> {
+            Ok(ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: 4096, ingress, partial_reply_bytes: None }],
+                SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 },
+                cuteafd_loader::plan::spark_executions::admit_family("qwen4_moe", &[64, 128, 4096], Some(64), 4096, 1)?)?)
+        };
+        let working = |layers: Vec<usize>| SparkWorkingSet { rtx_layers: (0..layers[0]).collect(), spark_layers: layers,
+            spark_ranks: 5, prefill_lanes: 1 };
+        let plan = SparkAdmission::plan_qwen4moe(&view, &cfg, &working((3..40).collect()), 5, model(SparkIngress::Bf16)?)?;
+        assert!(!plan.pushes(), "outside a SparkNest namespace Qwen4 MoE ranks mount");
+        let (layers, assignments) = plan.admitted();
+        assert_eq!(layers, (3..40).collect::<Vec<_>>());
+        assert_eq!(assignments.len(), 5);
+        for (rank, assignment) in assignments.iter().enumerate() {
+            let arena = ExpertArena::assigned(&cfg, ExpertHome::Spark { world: 5, rank }, 3..40, false)?.pop().unwrap();
+            assert_eq!(assignment.resident_bytes, arena.layout.bytes() as u64);
+            assert_eq!(assignment.slices.len(), 37);
+            for (slice, layer) in assignment.slices.iter().zip(&arena.layers) {
+                assert_eq!(*slice, layer.spark_slice()?);
+            }
+            assert!(assignment.io.mapped_rings > 0);
+        }
+        // Different ranks seal different unit maps of the same layer.
+        assert_ne!(assignments[0].slices[0].unit_map, assignments[4].slices[0].unit_map);
+        assert!(SparkAdmission::plan_qwen4moe(&view, &cfg, &working(vec![3, 5]), 5, model(SparkIngress::Bf16)?).is_err());
+        assert!(SparkAdmission::plan_qwen4moe(&view, &cfg, &working((3..40).collect()), 5, model(SparkIngress::Fp8K32)?).is_err());
+        let idle = SparkAdmission::plan_qwen4moe(&view, &cfg, &SparkWorkingSet::default(), 5, model(SparkIngress::Bf16)?)?;
+        assert!(idle.admitted().1.iter().all(|assignment| assignment.resident_bytes == 0 && assignment.slices.is_empty()));
+        Ok(())
     }
 
     #[test]

@@ -605,7 +605,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             }
         }
     }
-    if family == "qwen4" {
+    if family == "qwen4" || family == "qwen4_moe" {
         let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
         let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
             .map(|value| value.parse().context("SPECULATOR_DEPTH")).transpose()?;
@@ -822,7 +822,7 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
-        "qwen4" => &[GQA_KV_CACHE],
+        "qwen4" | "qwen4_moe" => &[GQA_KV_CACHE],
         "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
         "step5" | "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
@@ -953,7 +953,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 }
                 kv.hy4_flash = formats;
             }
-            "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
+            "qwen4" | "qwen4_moe" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
             "minimax_m3" => kv.minimax = set.gqa.map(cuteafd_ffi::minimax_m3::KvLayout::resolve).transpose()?.unwrap_or(kv.minimax),
             "step5" => {
@@ -1114,7 +1114,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if glm && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
     }
-    if matches!(family, "qwen4" | "step5") && !args.explicit_settings.contains("native_mtp_layers") {
+    if matches!(family, "qwen4" | "qwen4_moe" | "step5") && !args.explicit_settings.contains("native_mtp_layers") {
         if let Some(value) = get("SPECULATOR_DEPTH") { args.native_mtp_layers = value.parse().context("SPECULATOR_DEPTH")?; }
     }
     Ok(())
@@ -1883,7 +1883,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "step5", "mtp")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => true,
         _ => false,
     };
@@ -6658,6 +6658,45 @@ mod tests {
             &["--draft-kv-cache", "fp8"][..],
         ] {
             assert!(run_cli(bad).is_err(), "Ergo CLI plan should refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_plan_resolves_gqa_kv_and_speculator_settings_without_disturbing_qwen4() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"),
+        ).unwrap();
+        assert_eq!(kv_cache_keys("qwen4_moe"), &[GQA_KV_CACHE]);
+        for choice in ["fp8", "bf16", "i8", "i8:i4", "i4"] {
+            assert_eq!(resolved_kv("qwen4_moe", &[("GQA_KV_CACHE", choice)]).unwrap().qwen.to_string(), choice);
+        }
+        for foreign in ["MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE"] {
+            assert!(resolved_kv("qwen4_moe", &[(foreign, "fp8")]).is_err(), "qwen4_moe must refuse {foreign}");
+        }
+        let cfg = std::collections::BTreeMap::new();
+        let mut auto_req = args(dir.path(), 0, false);
+        auto_req.speculator = "auto".into();
+        resolve_speculator(&mut auto_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        assert_eq!(auto_req.speculator, "off");
+        let resolved_off = resolve_settings(&mut auto_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(auto_req.native_mtp_layers, 0);
+        assert_eq!(resolved_off["native_mtp_layers"].value, serde_json::json!(0));
+
+        let mut mtp_req = args(dir.path(), 0, false);
+        mtp_req.speculator = "mtp".into();
+        resolve_speculator(&mut mtp_req, dir.path(), "qwen4_moe", &cfg).unwrap();
+        assert_eq!(mtp_req.speculator, "mtp");
+        let resolved_mtp = resolve_settings(&mut mtp_req, "qwen4_moe", &cfg).unwrap();
+        assert_eq!(mtp_req.native_mtp_layers, 3);
+        assert_eq!(resolved_mtp["native_mtp_layers"].value, serde_json::json!(3));
+
+        for unsupported in ["dspark", "dflash2", "dfly2"] {
+            let mut bad_req = args(dir.path(), 0, false);
+            bad_req.speculator = unsupported.into();
+            assert!(resolve_speculator(&mut bad_req, dir.path(), "qwen4_moe", &cfg).is_err(),
+                "qwen4_moe must refuse SPECULATOR={unsupported}");
         }
     }
 }

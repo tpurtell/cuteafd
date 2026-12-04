@@ -14,6 +14,7 @@ pub mod minimax;
 pub mod muse_spark;
 pub mod mistral_large4;
 pub mod qwen;
+pub mod qwen4_moe;
 pub mod qwen35;
 
 use crate::plan::format::{Encoding, QuantOperand, ScaleEncoding};

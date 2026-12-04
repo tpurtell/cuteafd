@@ -1,0 +1,16 @@
+{
+  "repo": "lightseekorg/tokenspeed",
+  "revision": "f991b72f2d177be175a79a86bfd429f34fcb86f1",
+  "source_files": {
+    "runtime/configs/qwen4_exp_config.py": "fa541cc4b5497af94c2069029699e4de84cf8be42e297f4d9f665880df76aedf",
+    "runtime/configs/qwen3_5_config.py": "38cb669f0722ec9708cd050d407eb80d7abcdaa4a903025ca656c505f8779f15",
+    "runtime/configs/qwen3_5_text_base_config.py": "8566d4fd8af124c7c75de8cd4610cfa1bdee1a84c5c43b12d83e9fedbbb2a560",
+    "runtime/configs/model_config.py": "485e330e127bee6bba2c1a3377d18cd1ac40ce19a0da770651d9635433c515f1",
+    "runtime/utils/hf_transformers_utils.py": "24f4ae7d8e933f341212623200238b446e84d0cefe48eb28952629bb90a93666",
+    "runtime/models/qwen4_exp_nextn.py": "4545eb6e068eb8c0f7dcb41f67b76bf8d9ee72c4bc3b8d2c08b9c3d504d2e11b",
+    "runtime/models/qwen4_exp.py": "1c1cadda4cafbbcd8a575587e6b9f331a6e3662738bad539e34a8cddb290585a",
+    "runtime/layers/moe/weights/fp8.py": "11c52a0b33fa80f85b882a0b613285afdf38522af216bcce017f45cdc7cf29c8",
+    "runtime/layers/quantization/fp8.py": "29d5f7742566f77f81fcda4622a646d09d1776e9b2a364224ce5b3263526be10",
+    "runtime/execution/drafter/eagle.py": "2c504b2dc4620c170559f835791f4619590afe3f878028ac18c7b10445d5f35b"
+  }
+}

@@ -29,6 +29,7 @@ pub(crate) mod native;
 pub(crate) mod pair;
 pub(crate) mod owner_tp2;
 pub(crate) mod push;
+pub(crate) mod qwen4_moe;
 pub(crate) mod routes;
 pub(crate) mod whole;
 #[cfg(test)]

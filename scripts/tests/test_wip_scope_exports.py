@@ -227,7 +227,7 @@ def test_wip_forwards_both_switches_to_both_legs_and_the_build_key():
     assert 'VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do' in wip
 
 
-def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None):
+def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None, qwen4_moe=None):
     """build-wip-artifacts.sh's wip_native_key over SOURCE (environment held fixed)."""
     script = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
     start = script.index('wip_native_key() {')
@@ -242,6 +242,8 @@ def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON'
            'v41_nvfp4_aot': 'OFF', 'vision_attention_aot': 'OFF'}
     if ernie55f is not None:
         env['CUTEAFD_WIP_ERNIE55F_AOT'] = ernie55f
+    if qwen4_moe is not None:
+        env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = qwen4_moe
     command = ('set -euo pipefail\nsource "$source_dir/scripts/build/wip-native-store.sh"\n'
                'host_isas=(x86-64-v4)\n' + function + 'wip_native_key\n')
     result = subprocess.run(['bash', '-c', command],
@@ -305,6 +307,110 @@ def test_native_key_binds_ernie_candidate_only_when_on(source_copy, tmp_path):
     baseline = native_key(source_copy, tmp_path)
     assert native_key(source_copy, tmp_path, ernie55f='OFF') == baseline
     assert native_key(source_copy, tmp_path, ernie55f='ON') != baseline
+
+
+def test_native_key_binds_qwen4_moe_only_when_on(source_copy, tmp_path):
+    baseline = native_key(source_copy, tmp_path)
+    assert native_key(source_copy, tmp_path, qwen4_moe='OFF') == baseline
+    assert native_key(source_copy, tmp_path, qwen4_moe='ON') != baseline
+
+
+def test_qwen4_moe_dual_role_aot_scope_and_manifest_contract(tmp_path):
+    # Shipping 'all' release scope keeps CUTEAFD_RELEASE_QWEN4_MOE_AOT=OFF.
+    spec = importlib.util.spec_from_file_location('release_scope_qwen4_moe', ROOT / 'scripts/build/release-scope.py')
+    release_scope = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release_scope)
+    all_env, _ = release_scope.derive(ROOT, ROOT / 'scripts/bench/release-smoke-v5.json', 'all', {})
+    assert all_env['CUTEAFD_RELEASE_QWEN4_MOE_AOT'] == 'OFF'
+
+    # Explicit qwen4_moe release scope enables CUTEAFD_RELEASE_QWEN4_MOE_AOT=ON with zero external expert packages.
+    matrix = tmp_path / 'qwen4-moe-matrix.json'
+    matrix.write_text(json.dumps(dict(entries=[dict(
+        name='qwen4-moe-6spark', family='qwen4_moe',
+        config='examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config',
+        sparks=['s0', 's1', 's2', 's3', 's4', 's5'], gpus=[0], set={},
+    )])))
+    qwen_env, _ = release_scope.derive(ROOT, matrix, 'qwen4_moe', {})
+    assert qwen_env['CUTEAFD_RELEASE_QWEN4_MOE_AOT'] == 'ON'
+    assert qwen_env['CUTEAFD_RELEASE_QWEN4_AOT'] == 'OFF'
+    assert qwen_env['CUTEAFD_RELEASE_EXPERT_FAMILIES'] == ''
+    assert qwen_env['CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS'] == ''
+
+    # WIP scopes cover 0..8 Sparks, refuse 9, and wire CUTEAFD_ENABLE_QWEN4_MOE_AOT=ON on BOTH roles.
+    for count in (0, 1, 2, 4, 6, 8):
+        derived = scopes('qwen4_moe', 'Qwen/Qwen4-35B-A3B-FP8', count)
+        assert derived['CUTEAFD_WIP_QWEN4_MOE_AOT'] == 'ON'
+        assert 'CUTEAFD_WIP_QWEN4_AOT' not in derived
+        assert derived['CUTEAFD_WIP_EXPERT_FAMILIES'] == ''
+        assert derived['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == ''
+        assert 'CUTEAFD_WIP_VISION_ATTENTION_AOT' not in derived
+        assert cmake_flags('coordinator', derived)['CUTEAFD_ENABLE_QWEN4_MOE_AOT'] == 'ON'
+        assert cmake_flags('coordinator', derived)['CUTEAFD_ENABLE_QWEN4_AOT'] == 'OFF'
+        assert cmake_flags('expert', derived)['CUTEAFD_ENABLE_QWEN4_MOE_AOT'] == 'ON'
+    with pytest.raises(ValueError, match='invalid Spark TP 9|supports 0..8 Sparks'):
+        scopes('qwen4_moe', 'Qwen/Qwen4-35B-A3B-FP8', 9)
+    # Offline model fallback detects Qwen/Qwen4-35B-A3B-FP8 cleanly.
+    assert aot.config_family({'MODEL_ID': 'Qwen/Qwen4-35B-A3B-FP8'}) == 'qwen4_moe'
+
+    # Widened 32-program W8A8 + 46-template core inventory contract on BOTH roles.
+    contract = aot.qwen4_moe_role_contract(ROOT)
+    assert contract['coordinator']['sm'] == 120
+    assert len(contract['coordinator']['routed']) == 32
+    assert len(contract['coordinator']['core']) == 46
+    assert contract['spark']['sm'] == 121
+    assert len(contract['spark']['routed']) == 32
+    assert contract['spark']['core'] == []
+
+    coord_programs = (
+        [{'family': 'qwen4moe', 'name': name, 'op': 'core'} for name in contract['coordinator']['core']]
+        + [{'family': 'qwen4moe', 'name': name, 'op': 'routed_w8a8',
+            'geometry': {'arch': 120, 'receipt_sha256': digests[0], 'object_sha256': digests[1]}}
+           for name, digests in contract['coordinator']['routed'].items()]
+    )
+    spark_programs = [
+        {'family': 'qwen4moe', 'name': name, 'op': 'routed_w8a8',
+         'geometry': {'arch': 121, 'receipt_sha256': digests[0], 'object_sha256': digests[1]}}
+        for name, digests in contract['spark']['routed'].items()
+    ]
+    assert len(coord_programs) == 78 and len(spark_programs) == 32
+    assert aot.qwen4_moe_manifest_ok({'programs': coord_programs}, role='coordinator', contract=contract)
+    assert aot.qwen4_moe_manifest_ok({'programs': spark_programs}, role='spark', contract=contract)
+    # Cross-role mismatch, missing program, legacy 13-program subset, or tampered digest must fail closed.
+    assert not aot.qwen4_moe_manifest_ok({'programs': spark_programs}, role='coordinator', contract=contract)
+    assert not aot.qwen4_moe_manifest_ok({'programs': coord_programs}, role='spark', contract=contract)
+    assert not aot.qwen4_moe_manifest_ok({'programs': spark_programs[:13]}, role='spark', contract=contract)
+    tampered = [json.loads(json.dumps(p)) for p in spark_programs]
+    tampered[0]['geometry']['object_sha256'] = '0' * 64
+    assert not aot.qwen4_moe_manifest_ok({'programs': tampered}, role='spark', contract=contract)
+
+    # release-scope.py check_inventory validates both coordinator (78) and expert (32) manifests cleanly.
+    wanted = release_scope.requirements(ROOT, matrix, 'qwen4_moe')
+    coord_root = tmp_path / 'coord-root'
+    (coord_root / 'share').mkdir(parents=True)
+    (coord_root / 'share/PROGRAMS.json').write_text(json.dumps({'programs': coord_programs}))
+    release_scope.check_inventory(coord_root, 'coordinator', wanted, symbols=set())
+    spark_root = tmp_path / 'spark-root'
+    (spark_root / 'share').mkdir(parents=True)
+    (spark_root / 'share/PROGRAMS.json').write_text(json.dumps({'programs': spark_programs}))
+    release_scope.check_inventory(spark_root, 'expert', wanted, symbols=set())
+    # Tampered Spark inventory fails closed.
+    (spark_root / 'share/PROGRAMS.json').write_text(json.dumps({'programs': tampered}))
+    with pytest.raises(ValueError, match='widened 32-program SM121 W8A8 Qwen4 MoE Spark inventory'):
+        release_scope.check_inventory(spark_root, 'expert', wanted, symbols=set())
+
+    # finalize-wip-slot.sh refuses an incomplete Spark slot manifest for qwen4_moe before touching the slot.
+    spark_out = tmp_path / 'spark-out'
+    spark_out.mkdir()
+    (spark_out / 'cuteafd').write_text('#!/bin/sh\n')
+    (spark_out / 'cuteafd').chmod(0o755)
+    (spark_out / 'libcuteafd_native.so').write_text('stub\n')
+    (spark_out / 'PROGRAMS.json').write_text(json.dumps({'programs': spark_programs[:13]}))
+    res = subprocess.run(['bash', str(ROOT / 'scripts/build/finalize-wip-slot.sh'), str(ROOT),
+                          'spark-expert', 'test', str(spark_out), 'image', 'image-id'],
+                         env={**os.environ, 'CUTEAFD_WIP_PROGRAM_FAMILY': 'qwen4_moe'},
+                         capture_output=True, text=True, timeout=30)
+    assert res.returncode == 2 and 'cannot seal Spark expert slot for qwen4_moe' in res.stderr
+    assert 'CUTEAFD_WIP_QWEN4_MOE_AOT=ON' in res.stderr
 
 
 def test_native_key_covers_every_rust_source_the_native_build_reads():

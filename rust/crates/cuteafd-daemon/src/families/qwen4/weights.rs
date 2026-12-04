@@ -7,7 +7,7 @@
 //! in_proj_z; in_proj_b; in_proj_a]` with FP32 `conv_w [10240, 4]`, `a_log`
 //! and `dt_bias`, full attention `w_in = [q_proj; k_proj; v_proj;
 //! indexer.index_qk_proj]`, the shared expert `w_gate_up = [gate_proj;
-//! up_proj; shared_expert_gate; 15 zero rows]`, PLE `w_kv = [key_proj;
+//! up_proj; shared_expert_gate; architecture-specific padding]`, PLE `w_kv = [key_proj;
 //! value_proj]` and FP32 `conv_w [10240, 4]`.
 use crate::shared::memory::device::{Allocation, Device};
 use cuteafd_loader::families::qwen4::weight_layout::rows_key;
@@ -26,7 +26,6 @@ pub(super) mod arena;
 
 pub(crate) const PREFIX: &str = "model.language_model.";
 /// Rows of the shared expert's packed gate/up/gate-logit operand.
-pub(crate) const SHARED_ROWS: usize = 1296;
 
 pub(crate) struct Qwen4Layer<'a> {
     pub attention: Qwen4Attention,
@@ -205,10 +204,6 @@ impl<'a> Qwen4Loader<'a> {
 
     pub fn tensor(&self, name: &str) -> Result<&CheckpointTensor> {
         self.reader().tensor(name)
-    }
-
-    pub fn raw(&self, name: &str) -> Result<(Vec<u8>, DType, Vec<usize>)> {
-        self.reader().raw(name)
     }
 
     /// Rows `rows` of a tensor (whole rows) as a landing rectangle.
@@ -415,9 +410,8 @@ impl<'a> Qwen4Loader<'a> {
         let m = |name: &str| format!("{p}.mlp.{name}");
         ops.insert("gate", self.one(&m("gate.weight"))?);
         let shared = [m("shared_expert.gate_proj.weight"), m("shared_expert.up_proj.weight"), m("shared_expert_gate.weight")];
-        let packed = 2 * cfg.shared_intermediate + 1;
-        ensure!(packed <= SHARED_ROWS, "shared expert rows exceed the packed operand");
-        ops.insert("shared.w_gate_up", self.rows(&shared, SHARED_ROWS - packed)?);
+        let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+        ops.insert("shared.w_gate_up", self.rows(&shared, layout.padding_rows)?);
         ops.insert("shared.w_down", self.one(&m("shared_expert.down_proj.weight"))?);
         if ple {
             let e = |name: &str| format!("{p}.ple.{name}");

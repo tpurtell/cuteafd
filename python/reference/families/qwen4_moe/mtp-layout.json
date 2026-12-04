@@ -1,0 +1,271 @@
+{
+  "selected_shards": {
+    "model-00031-of-00033.safetensors": {
+      "bytes": 2380878184,
+      "header_bytes": 439328,
+      "header_sha256": "eceb0362a04bc1550f023289b54a75bd075b2aadff20c9db000ec76022559ef1"
+    },
+    "model-00032-of-00033.safetensors": {
+      "bytes": 3983573400,
+      "header_bytes": 60944,
+      "header_sha256": "305331a49f32ad94965e615501a8fe148f6642e0f514a1f9d00731603524187e"
+    },
+    "model-00033-of-00033.safetensors": {
+      "bytes": 1775814456,
+      "header_bytes": 83864,
+      "header_sha256": "a1585e0a1f3eca8badb36a8188ffe7cce4902ff43a28918d5902abcd691e7406"
+    }
+  },
+  "tensor_groups": {
+    "lm_head.weight": {
+      "dtype": "BF16",
+      "shape": [
+        248320,
+        2048
+      ]
+    },
+    "model.language_model.embed_tokens.weight": {
+      "dtype": "BF16",
+      "shape": [
+        248320,
+        2048
+      ]
+    },
+    "mtp.fc_embedding.weight": {
+      "dtype": "BF16",
+      "shape": [
+        2048,
+        2048
+      ]
+    },
+    "mtp.fc_hidden.weight": {
+      "dtype": "BF16",
+      "shape": [
+        2048,
+        2048
+      ]
+    },
+    "mtp.hyper_connection_mixer.hc_norm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192
+      ]
+    },
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256,
+        8192
+      ]
+    },
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192,
+        256
+      ]
+    },
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": {
+      "dtype": "BF16",
+      "shape": [
+        4,
+        8192
+      ]
+    },
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192
+      ]
+    },
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256,
+        8192
+      ]
+    },
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192,
+        256
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.down_proj.weight": {
+      "dtype": "F8_E4M3",
+      "shape": [
+        2048,
+        512
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.down_proj.weight_scale_inv": {
+      "dtype": "F32",
+      "shape": [
+        16,
+        4
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.gate_proj.weight": {
+      "dtype": "F8_E4M3",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.gate_proj.weight_scale_inv": {
+      "dtype": "F32",
+      "shape": [
+        4,
+        16
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.up_proj.weight": {
+      "dtype": "F8_E4M3",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp.experts.{expert}.up_proj.weight_scale_inv": {
+      "dtype": "F32",
+      "shape": [
+        4,
+        16
+      ]
+    },
+    "mtp.layers.0.mlp.gate.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        2048,
+        512
+      ]
+    },
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp.shared_expert_gate.weight": {
+      "dtype": "BF16",
+      "shape": [
+        1,
+        2048
+      ]
+    },
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": {
+      "dtype": "BF16",
+      "shape": [
+        4,
+        8192
+      ]
+    },
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192
+      ]
+    },
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256,
+        8192
+      ]
+    },
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192,
+        256
+      ]
+    },
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        640,
+        2048
+      ]
+    },
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        128
+      ]
+    },
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        128
+      ]
+    },
+    "mtp.layers.0.self_attn.k_norm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256
+      ]
+    },
+    "mtp.layers.0.self_attn.k_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.layers.0.self_attn.o_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        2048,
+        4096
+      ]
+    },
+    "mtp.layers.0.self_attn.q_norm.weight": {
+      "dtype": "BF16",
+      "shape": [
+        256
+      ]
+    },
+    "mtp.layers.0.self_attn.q_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192,
+        2048
+      ]
+    },
+    "mtp.layers.0.self_attn.v_proj.weight": {
+      "dtype": "BF16",
+      "shape": [
+        512,
+        2048
+      ]
+    },
+    "mtp.pre_fc_norm_embedding.weight": {
+      "dtype": "BF16",
+      "shape": [
+        2048
+      ]
+    },
+    "mtp.pre_fc_norm_hidden.weight": {
+      "dtype": "BF16",
+      "shape": [
+        8192
+      ]
+    }
+  }
+}

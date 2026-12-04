@@ -51,6 +51,7 @@ pub enum ModelEncoding {
     Glm(Arc<glm5::GlmEncoding>),
     /// Qwen 3.8 Flash Next: the checkpoint's chat template and Qwen3-Coder XML tool calls.
     Qwen(Arc<qwen4::QwenEncoding>),
+    Qwen4Moe(Arc<qwen4_moe::Qwen4MoeEncoding>),
     Kimi(Arc<kimi::KimiEncoding>),
     Step5(Arc<step5::Step5Encoding>),
     /// Muse Spark: the checkpoint's template and recipient-addressed messages.
@@ -66,6 +67,8 @@ pub enum ModelEncoding {
 }
 
 impl ModelEncoding {
+    pub fn requires_generated_token_ids(&self) -> bool { matches!(self, Self::Qwen4Moe(_)) }
+
     /// Whether the active chat renderer can render a thinking-off request.
     pub fn supports_thinking_off(&self) -> bool {
         match self {
@@ -96,6 +99,7 @@ impl ModelEncoding {
             Self::DeepseekV4 | Self::DeepseekV41 => vec![DEEPSEEK_EOS_TOKEN_ID],
             Self::Glm(encoding) => encoding.tokens().eos.clone(),
             Self::Qwen(encoding) => encoding.tokens().eos.clone(),
+            Self::Qwen4Moe(encoding) => encoding.stop_token_ids().to_vec(),
             Self::Kimi(encoding) => encoding.eos_token_ids(),
             Self::Step5(encoding) => encoding.tokens().eos.clone(),
             Self::Muse(encoding) => encoding.tokens().eos.clone(),
@@ -112,6 +116,7 @@ impl ModelEncoding {
             Self::DeepseekV4 | Self::DeepseekV41 => Some(DEEPSEEK_THINK_CLOSE_TOKEN_ID),
             Self::Glm(encoding) => Some(encoding.tokens().think_close),
             Self::Qwen(encoding) => Some(encoding.tokens().think_close),
+            Self::Qwen4Moe(_) => Some(248069),
             Self::Kimi(_) | Self::Mistral(_) | Self::MiniMax(_) | Self::Inkling(_) => None,
             Self::Step5(encoding) => Some(encoding.tokens().think_close),
             Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
@@ -270,7 +275,7 @@ impl ModelProfile {
                 ids.dedup();
                 ids
             }
-            ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) => self.eos_token_ids.clone(),
+            ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) | ModelEncoding::Qwen4Moe(_) => self.eos_token_ids.clone(),
             ModelEncoding::Ernie55Flash(encoding) => encoding.stop_token_ids(tools_declared),
         }
     }
@@ -288,7 +293,7 @@ mod admission;
 mod constraints;
 mod tools;
 pub mod chat;
-use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, muse, mistral, minimax, qwen4, step5};
+use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, muse, mistral, minimax, qwen4, qwen4_moe, step5};
 pub use constraints::NativeConstraint;
 mod images;
 pub mod media;
@@ -708,6 +713,7 @@ type ChatChunks = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ChatChunk,
 enum Templated {
     Glm(Arc<glm5::GlmEncoding>),
     Qwen(Arc<qwen4::QwenEncoding>),
+    Qwen4Moe(Arc<qwen4_moe::Qwen4MoeEncoding>),
     Kimi(Arc<kimi::KimiEncoding>),
     Step5(Arc<step5::Step5Encoding>),
     Muse(Arc<muse::MuseEncoding>),
@@ -727,6 +733,8 @@ impl Templated {
         match self {
             Self::Ernie55Flash(_) => ernie55_flash::thinking(body),
             Self::Glm(encoding) => glm5::resolve_glm_thinking(body, encoding.thinking_off()),
+            Self::Qwen4Moe(_) => qwen4_moe::Options::from_chat(body).and_then(|o| o.thinking())
+                .map(|enabled| glm5::GlmThinking { enabled, effort: None }).map_err(|e| e.to_string()),
             Self::Qwen(_) | Self::Kimi(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
             Self::Step5(_) => {
                 step5::prompt::validate_thinking(body)?;
@@ -761,6 +769,7 @@ enum OutputProcessor {
     Deepseek(glm5::GlmStreamProcessor<ChatGenerator, deepseek::parser::DeepseekOutputParser>),
     Glm(glm5::GlmStreamProcessor<ChatGenerator>),
     Qwen(glm5::GlmStreamProcessor<ChatGenerator, qwen4::QwenOutputParser>),
+    Qwen4Moe(glm5::GlmStreamProcessor<ChatGenerator, qwen4_moe::output::OutputParser>),
     Kimi(glm5::GlmStreamProcessor<ChatGenerator, kimi::KimiOutputParser>),
     Step5(glm5::GlmStreamProcessor<ChatGenerator, step5::Step5OutputParser>),
     Muse(glm5::GlmStreamProcessor<ChatGenerator, muse::MuseOutputParser>),
@@ -775,6 +784,7 @@ impl OutputProcessor {
             Self::Deepseek(processor) => Box::pin(processor.process(input)),
             Self::Glm(processor) => Box::pin(processor.process(input)),
             Self::Qwen(processor) => Box::pin(processor.process(input)),
+            Self::Qwen4Moe(processor) => Box::pin(processor.process(input)),
             Self::Kimi(processor) => Box::pin(processor.process(input)),
             Self::Step5(processor) => Box::pin(processor.process(input)),
             Self::Muse(processor) => Box::pin(processor.process(input)),
@@ -906,7 +916,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // string (text, tool names, arguments, results and declarations) one
     // literal run, as the checkpoint encodes it; marker-only spans would split
     // those BPE runs at marker boundaries.
-    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
+    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Qwen4Moe(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
     let audio_sources = if profile.capabilities.audio {
@@ -945,6 +955,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         ModelEncoding::Ernie55Flash(encoding) => Some(Templated::Ernie55Flash(encoding.clone())),
         ModelEncoding::Glm(encoding) => Some(Templated::Glm(encoding.clone())),
         ModelEncoding::Qwen(encoding) => Some(Templated::Qwen(encoding.clone())),
+        ModelEncoding::Qwen4Moe(encoding) => Some(Templated::Qwen4Moe(encoding.clone())),
         ModelEncoding::Kimi(encoding) => Some(Templated::Kimi(encoding.clone())),
         ModelEncoding::Step5(encoding) => Some(Templated::Step5(encoding.clone())),
         ModelEncoding::Muse(encoding) => Some(Templated::Muse(encoding.clone())),
@@ -1033,8 +1044,11 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }
     // The adapter only accepts a subset of named efforts; Inkling already validated
     // and retained its native numeric/named value in glm_request.
-    if matches!(&glm_request, Some((Templated::Inkling(_), _, _))) {
+    if matches!(&glm_request, Some((Templated::Inkling(_) | Templated::Qwen4Moe(_), _, _))) {
         if let Some(object) = body.as_object_mut() { object.remove("reasoning_effort"); }
+    }
+    if matches!(&glm_request, Some((Templated::Qwen4Moe(_), _, _))) {
+        if let Some(object) = body.as_object_mut() { object.remove("thinking"); }
     }
     let mut parsed: ChatCompletionRequest = serde_json::from_value(body).map_err(Rejection::bad)?;
     let include_usage = parsed.include_usage();
@@ -1071,6 +1085,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let tool_constraints = {
         let syntax = match &glm_request {
             Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Qwen4Moe(_), _, _)) => tools::ToolSyntax::Qwen4Moe,
             Some((Templated::Qwen(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
             Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
             Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
@@ -1126,6 +1141,21 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                     .then(|| converted.conversation.tools.clone()),
                 stop_sequences: stop_sequences.clone() }, stream_args).map_err(Rejection::bad)?;
             (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
+        }
+        Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
+            if expanded_media_probe { return Err(Rejection::bad("Qwen4 MoE text profile does not support media")); }
+            let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
+            if tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None {
+                options.tools = raw["tools"].as_array().map(|list| list.iter()
+                    .filter(|t| selection.name().is_none_or(|n| t["function"]["name"] == n)).cloned().collect());
+            }
+            let (prompt, spans) = encoding.render_chat(raw["messages"].as_array().ok_or_else(|| Rejection::bad("messages must be an array"))?, &options)
+                .map_err(Rejection::bad)?;
+            direct_literals = Some(spans);
+            let permitted = options.tools.iter().flatten().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+            let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, stop_sequences.clone())
+                .with_tools(permitted, parallel);
+            (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
             // Keep selected tools and the rendered declaration in agreement.
