@@ -79,12 +79,14 @@ pub(super) fn sample_device(device: Device<'_>) -> Result<serde_json::Value> {
     ensure!(raw_free <= raw_total && raw_total > 0 && available <= total && total > 0
         && effective_free <= effective_total && effective_total > 0, "invalid workspace memory sample");
     let ledger = memory_ledger::snapshot();
+    let (host_total, host_free) = cuteafd_ffi::host_memory()?;
     Ok(serde_json::json!({
         "device": device.id, "raw_free_bytes": raw_free, "raw_total_bytes": raw_total,
         "allocatable_free_bytes": available, "allocatable_total_bytes": total,
         "effective_free_bytes": effective_free, "effective_total_bytes": effective_total,
         "tracked_device_bytes": ledger.total(Space::Device, device.id),
         "tracked_pinned_bytes": ledger.total(Space::Pinned, -1),
+        "host_raw_available_bytes": host_free, "host_total_bytes": host_total,
     }))
 }
 
@@ -223,6 +225,15 @@ pub(super) fn write_preweight_observation(
                 .total(cuteafd_ffi::memory_ledger::Space::Device, device.id),
         }));
     }
+    // Pinned owners have been released; resample the normalized host budget
+    // as well. Keep raw host availability separate from process-RSS credit.
+    let (host_raw_total, host_raw_free) = cuteafd_ffi::host_memory()?;
+    let (host_total, host_free) = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host = final_budgets.iter_mut().find(|b| b.id == "host").context("missing host budget")?;
+    ensure!(host_total == host.physical_bytes && host_raw_total == host_total,
+        "host physical total changed during observation");
+    host.baseline = Baseline::Sampled { free: host_free, phase: Phase::Load,
+        source: "final same-session host sample with process RSS normalization".into() };
     // A live memory sample is real, but it cannot establish pending code,
     // upload staging, slot peaks or mount concurrency. Do not invent them.
     let partial = PhysicalReceipts::record_measured(provenance, shape.clone(), expert, core,
@@ -233,6 +244,8 @@ pub(super) fn write_preweight_observation(
         "phase": "after program preload, before model allocation",
         "inventory": inventory.gpus,
         "raw_samples": raw,
+        "final_host_sample": {"raw_available_bytes": host_raw_free, "normalized_available_bytes": host_free,
+            "total_bytes": host_total},
         "workspace_observation": workspace_observation,
         "partial_receipt": partial.to_document()?,
     });

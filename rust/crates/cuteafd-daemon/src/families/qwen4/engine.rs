@@ -800,7 +800,18 @@ impl<'a> WorkspaceFactory<'a, '_> {
                 self.ple.is_none(), logit_rows, self.single_owner)?
         };
         if let Some(limit) = self.limits {
-            ensure!(host.staging.checked_add(host.logits).context("Qwen workspace pinned size overflow")? <= limit.pinned,
+            // Identity-id upload uses the actual reusable sync-H2D window.
+            // Include a potential new window in the bound; its allocated bytes
+            // and lifetime are measured from the ledger, not this expression.
+            let copy = if self.ple.is_some() {
+                t.checked_mul(self.cfg.ple_rows()).and_then(|n| n.checked_mul(8))
+                    .context("Qwen PLE identity-id upload overflow")?
+                    .min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES)
+            } else { 0 };
+            let window = self.library.sync_h2d_staging_buffer()?.map_or(0, |b| b.bytes);
+            let new_window = if copy > window { copy as u64 } else { 0 };
+            ensure!(host.staging.checked_add(host.logits).and_then(|n| n.checked_add(new_window))
+                .context("Qwen workspace pinned size overflow")? <= limit.pinned,
                 "workspace diagnostic exceeds its pinned budget");
         }
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
@@ -947,6 +958,20 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         let library = device.library;
         let _scope = cuteafd_ffi::memory_ledger::owner("qwen4/moe-workspace-observation");
         library.cuda_device_synchronize()?;
+        // Preweight diagnostics must not grow/replace/free an existing owner's
+        // H2D backing. On any early return, release only the window created
+        // within this probe (the upload itself is blocking).
+        ensure!(library.sync_h2d_staging_buffer()?.is_none(),
+            "workspace diagnostic requires no pre-existing synchronous H2D staging window");
+        struct ProbeWindow<'a>(&'a NativeLibrary);
+        impl Drop for ProbeWindow<'_> {
+            fn drop(&mut self) {
+                if let Err(error) = self.0.release_sync_h2d_staging() {
+                    tracing::error!(%error, "workspace diagnostic synchronous H2D cleanup failed");
+                }
+            }
+        }
+        let cleanup = ProbeWindow(library);
         let before = super::moe_measurement::sample_device(device)?;
         let audit = AllocationAudit::begin();
         let create = |decode: bool, device_limit| {
@@ -986,6 +1011,8 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         drop(decode);
         drop(prefill);
         library.cuda_device_synchronize()?;
+        let released_sync_staging_bytes = library.release_sync_h2d_staging()?;
+        drop(cleanup);
         let history = audit.finish();
         let after = super::moe_measurement::sample_device(device)?;
         let ledger = super::moe_measurement::workspace_history(
@@ -1004,6 +1031,7 @@ pub(super) fn probe_local_moe_workspaces<'a>(
             "raw_free_restored": before["raw_free_bytes"] == after["raw_free_bytes"],
             "after": after, "tracked_ledger": ledger,
             "physical_transient_peak_bytes": null,
+            "released_sync_staging_bytes": released_sync_staging_bytes,
             "owners_qualified": false,
         }))
     })
