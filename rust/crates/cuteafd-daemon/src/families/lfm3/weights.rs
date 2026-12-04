@@ -136,12 +136,9 @@ pub enum Operator<'a> {
     },
     Gqa {
         sliding: bool,
-        q: Allocation<'a>,
-        k: Allocation<'a>,
-        v: Allocation<'a>,
+        qkvg: Allocation<'a>,
         q_norm: Allocation<'a>,
         k_norm: Allocation<'a>,
-        gate: Allocation<'a>,
         output: Allocation<'a>,
     },
 }
@@ -171,13 +168,10 @@ impl<'a> Target<'a> {
                     taps.inventory(inv, &format!("{prefix}.conv.conv"))?;
                     output.inventory(inv, &format!("{prefix}.conv.out_proj"))?;
                 }
-                Operator::Gqa { q, k, v, q_norm, k_norm, gate, output, .. } => {
-                    q.inventory(inv, &format!("{prefix}.attn.q_proj"))?;
-                    k.inventory(inv, &format!("{prefix}.attn.k_proj"))?;
-                    v.inventory(inv, &format!("{prefix}.attn.v_proj"))?;
+                Operator::Gqa { qkvg, q_norm, k_norm, output, .. } => {
+                    qkvg.inventory(inv, &format!("{prefix}.attn.qkvg_proj"))?;
                     q_norm.inventory(inv, &format!("{prefix}.attn.q_norm"))?;
                     k_norm.inventory(inv, &format!("{prefix}.attn.k_norm"))?;
-                    gate.inventory(inv, &format!("{prefix}.attn.gate_proj"))?;
                     output.inventory(inv, &format!("{prefix}.attn.o_proj"))?;
                 }
             }
@@ -212,12 +206,9 @@ impl<'a> Weights<'a> {
                 },
                 _ => Operator::Gqa {
                     sliding: *kind == Layer::SlidingAttention,
-                    q: get("self_attn.q_proj")?,
-                    k: get("self_attn.k_proj")?,
-                    v: get("self_attn.v_proj")?,
+                    qkvg: get("self_attn.qkvg_proj")?,
                     q_norm: get("self_attn.q_norm")?,
                     k_norm: get("self_attn.k_norm")?,
-                    gate: get("self_attn.gate_proj")?,
                     output: get("self_attn.o_proj")?,
                 },
             };

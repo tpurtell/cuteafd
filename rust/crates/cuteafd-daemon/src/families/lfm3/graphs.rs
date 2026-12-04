@@ -22,7 +22,7 @@ const SITE: &str = "lfm3.target";
 pub(super) const SITES: &sites::Table = &[(
     SITE,
     Scope::Local,
-    "graphs.rs:146 rank-local site; engine.rs:554 TP1 target, :659/:715 head, and :813/:845 TP2 operator/FFN run rank-local while peer exchanges stay outside",
+    "graphs.rs:146 rank-local site; engine.rs:559 TP1 target, :670/:726 head, and :820/:852 TP2 operator/FFN run rank-local while peer exchanges stay outside",
 )];
 
 fn spans() -> bool {

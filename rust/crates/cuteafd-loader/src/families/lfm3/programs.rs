@@ -13,28 +13,29 @@ pub fn manifest(path: &std::path::Path) -> Result<Value> {
 
 fn validate_package(value: &Value) -> Result<()> {
     ensure!(
-        value["capability"] == json!([12, 0])
-            && value["sparkinfer_revision"] == "630b5d74e865c4e075a2d24fc7e06384e13c0710",
-        "LFM3 requires the pinned private native SM120 package"
+        value["capability"] == json!([12, 0]),
+        "LFM3 requires an SM120 native package"
     );
-    let residual = value["programs"]
-        .as_array()
-        .and_then(|entries| entries.iter().find(|e| e["name"] == "lfm3_residual"))
-        .context("LFM3 package lacks residual add")?;
-    let operands = [("a", "in"), ("b", "in"), ("out", "out")];
     ensure!(
-        residual["pointers"]
-            .as_array()
-            .is_some_and(|pp| pp.len() == operands.len()
-                && pp
-                    .iter()
-                    .zip(operands)
-                    .all(|(p, (name, role))| p["name"] == name
-                        && p["dtype"] == "bfloat16"
-                        && p["shape"] == "[rows,2048]"
-                        && p["role"] == role)),
-        "LFM3 residual inputs and output must each be BF16 [rows,2048]"
+        value["sparkinfer_revision"]
+            .as_str()
+            .is_some_and(|rev| !rev.is_empty()),
+        "LFM3 package lacks sparkinfer_revision"
     );
+    let entries = value["programs"]
+        .as_array()
+        .context("LFM3 package lacks programs")?;
+    for required in [
+        "lfm3_rms_norm",
+        "lfm3_post_norm_residual",
+        "lfm3_post_norm_residual_pre_norm",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e["name"] == required)
+            .with_context(|| format!("LFM3 package lacks fused norm program {required}"))?;
+        cuteafd_ffi::lfm3::validate_record_entry(required, entry)?;
+    }
     Ok(())
 }
 
@@ -110,17 +111,13 @@ impl Contract {
 pub struct RankPrograms<K> {
     pub tables: K,
     pub embed: K,
-    pub rms: K,
-    pub residual: K,
+    pub rms_norm: K,
+    pub post_norm_residual: K,
+    pub post_norm_residual_pre_norm: K,
     pub conv_in: K,
     pub conv: K,
     pub output: K,
-    pub q: K,
-    pub kv: K,
-    pub gate_logits: K,
-    pub gate: K,
-    pub q_norm: K,
-    pub k_norm: K,
+    pub qkvg: K,
     pub global: Attention<K>,
     pub sliding: Attention<K>,
     pub ffn: K,
@@ -128,9 +125,7 @@ pub struct RankPrograms<K> {
 }
 
 pub struct Attention<K> {
-    pub q_rotary: K,
-    pub k_rotary: K,
-    pub pack: K,
+    pub qkvg_post: K,
     pub attend: K,
 }
 
@@ -149,19 +144,14 @@ impl<K> RankPrograms<K> {
         let kv_heads = 4 / world;
         let channels = 2048 / world;
         let vocab = 128000 / world;
+        let qkvg_width = cuteafd_ffi::lfm3::qkvg_width(world);
         let rank = |suffix: &str| format!("tp{world}_{suffix}");
-        let norm = |width, heads| {
-            let tag = if width == 2048 {
-                "rms".to_owned()
-            } else {
-                format!("norm_h{heads}")
-            };
-            Contract::new(
-                tag,
-                &["x", "weight", "bias", "cos", "sin", "positions", "out"],
-                b"i",
-                json!({"width":width,"heads":heads,"eps":1e-5,"round_normalized_before_weight":true}),
-            )
+        let norm_geometry = || {
+            json!({
+                "width": 2048,
+                "eps": 1e-5,
+                "round_normalized_before_weight": true,
+            })
         };
         let linear = |width, outputs| {
             Contract::new(
@@ -171,68 +161,88 @@ impl<K> RankPrograms<K> {
                 json!({"width":width,"outputs":outputs,"output_dtype":"torch.bfloat16"}),
             )
         };
-        let rotary = |heads, pairs| {
-            Contract::new(
-                format!("rope_h{heads}_p{pairs}"),
-                &["src", "cos", "sin", "positions", "out"],
-                b"i",
-                json!({"heads":heads,"head_dim":128,"active_pairs":pairs,"pair_stride":64}),
-            )
-        };
         let mut attention = |sliding: bool| -> Result<Attention<K>> {
             let fmt = if sliding {
                 formats.sliding()
             } else {
                 formats.full
             };
-            let mut geometry = json!({"kv_heads":kv_heads,"head_dim":128,"kv_format":fmt.label(),
-                "record_bytes":fmt.record_bytes(kv_heads,128)});
-            let pack = bind(Contract::new(
-                rank(&format!("pack_{}", fmt.program_tag())),
-                &["k", "v", "slots", "cache"],
+            let record_bytes = fmt.record_bytes(kv_heads, 128);
+            let active_pairs = if sliding { 64 } else { 32 };
+            let post_name = if sliding {
+                rank(&format!("qkvg_post_swa_{}", fmt.program_tag()))
+            } else {
+                rank(&format!("qkvg_post_full_{}", fmt.program_tag()))
+            };
+            let qkvg_post = bind(Contract::new(
+                post_name,
+                &[
+                    "qkvg",
+                    "q_weight",
+                    "k_weight",
+                    "cos",
+                    "sin",
+                    "positions",
+                    "slots",
+                    "query",
+                    "cache",
+                    "gate",
+                ],
                 b"i",
-                geometry.clone(),
+                json!({
+                    "heads": heads,
+                    "kv_heads": kv_heads,
+                    "head_dim": 128,
+                    "in_width": qkvg_width,
+                    "active_pairs": active_pairs,
+                    "pair_stride": 64,
+                    "eps": 1e-5,
+                    "round_normalized_before_weight": true,
+                    "kv_format": fmt.label(),
+                    "record_bytes": record_bytes,
+                    "with_gate": true,
+                }),
             ))?;
-            geometry["heads"] = json!(heads);
-            geometry["page_rows"] = json!(PAGE_ROWS);
-            geometry["max_rows"] = json!(capacity);
-            geometry["window"] = json!(if sliding { 256 } else { 0 });
-            let (attend, pairs) = if sliding {
+            let mut geometry = json!({
+                "heads": heads,
+                "kv_heads": kv_heads,
+                "head_dim": 128,
+                "kv_format": fmt.label(),
+                "record_bytes": record_bytes,
+                "max_rows": capacity,
+                "page_rows": PAGE_ROWS,
+                "window": if sliding { 256 } else { 0 },
+                "gated": true,
+            });
+            let attend = if sliding {
                 geometry["runtime_ring_stride"] = json!(true);
-                (
-                    Contract::new(
-                        rank(&format!("swa_{}", fmt.program_tag())),
-                        &[
-                            "q",
-                            "step",
-                            "ring",
-                            "positions",
-                            "ring_slots",
-                            "first",
-                            "out",
-                        ],
-                        b"ii",
-                        geometry,
-                    ),
-                    64,
+                Contract::new(
+                    rank(&format!("swa_gated_{}", fmt.program_tag())),
+                    &[
+                        "q",
+                        "step",
+                        "ring",
+                        "positions",
+                        "ring_slots",
+                        "first",
+                        "gate",
+                        "out",
+                    ],
+                    b"ii",
+                    geometry,
                 )
             } else {
                 geometry["max_splits"] = json!(32);
                 geometry["split_row_capacity"] = json!(capacity.max(32));
-                (
-                    Contract::new(
-                        rank(&format!("full_{}", fmt.program_tag())),
-                        &["q", "cache", "positions", "pages", "out", "scratch"],
-                        b"iii",
-                        geometry,
-                    ),
-                    32,
+                Contract::new(
+                    rank(&format!("full_gated_{}", fmt.program_tag())),
+                    &["q", "cache", "positions", "pages", "gate", "out", "scratch"],
+                    b"iii",
+                    geometry,
                 )
             };
             Ok(Attention {
-                q_rotary: bind(rotary(heads, pairs))?,
-                k_rotary: bind(rotary(kv_heads, pairs))?,
-                pack,
+                qkvg_post,
                 attend: bind(attend)?,
             })
         };
@@ -253,12 +263,30 @@ impl<K> RankPrograms<K> {
                 b"ii",
                 json!({"vocab":vocab,"width":2048}),
             ))?,
-            rms: bind(norm(2048, 1))?,
-            residual: bind(Contract::new(
-                "residual",
-                &["a", "b", "out"],
+            rms_norm: bind(Contract::new(
+                "rms_norm",
+                &["x", "weight", "out"],
                 b"i",
-                json!({"width":2048}),
+                norm_geometry(),
+            ))?,
+            post_norm_residual: bind(Contract::new(
+                "post_norm_residual",
+                &["hidden", "branch", "post_weight", "hidden_out"],
+                b"i",
+                norm_geometry(),
+            ))?,
+            post_norm_residual_pre_norm: bind(Contract::new(
+                "post_norm_residual_pre_norm",
+                &[
+                    "hidden",
+                    "branch",
+                    "post_weight",
+                    "pre_weight",
+                    "hidden_out",
+                    "norm_out",
+                ],
+                b"i",
+                norm_geometry(),
             ))?,
             conv_in: bind(linear(2048, 3 * channels))?,
             conv: bind(Contract::new(
@@ -268,17 +296,7 @@ impl<K> RankPrograms<K> {
                 json!({"channels":channels,"taps":7,"history":"oldest_first","cache_abi":1}),
             ))?,
             output: bind(linear(channels, 2048))?,
-            q: bind(linear(2048, channels))?,
-            kv: bind(linear(2048, 128 * kv_heads))?,
-            gate_logits: bind(linear(2048, heads))?,
-            gate: bind(Contract::new(
-                rank("gate"),
-                &["x", "logits", "out"],
-                b"i",
-                json!({"heads":heads,"dim":128}),
-            ))?,
-            q_norm: bind(norm(128, heads))?,
-            k_norm: bind(norm(128, kv_heads))?,
+            qkvg: bind(linear(2048, qkvg_width))?,
             ffn: bind(Contract::new(
                 rank("ffn"),
                 &[
@@ -359,6 +377,7 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
     {
         let name = e["name"].as_str().context("missing program name")?;
         if name.starts_with("lfm3_") {
+            cuteafd_ffi::lfm3::validate_record_entry(name, e)?;
             ensure!(
                 entries
                     .insert(name, ProgramEntry::from_manifest(e)?)
@@ -401,8 +420,357 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::{GqaKvFormat, KvPrecision};
+    use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
     use std::collections::HashSet;
+
+    fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
+        json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
+    }
+
+    fn scalar(name: &str, ty: &str) -> Value {
+        json!({"name": name, "type": ty})
+    }
+
+    /// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
+    fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
+        let cap = decode_rows.max(prefill_rows);
+        let mut programs = vec![
+            json!({
+                "name": "lfm3_rope_tables",
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("cos", "bfloat16", "[positions,64]", "out"),
+                    ptr("sin", "bfloat16", "[positions,64]", "out"),
+                ],
+                "scalars": [
+                    scalar("positions", "int32"),
+                    scalar("theta", "float32"),
+                    scalar("factor", "float32"),
+                    scalar("original_max", "float32"),
+                    scalar("low_factor", "float32"),
+                    scalar("high_factor", "float32"),
+                ],
+                "geometry": {"rotary_span": 128, "llama3": false},
+                "scratch_bytes_at_capacity": {},
+            }),
+            json!({
+                "name": "lfm3_rms_norm",
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("x", "bfloat16", "[rows,2048]", "in"),
+                    ptr("weight", "bfloat16", "[2048]", "in"),
+                    ptr("out", "bfloat16", "[rows,2048]", "out"),
+                ],
+                "scalars": [scalar("rows", "int32")],
+                "geometry": {"width": 2048, "eps": 1e-5, "round_normalized_before_weight": true},
+                "scratch_bytes_at_capacity": {},
+            }),
+            json!({
+                "name": "lfm3_post_norm_residual",
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("hidden", "bfloat16", "[rows,2048]", "in"),
+                    ptr("branch", "bfloat16", "[rows,2048]", "in"),
+                    ptr("post_weight", "bfloat16", "[2048]", "in"),
+                    ptr("hidden_out", "bfloat16", "[rows,2048]", "out"),
+                ],
+                "scalars": [scalar("rows", "int32")],
+                "geometry": {"width": 2048, "eps": 1e-5, "round_normalized_before_weight": true},
+                "scratch_bytes_at_capacity": {},
+            }),
+            json!({
+                "name": "lfm3_post_norm_residual_pre_norm",
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("hidden", "bfloat16", "[rows,2048]", "in"),
+                    ptr("branch", "bfloat16", "[rows,2048]", "in"),
+                    ptr("post_weight", "bfloat16", "[2048]", "in"),
+                    ptr("pre_weight", "bfloat16", "[2048]", "in"),
+                    ptr("hidden_out", "bfloat16", "[rows,2048]", "out"),
+                    ptr("norm_out", "bfloat16", "[rows,2048]", "out"),
+                ],
+                "scalars": [scalar("rows", "int32")],
+                "geometry": {"width": 2048, "eps": 1e-5, "round_normalized_before_weight": true},
+                "scratch_bytes_at_capacity": {},
+            }),
+        ];
+        for (width, outputs) in [
+            (1024, 2048),
+            (2048, 1544),
+            (2048, 2048),
+            (2048, 3072),
+            (2048, 3088),
+            (2048, 6144),
+            (2048, 64_000),
+            (2048, 128_000),
+        ] {
+            programs.push(json!({
+                "name": format!("lfm3_linear_{width}_{outputs}"),
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("x", "bfloat16", &format!("[rows,{width}]"), "in"),
+                    ptr("w", "bfloat16", &format!("[{outputs},{width}]"), "in"),
+                    ptr("out", "bfloat16", &format!("[rows,{outputs}]"), "out"),
+                ],
+                "scalars": [scalar("rows", "int32")],
+                "geometry": {"width": width, "outputs": outputs, "output_dtype": "torch.bfloat16"},
+                "scratch_bytes_at_capacity": {},
+            }));
+        }
+        for world in [1usize, 2] {
+            let heads = 16 / world;
+            let kv_heads = 4 / world;
+            let channels = 2048 / world;
+            let vocab = 128_000 / world;
+            let slice = 7680 / world;
+            let s_bytes = slice * (2048 / 16) + 8;
+            let in_width = cuteafd_ffi::lfm3::qkvg_width(world);
+            programs.push(json!({
+                "name": format!("lfm3_tp{world}_embed"),
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("table", "bfloat16", &format!("[{vocab},2048]"), "in"),
+                    ptr("tokens", "int32", "[rows]", "in"),
+                    ptr("out", "bfloat16", "[rows,2048]", "out"),
+                ],
+                "scalars": [scalar("rows", "int32"), scalar("vocab_start", "int32")],
+                "geometry": {"vocab": vocab, "width": 2048},
+                "scratch_bytes_at_capacity": {},
+            }));
+            programs.push(json!({
+                "name": format!("lfm3_tp{world}_conv"),
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("proj", "bfloat16", &format!("[rows,3,{channels}]"), "in"),
+                    ptr("weight", "bfloat16", &format!("[{channels},7]"), "in"),
+                    ptr("history", "bfloat16", &format!("[slots,7,{channels}]"), "inout"),
+                    ptr("first", "int32", "[rows]", "in"),
+                    ptr("slots", "int32", "[rows]", "in"),
+                    ptr("out", "bfloat16", &format!("[rows,{channels}]"), "out"),
+                ],
+                "scalars": [scalar("rows", "int32"), scalar("history_stride", "int64")],
+                "geometry": {"channels": channels, "taps": 7, "max_rows": cap, "history": "oldest_first", "cache_abi": 1},
+                "scratch_bytes_at_capacity": {},
+            }));
+            programs.push(json!({
+                "name": format!("lfm3_tp{world}_ffn"),
+                "capacity_rows": cap,
+                "pointers": [
+                    ptr("x", "bfloat16", "[rows,2048]", "in"),
+                    ptr("ids", "int32", "[rows,1]", "in"),
+                    ptr("weights", "float32", "[rows,1]", "in"),
+                    ptr("w1", "uint8", &format!("[1,{slice},1024]"), "in"),
+                    ptr("s1", "uint8", &format!("[{s_bytes}]"), "in"),
+                    ptr("w3", "uint8", &format!("[1,{slice},1024]"), "in"),
+                    ptr("s3", "uint8", &format!("[{s_bytes}]"), "in"),
+                    ptr("w2", "uint8", &format!("[1,2048,{}]", slice / 2), "in"),
+                    ptr("s2", "uint8", &format!("[{s_bytes}]"), "in"),
+                    ptr("out", "bfloat16", "[rows,2048]", "out"),
+                    ptr("scratch", "uint8", "[fp8_moe_scratch_bytes]", "scratch"),
+                ],
+                "scalars": [scalar("rows", "int32")],
+                "geometry": {
+                    "hidden": 2048, "experts": 1, "top_k": 1, "intermediate": 7680,
+                    "tp": world, "slice": slice, "route": "stream", "weights": "nvfp4",
+                    "activations": "a4", "activation": "silu_bf16_product",
+                    "scale_convention": "modelopt",
+                    "arithmetic_routes": [{"end_rows": cap, "route_id": 0}],
+                },
+                "scratch_bytes_at_capacity": {"scratch": if world == 1 { 39_924_736 } else { 30_800_896 }},
+            }));
+            for &layout in GqaRowServingLayout::ALL {
+                let tag = layout.program_tag();
+                let record_bytes = layout.record_bytes(kv_heads, 128);
+                let (cache_dtype, cache_width) = if layout == GqaRowServingLayout::Bf16 {
+                    ("bfloat16", 2 * kv_heads * 128)
+                } else {
+                    ("uint8", record_bytes)
+                };
+                let split_cap = cap.max(32);
+                programs.push(json!({
+                    "name": format!("lfm3_tp{world}_qkvg_post_full_{tag}"),
+                    "capacity_rows": cap,
+                    "pointers": [
+                        ptr("qkvg", "bfloat16", &format!("[rows,{in_width}]"), "in"),
+                        ptr("q_weight", "bfloat16", "[128]", "in"),
+                        ptr("k_weight", "bfloat16", "[128]", "in"),
+                        ptr("cos", "bfloat16", "[positions,64]", "in"),
+                        ptr("sin", "bfloat16", "[positions,64]", "in"),
+                        ptr("positions", "int64", "[rows]", "in"),
+                        ptr("slots", "int64", "[rows]", "in"),
+                        ptr("query", "bfloat16", &format!("[rows,{heads},128]"), "out"),
+                        ptr("cache", cache_dtype, &format!("[slots,{cache_width}]"), "inout"),
+                        ptr("gate", "bfloat16", &format!("[rows,{heads}]"), "out"),
+                    ],
+                    "scalars": [scalar("rows", "int32")],
+                    "geometry": {
+                        "heads": heads, "kv_heads": kv_heads, "head_dim": 128,
+                        "in_width": in_width, "active_pairs": 32, "pair_stride": 64,
+                        "eps": 1e-5, "round_normalized_before_weight": true,
+                        "kv_format": layout.label(), "record_bytes": record_bytes,
+                        "with_gate": true,
+                    },
+                    "scratch_bytes_at_capacity": {},
+                }));
+                programs.push(json!({
+                    "name": format!("lfm3_tp{world}_full_gated_{tag}"),
+                    "capacity_rows": cap,
+                    "pointers": [
+                        ptr("q", "bfloat16", &format!("[rows,{heads},128]"), "in"),
+                        ptr("cache", cache_dtype, &format!("[page_slots,{cache_width}]"), "in"),
+                        ptr("positions", "int64", "[rows]", "in"),
+                        ptr("pages", "int32", "[rows|1,table_stride]", "in"),
+                        ptr("gate", "bfloat16", &format!("[rows,{heads}]"), "in"),
+                        ptr("out", "bfloat16", &format!("[rows,{heads},128]"), "out"),
+                        ptr("scratch", "uint8", "[attention_scratch_bytes]", "scratch"),
+                    ],
+                    "scalars": [
+                        scalar("rows", "int32"),
+                        scalar("table_stride", "int32"),
+                        scalar("splits", "int32"),
+                    ],
+                    "geometry": {
+                        "heads": heads, "kv_heads": kv_heads, "head_dim": 128,
+                        "kv_format": layout.label(), "record_bytes": record_bytes,
+                        "max_rows": cap, "page_rows": PAGE_ROWS, "window": 0,
+                        "gated": true, "max_splits": 32, "split_row_capacity": split_cap,
+                    },
+                    "scratch_bytes_at_capacity": {
+                        "scratch": cuteafd_ffi::lfm3::full_attention_scratch_bytes(split_cap, heads),
+                    },
+                }));
+                if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8 | GqaRowServingLayout::I8) {
+                    programs.push(json!({
+                        "name": format!("lfm3_tp{world}_qkvg_post_swa_{tag}"),
+                        "capacity_rows": cap,
+                        "pointers": [
+                            ptr("qkvg", "bfloat16", &format!("[rows,{in_width}]"), "in"),
+                            ptr("q_weight", "bfloat16", "[128]", "in"),
+                            ptr("k_weight", "bfloat16", "[128]", "in"),
+                            ptr("cos", "bfloat16", "[positions,64]", "in"),
+                            ptr("sin", "bfloat16", "[positions,64]", "in"),
+                            ptr("positions", "int64", "[rows]", "in"),
+                            ptr("slots", "int64", "[rows]", "in"),
+                            ptr("query", "bfloat16", &format!("[rows,{heads},128]"), "out"),
+                            ptr("cache", cache_dtype, &format!("[slots,{cache_width}]"), "inout"),
+                            ptr("gate", "bfloat16", &format!("[rows,{heads}]"), "out"),
+                        ],
+                        "scalars": [scalar("rows", "int32")],
+                        "geometry": {
+                            "heads": heads, "kv_heads": kv_heads, "head_dim": 128,
+                            "in_width": in_width, "active_pairs": 64, "pair_stride": 64,
+                            "eps": 1e-5, "round_normalized_before_weight": true,
+                            "kv_format": layout.label(), "record_bytes": record_bytes,
+                            "with_gate": true,
+                        },
+                        "scratch_bytes_at_capacity": {},
+                    }));
+                    programs.push(json!({
+                        "name": format!("lfm3_tp{world}_swa_gated_{tag}"),
+                        "capacity_rows": cap,
+                        "pointers": [
+                            ptr("q", "bfloat16", &format!("[rows,{heads},128]"), "in"),
+                            ptr("step", cache_dtype, &format!("[rows,{cache_width}]"), "in"),
+                            ptr("ring", cache_dtype, &format!("[slots*ring_rows,{cache_width}]"), "inout"),
+                            ptr("positions", "int64", "[rows]", "in"),
+                            ptr("ring_slots", "int64", "[rows]", "in"),
+                            ptr("first", "int32", "[rows]", "in"),
+                            ptr("gate", "bfloat16", &format!("[rows,{heads}]"), "in"),
+                            ptr("out", "bfloat16", &format!("[rows,{heads},128]"), "out"),
+                        ],
+                        "scalars": [scalar("rows", "int32"), scalar("ring_rows", "int32")],
+                        "geometry": {
+                            "heads": heads, "kv_heads": kv_heads, "head_dim": 128,
+                            "kv_format": layout.label(), "record_bytes": record_bytes,
+                            "max_rows": cap, "page_rows": PAGE_ROWS, "window": 256,
+                            "gated": true, "runtime_ring_stride": true,
+                        },
+                        "scratch_bytes_at_capacity": {},
+                    }));
+                }
+            }
+        }
+        json!({
+            "schema": 1,
+            "capability": [12, 0],
+            "sparkinfer_revision": "94d7f416c214404e0f1c80b82b7d19ffb0900c67",
+            "capacities": {"decode_rows": decode_rows, "prefill_rows": prefill_rows, "max_context": 262144},
+            "families": {"lfm3": {"decode_rows": decode_rows, "prefill_rows": prefill_rows}},
+            "programs": programs,
+        })
+    }
+
+    #[test]
+    fn fused_inventory_covers_all_50_programs_and_fails_closed_on_abi_drift() -> Result<()> {
+        let manifest = synthetic_fused_manifest(64, 4096);
+        assert_eq!(manifest["programs"].as_array().unwrap().len(), 50);
+        validate_package(&manifest)?;
+
+        let mut covered = HashSet::new();
+        for world in [1, 2] {
+            for full in ["bf16", "fp8", "i8", "i8:i4", "i4"] {
+                for window in [KvPrecision::Bf16, KvPrecision::Fp8, KvPrecision::I8] {
+                    let formats =
+                        KvFormats::resolve(Some(full.parse::<GqaKvFormat>()?), Some(window))?;
+                    let inv = inventory(&manifest, world, formats)?;
+                    assert_eq!((inv.rows, inv.head_rows), (4096, 64));
+                    assert_eq!(inv.programs.names.len(), 15);
+                    assert_eq!(
+                        inv.scratch_bytes,
+                        if world == 1 { 39_924_736 } else { 30_800_896 }
+                    );
+                    let full_name = format!("lfm3_tp{world}_full_gated_{}", formats.full.program_tag());
+                    assert_eq!(
+                        inv.programs
+                            .scratch
+                            .iter()
+                            .find(|(n, _)| n == &full_name)
+                            .map(|&(_, bytes)| bytes),
+                        Some(if world == 1 { 33_816_576 } else { 16_908_288 })
+                    );
+                    covered.extend(inv.programs.names);
+                }
+            }
+        }
+        assert_eq!(covered.len(), 50, "every fused LFM3 export must be reachable");
+
+        // Wrong capability fails closed.
+        let mut sm121 = manifest.clone();
+        sm121["capability"] = json!([12, 1]);
+        assert!(validate_package(&sm121).is_err());
+
+        // Norm output dtype drift fails closed.
+        let mut bad_norm = manifest.clone();
+        bad_norm["programs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "lfm3_post_norm_residual_pre_norm")
+            .unwrap()["pointers"][5]["dtype"] = json!("float32");
+        assert!(validate_package(&bad_norm).is_err());
+
+        // Pre-ModelOpt FFN scale convention fails closed.
+        let mut bad_ffn = manifest.clone();
+        bad_ffn["programs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "lfm3_tp1_ffn")
+            .unwrap()["geometry"]["scale_convention"] = json!("multiplier");
+        assert!(inventory(&bad_ffn, 1, KvFormats::default()).is_err());
+
+        // Missing gated flag on attention fails closed.
+        let mut bad_attn = manifest.clone();
+        bad_attn["programs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["name"] == "lfm3_tp1_full_gated_fp8")
+            .unwrap()["geometry"]["gated"] = json!(false);
+        assert!(inventory(&bad_attn, 1, KvFormats::default()).is_err());
+
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the pinned LFM3 CPU AOT export"]
@@ -415,37 +783,28 @@ mod tests {
         );
         validate_package(&manifest)?;
         let mut bad = manifest.clone();
-        let residual = bad["programs"]
+        let fused_norm = bad["programs"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|e| e["name"] == "lfm3_residual")
+            .find(|e| e["name"] == "lfm3_post_norm_residual")
             .unwrap();
-        residual["pointers"][2]["dtype"] = json!("float32");
+        fused_norm["pointers"][3]["dtype"] = json!("float32");
         ensure!(
             validate_package(&bad).is_err(),
-            "accepted F32 output into BF16 residual arena"
+            "accepted F32 output into BF16 post_norm_residual arena"
         );
         let entries = manifest["programs"]
             .as_array()
             .context("missing program table")?;
-        let cap = manifest["capacities"]["prefill_rows"].as_u64().unwrap() as usize;
         let mut covered = HashSet::new();
         for world in [1, 2] {
             for full in ["bf16", "fp8", "i8", "i8:i4", "i4"] {
                 for window in [KvPrecision::Bf16, KvPrecision::Fp8, KvPrecision::I8] {
                     let formats =
                         KvFormats::resolve(Some(full.parse::<GqaKvFormat>()?), Some(window))?;
-                    RankPrograms::resolve(world, formats, cap, |c| {
-                        let e = entries
-                            .iter()
-                            .find(|e| e["name"] == c.name)
-                            .with_context(|| c.name.clone())?;
-                        let entry = crate::placement::inventory::ProgramEntry::from_manifest(e)?;
-                        c.validate(&entry.spec, cap)?;
-                        covered.insert(c.name);
-                        Ok(())
-                    })?;
+                    let inv = inventory(&manifest, world, formats)?;
+                    covered.extend(inv.programs.names);
                 }
             }
         }
