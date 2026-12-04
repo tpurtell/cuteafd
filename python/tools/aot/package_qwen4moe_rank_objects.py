@@ -28,9 +28,64 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def symbols(obj, *nm_options):
-    out = subprocess.check_output(["nm", "-P", *nm_options, obj], text=True)
+def symbols(obj, *nm_options, nm="nm"):
+    out = subprocess.check_output([nm, "-P", *nm_options, obj], text=True)
     return {line.split()[0] for line in out.splitlines() if line.strip()}
+
+
+def elf_table_audit(libpath, records, provenance, machine, nm="nm", readelf="readelf"):
+    """Audit ELF machine, dynamic API, every table row's relocations, and struct fields."""
+    blob = libpath.read_bytes()
+    require(blob[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<HH", blob, 16) == (3, machine),
+            f"expected little-endian ELF64 ET_DYN e_machine={machine}")
+    syms = {}
+    for line in subprocess.check_output([nm, "-a", "-P", libpath], text=True).splitlines():
+        w = line.split()
+        if len(w) >= 3 and w[1].lower() != "u":
+            syms[w[0]] = (int(w[2], 16), int(w[3], 16) if len(w) > 3 else 0)
+    base, size = syms["_ZN12_GLOBAL__N_18programsE"]
+    count = len(records)
+    require(count > 0 and size % count == 0, "unexpected program table size")
+    stride = size // count
+    rels = {}
+    for line in subprocess.check_output([readelf, "-rW", libpath], text=True).splitlines():
+        w = line.split()
+        if len(w) >= 4 and w[2].endswith("_RELATIVE"):
+            # GNU readelf prints addend at w[3] for RELA; llvm-readelf prints `0x...` or symbol+addend.
+            rels[int(w[0], 16)] = int(w[-1], 16)
+    phoff = struct.unpack_from("<Q", blob, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", blob, 54)
+    def va_to_off(va):
+        for j in range(phnum):
+            typ, _, off, vaddr, _, filesz, _, _ = struct.unpack_from("<IIQQQQQQ", blob, phoff + j * phentsize)
+            if typ == 1 and vaddr <= va < vaddr + filesz:
+                return off + (va - vaddr)
+        raise ValueError(f"unmapped virtual address {va:#x}")
+    def cstring(va):
+        pos = va_to_off(va)
+        return blob[pos:blob.index(0, pos)].decode("ascii")
+    seen_funcs = set()
+    for i, (record, proof) in enumerate(zip(records, provenance, strict=True)):
+        row = base + i * stride
+        require(cstring(rels[row]) == record["name"] == proof["table_name"],
+                f"row {i}: table name mismatch")
+        entries = [
+            next(v for k, v in proof["symbols"].items() if k.endswith("_cuda_init")),
+            next(v for k, v in proof["symbols"].items() if k.endswith("_cuda_load_to_device")),
+            next(v for k, v in proof["symbols"].items() if k.startswith("_mlir_") and "__mlir_ciface_" in k),
+        ]
+        for slot, fn in enumerate(entries, 1):
+            addr = rels[row + slot * 8]
+            require(addr == syms[fn][0], f"row {i} slot {slot}: relocation mismatch for {fn}")
+            seen_funcs.add(addr)
+        row_off = va_to_off(row)
+        ptrs = struct.unpack_from("<I", blob, row_off + 32)[0]
+        kinds = cstring(rels[row + 40])
+        min_sms = struct.unpack_from("<I", blob, row_off + 48)[0]
+        require((ptrs, kinds, min_sms) == (12, "i", 0),
+                f"row {i}: unexpected Program metadata {(ptrs, kinds, min_sms)}")
+    require(len(seen_funcs) == 3 * count, "duplicate function relocation in expert table")
+    return dict(stride=stride, table_relocations=3 * count)
 
 
 def allocated_sections(data, machine):
@@ -87,7 +142,7 @@ def qualify(entry, args, out, machine):
             and len(spec["pointers"]) == 12 and spec["scalars"] == [{"name":"rows","type":"int32"}]
             and receipt["abi"]["scalars"] == [["rows","int32"]] and receipt["abi"]["stream"] == "stream",
             "linked expert ABI mismatch")
-    exported = symbols(obj, "-g", "--defined-only")
+    exported = symbols(obj, "-g", "--defined-only", nm=args.nm)
     require(exported and all(re.fullmatch(r"(?:_mlir_)?" + stem + r"_[A-Za-z0-9_]+", s) for s in exported),
             "unexpected external definition in native expert object")
     entries = [f"_mlir_{stem}_cuda_init", f"_mlir_{stem}_cuda_load_to_device", receipt["header"]["symbol"]]
@@ -96,10 +151,10 @@ def qualify(entry, args, out, machine):
     path = out/"objects"/(key+".o")
     rename = out/"objects"/(key+".symbols")
     rename.write_text("".join(f"{s} {v}\n" for s,v in mapping.items()))
-    subprocess.run(["objcopy", "--redefine-syms", rename, obj, path], check=True)
+    subprocess.run([args.objcopy, "--redefine-syms", rename, obj, path], check=True)
     require(allocated_sections(path.read_bytes(), machine) == sections, "namespace changed loadable bytes")
-    require(symbols(path,"-g","--defined-only") == set(mapping.values()) and
-            symbols(path,"-u") == symbols(obj,"-u"), "unexpected qualified definitions or changed imports")
+    require(symbols(path,"-g","--defined-only", nm=args.nm) == set(mapping.values()) and
+            symbols(path,"-u", nm=args.nm) == symbols(obj,"-u", nm=args.nm), "unexpected qualified definitions or changed imports")
     return spec, [mapping[s] for s in entries], path, dict(path=key, table_name=name, receipt_sha256=digest,
         source_object_sha256=object_sha, qualified_object_sha256=sha(path.read_bytes()), symbols=mapping,
         allocated_sections=sections)
@@ -119,11 +174,13 @@ def inspect(libpath, records):
         actual = Info()
         require(info(i,ctypes.byref(actual)) == 0 and actual.name.decode() == r["name"]
                 and (actual.pointers, actual.scalars, actual.scalar_kinds) == (12,1,b"i"), "linked record differs")
+    require(info(len(records), ctypes.byref(Info())) != 0, "out-of-range info must fail")
 
 
 def package(args, out):
     arch, host, machine = ROLES[args.role]
-    require(platform.machine() == host, f"{args.role} requires a {host} build host")
+    native_host = platform.machine() == host
+    require(native_host or args.allow_cross, f"{args.role} requires a {host} build host (pass --allow-cross to cross-link)")
     raw_index = args.inventory.read_bytes()
     index = json.loads(raw_index)
     require(index["package"] == "qwen4moe:fp8", "unexpected package")
@@ -145,7 +202,7 @@ def package(args, out):
         +f"#define CUTEAFD_DSV4_CC_MINOR {arch%10}\n#define CUTEAFD_DSV4_PROGRAMS QWEN4MOE_PROGRAMS\n")
     (out/"PROGRAMS.json").write_text(json.dumps({"programs":records},indent=2)+"\n")
     archive = out/"libqwen4moe_expert_objects.a"
-    subprocess.run(["ar","crsD",archive,*objects],check=True)
+    subprocess.run([args.ar,"crsD",archive,*objects],check=True)
     api = {PREFIX+s for s in API}
     (out/"exports.map").write_text("{global: "+"; ".join(sorted(api))+"; local: *;};\n")
     library = out/"libqwen4moe_expert_table.so"
@@ -154,10 +211,14 @@ def package(args, out):
         args.native_shared/"src/dsv4_programs.cc",archive,"-Wl,-z,defs,-Bsymbolic",
         "-Wl,--version-script="+str(out/"exports.map"),"-L"+str(args.cuda/"lib64"),"-lcudart",
         "-L"+str(args.runtime.parent),"-l:"+args.runtime.name,"-o",library],check=True)
-    require(symbols(library,"-D","--defined-only") == api, "unexpected subset dynamic ABI")
-    inspect(library,records)
+    require(symbols(library,"-D","--defined-only", nm=args.nm) == api, "unexpected subset dynamic ABI")
+    elf_audit = elf_table_audit(library, records, provenance, machine, nm=args.nm, readelf=args.readelf)
+    if native_host:
+        inspect(library,records)
     proof = dict(package=index["package"],scope="expert-only native program table",role=args.role,
-        host=host,sm=arch,inventory_sha256=sha(raw_index),runtime_sha256=sha(args.runtime.read_bytes()),
+        host=host,sm=arch,build_host=platform.machine(),dlopen_verified=native_host,
+        elf_table_relocations=elf_audit["table_relocations"],
+        inventory_sha256=sha(raw_index),runtime_sha256=sha(args.runtime.read_bytes()),
         shared_launcher_sha256=sha((args.native_shared/"src/dsv4_programs.cc").read_bytes()),
         library_sha256=sha(library.read_bytes()), archive_sha256=sha(archive.read_bytes()),
         manifest_sha256=sha((out/"PROGRAMS.json").read_bytes()), programs=provenance)
@@ -170,6 +231,11 @@ def main():
         p.add_argument("--"+k,type=Path,required=True)
     p.add_argument("--role",choices=ROLES,required=True)
     p.add_argument("--cxx",default="c++")
+    p.add_argument("--objcopy",default="objcopy")
+    p.add_argument("--ar",default="ar")
+    p.add_argument("--nm",default="nm")
+    p.add_argument("--readelf",default="readelf")
+    p.add_argument("--allow-cross",action="store_true")
     args=p.parse_args()
     require(not args.output.exists(),"output already exists")
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:

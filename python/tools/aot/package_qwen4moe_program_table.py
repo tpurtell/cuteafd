@@ -59,7 +59,7 @@ def assemble(args, out):
             and sha(manifest) == expert["manifest_sha256"], "expert role identity mismatch")
     experts = json.loads(manifest)["programs"]
     expected = [p["table_name"] for p in expert["programs"]]
-    require(len(set(expected)) == len(expected) == 13 and [e["name"] for e in experts] == expected
+    require(len(set(expected)) == len(expected) == args.expected_experts and [e["name"] for e in experts] == expected
             and not names.intersection(expected), "inconsistent expert table inventory")
     expert_header = (args.expert / "qwen4moe_programs.h").read_text()
     for record, proof in zip(experts, expert["programs"], strict=True):
@@ -85,7 +85,7 @@ def assemble(args, out):
                       f'extern "C" void {launch}(void **, int32_t);'))
         rows.append('{"' + record["name"] + f'",{init},{load},{launch},{len(record["pointers"])},'
                     + '"' + 'i' * len(record["scalars"]) + '",0}')
-    subprocess.run(["ar", "crsD", out / "libqwen4moe_core_objects.a", *objects], check=True)
+    subprocess.run([args.ar, "crsD", out / "libqwen4moe_core_objects.a", *objects], check=True)
     (out / "qwen4moe_core_programs.h").write_text("#pragma once\n#include <stdint.h>\n" + "\n".join(decls)
         + "\n#define QWEN4MOE_CORE_PROGRAMS " + ", \\\n".join(rows) + "\n")
     (out / "dsv4_programs.h").write_text('#pragma once\n#include "qwen4moe_core_programs.h"\n'
@@ -101,6 +101,8 @@ def assemble(args, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=ROLES, required=True)
+    parser.add_argument("--expected-experts", type=int, default=32)
+    parser.add_argument("--ar", default="ar")
     for name in ("core", "core-census", "core-abi", "expert", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
