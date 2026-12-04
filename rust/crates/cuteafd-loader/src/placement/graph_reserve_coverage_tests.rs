@@ -18,6 +18,7 @@ fn family_of(name: &str) -> Option<GraphFamily> {
         "mistral_large4" => Ml4, "glm5_flash" => GlmFlash, "qwen4" => Qwen4, "hy4_flash" => Hy4Flash,
         "hy4" => Hy4, "inkling2" => Inkling2, "inkling2_mini" => Inkling2Mini, "ernie55_flash" => Ernie55Flash,
         "lfm3" => Lfm3,
+        "ergo" => Ergo,
         _ => return None,
     })
 }
@@ -76,7 +77,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
 
 fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
-        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3"]
+        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
 }
 
@@ -175,6 +176,9 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
             .filter(|policy| policy.source == "working-set reserve").map(|policy| policy.bytes).collect::<Vec<_>>();
         assert_eq!(values.len(), ranks);
         push(Ernie55Flash, values);
+        let ergo_values = (0..ranks).map(|rank| crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes)
+            .collect::<Vec<_>>();
+        push(Ergo, ergo_values);
         push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
@@ -249,6 +253,11 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                         "ERNIE 5.5 Flash envelope {ranks}x + {sparks} Sparks");
                 }
                 assert!(crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes > 0);
+                assert!(crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes > 0);
+                assert_eq!(
+                    crate::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
+                    disabled(rank),
+                );
                 // V4: every shape, traced or provisional.
                 for sparks in [false, true] {
                     assert!(crate::serving_capacity::v4_graphs::v4_reserves(ranks, sparks, true).unwrap()[rank] > 0);

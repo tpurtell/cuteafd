@@ -335,6 +335,13 @@ impl Family for Ergo {
         RuntimeStatus::Planned
     }
 
+    fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+        crate::serving_capacity::prefill_waves::PrefillLimits {
+            max_waves: 3,
+            ..Default::default()
+        }
+    }
+
     fn eager_native_core_headers(&self) -> bool {
         true
     }
