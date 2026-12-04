@@ -318,6 +318,8 @@ impl VisionQualificationReceipt {
 pub struct MeasurementProvenance {
     /// Canonical 40-hex lowercase git commit SHA of the engine that produced this witness.
     pub engine_commit_sha: String,
+    /// Fingerprint of the exact checkpoint view opened by the measuring engine.
+    pub checkpoint_fingerprint: String,
     /// Physical coordinator GPU device identifiers/UUIDs in rank order (`0..shape.rtx`).
     pub coordinator_device_uuids: Vec<String>,
     /// Physical Spark device identifiers/UUIDs in rank order (`0..shape.sparks`).
@@ -330,8 +332,21 @@ pub struct MeasurementProvenance {
 }
 
 impl MeasurementProvenance {
+    /// Compare against independent live runtime identity, not fields copied back
+    /// from a receipt file. Physical load baselines are session-local; a new
+    /// process must measure its own pre-weight budgets and owner evidence.
+    pub fn validate_runtime(&self, actual: &Self) -> Result<()> {
+        ensure!(self.engine_commit_sha == actual.engine_commit_sha, "physical receipts engine source mismatch");
+        ensure!(self.checkpoint_fingerprint == actual.checkpoint_fingerprint, "physical receipts checkpoint identity mismatch");
+        ensure!(self.coordinator_device_uuids == actual.coordinator_device_uuids, "physical receipts coordinator rank identity mismatch");
+        ensure!(self.spark_device_uuids == actual.spark_device_uuids, "physical receipts Spark rank identity mismatch");
+        ensure!(self.session_id == actual.session_id, "physical receipts belong to a different measurement session");
+        Ok(())
+    }
+
     pub fn validate(&self, rtx: usize, sparks: usize) -> Result<()> {
         verify_git_commit_sha(&self.engine_commit_sha, "provenance.engine_commit_sha")?;
+        verify_hex_sha256(&self.checkpoint_fingerprint, "provenance.checkpoint_fingerprint")?;
         ensure!(
             self.coordinator_device_uuids.len() == rtx,
             "provenance.coordinator_device_uuids count ({}) differs from shape.rtx ({rtx})",

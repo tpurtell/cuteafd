@@ -2,6 +2,7 @@
 //! n-gram table, the coordinator programs' layer chain, and the golden
 //! comparison command.
 mod media;
+mod moe_measurement;
 mod graph_spanning;
 pub(crate) mod engine;
 mod admission;
@@ -161,6 +162,10 @@ pub(crate) struct EngineArgs {
     /// startup strictly fails closed.
     #[arg(long = "qwen4-moe-receipts")]
     pub qwen4_moe_receipts: Option<PathBuf>,
+    /// Write an actual all-local MoE pre-weight observation and intentionally
+    /// stop before any model owner allocation. Does not produce admission.
+    #[arg(long = "qwen4-moe-preweight-observation", conflicts_with = "qwen4_moe_receipts")]
+    pub qwen4_moe_preweight_observation: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -445,7 +450,7 @@ pub(super) fn validate_moe_startup_args(
         graphs: args.decode_graphs,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
         decode_rows,
-        separate_prefill_slot: false,
+        separate_prefill_slot: true,
         context_pin: (args.max_context > 0).then_some(args.max_context as u64),
         sequences: u32::try_from(args.slots.max(1)).unwrap_or(u32::MAX),
         retained_marks,
@@ -498,7 +503,8 @@ pub(super) fn moe_spark_budgets(
             ensure!(
                 sample.physical_bytes > 0
                     && sample.free_bytes > 0
-                    && sample.free_bytes <= sample.physical_bytes,
+                    && sample.free_bytes < sample.physical_bytes
+                    && !sample.source.trim().is_empty(),
                 "Qwen4 MoE spark{rank} invalid pre-weight sample ({}/{})",
                 sample.free_bytes,
                 sample.physical_bytes
@@ -855,6 +861,11 @@ mod weight_representation_tests {
         let plan1 = validate_moe_startup_args(&local1, &cfg, false, MountMode::DirectMount)?;
         assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.decode_rows), (1, 0, 4096, 64));
         assert!(!plan1.shape.vision && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
+        assert!(plan1.shape.separate_prefill_slot);
+        let narrow = args(&["--local-experts", "--prefill-rows", "64"])?;
+        let narrow_plan = validate_moe_startup_args(&narrow, &cfg, false, MountMode::DirectMount)?;
+        assert_eq!(narrow_plan.shape.prefill_rows, narrow_plan.decode_rows);
+        assert!(narrow_plan.shape.separate_prefill_slot, "equal rows still have two retained owners");
 
         // Positive 2: 2-RTX + 4 Sparks + MTP + partial onboarding + 128 prefill, PushGroup
         let hybrid2 = args(&[
@@ -944,6 +955,11 @@ mod weight_representation_tests {
         assert!(load_moe_physical_receipts(Some(&missing)).is_err());
         let with_path = args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json"])?;
         assert_eq!(with_path.qwen4_moe_receipts.as_deref(), Some(std::path::Path::new("/tmp/witness.json")));
+        let observation = args(&["--local-experts", "--qwen4-moe-preweight-observation", "/tmp/observation.json"])?;
+        assert!(observation.qwen4_moe_receipts.is_none());
+        assert_eq!(observation.qwen4_moe_preweight_observation.as_deref(), Some(std::path::Path::new("/tmp/observation.json")));
+        assert!(args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json",
+            "--qwen4-moe-preweight-observation", "/tmp/observation.json"]).is_err());
         Ok(())
     }
 
@@ -995,6 +1011,12 @@ mod weight_representation_tests {
             source: "bad".into(),
         }];
         assert!(moe_spark_budgets(1, &peers[..1], Some(&invalid_free), None, 0).is_err());
+        let idle_as_total = vec![SparkPreweightSample {
+            physical_bytes: 121 << 30,
+            free_bytes: 121 << 30,
+            source: "idle MemAvailable".into(),
+        }];
+        assert!(moe_spark_budgets(1, &peers[..1], Some(&idle_as_total), None, 0).is_err());
 
         // Missing live samples stay explicitly Baseline::Forecast (never fabricated Sampled).
         let forecast = moe_spark_budgets(2, &peers, None, None, 0)?;
@@ -1080,8 +1102,8 @@ impl Opened {
             return self.with_moe_engine_media(args, media, body);
         }
         ensure!(
-            args.qwen4_moe_receipts.is_none(),
-            "--qwen4-moe-receipts applies only to Qwen4 MoE checkpoints"
+            args.qwen4_moe_receipts.is_none() && args.qwen4_moe_preweight_observation.is_none(),
+            "Qwen4 MoE physical receipt/observation flags apply only to Qwen4 MoE checkpoints"
         );
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
@@ -1299,6 +1321,9 @@ impl Opened {
         };
         let has_media = !media.operands.is_empty() || !media.steps.is_empty();
         let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
+        if args.qwen4_moe_preweight_observation.is_some() {
+            moe_measurement::check_observation_shape(&plan.shape, self.cfg.layers)?;
+        }
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
         // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
@@ -1394,17 +1419,20 @@ impl Opened {
             },
         }];
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-        for (rank, sample) in inventory.gpus.iter().enumerate() {
+        for (rank, device) in devices.iter().enumerate() {
+            // RuntimeInventory reports effective CUDA budget; sample allocatable
+            // physical capacity here and apply the logical cap exactly once.
+            let (free, total) = device.run(|| self.library.cuda_allocatable_memory_info())?;
             budgets.push(PlanBudget {
                 id: format!("rtx{rank}"),
                 locations: vec![Location::coordinator(rank as u8)],
-                physical_bytes: sample.total_bytes,
-                logical_bytes: policy.gpu_cap_bytes(sample.total_bytes),
+                physical_bytes: total as u64,
+                logical_bytes: policy.gpu_cap_bytes(total as u64),
                 headroom: cuteafd_loader::placement::reserve::gpu("qwen4_moe"),
                 baseline: PlanBaseline::Sampled {
-                    free: sample.free_bytes,
+                    free: free as u64,
                     phase: PlanPhase::Load,
-                    source: format!("measured rtx{rank} pre-weight sample"),
+                    source: format!("measured rtx{rank} allocatable pre-weight sample"),
                 },
             });
         }
@@ -1413,31 +1441,28 @@ impl Opened {
             .as_deref()
             .map(|peers| peers.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
-        let live_spark_samples = if plan.shape.sparks > 0 {
-            cuteafd_loader::serving_capacity::spark_memory::live_bytes(plan.shape.sparks)?
-                .map(|bytes| {
-                    bytes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(rank, avail)| SparkPreweightSample {
-                            physical_bytes: avail,
-                            free_bytes: avail,
-                            source: format!("measured spark{rank} pre-weight sample (--spark-memory-samples)"),
-                        })
-                        .collect::<Vec<_>>()
-                })
-        } else {
-            None
-        };
+        // --spark-memory-samples is a boot-keyed idle MemAvailable forecast
+        // (possibly plus expert-only attic), not a Phase::Load worker sample.
+        // No worker pre-weight rendezvous exists yet. Never turn it into
+        // physical_bytes == free_bytes or use it to qualify a remote rank.
         budgets.extend(moe_spark_budgets(
             plan.shape.sparks,
             &peer_list,
-            live_spark_samples.as_deref(),
+            None,
             policy.spark_cap,
             cuteafd_loader::placement::reserve::spark(),
         )?);
+        if let Some(path) = args.qwen4_moe_preweight_observation.as_deref() {
+            moe_measurement::write_preweight_observation(path, &args.snapshot, &plan.shape, &devices,
+                &inventory, &budgets, &expert_programs, &core_programs)?;
+            anyhow::bail!("pre-weight observation completed; owner probes not qualified, no model allocation or Ready");
+        }
         let receipts = match args.qwen4_moe_receipts.as_deref() {
-            Some(path) => load_moe_physical_receipts(Some(path))?,
+            Some(path) => {
+                let receipts = load_moe_physical_receipts(Some(path))?;
+                moe_measurement::validate_external_receipt(&receipts, &plan.shape, &devices, &args.snapshot)?;
+                receipts
+            },
             None => PhysicalReceipts::unmeasured(),
         };
         let recipe = QwenMoe::with_receipts(

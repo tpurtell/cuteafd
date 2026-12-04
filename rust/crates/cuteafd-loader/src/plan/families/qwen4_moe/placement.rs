@@ -96,7 +96,7 @@ pub(super) fn build_shape(
         graphs: opts.decode_graphs,
         prefill_rows,
         decode_rows: DECODE_ROWS,
-        separate_prefill_slot: false,
+        separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
         sequences: u32::try_from(opts.resolved_concurrency("qwen4_moe")).unwrap_or(u32::MAX),
         retained_marks: u32::try_from(opts.prefix_entries("qwen4_moe")).unwrap_or(u32::MAX),

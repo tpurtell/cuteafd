@@ -1760,6 +1760,7 @@ impl Model {
                     rank == 0,
                     s.mtp && rank == 0,
                     s.kv_format,
+                    !decode,
                 )?;
                 let router_sampler = router_topk_and_sampler_bytes(cfg, rows, decode);
                 let act_aux = activation_and_auxiliary_planes(cfg, rows, decode, mapped, general, index);
@@ -1783,7 +1784,7 @@ impl Model {
             }
             // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active.
             if s.mtp && rank == 0 && s.separate_prefill_slot {
-                let (general_64, index_64) = core.workspace(s.decode_rows, true, false, false, true, true, s.kv_format)?;
+                let (general_64, index_64) = core.workspace(s.decode_rows, true, false, false, true, true, s.kv_format, false)?;
                 let mtp_step = qwen_workspace_bytes(cfg, 1, false, 1, 0, None, general_64, index_64);
                 add_grouped(
                     c,
@@ -2288,6 +2289,7 @@ mod tests {
     fn test_provenance(s: &Shape) -> MeasurementProvenance {
         MeasurementProvenance {
             engine_commit_sha: "619a42db69b1d0be84c47f2f79406187bc9457cc".into(),
+            checkpoint_fingerprint: "1".repeat(64),
             coordinator_device_uuids: (0..s.rtx)
                 .map(|rank| format!("GPU-8d91c4a2-7b30-4e11-9c52-00000000010{rank}"))
                 .collect(),
@@ -2297,6 +2299,29 @@ mod tests {
             measured_at: "2026-12-05T06:00:00Z".into(),
             session_id: "qwen4moe-unit-witness-r1".into(),
         }
+    }
+
+    #[test]
+    fn physical_provenance_is_bound_to_actual_session_checkpoint_and_rank_order() -> Result<()> {
+        let mut s = shape();
+        s.rtx = 2;
+        s.sparks = 4;
+        let actual = test_provenance(&s);
+        actual.validate_runtime(&actual)?;
+        let mut reordered = actual.clone();
+        reordered.coordinator_device_uuids.swap(0, 1);
+        assert!(reordered.validate_runtime(&actual).is_err());
+        let mut wrong_spark = actual.clone();
+        wrong_spark.spark_device_uuids.swap(0, 1);
+        assert!(wrong_spark.validate_runtime(&actual).is_err());
+        for wrong in [
+            MeasurementProvenance { checkpoint_fingerprint: "2".repeat(64), ..actual.clone() },
+            MeasurementProvenance { session_id: "another-actual-session".into(), ..actual.clone() },
+            MeasurementProvenance { engine_commit_sha: "a".repeat(40), ..actual.clone() },
+        ] {
+            assert!(wrong.validate_runtime(&actual).is_err());
+        }
+        Ok(())
     }
 
     fn complete_owners(
@@ -2618,7 +2643,10 @@ mod tests {
         let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
         assert_eq!(expert.coordinator_identity().sm, 120);
         assert!(expert.spark_identity().is_none());
-        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8)?.0, 234_881_024);
+        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, false)?.0, 234_881_024);
+        let prefill = core.workspace(4096, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?;
+        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
+        assert_eq!(core.workspace(128, true, true, true, true, true, GqaRowServingLayout::Fp8, true)?, prefill);
         // Requesting Spark roles without an attached Spark receipt must fail closed.
         assert!(kit.open_with_native_lib(true, Some(&lib)).is_err());
 
@@ -2911,7 +2939,7 @@ mod tests {
             assert_eq!(decoded.kv_format, kv);
 
             // Core program workspace resolves the exact KV format's attn_post & sparse_gqa programs.
-            let (general, index) = core.workspace(64, true, true, true, true, true, kv)?;
+            let (general, index) = core.workspace(64, true, true, true, true, true, kv, false)?;
             assert!(general > 0 && index > 0, "kv={kv}: missing core scratch");
 
             // Build complete owners matching the tight rtx0 sample.

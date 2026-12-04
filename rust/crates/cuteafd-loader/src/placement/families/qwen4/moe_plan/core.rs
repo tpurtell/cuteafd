@@ -226,7 +226,11 @@ impl CorePrograms {
         head: bool,
         mtp: bool,
         kv_format: cuteafd_core::GqaRowServingLayout,
+        prefill: bool,
     ) -> Result<(u64, u64)> {
+        // workspace_rows() retains the m4096 program scratch for every prefill
+        // slot, even when the admitted unit is only 64 or 128 logical rows.
+        let program_rows = if prefill { 4096 } else { rows };
         let mut names = vec![
             "hc_pre".into(),
             "hc_post_pre".into(),
@@ -246,18 +250,18 @@ impl CorePrograms {
             names.extend([
                 format!("attn_post{suffix}"),
                 "index_expand".into(),
-                format!("attn_projection_m{rows}"),
-                format!("attn_o_m{rows}"),
-                format!("sparse_gqa{suffix}_m{rows}"),
+                format!("attn_projection_m{program_rows}"),
+                format!("attn_o_m{program_rows}"),
+                format!("sparse_gqa{suffix}_m{program_rows}"),
             ]);
         }
         if gdn {
-            names.push(format!("gdn_m{rows}"));
+            names.push(format!("gdn_m{program_rows}"));
         }
         if ple {
             names.push("ple_fp8".into());
         }
-        if rows <= 128 {
+        if !prefill && rows <= 128 {
             let suffix = if rows == 64 { "" } else { "_m128" };
             if gdn {
                 names.push(format!("gdn_commit{suffix}"));
@@ -276,7 +280,7 @@ impl CorePrograms {
         for n in names {
             general = general.max(read(&n)?);
         }
-        let index = if full { read(&format!("index_topk_m{rows}"))? } else { 0 };
+        let index = if full { read(&format!("index_topk_m{program_rows}"))? } else { 0 };
         Ok((general, index))
     }
 }

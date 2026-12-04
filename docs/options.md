@@ -1816,3 +1816,22 @@ are resolved in Rust for both config planning and launching. MiMo plan uses
 `SWA_KV_CACHE`. Every family's plan takes the KV cache key flags its serve command
 takes (`--mla-kv-cache`, `--gqa-kv-cache`, `--swa-kv-cache`, `--draft-kv-cache`)
 and refuses one for a kind of cache the family does not store.
+
+### Qwen4 MoE pre-weight qualification
+
+On the private Qwen4 MoE qualification build, the direct daemon engine option
+`--qwen4-moe-preweight-observation PATH` writes an actual, deliberately incomplete
+physical observation to a **new** path after program preload, with no model
+allocation or Ready. It requires one RTX, all routed layers explicitly local,
+C1, FP8 KV, 64 decode rows and 128 prefill rows, explicit context and pool,
+MTP/vision/graphs/host-prefix-cache off. The command then exits nonzero to
+prevent a diagnostic observation being mistaken for a serving launch. The
+observation records raw, allocatable and effective memory, tracked storage,
+loaded-module inventory, source, checkpoint fingerprint and physical device and
+session identity. It does not qualify unmeasured upload, workspace, mount or
+pending-code owners. `--qwen4-moe-receipts` is a mutually exclusive reader,
+not a way to replay another process's pre-weight baseline. Normal deployment
+continues to fail closed until actual owner measurements can be obtained and
+consumed in the same session. Idle Spark memory samples remain forecasts, not
+pre-weight worker attestations. No new `run.sh` launch key is enabled for this
+diagnostic.

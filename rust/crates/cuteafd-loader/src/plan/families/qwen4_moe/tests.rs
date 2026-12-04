@@ -114,6 +114,10 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
         let shape = placement::build_shape(&cfg, &opts, 4, 4096, MediaMode::Off);
         assert_eq!(shape.kv_format, kv);
         assert_eq!(shape.decode_rows, 64);
+        assert!(shape.separate_prefill_slot);
+        let narrow = placement::build_shape(&cfg, &opts, 4, 64, MediaMode::Off);
+        assert_eq!(narrow.prefill_rows, narrow.decode_rows);
+        assert!(narrow.separate_prefill_slot);
         assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows), (2, 4, 4096));
         let budgets = placement::forecast_budgets(&opts, 4, 256 << 30, 220 << 30);
         assert_eq!(budgets.len(), 1 + 2 + 4);
