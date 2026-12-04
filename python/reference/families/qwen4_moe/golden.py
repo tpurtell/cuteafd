@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from contextlib import nullcontext
 import hashlib
 import importlib.metadata
 import json
@@ -21,14 +22,13 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from families.qwen4_moe import mtp_oracle
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_windows import canonical, finish_golden, load_set, validate_reference, verify_snapshot, write_scored_logits
 
 LOCK = json.loads(Path(__file__).with_name("reference-lock.json").read_text())
 EXAMPLE = "Write a Python function to merge two sorted linked lists. <think>"
-EXAMPLE_IDS = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046,
-               198, 248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278,
-               11140, 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068]
+EXAMPLE_IDS = LOCK["pilot_input_ids"]
 
 
 def sha256(path):
@@ -171,6 +171,8 @@ def score_windows(model, manifest, out, identity, source):
 
 def run(args):
     import torch
+    if args.capture_mtp_inputs and not args.pilot:
+        raise ValueError("MTP input capture requires the exact local greedy pilot")
     if not args.check_only:
         if not args.out or args.out.exists():
             raise ValueError("reference generation requires a new output directory")
@@ -204,7 +206,8 @@ def run(args):
             generation = GenerationConfig(do_sample=False, max_new_tokens=args.max_new_tokens,
                 eos_token_id=[248046, 248044], pad_token_id=248044, use_cache=True)
             ids = torch.tensor([prompt], device="cuda")
-            generated = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), generation_config=generation)
+            with (mtp_oracle.target_hooks(model) if args.capture_mtp_inputs else nullcontext()) as captured:
+                generated = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), generation_config=generation)
             continuation = generated[0, len(prompt):].tolist()
             if not continuation:
                 raise ValueError("official model generated an empty continuation")
@@ -213,7 +216,11 @@ def run(args):
             pilot = {**receipt, "scored_rows": rows, "score_geometry": "official-full", "mode": "local-greedy-diagnostic", "generation_source": LOCK["checkpoint"],
                      "max_new_tokens": args.max_new_tokens, "generated_ids": continuation,
                      "generated_text": tokenizer.decode(continuation, skip_special_tokens=False)}
+            if captured is not None:
+                pilot["mtp_target_inputs"] = mtp_oracle.write_capture(stage, captured, prompt, continuation)
             (stage / "pilot.json").write_bytes(canonical(pilot) + b"\n")
+            if captured is not None:
+                mtp_oracle.inspect_pilot(stage)
         else:
             score_windows(model, manifest, stage, identity, source)
         stage.rename(args.out)
@@ -228,6 +235,8 @@ if __name__ == "__main__":
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--pilot", action="store_true")
     mode.add_argument("--windows", type=Path)
+    parser.add_argument("--capture-mtp-inputs", action="store_true",
+                        help="save actual target pre-mixer rows paired with next tokens during --pilot")
     parser.add_argument("--full-weights", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--max-new-tokens", type=int, default=32)
