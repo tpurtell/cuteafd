@@ -222,7 +222,10 @@ mod tests {
         assert!(publish < cache);
         assert!(serve[publish..cache].contains("library.loaded_path()"));
         assert!(serve[publish..cache].contains("&admitted,"));
-        assert!(include_str!("ready.rs").contains("reserve::log_plan(&admitted.solved,"));
+        // The assertion must not match its own string literal in this module.
+        let ready = include_str!("ready.rs");
+        let production = ready.split_once("#[cfg(test)]").expect("ready.rs test boundary").0;
+        assert!(production.contains("reserve::log_plan(&admitted.solved,"));
         assert_eq!(serve.matches(r#"memory_report::log("ready")"#).count(), 1);
         // The Ergo adapter enters the same post-retire First hook used by
         // Qwen-family runtimes, rather than instating another sample point.
