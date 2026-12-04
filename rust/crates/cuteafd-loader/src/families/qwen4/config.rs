@@ -68,17 +68,22 @@ impl Qwen4Config {
         Self::from_hf(&read_json(&snapshot.join("config.json"))?)
     }
 
+    /// Existing Flash Next callers use this entry, including tools with Qwen3.8-specific tables.
     pub fn from_hf(root: &Value) -> Result<Self> {
-        let v = root.get("text_config").unwrap_or(root);
-        let architecture = if root["model_type"] == "qwen4_moe" {
-            ensure!(v["model_type"] == "qwen4_moe_text"
-                && root["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Qwen4MoeForConditionalGeneration")),
-                "qwen4_moe model and text architectures disagree");
-            Qwen4Architecture::Moe
-        } else {
-            ensure!(v["model_type"] == "qwen4_exp_text" || root["model_type"] == "qwen4_exp", "not a hybrid Qwen config");
-            Qwen4Architecture::FlashNext
-        };
+        let text = root.get("text_config").unwrap_or(root);
+        ensure!(text["model_type"] == "qwen4_exp_text" || root["model_type"] == "qwen4_exp", "not a qwen4_exp config");
+        Self::from_text(text, Qwen4Architecture::FlashNext)
+    }
+
+    /// Official Qwen4-MoE geometry for header inspection, independent of executable exports.
+    pub fn from_moe_hf(root: &Value) -> Result<Self> {
+        ensure!(root["model_type"] == "qwen4_moe" && root["text_config"]["model_type"] == "qwen4_moe_text"
+            && root["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Qwen4MoeForConditionalGeneration")),
+            "qwen4_moe model and text architectures disagree");
+        Self::from_text(&root["text_config"], Qwen4Architecture::Moe)
+    }
+
+    fn from_text(v: &Value, architecture: Qwen4Architecture) -> Result<Self> {
         let int = |value: &Value, key: &str| -> Result<usize> {
             value[key].as_u64().map(|x| x as usize).with_context(|| format!("hybrid Qwen config lacks {key}"))
         };

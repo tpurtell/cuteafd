@@ -23,9 +23,11 @@ pub enum InventoryError {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SourceBytes {
+    /// Source bytes exclude routed experts and the PLE table/scalar.
     pub target: u64,
     pub target_experts: u64,
     pub ple_table_and_scale: u64,
+    /// Source bytes exclude MTP routed experts and the borrowed target head.
     pub mtp: u64,
     pub mtp_experts: u64,
     pub vision: u64,
@@ -43,7 +45,7 @@ pub struct Qwen4MoeFp8 {
 impl Qwen4MoeFp8 {
     pub fn inspect(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
         use InventoryError::Config;
-        let cfg = Qwen4Config::from_hf(&checkpoint.config).map_err(|e| Config(e.to_string()))?;
+        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config).map_err(|e| Config(e.to_string()))?;
         let text = checkpoint.text_config();
         let vision = &checkpoint.config["vision_config"];
         let quant = &checkpoint.config["quantization_config"];
@@ -376,7 +378,8 @@ mod tests {
         // The architecture, model_type and text_config keys are copied verbatim from the
         // official config.json at 7e689cc8aa1658cac9c3186dacd502852f312385.
         let config = serde_json::from_str(include_str!("../../../tests/fixtures/qwen4_moe_text_config.json"))?;
-        let cfg = Qwen4Config::from_hf(&config)?;
+        assert!(Qwen4Config::from_hf(&config).is_err());
+        let cfg = Qwen4Config::from_moe_hf(&config)?;
         assert_eq!(cfg.architecture, Qwen4Architecture::Moe);
         assert_eq!((cfg.layers, cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate), (40, 2048, 256, 8, 512));
         assert_eq!(cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Gdn).count(), 30);
