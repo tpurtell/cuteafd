@@ -164,17 +164,23 @@ fn validate_append(pool: &RefPagePool, p: &Placement, rows: usize) -> Result<()>
     Ok(())
 }
 
-struct Hooks<'a, 'e, 'p, E: Execution<'a>> {
+enum PrefillSink<'s> {
+    Last,
+    Scoring(probe::ScoringRows<'s>),
+    Slices(&'s mut dyn FnMut(usize, DeviceLogits) -> Result<()>),
+}
+
+struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     execution: &'e mut E,
     placement: &'p Placement,
     tokens: &'p [u32],
     logit_rows: usize,
     head_rows: usize,
-    scoring: Option<probe::ScoringRows<'p>>,
+    sink: PrefillSink<'s>,
     logits: Option<DeviceLogits>,
     library: &'a NativeLibrary,
 }
-impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, E> {
+impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     type Ticket = E::Ticket;
     fn route(&self, layer: usize) -> FfnRoute {
         self.execution.route(layer)
@@ -204,28 +210,41 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, E> {
         if first >= end {
             return Ok(());
         }
-        if let Some(scoring) = self.scoring {
-            for at in (first..end).step_by(self.head_rows) {
-                let tail = (at + self.head_rows).min(end);
-                let logits = self
-                    .execution
-                    .head(unit, at - unit.rows.start..tail - unit.rows.start)?;
-                ensure!(logits.rows == tail - at, "Ergo scored head extent differs");
-                scoring.record(
-                    self.library,
-                    at - (self.tokens.len() - self.logit_rows),
-                    &logits,
-                )?;
+        match &mut self.sink {
+            PrefillSink::Scoring(scoring) => {
+                for at in (first..end).step_by(self.head_rows) {
+                    let tail = (at + self.head_rows).min(end);
+                    let logits = self
+                        .execution
+                        .head(unit, at - unit.rows.start..tail - unit.rows.start)?;
+                    ensure!(logits.rows == tail - at, "Ergo scored head extent differs");
+                    scoring.record(
+                        self.library,
+                        at - (self.tokens.len() - self.logit_rows),
+                        &logits,
+                    )?;
+                }
             }
-        } else {
-            ensure!(
-                end - first == 1 && self.logits.is_none(),
-                "Ergo ordinary prefill produces exactly one terminal row"
-            );
-            self.logits = Some(
-                self.execution
-                    .head(unit, first - unit.rows.start..end - unit.rows.start)?,
-            );
+            PrefillSink::Slices(on_slice) => {
+                for at in (first..end).step_by(self.head_rows) {
+                    let tail = (at + self.head_rows).min(end);
+                    let logits = self
+                        .execution
+                        .head(unit, at - unit.rows.start..tail - unit.rows.start)?;
+                    ensure!(logits.rows == tail - at, "Ergo scored head extent differs");
+                    on_slice(at, logits)?;
+                }
+            }
+            PrefillSink::Last => {
+                ensure!(
+                    end - first == 1 && self.logits.is_none(),
+                    "Ergo ordinary prefill produces exactly one terminal row"
+                );
+                self.logits = Some(
+                    self.execution
+                        .head(unit, first - unit.rows.start..end - unit.rows.start)?,
+                );
+            }
         }
         Ok(())
     }
@@ -278,8 +297,31 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         logit_rows: usize,
         scoring: Option<probe::ScoringRows<'_>>,
     ) -> Result<Option<DeviceLogits>> {
+        let sink = scoring.map_or(PrefillSink::Last, PrefillSink::Scoring);
+        self.prefill_with(p, tokens, logit_rows, sink)
+    }
+    pub(super) fn prefill_slices(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        pool: &RefPagePool,
+        on_slice: &mut dyn FnMut(usize, DeviceLogits) -> Result<()>,
+    ) -> Result<()> {
+        validate_append(pool, p, tokens.len())?;
+        let _ = self.prefill_with(p, tokens, logit_rows, PrefillSink::Slices(on_slice))?;
+        Ok(())
+    }
+    fn prefill_with<'s>(
+        &self,
+        p: &mut Placement,
+        tokens: &[u32],
+        logit_rows: usize,
+        sink: PrefillSink<'s>,
+    ) -> Result<Option<DeviceLogits>> {
         ensure!(
-            logit_rows <= tokens.len() && (scoring.is_some() || logit_rows <= 1),
+            logit_rows <= tokens.len()
+                && (!matches!(sink, PrefillSink::Last) || logit_rows <= 1),
             "Ergo prefill logit extent"
         );
         let end = p
@@ -302,7 +344,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 tokens,
                 logit_rows,
                 head_rows: self.shape.decode_rows,
-                scoring,
+                sink,
                 logits: None,
                 library,
             };
@@ -314,6 +356,17 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         })?;
         p.len = end;
         Ok(logits)
+    }
+    pub(super) fn verify_step(
+        &self,
+        s: &mut [(&mut Placement, &[u32])],
+        eager: bool,
+        pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        for (p, t) in s.iter() {
+            validate_append(pool, p, t.len())?;
+        }
+        self.verify(s, false, eager)
     }
     fn verify(
         &self,
