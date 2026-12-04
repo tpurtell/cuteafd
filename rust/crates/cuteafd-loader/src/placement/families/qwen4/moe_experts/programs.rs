@@ -124,15 +124,27 @@ fn header_declares(header: &str, stem: &str, symbol: &str) -> bool {
 }
 
 impl OfflinePrograms {
+    pub(in crate::placement::families::qwen4) fn programs_on(&self, arch: u32) -> impl Iterator<Item = &NativeProgram> {
+        self.0.iter().filter_map(move |(&(sm, _, _, _), p)| (sm == arch).then_some(p))
+    }
+
     /// index_path names the trusted export inventory. The root holds unpacked offline objects.
     /// Validate the bounded geometry names and file identities once, before binding any layer.
     pub fn open(index_path: &Path, root: &Path) -> Result<Self, ProgramError> {
+        Self::open_for_roles(index_path, root, true)
+    }
+
+    pub(in crate::placement::families::qwen4) fn open_for_roles(
+        index_path: &Path,
+        root: &Path,
+        spark: bool,
+    ) -> Result<Self, ProgramError> {
         let index: Index = serde_json::from_slice(&bytes(index_path)?)?;
         if index.package != PACKAGE || index.programs.is_empty() {
             return Err(ProgramError::Geometry(index.package));
         }
         let mut programs = BTreeMap::new();
-        for e in index.programs {
+        for e in index.programs.into_iter().filter(|e| spark || e.arch != 121) {
             let key = (e.arch, e.max_rows, e.units, e.owned_units);
             if !matches!(e.arch, 120 | 121)
                 || !matches!(e.units, 1 | 2 | 4)
