@@ -51,7 +51,7 @@ impl Qwen4MoeFp8 {
         Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
     }
 
-    fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
+    pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
         use InventoryError::Config;
         let cfg = Qwen4Config::from_moe_hf(&checkpoint.config).map_err(|e| Config(e.to_string()))?;
         let text = checkpoint.text_config();

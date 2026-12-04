@@ -11,6 +11,7 @@ pub(crate) mod exlr8;
 #[cfg(test)]
 mod exlr8_decode_gate;
 pub(crate) mod fp8;
+pub(crate) mod qwen4_moe;
 pub(crate) mod layer;
 pub(crate) mod local;
 pub(crate) mod paired_load;

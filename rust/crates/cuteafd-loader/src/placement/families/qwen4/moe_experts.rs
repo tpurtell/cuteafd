@@ -15,6 +15,7 @@ use cuteafd_core::tp_units::{layer_rule, RankUnits, UnitMapError, UnitRule};
 use std::ops::Range;
 
 pub mod programs;
+pub mod mount;
 
 pub const PACKAGE: &str = "qwen4moe:fp8";
 const HIDDEN: usize = 2048;
