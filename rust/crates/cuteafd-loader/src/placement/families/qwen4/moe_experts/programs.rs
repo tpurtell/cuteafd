@@ -1,0 +1,378 @@
+//! Offline rank-program receipts used to price native workspaces before linking a serving package.
+use super::{ExpertArena, LayerUnits, HIDDEN, PACKAGE};
+use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Device, Lifetime, Location};
+use cuteafd_core::memory_layout::Category;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProgramError {
+    #[error("read {0}: {1}")]
+    Io(PathBuf, #[source] std::io::Error),
+    #[error("invalid native expert metadata: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("native expert digest mismatch: {0}")]
+    Digest(PathBuf),
+    #[error("unsupported native expert ABI or geometry: {0}")]
+    Geometry(String),
+    #[error("missing {name} SM{arch} capacity {capacity} with {owned} physical units")]
+    Missing { name: String, arch: u32, capacity: usize, owned: usize },
+    #[error("{0}: rank, unit map or first-unit lookup differs from native export")]
+    Binding(String),
+}
+
+#[derive(Deserialize)]
+struct Index {
+    package: String,
+    programs: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    path: String,
+    arch: u32,
+    units: usize,
+    owned_units: usize,
+    max_rows: usize,
+    bindings: usize,
+    scratch_bytes: u64,
+    sha256: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RankBinding {
+    world: usize,
+    rank: usize,
+    layer: usize,
+    owned_units: usize,
+    unit_map_fingerprint: String,
+    first_unit_le_i16_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    schema: String,
+    name: String,
+    arch: u32,
+    geometry: Value,
+    abi: Value,
+    header: Value,
+    scratch_bytes: BTreeMap<String, u64>,
+    object_sha256: String,
+    rank_bindings: Vec<RankBinding>,
+}
+
+type GeometryKey = (u32, usize, usize, usize); // SM, capacity, units per present expert, physical units
+type RankKey = (usize, usize, usize); // world, rank, layer
+
+#[derive(Debug)]
+pub struct NativeProgram {
+    object: PathBuf,
+    object_sha256: String,
+    scratch_bytes: u64,
+    bindings: BTreeMap<RankKey, RankBinding>,
+}
+impl NativeProgram {
+    pub fn object(&self) -> &Path {
+        &self.object
+    }
+    pub fn object_sha256(&self) -> &str {
+        &self.object_sha256
+    }
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes
+    }
+}
+
+#[derive(Debug)]
+pub struct OfflinePrograms(BTreeMap<GeometryKey, NativeProgram>);
+
+fn bytes(path: &Path) -> Result<Vec<u8>, ProgramError> {
+    std::fs::read(path).map_err(|err| ProgramError::Io(path.into(), err))
+}
+
+fn verified(dir: &Path, leaf: &str, entry: &Entry) -> Result<Vec<u8>, ProgramError> {
+    let path = dir.join(leaf);
+    let value = bytes(&path)?;
+    let digest = format!("{:x}", Sha256::digest(&value));
+    if entry.sha256.get(leaf) != Some(&digest) {
+        return Err(ProgramError::Digest(path));
+    }
+    Ok(value)
+}
+
+impl OfflinePrograms {
+    /// index_path names the trusted export inventory. The root holds unpacked offline objects.
+    /// Validate the bounded geometry names and file identities once, before binding any layer.
+    pub fn open(index_path: &Path, root: &Path) -> Result<Self, ProgramError> {
+        let index: Index = serde_json::from_slice(&bytes(index_path)?)?;
+        if index.package != PACKAGE || index.programs.is_empty() {
+            return Err(ProgramError::Geometry(index.package));
+        }
+        let mut programs = BTreeMap::new();
+        for e in index.programs {
+            let key = (e.arch, e.max_rows, e.units, e.owned_units);
+            if !matches!(e.arch, 120 | 121)
+                || !matches!(e.units, 1 | 2 | 4)
+                || !(1..=i32::MAX as usize).contains(&e.max_rows)
+                || !(1..=1024).contains(&e.owned_units)
+                || e.name != format!("qwen4moe_w8a8_h2048_i512_u{}", e.units)
+                || e.path != format!("sm{}-r{}-u{}-n{}", e.arch, e.max_rows, e.units, e.owned_units)
+            {
+                return Err(ProgramError::Geometry(e.path));
+            }
+            let dir = root.join(&e.path);
+            let receipt: Receipt = serde_json::from_slice(&verified(&dir, "receipt.json", &e)?)?;
+            let object = format!("{}.o", e.name);
+            verified(&dir, &object, &e)?;
+            let header = verified(&dir, &format!("{}.h", e.name), &e)?;
+            let symbol = receipt.header["symbol"].as_str().unwrap_or_default();
+            if !symbol.starts_with(&format!("_mlir_{}__", e.name))
+                || !String::from_utf8_lossy(&header).contains(symbol)
+                || e.sha256.get(&object) != Some(&receipt.object_sha256)
+            {
+                return Err(ProgramError::Geometry(e.path));
+            }
+            let program = receipt.bindings(&e, dir.join(object))?;
+            if programs.insert(key, program).is_some() {
+                return Err(ProgramError::Geometry(e.path));
+            }
+        }
+        Ok(Self(programs))
+    }
+
+    /// capacity is a statically selected program capacity. No live row count enters selection.
+    pub fn bind(&self, layer: &LayerUnits, arch: u32, capacity: usize) -> Result<&NativeProgram, ProgramError> {
+        let map = layer.map();
+        let owned = map.resident_units();
+        let units = map.experts.iter().map(Vec::len).max().unwrap_or_default();
+        let p = self.0.get(&(arch, capacity, units, owned)).ok_or_else(|| ProgramError::Missing {
+            name: layer.program().into(),
+            arch,
+            capacity,
+            owned,
+        })?;
+        let lookup: Vec<u8> = layer.first_unit().iter().flat_map(|v| v.to_le_bytes()).collect();
+        let binding = p.bindings.get(&(map.world, map.rank, map.layer));
+        if !binding.is_some_and(|b| {
+            b.unit_map_fingerprint == map.fingerprint()
+                && b.first_unit_le_i16_sha256 == format!("{:x}", Sha256::digest(lookup))
+        }) {
+            return Err(ProgramError::Binding(p.object.display().to_string()));
+        }
+        Ok(p)
+    }
+}
+
+impl Receipt {
+    fn bindings(self, e: &Entry, object: PathBuf) -> Result<NativeProgram, ProgramError> {
+        let bad = || ProgramError::Geometry(e.path.clone());
+        let g = &self.geometry;
+        if self.schema != "qwen4moe.w8a8-rank-program.v1"
+            || self.name != e.name
+            || self.arch != e.arch
+            || g["recipe"] != PACKAGE
+            || g["hidden"] != 2048
+            || g["intermediate"] != 512
+            || g["experts"] != 256
+            || g["top_k"] != 8
+            || g["unit_order"] != "ascending_expert_then_logical_unit"
+            || g["activation"] != "dynamic_e4m3_f32_k128"
+            || g["weight_scale"] != "f32_128x128"
+            || g["wire"] != "bf16"
+            || g["tile_m"] != 16
+            || g["units_per_expert"] != e.units
+            || g["owned_units"] != e.owned_units
+            || g["max_rows"] != e.max_rows
+            || self.header["argument_count"] != 14
+            || self.scratch_bytes.get("scratch") != Some(&e.scratch_bytes)
+            || e.scratch_bytes == 0
+            || e.bindings == 0
+            || self.rank_bindings.len() != e.bindings
+        {
+            return Err(bad());
+        }
+        let n = e.owned_units;
+        let w = format!("[{n},128,2048]");
+        let ws = format!("[{n},1,16]");
+        let pointers = json!([
+            ["x", "bfloat16", "[rows,2048]", "in"],
+            ["ids", "int32", "[rows,8]", "in"],
+            ["weights", "bfloat16", "[rows,8]", "in"],
+            ["first_unit", "int16", "[256]", "in"],
+            ["gate", "float8_e4m3fn", w, "in"],
+            ["gate_scale", "float32", ws, "in"],
+            ["up", "float8_e4m3fn", w, "in"],
+            ["up_scale", "float32", ws, "in"],
+            ["down", "float8_e4m3fn", format!("[{n},2048,128]"), "in"],
+            ["down_scale", "float32", format!("[{n},16,1]"), "in"],
+            ["out", "bfloat16", "[rows,2048]", "out"],
+            ["scratch", "uint8", "[scratch_bytes]", "scratch"]
+        ]);
+        if self.abi["pointers"] != pointers
+            || self.abi["scalars"] != json!([["rows", "int32"]])
+            || self.abi["stream"] != "stream"
+        {
+            return Err(bad());
+        }
+
+        let regions: BTreeMap<String, [u64; 2]> = serde_json::from_value(g["scratch_regions"].clone())?;
+        let mut spans: Vec<_> = regions.values().copied().collect();
+        spans.sort_unstable();
+        let mut end = 0;
+        for [start, length] in spans {
+            if length == 0 || start < end {
+                return Err(bad());
+            }
+            end = start.checked_add(length).ok_or_else(bad)?;
+        }
+        if end != e.scratch_bytes {
+            return Err(bad());
+        }
+        let mut bindings = BTreeMap::new();
+        for b in self.rank_bindings {
+            let key = (b.world, b.rank, b.layer);
+            if b.owned_units != n
+                || !(1..=8).contains(&b.world)
+                || b.rank >= b.world
+                || b.layer >= 41
+                || bindings.insert(key, b).is_some()
+            {
+                return Err(bad());
+            }
+        }
+        Ok(NativeProgram { object, object_sha256: self.object_sha256, scratch_bytes: e.scratch_bytes, bindings })
+    }
+}
+
+/// One serialized execution slot owns one maximum scratch and one BF16 rank reply across its layers.
+/// Concurrent lanes or prefill units require distinct slots.
+#[derive(Debug)]
+pub struct SlotWorkspace {
+    pub scratch_bytes: u64,
+    pub output_bytes: u64,
+    location: Location,
+}
+impl SlotWorkspace {
+    pub fn for_arenas(
+        programs: &OfflinePrograms,
+        arenas: &[ExpertArena],
+        arch: u32,
+        capacity: usize,
+    ) -> Result<Self, ProgramError> {
+        let location = arenas.first().ok_or_else(|| ProgramError::Geometry("empty expert slot".into()))?.location;
+        if !matches!((arch, location.device), (120, Device::Coordinator(_)) | (121, Device::Spark(_))) {
+            return Err(ProgramError::Geometry(format!("SM{arch} at {location:?}")));
+        }
+        let mut scratch_bytes = 0;
+        for arena in arenas {
+            if arena.location != location {
+                return Err(ProgramError::Geometry("mixed physical ranks in one slot".into()));
+            }
+            for layer in &arena.layers {
+                scratch_bytes = scratch_bytes.max(programs.bind(layer, arch, capacity)?.scratch_bytes);
+            }
+        }
+        let output_bytes = capacity as u64 * HIDDEN as u64 * 2;
+        Ok(Self { scratch_bytes, output_bytes, location })
+    }
+
+    /// The caller supplies a unique physical slot ID and its scheduling lifetime.
+    pub fn add_to_contract(&self, contract: &mut Contract, slot: &str, lifetime: Lifetime, activation: Activation) {
+        for (suffix, bytes) in [("scratch", self.scratch_bytes), ("out", self.output_bytes)] {
+            let owner = Allocation::buffer(
+                format!("{PACKAGE}.{slot}.{suffix}"),
+                self.location,
+                bytes,
+                lifetime,
+                Category::Workspace,
+                format!("routed expert {suffix}"),
+            );
+            let mut component = Component::allocation(
+                owner,
+                ByteCurve::fixed(bytes, contract.maximum_pages),
+                false,
+                contract.maximum_pages,
+            );
+            component.activation = activation.clone();
+            contract.components.push(component);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::placement::families::qwen4::moe_experts::{ExpertHome, ExpertSet};
+
+    #[test]
+    fn recorded_tp5_native_binding_requires_exact_rank_lookup_and_abi() -> anyhow::Result<()> {
+        // Source ce57eebf: unmodified geometry, ABI, workspace, object identity and first binding
+        // of sm120-r64-u1-n205. Only the other rank rows and the index binding count are trimmed.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/qwen4_moe_fp8_native_excerpt.json"))?;
+        let e: Entry = serde_json::from_value(fixture["entry"].clone())?;
+        let parse = |v: Value| serde_json::from_value::<Receipt>(v)?.bindings(&e, PathBuf::from("offline.o"));
+        let verified = parse(fixture["receipt"].clone())?;
+        let p = OfflinePrograms(BTreeMap::from([((120, 64, 1, 205), verified)]));
+        let rank = LayerUnits::new(ExpertHome::Spark { world: 5, rank: 0 }, 0)?;
+        assert_eq!(p.bind(&rank, 120, 64)?.scratch_bytes(), 2_572_880);
+        assert!(p.bind(&rank, 121, 64).is_err());
+        assert!(p.bind(&rank, 120, 63).is_err());
+        let mut wrong_lookup = fixture["receipt"].clone();
+        wrong_lookup["rank_bindings"][0]["first_unit_le_i16_sha256"] = "incorrect".into();
+        let wrong = OfflinePrograms(BTreeMap::from([((120, 64, 1, 205), parse(wrong_lookup)?)]));
+        assert!(matches!(wrong.bind(&rank, 120, 64), Err(ProgramError::Binding(_))));
+        let mut wrong_dtype = fixture["receipt"].clone();
+        wrong_dtype["abi"]["pointers"][5][1] = "uint8".into();
+        assert!(matches!(parse(wrong_dtype), Err(ProgramError::Geometry(_))));
+        let mut wrong_workspace = fixture["receipt"].clone();
+        wrong_workspace["geometry"]["scratch_regions"]["down_out"][1] = 1.into();
+        assert!(matches!(parse(wrong_workspace), Err(ProgramError::Geometry(_))));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set CUTEAFD_QWEN4_MOE_NATIVE_INDEX and CUTEAFD_QWEN4_MOE_NATIVE_ROOT to native offline exports"]
+    fn exported_geometry_objects_bind_all_actual_rank_maps() -> anyhow::Result<()> {
+        let index = std::env::var("CUTEAFD_QWEN4_MOE_NATIVE_INDEX")?;
+        let root = std::env::var("CUTEAFD_QWEN4_MOE_NATIVE_ROOT")?;
+        let p = OfflinePrograms::open(Path::new(&index), Path::new(&root))?;
+        let g = crate::families::qwen4::config::Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let mut selections = 0;
+        for arch in [120, 121] {
+            for world in 1..=8 {
+                for rank in 0..world {
+                    let home = ExpertHome::Spark { world, rank };
+                    let arena = ExpertArena::build(&g, home, ExpertSet::Target(0..40))?;
+                    let mtp = ExpertArena::build(&g, home, ExpertSet::Mtp)?;
+                    for layer in arena.layers.iter().chain(&mtp.layers) {
+                        let expected = match layer.program() {
+                            "qwen4moe_w8a8_h2048_i512_u1" => 2_572_880,
+                            "qwen4moe_w8a8_h2048_i512_u2" => 2_902_608,
+                            "qwen4moe_w8a8_h2048_i512_u4" => 3_562_064,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(p.bind(layer, arch, 64)?.scratch_bytes(), expected);
+                        selections += 1;
+                    }
+                    if arch == 121 {
+                        let slot = SlotWorkspace::for_arenas(&p, &[arena, mtp], arch, 64)?;
+                        assert_eq!(slot.output_bytes, 64 * 2 * 2048);
+                    }
+                }
+            }
+        }
+        assert_eq!(selections, 2952);
+        assert_eq!(p.0.len(), 26);
+        Ok(())
+    }
+}
