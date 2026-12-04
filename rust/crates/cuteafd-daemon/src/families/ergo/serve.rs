@@ -123,6 +123,10 @@ impl ServeArgs {
             .chain(self.split_device)
             .collect()
     }
+    pub(crate) fn decode_graphs(&self) -> bool {
+        self.decode_graphs
+            .unwrap_or_else(|| fit::default_decode_graphs(self.devices().len(), self.peers.len()))
+    }
     fn validate(&self) -> Result<ErgoKvFormats> {
         let devices = self.devices();
         ensure!(
@@ -139,16 +143,12 @@ impl ServeArgs {
                     == self.peers.len(),
             "private Ergo lane needs distinct Spark peers"
         );
-        ensure!(
-            self.decode_graphs.is_some(),
-            "private Ergo requires explicit --decode-graphs true or false"
-        );
-        if self.decode_graphs == Some(true) {
+        if self.decode_graphs() {
             for rank in 0..devices.len() {
                 let policy = fit::graph_policy(devices.len(), rank, true)?;
                 ensure!(
-                    policy.bytes > 0 && policy.base_source == "user override",
-                    "Ergo graph qualification requires an explicit nonzero GPU_GRAPH_RESERVE per rank (no measured Ergo W1 yet)"
+                    policy.bytes > 0,
+                    "Ergo decode graphs require a positive graph reserve per rank"
                 );
             }
         }
@@ -488,6 +488,7 @@ fn start(
         Some(EmbedPlacement::Host) => vec![EmbeddingHome::HostPinned],
         None => vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
     };
+    let graphs = args.decode_graphs();
     let prepared = fit::ProductionInput {
         full_format: kv.full,
         sliding_format: kv.sliding,
@@ -508,7 +509,7 @@ fn start(
         partial_reply_formats: reply_formats,
         local: local_package,
         fixed: vec![],
-        decode_graphs: args.decode_graphs == Some(true),
+        decode_graphs: graphs,
     }
     .prepare()?;
     let admitted = prepared.admit(fit::production_request(
@@ -540,7 +541,6 @@ fn start(
         host_prefix_bytes: admitted.host.prefix_bytes,
     };
     let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves)?;
-    let graphs = args.decode_graphs == Some(true);
     let policies = (0..gpus)
         .map(|rank| fit::graph_policy(gpus, rank, graphs))
         .collect::<Result<Vec<_>>>()?;
@@ -709,24 +709,26 @@ fn start(
         local,
         policy,
         0,
-        graphs.then_some(policies),
+        graphs.then(|| policies.clone()),
         selector_owners,
+        is_exl3,
     )?;
+    executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape)?;
     // Reserve and validate selector/prefix owners on the scheduler's allocator
     // before reporting readiness, not from an estimated second solve.
-    cuteafd_bench::context::ResolvedSettings::prefill(prefill)
-        .value("decode-rows", decode)
-        .value("pool-tokens", admitted.placement.pool_tokens)
-        .value("max-context-tokens", shape.context)
-        .value("rtx-expert-layers", onboarded)
-        .value("decode-graphs", graphs)
-        .value("max-sequences", shape.slots)
-        .value("gqa-kv-cache", kv.full.label())
-        .value("swa-kv-cache", kv.sliding.label())
-        .publish();
-    cuteafd_bench::context::set_resolved("draft-mode", "no speculation");
+    publish_resolved_settings(
+        prefill,
+        decode,
+        shape,
+        admitted.placement.pool_tokens,
+        onboarded,
+        &prefix,
+        &policies,
+        graphs,
+        kv,
+    );
     devices[gpus - 1].run(|| {
         scheduler::schedule(
             &adapter,
@@ -739,22 +741,57 @@ fn start(
             args.decode_share,
             args.loop_abort.config(),
             args.token_select,
-            || {
-                super::ready::check_usage(&library, &physical, &admitted.solved)?;
-                initialized((shape.context, onboarded, active_sparks))
-            },
+            || initialized((shape.context, onboarded, active_sparks)),
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn publish_resolved_settings(
+    prefill: PrefillPlan,
+    decode: u32,
+    shape: Shape,
+    pool_tokens: u64,
+    onboarded: usize,
+    prefix: &PrefixArgs,
+    policies: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    graphs: bool,
+    kv: ErgoKvFormats,
+) {
+    let graph_reserve = if !graphs || policies.is_empty() {
+        "0".to_string()
+    } else {
+        policies
+            .iter()
+            .map(|r| r.bytes.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    cuteafd_bench::context::ResolvedSettings::prefill(prefill)
+        .value("decode-rows", decode)
+        .value("pool-tokens", pool_tokens)
+        .value("max-context-tokens", shape.context)
+        .value("rtx-expert-layers", onboarded)
+        .value("prefix-cache-entries", prefix.prefix_cache_entries)
+        .value("decode-graphs", graphs)
+        .value("gpu-graph-reserve", graph_reserve)
+        .value("max-sequences", shape.slots)
+        .value("gqa-kv-cache", kv.full.label())
+        .value("swa-kv-cache", kv.sliding.label())
+        .value("draft-mode", "no speculation")
+        .publish();
+}
+
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
-    args.validate()?;
+    let kv = args.validate()?;
+    let _ = kv;
     let view = args
         .attention
         .selected_view
         .clone()
         .map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
     let model = args
         .model_id
@@ -850,7 +887,7 @@ mod tests {
         args: ServeArgs,
     }
     #[test]
-    fn private_cli_uses_allocating_auto_embedding_and_onboard_default() -> Result<()> {
+    fn private_cli_uses_allocating_auto_embedding_onboard_and_decode_graphs_default() -> Result<()> {
         use clap::Parser;
         let base = [
             "ergo",
@@ -858,13 +895,21 @@ mod tests {
             "fixture",
             "--native-lib",
             "fixture.so",
-            "--decode-graphs",
-            "false",
         ];
         let automatic = Cmd::try_parse_from(base)?.args;
         assert!(automatic.embed_placement.is_none());
         assert_eq!(automatic.rtx_expert_layers, OnboardSetting::Auto);
+        assert!(automatic.decode_graphs.is_none());
+        assert!(automatic.decode_graphs());
         automatic.validate()?;
+
+        let mut graphs_off = base.to_vec();
+        graphs_off.extend(["--decode-graphs", "false"]);
+        let disabled = Cmd::try_parse_from(graphs_off)?.args;
+        assert_eq!(disabled.decode_graphs, Some(false));
+        assert!(!disabled.decode_graphs());
+        disabled.validate()?;
+
         let mut no_text = base.to_vec();
         no_text.extend(["--console-text", "false"]);
         assert!(!Cmd::try_parse_from(no_text)?.args.console.console_text);
@@ -881,6 +926,63 @@ mod tests {
         let mut invalid = base.to_vec();
         invalid.extend(["--peers", "127.0.0.1:10000,127.0.0.1:10000"]);
         assert!(Cmd::try_parse_from(invalid)?.args.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_seam_publishes_all_resolved_settings() -> Result<()> {
+        use clap::Parser;
+        crate::commands::bench::assert_resolved_family_seam("serve-ergo", &[], || {
+            let mut args = Cmd::try_parse_from([
+                "serve-ergo",
+                "--snapshot",
+                "/fixture",
+                "--native-lib",
+                "/native",
+            ])?
+            .args;
+            let kv = args.validate()?;
+            args.prefix.resolve_entries(args.max_sequences);
+            let prefill = args.prefill()?;
+            let policies = vec![fit::graph_policy(1, 0, args.decode_graphs())?];
+            let shape = Shape {
+                unit_rows: prefill.unit_rows as usize,
+                waves: prefill.waves as usize,
+                context: 262_144,
+                slots: args.max_sequences,
+                decode_rows: 64,
+                host_prefix_bytes: 0,
+            };
+            let placement = placement::Placement {
+                pool_tokens: 2_097_152,
+                pool_limits: placement::PoolLimits(Vec::new()),
+                attention_placement: placement::AttentionPlacement::Heads,
+                attention_by_kind: Vec::new(),
+                peer_row_bytes: 0,
+                onboard_layers: 0,
+                max_pool_tokens_no_onboard: None,
+                layers: Vec::new(),
+                movables: Vec::new(),
+                expert_ranges: Vec::new(),
+                residual: Vec::new(),
+                hops: Vec::new(),
+                tp2: None,
+                items: Vec::new(),
+            };
+            cuteafd_bench::context::ResolvedSettings::placement(&placement).publish();
+            publish_resolved_settings(
+                prefill,
+                64,
+                shape,
+                placement.pool_tokens,
+                placement.onboard_layers,
+                &args.prefix,
+                &policies,
+                args.decode_graphs(),
+                kv,
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 }

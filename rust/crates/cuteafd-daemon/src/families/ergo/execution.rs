@@ -32,7 +32,7 @@ use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
 };
 use cuteafd_loader::families::ergo::{
-    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy,
+    ErgoAttention, ErgoConfig, lane::StepTables, replies::ErgoPartialPolicy, tp2::{Channel, channel_slot_base},
 };
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{ffi::c_void, ops::Range, rc::Rc};
@@ -125,6 +125,7 @@ pub(crate) fn preload_wire(programs: &Programs<'_>, device: Device<'_>) -> Resul
 
 struct Work {
     rows: usize,
+    live_rows: usize,
     bank: usize,
     origins: Vec<Origin>,
     shared_table: bool,
@@ -157,6 +158,9 @@ pub(crate) struct Mounted<'r, 'a> {
     // Pair channels alternate by operation ordinal, not by wave or row count.
     attention_ordinal: u64,
     ffn_ordinal: u64,
+    routed_ordinal: u64,
+    route_ordinal: u64,
+    partial_ordinal: u64,
 }
 
 impl<'r, 'a> Mounted<'r, 'a> {
@@ -178,6 +182,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         placement_version: u64,
         graph_policies: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
         selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
+        is_exl3: bool,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks.len(), 1 | 2)
@@ -211,14 +216,18 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 .run(|| unsafe { library.reserve_h2d_ordered(ids, rank.raw()) })?;
         }
         let peer = if ranks.len() == 2 {
-            let bytes = cfg.hidden * shape.unit_rows * 4;
+            let attn_bytes = shape.unit_rows * Channel::Attention.row_bytes(cfg.hidden, cfg.topk);
+            let moe_bytes = shape.unit_rows * Channel::Moe.row_bytes(cfg.hidden, cfg.topk);
+            let routed_bytes = shape.unit_rows * Channel::RoutedOut.row_bytes(cfg.hidden, cfg.topk);
             let endpoints = std::array::from_fn(|i| RankDevice {
                 device: ranks[i].stream.device.id,
                 stream: ranks[i].raw(),
             });
-            let mut sizes = vec![bytes; 4];
+            let mut sizes = vec![attn_bytes, attn_bytes, moe_bytes, moe_bytes, routed_bytes, routed_bytes];
             if onboarded > 0 {
-                sizes.push(shape.unit_rows * cfg.topk * cfg.hidden * 2);
+                let route_bytes = shape.unit_rows * Channel::RouteIds.row_bytes(cfg.hidden, cfg.topk);
+                let partial_bytes = shape.unit_rows * Channel::Partials.row_bytes(cfg.hidden, cfg.topk);
+                sizes.extend([route_bytes, route_bytes, partial_bytes, partial_bytes]);
             }
             Some(PeerExchange::new_abortable_sized(
                 library,
@@ -240,11 +249,21 @@ impl<'r, 'a> Mounted<'r, 'a> {
             r.raw(),
         )?;
         if onboarded > 0 {
-            let mut addresses = vec![local[0].output().ptr as u64];
             if let Some(peer) = &peer {
-                addresses.push(peer.recv_buffer(0, 4)?.ptr as u64);
+                let p_base = channel_slot_base(Channel::Partials);
+                exchange.bind_local(&[
+                    vec![
+                        local[0].output().ptr as u64,
+                        peer.recv_buffer(0, p_base)?.ptr as u64,
+                    ],
+                    vec![
+                        local[0].output().ptr as u64,
+                        peer.recv_buffer(0, p_base + 1)?.ptr as u64,
+                    ],
+                ])?;
+            } else {
+                exchange.bind_local(&[vec![local[0].output().ptr as u64]])?;
             }
-            exchange.bind_local(&addresses)?;
         }
         let (prefill_combine, decode_combine, quant) = if link.is_some() {
             let (prefill, decode, quant) = r.device().run(|| {
@@ -283,6 +302,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     &ranks.iter().map(|r| r.stream.device).collect::<Vec<_>>(),
                     &ranks.iter().map(|r| r.raw()).collect::<Vec<_>>(),
                     policies,
+                    shape.decode_rows,
+                    is_exl3,
                 )
             })
             .transpose()?;
@@ -311,7 +332,27 @@ impl<'r, 'a> Mounted<'r, 'a> {
             stopped: false,
             attention_ordinal: 0,
             ffn_ordinal: 0,
+            routed_ordinal: 0,
+            route_ordinal: 0,
+            partial_ordinal: 0,
         })
+    }
+    pub(crate) fn prewarm_graphs(&self) -> Result<()> {
+        if self.graphs.is_none() {
+            return Ok(());
+        }
+        let Some(_startup) = crate::shared::decode_graph::sites::startup(super::graphs::spans())
+        else {
+            return Ok(());
+        };
+        // No measured Ergo W1 trace table exists yet; graphs capture lazily per bucket.
+        Ok(())
+    }
+    fn drain_ranks(&self) -> Result<()> {
+        for r in &self.ranks {
+            r.stream.drain()?;
+        }
+        Ok(())
     }
     fn segment(
         &self,
@@ -357,6 +398,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         bank: usize,
         sequences: &[Sequence<'_>],
         tokens: &[u32],
+        pad_to: Option<usize>,
         kind: ExpertV2SourceKind,
         shared: bool,
     ) -> Result<()> {
@@ -364,7 +406,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             wave < self.works.len() && self.works[wave].is_none(),
             "Ergo wave reused before retire"
         );
-        let metadata = Metadata::build(
+        let mut metadata = Metadata::build(
             &self.step,
             sequences,
             self.caches[0].layout_ring_rows(),
@@ -373,16 +415,28 @@ impl<'r, 'a> Mounted<'r, 'a> {
             self.shape.context,
             shared,
         )?;
-        let rows = metadata.rows();
+        let live_rows = metadata.rows();
         ensure!(
-            rows == tokens.len() && tokens.iter().all(|&t| (t as usize) < self.cfg.vocab_size),
+            live_rows == tokens.len() && tokens.iter().all(|&t| (t as usize) < self.cfg.vocab_size),
             "Ergo token extent/ID"
         );
+        let rows = pad_to.unwrap_or(live_rows);
+        ensure!(rows >= live_rows, "Ergo bucket rows below live rows");
+        let mut padded_tokens;
+        let upload_tokens = if rows > live_rows {
+            metadata.pad_to(rows)?;
+            padded_tokens = Vec::with_capacity(rows);
+            padded_tokens.extend_from_slice(tokens);
+            padded_tokens.resize(rows, 0);
+            &padded_tokens[..]
+        } else {
+            tokens
+        };
         let rank = &self.ranks[0];
         // Only rank zero owns embedding; ordered upload source is reserved
         // once and can be reused only after the bound stream reaches it.
         let input = rank.p("token_ids", wave)?;
-        let bytes: Vec<_> = tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
+        let bytes: Vec<_> = upload_tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
         rank.device()
             .run(|| unsafe { self.library.copy_h2d_reserved(input, &bytes, rank.raw()) })?;
         for r in &self.ranks {
@@ -398,7 +452,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         if let Some(peer) = &self.peer {
             self.direct(peer, wave, "residual", rows * self.cfg.hidden * 4)?;
         }
-        let origins = sequences
+        let mut origins: Vec<_> = sequences
             .iter()
             .flat_map(|s| {
                 (s.start..s.start + s.rows).map(|p| Origin {
@@ -407,8 +461,19 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 })
             })
             .collect();
+        if rows > live_rows {
+            let fallback_req = sequences[0].slot as u64;
+            origins.resize(
+                rows,
+                Origin {
+                    request: fallback_req,
+                    position: 0,
+                },
+            );
+        }
         self.works[wave] = Some(Work {
             rows,
+            live_rows,
             bank,
             origins,
             shared_table: shared,
@@ -436,165 +501,109 @@ impl<'r, 'a> Mounted<'r, 'a> {
         peer.push_to(0, DIRECT, src.ptr, dst.ptr, bytes)?;
         peer.wait(1, DIRECT)
     }
-    fn partial_project(
-        &mut self,
+    fn enqueue_attention(
+        r: &Rank<'a>,
+        cache: &RankCache<'a>,
         layer: usize,
         wave: usize,
-        id: ProjectionId,
-        input: &str,
-        output: &str,
-        attention: bool,
+        rows: usize,
+        bank: usize,
+        stride: usize,
+        shared: bool,
+        full: bool,
     ) -> Result<()> {
-        let rows = self.work(wave)?.rows;
-        if self.ranks.len() == 1 {
-            let r = &self.ranks[0];
-            return r.core.project(
-                &r.weights,
-                layer,
-                id,
-                rows,
-                r.p(input, wave)?,
-                r.p(output, wave)?,
-                r.raw(),
-            );
-        }
-        let (core, reduced, base, ordinal) = if attention {
-            ("o_core", "o_reduced", 0, &mut self.attention_ordinal)
-        } else {
-            ("down_core", "down_reduced", 2, &mut self.ffn_ordinal)
-        };
-        let slot = base + (*ordinal % 2) as usize;
-        *ordinal = ordinal
-            .checked_add(1)
-            .context("Ergo exchange ordinal overflow")?;
-        let nbytes = rows * self.cfg.hidden * 4;
-        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
-        // Both pushes issue before either matching wait. Alternating two
-        // slots makes the prior use retire before its next publication.
-        for (i, r) in self.ranks.iter().enumerate() {
-            let part = r.p(core, wave)?;
-            r.core.project(
-                &r.weights,
-                layer,
-                id,
-                rows,
-                r.p(input, wave)?,
-                part,
-                r.raw(),
-            )?;
-            peer.push(i, slot, part.ptr, nbytes)?;
-        }
-        for (i, r) in self.ranks.iter().enumerate() {
-            peer.wait(i, slot)?;
-            let own = r.p(core, wave)?;
-            let remote = peer.recv_buffer(i, slot)?;
-            let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
-            r.core.reduce(
-                &r.weights,
-                layer,
-                id,
-                rows,
-                a,
-                b,
-                r.p(reduced, wave)?,
-                r.p("hidden", wave)?,
-                r.p(output, wave)?,
-                r.raw(),
-            )?;
-        }
-        Ok(())
+        let residual = r.p("residual", wave)?;
+        let norm = r.p("normed", wave)?;
+        let qkv = r.p("qkv", wave)?;
+        r.core.pre_norm(
+            &r.weights,
+            layer,
+            Branch::Attention,
+            rows,
+            residual,
+            norm,
+            r.raw(),
+        )?;
+        r.core
+            .project(&r.weights, layer, ProjectionId::Qkv, rows, norm, qkv, r.raw())?;
+        let kv = cache.layer(layer)?;
+        let post = r.core.qkv_post(
+            &r.weights,
+            layer,
+            rows,
+            qkv,
+            r.m("positions", bank)?,
+            r.rope.cos.buffer,
+            r.rope.sin.buffer,
+            if full {
+                r.m("page_slots", bank)?
+            } else {
+                r.m("step_slots", bank)?
+            },
+            r.p("q", wave)?,
+            if full { kv } else { r.p("kv_step", wave)? },
+        )?;
+        let out = r.p("attention", wave)?;
+        r.device().run(|| unsafe {
+            if full {
+                r.core.attention.full(
+                    &post,
+                    r.m("page_table", bank)?,
+                    stride,
+                    shared,
+                    out,
+                    r.raw(),
+                )
+            } else {
+                r.core.attention.sliding(
+                    &post,
+                    kv,
+                    r.m("ring_slots", bank)?,
+                    r.m("seq_first", bank)?,
+                    out,
+                    r.raw(),
+                )?;
+                r.core.attention.commit.launch(
+                    &SwaCommitBatch {
+                        rows,
+                        kv_step: post.cache,
+                        ring: kv,
+                        ring_slots: r.m("ring_slots", bank)?,
+                        seq_first: r.m("seq_first", bank)?,
+                    },
+                    r.raw(),
+                )
+            }
+        })
     }
+
     fn attn(&mut self, layer: usize, wave: usize) -> Result<()> {
         let work = self.work(wave)?;
         let (rows, bank, shared) = (work.rows, work.bank, work.shared_table);
         let full = self.cfg.attention[layer] == ErgoAttention::Full;
-        for (i, r) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::Attention, || {
-                let residual = r.p("residual", wave)?;
-                let norm = r.p("normed", wave)?;
-                let qkv = r.p("qkv", wave)?;
-                r.core.pre_norm(
-                    &r.weights,
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            return self.segment(0, layer, wave, Section::Attention, || {
+                Self::enqueue_attention(
+                    r,
+                    &self.caches[0],
                     layer,
-                    Branch::Attention,
+                    wave,
                     rows,
-                    residual,
-                    norm,
-                    r.raw(),
+                    bank,
+                    self.step.stride,
+                    shared,
+                    full,
                 )?;
                 r.core.project(
                     &r.weights,
                     layer,
-                    ProjectionId::Qkv,
+                    ProjectionId::AttentionOut,
                     rows,
-                    norm,
-                    qkv,
+                    r.p("attention", wave)?,
+                    r.p("attended", wave)?,
                     r.raw(),
                 )?;
-                let cache = self.caches[i].layer(layer)?;
-                let post = r.core.qkv_post(
-                    &r.weights,
-                    layer,
-                    rows,
-                    qkv,
-                    r.m("positions", bank)?,
-                    r.rope.cos.buffer,
-                    r.rope.sin.buffer,
-                    if full {
-                        r.m("page_slots", bank)?
-                    } else {
-                        r.m("step_slots", bank)?
-                    },
-                    r.p("q", wave)?,
-                    if full { cache } else { r.p("kv_step", wave)? },
-                )?;
-                let out = r.p("attention", wave)?;
-                r.device().run(|| unsafe {
-                    if full {
-                        r.core.attention.full(
-                            &post,
-                            r.m("page_table", bank)?,
-                            self.step.stride,
-                            shared,
-                            out,
-                            r.raw(),
-                        )
-                    } else {
-                        r.core.attention.sliding(
-                            &post,
-                            cache,
-                            r.m("ring_slots", bank)?,
-                            r.m("seq_first", bank)?,
-                            out,
-                            r.raw(),
-                        )?;
-                        // The physical 576-row ring includes the 64-row rollback
-                        // tail. Decode never overwrites the last 512 committed rows.
-                        // For long prefill, native commit skips superseded rows.
-                        r.core.attention.commit.launch(
-                            &SwaCommitBatch {
-                                rows,
-                                kv_step: post.cache,
-                                ring: cache,
-                                ring_slots: r.m("ring_slots", bank)?,
-                                seq_first: r.m("seq_first", bank)?,
-                            },
-                            r.raw(),
-                        )
-                    }
-                })
-            })?;
-        }
-        self.partial_project(
-            layer,
-            wave,
-            ProjectionId::AttentionOut,
-            "attention",
-            "attended",
-            true,
-        )?;
-        for (i, r) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::AttentionResidual, || {
                 r.core.finish_branch(
                     &r.weights,
                     layer,
@@ -605,50 +614,69 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     r.p("hidden", wave)?,
                     r.raw(),
                 )
-            })?;
+            });
         }
-        Ok(())
-    }
-    fn up_down(&mut self, layer: usize, wave: usize, dense: bool) -> Result<()> {
-        let rows = self.work(wave)?.rows;
-        let (up, down) = if dense {
-            (ProjectionId::DenseUp, ProjectionId::DenseDown)
-        } else {
-            (ProjectionId::SharedUp, ProjectionId::SharedDown)
-        };
-        // The shared expert runs at land, not send: non-span normed/up/out
-        // scratch must not survive between a unit's routed send/land.
         for (i, r) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::Frontend, || {
-                let normed = r.p("normed", wave)?;
-                let act = r.p("shared_up", wave)?;
-                r.core.pre_norm(
+            self.segment(i, layer, wave, Section::AttentionProduce, || {
+                Self::enqueue_attention(
+                    r,
+                    &self.caches[i],
+                    layer,
+                    wave,
+                    rows,
+                    bank,
+                    self.step.stride,
+                    shared,
+                    full,
+                )?;
+                r.core.project(
                     &r.weights,
                     layer,
-                    Branch::Ffn,
+                    ProjectionId::AttentionOut,
                     rows,
-                    r.p("residual", wave)?,
-                    normed,
+                    r.p("attention", wave)?,
+                    r.p("o_core", wave)?,
                     r.raw(),
-                )?;
-                r.core
-                    .project(&r.weights, layer, up, rows, normed, act, r.raw())?;
-                r.core.relu_squared(rows, up, act, r.raw())
+                )
             })?;
         }
-        self.partial_project(layer, wave, down, "shared_up", "shared_out", false)
-    }
-    fn dense(&mut self, layer: usize, wave: usize) -> Result<()> {
-        self.up_down(layer, wave, true)?;
-        let rows = self.work(wave)?.rows;
+        let base = channel_slot_base(Channel::Attention);
+        let parity = (self.attention_ordinal % 2) as usize;
+        let slot = base + parity;
+        self.attention_ordinal = self
+            .attention_ordinal
+            .checked_add(1)
+            .context("Ergo exchange ordinal overflow")?;
+        let nbytes = rows * self.cfg.hidden * 4;
+        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
         for (i, r) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::Residual, || {
+            peer.push(i, slot, r.p("o_core", wave)?.ptr, nbytes)?;
+        }
+        for (i, r) in self.ranks.iter().enumerate() {
+            peer.wait(i, slot)?;
+            self.segment(i, layer, wave, Section::AttentionFinish(parity == 1), || {
+                let own = r.p("o_core", wave)?;
+                let remote = peer.recv_buffer(i, slot)?;
+                let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+                let attended = r.p("attended", wave)?;
+                r.core.reduce(
+                    &r.weights,
+                    layer,
+                    ProjectionId::AttentionOut,
+                    rows,
+                    a,
+                    b,
+                    r.p("o_reduced", wave)?,
+                    r.p("hidden", wave)?,
+                    attended,
+                    r.raw(),
+                )?;
                 r.core.finish_branch(
                     &r.weights,
                     layer,
-                    Branch::Ffn,
+                    Branch::Attention,
                     rows,
-                    r.p("shared_out", wave)?,
+                    attended,
                     r.p("residual", wave)?,
                     r.p("hidden", wave)?,
                     r.raw(),
@@ -657,6 +685,116 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         Ok(())
     }
+
+    fn next_ffn_slot(&mut self) -> Result<(usize, usize)> {
+        let base = channel_slot_base(Channel::Moe);
+        let parity = (self.ffn_ordinal % 2) as usize;
+        self.ffn_ordinal = self
+            .ffn_ordinal
+            .checked_add(1)
+            .context("Ergo FFN exchange ordinal overflow")?;
+        Ok((base + parity, parity))
+    }
+
+    fn enqueue_ffn_frontend(r: &Rank<'a>, layer: usize, wave: usize, rows: usize, up: ProjectionId) -> Result<()> {
+        let normed = r.p("normed", wave)?;
+        let act = r.p("shared_up", wave)?;
+        r.core.pre_norm(
+            &r.weights,
+            layer,
+            Branch::Ffn,
+            rows,
+            r.p("residual", wave)?,
+            normed,
+            r.raw(),
+        )?;
+        r.core
+            .project(&r.weights, layer, up, rows, normed, act, r.raw())?;
+        r.core.relu_squared(rows, up, act, r.raw())
+    }
+
+    fn dense(&mut self, layer: usize, wave: usize) -> Result<()> {
+        let rows = self.work(wave)?.rows;
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            return self.segment(0, layer, wave, Section::DenseFfn, || {
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp)?;
+                let out = r.p("shared_out", wave)?;
+                r.core.project(
+                    &r.weights,
+                    layer,
+                    ProjectionId::DenseDown,
+                    rows,
+                    r.p("shared_up", wave)?,
+                    out,
+                    r.raw(),
+                )?;
+                r.core.finish_branch(
+                    &r.weights,
+                    layer,
+                    Branch::Ffn,
+                    rows,
+                    out,
+                    r.p("residual", wave)?,
+                    r.p("hidden", wave)?,
+                    r.raw(),
+                )
+            });
+        }
+        for (i, r) in self.ranks.iter().enumerate() {
+            self.segment(i, layer, wave, Section::DenseProduce, || {
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::DenseUp)?;
+                r.core.project(
+                    &r.weights,
+                    layer,
+                    ProjectionId::DenseDown,
+                    rows,
+                    r.p("shared_up", wave)?,
+                    r.p("down_core", wave)?,
+                    r.raw(),
+                )
+            })?;
+        }
+        let (slot, parity) = self.next_ffn_slot()?;
+        let nbytes = rows * self.cfg.hidden * 4;
+        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
+        for (i, r) in self.ranks.iter().enumerate() {
+            peer.push(i, slot, r.p("down_core", wave)?.ptr, nbytes)?;
+        }
+        for (i, r) in self.ranks.iter().enumerate() {
+            peer.wait(i, slot)?;
+            self.segment(i, layer, wave, Section::DenseResidual(parity == 1), || {
+                let own = r.p("down_core", wave)?;
+                let remote = peer.recv_buffer(i, slot)?;
+                let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+                let out = r.p("shared_out", wave)?;
+                r.core.reduce(
+                    &r.weights,
+                    layer,
+                    ProjectionId::DenseDown,
+                    rows,
+                    a,
+                    b,
+                    r.p("down_reduced", wave)?,
+                    r.p("hidden", wave)?,
+                    out,
+                    r.raw(),
+                )?;
+                r.core.finish_branch(
+                    &r.weights,
+                    layer,
+                    Branch::Ffn,
+                    rows,
+                    out,
+                    r.p("residual", wave)?,
+                    r.p("hidden", wave)?,
+                    r.raw(),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     fn send(&mut self, layer: usize, wave: usize) -> Result<Sent> {
         let work = self.work(wave)?;
         let (rows, kind, origins) = (work.rows, work.kind, work.origins.clone());
@@ -664,7 +802,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let normed = r.p("normed", wave)?;
         let ids = r.p("route_ids", wave)?;
         let weights = r.p("route_weights", wave)?;
-        self.segment(0, layer, wave, Section::Route, || {
+        self.segment(0, layer, wave, Section::RouteQuant, || {
             r.core.pre_norm(
                 &r.weights,
                 layer,
@@ -706,13 +844,102 @@ impl<'r, 'a> Mounted<'r, 'a> {
             )
         }
     }
+
+    fn enqueue_shared_and_combine_finish(
+        &self,
+        r: &Rank<'a>,
+        layer: usize,
+        wave: usize,
+        rows: usize,
+        routed_buf: Buffer,
+    ) -> Result<()> {
+        let hidden = r.p("hidden", wave)?;
+        let residual = r.p("residual", wave)?;
+        let moe = r.p("moe", wave)?;
+        r.core.add_shared(
+            &r.weights,
+            layer,
+            rows,
+            r.p("shared_out", wave)?,
+            routed_buf,
+            hidden,
+            r.p("normed", wave)?,
+            moe,
+            r.raw(),
+        )?;
+        r.core.finish_branch(
+            &r.weights,
+            layer,
+            Branch::Ffn,
+            rows,
+            moe,
+            residual,
+            hidden,
+            r.raw(),
+        )
+    }
+
     fn land(&mut self, layer: usize, wave: usize, sent: Sent) -> Result<()> {
         let (rows, kind) = {
             let w = self.work(wave)?;
             (w.rows, w.kind)
         };
-        // Queue independent shared expert before the device-side arrival wait.
-        self.up_down(layer, wave, false)?;
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            self.segment(0, layer, wave, Section::SharedFfn, || {
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                r.core.project(
+                    &r.weights,
+                    layer,
+                    ProjectionId::SharedDown,
+                    rows,
+                    r.p("shared_up", wave)?,
+                    r.p("shared_out", wave)?,
+                    r.raw(),
+                )
+            })?;
+        } else {
+            for (i, r) in self.ranks.iter().enumerate() {
+                self.segment(i, layer, wave, Section::SharedProduce, || {
+                    Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                    r.core.project(
+                        &r.weights,
+                        layer,
+                        ProjectionId::SharedDown,
+                        rows,
+                        r.p("shared_up", wave)?,
+                        r.p("down_core", wave)?,
+                        r.raw(),
+                    )
+                })?;
+            }
+            let (slot, parity) = self.next_ffn_slot()?;
+            let nbytes = rows * self.cfg.hidden * 4;
+            let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
+            for (i, r) in self.ranks.iter().enumerate() {
+                peer.push(i, slot, r.p("down_core", wave)?.ptr, nbytes)?;
+            }
+            for (i, r) in self.ranks.iter().enumerate() {
+                peer.wait(i, slot)?;
+                self.segment(i, layer, wave, Section::SharedFinish(parity == 1), || {
+                    let own = r.p("down_core", wave)?;
+                    let remote = peer.recv_buffer(i, slot)?;
+                    let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+                    r.core.reduce(
+                        &r.weights,
+                        layer,
+                        ProjectionId::SharedDown,
+                        rows,
+                        a,
+                        b,
+                        r.p("down_reduced", wave)?,
+                        r.p("hidden", wave)?,
+                        r.p("shared_out", wave)?,
+                        r.raw(),
+                    )
+                })?;
+            }
+        }
         let r = &self.ranks[0];
         let landed = self.exchange.land(
             self.link
@@ -730,9 +957,15 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         .as_ref()
         .context("Ergo remote combine absent")?;
-        let scale = r.weights.layers.get(layer).context("Ergo routed layer outside mounted weights")?
-            .operands.get("moe.expert_output_norm")
-            .context("Ergo mounted routed layer missing expert output norm")?.buffer;
+        let scale = r
+            .weights
+            .layers
+            .get(layer)
+            .context("Ergo routed layer outside mounted weights")?
+            .operands
+            .get("moe.expert_output_norm")
+            .context("Ergo mounted routed layer missing expert output norm")?
+            .buffer;
         let routed = r.p("routed_out", wave)?;
         r.device().run(|| unsafe {
             combine.launch(
@@ -766,127 +999,287 @@ impl<'r, 'a> Mounted<'r, 'a> {
             (1..=self.onboarded).contains(&layer),
             "Ergo local routed layer outside mounted arena"
         );
-        self.up_down(layer, wave, false)?;
         let rows = self.work(wave)?.rows;
-        let r = &self.ranks[0];
-        self.segment(0, layer, wave, Section::Route, || {
-            r.core.route(
-                &r.weights,
-                layer,
-                rows,
-                r.p("normed", wave)?,
-                r.p("router_logits", wave)?,
-                r.p("route_ids", wave)?,
-                r.p("route_weights", wave)?,
-                r.raw(),
-            )
-        })?;
-        if let Some(peer) = &self.peer {
-            // Only rank zero decides routes, both shards consume the same IDs.
-            self.direct(peer, wave, "route_ids", rows * self.cfg.topk * 4)?;
-        }
-        for (i, rank) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::LocalExperts, || {
-                self.local[i].enqueue(
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            let (rank_regions, row_map) = self.exchange.local_tables(rows, 1, 0)?;
+            let scale = r
+                .weights
+                .layers
+                .get(layer)
+                .context("Ergo routed layer outside mounted weights")?
+                .operands
+                .get("moe.expert_output_norm")
+                .context("Ergo mounted routed layer missing expert output norm")?
+                .buffer;
+            let combine = self
+                .local_combine
+                .as_ref()
+                .context("Ergo local combine absent")?;
+            return self.segment(0, layer, wave, Section::LocalMoe, || {
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                r.core.project(
+                    &r.weights,
+                    layer,
+                    ProjectionId::SharedDown,
+                    rows,
+                    r.p("shared_up", wave)?,
+                    r.p("shared_out", wave)?,
+                    r.raw(),
+                )?;
+                let normed = r.p("normed", wave)?;
+                let ids = r.p("route_ids", wave)?;
+                let weights = r.p("route_weights", wave)?;
+                r.core.route(
+                    &r.weights,
                     layer,
                     rows,
-                    rank.p("normed", wave)?,
-                    rank.p("route_ids", wave)?,
-                    rank.raw(),
+                    normed,
+                    r.p("router_logits", wave)?,
+                    ids,
+                    weights,
+                    r.raw(),
+                )?;
+                self.local[0].enqueue(layer, rows, normed, ids, r.raw())?;
+                let routed = r.p("routed_out", wave)?;
+                unsafe {
+                    combine.launch(
+                        &TpCombineBatch {
+                            ranks: 1,
+                            rows,
+                            region_rows: rows,
+                            rank_regions,
+                            row_map,
+                            ids,
+                            weights,
+                            scale,
+                            out: routed,
+                        },
+                        r.raw(),
+                    )?;
+                }
+                self.enqueue_shared_and_combine_finish(r, layer, wave, rows, routed)
+            });
+        }
+
+        for (i, r) in self.ranks.iter().enumerate() {
+            self.segment(i, layer, wave, Section::SharedProduce, || {
+                Self::enqueue_ffn_frontend(r, layer, wave, rows, ProjectionId::SharedUp)?;
+                r.core.project(
+                    &r.weights,
+                    layer,
+                    ProjectionId::SharedDown,
+                    rows,
+                    r.p("shared_up", wave)?,
+                    r.p("down_core", wave)?,
+                    r.raw(),
                 )
             })?;
         }
-        if let Some(peer) = &self.peer {
-            const PARTIAL: usize = 4;
-            // Rank zero's previous consumer is complete before rank one's
-            // single receive slot is written again. Both rank streams retain
-            // the immutable weights and partial buffers through this meet.
-            peer.signal(0, PARTIAL)?;
-            peer.wait(1, PARTIAL)?;
-            peer.push(
-                1,
-                PARTIAL,
-                self.local[1].output().ptr,
-                rows * self.cfg.topk * self.cfg.hidden * 2,
-            )?;
-            peer.wait(0, PARTIAL)?;
+        let (ffn_slot, ffn_parity) = self.next_ffn_slot()?;
+        let nbytes = rows * self.cfg.hidden * 4;
+        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
+        for (i, r) in self.ranks.iter().enumerate() {
+            peer.push(i, ffn_slot, r.p("down_core", wave)?.ptr, nbytes)?;
         }
-        let (rank_regions, row_map) = self.exchange.local_tables(rows, self.local.len())?;
-        let scale = r.weights.layers.get(layer).context("Ergo routed layer outside mounted weights")?
-            .operands.get("moe.expert_output_norm")
-            .context("Ergo mounted routed layer missing expert output norm")?.buffer;
+        for (i, r) in self.ranks.iter().enumerate() {
+            peer.wait(i, ffn_slot)?;
+            let own = r.p("down_core", wave)?;
+            let remote = peer.recv_buffer(i, ffn_slot)?;
+            let (a, b) = if i == 0 { (own, remote) } else { (remote, own) };
+            let reduce_ffn = || {
+                r.core.reduce(
+                    &r.weights,
+                    layer,
+                    ProjectionId::SharedDown,
+                    rows,
+                    a,
+                    b,
+                    r.p("down_reduced", wave)?,
+                    r.p("hidden", wave)?,
+                    r.p("shared_out", wave)?,
+                    r.raw(),
+                )
+            };
+            if i == 0 {
+                self.segment(0, layer, wave, Section::SharedFinishAndRoute(ffn_parity == 1), || {
+                    reduce_ffn()?;
+                    r.core.route(
+                        &r.weights,
+                        layer,
+                        rows,
+                        r.p("normed", wave)?,
+                        r.p("router_logits", wave)?,
+                        r.p("route_ids", wave)?,
+                        r.p("route_weights", wave)?,
+                        r.raw(),
+                    )
+                })?;
+            } else {
+                self.segment(1, layer, wave, Section::SharedFinish(ffn_parity == 1), reduce_ffn)?;
+            }
+        }
+        let r_parity = (self.route_ordinal % 2) as usize;
+        let r_slot = channel_slot_base(Channel::RouteIds) + r_parity;
+        self.route_ordinal = self
+            .route_ordinal
+            .checked_add(1)
+            .context("Ergo route ordinal overflow")?;
+        peer.push(
+            0,
+            r_slot,
+            self.ranks[0].p("route_ids", wave)?.ptr,
+            rows * self.cfg.topk * 4,
+        )?;
+        peer.wait(1, r_slot)?;
+
+        for (i, rank) in self.ranks.iter().enumerate() {
+            let (ids, slot_parity) = if i == 0 {
+                (rank.p("route_ids", wave)?, false)
+            } else {
+                (peer.recv_buffer(1, r_slot)?, r_parity == 1)
+            };
+            self.segment(i, layer, wave, Section::LocalExperts(slot_parity), || {
+                self.local[i].enqueue(layer, rows, rank.p("normed", wave)?, ids, rank.raw())
+            })?;
+        }
+        let p_parity = (self.partial_ordinal % 2) as usize;
+        let p_slot = channel_slot_base(Channel::Partials) + p_parity;
+        self.partial_ordinal = self
+            .partial_ordinal
+            .checked_add(1)
+            .context("Ergo partial ordinal overflow")?;
+        peer.push(
+            1,
+            p_slot,
+            self.local[1].output().ptr,
+            rows * self.cfg.topk * self.cfg.hidden * 2,
+        )?;
+        peer.wait(0, p_slot)?;
+
+        let r0 = &self.ranks[0];
+        let (rank_regions, row_map) = self.exchange.local_tables(rows, 2, p_parity)?;
+        let scale = r0
+            .weights
+            .layers
+            .get(layer)
+            .context("Ergo routed layer outside mounted weights")?
+            .operands
+            .get("moe.expert_output_norm")
+            .context("Ergo mounted routed layer missing expert output norm")?
+            .buffer;
         let combine = self
             .local_combine
             .as_ref()
             .context("Ergo local combine absent")?;
-        r.device().run(|| unsafe {
-            combine.launch(
-                &TpCombineBatch {
-                    ranks: self.local.len(),
-                    rows,
-                    region_rows: rows,
-                    rank_regions,
-                    row_map,
-                    ids: r.p("route_ids", wave)?,
-                    weights: r.p("route_weights", wave)?,
-                    scale,
-                    out: r.p("routed_out", wave)?,
-                },
-                r.raw(),
-            )
+        let routed = r0.p("routed_out", wave)?;
+        self.segment(0, layer, wave, Section::LocalCombineFinish(p_parity == 1), || {
+            unsafe {
+                combine.launch(
+                    &TpCombineBatch {
+                        ranks: 2,
+                        rows,
+                        region_rows: rows,
+                        rank_regions,
+                        row_map,
+                        ids: r0.p("route_ids", wave)?,
+                        weights: r0.p("route_weights", wave)?,
+                        scale,
+                        out: routed,
+                    },
+                    r0.raw(),
+                )?;
+            }
+            self.enqueue_shared_and_combine_finish(r0, layer, wave, rows, routed)
         })?;
-        self.finish_moe(layer, wave, rows)
+
+        let ro_parity = (self.routed_ordinal % 2) as usize;
+        let ro_slot = channel_slot_base(Channel::RoutedOut) + ro_parity;
+        self.routed_ordinal = self
+            .routed_ordinal
+            .checked_add(1)
+            .context("Ergo routed output ordinal overflow")?;
+        peer.push(0, ro_slot, routed.ptr, rows * self.cfg.hidden * 2)?;
+        peer.wait(1, ro_slot)?;
+        let r1 = &self.ranks[1];
+        let remote_routed = peer.recv_buffer(1, ro_slot)?;
+        self.segment(1, layer, wave, Section::Residual(ro_parity == 1), || {
+            self.enqueue_shared_and_combine_finish(r1, layer, wave, rows, remote_routed)
+        })
     }
 
-    fn finish_moe(&self, layer: usize, wave: usize, rows: usize) -> Result<()> {
-        if let Some(peer) = &self.peer {
-            self.direct(peer, wave, "routed_out", rows * self.cfg.hidden * 2)?;
-        }
-        for (i, r) in self.ranks.iter().enumerate() {
-            self.segment(i, layer, wave, Section::Residual, || {
-                let hidden = r.p("hidden", wave)?;
-                let residual = r.p("residual", wave)?;
-                let moe = r.p("moe", wave)?;
-                r.core.add_shared(
-                    &r.weights,
+    fn finish_moe(&mut self, layer: usize, wave: usize, rows: usize) -> Result<()> {
+        if self.ranks.len() == 1 {
+            let r = &self.ranks[0];
+            return self.segment(0, layer, wave, Section::Residual(false), || {
+                self.enqueue_shared_and_combine_finish(
+                    r,
                     layer,
+                    wave,
                     rows,
-                    r.p("shared_out", wave)?,
                     r.p("routed_out", wave)?,
-                    hidden,
-                    r.p("normed", wave)?,
-                    moe,
-                    r.raw(),
-                )?;
-                r.core.finish_branch(
-                    &r.weights,
-                    layer,
-                    Branch::Ffn,
-                    rows,
-                    moe,
-                    residual,
-                    hidden,
-                    r.raw(),
                 )
-            })?;
+            });
+        }
+        let ro_parity = (self.routed_ordinal % 2) as usize;
+        let ro_slot = channel_slot_base(Channel::RoutedOut) + ro_parity;
+        self.routed_ordinal = self
+            .routed_ordinal
+            .checked_add(1)
+            .context("Ergo routed output ordinal overflow")?;
+        let peer = self.peer.as_ref().context("Ergo pair owner missing")?;
+        peer.push(
+            0,
+            ro_slot,
+            self.ranks[0].p("routed_out", wave)?.ptr,
+            rows * self.cfg.hidden * 2,
+        )?;
+        peer.wait(1, ro_slot)?;
+        for (i, r) in self.ranks.iter().enumerate() {
+            let routed = if i == 0 {
+                r.p("routed_out", wave)?
+            } else {
+                peer.recv_buffer(1, ro_slot)?
+            };
+            self.segment(
+                i,
+                layer,
+                wave,
+                Section::Residual(i == 1 && ro_parity == 1),
+                || self.enqueue_shared_and_combine_finish(r, layer, wave, rows, routed),
+            )?;
         }
         Ok(())
     }
-    fn logits(&self, wave: usize, range: Range<usize>) -> Result<DeviceLogits> {
+
+    fn logits(&self, wave: usize, range: Range<usize>, exec_rows: Option<usize>) -> Result<DeviceLogits> {
+        let work = self.work(wave)?;
         ensure!(
             !range.is_empty()
-                && range.end <= self.work(wave)?.rows
+                && range.end <= work.live_rows
                 && range.len() <= self.shape.decode_rows,
             "Ergo head batch extent"
         );
+        let compute_rows = exec_rows.unwrap_or(range.len());
+        ensure!(
+            compute_rows >= range.len() && compute_rows <= self.shape.decode_rows,
+            "Ergo head bucket extent"
+        );
+        if exec_rows.is_some() {
+            ensure!(range.start == 0, "Ergo bucketed head requires origin slice");
+        }
         let r = self.ranks.last().context("Ergo head rank")?;
         let residual = view(
             r.p("residual", wave)?,
             range.start * self.cfg.hidden * 4,
-            range.len() * self.cfg.hidden * 4,
+            compute_rows * self.cfg.hidden * 4,
         )?;
         let norm = r.p("normed", wave)?;
-        let out = view(self.head.buffer, 0, range.len() * self.cfg.vocab_size * 4)?;
+        let out = view(
+            self.head.buffer,
+            0,
+            compute_rows * self.cfg.vocab_size * 4,
+        )?;
         self.segment(
             self.ranks.len() - 1,
             self.cfg.layers,
@@ -894,12 +1287,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
             Section::Head,
             || {
                 r.core
-                    .final_norm(&r.weights, range.len(), residual, norm, r.raw())?;
+                    .final_norm(&r.weights, compute_rows, residual, norm, r.raw())?;
                 r.core.project(
                     &r.weights,
                     0,
                     ProjectionId::Head,
-                    range.len(),
+                    compute_rows,
                     norm,
                     out,
                     r.raw(),
@@ -948,9 +1341,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         if let Some(link) = &mut self.link {
             link.terminal_quiesce()?;
         }
-        for rank in &self.ranks {
-            rank.stream.drain()?;
-        }
+        self.drain_ranks()?;
         if let Some(link) = &mut self.link {
             link.terminal_drain_copies()?;
             link.terminal_release()?;
@@ -967,7 +1358,30 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         Ok(())
     }
     fn cancel(&mut self, _: &Placement) -> Result<()> {
-        self.complete()
+        if self.graph_active {
+            if let Some(graphs) = &mut self.graphs {
+                graphs.abandon();
+            }
+            self.graph_active = false;
+        }
+        for work in &mut self.works {
+            work.take();
+        }
+        self.drain_ranks()
+    }
+    fn verify_bucket_rows(&self, rows: usize) -> usize {
+        self.graphs
+            .as_ref()
+            .map_or(rows, |graphs| graphs.bucket_rows(rows))
+    }
+    fn verify_explore_bucket(&self, rows: usize) -> Option<usize> {
+        self.graphs
+            .as_ref()
+            .filter(|graphs| graphs.attached())
+            .map(|graphs| graphs.bucket_rows(rows))
+    }
+    fn coverage(&self) -> Option<Rc<crate::shared::decode_graph::census::LaunchCoverage>> {
+        self.graphs.as_ref().map(JoinedGraphs::coverage)
     }
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()> {
         super::ready::selector_ready(
@@ -999,6 +1413,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             unit.slot,
             &[s],
             tokens,
+            None,
             ExpertV2SourceKind::Prefill,
             true,
         )
@@ -1023,7 +1438,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         Ok(())
     }
     fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
-        self.logits(unit.slot, rows)
+        self.logits(unit.slot, rows, None)
     }
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
         ensure!(
@@ -1050,42 +1465,74 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             .iter()
             .flat_map(|(_, t)| t.iter().copied())
             .collect();
+        let actual_rows = tokens.len();
         ensure!(
             !self.graph_active,
             "Ergo previous graph cycle not completed"
         );
         self.graph_active = self.graphs.is_some() && !mode.eager();
-        if self.graph_active {
+        let phase = match mode {
+            VerifyMode::Decode => "decode",
+            VerifyMode::Verify => "verify",
+            VerifyMode::Score => "score",
+        };
+        let coverage = self.graphs.as_ref().map(JoinedGraphs::coverage);
+        let _coverage_step = coverage
+            .as_deref()
+            .map(|g| g.step(phase, sequences.len(), actual_rows));
+        let bucket = if self.graph_active {
+            let graphs = self.graphs.as_mut().context("Ergo graph owner absent")?;
+            let cycle = match mode {
+                VerifyMode::Verify => crate::shared::decode_graph::device::Cycle::Verify,
+                VerifyMode::Decode | VerifyMode::Score => {
+                    crate::shared::decode_graph::device::Cycle::Decode
+                }
+            };
+            let bucket = graphs.bucket_rows(actual_rows);
             // SAFETY: the joined rank streams and banks are live and exclusive.
             unsafe {
-                self.graphs
-                    .as_mut()
-                    .context("Ergo graph owner absent")?
-                    .begin(crate::shared::decode_graph::device::Cycle::Decode)?;
+                graphs.begin(cycle)?;
             }
-        }
-        self.begin(
-            0,
-            self.step.decode_bank(),
-            &metadata,
-            &tokens,
-            mode.source_kind(),
-            false,
-        )?;
-        for layer in 0..self.cfg.layers {
-            self.attn(layer, 0)?;
-            if layer == 0 {
-                self.dense(layer, 0)?;
-            } else if layer <= self.onboarded {
-                self.local_moe(layer, 0)?;
-            } else {
-                let t = self.send(layer, 0)?;
-                self.land(layer, 0, t)?;
+            Some(bucket)
+        } else {
+            None
+        };
+        let result = (|| -> Result<DeviceLogits> {
+            self.begin(
+                0,
+                self.step.decode_bank(),
+                &metadata,
+                &tokens,
+                bucket,
+                mode.source_kind(),
+                false,
+            )?;
+            for layer in 0..self.cfg.layers {
+                self.attn(layer, 0)?;
+                if layer == 0 {
+                    self.dense(layer, 0)?;
+                } else if layer <= self.onboarded {
+                    self.local_moe(layer, 0)?;
+                } else {
+                    let t = self.send(layer, 0)?;
+                    self.land(layer, 0, t)?;
+                }
             }
+            let head = self.logits(0, 0..actual_rows, bucket)?;
+            self.works[0].take();
+            Ok(head)
+        })();
+        if result.is_err() {
+            if self.graph_active {
+                if let Some(graphs) = &mut self.graphs {
+                    graphs.abandon();
+                }
+                self.graph_active = false;
+            }
+            self.works[0].take();
+            let _ = self.drain_ranks();
         }
-        let head = self.logits(0, 0..tokens.len())?;
-        self.works[0].take();
-        Ok(head)
+        result
     }
     fn accept(&mut self, verified: &[Verified<'_, Placement, NoDraft, ()>]) -> Result<()> {
         // No data copy at acceptance: appended speculative rows occupy the
@@ -1102,18 +1549,28 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             "Ergo completion with live units"
         );
         if self.graph_active {
-            // SAFETY: all accepted rank operations have been submitted;
-            // the final graph event reports one joined outer cycle.
-            unsafe {
-                self.graphs
-                    .as_mut()
-                    .context("Ergo graph owner absent")?
-                    .complete()?;
+            let (first_touch, census) = {
+                let graphs = self.graphs.as_mut().context("Ergo graph owner absent")?;
+                let first_touch = graphs.first_touch_pending();
+                // SAFETY: all accepted rank operations have been submitted;
+                // the final graph event reports one joined outer cycle.
+                unsafe {
+                    graphs.complete()?;
+                }
+                self.graph_active = false;
+                let census =
+                    crate::shared::decode_graph::census::enabled() && graphs.needs_boundary();
+                (first_touch, census)
+            };
+            if first_touch || census {
+                let started = std::time::Instant::now();
+                self.drain_ranks()?;
+                let waited = started.elapsed();
+                let graphs = self.graphs.as_mut().context("Ergo graph owner absent")?;
+                graphs.record_drain(waited);
+                graphs.poll()?;
+                graphs.observed();
             }
-            self.graph_active = false;
-        }
-        for r in &self.ranks {
-            r.stream.drain()?
         }
         Ok(())
     }
@@ -1121,5 +1578,28 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
 impl Drop for Mounted<'_, '_> {
     fn drop(&mut self) {
         crate::shared::decode_graph::fatal_drain(self.shutdown(), "Ergo mounted owner drop");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn complete_has_no_unconditional_drain_and_no_single_partial_barrier() {
+        let source = include_str!("execution.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let complete = source
+            .split("    fn complete(&mut self)")
+            .nth(1)
+            .unwrap()
+            .split("impl Drop for Mounted")
+            .next()
+            .unwrap();
+        assert!(complete.contains("first_touch_pending()"));
+        assert!(complete.contains("if first_touch || census"));
+        assert_eq!(complete.matches("self.drain_ranks()").count(), 1);
+        assert!(!complete.contains("r.stream.drain()"));
+        assert!(!source.contains("const PARTIAL: usize = 4"));
     }
 }

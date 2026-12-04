@@ -181,6 +181,30 @@ impl Metadata {
     pub(crate) fn rows(&self) -> usize {
         self.positions.len()
     }
+    /// Pad a decode/verify batch up to its bucket row count with inactive sentinels.
+    /// Live prefix state (`positions < 0`, `ring_slots = -1`, `page_slots = -1`,
+    /// `step_slots = -1`, `page_table = -1`) is untouched while `seq_first[r] = r`
+    /// keeps the SWA ring offset index strictly within `0..target_rows`.
+    pub(crate) fn pad_to(&mut self, target_rows: usize) -> Result<()> {
+        let live = self.positions.len();
+        ensure!(
+            !self.shared && target_rows >= live && live > 0,
+            "Ergo decode metadata pad extent invalid"
+        );
+        if target_rows == live {
+            return Ok(());
+        }
+        self.positions.resize(target_rows, -1);
+        self.ring_slots.resize(target_rows, -1);
+        self.page_slots.resize(target_rows, -1);
+        self.step_slots.resize(target_rows, -1);
+        for row in live..target_rows {
+            self.seq_first.push(i32::try_from(row)?);
+        }
+        self.page_table
+            .resize(target_rows * self.table_stride, -1);
+        Ok(())
+    }
 }
 
 pub(crate) struct StepStorage<'a> {
@@ -393,6 +417,17 @@ mod tests {
             &meta.page_table[4 * 64..4 * 64 + b.len()],
             &b.iter().map(|&p| p as i32).collect::<Vec<_>>()
         );
+        let mut padded = meta.clone();
+        padded.pad_to(8)?;
+        assert_eq!(padded.rows(), 8);
+        assert_eq!(&padded.positions[..6], &meta.positions[..]);
+        assert_eq!(&padded.positions[6..], &[-1, -1]);
+        assert_eq!(&padded.ring_slots[6..], &[-1, -1]);
+        assert_eq!(&padded.page_slots[6..], &[-1, -1]);
+        assert_eq!(&padded.step_slots[6..], &[-1, -1]);
+        assert_eq!(&padded.seq_first[6..], &[6, 7]);
+        assert!(padded.page_table[6 * 64..].iter().all(|&p| p == -1));
+        assert!(padded.pad_to(7).is_err());
         let single = Metadata::build(
             &layout,
             &[Sequence {

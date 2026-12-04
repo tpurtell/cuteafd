@@ -100,6 +100,7 @@ pub(crate) struct Exchange<'a> {
     placement_version: u64,
     stream: *mut c_void,
     local_ranks: Option<usize>,
+    local_slots: usize,
 }
 pub(crate) struct Sent {
     ticket: WaveTicket,
@@ -152,6 +153,7 @@ impl<'a> Exchange<'a> {
             placement_version,
             stream,
             local_ranks: None,
+            local_slots: 0,
         };
         device.run(|| {
             let mut bytes = 0;
@@ -184,18 +186,19 @@ impl<'a> Exchange<'a> {
             )?,
         ))
     }
-    fn local_views(&self) -> Result<(Buffer, Buffer)> {
-        // Region 0 of wave slots is remote. Reserve one of E1's two other
-        // regions as the immutable local rank table; never reused by a wave.
+    fn local_views(&self, slot: usize) -> Result<(Buffer, Buffer)> {
+        ensure!(slot < 2, "Ergo local combine slot outside 0..2");
+        // Region 0 of wave slot 0 is remote. Reserve E1's remaining two
+        // regions (`1 + slot`) as immutable local rank tables and row maps.
         Ok((
             view(
                 self.tables.buffer,
-                MAX_COMBINE_RANKS * 8,
+                (1 + slot) * MAX_COMBINE_RANKS * 8,
                 MAX_COMBINE_RANKS * 8,
             )?,
             view(
                 self.tables.buffer,
-                3 * MAX_COMBINE_RANKS * 8 + self.unit * 4,
+                3 * MAX_COMBINE_RANKS * 8 + (1 + slot) * self.unit * 4,
                 self.unit * 4,
             )?,
         ))
@@ -204,35 +207,51 @@ impl<'a> Exchange<'a> {
     /// Bind exact physical rank addresses and identity map once at startup,
     /// before the shared synchronous upload owner is sealed. Local replies
     /// never upload pointer tables or read route metadata back to the CPU.
-    pub(crate) fn bind_local(&mut self, addresses: &[u64]) -> Result<()> {
+    pub(crate) fn bind_local(&mut self, slot_addresses: &[Vec<u64>]) -> Result<()> {
         ensure!(
-            self.local_ranks.is_none()
-                && (1..=MAX_COMBINE_RANKS).contains(&addresses.len())
-                && addresses.iter().all(|&a| a != 0),
+            self.local_ranks.is_none() && (1..=2).contains(&slot_addresses.len()),
+            "Ergo local combine slot count invalid"
+        );
+        let ranks = slot_addresses[0].len();
+        ensure!(
+            (1..=MAX_COMBINE_RANKS).contains(&ranks)
+                && slot_addresses
+                    .iter()
+                    .all(|a| a.len() == ranks && a.iter().all(|&p| p != 0)),
             "Ergo local combine addresses"
         );
-        let (rank, map) = self.local_views()?;
         let device = self.tables.device;
-        let rank_bytes = addresses
-            .iter()
-            .flat_map(|a| a.to_ne_bytes())
-            .collect::<Vec<_>>();
         let map_bytes = (0..self.unit as u32)
             .flat_map(u32::to_ne_bytes)
             .collect::<Vec<_>>();
-        device.run(|| {
-            device.library.copy_h2d(rank, &rank_bytes)?;
-            device.library.copy_h2d(map, &map_bytes)
-        })?;
-        self.local_ranks = Some(addresses.len());
+        for (slot, addresses) in slot_addresses.iter().enumerate() {
+            let (rank, map) = self.local_views(slot)?;
+            let rank_bytes = addresses
+                .iter()
+                .flat_map(|a| a.to_ne_bytes())
+                .collect::<Vec<_>>();
+            device.run(|| {
+                device.library.copy_h2d(rank, &rank_bytes)?;
+                device.library.copy_h2d(map, &map_bytes)
+            })?;
+        }
+        self.local_ranks = Some(ranks);
+        self.local_slots = slot_addresses.len();
         Ok(())
     }
-    pub(crate) fn local_tables(&self, rows: usize, ranks: usize) -> Result<(Buffer, Buffer)> {
+    pub(crate) fn local_tables(
+        &self,
+        rows: usize,
+        ranks: usize,
+        slot: usize,
+    ) -> Result<(Buffer, Buffer)> {
         ensure!(
-            (1..=self.unit).contains(&rows) && self.local_ranks == Some(ranks),
+            (1..=self.unit).contains(&rows)
+                && self.local_ranks == Some(ranks)
+                && slot < self.local_slots,
             "Ergo immutable local combine table geometry"
         );
-        self.local_views()
+        self.local_views(slot)
     }
 
     /// # Safety
@@ -437,5 +456,40 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn wave_slot_and_two_local_combine_slots_remain_disjoint_inside_admitted_tables() {
+        let unit = 2752usize;
+        let total = combine_tables_bytes(unit);
+        let span = |(off, len): (usize, usize)| off..(off + len);
+        let overlaps = |a: std::ops::Range<usize>, b: std::ops::Range<usize>| {
+            a.start < b.end && b.start < a.end
+        };
+        let remote = [
+            span((0, MAX_COMBINE_RANKS * 8)),
+            span((3 * MAX_COMBINE_RANKS * 8, unit * 4)),
+        ];
+        let local0 = [
+            span((MAX_COMBINE_RANKS * 8, MAX_COMBINE_RANKS * 8)),
+            span((3 * MAX_COMBINE_RANKS * 8 + unit * 4, unit * 4)),
+        ];
+        let local1 = [
+            span((2 * MAX_COMBINE_RANKS * 8, MAX_COMBINE_RANKS * 8)),
+            span((3 * MAX_COMBINE_RANKS * 8 + 2 * unit * 4, unit * 4)),
+        ];
+        for r in remote.iter().chain(&local0).chain(&local1) {
+            assert!(r.end <= total, "{r:?} > {total}");
+        }
+        for a in &remote {
+            for b in local0.iter().chain(&local1) {
+                assert!(!overlaps(a.clone(), b.clone()), "{a:?} vs {b:?}");
+            }
+        }
+        for a in &local0 {
+            for b in &local1 {
+                assert!(!overlaps(a.clone(), b.clone()), "{a:?} vs {b:?}");
+            }
+        }
     }
 }
