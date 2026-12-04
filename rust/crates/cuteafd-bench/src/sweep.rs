@@ -311,6 +311,33 @@ fn check_scope(pass: u32, levels: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// One sustained point at width `c`. Its throttle verdict covers the
+/// steady-state window its rate is computed over (first completion to last
+/// refill), mapped onto the thermal clock, not the fill and drain around it.
+fn sustained_point(client: &Client, c: usize, concurrency: &crate::sustained::Options, tokens: u64) -> Result<Point> {
+    let thermal_mark = client.thermal_mark();
+    let fabric_mark = client.fabric_mark();
+    let counters = phase_counters(client);
+    // The thermal clock at a local instant: the mark's `now_s` paired with the
+    // instant its reply arrived (off by at most that request's latency).
+    let clock = client.thermal_mark().map(|now| (now, std::time::Instant::now()));
+    let (window, origin) = crate::sustained::run_timed(client, c, concurrency, tokens)?;
+    let steady = clock.and_then(|(now, at)| {
+        let zero = now + origin.checked_duration_since(at)?.as_secs_f64();
+        client.thermal_between(zero + window.start_s, zero + window.end_s)
+    });
+    let after = phase_counters(client);
+    let thermal = client.thermal_since(thermal_mark);
+    Ok(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
+        per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
+        throttle: crate::throttle::of(steady.as_ref()), thermal,
+        fabric: client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p)),
+        mapped_tables: mapped_interval(&counters.mapped_tables, &after.mapped_tables),
+        expert_usage: expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref()),
+        graph: graph_interval(counters.graph.as_ref(), after.graph.as_ref()),
+        sustained: Some(window), ..Point::default() })
+}
+
 /// Measures concurrency `c` in pass `pass`; `repeat` re-sends those prompts instead of
 /// this phase's own fixed ones. Returns the point and the prompts used.
 #[allow(clippy::too_many_arguments)]
@@ -582,22 +609,7 @@ fn run_configured(url: &str, api_key: Option<&str>, pass: u32, levels: &[usize],
     if concurrency.sustained {
         for &c in levels.iter().filter(|_| c1.is_none()) {
             client.check()?;
-            let thermal_mark = client.thermal_mark();
-            let fabric_mark = client.fabric_mark();
-            let counters = phase_counters(&client);
-            let timed_mark = client.thermal_mark();
-            let window = crate::sustained::run(&client, c, concurrency, tokens)?;
-            let timed_thermal = client.thermal_since(timed_mark);
-            let after = phase_counters(&client);
-            let thermal = client.thermal_since(thermal_mark);
-            sweep.points.push(Point { c, phase: "sustained".into(), aggregate_tok_s: window.tok_s(),
-                per_request_tok_s: window.per_request_tok_s(), ttft_s: window.ttft_s(),
-                throttle: crate::throttle::of(timed_thermal.as_ref()), thermal,
-                fabric: client.fabric_since(fabric_mark, &format!("sustained/c{c}"), true).map(|p| serde_json::json!(p)),
-                mapped_tables: mapped_interval(&counters.mapped_tables, &after.mapped_tables),
-                expert_usage: expert_usage_interval(counters.expert_usage.as_ref(), after.expert_usage.as_ref()),
-                graph: graph_interval(counters.graph.as_ref(), after.graph.as_ref()),
-                sustained: Some(window), ..Point::default() });
+            sweep.points.push(sustained_point(&client, c, concurrency, tokens)?);
         }
     }
     // A configured sustained sweep that measured no sustained point must fail
@@ -826,12 +838,100 @@ mod tests {
     }
 
     #[test]
-    fn sustained_throttle_bounds_hug_the_sustained_run() {
-        let source = include_str!("sweep.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(source.contains("let timed_mark = client.thermal_mark();\n            \
-            let window = crate::sustained::run(&client, c, concurrency, tokens)?;\n            \
-            let timed_thermal = client.thermal_since(timed_mark);"));
-        assert!(!source.contains("crate::throttle::of(thermal.as_ref())"));
+    fn a_sustained_points_throttle_window_is_its_steady_state_window() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use serde_json::json;
+        // A fake server on its own thermal clock (seconds since it started): each
+        // chat takes 100 ms, and it notes when each chat arrived and was answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let chats = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+        let windows = Arc::new(Mutex::new(Vec::<(f64, Option<f64>)>::new()));
+        let (stop, seen_chats, seen_windows) = (done.clone(), chats.clone(), windows.clone());
+        let server = std::thread::spawn(move || {
+            let zero = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1)); continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                let mut length = 0;
+                loop {
+                    line.clear(); reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length]; reader.read_exact(&mut bytes).unwrap();
+                let now = || zero.elapsed().as_secs_f64();
+                let (status, kind, reply) = match path.as_str() {
+                    "/v1/chat/completions" => {
+                        let arrived = now();
+                        std::thread::sleep(Duration::from_millis(100));
+                        seen_chats.lock().unwrap().push((arrived, now()));
+                        let event = json!({"choices":[{"delta":{"content":"OK"}, "finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":20, "completion_tokens":4}});
+                        ("200 OK", "text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
+                    }
+                    "/v1/thermal" => ("200 OK", "application/json", json!({"available": true, "now_s": now()}).to_string()),
+                    p if p.starts_with("/v1/thermal?from=") => {
+                        let query = &p["/v1/thermal?from=".len()..];
+                        let (from, to) = match query.split_once("&to=") {
+                            Some((from, to)) => (from.parse::<f64>().unwrap(), Some(to.parse::<f64>().unwrap())),
+                            None => (query.parse::<f64>().unwrap(), None),
+                        };
+                        seen_windows.lock().unwrap().push((from, to));
+                        let seconds = to.unwrap_or_else(now) - from;
+                        let interval = json!({"covered_s": seconds, "reason_covered_s": seconds, "throttle_s": {"any": 0.0}});
+                        ("200 OK", "application/json",
+                         json!({"window": {"seconds": seconds, "gpus": [{"index": 0, "interval": interval}]}}).to_string())
+                    }
+                    "/v1/stats" => ("200 OK", "application/json", "{}".into()),
+                    _ => ("404 Not Found", "application/json", "{}".into()),
+                };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()).unwrap();
+            }
+        });
+        let client = Client::new(&format!("http://{address}"), None, Default::default());
+        // One worker over a pool of four: fill is request 0 until it completes,
+        // steady state runs to request 3's send, drain is request 3 itself.
+        let options = crate::sustained::Options { sustained: true, multiplier: 4 };
+        let point = sustained_point(&client, 1, &options, 8).unwrap();
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let chats = chats.lock().unwrap().clone();
+        let windows = windows.lock().unwrap().clone();
+        assert_eq!(chats.len(), 4);
+        let steady: Vec<_> = windows.iter().filter_map(|&(from, to)| Some((from, to?))).collect();
+        assert_eq!(steady.len(), 1, "{windows:?}");
+        let (from, to) = steady[0];
+        // The verdict's bounds are request 0's completion and request 3's send on
+        // the server's clock, 100 ms inside the run's fill and drain.
+        assert!((from - chats[0].1).abs() < 0.05, "from {from} vs first completion {}", chats[0].1);
+        assert!((to - chats[3].0).abs() < 0.05, "to {to} vs last send {}", chats[3].0);
+        let window = point.sustained.as_ref().unwrap();
+        assert!((to - from - window.elapsed_s).abs() < 1e-6);
+        let throttle = point.throttle.as_ref().unwrap();
+        assert_eq!(throttle.verdict, crate::throttle::Verdict::Clean);
+        assert!((throttle.covered_s - window.elapsed_s).abs() < 1e-6);
+        // The broad window still spans the whole point.
+        assert!(windows.iter().any(|&(from, to)| to.is_none() && from < chats[0].0));
     }
 
     #[test]

@@ -251,14 +251,22 @@ fn holds(times: &[f64]) -> Vec<f64> {
 /// `reason_covered_s` counts only seconds whose sample carried a reason mask: a
 /// reading without one is unknown, never unthrottled, so a reader compares
 /// throttle seconds with it and treats `reason_covered_s < covered_s` as incomplete.
+/// Seconds no sample holds (a sampler pause past [`MAX_HOLD_S`], or before the
+/// first sample) are not covered at all: a reader compares `covered_s` with the
+/// window's `seconds`.
 fn interval_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
     let samples = &gpu.samples;
     let start = samples.partition_point(|s| s.t < from).saturating_sub(1);
     let end = samples.partition_point(|s| s.t <= to);
     // Holds need the sample after the window too: the last one inside holds
-    // until it (up to MAX_HOLD_S), not one period, when it already exists.
+    // until it (up to MAX_HOLD_S) when it already exists. The newest sample is
+    // still the current reading (`to` is at most now) until the sampler's next
+    // one is due, so it too holds up to MAX_HOLD_S rather than one period.
     let times: Vec<f64> = samples.range(start..(end + 1).min(samples.len())).map(|s| s.t).collect();
-    let hold = holds(&times);
+    let mut hold = holds(&times);
+    if end == samples.len() {
+        if let Some(newest) = hold.last_mut() { *newest = MAX_HOLD_S; }
+    }
     let window: Vec<&Sample> = samples.range(start..end).collect();
     let (mut covered, mut any, mut reason_covered) = (0.0f64, 0.0f64, 0.0f64);
     let mut reason_seconds = [0.0f64; 4];
@@ -554,9 +562,25 @@ mod tests {
         let i = &summarize_gpu(&g, 1.2, 1.8)["interval"];
         assert_eq!(i["covered_s"], 0.6);
         assert_eq!(i["throttle_s"]["any"], 0.6);
-        // With no later sample the newest still holds one period only.
+        // The newest sample holds up to MAX_HOLD_S (2.5 s) while it is current,
+        // so a window ending just after a late tick stays covered...
         let i = &summarize_gpu(&gpu(&[(0.0, capped(1800, 400))]), 1.2, 1.8)["interval"];
-        assert_eq!(i["covered_s"], 0.0);
+        assert_eq!(i["covered_s"], 0.6);
+        // ...but a sampler pause past it leaves the rest uncovered.
+        let i = &summarize_gpu(&gpu(&[(0.0, capped(1800, 400))]), 2.0, 3.0)["interval"];
+        assert_eq!(i["covered_s"], 0.5);
+    }
+
+    #[test]
+    fn gaps_in_sampling_are_not_covered() {
+        // A 6 s sampler pause between 2 and 8 s: 4.5..8 s holds no sample
+        // (the 2 s one holds MAX_HOLD_S), so 4.5 of the 8 s are covered.
+        let g = gpu(&[(0.0, free(2700, 520)), (1.0, free(2700, 520)), (2.0, free(2700, 520)), (8.0, free(2700, 520))]);
+        let w = summarize_gpu(&g, 1.0, 9.0);
+        assert_eq!(w["interval"]["covered_s"], 4.5);
+        // A window starting before the first sample: only from the sample on.
+        let w = summarize_gpu(&g, -2.0, 1.0);
+        assert_eq!(w["interval"]["covered_s"], 1.0);
     }
 
     #[test]
