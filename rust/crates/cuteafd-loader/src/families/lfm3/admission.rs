@@ -203,7 +203,8 @@ pub fn solve(
             "device prefix marks",
         );
         if world == 2 {
-            let peer = PeerStorageLayout::new(1, s.rows * 4096, s.peer_diagnostics)?;
+            // Alternating 2-slot exchange eliminates the per-reduce DIRECT reverse barrier.
+            let peer = PeerStorageLayout::new(2, s.rows * 4096, s.peer_diagnostics)?;
             for (name, bytes) in [
                 ("recv", peer.receive_bytes),
                 ("control", peer.control_bytes),
