@@ -3330,7 +3330,7 @@ mod tests {
     fn installed_union_actual_two_retained_slots_still_fail_closed() -> Result<()> {
         let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
         let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
-        let kit = ProgramKit::beside(&root.join("PROGRAMS.json"))?;
+        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
         let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
         let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
         let cases = std::fs::read_to_string(env("CUTEAFD_QWEN4_MOE_FORECAST_CASES")?)?;
