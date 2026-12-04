@@ -1,0 +1,192 @@
+//! Receipt-bound qwen4moe:fp8 expert programs. Each object has one static rank geometry.
+use crate::programs::{Program, Programs, Scalar};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde_json::{json, Value};
+use std::ffi::c_void;
+
+const PREFIX: &str = "qwen4moe_fp8_";
+const POINTERS: [&str; 12] = [
+    "x",
+    "ids",
+    "weights",
+    "first_unit",
+    "gate",
+    "gate_scale",
+    "up",
+    "up_scale",
+    "down",
+    "down_scale",
+    "out",
+    "scratch",
+];
+
+/// The compact physical unit dimension comes from the selected rank object.
+pub fn receipt_pointers(n: usize) -> Value {
+    let weight = format!("[{n},128,2048]");
+    let scale = format!("[{n},1,16]");
+    json!([
+        ["x", "bfloat16", "[rows,2048]", "in"],
+        ["ids", "int32", "[rows,8]", "in"],
+        ["weights", "bfloat16", "[rows,8]", "in"],
+        ["first_unit", "int16", "[256]", "in"],
+        ["gate", "float8_e4m3fn", weight, "in"],
+        ["gate_scale", "float32", scale, "in"],
+        ["up", "float8_e4m3fn", weight, "in"],
+        ["up_scale", "float32", scale, "in"],
+        ["down", "float8_e4m3fn", format!("[{n},2048,128]"), "in"],
+        ["down_scale", "float32", format!("[{n},16,1]"), "in"],
+        ["out", "bfloat16", "[rows,2048]", "out"],
+        ["scratch", "uint8", "[scratch_bytes]", "scratch"]
+    ])
+}
+
+fn manifest_pointers(n: usize) -> Value {
+    let abi = receipt_pointers(n);
+    Value::Array(
+        abi.as_array().unwrap().iter().map(|p| json!({"name":p[0],"dtype":p[1],"shape":p[2],"role":p[3]})).collect(),
+    )
+}
+
+fn digest(value: &str) -> Result<[u8; 32]> {
+    ensure!(
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected canonical SHA-256"
+    );
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug)]
+pub struct Declaration {
+    name: String,
+    geometry: Value,
+    capacity: u32,
+    owned: usize,
+    scratch: u64,
+}
+
+impl Declaration {
+    /// Construct from a loader-verified physical object and its original receipt.
+    pub fn from_receipt(
+        arch: u32,
+        geometry: &Value,
+        receipt_sha: &str,
+        object_sha: &str,
+        scratch: u64,
+    ) -> Result<Self> {
+        let name = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(digest(receipt_sha)?));
+        digest(object_sha)?;
+        let capacity = u32::try_from(geometry["max_rows"].as_u64().context("max_rows")?)?;
+        let owned = usize::try_from(geometry["owned_units"].as_u64().context("owned_units")?)?;
+        ensure!(
+            matches!(arch, 120 | 121)
+                && (1..=i32::MAX as u32).contains(&capacity)
+                && (1..=1024).contains(&owned)
+                && matches!(geometry["units_per_expert"].as_u64(), Some(1 | 2 | 4))
+                && geometry["recipe"] == "qwen4moe:fp8"
+                && scratch > 0,
+            "invalid Qwen4 MoE rank geometry"
+        );
+        let geometry = json!({"arch":arch, "receipt_sha256":receipt_sha, "object_sha256":object_sha,
+            "rank_geometry":geometry});
+        Ok(Self { name, geometry, capacity, owned, scratch })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn record(&self) -> Value {
+        json!({"name":self.name,"family":"qwen4moe","op":"routed_w8a8","geometry":self.geometry,
+            "capacity_rows":self.capacity,"scratch_bytes_at_capacity":{"scratch":self.scratch},
+            "pointers":manifest_pointers(self.owned),"scalars":[{"name":"rows","type":"int32"}]})
+    }
+
+    /// Check the linked table and its attached record before loading any module.
+    pub fn bind<'a>(&self, programs: &'a Programs<'_>) -> Result<ExpertProgram<'a>> {
+        let spec = programs.spec(&self.name)?;
+        ensure!(
+            spec.name == self.name
+                && spec.geometry == self.geometry
+                && spec.capacity_rows == self.capacity
+                && spec.scratch.len() == 1
+                && spec.scratch.get("scratch") == Some(&self.scratch)
+                && spec.scalar_kinds == b"i"
+                && spec.pointers == POINTERS,
+            "Qwen4 MoE receipt differs from the linked program"
+        );
+        Ok(ExpertProgram { program: programs.program(&self.name, &POINTERS)?, capacity: self.capacity })
+    }
+}
+
+pub(crate) fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
+    if !name.starts_with(PREFIX) {
+        return Ok(());
+    }
+    let g = &entry["geometry"];
+    let d = Declaration::from_receipt(
+        u32::try_from(g["arch"].as_u64().context("Qwen4 MoE SM")?)?,
+        &g["rank_geometry"],
+        g["receipt_sha256"].as_str().context("Qwen4 MoE receipt identity")?,
+        g["object_sha256"].as_str().context("Qwen4 MoE object identity")?,
+        entry["scratch_bytes_at_capacity"]["scratch"].as_u64().context("Qwen4 MoE scratch")?,
+    )?;
+    let expected = d.record();
+    for key in ["name", "family", "op", "capacity_rows", "pointers", "scalars", "scratch_bytes_at_capacity"] {
+        ensure!(entry[key] == expected[key], "{name}: inconsistent Qwen4 MoE {key}");
+    }
+    ensure!(entry.get("card_plans").is_none(), "{name}: expected one static geometry");
+    Ok(())
+}
+
+pub struct ExpertProgram<'a> {
+    program: Program<'a>,
+    capacity: u32,
+}
+
+pub struct Operands {
+    pub x: *const u16,
+    pub ids: *const i32,
+    pub weights: *const u16,
+    pub first_unit: *const i16,
+    pub gate: *const u8,
+    pub gate_scale: *const f32,
+    pub up: *const u8,
+    pub up_scale: *const f32,
+    pub down: *const u8,
+    pub down_scale: *const f32,
+    pub out: *mut u16,
+    pub scratch: *mut u8,
+}
+
+impl ExpertProgram<'_> {
+    /// # Safety
+    /// All buffers must match the selected receipt's physical shapes and device, and remain live
+    /// through completion on `stream`. X, gate/up/down, out and scratch require 16-byte alignment.
+    /// Other operands require natural alignment. Supply the bound rank's first-unit lookup, valid
+    /// global IDs or -1, exclusive output and scratch, and the receipt's full scratch extent.
+    pub unsafe fn launch(&self, operands: &Operands, rows: i32, stream: *mut c_void) -> Result<()> {
+        ensure!(rows > 0 && rows as u32 <= self.capacity, "Qwen4 MoE rows outside static capacity");
+        let p = operands;
+        let ptrs = [
+            p.x.cast_mut().cast(),
+            p.ids.cast_mut().cast(),
+            p.weights.cast_mut().cast(),
+            p.first_unit.cast_mut().cast(),
+            p.gate.cast_mut().cast(),
+            p.gate_scale.cast_mut().cast(),
+            p.up.cast_mut().cast(),
+            p.up_scale.cast_mut().cast(),
+            p.down.cast_mut().cast(),
+            p.down_scale.cast_mut().cast(),
+            p.out.cast(),
+            p.scratch.cast(),
+        ];
+        // SAFETY: the caller supplies the ordered device buffers and stream described above.
+        unsafe { self.program.launch(&ptrs, &[Scalar::I32(rows)], stream) }
+    }
+}

@@ -10,6 +10,7 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
+base64 = "=0.22.1"
 libloading.workspace = true
 libc.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

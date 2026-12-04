@@ -2,6 +2,7 @@
 use super::{ExpertArena, LayerUnits, HIDDEN, PACKAGE};
 use crate::placement::planner::{Activation, Allocation, ByteCurve, Component, Contract, Device, Lifetime, Location};
 use cuteafd_core::memory_layout::Category;
+use cuteafd_ffi::qwen4_moe::{receipt_pointers, Declaration};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -75,10 +76,16 @@ type RankKey = (usize, usize, usize); // world, rank, layer
 pub struct NativeProgram {
     object: PathBuf,
     object_sha256: String,
+    header_sha256: String,
+    symbol: String,
+    declaration: Declaration,
     scratch_bytes: u64,
     bindings: BTreeMap<RankKey, RankBinding>,
 }
 impl NativeProgram {
+    pub fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
     pub fn object(&self) -> &Path {
         &self.object
     }
@@ -134,7 +141,8 @@ impl OfflinePrograms {
             let header = verified(&dir, &format!("{}.h", e.name), &e)?;
             let symbol = receipt.header["symbol"].as_str().unwrap_or_default();
             if !symbol.starts_with(&format!("_mlir_{}__", e.name))
-                || !String::from_utf8_lossy(&header).contains(symbol)
+                || !symbol.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || !String::from_utf8_lossy(&header).contains(&format!("void {symbol}(void **args, int32_t num_args);"))
                 || e.sha256.get(&object) != Some(&receipt.object_sha256)
             {
                 return Err(ProgramError::Geometry(e.path));
@@ -170,6 +178,41 @@ impl OfflinePrograms {
     }
 }
 
+impl OfflinePrograms {
+    /// Export each object separately. Several geometries share the same generated linker symbols.
+    /// The caller owns an empty private staging directory and publishes it only after success.
+    pub fn write_source_declarations(&self, staging: &Path) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        use std::fs;
+        for ((arch, _, _, _), p) in &self.0 {
+            let dir = staging.join(p.declaration.name());
+            fs::create_dir(&dir)?;
+            let stem = p.object.file_stem().and_then(|s| s.to_str()).context("expert object name")?;
+            for (ext, expected) in [("o", &p.object_sha256), ("h", &p.header_sha256)] {
+                let path = p.object.with_extension(ext);
+                let data = bytes(&path)?;
+                ensure!(format!("{:x}", Sha256::digest(&data)) == *expected, "changed export {}", path.display());
+                fs::write(dir.join(format!("{stem}.{ext}")), data)?;
+            }
+            let manifest = json!({"programs":[p.declaration.record()]});
+            fs::write(dir.join("dsv4_programs.json"), serde_json::to_vec_pretty(&manifest)?)?;
+            let table = format!(
+                concat!(
+                    "#pragma once\n#include \"{stem}.h\"\n#define CUTEAFD_DSV4_CC_MINOR {minor}\n",
+                    "#define CUTEAFD_DSV4_PROGRAMS {{\"{name}\", _mlir_{stem}_cuda_init, ",
+                    "_mlir_{stem}_cuda_load_to_device, {symbol}, 12, \"i\", 0}}\n"
+                ),
+                stem = stem,
+                minor = arch % 10,
+                name = p.declaration.name(),
+                symbol = p.symbol
+            );
+            fs::write(dir.join("dsv4_programs.h"), table)?;
+        }
+        Ok(())
+    }
+}
+
 impl Receipt {
     fn bindings(self, e: &Entry, object: PathBuf) -> Result<NativeProgram, ProgramError> {
         let bad = || ProgramError::Geometry(e.path.clone());
@@ -199,22 +242,7 @@ impl Receipt {
             return Err(bad());
         }
         let n = e.owned_units;
-        let w = format!("[{n},128,2048]");
-        let ws = format!("[{n},1,16]");
-        let pointers = json!([
-            ["x", "bfloat16", "[rows,2048]", "in"],
-            ["ids", "int32", "[rows,8]", "in"],
-            ["weights", "bfloat16", "[rows,8]", "in"],
-            ["first_unit", "int16", "[256]", "in"],
-            ["gate", "float8_e4m3fn", w, "in"],
-            ["gate_scale", "float32", ws, "in"],
-            ["up", "float8_e4m3fn", w, "in"],
-            ["up_scale", "float32", ws, "in"],
-            ["down", "float8_e4m3fn", format!("[{n},2048,128]"), "in"],
-            ["down_scale", "float32", format!("[{n},16,1]"), "in"],
-            ["out", "bfloat16", "[rows,2048]", "out"],
-            ["scratch", "uint8", "[scratch_bytes]", "scratch"]
-        ]);
+        let pointers = receipt_pointers(n);
         if self.abi["pointers"] != pointers
             || self.abi["scalars"] != json!([["rows", "int32"]])
             || self.abi["stream"] != "stream"
@@ -247,7 +275,23 @@ impl Receipt {
                 return Err(bad());
             }
         }
-        Ok(NativeProgram { object, object_sha256: self.object_sha256, scratch_bytes: e.scratch_bytes, bindings })
+        let declaration = Declaration::from_receipt(
+            e.arch,
+            g,
+            e.sha256.get("receipt.json").ok_or_else(bad)?,
+            &self.object_sha256,
+            e.scratch_bytes,
+        )
+        .map_err(|_| bad())?;
+        Ok(NativeProgram {
+            object,
+            object_sha256: self.object_sha256,
+            header_sha256: e.sha256.get(&format!("{}.h", e.name)).ok_or_else(bad)?.clone(),
+            symbol: self.header["symbol"].as_str().ok_or_else(bad)?.into(),
+            declaration,
+            scratch_bytes: e.scratch_bytes,
+            bindings,
+        })
     }
 }
 
