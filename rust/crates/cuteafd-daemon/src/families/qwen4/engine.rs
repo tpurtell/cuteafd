@@ -4814,7 +4814,12 @@ mod owner_state_tests {
         assert!(moe_start.contains("PhysicalReceipts::unmeasured()"));
         assert!(moe_start.contains("load_moe_physical_receipts("));
         assert!(moe_start.contains("moe_spark_budgets("));
-        assert!(moe_start.contains("spark_memory::live_bytes("));
+        // Idle MemAvailable plus an expert-only attic is a forecast, not
+        // a preweight worker sample. Never promote it to measured residency.
+        assert!(!moe_start.contains("spark_memory::live_bytes("));
+        let admit = moe_start.find(".admit()?.into_admission()").unwrap();
+        assert!(moe_start.find("write_preweight_observation(").unwrap() < admit);
+        assert!(moe_start.find("validate_external_receipt(").unwrap() < admit);
         assert!(moe_start.contains(".admit()?.into_admission()"));
     }
 }

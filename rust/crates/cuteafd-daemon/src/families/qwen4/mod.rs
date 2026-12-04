@@ -960,6 +960,25 @@ mod weight_representation_tests {
         assert_eq!(observation.qwen4_moe_preweight_observation.as_deref(), Some(std::path::Path::new("/tmp/observation.json")));
         assert!(args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json",
             "--qwen4-moe-preweight-observation", "/tmp/observation.json"]).is_err());
+
+        let first = args(&["--local-experts", "--rtx-expert-layers", "all",
+            "--prefill-rows", "128", "--prefill-waves", "1", "--slots", "1",
+            "--decode-graphs", "false", "--mtp", "0", "--max-context-tokens", "8192",
+            "--pool-tokens", "32768", "--qwen4-moe-preweight-observation", "/tmp/observation.json"])?;
+        let shape = validate_moe_startup_args(&first, &cfg, false, MountMode::PushGroup)?.shape;
+        moe_measurement::check_observation_shape(&shape, cfg.layers)?;
+        let mut wrong = shape.clone();
+        wrong.separate_prefill_slot = false;
+        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
+        let mut wrong = shape.clone();
+        wrong.sparks = 1;
+        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
+        let mut wrong = shape.clone();
+        wrong.graphs = true;
+        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
+        let mut wrong = shape.clone();
+        wrong.kv_format = GqaRowServingLayout::Bf16;
+        assert!(moe_measurement::check_observation_shape(&wrong, cfg.layers).is_err());
         Ok(())
     }
 
@@ -1322,6 +1341,8 @@ impl Opened {
         let has_media = !media.operands.is_empty() || !media.steps.is_empty();
         let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
         if args.qwen4_moe_preweight_observation.is_some() {
+            ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
+                && args.experts_snapshot.is_none(), "pre-weight observation requires the official original checkpoint and no separate expert source");
             moe_measurement::check_observation_shape(&plan.shape, self.cfg.layers)?;
         }
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
@@ -1453,14 +1474,14 @@ impl Opened {
             cuteafd_loader::placement::reserve::spark(),
         )?);
         if let Some(path) = args.qwen4_moe_preweight_observation.as_deref() {
-            moe_measurement::write_preweight_observation(path, &args.snapshot, &plan.shape, &devices,
+            moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &devices,
                 &inventory, &budgets, &expert_programs, &core_programs)?;
             anyhow::bail!("pre-weight observation completed; owner probes not qualified, no model allocation or Ready");
         }
         let receipts = match args.qwen4_moe_receipts.as_deref() {
             Some(path) => {
                 let receipts = load_moe_physical_receipts(Some(path))?;
-                moe_measurement::validate_external_receipt(&receipts, &plan.shape, &devices, &args.snapshot)?;
+                moe_measurement::validate_external_receipt(&receipts, &plan.shape, &devices, &args.snapshot, args.core_view)?;
                 receipts
             },
             None => PhysicalReceipts::unmeasured(),

@@ -3326,6 +3326,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires actual paired production ProgramKit and sealed CPU forecast inputs"]
+    fn installed_union_actual_two_retained_slots_still_fail_closed() -> Result<()> {
+        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
+        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
+        let kit = ProgramKit::beside(&root.join("PROGRAMS.json"))?;
+        let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
+        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
+        let cases = std::fs::read_to_string(env("CUTEAFD_QWEN4_MOE_FORECAST_CASES")?)?;
+        let mut count = 0;
+        for line in cases.lines() {
+            let original: serde_json::Value = serde_json::from_str(line)?;
+            let mut shape: Shape = serde_json::from_value(original["shape"].clone())?;
+            let budgets: Vec<Budget> = serde_json::from_value(original["known"]["budgets"].clone())?;
+            // Replay the same source headers, program tables and budget inputs,
+            // but match the two actual retained workspaces at startup, even 64/64.
+            shape.separate_prefill_slot = true;
+            let study = model.study(&shape, budgets, &expert, &core)?;
+            assert!(!study.unqualified().iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { .. })),
+                "actual union missing expert program in case {count}: {:?}", study.unqualified());
+            assert!(study.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
+            assert!(study.unqualified().contains(&Unqualified::DirectMountConcurrency));
+            println!("two-slot case {count} pool {} gap_count {}", study.known().pool_tokens, study.unqualified().len());
+            assert!(study.into_admission().is_err(), "unmeasured two-slot study admitted case {count}");
+            count += 1;
+        }
+        assert_eq!(count, 43);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires installed official headers and sealed native expert/nonexpert programs"]
     fn verified_owners_and_missing_working_sets_remain_distinct() -> Result<()> {
         let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };

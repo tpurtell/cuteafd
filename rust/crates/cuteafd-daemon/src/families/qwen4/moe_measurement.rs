@@ -6,7 +6,7 @@ use cuteafd_loader::placement::{
     families::qwen4::moe_plan::{
         CorePrograms, ExpertPrograms, MeasuredOwners, MeasurementProvenance, PhysicalReceipts, Shape,
     },
-    planner::Budget,
+    planner::{Baseline, Budget, Phase},
 };
 use crate::shared::{inventory::RuntimeInventory, memory::device::Device};
 
@@ -25,6 +25,7 @@ pub(super) fn check_observation_shape(shape: &Shape, layers: usize) -> Result<()
 fn actual_provenance(
     devices: &[Device<'_>],
     snapshot: &std::path::Path,
+    view: cuteafd_loader::plan::checkpoint::CoreView,
 ) -> Result<MeasurementProvenance> {
     ensure!(env!("CUTEAFD_BUILD_DIRTY") == "0", "physical measurements require a clean, source-stamped executable");
     let nvml = cuteafd_ffi::nvml::Nvml::open().context("open NVML for physical rank identity")?;
@@ -40,9 +41,10 @@ fn actual_provenance(
         ensure!(matching.next().is_none(), "ambiguous NVML device identity");
         uuids.push(gpu.identity.uuid.clone());
     }
+    let checkpoint_view = cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot, view)?;
     let provenance = MeasurementProvenance {
         engine_commit_sha: env!("CUTEAFD_BUILD_COMMIT").into(),
-        checkpoint_fingerprint: cuteafd_loader::plan::checkpoint::identity::CheckpointIdentity::from_snapshot(snapshot, None)?.fingerprint,
+        checkpoint_fingerprint: cuteafd_loader::plan::checkpoint::identity::CheckpointIdentity::from_view(&checkpoint_view, None)?.fingerprint,
         coordinator_device_uuids: uuids,
         spark_device_uuids: Vec::new(),
         measured_at: cuteafd_bench::report::now_rfc3339(),
@@ -61,15 +63,17 @@ pub(super) fn validate_external_receipt(
     shape: &Shape,
     devices: &[Device<'_>],
     snapshot: &std::path::Path,
+    view: cuteafd_loader::plan::checkpoint::CoreView,
 ) -> Result<()> {
     ensure!(shape.sparks == 0, "physical Spark pre-weight worker identity is not qualified; idle MemAvailable is a forecast");
     let binding = receipts.binding().context("no measured receipt binding")?;
-    binding.provenance.validate_runtime(&actual_provenance(devices, snapshot)?)
+    binding.provenance.validate_runtime(&actual_provenance(devices, snapshot, view)?)
 }
 
 pub(super) fn write_preweight_observation(
     path: &std::path::Path,
     snapshot: &std::path::Path,
+    view: cuteafd_loader::plan::checkpoint::CoreView,
     shape: &Shape,
     devices: &[Device<'_>],
     inventory: &RuntimeInventory,
@@ -77,14 +81,24 @@ pub(super) fn write_preweight_observation(
     expert: &ExpertPrograms,
     core: &CorePrograms,
 ) -> Result<()> {
-    let provenance = actual_provenance(devices, snapshot)?;
+    let provenance = actual_provenance(devices, snapshot, view)?;
     let mut raw = Vec::new();
-    for device in devices {
+    let mut final_budgets = budgets.to_vec();
+    for (rank, device) in devices.iter().enumerate() {
         let (raw_free, raw_total) = device.run(|| device.library.cuda_physical_memory_info())?;
         let (available, total) = device.run(|| device.library.cuda_allocatable_memory_info())?;
         let (effective_free, effective_total) = device.run(|| device.library.cuda_memory_info())?;
         ensure!(raw_free > 0 && raw_free <= raw_total && available > 0 && available <= total,
             "invalid physical pre-weight observation for CUDA rank {}", device.id);
+        // Bind the partial receipt to this final observation, not the older
+        // inventory sample from before UUID/checkpoint identity resolution.
+        let budget = final_budgets.iter_mut().find(|b| b.id == format!("rtx{rank}"))
+            .context("missing pre-weight coordinator budget")?;
+        ensure!(budget.physical_bytes == total as u64, "physical rank total changed during observation");
+        budget.baseline = Baseline::Sampled {
+            free: available as u64, phase: Phase::Load,
+            source: "final same-session allocatable pre-weight observation".into(),
+        };
         raw.push(serde_json::json!({
             "device": device.id, "raw_free_bytes": raw_free, "raw_total_bytes": raw_total,
             "allocatable_free_bytes": available, "allocatable_total_bytes": total,
@@ -96,7 +110,7 @@ pub(super) fn write_preweight_observation(
     // A live memory sample is real, but it cannot establish pending code,
     // upload staging, slot peaks or mount concurrency. Do not invent them.
     let partial = PhysicalReceipts::record_measured(provenance, shape.clone(), expert, core,
-        budgets, MeasuredOwners::default())?;
+        &final_budgets, MeasuredOwners::default())?;
     let value = serde_json::json!({
         "schema": "qwen4moe.preweight-observation.v1",
         "admission_qualified": false,
