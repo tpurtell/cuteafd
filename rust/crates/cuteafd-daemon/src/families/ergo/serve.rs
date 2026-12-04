@@ -91,6 +91,8 @@ pub(crate) struct ServeArgs {
     pub prefill_waves: Option<u8>,
     #[arg(long)]
     pub prefill_span_rows: Option<usize>,
+    #[arg(long, value_enum, default_value = "unrestricted")]
+    pub prefill_packing: crate::shared::prefill_packing::PackingMode,
     #[arg(long, default_value = "fp8")]
     pub gqa_kv_cache: cuteafd_core::GqaKvFormat,
     #[arg(long, default_value = "fp8")]
@@ -103,6 +105,8 @@ pub(crate) struct ServeArgs {
     pub model_id: Option<String>,
     #[command(flatten)]
     pub prefix: PrefixArgs,
+    #[command(flatten)]
+    pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
     pub decode_share: crate::shared::prefill_share::DecodeShareArgs,
     #[command(flatten)]
@@ -155,6 +159,11 @@ impl ServeArgs {
         ensure!(
             self.prefix.prefix_partial == Toggle::Off && !self.prefix.mimo_prefix_draft,
             "Ergo requires exact prefix without neural draft state"
+        );
+        self.prefill_packing.require_unrestricted("Ergo")?;
+        ensure!(
+            self.draft_length.draft_context_window == 0,
+            "Ergo has no speculator draft context window"
         );
         ensure!(
             self.token_select == SelectPlacement::Device,
@@ -1063,6 +1072,90 @@ mod tests {
         let mut invalid = base.to_vec();
         invalid.extend(["--peers", "127.0.0.1:10000,127.0.0.1:10000"]);
         assert!(Cmd::try_parse_from(invalid)?.args.validate().is_err());
+
+        let mut exact_packing = base.to_vec();
+        exact_packing.extend(["--prefill-packing", "exact"]);
+        assert!(Cmd::try_parse_from(exact_packing)?.args.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn run_family_launcher_argv_parses_cleanly() -> Result<()> {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd",
+            "--graph-no-prewarm",
+            "--coordinator-weight-budget-gib",
+            "80",
+            "serve-ergo",
+            "--snapshot",
+            "/fixture",
+            "--native-lib",
+            "/opt/cuteafd/lib/libcuteafd_native.so",
+            "--peers",
+            "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441",
+            "--listen",
+            "127.0.0.1:8000",
+            "--max-sequences",
+            "16",
+            "--max-context-tokens",
+            "auto",
+            "--max-output-tokens",
+            "131072",
+            "--attention-precision",
+            "bf16",
+            "--core-view",
+            "k8-compact",
+            "--vision",
+            "off",
+            "--audio",
+            "off",
+            "--prefix-cache-entries",
+            "20",
+            "--host-cache-bytes",
+            "auto",
+            "--prefix-cache-mark-mib",
+            "2048",
+            "--decode-graphs",
+            "true",
+            "--prefill-packing",
+            "unrestricted",
+            "--gqa-kv-cache",
+            "i8",
+            "--swa-kv-cache",
+            "bf16",
+            "--rtx-expert-layers",
+            "auto",
+            "--prefix-partial",
+            "off",
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+            "--decode-rows",
+            "32",
+            "--prefill-rows",
+            "2752",
+            "--prefill-waves",
+            "3",
+            "--prefill-span-rows",
+            "8256",
+            "--draft-policy",
+            "history",
+            "--model-id",
+            "Amazon-FMR/Ergo",
+        ])?;
+        assert!(cli.graph_no_prewarm);
+        let crate::cli::Commands::ServeErgo(args) = cli.command else {
+            anyhow::bail!("expected ServeErgo command");
+        };
+        let kv = args.validate()?;
+        assert_eq!(kv.full, cuteafd_core::GqaRowServingLayout::I8);
+        assert_eq!(kv.sliding, cuteafd_core::GqaRowServingLayout::Bf16);
+        assert_eq!(args.embed_placement, None);
+        assert_eq!(args.prefill_rows, Some(2752));
+        assert_eq!(args.prefill_waves, Some(3));
+        assert_eq!(args.prefill_span_rows, Some(8256));
         Ok(())
     }
 

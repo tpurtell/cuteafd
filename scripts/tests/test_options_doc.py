@@ -37,6 +37,7 @@ FAMILIES = {
     "Hy4": "hy4",
     "MiniMax": "minimax_m3",
     "ERNIE": "ernie55_flash",
+    "Ergo": "ergo",
 }
 COLUMNS = list(FAMILIES)
 
@@ -233,7 +234,7 @@ def test_tp2_dflash_default_table_matches_supported_families():
 
 def test_graph_reserve_keys_are_separate_and_bounded_cache_families_only():
     # Families on the bounded graph cache (#1627) take the reserve keys.
-    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash"}
+    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash", "ergo"}
     for family in FAMILIES.values():
         keys = family_keys(family)
         assert "GRAPH_RESERVE" not in keys
@@ -548,7 +549,7 @@ def test_embedding_value_support_and_expert_usage_adapters():
     cells = [cell.strip() for cell in host.split("|")[2:-1]]
     assert len(cells) == len(COLUMNS)
     assert {family for family, cell in zip(COLUMNS, cells) if cell == "✓"} == {
-        "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiMo", "Qwen4", "Qwen dense"}
+        "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiMo", "Qwen4", "Qwen dense", "Ergo"}
     assert cells[COLUMNS.index("ERNIE")] == "✗"
     assert {family for family in COLUMNS if MATRIX["EXPERT_USAGE"][family]} == {
         "V4.1", "V4", "GLM 5.3 / ML4", "MiMo", "Kimi K3", "Hy4-flash", "Hy4", "MiniMax"}
@@ -589,6 +590,15 @@ def test_ernie_qualification_selects_only_its_six_mla_layers():
     caches = kv_caches("ernie55_flash")
     assert caches == {"MLA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"], "DRAFT_KV_CACHE": ["fp8"]}
     assert "six MLA-DSA layers accept" in DOC.read_text()
+
+
+def test_ergo_kv_caches_and_attention_placement_are_documented():
+    caches = kv_caches("ergo")
+    assert caches == {"GQA_KV_CACHE": ["fp8", "bf16", "i8"], "SWA_KV_CACHE": ["fp8", "bf16", "i8"]}
+    assert ATTENTION["auto"]["Ergo"] == "✓"
+    assert ATTENTION["heads"]["Ergo"] == "✓"
+    assert ATTENTION["context"]["Ergo"] == "✗"
+    assert ATTENTION["layers"]["Ergo"] == "✗"
 
 
 def test_ernie_api_surface_documents_tools_gateway_and_constrained_limits():
@@ -770,7 +780,7 @@ def test_every_family_accepts_the_shared_draft_policy_key():
         assert removed not in MATRIX and removed not in launcher
     assert all(MATRIX["DRAFT_POLICY"].values())
     for family in ("deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "step5",
-                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4"):
+                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo"):
         assert "DRAFT_POLICY" in family_keys(family), family
 
 
