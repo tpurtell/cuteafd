@@ -956,6 +956,13 @@ mod tests {
             .err()
             .context("altered role link receipt must refuse")?;
         ensure!(error.to_string().contains("unqualified role link receipt"), "{error}");
+        if let Ok(old_roles) = env("CUTEAFD_QWEN4_MOE_OLD_ROLE_ROOT") {
+            let old_native = old_roles.join("native");
+            let error = ExpertPrograms::open(&old_native.join("inventory.json"), &old_native, &old_roles, true)
+                .err()
+                .context("legacy 13-program role link receipt must refuse")?;
+            ensure!(error.to_string().contains("unqualified role link receipt"), "{error}");
+        }
         let core_art = env("CUTEAFD_QWEN4_MOE_CORE_RECEIPTS")?;
         let core = CorePrograms::open(
             &core_art.join("abi.json"),
@@ -1030,19 +1037,32 @@ mod tests {
         assert!(!allocations.iter().any(|a| a.category == Category::Experts && a.location == Location::coordinator(0)));
         assert!(result.into_admission().is_err());
 
-        let mut wide = s;
+        let mut wide = s.clone();
         wide.prefill_rows = 4096;
-        let wide = model.study(&wide, budgets, &expert, &core)?;
+        let wide = model.study(&wide, budgets.clone(), &expert, &core)?;
         let missing =
             wide.unqualified.iter().filter(|g| matches!(g, Unqualified::ExpertProgram { capacity: 4096, .. })).count();
-        assert_eq!(missing, 5);
-        assert!(wide
+        assert_eq!(missing, 0);
+        for rank in 0..5 {
+            assert!(wide.known.facts.allocations.iter().any(|a| {
+                a.id == format!("qwen4moe:fp8.spark.rank{rank}.prefill.scratch") && a.bytes == 164_409_296
+            }));
+            assert!(wide.known.facts.allocations.iter().any(|a| {
+                a.id == format!("qwen4moe:fp8.spark.rank{rank}.prefill.out") && a.bytes == 16_777_216
+            }));
+        }
+        assert_eq!(wide.compact_bf16_frames.last().unwrap().combined_reply_bytes, 96 + 4096 * (4 + 4096));
+
+        let mut mid = s;
+        mid.prefill_rows = 128;
+        let mid = model.study(&mid, budgets, &expert, &core)?;
+        assert!(!mid.unqualified.iter().any(|g| matches!(g, Unqualified::ExpertProgram { .. })));
+        assert!(mid
             .known
             .facts
             .allocations
             .iter()
-            .any(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.out" && a.bytes == 16_777_216));
-        assert_eq!(wide.compact_bf16_frames.last().unwrap().combined_reply_bytes, 96 + 4096 * (4 + 4096));
+            .any(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.scratch" && a.bytes == 5_141_712));
         Ok(())
     }
 }

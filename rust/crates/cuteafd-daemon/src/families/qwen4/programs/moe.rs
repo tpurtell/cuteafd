@@ -144,7 +144,7 @@ mod tests {
             "../../../../tests/fixtures/qwen4_moe_role_expert_names.json"))?;
         let core = exported()?;
         for role in roles {
-            assert_eq!(role.len(), 13);
+            assert_eq!(role.len(), 32);
             for &layout in GqaRowServingLayout::ALL {
                 let names = core.keys().chain(&role).filter(|name| selected(Qwen4Architecture::Moe, name, layout))
                     .map(String::as_str).collect::<BTreeSet<_>>();
@@ -185,7 +185,7 @@ mod tests {
                     scratch: serde_json::from_value(row["scratch_bytes_at_capacity"].clone())? };
                 assert!(specs.insert(name.to_owned(), spec).is_none());
             }
-            assert_eq!((specs.len(), expert_count), (59, 13));
+            assert_eq!((specs.len(), expert_count), (78, 32));
             for &layout in GqaRowServingLayout::ALL {
                 bind(&cfg, layout, &specs)?;
                 assert_eq!(specs.keys().filter(|n| selected(cfg.architecture, n, layout)).count(), 30);

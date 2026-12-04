@@ -525,28 +525,39 @@ mod tests {
             for world in 1..=8 {
                 for rank in 0..world {
                     let home = ExpertHome::Spark { world, rank };
-                    let arena = ExpertArena::build(&g, home, ExpertSet::Target(0..40))?;
-                    let mtp = ExpertArena::build(&g, home, ExpertSet::Mtp)?;
-                    for layer in arena.layers.iter().chain(&mtp.layers) {
-                        let expected = match layer.program() {
-                            "qwen4moe_w8a8_h2048_i512_u1" => 2_572_880,
-                            "qwen4moe_w8a8_h2048_i512_u2" => 2_902_608,
-                            "qwen4moe_w8a8_h2048_i512_u4" => 3_562_064,
-                            _ => unreachable!(),
-                        };
-                        assert_eq!(p.bind(layer, arch, 64)?.scratch_bytes(), expected);
-                        selections += 1;
+                    let arenas = [
+                        ExpertArena::build(&g, home, ExpertSet::Target(0..40))?,
+                        ExpertArena::build(&g, home, ExpertSet::Mtp)?,
+                    ];
+                    for capacity in [64, 128, 4096] {
+                        for layer in arenas[0].layers.iter().chain(&arenas[1].layers) {
+                            let expected = match (capacity, layer.program()) {
+                                (64, "qwen4moe_w8a8_h2048_i512_u1") => 2_572_880,
+                                (64, "qwen4moe_w8a8_h2048_i512_u2") => 2_902_608,
+                                (64, "qwen4moe_w8a8_h2048_i512_u4") => 3_562_064,
+                                (128, "qwen4moe_w8a8_h2048_i512_u1") => 5_141_712,
+                                (128, "qwen4moe_w8a8_h2048_i512_u2") => 5_801_168,
+                                (128, "qwen4moe_w8a8_h2048_i512_u4") => 7_120_080,
+                                (4096, "qwen4moe_w8a8_h2048_i512_u1") => 164_409_296,
+                                (4096, "qwen4moe_w8a8_h2048_i512_u2") => 185_511_888,
+                                (4096, "qwen4moe_w8a8_h2048_i512_u4") => 227_717_072,
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(p.bind(layer, arch, capacity)?.scratch_bytes(), expected);
+                            selections += 1;
+                        }
+                        if arch == 121 {
+                            let slot = SlotWorkspace::for_arenas(&p, &arenas, arch, capacity)?;
+                            assert_eq!(slot.output_bytes, capacity as u64 * 2 * 2048);
+                        }
                     }
-                    if arch == 121 {
-                        let slot = SlotWorkspace::for_arenas(&p, &[arena, mtp], arch, 64)?;
-                        assert_eq!(slot.output_bytes, 64 * 2 * 2048);
-                    }
+                    assert!(matches!(p.bind(&arenas[0].layers[0], arch, 256), Err(ProgramError::Missing { .. })));
                 }
             }
         }
-        assert_eq!(selections, 2952);
+        assert_eq!(selections, 2952 * 3);
         let names: std::collections::BTreeSet<_> = p.0.values().map(|p| p.declaration().name()).collect();
-        assert_eq!((p.0.len(), names.len()), (26, 26));
+        assert_eq!((p.0.len(), names.len()), (64, 64));
         let legacy: Value = serde_json::from_slice(&std::fs::read(
             cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs"),
         )?)?;
