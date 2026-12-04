@@ -28,7 +28,8 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-flash-exl3-k4-mc-mul1",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
-QUALIFICATION = {"ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
+QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
+                 "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config",
@@ -1245,6 +1246,44 @@ def test_qualification_configs_exist_and_are_listed() -> None:
     readme = (EXAMPLES / "README.md").read_text()
     for name in QUALIFICATION:
         assert f"({name})" in readme
+
+
+@pytest.mark.parametrize("profile,rtx,gpus,placement", [
+    ("min", "1", "0", None),
+    ("max", "2", "0,1", "heads"),
+])
+def test_lfm3_draft_configs_are_rtx_only_and_private_v9(profile, rtx, gpus, placement) -> None:
+    name = f"lfm3-1.7b-nvfp4-{profile}.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert not any(private in text.lower() for private in PRIVATE), name
+    assert f"./run.sh --config examples/configs/{name} --wip SLOT --dry-run" in text
+    expected = {
+        "MODEL_ID": "LiquidAI/LFM3-1.7B-NVFP4",
+        "MODEL_REVISION": "cfe4b5eabe33e828256f760f72c0af600ceff0ad",
+        "GQA_KV_CACHE": "fp8",
+        "SWA_KV_CACHE": "fp8",
+        "SPECULATOR": "off",
+        "VISION": "off",
+        "AUDIO": "off",
+        "EMBEDDING": "gpu",
+        "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "auto",
+        "EXPERT_BACKEND": "local",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": "0",
+        "COORDINATOR_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["COORDINATOR_DOCKER_INFERENCE"],
+    }
+    if placement is not None:
+        expected["ATTENTION_PLACEMENT"] = placement
+    values = keys(path)
+    assert values == expected
+    assert "SPARK_EXPERT_DOCKER_INFERENCE" not in values
+    assert not any(k.startswith("SPARK_") and k != "SPARK_COUNT" for k in values)
+    assert name in QUALIFICATION
+    matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    assert "lfm3" not in json.dumps(matrix).lower()
 
 
 @pytest.mark.parametrize("config,count", [

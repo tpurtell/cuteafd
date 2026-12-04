@@ -8535,3 +8535,119 @@ def test_ernie_explicit_loopback_without_key(tmp_path, addr):
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--api-key-file" not in serve
     assert addr in serve
+
+
+LFM3_FIXTURE_CONFIG = {
+    "architectures": ["Lfm3ForCausalLM"],
+    "model_type": "lfm3",
+    "hidden_size": 2048,
+    "intermediate_size": 7680,
+    "num_hidden_layers": 24,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "head_dim": 128,
+    "conv_L_cache": 7,
+    "conv_bias": False,
+    "sliding_window": 256,
+    "max_position_embeddings": 131072,
+    "vocab_size": 128000,
+    "norm_eps": 1e-5,
+    "tie_word_embeddings": True,
+    "use_sandwich_norm": True,
+    "layer_types": (["conv", "conv", "sliding_attention", "conv", "conv", "full_attention"] * 4),
+    "rope_parameters": {
+        "full_attention": {"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+        "sliding_attention": {"rope_type": "default", "rope_theta": 100000.0, "partial_rotary_factor": 1.0},
+    },
+    "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+}
+
+
+@pytest.mark.parametrize("topology,rtx", [("min", 1), ("max", 2)])
+def test_lfm3_draft_configs_dispatch_through_run_family(tmp_path, topology, rtx):
+    example = ROOT / f"examples/configs/lfm3-1.7b-nvfp4-{topology}.config"
+    keys = "\n".join(
+        line for line in example.read_text().splitlines()
+        if line and not line.startswith("#") and not line.startswith(("MODEL_ID=", "MODEL_REVISION=", "COORDINATOR_DOCKER_INFERENCE="))
+    ) + "\n"
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4", keys,
+        extra_args=("--wip", "lfm3-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(serve, "--gqa-kv-cache") == _kv_flag(plan, "--gqa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--swa-kv-cache") == _kv_flag(plan, "--swa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
+    assert "--embedding-placement gpu" in serve
+    assert "--vision off" in serve and "--audio off" in serve
+    assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
+    assert "--prefill-rows 4096" in serve and "--prefill-waves 1" in serve
+    assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert "cuteafd expertd-native" not in result.stderr
+
+
+@pytest.mark.parametrize("extra,serve_checks,plan_checks,env_checks", [
+    (
+        "GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n",
+        ["--gqa-kv-cache i8:i4", "--swa-kv-cache bf16"],
+        ["--gqa-kv-cache i8:i4", "--swa-kv-cache bf16"],
+        [],
+    ),
+    (
+        "DECODE_ROWS=32\nGRAPH_PREWARM=off\nPREFILL_PACKING=unrestricted\nPREFILL_ROWS=2048\nPREFIX_CACHE_MARK_MIB=256\n",
+        ["--decode-rows 32", "--graph-no-prewarm", "--prefill-packing unrestricted", "--prefill-rows 2048", "--prefix-cache-mark-mib 256"],
+        ["--decode-rows 32", "--prefill-rows 2048", "--prefix-cache-mark-mib 256"],
+        [],
+    ),
+    (
+        "GPU_GRAPH_RESERVE=512MiB\nGPU_GRAPH_RESERVE_EXTRA=64MiB\nDECODE_GRAPHS=off\nHOST_CACHE_BYTES=0\n",
+        ["--decode-graphs false"],
+        ["--decode-graphs off", "--host-cache-bytes 0"],
+        ["CUTEAFD_GPU_GRAPH_RESERVE=512MiB", "CUTEAFD_GPU_GRAPH_RESERVE_EXTRA=64MiB"],
+    ),
+])
+def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_checks, plan_checks, env_checks):
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + extra,
+        extra_args=("--wip", "lfm3-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    for token in serve_checks:
+        assert token in serve, (token, serve)
+    for token in plan_checks:
+        assert token in plan, (token, plan)
+    for token in env_checks:
+        assert token in result.stderr, (token, result.stderr)
+
+
+@pytest.mark.parametrize("base,extra,message", [
+    ("RTX_GPUS=1\n", "SPARK_COUNT=1\n", "LFM3 is RTX-only and has no Spark layout"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\n", "EXPERT_BACKEND=spark\n", "LFM3 is RTX-only and has no Spark layout"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "ATTENTION_PLACEMENT=context\n", "LFM3 supports heads attention only"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "ATTENTION_PLACEMENT=layers\n", "LFM3 supports heads attention only"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SWA_KV_CACHE=i4\n", "is not a lfm3 windowed KV cache format"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to lfm3"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to lfm3"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "PREFILL_PACKING=exact\n", "LFM3 requires unrestricted prefill packing"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "PREFILL_WAVES=2\n", "LFM3 supports one prefill wave"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "DECODE_LANES=2\n", "LFM3 supports one decode lane"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to lfm3"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "VISION=spark\n", "LFM3 has no bundled media execution owner"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "AUDIO=rtx\n", "LFM3 has no bundled media execution owner"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "EMBEDDING=host\n", "lfm3 serves GPU token embeddings only"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "PREFIX_PARTIAL=on\n", "LFM3 requires exact prefix frontiers"),
+])
+def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message):
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        base + extra,
+        extra_args=("--wip", "lfm3-test"),
+    )
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-lfm3 --snapshot" not in result.stderr

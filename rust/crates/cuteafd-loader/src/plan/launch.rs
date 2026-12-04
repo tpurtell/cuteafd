@@ -121,6 +121,11 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
             ("ernie55_flash", cfg.first_dense, Some(cfg.layers - 1))
         }
+        // LFM3: dense RTX-only hybrid (short conv + full/sliding GQA); no routed Spark layers.
+        "lfm3" => {
+            let layers = lfm3_layers(text_config(config))?;
+            ("lfm3", layers, Some(layers - 1))
+        }
         other => bail!("unsupported model_type {other:?}"),
     };
     Ok(LaunchDescription { family, model_type, first_expert_layer: first, last_expert_layer: last })
@@ -164,4 +169,27 @@ fn kimi_routed(text: &Value) -> Result<(usize, usize)> {
         bail!("unsupported kimi_k3 MoE layer pattern");
     }
     Ok((first, layers - 1))
+}
+
+/// LFM3: dense RTX-only hybrid with `layer_types` entries in `conv`, `full_attention`, or `sliding_attention`.
+fn lfm3_layers(text: &Value) -> Result<usize> {
+    let layers = match text.get("num_hidden_layers").and_then(Value::as_u64) {
+        Some(layers) if layers > 0 => layers as usize,
+        _ => bail!("config lacks num_hidden_layers"),
+    };
+    let Some(entries) = text.get("layer_types").and_then(Value::as_array) else {
+        bail!("config lacks layer_types");
+    };
+    if entries.len() != layers {
+        bail!("layer_types must be a list of {layers} entries");
+    }
+    if entries.iter().any(|entry| {
+        !matches!(
+            entry.as_str(),
+            Some("conv" | "full_attention" | "sliding_attention")
+        )
+    }) {
+        bail!("layer_types has an unknown entry");
+    }
+    Ok(layers)
 }
