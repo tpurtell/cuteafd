@@ -67,7 +67,7 @@ impl Default for ErgoKvFormats {
 }
 
 pub const PAGE_ROWS: u64 = 64;
-pub const SWA_RING_STEP: u64 = 64;
+pub const SWA_RING_STEP: u64 = super::lane::MAX_DECODE_ROWS as u64;
 pub const DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::Fp8;
 
 pub fn swa_ring(cfg: &ErgoConfig) -> Result<cuteafd_core::prefix::AppendRing, CacheGeometryError> {

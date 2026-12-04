@@ -606,10 +606,7 @@ impl FamilyModel for Model {
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
         if operand.is_mxfp4(32) {
             return Some(ExpertContract {
-                spark_worlds: crate::plan::experts::spark_worlds(
-                    PACKAGE_MXFP4,
-                    self.cfg.moe_intermediate,
-                ),
+                spark_worlds: crate::families::ergo::NativeSparkFormat::Mxfp4.worlds().to_vec(),
                 package: PACKAGE_MXFP4.into(),
                 block: 32,
                 local: Ok("Ergo MXFP4 RTX expert onboarding package".into()),
@@ -620,10 +617,7 @@ impl FamilyModel for Model {
             .is_some_and(|(bits, cb)| (4..=5).contains(&bits) && cb == Exl3Codebook::Mul1)
         {
             return Some(ExpertContract {
-                spark_worlds: crate::plan::experts::spark_worlds(
-                    PACKAGE_EXL3,
-                    self.cfg.moe_intermediate,
-                ),
+                spark_worlds: crate::families::ergo::NativeSparkFormat::Exl3.worlds().to_vec(),
                 package: PACKAGE_EXL3.into(),
                 block: 128,
                 local: Ok("Ergo EXL3 MUL1 RTX expert onboarding package".into()),

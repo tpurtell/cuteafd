@@ -6,6 +6,11 @@ use std::{collections::HashMap, fs::File, io, os::{fd::{AsRawFd, RawFd}, unix::f
 // Sixteen expert lanes with 8 MiB windows exceed that without touching pinned
 // staging. Two 4 MiB requests per lane bound the separate I/O pool at 32.
 pub const EXPERT_READ_WINDOW_BYTES: usize = 8 << 20;
+/// Bound disk concurrency and pinned staging in the shared native loader.
+pub const EXPERT_READ_LANES: usize = 16;
+pub const EXL3_READ_BANKS: usize = 2;
+pub const EXL3_READ_SCRATCH_FACTOR: usize = 64;
+
 const READ_CHUNK_BYTES: usize = 4 << 20;
 const READ_WORKERS: usize = 32;
 

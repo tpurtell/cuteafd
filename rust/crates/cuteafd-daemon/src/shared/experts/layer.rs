@@ -10,7 +10,7 @@ use cuteafd_loader::{OfficialV41Catalog, V41ExpertSelection};
 use std::ffi::c_void;
 
 // Bound disk concurrency and pinned staging independently of model layer count.
-pub(crate) const EXPERT_READ_LANES: usize = 16;
+pub(crate) use cuteafd_loader::EXPERT_READ_LANES;
 
 pub(crate) fn native_weight_windows(rect: crate::shared::experts::rtx::dense::Rect, device: i32,
     hidden: usize, intermediate: u32, projection: u32, dst: cuteafd_ffi::CuteafdDeviceBuffer,
