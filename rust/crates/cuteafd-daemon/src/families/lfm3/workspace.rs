@@ -181,13 +181,65 @@ impl<'a> Workspace<'a> {
         })
     }
 
-    pub fn qkv(&self, rows: usize) -> Result<[B; 3]> {
-        let q = rows * self.heads * 128 * 2;
-        let kv = rows * self.kv_heads * 128 * 2;
-        Ok([
-            view(self.projection, 0, q)?,
-            view(self.projection, q, kv)?,
-            view(self.projection, q + kv, kv)?,
-        ])
+    /// Disjoint `[qkvg, query]` views inside the shared `projection` plane
+    /// (`3 * channels` BF16 values per row). `qkvg_width < 2 * channels` for both
+    /// TP1 (`3088 < 4096`) and TP2 (`1544 < 2048`), keeping zero extra GPU bytes.
+    pub fn qkvg_and_query(&self, rows: usize) -> Result<[B; 2]> {
+        qkvg_and_query_views(self.projection, self.heads, self.kv_heads, rows)
+    }
+}
+
+fn qkvg_and_query_views(projection: B, heads: usize, kv_heads: usize, rows: usize) -> Result<[B; 2]> {
+    let channels = heads * 128;
+    let qkvg_width = (heads + 2 * kv_heads) * 128 + heads;
+    let qkvg_bytes = rows * qkvg_width * 2;
+    let query_offset = rows * 2 * channels * 2;
+    let query_bytes = rows * channels * 2;
+    debug_assert!(qkvg_bytes <= query_offset);
+    Ok([
+        view(projection, 0, qkvg_bytes)?,
+        view(projection, query_offset, query_bytes)?,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qkvg_and_query_views_are_disjoint_aligned_and_zero_overhead() -> Result<()> {
+        for ranks in [1usize, 2] {
+            let heads = 16 / ranks;
+            let kv_heads = 4 / ranks;
+            let layout = workspace_layout(
+                "lfm3.workspace.test",
+                ranks,
+                4096,
+                32768,
+                64,
+                KvFormats::default(),
+                39_924_736,
+            )?;
+            let proj_bytes = layout.view("projection").unwrap().bytes();
+            let proj = B {
+                ptr: 0x1000_0000usize as *mut std::ffi::c_void,
+                bytes: proj_bytes,
+                device_id: 0,
+                flags: 0,
+            };
+            for rows in [1usize, 7, 64, 4096] {
+                let [qkvg, query] = qkvg_and_query_views(proj, heads, kv_heads, rows)?;
+                let base = proj.ptr as usize;
+                let qkvg_end = (qkvg.ptr as usize - base) + qkvg.bytes;
+                let query_start = query.ptr as usize - base;
+                let query_end = query_start + query.bytes;
+                assert!(qkvg_end <= query_start, "ranks={ranks} rows={rows}");
+                assert!(query_end <= proj.bytes, "ranks={ranks} rows={rows}");
+                assert_eq!(qkvg.bytes, rows * cuteafd_ffi::lfm3::qkvg_width(ranks) * 2);
+                assert_eq!(query.bytes, rows * heads * 128 * 2);
+                assert_eq!((query.ptr as usize) % 256, 0);
+            }
+        }
+        Ok(())
     }
 }

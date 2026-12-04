@@ -14,3 +14,4 @@ pub mod qwen_dense;
 pub mod qwen4;
 pub mod ernie55_flash;
 pub mod ergo;
+pub mod lfm3;

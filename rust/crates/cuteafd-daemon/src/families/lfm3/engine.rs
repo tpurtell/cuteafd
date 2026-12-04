@@ -628,10 +628,16 @@ impl<'a> Engine<'a> {
             }
         };
         let rank_head = |rank: &Rank<'a>, widen_to_f32: Option<B>| -> Result<()> {
-            if let Some(last) = finish_layer {
-                rank.finish_block(last, count, finish_sum(rank))?;
-            }
-            let logits = rank.logits(rows.clone(), live)?;
+            let logits = match finish_layer {
+                Some(last) if can_graph => {
+                    rank.finish_block_and_logits(last, count, finish_sum(rank))?
+                }
+                Some(last) => {
+                    rank.finish_block(last, live, finish_sum(rank))?;
+                    rank.logits(rows.clone(), live)?
+                }
+                None => rank.logits(rows.clone(), live)?,
+            };
             if let Some(f32_out) = widen_to_f32 {
                 // SAFETY: logits writes count * 128000 BF16 values on lead before widening on the same stream.
                 rank.stream.device.run(|| unsafe {
@@ -794,12 +800,7 @@ impl PrefillHooks for Step<'_, '_> {
             } else {
                 rank.work.delta
             };
-            let work = || {
-                if prev_ffn {
-                    rank.finish_block(layer - 1, rows, sum)?;
-                }
-                rank.operator_partial(layer, tables)
-            };
+            let work = || rank.operator_partial(layer, tables, prev_ffn.then_some(sum));
             if let Some(bank) = self.graphs {
                 let full = matches!(
                     rank.weights.blocks[layer].operator,

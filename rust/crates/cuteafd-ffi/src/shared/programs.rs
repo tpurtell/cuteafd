@@ -393,7 +393,8 @@ impl<'a> Programs<'a> {
                 .with_context(|| format!("manifest program {name} is not in the library"))?;
             if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry)
                 .and_then(|()| crate::qwen4::validate_record_entry(name, entry))
-                .and_then(|()| crate::inkling2::records::validate_entry(name, entry)) {
+                .and_then(|()| crate::inkling2::records::validate_entry(name, entry))
+                .and_then(|()| crate::lfm3::validate_record_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
             }
             let pointers: Vec<String> = entry["pointers"].as_array().context("pointers")?
