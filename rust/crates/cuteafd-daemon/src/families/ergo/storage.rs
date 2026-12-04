@@ -98,7 +98,9 @@ impl Metadata {
         prefill: bool,
     ) -> Result<Self> {
         ensure!(
-            !sequences.is_empty() && ring_rows > 0 && (!prefill || sequences.len() == 1),
+            !sequences.is_empty()
+                && ring_rows > 0
+                && (!prefill || sequences.len() == 1 || sequences.len() <= layout.decode_rows),
             "Ergo step geometry"
         );
         let count = sequences
@@ -173,7 +175,7 @@ impl Metadata {
                 }
             }
             if prefill {
-                out.page_table = table;
+                out.page_table.extend_from_slice(&table);
             }
         }
         Ok(out)
@@ -297,10 +299,18 @@ impl<'a> StepStorage<'a> {
                         .copy_h2d_reserved(buffer, &i64_bytes, stream)?;
                 }
             }
-            for (name, values) in [("seq_first", &m.seq_first), ("page_table", &m.page_table)] {
+            let page_table_bank = if m.shared && m.page_table.len() > m.table_stride {
+                self.layout.decode_bank()
+            } else {
+                bank
+            };
+            for (name, target_bank, values) in [
+                ("seq_first", bank, &m.seq_first),
+                ("page_table", page_table_bank, &m.page_table),
+            ] {
                 i32_bytes.clear();
                 i32_bytes.extend(values.iter().flat_map(|v| v.to_ne_bytes()));
-                let buffer = self.plane(bank, name)?;
+                let buffer = self.plane(target_bank, name)?;
                 ensure!(
                     i32_bytes.len() <= buffer.bytes,
                     "Ergo metadata source exceeds plane"
@@ -480,6 +490,36 @@ mod tests {
             )
             .is_err()
         );
+        // Packed multi-sequence prefill retains per-sequence seq_first and one row per sequence in page_table.
+        let packed = Metadata::build(
+            &layout,
+            &[
+                Sequence {
+                    slot: 0,
+                    start: 10,
+                    rows: 100,
+                    pages: &a,
+                },
+                Sequence {
+                    slot: 2,
+                    start: 511,
+                    rows: 70,
+                    pages: &b,
+                },
+            ],
+            ring,
+            4,
+            64,
+            4096,
+            true,
+        )?;
+        assert!(packed.shared);
+        assert_eq!(packed.rows(), 170);
+        assert!(packed.seq_first[..100].iter().all(|&v| v == 0));
+        assert!(packed.seq_first[100..].iter().all(|&v| v == 100));
+        assert_eq!(packed.page_table.len(), 2 * 64);
+        assert_eq!(&packed.page_table[..a.len()], &a.iter().map(|&p| p as i32).collect::<Vec<_>>());
+        assert_eq!(&packed.page_table[64..64 + b.len()], &b.iter().map(|&p| p as i32).collect::<Vec<_>>());
         Ok(())
     }
 }
