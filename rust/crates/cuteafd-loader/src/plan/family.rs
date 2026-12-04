@@ -240,7 +240,7 @@ pub trait Family: Sync {
     }
 }
 
-static REGISTRY: [&dyn Family; 20] = [
+static REGISTRY: [&dyn Family; 21] = [
     &super::families::deepseek::DEEPSEEK_V41,
     &super::families::deepseek::DEEPSEEK_V4,
     &super::families::glm::GLM5,
