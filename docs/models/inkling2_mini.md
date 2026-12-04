@@ -115,3 +115,4 @@ MXFP8 unchanged since `#430` (`306d4902be`) — strictly monotonic in `us/row`, 
 | Version | Date | Change | Basic eval |
 | --- | --- | --- | --- |
 | v7 | 2026-11-28 | Published benchmarks | <a href="../../benchmarks/inkling2_mini/2026-11-28-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx/report.svg"><img src="../../benchmarks/inkling2_mini/2026-11-28-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx/card.svg" width="360" alt="Inkling-2-Mini (fp8-tensor/ue8m0+nvfp4-g16-amax) (1× RTX)"></a> |
+| v8 | 2026-12-04 | Published benchmarks | <a href="../../benchmarks/inkling2_mini/2026-12-04-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx/report.svg"><img src="../../benchmarks/inkling2_mini/2026-12-04-smoke-inkling-2-mini-1rtx-inkling2-mini-1x-rtx/card.svg" width="360" alt="Inkling-2-Mini (fp8-tensor/ue8m0+nvfp4-g16-amax) (1× RTX)"></a> |

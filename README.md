@@ -39,50 +39,55 @@ record **8K w/tail**: three served prefill units plus 40 tokens (8,296 at
 2,752 rows/unit), omitted from card images and README tables.
 Decode and agentic-session workloads are unchanged.
 
-## What's new in v7.0.0
+## What's new in v8.0.0
 
-- **Hy4 and Hy4-flash:** Tencent Hunyuan 4 and its Flash variant arrive as
-  EXL3 K4 multi-core checkpoints with MUL1 routed experts. Each ships with its
-  bundled ViT vision tower and DFly2 drafter, both on by default, and all four
-  core views. Hy4 runs on 1× RTX + 4 Sparks or 2× RTX + 6 Sparks. Hy4-flash
-  runs on one or two RTX alone, or with up to six Sparks. On two GPUs it splits
-  DSA attention by context and the drafter by tensor parallelism.
-- **Inkling 2 Mini:** CuteAFD's first looped transformer, with native NVFP4
-  and MXFP8 experts and its bundled vision tower. It runs on a single RTX and
-  drafts with DFlash2 by default.
-- **Decode CUDA graphs in every family, with a measured budget:**
-  - **On everywhere:** every family and layout now decodes and verifies from
-    CUDA graphs by default. `DECODE_GRAPHS=on|off` is one typed switch in
-    serve, golden and `cuteafd plan`. No layout falls back to an eager decode.
-  - **Budget from measurement:** each GPU's graph budget comes from a
-    measured working-set census of that family and layout at its shipping
-    settings. The soft cap is the single-request working set plus headroom.
-    The hard reserve adds room for the largest single capture, and admission
-    charges it before sizing the KV pool.
-  - **Reuse before recapture:** inside the budget, graphs are captured once
-    and replayed. When a new shape needs room, the cache reuses a compatible
-    cold graph by updating it in place, rather than capturing another. Older
-    graphs are evicted only under memory pressure, and a miss past the hard
-    limit runs eagerly for that step instead of failing.
-  - **Exact shapes:** Inkling 2, GLM Flash and Qwen 3.8 replace bucketed graph
-    ladders with exact-row graphs, so a batch never pays for padding rows.
-- **Bigger decode batches:** `DECODE_ROWS` is one decode/verify row budget for
-  every family. It goes up to 128 rows on most families and 256 on V4.1. On a
-  single RTX, V4.1 runs one decode lane of up to 64 requests.
-- **MUL1 EXL3 checkpoints:** routed experts and dense core views in the MUL1
-  codebook load on Sparks and with RTX onboarding. They run the same fast K8/K6
-  kernels as MCG. New checkpoint: GLM 5.3 Flash EXL3 K4 MC MUL1.
-- **Faster, more accurate speculation:**
-  - one calibrated keep rule in every family;
-  - copy drafting from a request's own history;
-  - on two RTX GPUs, drafters split across both GPUs by default for GLM 5.3,
-    GLM Flash, Mistral Large 4, Hy4 and Hy4-flash.
-- **More room on Sparks and for vision:** `SPARK_CARVEOUT=auto` stores routed
-  experts in the GB10 display carveout when spark-attic is installed, which
-  frees about 2 GiB per Spark. `VISION=auto` loads a family's bundled tower
-  whenever the KV pool still meets `KV_MIN_TOKENS`.
+- **ERNIE 5.5 Flash:** an EXL3 K4 multi-core checkpoint with MUL1 routed
+  experts (top-10 of 512) and all four core views. It runs on 1× RTX + 2
+  Sparks or on two RTX alone, and drafts with its bundled dSpark by default,
+  split across both GPUs on two RTX. On two RTX, each GPU holds three of the
+  six MLA-DSA layers. Serving is text only, with tool calls, structured
+  outputs and the Messages, Responses and Realtime routes.
+- **Integer KV caches:**
+  - **Per-kind keys:** `KV_CACHE` is replaced by `MLA_KV_CACHE`,
+    `GQA_KV_CACHE`, `SWA_KV_CACHE` and `DRAFT_KV_CACHE`, with no aliases. A
+    key for a cache the family doesn't have is refused with the keys it does
+    have.
+  - **Formats:** `i8` and `i4` records use per-64 asymmetric integer storage
+    with FP16 scales. MLA caches take `i8`, `i8:i8`, `i4` and `i4:i8`; GQA
+    caches take `i8`, `i8:i4` and `i4`; sliding-window rings and most drafter
+    rings take `i8`.
+  - **New `i8` defaults:** Muse Spark, Hy4-flash, dense Qwen, Inkling 2 Small
+    and Mini, and ERNIE store `i8` KV by default, as do dense Qwen's dSpark
+    and MiMo's DFlash2 drafter rings. Every other family keeps its v7 default.
+  - **Refused setups:** untested settings are refused by the launcher,
+    `cuteafd plan` and the server before a `--restart` stops the running
+    service.
+- **Faster prefill and decode kernels:**
+  - warp-specialized BF16 prefill for dense projections in K8, K6, K5 and K4
+    core views;
+  - NVFP4 Spark experts fuse FC1 on V4.1's TP4 shards, and Hy4-flash Spark
+    prefill runs about 7% faster per layer at 4,096 rows;
+  - for ERNIE, tuned EXL3 K4 MUL1 routed MoE on RTX and Spark, a dual router
+    with a third less tensor-core work, fused mHC norm, post and pre, and
+    split-K MLA-DSA and HCA attention. The faster mHC kernels also serve
+    DeepSeek V4 and V4.1, GLM and Hy4;
+  - integer-KV attention for decode, verify and prefill, with split-K
+    long-context decode on Muse Spark and dense Qwen 27B.
+- **Prefix-cache eviction:** host eviction no longer sorts every stored
+  snapshot. With 3,184 long shared-prefix snapshots resident, making room for
+  a new store went from about 620 ms to under 1 ms.
+- **Structured outputs and token counting:** Messages and Responses use the
+  same native constraints as Chat Completions, including `json_schema`,
+  `json_object` and strict tools where the model's encoding supports them.
+  `POST /v1/bench/count_tokens` counts a Chat Completions body with the served
+  tokenizer, so exact-length benchmark prompts work with the gateway off.
+- **Benchmark cards:** a two-GPU split is labelled by its resolved attention
+  placement (heads, layers or context) instead of always "head split", and
+  `bench export` re-labels saved reports. Timed decode prompts start with a
+  fixed tag instead of a random one, so C1 compares across launches; cards
+  record the prompts and their SHA-256.
 
-Full notes: [v7.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v7.0.0) ·
+Full notes: [v8.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v8.0.0) ·
 [all releases](https://github.com/tpurtell/cuteafd/releases)
 
 ## Models

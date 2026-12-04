@@ -33,6 +33,7 @@ prefill (tok/s), generated-row KL and top-1, admitted KV pool and readiness.
 
 | Core view | Build | C1 / C16 / 8K tok/s | KL, top-1 | KV pool tokens | Readiness |
 | --- | --- | --- | --- | ---: | ---: |
+| v8 | 2026-12-04 | Published benchmarks | <a href="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg" width="360" alt="ERNIE-5.5-Flash-Preview-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" width="360" alt="ERNIE-5.5-Flash-Preview-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
 | `k8-compact` (card) | `0ca07cb2` | 308.5 / 735.3 / 5,059 | 0.0147, 97.50% | 6,365,184 | 47.3 s |
 | `original` | `b22f45ad` | 271.6 / 739.8 / 5,212 | 0.0162, 97.73% | 4,827,648 | 49.5 s |
 | `k6-compact` | `0ca07cb2` | 298.4 / 634.7 / 4,970 | 0.0163, 97.68% | 6,777,088 | 44.8 s |
@@ -42,3 +43,8 @@ All four views pass the quality gate, speculation lossless and the template
 and tool-call checks. The `original` view admits a smaller pool because its
 BF16 core is larger. The `fp8-compact` readiness is a single launch; its cause
 is not known.
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
