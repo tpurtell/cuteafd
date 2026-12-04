@@ -166,8 +166,7 @@ impl Opened {
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mut transport = Vec::new();
         if !remote.is_empty() {
-            let peers = args.peers.as_deref().context("Qwen remote layer without Spark peers")?.split(',')
-                .map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
+            let peers = parse_peers(args)?;
             let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
@@ -176,7 +175,7 @@ impl Opened {
                 Some(catalog), &working, peers.len(), super::admission::spark_model(
                     cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?,
                     args.prefill_wave_rows(), args.resolved_prefill()?.waves,
-                    decode_rows, self.checkpoint.spark_input_is_bf16())?, None)?.select(&peers)?;
+                    decode_rows, self.spark_bf16())?, None)?.select(&peers)?;
             let link = devices[0].run(|| self.spark_link(args, &peers))?;
             transport.push(RefCell::new(link));
         }
@@ -197,9 +196,11 @@ impl Opened {
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
             "Qwen4 MoE device, stream and program owners differ");
-        ensure!(admitted.placement.layers.iter().all(|assignment|
-            assignment.experts != cuteafd_loader::placement::ExpertHome::Spark),
-            "Qwen4 MoE Spark expert ranks are not installed by the shared expert service yet");
+        let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
+            (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+        ensure!(remote.iter().copied().eq(layers.len()..layers.len() + remote.len())
+            && layers.len() + remote.len() == self.cfg.layers,
+            "Qwen4 MoE Spark ranks hold every target layer past the onboarded prefix");
         let mtp = admitted.draft_budget > 0;
         ensure!(!mtp || gpus == 1, "Qwen4 MoE TP2 MTP experts have no shared draft owner yet");
         let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
@@ -258,7 +259,21 @@ impl Opened {
         };
         let mtp = draft.map(|set| rtx::pair::Whole::with_combine(&self.library, devices[0].id,
             Box::new(Qwen4MoeRank::new(set)?), self.cfg.hidden, rows, combine)).transpose()?.map(engine::MtpExperts::Whole);
-        Ok(engine::HybridExperts { local, local_layers: layers, transport: Vec::new(), mtp, terminal: None })
+        let mut transport = Vec::new();
+        if !remote.is_empty() {
+            let peers = parse_peers(args)?;
+            let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
+                spark_ranks: peers.len(), prefill_lanes: 1 };
+            let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
+                cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+            // Each rank mounts its own unit-major arena; admission reconciles every rank's
+            // reported arena bytes and sealed unit-map slices before any link connects.
+            crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
+                super::admission::moe_spark_model(args.prefill_wave_rows(), args.resolved_prefill()?.waves,
+                    decode_rows)?)?.select(&peers)?;
+            transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
+        }
+        Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }
 
     fn spark_link<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr])
@@ -272,9 +287,14 @@ impl Opened {
             u32::try_from(rows_for_link(args, shape))?)?;
         link.enable_terminal_ownership(self.library.clone())?;
         link.bootstrap(&engine::spark_session_shape(&self.cfg, args.prefill_wave_rows(),
-            self.checkpoint.spark_input_is_bf16())?)?;
+            self.spark_bf16())?)?;
         Ok(link)
     }
+}
+
+fn parse_peers(args: &EngineArgs) -> Result<Vec<std::net::SocketAddr>> {
+    Ok(args.peers.as_deref().context("Qwen remote layer without Spark peers")?.split(',')
+        .map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?)
 }
 
 fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader::serving_capacity::PrefillShape>) -> usize {

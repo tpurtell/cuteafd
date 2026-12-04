@@ -79,7 +79,7 @@ impl Opened {
         let host_embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host {
             u64::try_from(cuteafd_loader::families::qwen4::weight_layout::embedding_table_bytes(&self.checkpoint)?)?
         } else { 0 };
-        let host = admission::host_owners(args, &self.cfg, layers, mtp, 2, sparks, self.checkpoint.spark_input_is_bf16(),
+        let host = admission::host_owners(args, &self.cfg, layers, mtp, 2, sparks, self.spark_bf16(),
             ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
         let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs { decode_graphs: args.decode_graphs, target_pool: None,
         experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
@@ -181,7 +181,7 @@ impl Opened {
         engine.use_graphs = args.decode_graphs;
         engine.prefill_shape = args.prefill_shape()?;
         engine.attention_plan = plan;
-        engine.spark_bf16 = self.checkpoint.spark_input_is_bf16();
+        engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         engine.install_hybrid(hybrid, &placement, cuteafd_loader::placement::HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
             row_bytes: self.cfg.hc_width() as u64 * 2, rows: rows as u64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader::placement::TerminalHome::AttentionOwner })?;

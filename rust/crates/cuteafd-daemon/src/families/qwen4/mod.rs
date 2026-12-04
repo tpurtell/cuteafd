@@ -315,6 +315,12 @@ impl Opened {
     fn fp8(&self) -> Option<&Fp8ExpertTensors> {
         self.experts.as_ref().and_then(|c| c.fp8())
     }
+
+    /// Whether Spark ranks take BF16 rows: always for Qwen4 MoE, whose ranks reply the
+    /// BF16 combined sum; otherwise as the checkpoint's expert inputs require.
+    pub(super) fn spark_bf16(&self) -> bool {
+        self.cfg.architecture == Qwen4Architecture::Moe || self.checkpoint.spark_input_is_bf16()
+    }
 }
 
 fn required_fp8_programs(args: &EngineArgs, decode_rows: usize) -> Vec<String> {
@@ -800,7 +806,7 @@ impl Opened {
         engine.use_graphs = args.decode_graphs;
         engine.prefill_shape = prefill_shape;
         engine.attention_plan = attention_plan;
-        engine.spark_bf16 = self.checkpoint.spark_input_is_bf16();
+        engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         if args.shared_only {
             engine.set_experts(engine::Experts::SharedOnly);
