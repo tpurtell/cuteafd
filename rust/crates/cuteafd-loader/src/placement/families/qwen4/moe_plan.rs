@@ -4,7 +4,10 @@ mod core;
 mod expert;
 pub use self::core::CorePrograms;
 use super::{
-    host::PleHost,
+    host::{
+        mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_quota, scoring_logits_bytes_rows,
+        HostMemory, PleHost, QwenHost, UploadInputs,
+    },
     moe_experts::{
         programs::{ProgramError, SlotWorkspace},
         ExpertArena, ExpertHome,
@@ -30,6 +33,8 @@ pub use expert::ExpertPrograms;
 use std::{collections::BTreeSet, path::Path};
 
 const UNIT: u64 = QWEN_UNIT_ROWS as u64;
+/// Rows of one decode or verify step.
+const DECODE_ROWS: usize = 64;
 const DRAFT: Lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
 /// The shared step allocator's smallest device buffer.
 const STEP_BUFFER_MINIMUM: u64 = 256;
@@ -57,6 +62,9 @@ pub struct Shape {
     /// Retained checkpoint bytes per coordinator. Unset uses the shared default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_weight_limit: Option<u64>,
+    /// Host prefix tier quota as `--host-cache-bytes` states it: unset is automatic, zero disables it.
+    #[serde(default)]
+    pub host_cache_bytes: Option<u64>,
 }
 
 impl Shape {
@@ -80,7 +88,6 @@ pub enum Unqualified {
     DeviceContextAndSelectedModuleResidency(Location),
     GraphWorkingSet(Location),
     TransferSlotsAndCompletions(Location),
-    HostPrefixAndScheduler,
     CoreWeightUploadStaging(Location),
     SparkRankAttestation { rank: usize, world: usize },
     BundledVisionTowerAndWorkspace(Location),
@@ -203,6 +210,67 @@ impl Model {
     ) -> Result<Study> {
         QwenMoe::new(self, s, budgets, expert, core)?.admit()
     }
+}
+
+/// The shared Qwen coordinator host owners, by the formulas the live Qwen engine admits:
+/// the preloaded PLE table with its mapped-row owners, every attention owner's retained
+/// step uploads, pinned and scoring logits and the host prefix tier. Spark transport and
+/// a bundled tower's media cache stay with their own unqualified owners.
+fn host_owners(
+    cfg: &Qwen4Config,
+    s: &Shape,
+    table: u64,
+    memory: HostMemory,
+    context: u64,
+    remote: bool,
+) -> Result<QwenHost> {
+    let vocab = cfg.vocab_size as u64;
+    let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
+    ensure!(mapped, "Qwen4 MoE requires its checkpoint PLE table");
+    let ple = PleHost::new_with_decode_rows(
+        cfg,
+        s.prefill_rows as u64,
+        1,
+        (cfg.ple_dim / cfg.ple_rows()) as u64,
+        DECODE_ROWS,
+    )?;
+    let uploads = UploadInputs {
+        prefill_rows: s.prefill_rows,
+        waves: 1,
+        spark: remote,
+        mtp: s.mtp && cfg.mtp_layers > 0,
+        ple_ids: false,
+        packed_decode_tables: s.rtx == 1,
+    };
+    let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, DECODE_ROWS)?;
+    let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
+        (0, 0)
+    } else {
+        prefix_quota(
+            prefix_geometry(cfg, cfg.layers, s.mtp, GqaRowServingLayout::Fp8)?,
+            s.host_cache_bytes,
+            context,
+            s.sequences.into(),
+            memory.total,
+        )?
+    };
+    Ok(QwenHost {
+        memory,
+        ple: Some(ple),
+        uploads: vec![bounds; s.rtx],
+        mtp_upload,
+        pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, DECODE_ROWS)?,
+        mtp_pinned_logits: mtp_pinned_logits_bytes(false, uploads.mtp, vocab)?,
+        scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, DECODE_ROWS)?,
+        prefix_quota,
+        prefix_chunk,
+        loaded_media_cache: 0,
+        host_embedding: 0,
+        // A fully preloaded table never starts the process table reactor.
+        table_reactor: 0,
+        preloaded_tables: table,
+        spark: [0; 3],
+    })
 }
 
 /// The routed sets one physical rank holds for one onboarded prefix.
@@ -409,35 +477,27 @@ impl<'a> QwenMoe<'a> {
                 rank_sets: vec![(0..s.sparks as u8).collect()],
             });
         }
-        let always = Activation::always();
         let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
         ensure!(
             table.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
             "unexpected PLE table scale"
         );
-        let ple =
-            PleHost::new_with_decode_rows(cfg, s.prefill_rows as u64, 1, (cfg.ple_dim / cfg.ple_rows()) as u64, 64)?;
-        for (id, loc, bytes, cat) in [
-            ("host-table", Location::HOST, table, Category::Tables),
-            ("pinned-staging", Location::PINNED, ple.staging, Category::Staging),
-            ("worker", Location::HOST, ple.worker, Category::Staging),
-            ("row-cache", Location::HOST, ple.row_cache, Category::Workspace),
-        ] {
-            add(
-                &mut c,
-                format!("qwen4moe.ple.{id}"),
-                loc,
-                cat,
-                Lifetime::RESIDENT,
-                ByteCurve::fixed(bytes, max),
-                &always,
-            )?;
-        }
+        let host = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
+        let memory = HostMemory { total: host.physical_bytes, available: host.available()? };
+        let context = match self.context.pin {
+            Pin::Exact(tokens) => tokens,
+            Pin::Auto => self.context.maximum,
+        };
         for (choice, owners) in self.profiles.iter().enumerate() {
             self.model.core_profile(&mut c, s, owners, self.core, &Activation::choice(0, choice))?;
         }
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
+            let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
+            for mut component in host_owners(cfg, s, table, memory, context, remote)?.components(max)? {
+                component.activation = act.clone();
+                c.components.push(component);
+            }
             for rank in self.rank_experts(prefix)? {
                 for a in &rank.arenas {
                     a.add_to_contract(&mut c, act.clone())?;
@@ -508,7 +568,6 @@ impl<'a> QwenMoe<'a> {
                 gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
             }
         }
-        gaps.insert(Unqualified::HostPrefixAndScheduler);
         if s.vision {
             gaps.insert(Unqualified::BundledVisionTowerAndWorkspace(if s.sparks > 0 {
                 Location { device: Device::Spark(0), domain: Domain::Managed }
@@ -731,6 +790,7 @@ mod tests {
             retained_marks: 1,
             pool_pin: None,
             resident_weight_limit: None,
+            host_cache_bytes: None,
         }
     }
 
@@ -764,6 +824,66 @@ mod tests {
                 assert!(planes > routed + logits * cfg.vocab_size as u64 * 4);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_owners_are_the_shared_qwen_host_ledger() -> Result<()> {
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let memory = HostMemory { total: 128 << 30, available: 120 << 30 };
+        let table = 1 << 30;
+        let owners = |s: &Shape| -> Result<Vec<Component>> {
+            Ok(host_owners(&cfg, s, table, memory, 262_144, true)?.components(4096)?)
+        };
+        let allocation = |components: &[Component], id: &str| {
+            components.iter().find_map(|c| match &c.kind {
+                ComponentKind::Allocation { template, .. } if template.id == id => {
+                    Some((template.location, template.category, c.bytes.at(1).unwrap()))
+                }
+                _ => None,
+            })
+        };
+        let mut s = shape();
+        let auto = owners(&s)?;
+        assert_eq!(
+            allocation(&auto, "qwen.host.tables.preloaded"),
+            Some((Location::HOST, Category::Tables, table))
+        );
+        for id in ["qwen.host.ple.staging", "qwen.host.ple.worker", "qwen.host.ple.row_cache"] {
+            assert!(allocation(&auto, id).is_some(), "missing {id}");
+        }
+        assert_eq!(
+            allocation(&auto, "qwen.host.logits.pinned").map(|(_, _, bytes)| bytes),
+            Some(pinned_logits_bytes_rows(1, cfg.vocab_size as u64, DECODE_ROWS)?)
+        );
+        assert_eq!(
+            allocation(&auto, "qwen.host.logits.scoring").map(|(_, _, bytes)| bytes),
+            Some(scoring_logits_bytes_rows(64, cfg.vocab_size as u64, DECODE_ROWS)?)
+        );
+        let uploads = |components: &[Component]| {
+            components.iter().filter(|c| matches!(c.kind, ComponentKind::Allowance(_))).count()
+        };
+        assert_eq!(uploads(&auto), 2);
+        let prefix = |components: &[Component]| {
+            components
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    ComponentKind::Allocation { template, .. } if template.category == Category::Prefix => {
+                        Some(c.bytes.at(1).unwrap())
+                    }
+                    _ => None,
+                })
+                .sum::<u64>()
+        };
+        assert!(prefix(&auto) > 0);
+        assert!(!auto.iter().any(|c| matches!(&c.kind,
+            ComponentKind::Allocation { template, .. } if template.category == Category::Transport)));
+        s.host_cache_bytes = Some(0);
+        assert_eq!(prefix(&owners(&s)?), 0);
+        s.rtx = 2;
+        assert_eq!(uploads(&owners(&s)?), 4);
         Ok(())
     }
 
@@ -831,9 +951,12 @@ mod tests {
         assert!(!result.unqualified.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { .. })));
         let allocations = &result.known.facts.allocations;
         assert_eq!(
-            allocations.iter().filter(|a| a.id == "qwen4moe.ple.host-table").map(|a| a.bytes).collect::<Vec<_>>(),
+            allocations.iter().filter(|a| a.id == "qwen.host.tables.preloaded").map(|a| a.bytes).collect::<Vec<_>>(),
             [20_480_458_752]
         );
+        for id in ["qwen.host.ple.staging", "qwen.host.logits.pinned", "qwen.host.logits.scoring", "qwen.host.prefix.0"] {
+            assert!(allocations.iter().any(|a| a.id == id), "missing shared host owner {id}");
+        }
         assert_eq!(
             allocations
                 .iter()
