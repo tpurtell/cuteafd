@@ -168,6 +168,67 @@ pub(crate) fn selector_ready(
     Ok(())
 }
 
+fn check_sample_bounds(
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+    rank: usize,
+    device: i32,
+    observed: u64,
+    tracked: u64,
+) -> Result<()> {
+    use cuteafd_loader::placement::planner::{Phase, reconcile_usage};
+    let budget = format!("rtx{rank}");
+    reconcile_usage(plan, &budget, Phase::Ready, observed)?;
+    let charge = plan
+        .phases
+        .iter()
+        .find(|p| p.budget == budget && p.phase == Phase::Ready)
+        .ok_or_else(|| anyhow::anyhow!("Ergo allocating Ready phase missing"))?;
+    let bound = charge
+        .owned
+        .checked_add(charge.opaque)
+        .ok_or_else(|| anyhow::anyhow!("Ergo Ready bound overflow"))?;
+    ensure!(
+        tracked <= bound,
+        "Ergo Ready device ledger tracked {tracked} B exceeds allocating bound {bound} B on {budget} (gpu {device})"
+    );
+    tracing::info!(
+        rank,
+        device,
+        observed,
+        owned = charge.owned,
+        opaque = charge.opaque,
+        tracked,
+        "Ergo measured Ready usage bounded by allocating fit"
+    );
+    Ok(())
+}
+
+/// A real post-load CUDA sample bounds actual occupied bytes and tracked device
+/// allocations against the same sampled-baseline allocating fit before
+/// signaling readiness, failing closed on any capacity overrun. The allocation
+/// ledger also retains every named owner (and shared Ready/First reports emit
+/// diagnostic reconciliation provenance). Not a GPU numerical or latency check.
+pub(crate) fn check_usage(
+    library: &cuteafd_ffi::NativeLibrary,
+    physical: &[i32],
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<()> {
+    use crate::shared::inventory::InventoryPhase;
+    use cuteafd_ffi::memory_ledger::{self, Space};
+    let measured =
+        RuntimeInventory::measure(library, physical, InventoryPhase::PostLoad, |_| Ok(()))?;
+    let ledger = memory_ledger::snapshot();
+    for (rank, gpu) in measured.gpus.iter().enumerate() {
+        let observed = gpu
+            .total_bytes
+            .checked_sub(gpu.free_bytes)
+            .ok_or_else(|| anyhow::anyhow!("invalid Ergo Ready physical sample"))?;
+        let tracked = u64::try_from(ledger.total(Space::Device, gpu.device))?;
+        check_sample_bounds(plan, rank, gpu.device, observed, tracked)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,14 +244,142 @@ mod tests {
         assert!(publish < cache);
         assert!(serve[publish..cache].contains("library.loaded_path()"));
         assert!(serve[publish..cache].contains("&admitted,"));
+        let check = serve.find("super::ready::check_usage(").unwrap();
+        let ready = serve.find("initialized((").unwrap();
+        assert!(
+            check < ready,
+            "Ergo fail-closed Ready bound check must run before signaling readiness"
+        );
         // The assertion must not match its own string literal in this module.
-        let ready = include_str!("ready.rs");
-        let production = ready.split_once("#[cfg(test)]").expect("ready.rs test boundary").0;
+        let ready_src = include_str!("ready.rs");
+        let production = ready_src.split_once("#[cfg(test)]").expect("ready.rs test boundary").0;
         assert!(production.contains("reserve::log_plan(&admitted.solved,"));
         assert_eq!(serve.matches(r#"memory_report::log("ready")"#).count(), 1);
         // The Ergo adapter enters the same post-retire First hook used by
         // Qwen-family runtimes, rather than instating another sample point.
         assert!(include_str!("scheduler.rs").contains("common::schedule("));
+    }
+
+    #[test]
+    fn ready_bound_enforcement_fails_closed_when_observed_or_tracked_exceeds_fit() -> Result<()> {
+        use cuteafd_core::spark_reply::SparkReplyFormats;
+        use cuteafd_loader::{
+            families::ergo::{ErgoConfig, cache::ErgoCacheLayout, core::CoreInventory, weight_layout},
+            placement::{
+                self, Onboard, PoolFacts, PoolMemory, ResidentWeights, families::ergo as fit,
+                planner::{Context, EmbeddingHome, Operation, Phase, PrefillShape, serving::BlasHead},
+            },
+            plan::{PlanInput, testing},
+            serving_capacity::prefill_waves::PrefillPlan,
+        };
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir()?;
+        testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = PlanInput::open(dir.path())?;
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, cp)?;
+        let catalog = input.expert_catalog()?;
+        let cache = ErgoCacheLayout::new(&cfg, 2)?;
+        let context = 262_144u64;
+        let mut pool_facts = PoolFacts::new(Context::resolve(context, Some(context)), None, 64);
+        pool_facts.memory = cache
+            .geometry
+            .ranks
+            .iter()
+            .map(|r| PoolMemory {
+                available_bytes: 512 * GIB,
+                bytes_per_unit: r.persistent_unit_bytes,
+            })
+            .collect();
+        let pool = placement::prepare_pool(pool_facts)?;
+        let prefill = PrefillPlan {
+            unit_rows: 1024,
+            waves: 1,
+            span_rows: 1024,
+        };
+        let projections = weight_layout::projections_with_manifest(
+            &cfg,
+            &core,
+            2,
+            prefill.unit_rows as usize,
+            None,
+        )?;
+        let prepared = fit::ProductionInput {
+            full_format: cache.full_format,
+            sliding_format: cache.sliding_format,
+            cfg: &cfg,
+            core: &core,
+            projections,
+            catalog,
+            budgets: (0..2)
+                .map(|gpu| {
+                    fit::planned_budget(
+                        gpu,
+                        512 * GIB,
+                        512 * GIB,
+                        placement::reserve::gpu("ergo"),
+                        placement::ArchContext::for_device(
+                            "sm_120",
+                            placement::inventory::PRO_TOTAL_BYTES,
+                        )
+                        .context_bytes,
+                    )
+                })
+                .collect(),
+            host: fit::HostInput {
+                total: 512 * GIB,
+                available: 512 * GIB,
+                reserve: 8 << 30,
+                prefix_bytes: Some(0),
+                prefix_entries: 0,
+                device_sampling: true,
+            },
+            prefill,
+            bf16_target_head: BlasHead::Gemm,
+            embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
+            slots: 16,
+            decode_rows: 64,
+            mark_slots: 0,
+            context,
+            pool,
+            partial_reply_formats: SparkReplyFormats::default(),
+            local: fit::LocalPackage::Installed(134_283_968),
+            fixed: Vec::new(),
+            decode_graphs: true,
+        }
+        .prepare()?;
+        let admitted = prepared.admit(fit::production_request(
+            Context::resolve(context, Some(context)),
+            None,
+            Onboard::Layers(63),
+            PrefillShape {
+                rows: prefill.unit_rows,
+                waves: prefill.waves,
+            },
+            Operation::Serving,
+            Some(ResidentWeights(512 * GIB)),
+            SparkReplyFormats::default(),
+        ))?;
+        let charge = admitted
+            .solved
+            .phases
+            .iter()
+            .find(|p| p.budget == "rtx0" && p.phase == Phase::Ready)
+            .unwrap();
+        let bound = charge.owned + charge.opaque;
+        check_sample_bounds(&admitted.solved, 0, 0, bound, charge.owned)?;
+        let rtx1 = admitted
+            .solved
+            .phases
+            .iter()
+            .find(|p| p.budget == "rtx1" && p.phase == Phase::Ready)
+            .unwrap();
+        check_sample_bounds(&admitted.solved, 1, 1, rtx1.owned + rtx1.opaque, rtx1.owned)?;
+        assert!(check_sample_bounds(&admitted.solved, 0, 0, bound + 1, charge.owned).is_err());
+        assert!(check_sample_bounds(&admitted.solved, 0, 0, bound, bound + 1).is_err());
+        assert!(check_sample_bounds(&admitted.solved, 2, 2, bound, charge.owned).is_err());
+        Ok(())
     }
 
     #[test]

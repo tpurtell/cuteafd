@@ -356,7 +356,7 @@ fn start(
             );
             Ok(())
         },
-        |_cfg, adapter, _library, meta, policies, devices| {
+        |_cfg, adapter, library, meta, policies, devices, solved| {
             // Reserve and validate selector/prefix owners on the scheduler's allocator
             // before reporting readiness, not from an estimated second solve.
             publish_resolved_settings(
@@ -383,7 +383,10 @@ fn start(
                     args.decode_share,
                     args.loop_abort.config(),
                     args.token_select,
-                    || initialized((meta.shape.context, meta.onboarded, meta.active_sparks)),
+                    || {
+                        super::ready::check_usage(library, &physical, solved)?;
+                        initialized((meta.shape.context, meta.onboarded, meta.active_sparks))
+                    },
                 )
             })
         },
@@ -410,6 +413,7 @@ pub(super) fn with_runtime<T>(
         MountedMeta,
         &[cuteafd_loader::placement::graph_reserve::Resolved],
         &[Device<'l>],
+        &cuteafd_loader::placement::planner::ResolvedPlan,
     ) -> Result<T>,
 ) -> Result<T> {
     let kv = req.kv;
@@ -875,6 +879,7 @@ pub(super) fn with_runtime<T>(
         },
         &policies,
         &devices,
+        &admitted.solved,
     )
 }
 
