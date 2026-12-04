@@ -3209,7 +3209,7 @@ def build_worklist(args, props):
             raise SystemExit("Qwen4 MoE export exceeds the native 128/4096-row and 1M-context capacities")
         work.extend(qwen4moe_work(geometries, props.major * 10 + props.minor))
         manifest["families"]["qwen4moe"] = {"hidden": 2048, "routed_experts": 256, "top_k": 8}
-        manifest["family_capacities"]["qwen4_moe"] = {"max_context": min(args.max_context, 1048576)}
+        manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
     return manifest, work
 
 

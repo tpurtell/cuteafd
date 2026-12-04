@@ -707,3 +707,26 @@ def test_qwen4_moe_program_kit_sidecar_and_union_role_binding(tmp_path):
             assert out.returncode == 0, out.stderr
             assert ('qwen4moe/kit.json' in out.stdout) is expect_kit, out.stdout
             assert (expected_receipt in out.stdout) is expect_kit, out.stdout
+
+
+@pytest.mark.parametrize("geometries,capability", [
+    (["qwen4moe", "qwen4moe_fp8", "expert_reply"], 120),
+    (["qwen4moe_fp8", "expert_reply"], 121),
+])
+def test_qwen4moe_manifest_family_capacity_key(geometries, capability):
+    import ast
+    from types import SimpleNamespace
+
+    # Execute the actual family registration from the shared exporter; only
+    # substitute the compile worklist, which requires the native SDK.
+    tree = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
+    registration = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                        and ast.unparse(node.test) == "{'qwen4moe', 'qwen4moe_fp8'} & set(geometries)")
+    manifest = {"families": {}, "family_capacities": {}}
+    scope = dict(geometries=geometries, manifest=manifest, work=[],
+                 args=SimpleNamespace(decode_rows=64, prefill_rows=4096, max_context=1048576),
+                 props=SimpleNamespace(major=12, minor=capability % 10),
+                 qwen4moe_work=lambda *_: [])
+    exec(compile(ast.Module(body=[registration], type_ignores=[]), "dispatch", "exec"), scope)
+    assert manifest["family_capacities"] == {"qwen4moe": {"max_context": 1048576}}
+    assert manifest["families"].keys() == manifest["family_capacities"].keys()
