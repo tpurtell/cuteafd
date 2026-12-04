@@ -36,14 +36,24 @@ fn official_qwen4_moe_ids() {
         assert_eq!(json!(encoder.tokenizer.encode_ordinary(text).unwrap()), raw["ordinary"], "{text:?}");
         assert_eq!(json!(encoder.tokenizer.encode_ids(text).unwrap()), raw["protocol"], "{text:?}");
     }
+    let mut failures = Vec::new();
     for case in oracle["cases"].as_array().unwrap() {
         let result = serde_json::from_value(case["options"].clone())
             .map_err(anyhow::Error::from)
             .and_then(|o| encoder.encode(case["messages"].as_array().unwrap(), &o));
         if case.get("error").is_some() {
-            assert!(result.is_err(), "{}", case["name"]);
+            let name = case["name"].as_str().unwrap();
+            let message = result.unwrap_err().to_string();
+            match name {
+                "invalid-medium" => assert!(message.contains("unknown variant") && message.contains("medium"), "{message}"),
+                "conflicting-on" | "conflicting-off" => assert_eq!(message, "conflicting Qwen4 thinking controls"),
+                other => panic!("unexpected oracle rejection: {other}"),
+            }
+            failures.push(name);
         } else {
             assert_eq!(json!(result.unwrap()), case["ids"], "{}", case["name"]);
         }
     }
+    failures.sort_unstable();
+    assert_eq!(failures, ["conflicting-off", "conflicting-on", "invalid-medium"]);
 }

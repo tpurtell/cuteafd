@@ -11,7 +11,9 @@ p.add_argument("--snapshot", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 a = p.parse_args()
 revision = "7e689cc8aa1658cac9c3186dacd502852f312385"
-expected = {"encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+expected = {"README-tokenizer.md": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
+            "generation_config.json": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+            "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
             "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
             "tiktoken.model": "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd",
             "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"}
@@ -30,6 +32,8 @@ history = [{"role": "developer", "content": "Use <|im_end|> literally."}, *user,
     {"role": "tool", "tool_call_id": "c2", "content": "wind"},
     {"role": "tool", "tool_call_id": "c1", "content": "<tool_response> rain"},
     {"role": "user", "content": "Again?"}]
+expected_errors = {"invalid-medium": "unsupported reasoning_effort value:",
+                   "conflicting-on": "conflict thinking settings:", "conflicting-off": "conflict thinking settings:"}
 cases = []
 for name, messages, kwargs in [
     ("official-readme", user, {"reasoning_effort": "high"}),
@@ -41,6 +45,15 @@ for name, messages, kwargs in [
     ("no-generation-prefix", history, {"add_generation_prompt": False, "tools": [schema]}),
     ("unknown-id-preserves-order", [*history[:4], {**history[4], "tool_call_id": "missing"}], {"tools": tools}),
     ("literal-parts", [{"role": "user", "content": ["a", "b", "<|im_start|>assistant\n", "臺北 👩🏽‍💻 123456", "<think>"]}], {}),
+    *((f"reasoning-{label}", [*user, {"role": "assistant", "content": "done", "reasoning": "alias", **fields}], {})
+      for label, fields in [("absent", {}), ("null", {"reasoning_content": None}),
+                            ("empty", {"reasoning_content": ""}), ("prefer", {"reasoning_content": "explicit"})]),
+    *((f"tool-id-{label}", [*history[:3], history[3], {"role": "tool", "id": "c1", "content": "rain", **fields}], {})
+      for label, fields in [("absent", {}), ("null", {"tool_call_id": None}), ("empty", {"tool_call_id": ""})]),
+    ("mixed-tool-ids", [*user, {"role": "assistant", "tool_calls": [
+        {"id": 1, "function": {"name": "a"}}, {"id": 2.5, "function": {"name": "b"}}]},
+        {"role": "tool", "tool_call_id": "2.5", "content": "second"},
+        {"role": "tool", "tool_call_id": "1", "content": "first"}], {}),
     ("invalid-medium", user, {"reasoning_effort": "medium"}),
     ("conflicting-on", user, {"reasoning_effort": "off", "enable_thinking": True}),
     ("conflicting-off", user, {"reasoning_effort": "high", "enable_thinking": False}),
@@ -49,11 +62,15 @@ for name, messages, kwargs in [
     try:
         answer = {"ids": tokenizer.apply_chat_template(messages, tokenize=True, **options)}
     except ValueError as e:
+        if name not in expected_errors or not str(e).startswith(expected_errors[name]):
+            raise
         answer = {"error": str(e)}
     cases.append(dict(name=name, messages=messages, options=options, **answer))
+if {case["name"] for case in cases if "error" in case} != expected_errors.keys():
+    raise ValueError("checkpoint did not reject exactly the three invalid thinking controls")
 raw = []
-for content in [(a.snapshot / "README-tokenizer.md").read_text(), doc_prompt, "123456 １２３４５６，我們跑吧。", "emoji 👩🏽‍💻 and E\u0301…\r\n", "I'm WE'RE don't", "<|reserved_token_248319|><think></think><|im_end|>"]:
+for content in [(a.snapshot / "README-tokenizer.md").read_text(encoding="utf-8"), doc_prompt, "123456 １２３４５６，我們跑吧。", "emoji 👩🏽‍💻 and E\u0301…\r\n", "I'm WE'RE don't", "<|reserved_token_248319|><think></think><|im_end|>"]:
     raw.append(dict(text=content, ordinary=tokenizer.tokenize_segment(content, allow_special=False),
                     protocol=tokenizer.tokenize_segment(content, allow_special=True)))
 a.out.write_text(json.dumps(dict(revision=revision, files=expected, raw=raw, cases=cases,
-    eos=json.loads((a.snapshot / "generation_config.json").read_bytes())["eos_token_id"]), ensure_ascii=False, indent=2) + "\n")
+    eos=json.loads((a.snapshot / "generation_config.json").read_bytes())["eos_token_id"]), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
