@@ -60,13 +60,13 @@ pub fn v41_current(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, decod
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphFamily {
     Muse, Kimi, Mimo, Qwen35, Step5, V4, V41, MiniMax, Glm5, Ml4, GlmFlash, Qwen4, Hy4Flash, Hy4,
-    Inkling2, Inkling2Mini,
+    Inkling2, Inkling2Mini, Lfm3,
 }
 
 impl GraphFamily {
-    pub const ALL: [Self; 16] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
+    pub const ALL: [Self; 17] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
         Self::V41, Self::MiniMax, Self::Glm5, Self::Ml4, Self::GlmFlash, Self::Qwen4, Self::Hy4Flash, Self::Hy4,
-        Self::Inkling2, Self::Inkling2Mini];
+        Self::Inkling2, Self::Inkling2Mini, Self::Lfm3];
 }
 
 const MIB: u64 = 1 << 20;
@@ -95,7 +95,8 @@ const MIB: u64 = 1 << 20;
 ///   Spark onboarding; 2x max of local TP2 and TP2 + Sparks); Hy4 `hy4::graph_reserve`
 ///   full-card census.
 /// - Inkling 2 lag-8 working sets plus margin; Inkling 2 Mini at its measured
-///   boot-C64 speculating key space (128 keys).
+///   boot-C64 speculating key space (128 keys); LFM3 provisional bootstrap reserve
+///   pending hardware graph census.
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -127,6 +128,8 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Inkling2, 1, &[398 * MIB]),
     (GraphFamily::Inkling2, 2, &[454 * MIB, 240 * MIB]),
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),
+    (GraphFamily::Lfm3, 1, &[232 * MIB]),
+    (GraphFamily::Lfm3, 2, &[296 * MIB, 296 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

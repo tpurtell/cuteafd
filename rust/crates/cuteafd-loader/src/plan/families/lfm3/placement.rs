@@ -57,21 +57,32 @@ pub(super) fn layout(
         "LFM3 state slots follow serving concurrency, marks follow the shared prefix budget"
     );
     ensure!(
-        opts.prefill_rows == 0 || opts.prefill_rows == rows as u64,
-        "LFM3 workspace rows must match the private program manifest"
+        opts.prefill_rows == 0
+            || (opts.prefill_rows <= rows as u64
+                && opts.prefill_rows >= 64
+                && opts.prefill_rows % 64 == 0),
+        "LFM3 workspace unit rows must be page-aligned in 64..={rows}"
     );
+    let unit_rows = if opts.prefill_rows == 0 {
+        rows
+    } else {
+        usize::try_from(opts.prefill_rows)?
+    };
     ensure!(
         opts.prefill_waves == 1
             && opts.decode_lanes == 1
             && opts.prefill_lanes <= 1
-            && opts.prefill_span_rows.is_none_or(|n| n == rows as u64),
+            && opts.prefill_span_rows.is_none_or(|n| n == unit_rows as u64),
         "LFM3 owns one resident execution lane"
     );
     ensure!(
-        opts.decode_rows as usize == heads,
-        "LFM3 decode rows must match the private program manifest"
+        opts.decode_rows as usize <= heads,
+        "LFM3 decode rows exceed the private program manifest"
     );
-    opts.prefill_unit_rows = Some(rows as u64);
+    opts.prefill_unit_rows = Some(unit_rows as u64);
+    report.prefill_unit_rows = Some(unit_rows as u64);
+    report.prefill_waves = Some(1);
+    report.prefill_span_rows = Some(unit_rows as u64);
     let ceiling = manifest["capacities"]["max_context"]
         .as_u64()
         .filter(|&n| n > 0)
@@ -88,7 +99,7 @@ pub(super) fn layout(
     };
     let geometry = model
         .config
-        .cache_geometry(opts.lfm3_kv, ranks, rows as u64)?;
+        .cache_geometry(opts.lfm3_kv, ranks, unit_rows as u64)?;
     let host_geom = HostCacheGeometry {
         unit_rows: geometry.logical_unit_rows,
         page_bytes: geometry.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
@@ -149,7 +160,7 @@ pub(super) fn layout(
         },
     });
     let graphs = (0..ranks)
-        .map(|r| placement::graph_reserve::current(r, false, 0, 0))
+        .map(|r| crate::serving_capacity::lfm3_graphs::policy(ranks, r, opts.decode_graphs))
         .collect::<Result<Vec<_>, _>>()?;
     let plan = admission::solve(
         input.checkpoint(),
@@ -157,8 +168,8 @@ pub(super) fn layout(
             context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
             formats: opts.lfm3_kv,
             slots,
-            rows,
-            head_rows: heads,
+            rows: unit_rows,
+            head_rows: heads.min(unit_rows),
             device_sampling: true,
             peer_diagnostics: crate::serving_capacity::peer_wait_diagnostics(),
             mark_slots: usize::try_from(marks)?,
