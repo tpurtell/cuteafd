@@ -82,6 +82,22 @@ impl LayerUnits {
         self.program
     }
 
+    /// The Spark admission slice of this rank's layer: the unit map seals which source
+    /// units it holds, and the width is the intermediate each present expert stores.
+    pub fn spark_slice(&self) -> Result<cuteafd_core::SparkSlice, UnitMapError> {
+        let present = self.map.experts.iter().find(|units| !units.is_empty()).ok_or(UnitMapError::Geometry)?;
+        let width = u32::try_from(present.len() * UNIT).map_err(|_| UnitMapError::Geometry)?;
+        Ok(cuteafd_core::SparkSlice {
+            unit_map: Some(self.map.fingerprint()),
+            layer: u32::try_from(self.map.layer).map_err(|_| UnitMapError::Geometry)?,
+            first: 0,
+            width,
+            stored_width: width,
+            tiers: vec![],
+            projection_counts: vec![],
+        })
+    }
+
     fn new(home: ExpertHome, layer: usize) -> Result<Self, UnitMapError> {
         let (world, rank) = home.rank()?;
         let rule = if world > UNITS { UnitRule::Rotated } else { layer_rule(UNITS, world) };
@@ -314,6 +330,24 @@ mod tests {
         );
         assert!(LayerUnits::new(ExpertHome::Spark { world: 9, rank: 0 }, 0).is_err());
         assert!(LayerUnits::new(ExpertHome::Rtx { world: 3, rank: 0 }, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spark_slices_seal_each_rank_map_at_the_present_expert_width() -> anyhow::Result<()> {
+        for world in 1..=8 {
+            for rank in 0..world {
+                let layer = LayerUnits::new(ExpertHome::Spark { world, rank }, 0)?;
+                let slice = layer.spark_slice()?;
+                let units: u32 = layer.program.rsplit_once("_u").unwrap().1.parse()?;
+                assert_eq!((slice.layer, slice.first, slice.width, slice.stored_width), (0, 0, units * 128, units * 128));
+                assert_eq!(slice.unit_map.as_deref(), Some(layer.map.fingerprint().as_str()));
+                if world == 1 { assert_eq!(slice.width, 512); }
+                if world >= 4 { assert_eq!(slice.width, 128); }
+            }
+        }
+        let other = LayerUnits::new(ExpertHome::Spark { world: 5, rank: 0 }, 1)?.spark_slice()?;
+        assert_ne!(other.unit_map, LayerUnits::new(ExpertHome::Spark { world: 5, rank: 0 }, 0)?.spark_slice()?.unit_map);
         Ok(())
     }
 

@@ -16,6 +16,8 @@ pub(crate) struct Qwen4MoeRank<'a, 'p> {
     shard: RtxShard,
     layers: Vec<usize>,
     slot: ExpertSlot<'a>,
+    /// The slot's own rank-combined result plane.
+    output: CuteafdDeviceBuffer,
     resident: ResidentExperts<'a, 'p>,
 }
 
@@ -28,7 +30,8 @@ impl<'a, 'p> Qwen4MoeRank<'a, 'p> {
         };
         let completion = RankCompletion::new(Event::new(resident.device())?);
         let slot = ExpertSlot::allocate(&[&resident], true)?;
-        Ok(Self { completion, shard, layers: resident.layers(), slot, resident })
+        let output = slot.output()?;
+        Ok(Self { completion, shard, layers: resident.layers(), slot, output, resident })
     }
 }
 
@@ -43,11 +46,11 @@ impl RtxExpertLayer for Qwen4MoeRank<'_, '_> {
     fn layers(&self) -> &[usize] { &self.layers }
     fn device(&self) -> i32 { self.resident.device().id }
     fn workspace_bytes(&self) -> usize { self.slot.workspace_bytes() }
-    fn output(&self) -> *mut c_void { self.slot.output().ptr }
+    fn output(&self) -> *mut c_void { self.output.ptr }
 
     unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: ExpertInput, routes: Routes,
         stream: *mut c_void, abort: &mut dyn FnMut()) -> Result<()> {
-        let base = self.slot.output();
+        let base = self.output;
         let view = |ptr: *mut c_void, row_bytes: usize| CuteafdDeviceBuffer {
             ptr, bytes: rows.saturating_mul(row_bytes), ..base };
         let result = match input {

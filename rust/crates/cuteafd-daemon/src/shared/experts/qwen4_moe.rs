@@ -273,8 +273,32 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         Ok(Self::resident(device, plan, capacity, layers))
     }
 
+    /// The scratch a slot needs for `plan` at `capacity`: binding alone, before any backing.
+    pub(crate) fn scratch_bytes(
+        device: Device<'a>,
+        plan: &ExpertArena,
+        registry: Registry<'_>,
+        linked: &'p Programs<'a>,
+        capacity: usize,
+    ) -> Result<usize> {
+        Self::bind(device, plan, registry, linked, capacity)?
+            .into_values()
+            .map(|(_, scratch)| scratch)
+            .max()
+            .context("expert set has no layers")
+    }
+
     pub(crate) fn device(&self) -> Device<'a> {
         self.device
+    }
+
+    /// The most resident weight bytes one layer's launch reads.
+    pub(crate) fn layer_read_bytes(&self) -> usize {
+        self.layers
+            .values()
+            .map(|layer| layer.weights.buffers()[1..].iter().map(|plane| plane.bytes).sum::<usize>())
+            .max()
+            .unwrap_or(0)
     }
 
     /// `(world, rank)` of this set's tensor-parallel shard.
@@ -312,7 +336,8 @@ pub(crate) struct ExpertSlot<'a> {
     device: Device<'a>,
     capacity: usize,
     scratch: Allocation<'a>,
-    output: Allocation<'a>,
+    /// Absent on a receiving slot, whose launches write into caller-owned planes.
+    output: Option<Allocation<'a>>,
     rank: (usize, usize),
     wire_routes: Option<Allocation<'a>>,
 }
@@ -333,6 +358,16 @@ impl<'a> ExpertSlot<'a> {
     /// `f32_routes` adds the BF16 destination of selected weights that arrive as F32: the
     /// shared router's on an RTX rank, the shared exchange's on a Spark.
     pub(crate) fn allocate(sets: &[&ResidentExperts<'a, '_>], f32_routes: bool) -> Result<Self> {
+        Self::new(sets, f32_routes, true)
+    }
+
+    /// A Spark worker slot: F32 wire routes in, each launch's rank-combined BF16 rows
+    /// written into the caller's destination (a reply slot or the worker's own plane).
+    pub(crate) fn received(sets: &[&ResidentExperts<'a, '_>]) -> Result<Self> {
+        Self::new(sets, true, false)
+    }
+
+    fn new(sets: &[&ResidentExperts<'a, '_>], f32_routes: bool, output: bool) -> Result<Self> {
         let first = sets.first().context("empty expert slot")?;
         let (device, capacity, rank) = (first.device, first.capacity, first.rank);
         ensure!(
@@ -349,7 +384,9 @@ impl<'a> ExpertSlot<'a> {
             .max()
             .context("expert slot has no bound layers")?;
         let scratch = Allocation::new(device, scratch, Tag::workspace("qwen4moe/slot/scratch"))?;
-        let output = Allocation::new(device, capacity * 2048 * 2, Tag::workspace("qwen4moe/slot/output"))?;
+        let output = output
+            .then(|| Allocation::new(device, capacity * 2048 * 2, Tag::workspace("qwen4moe/slot/output")))
+            .transpose()?;
         let wire_routes = if f32_routes {
             Some(Allocation::new(
                 device,
@@ -369,21 +406,29 @@ impl<'a> ExpertSlot<'a> {
         })
     }
 
-    /// The rank-combined BF16 result plane of the last launch.
-    pub(crate) fn output(&self) -> CuteafdDeviceBuffer {
-        self.output.buffer
+    /// Device bytes of a [`Self::received`] slot before it exists: the bound programs'
+    /// scratch ([`ResidentExperts::scratch_bytes`]) and the BF16 route destination.
+    pub(crate) fn received_bytes(scratch: usize, capacity: usize) -> Result<usize> {
+        scratch.checked_add(wire_route_bytes(capacity)?).context("expert slot extent overflow")
+    }
+
+    /// Rows one launch accepts: the capacity every resident program was bound at.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
     }
 
     pub(crate) fn workspace_bytes(&self) -> usize {
         self.scratch.buffer.bytes
-            + self.output.buffer.bytes
+            + self.output.as_ref().map_or(0, |output| output.buffer.bytes)
             + self.wire_routes.as_ref().map_or(0, |routes| routes.buffer.bytes)
     }
 
     pub(crate) fn inventory(&self, inventory: &mut Inventory<'_>, slot: &str) -> Result<()> {
         let id = format!("qwen4moe:fp8.{slot}");
         self.scratch.inventory(inventory, &format!("{id}.scratch"))?;
-        self.output.inventory(inventory, &format!("{id}.out"))?;
+        if let Some(output) = &self.output {
+            output.inventory(inventory, &format!("{id}.out"))?;
+        }
         if let Some(w) = &self.wire_routes {
             w.inventory(inventory, &format!("{id}.wire_routes_bf16"))?;
         }
@@ -403,10 +448,17 @@ impl<'a> ExpertSlot<'a> {
         inputs: &RoutedRows,
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
+        let output = self.output()?;
         // SAFETY: launch obligations are forwarded to the same-device native operation.
-        unsafe { self.enqueue(resident, layer, rows, inputs, None, stream) }
+        unsafe { self.enqueue(resident, layer, rows, inputs, None, output, stream) }
     }
 
+    /// The rank-combined BF16 result plane of an allocated (non-receiving) slot.
+    pub(crate) fn output(&self) -> Result<CuteafdDeviceBuffer> {
+        Ok(self.output.as_ref().context("a receiving expert slot has no result plane")?.buffer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn enqueue(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
@@ -414,6 +466,7 @@ impl<'a> ExpertSlot<'a> {
         rows: usize,
         inputs: &RoutedRows,
         wire_weights: Option<CuteafdDeviceBuffer>,
+        output: CuteafdDeviceBuffer,
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(
@@ -434,7 +487,7 @@ impl<'a> ExpertSlot<'a> {
             (inputs.ids_i32, 4 * routes, 4),
             (inputs.weights_bf16, 2 * routes, 2),
             (self.scratch.buffer, layer.scratch, 16),
-            (self.output.buffer, 2 * hidden, 16),
+            (output, 2 * hidden, 16),
         ] {
             check(buffer, self.device.id, bytes, align)?;
         }
@@ -450,7 +503,7 @@ impl<'a> ExpertSlot<'a> {
             up_scale: us.ptr.cast(),
             down: down.ptr.cast(),
             down_scale: ds.ptr.cast(),
-            out: self.output.buffer.ptr.cast(),
+            out: output.ptr.cast(),
             scratch: self.scratch.buffer.ptr.cast(),
         };
         if let Some(src) = wire_weights {
@@ -470,18 +523,21 @@ impl<'a> ExpertSlot<'a> {
         })?;
         Ok(CuteafdDeviceBuffer {
             bytes: 2 * hidden,
-            ..self.output.buffer
+            ..output
         })
     }
 
-    /// Consume previously staged shared-exchange routes. Existing wire weights are
-    /// F32 representations of selected BF16 scores; narrow on the same CUDA stream.
-    /// The wire slot owns the BF16 route destination until its last execution completes.
+    /// Consume one received unit of the shared BF16 exchange: BF16 rows, global IDs, and the
+    /// F32 representations of the selected BF16 scores, narrowed on the same stream. Rows
+    /// above the slot's program capacity run as consecutive launches over disjoint row
+    /// ranges of every plane; rows are independent, so the split is exact. Each launch
+    /// writes its rank-combined BF16 rows into `output` at the same rows.
     ///
     /// # Safety
-    /// All buffers must respect launch's lifetime and aliasing requirements. F32 route
-    /// input and BF16 route destination are disjoint. The exchange fences the returned
-    /// rank-combined BF16 plane before transport and consumes rank planes in fixed order.
+    /// All buffers respect launch's lifetime and aliasing requirements, F32 routes and
+    /// `output` are disjoint from the slot, and the slot owns the BF16 routes until its
+    /// last execution completes. The caller fences `output` before transport.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn launch_received(
         &mut self,
         resident: &ResidentExperts<'a, '_>,
@@ -489,6 +545,7 @@ impl<'a> ExpertSlot<'a> {
         x_bf16: CuteafdDeviceBuffer,
         ids_i32: CuteafdDeviceBuffer,
         wire_weights_f32: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
         stream: *mut c_void,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(
@@ -504,21 +561,37 @@ impl<'a> ExpertSlot<'a> {
         );
         let rows = request.rows() as usize;
         ensure!(
-            request.hidden().len() == rows * 2048 * 2,
+            rows > 0 && request.hidden().len() == rows * 2048 * 2,
             "wire hidden geometry differs from H2048"
         );
-        // SAFETY: forwarded from this function's contract.
-        unsafe {
-            self.launch_f32_routes(
-                resident,
-                request.layer() as usize,
-                rows,
-                x_bf16,
-                ids_i32,
-                wire_weights_f32,
-                stream,
-            )
+        for (buffer, bytes) in [(x_bf16, rows * 2048 * 2), (ids_i32, rows * 8 * 4),
+            (wire_weights_f32, rows * 8 * 4), (output, rows * 2048 * 2)] {
+            check(buffer, self.device.id, bytes, 4)?;
         }
+        let part = |buffer: CuteafdDeviceBuffer, first: usize, count: usize, row: usize| CuteafdDeviceBuffer {
+            ptr: buffer.ptr.cast::<u8>().wrapping_add(first * row).cast(),
+            bytes: count * row,
+            ..buffer
+        };
+        let layer = request.layer() as usize;
+        for (first, count) in crate::shared::spark_waves::row_launches(rows, self.capacity) {
+            let inputs = RoutedRows {
+                x_bf16: part(x_bf16, first, count, 2048 * 2),
+                ids_i32: part(ids_i32, first, count, 8 * 4),
+                weights_bf16: self
+                    .wire_routes
+                    .as_ref()
+                    .context("received rows require a slot with a BF16 route destination")?
+                    .buffer,
+            };
+            // SAFETY: every part is a checked, disjoint row range of a caller-retained plane;
+            // launches on one stream reuse the slot's scratch and route destination in order.
+            unsafe {
+                self.enqueue(resident, layer, count, &inputs, Some(part(wire_weights_f32, first, count, 8 * 4)),
+                    part(output, first, count, 2048 * 2), stream)?;
+            }
+        }
+        Ok(CuteafdDeviceBuffer { bytes: rows * 2048 * 2, ..output })
     }
 
     /// Launch rows whose selected weights are F32. They narrow to the checkpoint's BF16
@@ -547,8 +620,9 @@ impl<'a> ExpertSlot<'a> {
                 .context("F32 routes require a slot with a BF16 route destination")?
                 .buffer,
         };
+        let output = self.output()?;
         // SAFETY: enqueue validates every view before narrowing routes and launching on this stream.
-        unsafe { self.enqueue(resident, layer, rows, &inputs, Some(weights_f32), stream) }
+        unsafe { self.enqueue(resident, layer, rows, &inputs, Some(weights_f32), output, stream) }
     }
 }
 

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
+pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection,
     first_routed: usize, layers: usize) -> Result<()> {
     let selected = selection.layers();
@@ -296,19 +296,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let inventory = cuteafd_loader::plan::Checkpoint::inventory_view(&view)?;
     let family = cuteafd_loader::plan::family::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
-    let mut catalog = if family == "deepseek_v41" {
-        cuteafd_loader::read_official_v41_spark_catalog(&config.snapshot, config.rank, config.world)?
-    } else if family == "ergo" {
-        cuteafd_loader::read_ergo_spark_catalog_view(&view, config.rank, config.world)?
-    } else {
-        cuteafd_loader::read_expert_catalog_view(&view)?
-    };
-    catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
-    crate::shared::spark_topology::require_wire(config.spark_world()?, &catalog)?;
-    let geometry = catalog.routed_experts().geometry()?;
+    let mut experts = super::Experts::open(&config, &view, family)?;
+    experts.require_wire(config.spark_world()?)?;
+    let geometry = experts.geometry()?;
     let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
-    config.native_spark_roles = super::NativeSparkRoles::of(&catalog);
+    config.native_spark_roles = experts.native_spark_roles();
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")
     })?;
@@ -359,7 +352,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             let identity = cuteafd_transport::worker_selection::WorkerIdentity::from_view(
                 &view, geometry, config.spark_world()?, config.exlr8_manifest.as_deref())?;
             selection.validate_for(&identity)?;
-            admit_worker_selection(&mut config, &selection, &catalog)?;
+            experts.admit_selection(&mut config, &selection)?;
             Ok(selection)
         })();
         let selection = match selected {
@@ -408,11 +401,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // shared epilogue programs, which the image's PROGRAMS.json carries. The same
     // declaration sizes the worker: a partial-reply epilogue never allocates the
     // weighted sum's token output owner.
-    let epilogue = Exl3Epilogue::for_catalog(&catalog);
+    let epilogue = experts.epilogue();
     let partial_replies = epilogue == Exl3Epilogue::PartialReplies;
     let programs = (|| -> Result<_> {
-        if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8 || partial_replies
-            || cuteafd_core::spark_reply::requested().can_compress() {
+        // Qwen4 MoE ranks bind their programs from the linked role table.
+        if experts.catalog().is_none_or(|catalog| catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8)
+            || partial_replies || cuteafd_core::spark_reply::requested().can_compress() {
             let path = config.library.parent().context("native library directory")?
                 .join("../share/PROGRAMS.json");
             Ok(Some(library.programs()?.with_manifest(&path)?))
@@ -425,7 +419,15 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             return Err(error);
         }
     };
-    let mut modules = match super::modules::WarmModules::load(&library, &catalog, &config, programs.as_ref()) {
+    let modules = match &experts {
+        super::Experts::Catalog(catalog) => super::modules::WarmModules::load(&library, catalog, &config, programs.as_ref()),
+        super::Experts::Qwen4Moe(_) => (|| {
+            ensure!(!cuteafd_core::spark_reply::requested().can_compress(),
+                "Qwen4 MoE Spark ranks reply the BF16 combined sum only");
+            Ok(super::modules::WarmModules::Qwen4Moe(programs.as_ref().context("Qwen4 MoE needs the linked program table")?))
+        })(),
+    };
+    let mut modules = match modules {
         Ok(modules) => modules,
         Err(error) => {
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
@@ -436,10 +438,15 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     borrow_carveout();
     let loaded = {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
-        super::push::catch_startup("weight loading", || load_weights(&library, &catalog, &config, &mut modules,
-            selection.push_weights().then_some(&mut stream)))
+        super::push::catch_startup("weight loading", || {
+            let push = selection.push_weights().then_some(&mut stream);
+            match &experts {
+                super::Experts::Catalog(catalog) => load_weights(&library, catalog, &config, &mut modules, push),
+                super::Experts::Qwen4Moe(sources) => super::qwen4_moe::load(&library, sources, &config, modules.qwen4moe()?, push),
+            }
+        })
     };
-    catalog.finish_expert_reads();
+    if let super::Experts::Catalog(catalog) = &mut experts { catalog.finish_expert_reads(); }
     let (weights, remaining) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -633,18 +640,18 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // be hashed and checked against the declared topology, instead of trusting a
     // hand-written value; the role comes from the same selection the loader used.
     let reconciliation_provenance = worker_reconciliation_provenance(&config);
-    let role = if config.exlr8_manifest.is_some() {
-        None
-    } else if catalog.exl3().is_some() {
-        Some(config.exl3_selection(resident[0])?.role())
-    } else {
-        Some(config.selection(resident[0])?.role())
+    let role = match experts.catalog() {
+        None => None,
+        Some(_) if config.exlr8_manifest.is_some() => None,
+        Some(catalog) if catalog.exl3().is_some() => Some(config.exl3_selection(resident[0])?.role()),
+        Some(_) => Some(config.selection(resident[0])?.role()),
     };
+    let format = experts.catalog().map_or_else(|| "Qwen4MoeFp8".to_owned(), |catalog| format!("{:?}", catalog.format()));
     tracing::info!(
         rank = config.rank,
         world = config.world,
         role,
-        format = ?catalog.format(),
+        format = %format,
         intermediate = weights.intermediate(),
         capacity = config.capacity,
         layer_ids = ?resident,

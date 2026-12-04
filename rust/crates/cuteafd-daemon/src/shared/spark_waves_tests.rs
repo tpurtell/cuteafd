@@ -467,6 +467,18 @@ fn native_reductions_cover_every_row_once_within_the_launch_cap() {
 }
 
 #[test]
+fn row_launches_split_only_above_the_cap_and_cover_every_row_once() {
+    for (rows, cap) in [(1, 64), (64, 64), (65, 64), (4096, 4096), (8192, 4096), (2752 * 3, 4096)] {
+        let launches: Vec<_> = row_launches(rows, cap).collect();
+        assert_eq!(launches.len(), rows.div_ceil(cap));
+        assert_eq!(launches.iter().map(|&(_, count)| count).sum::<usize>(), rows);
+        assert!(launches.windows(2).all(|pair| pair[0].0 + pair[0].1 == pair[1].0));
+        assert!(launches.iter().all(|&(_, count)| (1..=cap).contains(&count)));
+    }
+    assert_eq!(row_launches(4096, 4096).collect::<Vec<_>>(), [(0, 4096)]);
+}
+
+#[test]
 fn worker_census_reports_actual_mock_views_without_post_poll_or_retry() -> Result<()> {
     use cuteafd_transport::{TransportAllocationCensus, TransportHostAllocation};
     struct CensusBackend { bytes: Vec<u8>, observed: Arc<AtomicUsize> }
