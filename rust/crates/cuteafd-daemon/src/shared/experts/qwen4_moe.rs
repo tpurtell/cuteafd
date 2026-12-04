@@ -20,6 +20,15 @@ use cuteafd_loader::placement::families::qwen4::moe_experts::{
 use cuteafd_transport::{expert::BackboneRequest, ExpertV2Dtype};
 use std::{collections::BTreeMap, ffi::c_void, ops::Range, rc::Rc};
 
+/// Where a rank's static programs and scratch extents come from.
+#[derive(Clone, Copy)]
+pub(crate) enum Registry<'r> {
+    /// Offline receipts, which also prove each rank map against its export binding.
+    Offline(&'r OfflinePrograms),
+    /// The linked role table alone, selected by static rank geometry.
+    Linked,
+}
+
 const PLANES: [&str; 7] = ["first_unit", "gate", "gate_scale", "up", "up_scale", "down", "down_scale"];
 
 /// Inputs may be ordinary rank buffers or direct registered device views. Weights are
@@ -94,7 +103,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
     fn bind(
         device: Device<'a>,
         plan: &ExpertArena,
-        offline: &OfflinePrograms,
+        registry: Registry<'_>,
         linked: &'p Programs<'a>,
         capacity: usize,
     ) -> Result<BTreeMap<usize, (ExpertProgram<'p>, usize)>> {
@@ -104,18 +113,25 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         );
         plan.validate_mount()?;
         let sm = arch(device)?;
-        SlotWorkspace::for_arenas(offline, std::slice::from_ref(plan), sm, capacity)?;
+        if let Registry::Offline(offline) = registry {
+            SlotWorkspace::for_arenas(offline, std::slice::from_ref(plan), sm, capacity)?;
+        }
         let mut bound = BTreeMap::new();
         for layer in &plan.layers {
-            let receipt = offline.bind(layer, sm, capacity)?;
-            let program = device.run(|| receipt.declaration().bind(linked))?;
+            let map = layer.map();
+            let (program, scratch) = match registry {
+                Registry::Offline(offline) => {
+                    let receipt = offline.bind(layer, sm, capacity)?;
+                    (device.run(|| receipt.declaration().bind(linked))?, receipt.scratch_bytes())
+                }
+                Registry::Linked => {
+                    let units = map.experts.iter().map(Vec::len).max().unwrap_or_default();
+                    let owned = map.resident_units();
+                    device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?
+                }
+            };
             ensure!(
-                bound
-                    .insert(
-                        layer.map().layer,
-                        (program, usize::try_from(receipt.scratch_bytes())?)
-                    )
-                    .is_none(),
+                bound.insert(map.layer, (program, usize::try_from(scratch)?)).is_none(),
                 "repeated expert layer"
             );
         }
@@ -144,13 +160,13 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         delivered: DeliveredArena<'a>,
         window: &mut HostAllocation<'_>,
         plan: &ExpertArena,
-        offline: &OfflinePrograms,
+        registry: Registry<'_>,
         linked: &'p Programs<'a>,
         capacity: usize,
     ) -> Result<Self> {
         let device = delivered.device();
         ensure!(std::ptr::eq(window.library, device.library), "foreign upload window");
-        let bound = Self::bind(device, plan, offline, linked, capacity)?;
+        let bound = Self::bind(device, plan, registry, linked, capacity)?;
         let pinned = window.buffer;
         let ready = delivered.initialize(|arena| {
             device.run(|| {
@@ -199,11 +215,11 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         device: Device<'a>,
         sources: &ExpertSources,
         plan: &ExpertArena,
-        offline: &OfflinePrograms,
+        registry: Registry<'_>,
         linked: &'p Programs<'a>,
         capacity: usize,
     ) -> Result<Self> {
-        let bound = Self::bind(device, plan, offline, linked, capacity)?;
+        let bound = Self::bind(device, plan, registry, linked, capacity)?;
         let mtp = bound.contains_key(&sources.inventory().geometry.layers);
         ensure!(
             !mtp || bound.len() == 1,

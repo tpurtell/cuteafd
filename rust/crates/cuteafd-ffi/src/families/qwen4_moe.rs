@@ -147,6 +147,43 @@ impl Declaration {
     }
 }
 
+/// The one linked routed program compiled for a static rank geometry, with its scratch
+/// extent. Table records were validated when the manifest was attached, and the binding
+/// re-checks the selected record against its own receipt identity.
+pub fn select<'a>(
+    programs: &'a Programs<'_>,
+    arch: u32,
+    capacity: u32,
+    units: usize,
+    owned: usize,
+) -> Result<(ExpertProgram<'a>, u64)> {
+    let mut found = None;
+    for name in programs.names().filter(|name| name.starts_with(PREFIX)) {
+        let spec = programs.spec(name)?;
+        let rank = &spec.geometry["rank_geometry"];
+        if spec.geometry["arch"] == arch
+            && rank["max_rows"] == capacity
+            && rank["units_per_expert"] == units
+            && rank["owned_units"] == owned
+        {
+            ensure!(found.replace(spec).is_none(), "ambiguous linked Qwen4 MoE rank geometry");
+        }
+    }
+    let spec = found.with_context(|| {
+        format!("no linked Qwen4 MoE program for SM{arch} capacity {capacity}, {units} units per expert, {owned} owned units")
+    })?;
+    let scratch = spec.scratch.get("scratch").copied().context("Qwen4 MoE scratch")?;
+    let g = &spec.geometry;
+    let declaration = Declaration::from_receipt(
+        arch,
+        &g["rank_geometry"],
+        g["receipt_sha256"].as_str().context("Qwen4 MoE receipt identity")?,
+        g["object_sha256"].as_str().context("Qwen4 MoE object identity")?,
+        scratch,
+    )?;
+    Ok((declaration.bind(programs)?, scratch))
+}
+
 pub(crate) fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
     if !name.starts_with(PREFIX) {
         return Ok(());

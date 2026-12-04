@@ -1190,6 +1190,22 @@ void mock_sms(int count) {{ sms = count; }}
         Ok(())
     }
 
+    #[test]
+    fn qwen4moe_selection_finds_the_linked_program_by_rank_geometry() -> Result<()> {
+        use crate::qwen4_moe::select;
+        let entry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen4moe_sm120_r64_u1_n205.json"))?;
+        let mock = RecordMock::new(std::slice::from_ref(&entry));
+        let library = mock.library();
+        let programs = library.programs()?.with_manifest(&mock.manifest)?;
+        assert_eq!(select(&programs, 120, 64, 1, 205)?.1, 2_572_880);
+        for (arch, capacity, units, owned) in [(121, 64, 1, 205), (120, 128, 1, 205), (120, 64, 2, 205), (120, 64, 1, 204)] {
+            assert!(select(&programs, arch, capacity, units, owned).is_err(), "selected SM{arch} r{capacity} u{units} n{owned}");
+        }
+        assert!(select(&library.programs()?, 120, 64, 1, 205).is_err());
+        Ok(())
+    }
+
     /// What planning selects from this raw manifest for one record, with FP8 precision.
     fn choose(raw: &serde_json::Value, family: &str, record: cuteafd_core::MlaKvLayout) -> std::result::Result<
         cuteafd_core::coordinator_programs::launch::SelectedManifest, cuteafd_core::coordinator_programs::launch::LaunchProgramsError> {
