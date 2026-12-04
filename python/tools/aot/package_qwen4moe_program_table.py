@@ -11,7 +11,7 @@ import tempfile
 from package_qwen4moe_rank_objects import ROLES, allocated_sections, require, sha
 
 
-def core_record(directory, census, arch, host, machine):
+def core_record(directory, census, contract, arch, host, machine):
     name = census["name"]
     require(re.fullmatch(r"qwen4moe_[a-z0-9_]+", name) and not name.startswith("qwen4moe_fp8_"),
             f"invalid core program name {name}")
@@ -24,6 +24,8 @@ def core_record(directory, census, arch, host, machine):
             and sha(header) == census["header_sha256"], f"{name}: object/header digest mismatch")
     require((receipt["schema"], receipt["arch"], receipt["host_machine"], receipt["name"])
             == ("qwen4moe.bf16-core-program.v1", arch, host, name), f"{name}: wrong host or SM")
+    require(contract == {field: receipt[field] for field in ("abi", "geometry", "capacity_rows", "scratch_bytes")},
+            f"{name}: declared ABI, geometry or scratch differs from sealed contract")
     abi = receipt["abi"]
     pointers = [dict(zip(("name", "dtype", "shape", "role"), p, strict=True)) for p in abi["pointers"]]
     scalars = [dict(zip(("name", "type"), s, strict=True)) for s in abi["scalars"]]
@@ -44,8 +46,10 @@ def core_record(directory, census, arch, host, machine):
 def assemble(args, out):
     arch, host, machine = ROLES[args.role]
     census = json.loads(args.core_census.read_bytes())[str(arch)]
+    contracts = json.loads(args.core_abi.read_bytes())
     names = {p["name"] for p in census}
-    require(len(names) == len(census) == 46 and {p.stem for p in args.core.glob("*.json")} == names,
+    require(len(names) == len(census) == 46 and set(contracts) == names
+            and {p.stem for p in args.core.glob("*.json")} == names,
             "incomplete or repeated sealed core inventory")
     expert = json.loads((args.expert / "link-receipt.json").read_bytes())
     manifest = (args.expert / "PROGRAMS.json").read_bytes()
@@ -74,7 +78,7 @@ def assemble(args, out):
     (out / "qwen4moe_programs.h").write_text(expert_header)
     objects, records, decls, rows = [], [], [], []
     for entry in sorted(census, key=lambda e: e["name"]):
-        record, obj, (init, load, launch) = core_record(args.core, entry, arch, host, machine)
+        record, obj, (init, load, launch) = core_record(args.core, entry, contracts[entry["name"]], arch, host, machine)
         objects.append(obj)
         records.append(record)
         decls.extend((f'extern "C" void {init}(void **);', f'extern "C" void {load}(void **);',
@@ -97,7 +101,7 @@ def assemble(args, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=ROLES, required=True)
-    for name in ("core", "core-census", "expert", "output"):
+    for name in ("core", "core-census", "core-abi", "expert", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
     require(not args.output.exists(), "output already exists")
