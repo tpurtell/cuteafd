@@ -30,6 +30,7 @@ FAMILIES = {
     "mimo_v2_flash": "mimo_v2",
     "mimo_v2": "mimo_v2",
     "qwen4_exp": "qwen4",
+    "qwen4_moe": "qwen4_moe",
     "qwen3_5": "qwen3_5",
     "step5_vl": "step5",
     "step5": "step5",
@@ -101,7 +102,7 @@ def describe(config: dict) -> tuple[str, str, int, int]:
     if family is None:
         raise SystemExit(f"unsupported model_type {kind!r}; known: {', '.join(sorted(FAMILIES))}")
     first, last = 0, -1
-    if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
+    if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
                   "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
@@ -184,6 +185,15 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         if 0 in freq[first:]:
             raise SystemExit("unsupported minimax_m3 MoE layer pattern: dense layer after a routed one")
         last = layers - 1
+    elif family == "qwen4_moe":
+        archs = config.get("architectures")
+        if (not isinstance(text, dict) or text.get("model_type") != "qwen4_moe_text"
+                or not isinstance(archs, list) or "Qwen4MoeForConditionalGeneration" not in archs):
+            raise SystemExit("qwen4_moe model and text architectures disagree")
+        kinds = {"linear_attention": "gdn", "full_attention": "full"}
+        if _pattern(text, layers, {"layer_types": kinds}) is None:
+            raise SystemExit("config lacks layer_types")
+        last = layers - 1
     elif family in ("qwen4", "qwen3_5"):
         kinds = {"linear_attention": "gdn", "full_attention": "full"}
         if _pattern(text, layers, {"layer_types": kinds}) is None:
@@ -219,7 +229,7 @@ def routed_layers(config: dict) -> int | None:
     if family == "glm5_flash":
         # Reuse the runtime-equivalent pattern checks, including agreement.
         describe(config)
-    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo"):
+    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "qwen4_moe"):
         _, _, first, last = describe(config)
         return last - first + 1
     dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False},

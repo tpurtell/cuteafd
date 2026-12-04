@@ -23,6 +23,8 @@ release_check_attention_placement() {
   case "$attention_placement:$family" in
     auto:ernie55_flash|layers:ernie55_flash) ;;
     *:ernie55_flash) release_die "ERNIE attention placement is auto or layers; heads and context are unsupported" ;;
+    auto:qwen4_moe|layers:qwen4_moe) ;;
+    *:qwen4_moe) release_die "Qwen4 MoE attention placement is auto or layers; heads and context are unsupported" ;;
     auto:kimi_k3|heads:kimi_k3|context:kimi_k3|layers:kimi_k3) ;;
     # These executors have one concrete attention ownership mode.
     heads:qwen3_5|context:qwen3_5)

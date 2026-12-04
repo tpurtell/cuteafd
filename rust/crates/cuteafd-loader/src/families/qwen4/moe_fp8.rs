@@ -430,7 +430,7 @@ mod tests {
         assert_eq!((cfg.gdn_conv_width(), cfg.gdn_value_width(), cfg.attn_in_width()), (8192, 4096, 9856));
         assert_eq!((cfg.ple_layers.as_slice(), cfg.ple_rows(), cfg.ple_dim), (&[1][..], 16, 2048));
         assert!(cfg.check_programs().is_err());
-        assert!(crate::plan::launch::describe(&config).is_err());
+        assert_eq!(crate::plan::launch::describe(&config)?.line(), "qwen4_moe qwen4_moe 0 39");
         Ok(())
     }
 

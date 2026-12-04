@@ -30,10 +30,13 @@ wip_build_key="${CUTEAFD_WIP_BUILD_KEY:-}"
   echo "WIP build output is incomplete: $build_output" >&2
   exit 2
 }
-# Direct WIP builds must not seal a coordinator that cannot serve its config.
+# Direct WIP builds must not seal a coordinator (or dual-role Spark slot) that cannot serve its config.
 if [[ "$role" == coordinator && -n "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" ]]; then
   python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
-    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --check-programs "$build_output/PROGRAMS.json"
+    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role coordinator --check-programs "$build_output/PROGRAMS.json"
+elif [[ "$role" == spark-expert && "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" == qwen4_moe ]]; then
+  python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
+    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role spark --check-programs "$build_output/PROGRAMS.json"
 fi
 (
   cd "$build_output"

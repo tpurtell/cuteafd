@@ -17,7 +17,7 @@ import re
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F')
+SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -273,6 +273,8 @@ def requirements(repo, matrix, scope):
             programs = tokens(scopes['CUTEAFD_WIP_MIMO_GEOMETRIES'])
         elif family == 'qwen4':
             programs = {'qwen4'}
+        elif family == 'qwen4_moe':
+            programs = {'qwen4moe'}
         elif family == 'qwen3_5':
             programs = {'qwen35' if '9b' in values['MODEL_ID'].lower() else 'qwen38'}
         elif family == 'step5':
@@ -312,15 +314,18 @@ def requirements(repo, matrix, scope):
                 world = 4 if kind == 'spark' else int(kind.removeprefix('spark_tp'))
                 artifacts = packages.native_spark_artifacts(tag)[world]
                 native_spark_symbols[item] = [artifact.prefix(tag) + 'launch' for artifact in artifacts]
-        result.append(dict(name=entry['name'], family=family, programs=sorted(programs),
-                           experts=sorted(experts), spark_experts=spark_experts, spark_layouts=spark_layouts,
-                           native_spark_symbols=native_spark_symbols,
-                           spark_count=count, spark_tp=tp, dual=dual,
-                           roles=sorted(tokens(scopes['CUTEAFD_WIP_SPARK_TP_ROLES'])),
-                           nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
-                           audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
-                           exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
-                           context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual))
+        entry_record = dict(name=entry['name'], family=family, programs=sorted(programs),
+                            experts=sorted(experts), spark_experts=spark_experts, spark_layouts=spark_layouts,
+                            native_spark_symbols=native_spark_symbols,
+                            spark_count=count, spark_tp=tp, dual=dual,
+                            roles=sorted(tokens(scopes['CUTEAFD_WIP_SPARK_TP_ROLES'])),
+                            nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
+                            audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
+                            exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
+                            context_split=family in ('deepseek_v4', 'glm5', 'glm5_flash') and dual)
+        if family == 'qwen4_moe':
+            entry_record['qwen4_moe_inventory'] = scopes_module(repo).qwen4_moe_role_contract(repo)
+        result.append(entry_record)
     if scope == 'all':
         result.append(dict(name='v2.0.0-export-floor', family='release_floor', programs=sorted(PREVIOUS_RELEASE_FLOOR['MIMO_GEOMETRIES']),
                            experts=[], spark_experts=[], spark_count=1, context_split=False, audio=False,
@@ -401,6 +406,37 @@ def check_package(root, package, layouts, role, verified=None):
         verified.add(path)
 
 
+def _qwen4_moe_manifest_ok(manifest, role_key, contract):
+    spec = contract[role_key]
+    expected_core = set(spec['core'])
+    expected_routed = spec['routed']
+    expected_sm = spec['sm']
+    programs = [p for p in manifest.get('programs', [])
+                if isinstance(p, dict) and p.get('family') == 'qwen4moe']
+    names = [p.get('name') for p in programs]
+    if len(names) != len(set(names)) or len(names) != len(expected_core) + len(expected_routed):
+        return False
+    core_seen, routed_seen = set(), set()
+    for program in programs:
+        name = program.get('name')
+        if name in expected_routed:
+            geom = program.get('geometry') if isinstance(program.get('geometry'), dict) else {}
+            receipt_sha, object_sha = expected_routed[name]
+            if (program.get('op') != 'routed_w8a8'
+                    or geom.get('arch') != expected_sm
+                    or geom.get('receipt_sha256') != receipt_sha
+                    or geom.get('object_sha256') != object_sha):
+                return False
+            routed_seen.add(name)
+        elif name in expected_core:
+            if program.get('op') == 'routed_w8a8':
+                return False
+            core_seen.add(name)
+        else:
+            return False
+    return core_seen == expected_core and routed_seen == set(expected_routed)
+
+
 def check_inventory(root, role, wanted, symbols=None):
     symbols = native_symbols(root) if symbols is None else symbols
     share = root / 'share'
@@ -422,11 +458,22 @@ def check_inventory(root, role, wanted, symbols=None):
                     # coordinator inventory, never the stdin-only Spark leg.
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
+                if entry['family'] == 'qwen4_moe':
+                    contract = entry.get('qwen4_moe_inventory') or scopes_module(
+                        Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
+                    require(_qwen4_moe_manifest_ok(manifest, 'coordinator', contract),
+                            'PROGRAMS.json lacks the widened 32-program SM120 W8A8 and 46-template core Qwen4 MoE inventory')
                 if entry['context_split']:
                     context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
+            if role == 'expert' and entry['family'] == 'qwen4_moe':
+                manifest = read_json(share / 'PROGRAMS.json')
+                contract = entry.get('qwen4_moe_inventory') or scopes_module(
+                    Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
+                require(_qwen4_moe_manifest_ok(manifest, 'spark', contract),
+                        'PROGRAMS.json lacks the widened 32-program SM121 W8A8 Qwen4 MoE Spark inventory')
             if entry.get('exlr8'):
                 # Each role's table carries the fork's EXLR8 set for that role (the
                 # exporter records it); the coordinator's sits beside the family programs.

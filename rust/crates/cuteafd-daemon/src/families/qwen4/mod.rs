@@ -29,6 +29,9 @@ use std::time::Instant;
 pub(crate) struct EngineArgs {
     #[arg(long, default_value = "bf16")]
     pub(crate) attention_precision: cuteafd_core::attention::AttentionPrecision,
+    /// Select a complete dense-core view; compact widths require an MC checkpoint.
+    #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
+    pub(crate) core_view: cuteafd_loader::plan::checkpoint::CoreView,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -597,10 +600,14 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
+            ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original,
+                "CORE_VIEW={} is unsupported for {}", args.core_view.name(), cfg.family_id());
             cfg.check_programs()?;
             (cuteafd_core::ExpertGeometry::QWEN4, None)
         }
         Qwen4Architecture::Moe => {
+            let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(&args.snapshot, args.core_view)?;
+            crate::cli::publish_core_view(&view);
             // The strict publication inventory: every header, extent and module exclusion.
             let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
                 &args.snapshot)?;
