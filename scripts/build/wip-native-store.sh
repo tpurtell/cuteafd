@@ -44,6 +44,14 @@ wip_native_required_items() {
       printf 'file fp8/fp8-qwen4/manifest.json\n'
     fi
   done
+  if [[ "${qwen4_moe_aot:-${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}}" == ON ]]; then
+    printf 'dir qwen4moe\nfile qwen4moe/kit.json\n'
+    if [[ "$role" == coordinator ]]; then
+      printf 'file qwen4moe/roles/coordinator/role-receipt.json\nfile qwen4moe/core/core-receipt.json\n'
+    else
+      printf 'file qwen4moe/roles/spark/role-receipt.json\n'
+    fi
+  fi
 }
 
 wip_native_store_valid() {

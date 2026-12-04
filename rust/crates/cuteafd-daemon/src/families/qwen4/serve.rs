@@ -31,7 +31,8 @@ use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, pr
 pub(crate) use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
 use anyhow::{Context, Result};
-use cuteafd_api::openai::{chat::qwen4::QwenEncoding, ModelEncoding, ModelProfile, NativeRequest};
+use cuteafd_api::openai::{chat::{qwen4::QwenEncoding, qwen4_moe::Qwen4MoeEncoding}, ModelEncoding, ModelProfile, NativeRequest};
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Config};
 use std::{path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 use tokio::sync::mpsc;
 
@@ -86,22 +87,34 @@ fn model_id(snapshot: &std::path::Path) -> Option<String> {
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     args.draft_length.report_inactive(args.engine.mtp > 0);
-    cuteafd_core::concurrency::validate("qwen4", args.max_sequences as u64)?;
+    let snapshot: PathBuf = args.engine.snapshot.clone();
+    let cfg = Qwen4Config::read(&snapshot)?;
+    let family = cfg.family_id();
+    cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
     let api = args.api.load()?;
-    let snapshot: PathBuf = args.engine.snapshot.clone();
-    let encoding = Arc::new(QwenEncoding::from_snapshot(&snapshot)?);
-    let eos = encoding.tokens().eos.clone();
+    let (model_encoding, eos) = match cfg.architecture {
+        Qwen4Architecture::FlashNext => {
+            let encoding = Arc::new(QwenEncoding::from_snapshot(&snapshot)?);
+            let eos = encoding.tokens().eos.clone();
+            (ModelEncoding::Qwen(encoding), eos)
+        }
+        Qwen4Architecture::Moe => {
+            let encoding = Arc::new(Qwen4MoeEncoding::from_snapshot(&snapshot)?);
+            let eos = encoding.stop_token_ids().to_vec();
+            (ModelEncoding::Qwen4Moe(encoding), eos)
+        }
+    };
     let mut profile = ModelProfile::new(
         args.model_id.clone().or_else(|| model_id(&snapshot)).context("model id")?,
-        ModelEncoding::Qwen(encoding),
+        model_encoding,
     );
     let (queue, receive) = mpsc::channel::<NativeRequest>(cuteafd_core::concurrency::queue_depth(args.max_sequences as u64) as usize);
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut engine_args = args.engine.clone();
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
-    let decode_rows = engine_args.resolved_decode_rows(args.max_sequences as u64)?;
+    let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;
     cuteafd_bench::context::set_resolved("slots", &engine_args.slots.to_string());
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
     cuteafd_bench::context::set_resolved("mtp", &engine_args.mtp.min(DECODE_ROWS - 1).to_string());
@@ -110,7 +123,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
         Drafts::Neural { depth: engine_args.mtp.min(DECODE_ROWS - 1) }
     } else { Drafts::None };
     let prefix = args.prefix.clone();
-    let hub = console::hub(args.console.console_text, || Ok(console_layout(&args, &profile.id, drafts, &eos)));
+    let hub = console::hub(args.console.console_text, || Ok(console_layout(&args, family, &profile.id, drafts, &eos)));
     let vision = args.vision;
     let remote = super::media::RemoteVision::from_args(&args)?;
     let media_cache_bytes = args.media_cache_bytes;
@@ -131,22 +144,27 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.
     crate::shared::memory_report::log("ready");
-    tracing::info!(listen = %args.listen, model = %profile.id, "Qwen 3.8 Flash Next API is ready");
+    let label = match cfg.architecture {
+        Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next API is ready",
+        Qwen4Architecture::Moe => "Qwen4 MoE API is ready",
+    };
+    tracing::info!(listen = %args.listen, model = %profile.id, family, "{label}");
     let mut worker = Some(worker);
     tokio::select! {
-        served = crate::shared::api::serve_http(listener, api.app(router, hub), "qwen4") => served?,
+        served = crate::shared::api::serve_http(listener, api.app(router, hub), family) => served?,
         _ = crate::shared::api::watch_scheduler(&mut worker) => unreachable!(),
     }
-    crate::shared::api::finish_scheduler(&mut worker, "qwen4").await?;
+    crate::shared::api::finish_scheduler(&mut worker, family).await?;
     Ok(())
 }
 
-/// What the live console shows for Qwen 3.8 Flash Next.
-fn console_layout(args: &ServeArgs, model: &str, drafts: Drafts, eos: &[u32]) -> console::Layout {
+/// What the live console shows for Qwen4 (Flash Next or MoE).
+fn console_layout(args: &ServeArgs, family: &'static str, model: &str, drafts: Drafts, eos: &[u32]) -> console::Layout {
     use console::{Color::*, StepGroup};
-    let mut layout = console::Layout::new("qwen4", model.into(), args.engine.snapshot.clone());
+    let mut layout = console::Layout::new(family, model.into(), args.engine.snapshot.clone());
+    let gpus = 1 + usize::from(args.engine.split_device.is_some());
     let sparks = args.engine.peers.as_deref().map_or(0, |peers| peers.split(',').count());
-    layout.hardware = console::hardware(1, sparks, args.engine.local_experts || args.engine.shared_only);
+    layout.hardware = console::hardware(gpus, sparks, args.engine.local_experts || args.engine.shared_only);
     layout.concurrency = args.max_sequences;
     layout.eos = eos.to_vec();
     layout.speculator = match drafts {
@@ -176,7 +194,6 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: PrefixArgs,
     vision: cuteafd_loader::plan::MediaMode, media_cache_bytes: Option<u64>, remote: Option<super::media::RemoteVision>,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig) -> Result<()> {
-    cuteafd_core::concurrency::validate("qwen4", max_sequences as u64)?;
     let opened = match open(&args) {
         Ok(opened) => opened,
         Err(error) => {
@@ -184,7 +201,12 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             return Ok(());
         }
     };
-    let (mut vision, prefix) = match super::media::ReadyVision::load(&args, &opened.library, vision, &prefix, media_cache_bytes, remote) {
+    if let Err(error) = cuteafd_core::concurrency::validate(opened.cfg.family_id(), max_sequences as u64) {
+        let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
+        return Ok(());
+    }
+    let (mut vision, prefix) = match super::media::ReadyVision::load_for_arch(
+        &args, &opened.library, opened.cfg.architecture, vision, &prefix, media_cache_bytes, remote) {
         Ok(vision) => vision,
         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
     };
@@ -295,7 +317,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
 
     fn geometry(&self) -> scheduler::Geometry {
-        scheduler::Geometry { family: "qwen4", vocab_size: self.engine.cfg.vocab_size,
+        scheduler::Geometry { family: self.engine.cfg.family_id(), vocab_size: self.engine.cfg.vocab_size,
             max_context: self.engine.max_context, slots: self.engine.slots, decode_rows: self.engine.decode_rows,
             prefill_rows: self.engine.prefill_rows }
     }

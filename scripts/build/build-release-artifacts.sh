@@ -428,6 +428,24 @@ if [[ "$role" == expert || -s "$build_root/native/dsv4_programs/dsv4_programs.js
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
 fi
+if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+  qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
+  python3 "$build_root/source/scripts/build/package-qwen4moe-program-kit.py" package \
+    --role "$qwen4_moe_role" \
+    --manifest "$output_dir/PROGRAMS.json" \
+    --native-lib "$output_dir/libcuteafd_native.so" \
+    --sparkinfer-lock "$build_root/source/third_party/sparkinfer.lock.json" \
+    --objects-dir "$build_root/native/dsv4_programs" \
+    --output "$output_dir/qwen4moe"
+  python3 "$build_root/source/scripts/build/package-qwen4moe-program-kit.py" verify \
+    --role "$qwen4_moe_role" \
+    --manifest "$output_dir/PROGRAMS.json" \
+    --native-lib "$output_dir/libcuteafd_native.so" \
+    --sparkinfer-lock "$build_root/source/third_party/sparkinfer.lock.json" \
+    --kit "$output_dir/qwen4moe"
+else
+  rm -rf "$output_dir/qwen4moe"
+fi
 install -m 0644 \
   "$build_root/source/THIRD_PARTY_NOTICES.md" \
   "$output_dir/THIRD_PARTY_NOTICES.md"

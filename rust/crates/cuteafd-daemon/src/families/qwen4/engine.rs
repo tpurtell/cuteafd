@@ -873,6 +873,8 @@ pub(crate) struct Qwen4Engine<'a> {
     pub profile: RefCell<[f64; 2]>,
     graphs: RefCell<Vec<GraphBank<GraphKey, GraphExec<'a>>>>,
     pub(super) use_graphs: bool,
+    /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
+    pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
     /// capture and miss accounting are on. Cleared only by `--decode-graphs false`.
     graph_capture: Cell<bool>,
@@ -997,8 +999,9 @@ impl<'a> Qwen4Engine<'a> {
         let quantize_grids = ranks.iter().map(|(device, _, _)|
             device.run(|| Ok(Fp8QuantizeGrid::new(library.sm_count()?, None)?))).collect::<Result<Vec<_>>>()?;
         ensure!(embedding.hidden() == cfg.hidden, "embedding rows of {} for hidden {}", embedding.hidden(), cfg.hidden);
-        // Whole-engine activation still requires admitted routed experts and architecture-specific weights.
-        cfg.check_programs()?;
+        if cfg.architecture == Qwen4Architecture::FlashNext {
+            cfg.check_programs()?;
+        }
         for (_, programs, _) in ranks {
             super::programs::validate_all(&cfg, programs, max_context, kv_format)?;
         }
@@ -1086,6 +1089,7 @@ impl<'a> Qwen4Engine<'a> {
             peer_decode_workspace: RefCell::new(None), workspaces_prepared: Cell::new(false), experts: None, hops: None, profile: RefCell::new([0.0; 2]),
             graphs: RefCell::new(graphs),
             use_graphs: true,
+            moe_graph_reserves: None,
             graph_capture: Cell::new(false),
             graph_cycles: RefCell::new(None),
             graph_warmed: Cell::new(false),
@@ -1113,8 +1117,19 @@ impl<'a> Qwen4Engine<'a> {
         let shape = self.graph_shape();
         let mut reserves = Vec::new();
         for (owner, bank) in self.graphs.borrow_mut().iter_mut().enumerate() {
-            let resolved = cuteafd_loader::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
-                .map_err(anyhow::Error::msg)?;
+            let resolved = if self.cfg.architecture == Qwen4Architecture::Moe {
+                if !self.use_graphs {
+                    cuteafd_loader::placement::graph_reserve::disabled(owner)
+                } else {
+                    let admitted = self.moe_graph_reserves.as_ref().context(
+                        "Qwen4 MoE decode graphs require admitted graph working-set reserves from QwenMoe",
+                    )?;
+                    *admitted.get(owner).context("Qwen4 MoE graph reserve missing for attention owner")?
+                }
+            } else {
+                cuteafd_loader::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
+                    .map_err(anyhow::Error::msg)?
+            };
             bank.attach_device(self.library, self.gdn_banks[owner].device.id, resolved.bytes, Site {
                 name: "qwen4.segment", cycle: Cycle::Decode, preference: Preference::Adaptive,
                 bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN_GRAPH_BYTES_PER_GRAPH,
@@ -4786,10 +4801,17 @@ mod owner_state_tests {
             .split_once("    pub(crate) fn has_sparks(").unwrap().0;
         assert!(install.contains("matches!(mtp, MtpExperts::Tp2(_))"));
         assert!(install.contains("layers == [self.cfg.layers]"));
-        // Serving admission stays fail-closed for Qwen4 MoE pending post-v8 device measurements.
+        // Serving admission dispatches Qwen4 MoE through its own fail-closed QwenMoe startup gate
+        // (never falling back to dense FlashNext admission or allocating before measured receipts).
         let mod_src = include_str!("mod.rs");
         let media = mod_src.split_once("    pub(super) fn with_engine_media<T>").unwrap().1
             .split_once("let requested =").unwrap().0;
-        assert!(media.contains("ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext"));
+        assert!(media.contains("if self.cfg.architecture == Qwen4Architecture::Moe"));
+        assert!(media.contains("self.with_moe_engine_media("));
+        let moe_start = mod_src.split_once("    fn with_moe_engine_media<T>").unwrap().1
+            .split_once("    fn local_mtp_experts<").unwrap().0;
+        assert!(moe_start.contains("QwenMoe::with_receipts("));
+        assert!(moe_start.contains("PhysicalReceipts::unmeasured()"));
+        assert!(moe_start.contains(".admit()?.into_admission()"));
     }
 }

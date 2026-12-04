@@ -53,6 +53,33 @@ fn warn_cache_capacity(cache_bytes: usize, max_tokens: usize, width: usize) -> R
     Ok(())
 }
 
+/// Honor the Qwen4 MoE 2048-width vision qualification boundary (#779, distinct from
+/// FlashNext's qualified 2560-width tower):
+/// - `MediaMode::Off` and `MediaMode::Auto` without `--vision-peers` run text-only (`Ok(false)`).
+/// - Explicit RTX/Spark vision placement or `--vision-peers` fails closed until device qualification.
+pub(super) fn resolve_moe_vision_boundary(mode: MediaMode, has_remote: bool) -> Result<bool> {
+    if has_remote {
+        anyhow::bail!(
+            "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; \
+            distinct from FlashNext's 2560-width tower): omit --vision-peers to serve text-only"
+        );
+    }
+    match mode {
+        MediaMode::Off => Ok(false),
+        MediaMode::Auto => {
+            tracing::info!(
+                "Qwen4 MoE 2048-width vision tower is unqualified on device (#779); \
+                serving text-only under VISION=auto"
+            );
+            Ok(false)
+        }
+        MediaMode::Rtx(_) | MediaMode::Spark(_) => anyhow::bail!(
+            "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; \
+            distinct from FlashNext's 2560-width tower): serve text-only with VISION=off or VISION=auto"
+        ),
+    }
+}
+
 pub(super) struct ReadyVision {
     pub push: crate::shared::vision::push::Contribution,
     pub encoder: Encoder,
@@ -63,6 +90,17 @@ pub(super) struct ReadyVision {
 impl ReadyVision {
     pub fn load(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary, mode: MediaMode, prefix: &super::serve::PrefixArgs,
         cache_bytes: Option<u64>, remote: Option<RemoteVision>) -> Result<(Option<Self>, super::serve::PrefixArgs)> {
+        Self::load_for_arch(args, library, cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext,
+            mode, prefix, cache_bytes, remote)
+    }
+
+    pub fn load_for_arch(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary,
+        arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture, mode: MediaMode, prefix: &super::serve::PrefixArgs,
+        cache_bytes: Option<u64>, remote: Option<RemoteVision>) -> Result<(Option<Self>, super::serve::PrefixArgs)> {
+        if arch == cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe {
+            let _ = resolve_moe_vision_boundary(mode, remote.is_some())?;
+            return Ok((None, prefix.clone()));
+        }
         let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok((None, prefix.clone())); };
         let processor = ProcessorConfig::from_snapshot(&args.snapshot, ImageFamily::Qwen)?;
         let max_tokens = cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS;

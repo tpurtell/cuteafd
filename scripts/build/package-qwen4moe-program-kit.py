@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""Package and verify the production union-role Qwen4 MoE ProgramKit sidecar (CPU only).
+
+Installed beside a union PROGRAMS.json as `<manifest_dir>/qwen4moe/`, this sidecar
+cryptographically binds the assembled coordinator (SM120, x86_64) and Spark
+(SM121, aarch64) Qwen4-35B-A3B-FP8 program inventories to the exact union
+PROGRAMS.json, libcuteafd_native.so ELF binary, and pinned SparkInfer lock.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+KIT_SCHEMA = "qwen4moe.program-kit.v2"
+ROLE_RECEIPT_SCHEMA = "qwen4moe.union-role-receipt.v2"
+CORE_RECEIPT_SCHEMA = "qwen4moe.union-core-receipt.v2"
+PACKAGE = "qwen4moe:fp8"
+ROUTED_PREFIX = "qwen4moe_fp8_"
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+ROLES = {
+    "coordinator": {"sm": 120, "host": "x86_64", "elf_machine": 62},
+    "spark": {"sm": 121, "host": "aarch64", "elf_machine": 183},
+}
+
+# Exact 32 widened static (max_rows, units_per_expert, owned_units) geometries per role:
+# 1 single-row full-unit geometry + 3 capacities (64, 128, 4096) x 10 world-1..8 rank slices
+# + 1 8192-row tp6 tail geometry.
+WIDENED_GEOMETRIES: tuple[tuple[int, int, int], ...] = (
+    (1, 4, 1024),
+    *(
+        (rows, units, owned)
+        for rows in (64, 128, 4096)
+        for units, owned in (
+            (1, 128), (1, 146), (1, 147), (1, 170), (1, 171),
+            (1, 204), (1, 205), (1, 256), (2, 512), (4, 1024),
+        )
+    ),
+    (8192, 1, 171),
+)
+WIDENED_GEOMETRY_SET = frozenset(WIDENED_GEOMETRIES)
+
+EXPECTED_CORE_NAMES: tuple[str, ...] = (
+    "qwen4moe_add",
+    "qwen4moe_attn_o_m128",
+    "qwen4moe_attn_o_m4096",
+    "qwen4moe_attn_o_m64",
+    "qwen4moe_attn_post",
+    "qwen4moe_attn_post_kv_fp8",
+    "qwen4moe_attn_post_kv_i4",
+    "qwen4moe_attn_post_kv_i8",
+    "qwen4moe_attn_post_kv_i8_i4",
+    "qwen4moe_attn_projection_m128",
+    "qwen4moe_attn_projection_m4096",
+    "qwen4moe_attn_projection_m64",
+    "qwen4moe_gdn_commit",
+    "qwen4moe_gdn_commit_m128",
+    "qwen4moe_gdn_m128",
+    "qwen4moe_gdn_m4096",
+    "qwen4moe_gdn_m64",
+    "qwen4moe_hc_post",
+    "qwen4moe_hc_post_pre",
+    "qwen4moe_hc_pre",
+    "qwen4moe_head",
+    "qwen4moe_index_expand",
+    "qwen4moe_index_topk_m128",
+    "qwen4moe_index_topk_m4096",
+    "qwen4moe_index_topk_m64",
+    "qwen4moe_mtp_feedback",
+    "qwen4moe_ple_commit",
+    "qwen4moe_ple_commit_m128",
+    "qwen4moe_ple_fp8",
+    "qwen4moe_router_scores",
+    "qwen4moe_shared",
+    "qwen4moe_sparse_gqa_kv_fp8_m128",
+    "qwen4moe_sparse_gqa_kv_fp8_m4096",
+    "qwen4moe_sparse_gqa_kv_fp8_m64",
+    "qwen4moe_sparse_gqa_kv_i4_m128",
+    "qwen4moe_sparse_gqa_kv_i4_m4096",
+    "qwen4moe_sparse_gqa_kv_i4_m64",
+    "qwen4moe_sparse_gqa_kv_i8_i4_m128",
+    "qwen4moe_sparse_gqa_kv_i8_i4_m4096",
+    "qwen4moe_sparse_gqa_kv_i8_i4_m64",
+    "qwen4moe_sparse_gqa_kv_i8_m128",
+    "qwen4moe_sparse_gqa_kv_i8_m4096",
+    "qwen4moe_sparse_gqa_kv_i8_m64",
+    "qwen4moe_sparse_gqa_m128",
+    "qwen4moe_sparse_gqa_m4096",
+    "qwen4moe_sparse_gqa_m64",
+)
+EXPECTED_CORE_SET = frozenset(EXPECTED_CORE_NAMES)
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_json_bytes(payload: object) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def canonical_json_text(payload: object) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def validate_sha256(value: object, label: str) -> str:
+    require(isinstance(value, str) and bool(SHA256_RE.fullmatch(value)), f"{label}: expected 64-hex SHA-256")
+    require(value != "0" * 64, f"{label}: all-zero SHA-256 is invalid")
+    return value
+
+
+def expected_table_name(receipt_sha256: str) -> str:
+    validate_sha256(receipt_sha256, "receipt_sha256")
+    return ROUTED_PREFIX + base64.urlsafe_b64encode(bytes.fromhex(receipt_sha256)).decode("ascii").rstrip("=")
+
+
+def normalize_role(role: str) -> str:
+    if role in ("spark", "expert", "spark-expert"):
+        return "spark"
+    if role == "coordinator":
+        return "coordinator"
+    raise ValueError(f"unsupported Qwen4 MoE role: {role!r}")
+
+
+def expected_routed_pointers(owned_units: int) -> list[dict[str, str]]:
+    weight = f"[{owned_units},128,2048]"
+    scale = f"[{owned_units},1,16]"
+    return [
+        {"name": "x", "dtype": "bfloat16", "shape": "[rows,2048]", "role": "in"},
+        {"name": "ids", "dtype": "int32", "shape": "[rows,8]", "role": "in"},
+        {"name": "weights", "dtype": "bfloat16", "shape": "[rows,8]", "role": "in"},
+        {"name": "first_unit", "dtype": "int16", "shape": "[256]", "role": "in"},
+        {"name": "gate", "dtype": "float8_e4m3fn", "shape": weight, "role": "in"},
+        {"name": "gate_scale", "dtype": "float32", "shape": scale, "role": "in"},
+        {"name": "up", "dtype": "float8_e4m3fn", "shape": weight, "role": "in"},
+        {"name": "up_scale", "dtype": "float32", "shape": scale, "role": "in"},
+        {"name": "down", "dtype": "float8_e4m3fn", "shape": f"[{owned_units},2048,128]", "role": "in"},
+        {"name": "down_scale", "dtype": "float32", "shape": f"[{owned_units},16,1]", "role": "in"},
+        {"name": "out", "dtype": "bfloat16", "shape": "[rows,2048]", "role": "out"},
+        {"name": "scratch", "dtype": "uint8", "shape": "[scratch_bytes]", "role": "scratch"},
+    ]
+
+
+def verify_elf(data: bytes, expected_type: int, expected_machine: int, label: str) -> None:
+    require(len(data) >= 20, f"{label}: truncated ELF header")
+    require(data[:6] == b"\x7fELF\x02\x01", f"{label}: expected 64-bit little-endian ELF")
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    require(e_type == expected_type, f"{label}: expected ELF e_type={expected_type}, got {e_type}")
+    require(e_machine == expected_machine, f"{label}: expected ELF e_machine={expected_machine}, got {e_machine}")
+
+
+def verify_shared_library(path: Path, expected_machine: int, label: str) -> str:
+    require(path.is_file(), f"{label}: missing shared library {path}")
+    data = path.read_bytes()
+    verify_elf(data, expected_type=3, expected_machine=expected_machine, label=label)
+    return sha256_bytes(data)
+
+
+def read_sparkinfer_lock(path: Path) -> tuple[str, str]:
+    require(path.is_file(), f"missing SparkInfer lock file {path}")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(doc, dict), f"invalid SparkInfer lock JSON in {path}")
+    rev = doc.get("revision")
+    tree = doc.get("source_tree_sha256")
+    require(isinstance(rev, str) and bool(re.fullmatch(r"[0-9a-f]{40,64}", rev)),
+            f"{path}: invalid SparkInfer revision {rev!r}")
+    validate_sha256(tree, f"{path}: source_tree_sha256")
+    return rev, tree
+
+
+def validate_routed_program(program: dict, expected_sm: int) -> dict:
+    require(isinstance(program, dict), "routed program entry must be a JSON object")
+    name = program.get("name")
+    require(isinstance(name, str) and name.startswith(ROUTED_PREFIX),
+            f"invalid routed Qwen4 MoE program name {name!r}")
+    require(program.get("family") == "qwen4moe", f"{name}: unexpected family {program.get('family')!r}")
+    require(program.get("op") == "routed_w8a8", f"{name}: expected op='routed_w8a8', got {program.get('op')!r}")
+    require("card_plans" not in program, f"{name}: unexpected card_plans in static rank geometry")
+
+    geom = program.get("geometry")
+    require(isinstance(geom, dict), f"{name}: missing geometry object")
+    require(geom.get("arch") == expected_sm, f"{name}: expected arch SM{expected_sm}, got {geom.get('arch')!r}")
+    receipt_sha = validate_sha256(geom.get("receipt_sha256"), f"{name}: receipt_sha256")
+    object_sha = validate_sha256(geom.get("object_sha256"), f"{name}: object_sha256")
+    want_name = expected_table_name(receipt_sha)
+    require(name == want_name, f"{name}: table name does not match receipt_sha256 ({want_name})")
+
+    rank = geom.get("rank_geometry")
+    require(isinstance(rank, dict), f"{name}: missing rank_geometry")
+    max_rows = rank.get("max_rows")
+    units = rank.get("units_per_expert")
+    owned = rank.get("owned_units")
+    require(
+        isinstance(max_rows, int) and not isinstance(max_rows, bool) and 1 <= max_rows <= 2**31 - 1
+        and isinstance(units, int) and not isinstance(units, bool) and units in (1, 2, 4)
+        and isinstance(owned, int) and not isinstance(owned, bool) and 1 <= owned <= 1024
+        and owned % units == 0 and owned // units <= 256,
+        f"{name}: invalid rank_geometry dimensions ({max_rows}, {units}, {owned})",
+    )
+    require(
+        rank.get("recipe") == PACKAGE
+        and rank.get("hidden") == 2048
+        and rank.get("intermediate") == 512
+        and rank.get("experts") == 256
+        and rank.get("top_k") == 8
+        and rank.get("tile_m") == 16
+        and rank.get("unit_order") == "ascending_expert_then_logical_unit"
+        and rank.get("activation") == "dynamic_e4m3_f32_k128"
+        and rank.get("weight_scale") == "f32_128x128"
+        and rank.get("wire") == "bf16",
+        f"{name}: invalid Qwen4 MoE rank_geometry contract",
+    )
+    require(program.get("capacity_rows") == max_rows, f"{name}: capacity_rows differs from max_rows")
+
+    scratch_map = program.get("scratch_bytes_at_capacity")
+    require(
+        isinstance(scratch_map, dict) and set(scratch_map) == {"scratch"}
+        and isinstance(scratch_map["scratch"], int) and not isinstance(scratch_map["scratch"], bool)
+        and scratch_map["scratch"] > 0,
+        f"{name}: invalid scratch_bytes_at_capacity",
+    )
+    scratch = scratch_map["scratch"]
+    regions = rank.get("scratch_regions")
+    require(isinstance(regions, dict) and bool(regions), f"{name}: missing scratch_regions")
+    spans = []
+    for region_name, bounds in regions.items():
+        require(
+            isinstance(region_name, str) and isinstance(bounds, list) and len(bounds) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in bounds),
+            f"{name}: invalid scratch_region {region_name!r}",
+        )
+        spans.append((bounds[0], bounds[1]))
+    spans.sort()
+    end = 0
+    for start, length in spans:
+        require(length > 0 and start >= end, f"{name}: overlapping or empty scratch_region")
+        end = start + length
+    require(end == scratch, f"{name}: scratch_regions end {end} differs from scratch {scratch}")
+
+    pointers = program.get("pointers")
+    want_pointers = expected_routed_pointers(owned)
+    require(
+        isinstance(pointers, list) and len(pointers) == len(want_pointers)
+        and all(
+            isinstance(actual, dict)
+            and all(actual.get(k) == want[k] for k in ("name", "dtype", "shape", "role"))
+            for actual, want in zip(pointers, want_pointers)
+        ),
+        f"{name}: routed pointer ABI mismatch",
+    )
+    scalars = program.get("scalars")
+    require(
+        isinstance(scalars, list) and len(scalars) == 1
+        and isinstance(scalars[0], dict)
+        and scalars[0].get("name") == "rows" and scalars[0].get("type") == "int32",
+        f"{name}: routed scalar ABI mismatch",
+    )
+
+    return {
+        "table_name": name,
+        "geometry_key": f"sm{expected_sm}-r{max_rows}-u{units}-n{owned}",
+        "arch": expected_sm,
+        "max_rows": max_rows,
+        "units_per_expert": units,
+        "owned_units": owned,
+        "scratch_bytes": scratch,
+        "receipt_sha256": receipt_sha,
+        "object_sha256": object_sha,
+        "rank_geometry": rank,
+        "record_sha256": sha256_bytes(canonical_json_bytes(program)),
+    }
+
+
+def validate_core_program(program: dict) -> dict:
+    require(isinstance(program, dict), "core program entry must be a JSON object")
+    name = program.get("name")
+    require(isinstance(name, str) and name in EXPECTED_CORE_SET,
+            f"unexpected Qwen4 MoE core program {name!r}")
+    require(program.get("family") == "qwen4moe", f"{name}: unexpected family {program.get('family')!r}")
+    expected_op = name.removeprefix("qwen4moe_")
+    require(program.get("op") == expected_op and program.get("op") != "routed_w8a8",
+            f"{name}: expected op={expected_op!r}, got {program.get('op')!r}")
+    capacity = program.get("capacity_rows")
+    require(isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0,
+            f"{name}: invalid capacity_rows {capacity!r}")
+    scratch_map = program.get("scratch_bytes_at_capacity")
+    require(isinstance(scratch_map, dict), f"{name}: missing scratch_bytes_at_capacity")
+    require(set(scratch_map) <= {"scratch"}, f"{name}: unknown scratch keys {sorted(scratch_map)}")
+    scratch = scratch_map.get("scratch", 0)
+    require(isinstance(scratch, int) and not isinstance(scratch, bool) and scratch >= 0,
+            f"{name}: invalid scratch bytes {scratch!r}")
+    pointers = program.get("pointers")
+    scalars = program.get("scalars")
+    geometry = program.get("geometry")
+    require(isinstance(pointers, list) and bool(pointers), f"{name}: missing pointers")
+    require(isinstance(scalars, list), f"{name}: missing scalars")
+    require(isinstance(geometry, dict), f"{name}: missing geometry")
+    return {
+        "name": name,
+        "op": expected_op,
+        "capacity_rows": capacity,
+        "scratch_bytes": scratch,
+        "pointers": pointers,
+        "scalars": scalars,
+        "geometry": geometry,
+        "record_sha256": sha256_bytes(canonical_json_bytes(program)),
+    }
+
+
+def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], list[dict]]:
+    role_key = normalize_role(role)
+    spec = ROLES[role_key]
+    programs = manifest.get("programs")
+    require(isinstance(programs, list), "PROGRAMS.json missing programs array")
+    qwen_entries = [p for p in programs if isinstance(p, dict) and p.get("family") == "qwen4moe"]
+    names = [p.get("name") for p in qwen_entries]
+    require(len(names) == len(set(names)), "PROGRAMS.json contains duplicate qwen4moe program names")
+
+    routed_by_geom: dict[tuple[int, int, int], dict] = {}
+    core_by_name: dict[str, dict] = {}
+    for entry in qwen_entries:
+        name = entry.get("name")
+        if isinstance(name, str) and name.startswith(ROUTED_PREFIX):
+            binding = validate_routed_program(entry, spec["sm"])
+            key = (binding["max_rows"], binding["units_per_expert"], binding["owned_units"])
+            require(key in WIDENED_GEOMETRY_SET,
+                    f"{role_key}: unexpected routed Qwen4 MoE geometry {binding['geometry_key']}")
+            require(key not in routed_by_geom,
+                    f"{role_key}: duplicate routed Qwen4 MoE geometry {binding['geometry_key']}")
+            routed_by_geom[key] = binding
+        else:
+            require(role_key == "coordinator",
+                    f"spark PROGRAMS.json must not contain coordinator core program {name!r}")
+            binding = validate_core_program(entry)
+            core_by_name[binding["name"]] = binding
+
+    missing_routed = sorted(WIDENED_GEOMETRY_SET - set(routed_by_geom))
+    if missing_routed:
+        raise ValueError(
+            f"{role_key}: missing {len(missing_routed)} widened SM{spec['sm']} routed geometries "
+            f"(first: {missing_routed[0]})"
+        )
+    require(len(routed_by_geom) == len(WIDENED_GEOMETRIES) == 32,
+            f"{role_key}: expected 32 widened routed programs, got {len(routed_by_geom)}")
+
+    if role_key == "coordinator":
+        missing_core = sorted(EXPECTED_CORE_SET - set(core_by_name))
+        if missing_core:
+            raise ValueError(
+                f"coordinator: missing {len(missing_core)} SM120 core templates (first: {missing_core[0]})"
+            )
+        require(len(core_by_name) == len(EXPECTED_CORE_NAMES) == 46,
+                f"coordinator: expected 46 SM120 core templates, got {len(core_by_name)}")
+    else:
+        require(not core_by_name, "spark role must carry 0 coordinator core templates")
+
+    routed = [routed_by_geom[k] for k in WIDENED_GEOMETRIES]
+    core = [core_by_name[k] for k in EXPECTED_CORE_NAMES] if role_key == "coordinator" else []
+    return routed, core
+
+
+def verify_objects_dir(objects_dir: Path, routed: list[dict], expected_machine: int) -> None:
+    require(objects_dir.is_dir(), f"missing objects directory {objects_dir}")
+    for row in routed:
+        obj = objects_dir / f"{row['table_name']}.o"
+        if not obj.is_file():
+            continue
+        data = obj.read_bytes()
+        verify_elf(data, expected_type=1, expected_machine=expected_machine, label=str(obj))
+        actual_sha = sha256_bytes(data)
+        require(actual_sha == row["object_sha256"],
+                f"{obj.name}: object_sha256 mismatch ({actual_sha} != {row['object_sha256']})")
+
+
+def validate_role_receipt_doc(
+    receipt: dict,
+    expected_role: str,
+    *,
+    expected_manifest_sha256: str | None = None,
+    expected_library_sha256: str | None = None,
+    expected_lock: tuple[str, str] | None = None,
+    manifest_routed: list[dict] | None = None,
+) -> dict:
+    role_key = normalize_role(expected_role)
+    spec = ROLES[role_key]
+    require(isinstance(receipt, dict), f"{role_key}: role receipt must be a JSON object")
+    require(receipt.get("schema") == ROLE_RECEIPT_SCHEMA,
+            f"{role_key}: unsupported role receipt schema {receipt.get('schema')!r}")
+    require(receipt.get("package") == PACKAGE, f"{role_key}: unexpected package {receipt.get('package')!r}")
+    require(receipt.get("role") == role_key, f"{role_key}: role mismatch {receipt.get('role')!r}")
+    require(receipt.get("host") == spec["host"], f"{role_key}: host mismatch {receipt.get('host')!r}")
+    require(receipt.get("sm") == spec["sm"], f"{role_key}: SM mismatch {receipt.get('sm')!r}")
+    require(receipt.get("elf_machine") == spec["elf_machine"],
+            f"{role_key}: elf_machine mismatch {receipt.get('elf_machine')!r}")
+
+    manifest_sha = validate_sha256(receipt.get("manifest_sha256"), f"{role_key}: manifest_sha256")
+    library_sha = validate_sha256(receipt.get("library_sha256"), f"{role_key}: library_sha256")
+    if expected_manifest_sha256 is not None:
+        require(manifest_sha == expected_manifest_sha256, f"{role_key}: role receipt manifest_sha256 mismatch")
+    if expected_library_sha256 is not None:
+        require(library_sha == expected_library_sha256, f"{role_key}: role receipt library_sha256 mismatch")
+    if expected_lock is not None:
+        require(receipt.get("sparkinfer_revision") == expected_lock[0],
+                f"{role_key}: role receipt sparkinfer_revision mismatch")
+        require(receipt.get("sparkinfer_source_tree_sha256") == expected_lock[1],
+                f"{role_key}: role receipt sparkinfer_source_tree_sha256 mismatch")
+
+    require(receipt.get("expected_routed_programs") == 32, f"{role_key}: expected_routed_programs must be 32")
+    programs = receipt.get("programs")
+    require(isinstance(programs, list) and len(programs) == 32,
+            f"{role_key}: role receipt must bind exactly 32 routed programs")
+    seen_geoms = set()
+    seen_names = set()
+    for row in programs:
+        require(isinstance(row, dict), f"{role_key}: invalid routed program binding in role receipt")
+        table_name = row.get("table_name")
+        receipt_sha = validate_sha256(row.get("receipt_sha256"), f"{role_key}: {table_name} receipt_sha256")
+        validate_sha256(row.get("object_sha256"), f"{role_key}: {table_name} object_sha256")
+        validate_sha256(row.get("record_sha256"), f"{role_key}: {table_name} record_sha256")
+        require(table_name == expected_table_name(receipt_sha),
+                f"{role_key}: {table_name} does not match receipt_sha256")
+        require(row.get("arch") == spec["sm"], f"{role_key}: {table_name} wrong SM")
+        key = (row.get("max_rows"), row.get("units_per_expert"), row.get("owned_units"))
+        require(key in WIDENED_GEOMETRY_SET, f"{role_key}: {table_name} unexpected geometry {key}")
+        require(key not in seen_geoms and table_name not in seen_names,
+                f"{role_key}: duplicate routed program {table_name}")
+        seen_geoms.add(key)
+        seen_names.add(table_name)
+    require(seen_geoms == WIDENED_GEOMETRY_SET, f"{role_key}: role receipt geometry set incomplete")
+    if manifest_routed is not None:
+        require(programs == manifest_routed,
+                f"{role_key}: role receipt routed records differ from sibling PROGRAMS.json")
+    return receipt
+
+
+def package_kit(
+    *,
+    role: str,
+    manifest_path: Path,
+    native_lib_path: Path,
+    output_dir: Path,
+    sparkinfer_lock_path: Path | None = None,
+    objects_dir: Path | None = None,
+    spark_role_receipt_path: Path | None = None,
+) -> dict:
+    role_key = normalize_role(role)
+    spec = ROLES[role_key]
+    require(manifest_path.is_file(), f"missing PROGRAMS.json at {manifest_path}")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = sha256_bytes(manifest_bytes)
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    require(isinstance(manifest, dict), f"invalid JSON object in {manifest_path}")
+
+    library_sha = verify_shared_library(native_lib_path, spec["elf_machine"], str(native_lib_path))
+    lock_info = read_sparkinfer_lock(sparkinfer_lock_path) if sparkinfer_lock_path is not None else None
+
+    routed, core = extract_manifest_qwen4moe(manifest, role_key)
+    if objects_dir is not None:
+        verify_objects_dir(objects_dir, routed, spec["elf_machine"])
+
+    role_receipt = {
+        "schema": ROLE_RECEIPT_SCHEMA,
+        "package": PACKAGE,
+        "role": role_key,
+        "host": spec["host"],
+        "sm": spec["sm"],
+        "elf_machine": spec["elf_machine"],
+        "manifest_sha256": manifest_sha,
+        "library_sha256": library_sha,
+        "expected_routed_programs": len(routed),
+        "programs": routed,
+    }
+    if lock_info is not None:
+        role_receipt["sparkinfer_revision"] = lock_info[0]
+        role_receipt["sparkinfer_source_tree_sha256"] = lock_info[1]
+    role_receipt_bytes = canonical_json_text(role_receipt).encode("utf-8")
+    role_receipt_sha = sha256_bytes(role_receipt_bytes)
+
+    core_receipt_bytes: bytes | None = None
+    core_meta: dict | None = None
+    if role_key == "coordinator":
+        core_receipt = {
+            "schema": CORE_RECEIPT_SCHEMA,
+            "role": "coordinator",
+            "sm": 120,
+            "manifest_sha256": manifest_sha,
+            "library_sha256": library_sha,
+            "expected_core_programs": len(core),
+            "programs": core,
+        }
+        if lock_info is not None:
+            core_receipt["sparkinfer_revision"] = lock_info[0]
+            core_receipt["sparkinfer_source_tree_sha256"] = lock_info[1]
+        core_receipt_bytes = canonical_json_text(core_receipt).encode("utf-8")
+        core_meta = {
+            "receipt": "core/core-receipt.json",
+            "receipt_sha256": sha256_bytes(core_receipt_bytes),
+            "program_count": len(core),
+        }
+
+    roles_entry = {
+        role_key: {
+            "receipt": f"roles/{role_key}/role-receipt.json",
+            "receipt_sha256": role_receipt_sha,
+            "host": spec["host"],
+            "sm": spec["sm"],
+            "elf_machine": spec["elf_machine"],
+            "manifest_sha256": manifest_sha,
+            "library_sha256": library_sha,
+            "program_count": len(routed),
+        }
+    }
+
+    spark_bytes: bytes | None = None
+    if spark_role_receipt_path is not None:
+        require(role_key == "coordinator", "--spark-role-receipt is only valid when packaging the coordinator kit")
+        spark_bytes = spark_role_receipt_path.read_bytes()
+        spark_doc = validate_role_receipt_doc(
+            json.loads(spark_bytes.decode("utf-8")),
+            "spark",
+            expected_lock=lock_info,
+        )
+        roles_entry["spark"] = {
+            "receipt": "roles/spark/role-receipt.json",
+            "receipt_sha256": sha256_bytes(spark_bytes),
+            "host": "aarch64",
+            "sm": 121,
+            "elf_machine": 183,
+            "manifest_sha256": spark_doc["manifest_sha256"],
+            "library_sha256": spark_doc["library_sha256"],
+            "program_count": 32,
+        }
+
+    kit = {
+        "schema": KIT_SCHEMA,
+        "package": PACKAGE,
+        "role": role_key,
+        "host": spec["host"],
+        "sm": spec["sm"],
+        "elf_machine": spec["elf_machine"],
+        "manifest_sha256": manifest_sha,
+        "library_sha256": library_sha,
+        "roles": roles_entry,
+        "core": core_meta,
+    }
+    if lock_info is not None:
+        kit["sparkinfer_revision"] = lock_info[0]
+        kit["sparkinfer_source_tree_sha256"] = lock_info[1]
+    kit_bytes = canonical_json_text(kit).encode("utf-8")
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent, prefix=".qwen4moe-kit-") as tmp:
+        stage = Path(tmp) / "qwen4moe"
+        (stage / "roles" / role_key).mkdir(parents=True)
+        (stage / "roles" / role_key / "role-receipt.json").write_bytes(role_receipt_bytes)
+        if core_receipt_bytes is not None:
+            (stage / "core").mkdir(parents=True)
+            (stage / "core" / "core-receipt.json").write_bytes(core_receipt_bytes)
+        if spark_bytes is not None:
+            (stage / "roles" / "spark").mkdir(parents=True, exist_ok=True)
+            (stage / "roles" / "spark" / "role-receipt.json").write_bytes(spark_bytes)
+        (stage / "kit.json").write_bytes(kit_bytes)
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        os.replace(stage, output_dir)
+    return kit
+
+
+def attach_spark_role(
+    *,
+    kit_dir: Path,
+    spark_receipt_path: Path,
+    spark_manifest_path: Path | None = None,
+    spark_native_lib_path: Path | None = None,
+) -> dict:
+    kit_path = kit_dir / "kit.json"
+    require(kit_path.is_file(), f"missing coordinator kit.json in {kit_dir}")
+    kit = json.loads(kit_path.read_text(encoding="utf-8"))
+    require(kit.get("schema") == KIT_SCHEMA and kit.get("role") == "coordinator",
+            f"{kit_path}: attach-spark requires a coordinator {KIT_SCHEMA} kit")
+
+    expected_lock = None
+    if "sparkinfer_revision" in kit or "sparkinfer_source_tree_sha256" in kit:
+        expected_lock = (kit.get("sparkinfer_revision"), kit.get("sparkinfer_source_tree_sha256"))
+
+    expected_manifest_sha = None
+    manifest_routed = None
+    if spark_manifest_path is not None:
+        spark_manifest_bytes = spark_manifest_path.read_bytes()
+        expected_manifest_sha = sha256_bytes(spark_manifest_bytes)
+        manifest_routed, _ = extract_manifest_qwen4moe(json.loads(spark_manifest_bytes.decode("utf-8")), "spark")
+    expected_lib_sha = None
+    if spark_native_lib_path is not None:
+        expected_lib_sha = verify_shared_library(spark_native_lib_path, 183, str(spark_native_lib_path))
+
+    spark_bytes = spark_receipt_path.read_bytes()
+    spark_doc = validate_role_receipt_doc(
+        json.loads(spark_bytes.decode("utf-8")),
+        "spark",
+        expected_manifest_sha256=expected_manifest_sha,
+        expected_library_sha256=expected_lib_sha,
+        expected_lock=expected_lock,
+        manifest_routed=manifest_routed,
+    )
+    spark_dest = kit_dir / "roles/spark/role-receipt.json"
+    spark_dest.parent.mkdir(parents=True, exist_ok=True)
+    spark_dest.write_bytes(spark_bytes)
+    kit["roles"]["spark"] = {
+        "receipt": "roles/spark/role-receipt.json",
+        "receipt_sha256": sha256_bytes(spark_bytes),
+        "host": "aarch64",
+        "sm": 121,
+        "elf_machine": 183,
+        "manifest_sha256": spark_doc["manifest_sha256"],
+        "library_sha256": spark_doc["library_sha256"],
+        "program_count": 32,
+    }
+    kit_path.write_text(canonical_json_text(kit), encoding="utf-8")
+    return kit
+
+
+def verify_kit(
+    *,
+    role: str,
+    manifest_path: Path,
+    kit_dir: Path,
+    native_lib_path: Path | None = None,
+    sparkinfer_lock_path: Path | None = None,
+    require_spark: bool = False,
+) -> dict:
+    role_key = normalize_role(role)
+    spec = ROLES[role_key]
+    require(kit_dir.is_dir(), f"missing Qwen4 MoE ProgramKit directory {kit_dir}")
+    kit_path = kit_dir / "kit.json"
+    require(kit_path.is_file(), f"missing {kit_path}")
+    kit = json.loads(kit_path.read_text(encoding="utf-8"))
+    require(isinstance(kit, dict), f"{kit_path}: expected JSON object")
+    require(kit.get("schema") == KIT_SCHEMA, f"{kit_path}: unsupported schema {kit.get('schema')!r}")
+    require(kit.get("package") == PACKAGE, f"{kit_path}: unexpected package {kit.get('package')!r}")
+    require(kit.get("role") == role_key, f"{kit_path}: role mismatch (expected {role_key}, got {kit.get('role')!r})")
+    require(kit.get("host") == spec["host"], f"{kit_path}: host mismatch")
+    require(kit.get("sm") == spec["sm"], f"{kit_path}: SM mismatch")
+    require(kit.get("elf_machine") == spec["elf_machine"], f"{kit_path}: elf_machine mismatch")
+
+    require(manifest_path.is_file(), f"missing PROGRAMS.json at {manifest_path}")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = sha256_bytes(manifest_bytes)
+    require(kit.get("manifest_sha256") == manifest_sha,
+            f"{kit_path}: manifest_sha256 does not match {manifest_path}")
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    require(isinstance(manifest, dict), f"{manifest_path}: expected JSON object")
+
+    library_sha = validate_sha256(kit.get("library_sha256"), f"{kit_path}: library_sha256")
+    if native_lib_path is not None:
+        actual_lib_sha = verify_shared_library(native_lib_path, spec["elf_machine"], str(native_lib_path))
+        require(actual_lib_sha == library_sha,
+                f"{kit_path}: library_sha256 does not match {native_lib_path}")
+
+    expected_lock = read_sparkinfer_lock(sparkinfer_lock_path) if sparkinfer_lock_path is not None else None
+    if expected_lock is not None:
+        require(kit.get("sparkinfer_revision") == expected_lock[0],
+                f"{kit_path}: sparkinfer_revision differs from {sparkinfer_lock_path}")
+        require(kit.get("sparkinfer_source_tree_sha256") == expected_lock[1],
+                f"{kit_path}: sparkinfer_source_tree_sha256 differs from {sparkinfer_lock_path}")
+    elif "sparkinfer_revision" in kit or "sparkinfer_source_tree_sha256" in kit:
+        rev = kit.get("sparkinfer_revision")
+        tree = kit.get("sparkinfer_source_tree_sha256")
+        require(isinstance(rev, str) and bool(re.fullmatch(r"[0-9a-f]{40,64}", rev)),
+                f"{kit_path}: invalid sparkinfer_revision")
+        validate_sha256(tree, f"{kit_path}: sparkinfer_source_tree_sha256")
+        expected_lock = (rev, tree)
+
+    routed, core = extract_manifest_qwen4moe(manifest, role_key)
+    roles_meta = kit.get("roles")
+    require(isinstance(roles_meta, dict), f"{kit_path}: missing roles map")
+    role_meta = roles_meta.get(role_key)
+    require(isinstance(role_meta, dict), f"{kit_path}: missing roles.{role_key}")
+    rel_receipt = role_meta.get("receipt")
+    require(rel_receipt == f"roles/{role_key}/role-receipt.json",
+            f"{kit_path}: unexpected roles.{role_key}.receipt {rel_receipt!r}")
+    receipt_path = kit_dir / rel_receipt
+    require(receipt_path.is_file(), f"missing {receipt_path}")
+    receipt_bytes = receipt_path.read_bytes()
+    require(sha256_bytes(receipt_bytes) == role_meta.get("receipt_sha256"),
+            f"{receipt_path}: receipt_sha256 mismatch with kit.json")
+    require(role_meta.get("manifest_sha256") == manifest_sha
+            and role_meta.get("library_sha256") == library_sha
+            and role_meta.get("sm") == spec["sm"]
+            and role_meta.get("host") == spec["host"]
+            and role_meta.get("elf_machine") == spec["elf_machine"]
+            and role_meta.get("program_count") == 32,
+            f"{kit_path}: inconsistent roles.{role_key} summary")
+    validate_role_receipt_doc(
+        json.loads(receipt_bytes.decode("utf-8")),
+        role_key,
+        expected_manifest_sha256=manifest_sha,
+        expected_library_sha256=library_sha,
+        expected_lock=expected_lock,
+        manifest_routed=routed,
+    )
+
+    if role_key == "coordinator":
+        core_meta = kit.get("core")
+        require(isinstance(core_meta, dict), f"{kit_path}: coordinator kit missing core receipt metadata")
+        require(core_meta.get("receipt") == "core/core-receipt.json"
+                and core_meta.get("program_count") == 46,
+                f"{kit_path}: invalid coordinator core receipt summary")
+        core_path = kit_dir / "core/core-receipt.json"
+        require(core_path.is_file(), f"missing {core_path}")
+        core_bytes = core_path.read_bytes()
+        require(sha256_bytes(core_bytes) == core_meta.get("receipt_sha256"),
+                f"{core_path}: core receipt_sha256 mismatch with kit.json")
+        core_doc = json.loads(core_bytes.decode("utf-8"))
+        require(isinstance(core_doc, dict)
+                and core_doc.get("schema") == CORE_RECEIPT_SCHEMA
+                and core_doc.get("role") == "coordinator"
+                and core_doc.get("sm") == 120
+                and core_doc.get("manifest_sha256") == manifest_sha
+                and core_doc.get("library_sha256") == library_sha
+                and core_doc.get("expected_core_programs") == 46
+                and core_doc.get("programs") == core,
+                f"{core_path}: core receipt does not match sibling PROGRAMS.json")
+        if expected_lock is not None:
+            require(core_doc.get("sparkinfer_revision") == expected_lock[0]
+                    and core_doc.get("sparkinfer_source_tree_sha256") == expected_lock[1],
+                    f"{core_path}: core receipt SparkInfer lock mismatch")
+        if require_spark or "spark" in roles_meta:
+            spark_meta = roles_meta.get("spark")
+            require(isinstance(spark_meta, dict), f"{kit_path}: missing attached Spark role receipt")
+            require(spark_meta.get("receipt") == "roles/spark/role-receipt.json"
+                    and spark_meta.get("sm") == 121
+                    and spark_meta.get("host") == "aarch64"
+                    and spark_meta.get("elf_machine") == 183
+                    and spark_meta.get("program_count") == 32,
+                    f"{kit_path}: invalid attached Spark role metadata")
+            spark_path = kit_dir / "roles/spark/role-receipt.json"
+            require(spark_path.is_file(), f"missing {spark_path}")
+            spark_bytes = spark_path.read_bytes()
+            require(sha256_bytes(spark_bytes) == spark_meta.get("receipt_sha256"),
+                    f"{spark_path}: attached Spark receipt_sha256 mismatch with kit.json")
+            validate_role_receipt_doc(
+                json.loads(spark_bytes.decode("utf-8")),
+                "spark",
+                expected_manifest_sha256=spark_meta.get("manifest_sha256"),
+                expected_library_sha256=spark_meta.get("library_sha256"),
+                expected_lock=expected_lock,
+            )
+    else:
+        require(kit.get("core") is None, f"{kit_path}: spark kit must not advertise coordinator core receipts")
+        require("coordinator" not in roles_meta, f"{kit_path}: spark kit must not advertise coordinator role")
+
+    return kit
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    pkg = sub.add_parser("package", help="Generate a fail-closed union ProgramKit beside PROGRAMS.json")
+    pkg.add_argument("--role", choices=("coordinator", "spark", "expert", "spark-expert"), required=True)
+    pkg.add_argument("--manifest", type=Path, required=True)
+    pkg.add_argument("--native-lib", type=Path, required=True)
+    pkg.add_argument("--output", type=Path, required=True)
+    pkg.add_argument("--sparkinfer-lock", type=Path)
+    pkg.add_argument("--objects-dir", type=Path)
+    pkg.add_argument("--spark-role-receipt", type=Path)
+
+    attach = sub.add_parser("attach-spark", help="Attach a verified Spark role receipt to a coordinator ProgramKit")
+    attach.add_argument("--kit", type=Path, required=True)
+    attach.add_argument("--spark-receipt", type=Path, required=True)
+    attach.add_argument("--spark-manifest", type=Path)
+    attach.add_argument("--spark-native-lib", type=Path)
+
+    ver = sub.add_parser("verify", help="Verify a union ProgramKit against PROGRAMS.json and native library")
+    ver.add_argument("--role", choices=("coordinator", "spark", "expert", "spark-expert"), required=True)
+    ver.add_argument("--manifest", type=Path, required=True)
+    ver.add_argument("--kit", type=Path, required=True)
+    ver.add_argument("--native-lib", type=Path)
+    ver.add_argument("--sparkinfer-lock", type=Path)
+    ver.add_argument("--require-spark", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "package":
+            package_kit(
+                role=args.role,
+                manifest_path=args.manifest,
+                native_lib_path=args.native_lib,
+                output_dir=args.output,
+                sparkinfer_lock_path=args.sparkinfer_lock,
+                objects_dir=args.objects_dir,
+                spark_role_receipt_path=args.spark_role_receipt,
+            )
+        elif args.action == "attach-spark":
+            attach_spark_role(
+                kit_dir=args.kit,
+                spark_receipt_path=args.spark_receipt,
+                spark_manifest_path=args.spark_manifest,
+                spark_native_lib_path=args.spark_native_lib,
+            )
+        else:
+            verify_kit(
+                role=args.role,
+                manifest_path=args.manifest,
+                kit_dir=args.kit,
+                native_lib_path=args.native_lib,
+                sparkinfer_lock_path=args.sparkinfer_lock,
+                require_spark=args.require_spark,
+            )
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+        print(f"qwen4moe ProgramKit error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

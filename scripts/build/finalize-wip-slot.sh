@@ -32,16 +32,36 @@ wip_build_key="${CUTEAFD_WIP_BUILD_KEY:-}"
 }
 # Direct WIP builds must not seal a coordinator (or dual-role Spark slot) that cannot serve its config.
 if [[ "$role" == coordinator && -n "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" ]]; then
+  qwen4_moe_kit_args=()
+  [[ "$CUTEAFD_WIP_PROGRAM_FAMILY" != qwen4_moe ]] || qwen4_moe_kit_args=(
+    --require-kit
+    --native-lib "$build_output/libcuteafd_native.so"
+    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json"
+  )
   python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
-    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role coordinator --check-programs "$build_output/PROGRAMS.json"
+    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role coordinator \
+    ${qwen4_moe_kit_args[@]+"${qwen4_moe_kit_args[@]}"} \
+    --check-programs "$build_output/PROGRAMS.json"
 elif [[ "$role" == spark-expert && "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" == qwen4_moe ]]; then
   python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
-    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role spark --check-programs "$build_output/PROGRAMS.json"
+    --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role spark \
+    --require-kit \
+    --native-lib "$build_output/libcuteafd_native.so" \
+    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+    --check-programs "$build_output/PROGRAMS.json"
 fi
 (
   cd "$build_output"
   sha256sum -c ARTIFACT_SHA256SUMS
 )
+if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+  python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
+    --role "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)" \
+    --manifest "$build_output/PROGRAMS.json" \
+    --native-lib "$build_output/libcuteafd_native.so" \
+    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+    --kit "$build_output/qwen4moe"
+fi
 # EXLR8 slots: the engine's own fail-closed loader opens the built table with its
 # manifest (pointer/scalar ABI, scratch, geometry) and requires the role's programs.
 if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
@@ -79,6 +99,9 @@ for variants in bin-variants lib-variants; do
   [[ ! -d "$build_output/$variants" ]] || cp -a "$build_output/$variants" "$incoming/workspace/.cuteafd-wip/$variants"
 done
 install -m 0644 "$build_output/PROGRAMS.json" "$incoming/workspace/.cuteafd-wip/PROGRAMS.json"
+if [[ -d "$build_output/qwen4moe" ]]; then
+  cp -a "$build_output/qwen4moe" "$incoming/workspace/.cuteafd-wip/qwen4moe"
+fi
 if [[ -d "$build_output/exl3" ]]; then
   mkdir -p "$incoming/workspace/.cuteafd-wip"
   cp -a "$build_output/exl3" "$incoming/workspace/.cuteafd-wip/exl3"

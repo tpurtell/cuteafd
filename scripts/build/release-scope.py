@@ -459,10 +459,20 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
                 if entry['family'] == 'qwen4_moe':
-                    contract = entry.get('qwen4_moe_inventory') or scopes_module(
-                        Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
-                    require(_qwen4_moe_manifest_ok(manifest, 'coordinator', contract),
-                            'PROGRAMS.json lacks the widened 32-program SM120 W8A8 and 46-template core Qwen4 MoE inventory')
+                    kit_dir = share / 'qwen4moe'
+                    if kit_dir.exists():
+                        native_lib = root / 'lib/libcuteafd_native.so'
+                        scopes_module(Path(__file__).resolve().parents[2]).verify_qwen4_moe_kit(
+                            share / 'PROGRAMS.json',
+                            role='coordinator',
+                            kit_dir=kit_dir,
+                            native_lib=native_lib if native_lib.is_file() else None,
+                        )
+                    else:
+                        contract = entry.get('qwen4_moe_inventory') or scopes_module(
+                            Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
+                        require(_qwen4_moe_manifest_ok(manifest, 'coordinator', contract),
+                                'PROGRAMS.json lacks the widened 32-program SM120 W8A8 and 46-template core Qwen4 MoE inventory')
                 if entry['context_split']:
                     context_families = set(entry['programs']) & {'dsv4f', 'dsv4p', 'glm', 'glmf'}
                     require(any(p.get('op') == 'scored_index_topk'
@@ -470,10 +480,20 @@ def check_inventory(root, role, wanted, symbols=None):
                             'PROGRAMS.json missing context-split programs')
             if role == 'expert' and entry['family'] == 'qwen4_moe':
                 manifest = read_json(share / 'PROGRAMS.json')
-                contract = entry.get('qwen4_moe_inventory') or scopes_module(
-                    Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
-                require(_qwen4_moe_manifest_ok(manifest, 'spark', contract),
-                        'PROGRAMS.json lacks the widened 32-program SM121 W8A8 Qwen4 MoE Spark inventory')
+                kit_dir = share / 'qwen4moe'
+                if kit_dir.exists():
+                    native_lib = root / 'lib/libcuteafd_native.so'
+                    scopes_module(Path(__file__).resolve().parents[2]).verify_qwen4_moe_kit(
+                        share / 'PROGRAMS.json',
+                        role='spark',
+                        kit_dir=kit_dir,
+                        native_lib=native_lib if native_lib.is_file() else None,
+                    )
+                else:
+                    contract = entry.get('qwen4_moe_inventory') or scopes_module(
+                        Path(__file__).resolve().parents[2]).qwen4_moe_role_contract()
+                    require(_qwen4_moe_manifest_ok(manifest, 'spark', contract),
+                            'PROGRAMS.json lacks the widened 32-program SM121 W8A8 Qwen4 MoE Spark inventory')
             if entry.get('exlr8'):
                 # Each role's table carries the fork's EXLR8 set for that role (the
                 # exporter records it); the coordinator's sits beside the family programs.

@@ -100,6 +100,16 @@ impl NativeProgram {
 #[derive(Debug)]
 pub struct OfflinePrograms(BTreeMap<GeometryKey, NativeProgram>);
 
+pub(in crate::placement::families::qwen4) struct UnionProgramRecord {
+    pub arch: u32,
+    pub max_rows: usize,
+    pub units_per_expert: usize,
+    pub owned_units: usize,
+    pub scratch_bytes: u64,
+    pub object_sha256: String,
+    pub declaration: Declaration,
+}
+
 fn bytes(path: &Path) -> Result<Vec<u8>, ProgramError> {
     std::fs::read(path).map_err(|err| ProgramError::Io(path.into(), err))
 }
@@ -126,6 +136,91 @@ fn header_declares(header: &str, stem: &str, symbol: &str) -> bool {
 impl OfflinePrograms {
     pub(in crate::placement::families::qwen4) fn programs_on(&self, arch: u32) -> impl Iterator<Item = &NativeProgram> {
         self.0.iter().filter_map(move |(&(sm, _, _, _), p)| (sm == arch).then_some(p))
+    }
+
+    /// Construct from verified production union-role manifest/sidecar records.
+    /// Rank unit-map and first-unit lookup bindings are derived deterministically from the
+    /// topology rule (`LayerUnits`) and validated against `(units_per_expert, owned_units)`.
+    pub(in crate::placement::families::qwen4) fn from_union_records(
+        records: Vec<UnionProgramRecord>,
+    ) -> Result<Self, ProgramError> {
+        if records.is_empty() {
+            return Err(ProgramError::Geometry("empty union program set".into()));
+        }
+        // Precompute all deterministic (world, rank, layer) unit maps grouped by (units, owned_units).
+        let mut topology_bindings: BTreeMap<(usize, usize), BTreeMap<RankKey, RankBinding>> = BTreeMap::new();
+        for world in 1..=8 {
+            for rank in 0..world {
+                for layer in 0..41 {
+                    let units_map = LayerUnits::new(super::ExpertHome::Spark { world, rank }, layer)
+                        .map_err(|_| ProgramError::Geometry(format!("topology w{world} r{rank} l{layer}")))?;
+                    let map = units_map.map();
+                    let owned = map.resident_units();
+                    let units = map.experts.iter().map(Vec::len).max().unwrap_or_default();
+                    let lookup: Vec<u8> = units_map.first_unit().iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let binding = RankBinding {
+                        world,
+                        rank,
+                        layer,
+                        owned_units: owned,
+                        unit_map_fingerprint: map.fingerprint(),
+                        first_unit_le_i16_sha256: format!("{:x}", Sha256::digest(lookup)),
+                    };
+                    topology_bindings.entry((units, owned)).or_default().insert((world, rank, layer), binding);
+                }
+            }
+        }
+        let mut programs = BTreeMap::new();
+        for rec in records {
+            if !matches!(rec.arch, 120 | 121)
+                || !matches!(rec.units_per_expert, 1 | 2 | 4)
+                || !(1..=i32::MAX as usize).contains(&rec.max_rows)
+                || !(1..=1024).contains(&rec.owned_units)
+                || rec.scratch_bytes == 0
+            {
+                return Err(ProgramError::Geometry(format!(
+                    "sm{}-r{}-u{}-n{}",
+                    rec.arch, rec.max_rows, rec.units_per_expert, rec.owned_units
+                )));
+            }
+            let bindings = topology_bindings
+                .get(&(rec.units_per_expert, rec.owned_units))
+                .ok_or_else(|| {
+                    ProgramError::Geometry(format!(
+                        "unsupported union geometry u{}-n{}",
+                        rec.units_per_expert, rec.owned_units
+                    ))
+                })?;
+            let mut cloned_bindings = BTreeMap::new();
+            for (&k, b) in bindings {
+                cloned_bindings.insert(
+                    k,
+                    RankBinding {
+                        world: b.world,
+                        rank: b.rank,
+                        layer: b.layer,
+                        owned_units: b.owned_units,
+                        unit_map_fingerprint: b.unit_map_fingerprint.clone(),
+                        first_unit_le_i16_sha256: b.first_unit_le_i16_sha256.clone(),
+                    },
+                );
+            }
+            let key = (rec.arch, rec.max_rows, rec.units_per_expert, rec.owned_units);
+            let name = rec.declaration.name().to_owned();
+            let program = NativeProgram {
+                object: PathBuf::from(format!("{name}.o")),
+                object_sha256: rec.object_sha256,
+                header_sha256: String::new(),
+                symbol: name,
+                declaration: rec.declaration,
+                scratch_bytes: rec.scratch_bytes,
+                bindings: cloned_bindings,
+            };
+            if programs.insert(key, program).is_some() {
+                return Err(ProgramError::Geometry(format!("duplicate union geometry {:?}", key)));
+            }
+        }
+        Ok(Self(programs))
     }
 
     /// index_path names the trusted export inventory. The root holds unpacked offline objects.

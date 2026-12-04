@@ -256,10 +256,20 @@ pub(crate) struct GoldenArgs {
 
 impl EngineArgs {
     fn resolved_prefill(&self) -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
+        self.resolved_prefill_for(Qwen4Architecture::FlashNext)
+    }
+
+    pub(super) fn resolved_prefill_for(&self, arch: Qwen4Architecture)
+        -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
+        use cuteafd_loader::plan::family::Family;
         use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
         let ranks = self.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
         let local = self.local_experts || (ranks == 0 && !self.shared_only);
-        let shape = prefill_shape(if local { 0 } else { ranks }, cuteafd_loader::families::qwen4::prefill_limits(local),
+        let limits = match arch {
+            Qwen4Architecture::FlashNext => cuteafd_loader::families::qwen4::prefill_limits(local),
+            Qwen4Architecture::Moe => cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.prefill_limits(),
+        };
+        let shape = prefill_shape(if local { 0 } else { ranks }, limits,
             PrefillOverrides {
                 unit_rows: self.prefill_units.or((self.prefill_rows > 0).then_some(self.prefill_rows)).map(|r| r as u64),
                 waves: (self.prefill_waves > 0).then_some(u64::from(self.prefill_waves)),
@@ -274,21 +284,38 @@ impl EngineArgs {
     }
 
     fn prefill_shape(&self) -> Result<Option<cuteafd_loader::serving_capacity::PrefillShape>> {
-        let shape = self.resolved_prefill()?;
+        self.prefill_shape_for(Qwen4Architecture::FlashNext)
+    }
+
+    pub(super) fn prefill_shape_for(&self, arch: Qwen4Architecture)
+        -> Result<Option<cuteafd_loader::serving_capacity::PrefillShape>> {
+        let shape = self.resolved_prefill_for(arch)?;
         Ok((self.prefill_units.is_some() || shape.waves > 1).then_some(shape.units()))
     }
 
     /// Per-wave tables, PLE gathers and Spark workers never hold the whole span.
     fn prefill_wave_rows(&self) -> usize {
-        let decode = self.resolved_decode_rows(self.slots.max(1) as u64).unwrap_or(engine::DECODE_ROWS);
+        self.prefill_wave_rows_for(Qwen4Architecture::FlashNext)
+    }
+
+    pub(super) fn prefill_wave_rows_for(&self, arch: Qwen4Architecture) -> usize {
+        let family = match arch {
+            Qwen4Architecture::FlashNext => "qwen4",
+            Qwen4Architecture::Moe => "qwen4_moe",
+        };
+        let decode = self.resolved_decode_rows_for(family, self.slots.max(1) as u64).unwrap_or(engine::DECODE_ROWS);
         self.prefill_units.unwrap_or(if self.prefill_rows > 0 { self.prefill_rows } else { 4096 })
             .max(decode)
     }
 
     pub(super) fn resolved_decode_rows(&self, concurrency: u64) -> Result<usize> {
+        self.resolved_decode_rows_for("qwen4", concurrency)
+    }
+
+    pub(super) fn resolved_decode_rows_for(&self, family: &str, concurrency: u64) -> Result<usize> {
         let gpus = 1 + usize::from(self.split_device.is_some());
         let rows = cuteafd_loader::plan::resolve_decode_rows(
-            "qwen4",
+            family,
             cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: concurrency.max(1),
@@ -300,6 +327,127 @@ impl EngineArgs {
         Ok(cuteafd_loader::families::qwen4::decode_capacity(usize::try_from(rows)?))
     }
 
+}
+
+/// Validated CPU-side startup contract for `Qwen4Architecture::Moe` before any GPU allocation.
+#[derive(Debug, Clone)]
+pub(super) struct MoeStartupPlan {
+    pub shape: cuteafd_loader::placement::families::qwen4::moe_plan::Shape,
+    pub decode_rows: usize,
+    pub prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan,
+    pub mtp: bool,
+    pub devices: Vec<i32>,
+}
+
+/// Validate MoE startup options and construct the exact `moe_plan::Shape` without touching CUDA.
+pub(super) fn validate_moe_startup_args(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    has_media: bool,
+    mount_mode: cuteafd_loader::placement::families::qwen4::moe_plan::MountMode,
+) -> Result<MoeStartupPlan> {
+    use cuteafd_loader::placement::{
+        attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
+    };
+    ensure!(cfg.architecture == Qwen4Architecture::Moe, "expected Qwen4Architecture::Moe");
+    let requested = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
+    ensure!(
+        requested.is_none() || requested == Some(AttentionPlacement::Layers),
+        "Qwen4 MoE supports whole-layer attention only (ATTENTION_PLACEMENT=auto or layers)"
+    );
+    ensure!(
+        !args.shared_only && args.expert_window.is_none(),
+        "Qwen4 MoE requires admitted resident/Spark routed experts; --shared-only and --expert-window are unsupported"
+    );
+    ensure!(
+        args.layers.is_none_or(|n| n == cfg.layers),
+        "Qwen4 MoE whole-engine startup requires all {} layers",
+        cfg.layers
+    );
+    ensure!(
+        args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
+        "Qwen4 MoE keeps embed_tokens on coordinator GPU 0; --embedding-placement host is unsupported"
+    );
+    ensure!(
+        !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
+        "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
+    );
+    ensure!(
+        !has_media && args.planner_media_weights.is_none() && args.planner_media_cache_bytes == 0,
+        "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; distinct from FlashNext 2560)"
+    );
+    let mut devices = vec![args.device];
+    if let Some(peer) = args.split_device {
+        ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
+        devices.push(peer);
+    }
+    let rtx = devices.len();
+    let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
+    ensure!(
+        sparks > 0 || args.local_experts,
+        "Qwen4 MoE requires --peers (Spark ranks) or --local-experts for routed experts"
+    );
+    let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe)?;
+    ensure!(
+        prefill.waves == 1 && matches!(prefill.unit_rows, 64 | 128 | 4096),
+        "Qwen4 MoE prefill {} x {} rows has no admitted slot (supported: 1 x 64, 128, or 4096)",
+        prefill.waves,
+        prefill.unit_rows
+    );
+    let decode_rows = args.resolved_decode_rows_for("qwen4_moe", args.slots.max(1) as u64)?;
+    ensure!(
+        decode_rows == engine::DECODE_ROWS,
+        "Qwen4 MoE decode/verify capacity is {} rows (resolved {})",
+        engine::DECODE_ROWS,
+        decode_rows
+    );
+    let mtp = args.mtp > 0;
+    let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows(
+        cfg, cfg.layers, mtp, args.kv_format, decode_rows,
+    )?;
+    let mark_bytes = geometry.ranks[0].retained_mark_bytes;
+    let retained_marks = if let Some(prefix_bytes) = args.planner_prefix_bytes {
+        ensure!(
+            mark_bytes > 0 && prefix_bytes % mark_bytes == 0,
+            "Qwen4 MoE prefix reservation must name complete marks"
+        );
+        u32::try_from(prefix_bytes / mark_bytes).unwrap_or(u32::MAX)
+    } else {
+        u32::try_from(qwen4::DEFAULT_MARK_SLOTS).unwrap_or(u32::MAX)
+    };
+    let host_cache_bytes = match &args.planner_host_prefix {
+        Some((prefix, _)) if prefix.prefix_cache_entries == 0 || !prefix.host_cache_bytes.enabled() => Some(0),
+        Some((prefix, _)) => match prefix.host_cache_bytes {
+            crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+            crate::shared::prefix::HostBudget::Auto => None,
+        },
+        None => Some(0),
+    };
+    let onboard = match args.onboard.map(|s| s.resolve(cfg.layers)) {
+        None | Some(Onboard::Auto) => None,
+        Some(Onboard::Layers(count)) => Some(count),
+    };
+    let limit = crate::shared::memory::budget::resident_weight_limit();
+    let shape = moe_plan::Shape {
+        rtx,
+        sparks,
+        onboard,
+        mtp,
+        mtp_on_sparks: false,
+        vision: false,
+        graphs: args.decode_graphs,
+        prefill_rows: usize::try_from(prefill.unit_rows)?,
+        separate_prefill_slot: false,
+        context_pin: (args.max_context > 0).then_some(args.max_context as u64),
+        sequences: u32::try_from(args.slots.max(1)).unwrap_or(u32::MAX),
+        retained_marks,
+        pool_pin: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
+        resident_weight_limit: (limit.0 > 0).then_some(limit.0),
+        host_cache_bytes,
+        mount_mode,
+        media_cache_bytes: None,
+    };
+    Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
 }
 
 /// The checkpoint and native library, opened on the calling thread.
@@ -574,6 +722,86 @@ mod weight_representation_tests {
             assert!(!error.contains("unsupported"), "{error}");
         }
     }
+
+    #[test]
+    fn moe_startup_validation_and_vision_boundary_are_fail_closed() -> Result<()> {
+        use cuteafd_loader::plan::MediaMode;
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+
+        // Positive 1: 1-RTX local text-only, DirectMount
+        let local1 = args(&["--local-experts", "--prefill-rows", "4096"])?;
+        let plan1 = validate_moe_startup_args(&local1, &cfg, false, MountMode::DirectMount)?;
+        assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.decode_rows), (1, 0, 4096, 64));
+        assert!(!plan1.shape.vision && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
+
+        // Positive 2: 2-RTX + 4 Sparks + MTP + partial onboarding + 128 prefill, PushGroup
+        let hybrid2 = args(&[
+            "--split-device", "1", "--peers", "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870",
+            "--rtx-expert-layers", "10", "--mtp", "3", "--prefill-rows", "128",
+        ])?;
+        let plan2 = validate_moe_startup_args(&hybrid2, &cfg, false, MountMode::PushGroup)?;
+        assert_eq!((plan2.shape.rtx, plan2.shape.sparks, plan2.shape.onboard, plan2.shape.prefill_rows), (2, 4, Some(10), 128));
+        assert!(plan2.mtp && plan2.shape.mtp && !plan2.shape.mtp_on_sparks);
+        assert_eq!(plan2.shape.mount_mode, MountMode::PushGroup);
+        assert_eq!(plan2.devices, vec![0, 1]);
+
+        // Negative: BF16-only core/head flags, host embedding, non-layer attention, shared-only, partial layers, media, no experts
+        for bad in [
+            &["--local-experts", "--fp8-decode", "true"][..],
+            &["--local-experts", "--mtp", "1", "--mtp-fp8-head", "true"][..],
+            &["--local-experts", "--embedding-placement", "host"][..],
+            &["--local-experts", "--attention-placement", "heads"][..],
+            &["--shared-only"][..],
+            &["--local-experts", "--layers", "20"][..],
+            &["--local-experts", "--prefill-rows", "2048"][..],
+            &[][..], // neither --peers nor --local-experts
+        ] {
+            let parsed = args(bad)?;
+            assert!(
+                validate_moe_startup_args(&parsed, &cfg, false, MountMode::DirectMount).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+        // Negative: media records passed to MoE startup fail closed until 2048 vision is qualified (#779)
+        assert!(validate_moe_startup_args(&local1, &cfg, true, MountMode::DirectMount).is_err());
+
+        // Vision 2048 vs text-only boundary: Off / Auto (no remote) -> text-only Ok(false); explicit RTX/Spark/remote -> Err
+        assert!(!media::resolve_moe_vision_boundary(MediaMode::Off, false)?);
+        assert!(!media::resolve_moe_vision_boundary(MediaMode::Auto, false)?);
+        assert!(media::resolve_moe_vision_boundary(MediaMode::Auto, true).is_err());
+        assert!(media::resolve_moe_vision_boundary(MediaMode::Rtx(None), false).is_err());
+        assert!(media::resolve_moe_vision_boundary(MediaMode::Spark(None), false).is_err());
+
+        // ExpertAdmission supports MoE onboard layers directly without a dense ExpertCandidate
+        let admitted = admission::ExpertAdmission {
+            placement: cuteafd_loader::placement::Placement {
+                pool_tokens: 32_768,
+                pool_limits: cuteafd_loader::placement::PoolLimits(vec![]),
+                attention_placement: cuteafd_loader::placement::AttentionPlacement::Layers,
+                attention_by_kind: vec![],
+                peer_row_bytes: 0,
+                onboard_layers: 10,
+                max_pool_tokens_no_onboard: None,
+                layers: vec![],
+                movables: vec![],
+                expert_ranges: vec![],
+                residual: vec![],
+                hops: vec![],
+                tp2: None,
+                items: vec![],
+            },
+            candidate: None,
+            moe_layers: Some((0..10).collect()),
+            draft_budget: 1,
+        };
+        admitted.validate_layers(&(0..10).collect::<Vec<_>>())?;
+        assert!(admitted.validate_layers(&(0..9).collect::<Vec<_>>()).is_err());
+        Ok(())
+    }
 }
 
 fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV41Catalog>> {
@@ -641,12 +869,9 @@ impl Opened {
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
         media: crate::shared::experts::rtx::dense::Records,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
-        // Admission is the QwenMoe recipe's: it refuses while any owner lacks its device
-        // measurement or schedule, so nothing is allocated for an unqualified shape.
-        ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext,
-            "Qwen4 MoE whole-engine admission is unqualified: the QwenMoe recipe's device-measured owners \
-            (context and module residency, graphs, transfer slots, upload staging, Spark attestation) are not \
-            sampled yet");
+        if self.cfg.architecture == Qwen4Architecture::Moe {
+            return self.with_moe_engine_media(args, media, body);
+        }
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
@@ -837,6 +1062,347 @@ impl Opened {
         let result = body(&engine);
         drop(engine);
         std::rc::Rc::into_inner(stream_owner).context("qwen4 lead stream still referenced")?.destroy()?;
+        result
+    }
+
+    /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
+    /// `ProgramKit`, runs the fail-closed `QwenMoe` physical-receipt admission gate BEFORE
+    /// allocating any weights, arenas, KV pool, PLE table, or Spark links, and once admitted
+    /// builds the 1- or 2-RTX engine with local Whole/TP2 experts, `MtpExperts::{Whole,Tp2}`,
+    /// and Spark push-group workers.
+    fn with_moe_engine_media<T>(&self, args: &EngineArgs,
+        media: crate::shared::experts::rtx::dense::Records,
+        body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        use crate::shared::{
+            experts::rtx::push::{CoordinatorPush, PushPolicy},
+            memory::device::{Device, Stream},
+        };
+        use cuteafd_loader::placement::{
+            families::qwen4::moe_plan::{self, MountMode, PhysicalReceipts, ProgramKit, QwenMoe},
+            planner::{Baseline as PlanBaseline, Budget as PlanBudget, Device as PlanDevice, Domain as PlanDomain, Location, Phase as PlanPhase},
+        };
+        let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
+        let mount_mode = match push_policy {
+            PushPolicy::Required => MountMode::PushGroup,
+            PushPolicy::Mount => MountMode::DirectMount,
+        };
+        let has_media = !media.operands.is_empty() || !media.steps.is_empty();
+        let plan = validate_moe_startup_args(args, &self.cfg, has_media, mount_mode)?;
+        ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
+
+        // 1. Bind the sealed ProgramKit sidecar beside PROGRAMS.json to libcuteafd_native.so.
+        let kit = ProgramKit::beside(&args.manifest).with_context(|| {
+            format!(
+                "Qwen4 MoE startup requires sealed ProgramKit sidecar at {}",
+                args.manifest.with_file_name(ProgramKit::DIRECTORY).display()
+            )
+        })?;
+        let (expert_programs, core_programs) =
+            kit.open_with_native_lib(plan.shape.sparks > 0, Some(&args.native_lib))?;
+        let model = moe_plan::Model::open(&args.snapshot)?;
+
+        // 2. Resolve context, check floor, and measure pre-weight device residency.
+        let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
+        let mut context_args = args.clone();
+        context_args.prefill_rows = usize::try_from(plan.prefill.span_rows)?;
+        context_args.prefill_waves = u8::try_from(plan.prefill.waves)?;
+        if args.prefill_units.is_some() || plan.prefill.waves > 1 {
+            context_args.prefill_units = Some(usize::try_from(plan.prefill.unit_rows)?);
+        }
+        context_args.max_context = crate::shared::context::checkpoint_context(
+            &args.snapshot, &args.manifest, "qwen4_moe", args.max_context,
+        )?;
+        let args = &context_args;
+        let context = cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context);
+        if args.pool_tokens > 0 && (args.pool_tokens as u64) < context.required() {
+            return Err(cuteafd_loader::placement::PlacementError::RequestedBelowContext {
+                requested: args.pool_tokens as u64,
+                floor: context.required(),
+            }.into());
+        }
+        cuteafd_bench::context::set_resolved("decode-rows", &plan.decode_rows.to_string());
+        cuteafd_bench::context::set_resolved(
+            "mtp",
+            &if plan.mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string(),
+        );
+
+        let devices: Vec<Device<'_>> = plan.devices.iter().map(|&id| Device { library: &self.library, id }).collect();
+        let _entry = devices[0].enter()?;
+        if devices.len() == 2 {
+            for rank in 0..2 {
+                devices[rank].run(|| self.library.cuda_enable_peer(devices[1 - rank].id))?;
+            }
+        }
+        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format);
+        let attn_plan = attention_plan(args, plan.mtp)?;
+        let mut programs = Vec::with_capacity(devices.len());
+        for &device in &devices {
+            programs.push(device.run(|| {
+                self.library
+                    .programs()?
+                    .with_manifest(&args.manifest)?
+                    .with_attention_plan(attn_plan, |name| selected(name))
+            })?);
+        }
+        for program in &programs {
+            program.capacities().require_context("qwen4_moe", args.max_context)?;
+            programs::validate_all(&self.cfg, program, args.max_context, args.kv_format)?;
+        }
+        let peer_id = plan.devices.get(1).copied();
+        let inventory = crate::shared::inventory::RuntimeInventory::measure(
+            &self.library,
+            &plan.devices,
+            crate::shared::inventory::InventoryPhase::PreWeight,
+            |id| {
+                let rank = usize::from(peer_id == Some(id));
+                let (loaded, skipped) = programs[rank].load_matching(|name| selected(name))?;
+                tracing::info!(rank, loaded, skipped, "Qwen4 MoE programs loaded");
+                if devices.len() == 2 {
+                    self.library.peer_exchange_initialize()?;
+                    self.library.peer_abort_initialize()?;
+                    if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
+                        self.library.peer_diagnostic_initialize()?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        // 3. Build host/RTX/Spark budgets and run fail-closed QwenMoe admission BEFORE ANY allocation!
+        let (host_total, host_avail) = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+        let mut budgets = vec![PlanBudget {
+            id: "host".into(),
+            locations: vec![Location::HOST, Location::PINNED],
+            physical_bytes: host_total,
+            logical_bytes: host_total,
+            headroom: (8u64 << 30).max(host_total / 10),
+            baseline: PlanBaseline::Sampled {
+                free: host_avail,
+                phase: PlanPhase::Load,
+                source: "measured coordinator host sample".into(),
+            },
+        }];
+        for (rank, sample) in inventory.gpus.iter().enumerate() {
+            budgets.push(PlanBudget {
+                id: format!("rtx{rank}"),
+                locations: vec![Location::coordinator(rank as u8)],
+                physical_bytes: sample.total_bytes,
+                logical_bytes: sample.total_bytes,
+                headroom: 0,
+                baseline: PlanBaseline::Sampled {
+                    free: sample.free_bytes,
+                    phase: PlanPhase::Load,
+                    source: format!("measured rtx{rank} pre-weight sample"),
+                },
+            });
+        }
+        for rank in 0..plan.shape.sparks {
+            // Spark ranks require physical attestation receipts before admission; do not connect
+            // or allocate until QwenMoe::admit succeeds.
+            let default_spark = 121u64 << 30;
+            budgets.push(PlanBudget {
+                id: format!("spark{rank}"),
+                locations: vec![Location { device: PlanDevice::Spark(rank as u8), domain: PlanDomain::Managed }],
+                physical_bytes: default_spark,
+                logical_bytes: default_spark,
+                headroom: 0,
+                baseline: PlanBaseline::Forecast {
+                    occupied: 0,
+                    source: "unmeasured Spark rank (awaiting physical attestation receipt)".into(),
+                    assumed: true,
+                },
+            });
+        }
+        let recipe = QwenMoe::with_receipts(
+            &model,
+            &plan.shape,
+            budgets,
+            &expert_programs,
+            &core_programs,
+            PhysicalReceipts::unmeasured(),
+        )?;
+        let solved = recipe.admit()?.into_admission().map_err(|incomplete| {
+            anyhow::anyhow!(
+                "Qwen4 MoE whole-engine admission refused (fail-closed on unmeasured device owners): {incomplete}"
+            )
+        })?;
+        let exec = recipe.execution(&solved)?;
+
+        // 4. Post-admission allocation & shared-engine wiring (reached ONLY with complete verified receipts).
+        tracing::info!(
+            ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
+            "Qwen4 MoE admitted phase ledger"
+        );
+        cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4_moe");
+        admission::publish_reconciliation_for_family("qwen4_moe", args, &inventory.gpus, &solved, plan.shape.sparks)?;
+        inventory.record("qwen4_moe", &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>());
+        cuteafd_bench::context::ResolvedSettings::placement(&exec.placement).publish();
+        cuteafd_bench::context::set_rtx_expert_layers(exec.onboard_layers.len());
+
+        let streams = devices
+            .iter()
+            .map(|&device| Ok(std::rc::Rc::new(Stream::new(device)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let rank_pairs: Vec<(Device<'_>, *mut std::ffi::c_void)> =
+            devices.iter().copied().zip(streams.iter().map(|s| s.raw)).collect();
+        let loader = weights::Qwen4Loader {
+            library: &self.library,
+            checkpoint: &self.checkpoint,
+            fp8_decode: false,
+            fp8_scales: args.fp8_scales,
+            stream: streams[0].raw,
+            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)),
+            arenas: None,
+        };
+        let loader = loader.with_arenas(&self.cfg, &exec.owners, &rank_pairs, plan.mtp, false, true)?;
+        let started = Instant::now();
+        let (embedding, model_weights) = match push_policy {
+            PushPolicy::Required => {
+                let load = std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::push(&self.library));
+                let planning = weights::Qwen4Loader { dense: load.clone(), ..loader.clone() };
+                let model_weights = {
+                    let _scope = cuteafd_ffi::memory_ledger::scope("weights");
+                    planning.model_placed(&self.cfg, &exec.owners, &rank_pairs, plan.mtp, false)?
+                };
+                let ((embedding, ()), mut records) = crate::shared::experts::rtx::dense::recording(|| {
+                    crate::shared::token_io::TokenEmbedding::load_with(
+                        &self.library,
+                        self.embed_source()?,
+                        args.token_io.embed_placement,
+                        || Ok(()),
+                        |name, bytes| loader.embedding_allocation(name, bytes),
+                    )
+                })?;
+                records.extend(load.sink.as_ref().context("push sink")?.take_all());
+                let planned_dense =
+                    crate::shared::experts::rtx::dense::plan_records(&args.snapshot, records, &devices, 0);
+                let push = CoordinatorPush::prepare_alone(&args.snapshot, None, devices.len(), None)
+                    .map_err(crate::shared::experts::rtx::push::PushStartupError::Planning)?;
+                let split = crate::shared::memory::load_timing::Split::start();
+                let (pushed, ()) = push.receive_with(devices.clone(), None, 0, Some(planned_dense), || ());
+                let pushed = push_policy.committed(pushed).context("Qwen4 MoE coordinator push delivery")?;
+                tracing::info!(pushed = pushed.is_some(), "Qwen4 MoE coordinator dense operands landed");
+                split.log("qwen4_moe dense push");
+                (embedding, model_weights)
+            }
+            PushPolicy::Mount => crate::shared::token_io::TokenEmbedding::load_with(
+                &self.library,
+                self.embed_source()?,
+                args.token_io.embed_placement,
+                || {
+                    let _scope = cuteafd_ffi::memory_ledger::scope("weights");
+                    loader.model_placed(&self.cfg, &exec.owners, &rank_pairs, plan.mtp, false)
+                },
+                |name, bytes| loader.embedding_allocation(name, bytes),
+            )?,
+        };
+        let (projections, head) = model_weights.check_single_residency(false, false)?;
+        let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
+            &self.cfg,
+            self.cfg.layers,
+            plan.mtp,
+            cuteafd_loader::families::qwen4::resident::Qwen4Representation::default(),
+        );
+        ensure!(
+            projections == expected.projections && head == expected.head,
+            "Qwen4 MoE selectable weight residency disagrees with admission"
+        );
+        tracing::info!(
+            layers = self.cfg.layers,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Qwen4 MoE coordinator BF16 weights resident"
+        );
+        let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < self.cfg.layers) {
+            Some(layer) => Some(devices[exec.owners[layer]].run(|| {
+                ple::PleTable::load(
+                    &self.library,
+                    &self.checkpoint,
+                    &self.cfg,
+                    layer,
+                    usize::try_from(plan.prefill.unit_rows)?,
+                    plan.prefill.waves as usize,
+                    plan.decode_rows,
+                )
+            })?),
+            None => None,
+        };
+        weights::arena::probe(&self.library, &plan.devices, &model_weights, &embedding)?;
+        let admitted_experts = admission::ExpertAdmission {
+            placement: exec.placement.clone(),
+            candidate: None,
+            moe_layers: Some(exec.onboard_layers.clone()),
+            draft_budget: usize::from(plan.mtp),
+        };
+        let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
+        let program_refs: Vec<_> = programs.iter().collect();
+        let hybrid = self.load_hybrid(args, &devices, &raw_streams, &program_refs, &admitted_experts)?;
+        let pool = usize::try_from(exec.placement.pool_tokens)?;
+        let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
+        let engine_ranks: Vec<_> = devices
+            .iter()
+            .copied()
+            .zip(programs.iter())
+            .zip(streams.iter())
+            .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
+            .collect();
+        let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(
+            &self.library,
+            self.cfg.clone(),
+            model_weights,
+            ple,
+            &exec.owners,
+            &engine_ranks,
+            max_context,
+            args.prefill_rows,
+            pool.div_ceil(engine::PAGE_ROWS),
+            args.slots,
+            plan.decode_rows,
+            args.kv_format,
+            embedding,
+        )?;
+        engine.use_graphs = args.decode_graphs;
+        engine.moe_graph_reserves = Some(exec.graph_reserves);
+        engine.prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
+        engine.attention_plan = attn_plan;
+        engine.spark_bf16 = true;
+        engine.w8a8_prefill = false;
+        let hop_rows = usize::try_from(plan.prefill.unit_rows)?.max(plan.decode_rows) as u64;
+        engine.install_hybrid(
+            hybrid,
+            &exec.placement,
+            cuteafd_loader::placement::HopSpec {
+                storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
+                row_bytes: self.cfg.hc_width() as u64 * 2,
+                rows: hop_rows,
+                lanes: 1,
+                entry_gpu: 0,
+                head_gpu: 0,
+                terminal: cuteafd_loader::placement::TerminalHome::AttentionOwner,
+            },
+        )?;
+        if let Some(budget) = args.l2.budget(&self.library, crate::shared::l2_prefetch::OTHER_DEFAULT)? {
+            engine.l2 = Some(crate::shared::l2_prefetch::L2Prefetch::new(
+                &self.library,
+                budget,
+                &engine.decode_read_order(),
+            )?);
+        }
+        engine.configure_packing(args.prefill_packing)?;
+        engine.admitted_host = Some(exec.host);
+        engine.admit_host_memory(args)?;
+        if devices.len() == 1 {
+            engine.prepare_prefill_units()?;
+        }
+        crate::shared::memory_report::release_load_staging(&self.library)?;
+        let result = body(&engine);
+        if devices.len() == 2 {
+            engine.drain_state()?;
+        }
+        drop(engine);
+        for stream in streams {
+            stream.drain()?;
+            std::rc::Rc::into_inner(stream).context("qwen4_moe stream still referenced")?.destroy()?;
+        }
         result
     }
 

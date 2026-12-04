@@ -825,8 +825,69 @@ def qwen4_moe_role_contract(repo: Path | None = None):
     return contract
 
 
-def qwen4_moe_manifest_ok(manifest, role='coordinator', contract=None):
-    """Seal only the widened 32-program W8A8 (+ 46-template SM120 core) Qwen4 MoE inventory."""
+_QWEN4_MOE_KIT_MODULE = None
+
+
+def _qwen4_moe_kit_module():
+    global _QWEN4_MOE_KIT_MODULE
+    if _QWEN4_MOE_KIT_MODULE is None:
+        helper = Path(__file__).resolve().parents[1] / 'build' / 'package-qwen4moe-program-kit.py'
+        spec = importlib.util.spec_from_file_location('qwen4moe_program_kit', helper)
+        if spec is None or spec.loader is None or not helper.is_file():
+            raise ValueError(f'missing Qwen4 MoE ProgramKit helper at {helper}')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _QWEN4_MOE_KIT_MODULE = module
+    return _QWEN4_MOE_KIT_MODULE
+
+
+def verify_qwen4_moe_kit(
+    manifest_path: Path,
+    *,
+    role: str = 'coordinator',
+    kit_dir: Path | None = None,
+    native_lib: Path | None = None,
+    sparkinfer_lock: Path | None = None,
+    require_spark: bool = False,
+) -> dict:
+    """Fail-closed verification of the union-role Qwen4 MoE ProgramKit sidecar beside PROGRAMS.json."""
+    manifest_path = Path(manifest_path)
+    resolved_kit = Path(kit_dir) if kit_dir is not None else manifest_path.parent / 'qwen4moe'
+    return _qwen4_moe_kit_module().verify_kit(
+        role=role,
+        manifest_path=manifest_path,
+        kit_dir=resolved_kit,
+        native_lib_path=Path(native_lib) if native_lib is not None else None,
+        sparkinfer_lock_path=Path(sparkinfer_lock) if sparkinfer_lock is not None else None,
+        require_spark=require_spark,
+    )
+
+
+def qwen4_moe_manifest_ok(manifest, role='coordinator', contract=None, *,
+                          manifest_path: Path | None = None,
+                          kit_dir: Path | None = None,
+                          native_lib: Path | None = None,
+                          sparkinfer_lock: Path | None = None):
+    """Seal only the widened 32-program W8A8 (+ 46-template SM120 core) Qwen4 MoE inventory.
+
+    When a union ProgramKit sidecar (`qwen4moe/`) is present beside `manifest_path` (or passed
+    via `kit_dir`), verifies the fresh union-built program table cryptographically against the
+    bound ProgramKit sidecar, PROGRAMS.json, and native DSO instead of stale historical SHAs.
+    """
+    if kit_dir is not None or (manifest_path is not None and (Path(manifest_path).parent / 'qwen4moe').exists()):
+        if manifest_path is None:
+            return False
+        try:
+            verify_qwen4_moe_kit(
+                Path(manifest_path),
+                role=role,
+                kit_dir=kit_dir,
+                native_lib=native_lib,
+                sparkinfer_lock=sparkinfer_lock,
+            )
+            return True
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            return False
     role_key = 'spark' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
     spec = (qwen4_moe_role_contract()[role_key] if contract is None
             else contract[role_key] if role_key in contract else contract)
@@ -860,13 +921,17 @@ def qwen4_moe_manifest_ok(manifest, role='coordinator', contract=None):
     return core_seen == expected_core and routed_seen == set(expected_routed)
 
 
-def check_programs(family, path, role='coordinator'):
+def check_programs(family, path, role='coordinator', *,
+                   require_kit: bool = False,
+                   native_lib: Path | None = None,
+                   sparkinfer_lock: Path | None = None):
     require_mapping(family)
     switch = PROGRAM_SWITCHES.get(family)
     if switch is None:
         return  # V4.1 uses separate native manifests, not PROGRAMS.json.
+    manifest_path = Path(path)
     try:
-        manifest = json.loads(Path(path).read_text())
+        manifest = json.loads(manifest_path.read_text())
         programs = manifest.get('programs')
     except (OSError, ValueError, AttributeError):
         programs = None
@@ -876,12 +941,28 @@ def check_programs(family, path, role='coordinator'):
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
-    if family == 'qwen4_moe' and not qwen4_moe_manifest_ok(manifest, role=role):
+    if family == 'qwen4_moe':
         detail = ('widened 32-program SM121 W8A8 Spark'
                   if role in ('spark', 'expert', 'spark-expert')
                   else 'widened 32-program SM120 W8A8 and 46-template core coordinator')
-        raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} lacks the {detail} '
-                         f'Qwen4 MoE inventory; enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild')
+        kit_dir = manifest_path.parent / 'qwen4moe'
+        if require_kit or kit_dir.exists():
+            try:
+                verify_qwen4_moe_kit(
+                    manifest_path,
+                    role=role,
+                    kit_dir=kit_dir,
+                    native_lib=native_lib,
+                    sparkinfer_lock=sparkinfer_lock,
+                )
+            except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+                raise ValueError(
+                    f'cannot seal {slot_label} slot for {family}: {path} failed {detail} ProgramKit '
+                    f'sidecar binding ({error}); enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild'
+                ) from error
+        elif not qwen4_moe_manifest_ok(manifest, role=role):
+            raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} lacks the {detail} '
+                             f'Qwen4 MoE inventory; enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild')
 
 
 def main():
@@ -892,6 +973,9 @@ def main():
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)
+    parser.add_argument('--require-kit', action='store_true')
+    parser.add_argument('--native-lib', type=Path)
+    parser.add_argument('--sparkinfer-lock', type=Path)
     parser.add_argument('--print-hf-home', action='store_true')
     parser.add_argument('--resolve-revision', action='store_true')
     parser.add_argument('--model', default='')
@@ -911,7 +995,14 @@ def main():
         elif args.check_programs:
             if not args.family:
                 parser.error('--check-programs requires --family')
-            check_programs(args.family, args.check_programs, role=args.role)
+            check_programs(
+                args.family,
+                args.check_programs,
+                role=args.role,
+                require_kit=args.require_kit,
+                native_lib=args.native_lib,
+                sparkinfer_lock=args.sparkinfer_lock,
+            )
         else:
             if not args.config:
                 parser.error('--config is required')

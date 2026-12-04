@@ -2,7 +2,7 @@
 //! renders the solve of the proved owners and refuses with every owner the
 //! shape still lacks, so a forecast is never mistaken for serving admission.
 use crate::families::qwen4::Qwen4Config;
-use crate::placement::families::qwen4::moe_plan::{Model, ProgramKit, Shape};
+use crate::placement::families::qwen4::moe_plan::{Model, MountMode, ProgramKit, Shape};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
 use crate::plan::{ExpertPlacement, MediaMode, PlanReport};
@@ -112,6 +112,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         pool_pin: opts.pool_tokens.filter(|&tokens| tokens > 0),
         resident_weight_limit: (opts.weight_budget_bytes > 0).then_some(opts.weight_budget_bytes),
         host_cache_bytes: opts.host_cache_bytes,
+        mount_mode: MountMode::DirectMount,
+        media_cache_bytes: opts.media_cache_bytes,
     };
     let study = match model.study(&shape, budgets, &expert, &core) {
         Ok(study) => study,

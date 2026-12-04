@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -481,3 +482,208 @@ def test_vision_scope_matches_every_shared_tower_family():
     launcher = (ROOT / 'scripts/launch/run-family.sh').read_text()
     case = re.search(r'\n\s*([\w|]+)\) media_caps\+=\(vision\) ;;', launcher)
     assert case and set(case.group(1).split('|')) == expected
+
+
+def _make_elf64_dso(path, e_machine):
+    buf = bytearray(64)
+    buf[0:6] = b'\x7fELF\x02\x01'
+    buf[16:18] = (3).to_bytes(2, 'little')  # ET_DYN
+    buf[18:20] = e_machine.to_bytes(2, 'little')
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def _fresh_union_qwen4_moe_programs(sm):
+    import base64
+    import hashlib
+    kit_spec = importlib.util.spec_from_file_location(
+        'qwen4moe_kit_test', ROOT / 'scripts/build/package-qwen4moe-program-kit.py'
+    )
+    kit_mod = importlib.util.module_from_spec(kit_spec)
+    kit_spec.loader.exec_module(kit_mod)
+
+    programs = []
+    if sm == 120:
+        core_fixture = json.loads((ROOT / 'rust/crates/cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json').read_text())
+        for row in core_fixture:
+            name = row['name']
+            programs.append({
+                'name': name,
+                'family': 'qwen4moe',
+                'op': name.removeprefix('qwen4moe_'),
+                'capacity_rows': row['capacity_rows'],
+                'scratch_bytes_at_capacity': row['scratch'],
+                'pointers': [{'name': p, 'dtype': 'bfloat16', 'shape': '[rows]', 'role': 'in'} for p in row['pointers']],
+                'scalars': [{'name': f's{i}', 'type': 'int32'} for i in range(len(row['scalar_kinds']))],
+                'geometry': row['geometry'],
+            })
+    for rows, units, owned in kit_mod.WIDENED_GEOMETRIES:
+        scratch = {1: 49_408, 64: 2_572_880, 128: 5_141_712, 4096: 164_409_296, 8192: 328_818_592}[rows]
+        # Intentionally fresh union-role digests (distinct from historical 29eac503 digests).
+        receipt_sha = hashlib.sha256(f'fresh-v9-union-receipt:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
+        object_sha = hashlib.sha256(f'fresh-v9-union-object:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
+        table_name = 'qwen4moe_fp8_' + base64.urlsafe_b64encode(bytes.fromhex(receipt_sha)).decode('ascii').rstrip('=')
+        programs.append({
+            'name': table_name,
+            'family': 'qwen4moe',
+            'op': 'routed_w8a8',
+            'capacity_rows': rows,
+            'scratch_bytes_at_capacity': {'scratch': scratch},
+            'pointers': kit_mod.expected_routed_pointers(owned),
+            'scalars': [{'name': 'rows', 'type': 'int32'}],
+            'geometry': {
+                'arch': sm,
+                'receipt_sha256': receipt_sha,
+                'object_sha256': object_sha,
+                'rank_geometry': {
+                    'recipe': 'qwen4moe:fp8',
+                    'hidden': 2048,
+                    'intermediate': 512,
+                    'experts': 256,
+                    'top_k': 8,
+                    'tile_m': 16,
+                    'unit_order': 'ascending_expert_then_logical_unit',
+                    'activation': 'dynamic_e4m3_f32_k128',
+                    'weight_scale': 'f32_128x128',
+                    'wire': 'bf16',
+                    'max_rows': rows,
+                    'units_per_expert': units,
+                    'owned_units': owned,
+                    'scratch_regions': {'main': [0, scratch]},
+                },
+            },
+        })
+    return kit_mod, programs
+
+
+def test_qwen4_moe_program_kit_sidecar_and_union_role_binding(tmp_path):
+    kit_mod, coord_programs = _fresh_union_qwen4_moe_programs(120)
+    _, spark_programs = _fresh_union_qwen4_moe_programs(121)
+    lock_file = ROOT / 'third_party/sparkinfer.lock.json'
+
+    # 1. Package coordinator (SM120 / x86_64) and Spark (SM121 / aarch64) kits with fresh union SHAs.
+    coord_dir = tmp_path / 'coordinator'
+    spark_dir = tmp_path / 'spark'
+    coord_dir.mkdir()
+    spark_dir.mkdir()
+    (coord_dir / 'PROGRAMS.json').write_text(json.dumps({'schema': 1, 'programs': coord_programs}))
+    (spark_dir / 'PROGRAMS.json').write_text(json.dumps({'schema': 1, 'programs': spark_programs}))
+    coord_lib = _make_elf64_dso(coord_dir / 'libcuteafd_native.so', 62)
+    spark_lib = _make_elf64_dso(spark_dir / 'libcuteafd_native.so', 183)
+
+    kit_mod.package_kit(
+        role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+        native_lib_path=coord_lib, output_dir=coord_dir / 'qwen4moe', sparkinfer_lock_path=lock_file,
+    )
+    kit_mod.package_kit(
+        role='spark', manifest_path=spark_dir / 'PROGRAMS.json',
+        native_lib_path=spark_lib, output_dir=spark_dir / 'qwen4moe', sparkinfer_lock_path=lock_file,
+    )
+
+    # Fresh SHAs pass wip_aot_scopes.check_programs(..., require_kit=True) on BOTH roles!
+    aot.check_programs('qwen4_moe', coord_dir / 'PROGRAMS.json', role='coordinator',
+                       require_kit=True, native_lib=coord_lib, sparkinfer_lock=lock_file)
+    aot.check_programs('qwen4_moe', spark_dir / 'PROGRAMS.json', role='spark',
+                       require_kit=True, native_lib=spark_lib, sparkinfer_lock=lock_file)
+
+    # 2. attach-spark binds the verified SM121 role receipt into the coordinator ProgramKit.
+    kit_mod.attach_spark_role(
+        kit_dir=coord_dir / 'qwen4moe',
+        spark_receipt_path=spark_dir / 'qwen4moe/roles/spark/role-receipt.json',
+        spark_manifest_path=spark_dir / 'PROGRAMS.json',
+        spark_native_lib_path=spark_lib,
+    )
+    verified = kit_mod.verify_kit(
+        role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+        kit_dir=coord_dir / 'qwen4moe', native_lib_path=coord_lib,
+        sparkinfer_lock_path=lock_file, require_spark=True,
+    )
+    assert set(verified['roles'].keys()) == {'coordinator', 'spark'}
+
+    # 3. release-scope.py check_inventory verifies fresh union SHAs through share/qwen4moe + libcuteafd_native.so.
+    spec = importlib.util.spec_from_file_location('release_scope_kit', ROOT / 'scripts/build/release-scope.py')
+    release_scope = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release_scope)
+    matrix = tmp_path / 'qwen4-moe-matrix.json'
+    matrix.write_text(json.dumps(dict(entries=[dict(
+        name='qwen4-moe-6spark', family='qwen4_moe',
+        config='examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config',
+        sparks=['s0', 's1', 's2', 's3', 's4', 's5'], gpus=[0], set={},
+    )])))
+    wanted = release_scope.requirements(ROOT, matrix, 'qwen4_moe')
+    rel_coord = tmp_path / 'rel-coord'
+    (rel_coord / 'share').mkdir(parents=True)
+    (rel_coord / 'lib').mkdir(parents=True)
+    shutil.copy2(coord_dir / 'PROGRAMS.json', rel_coord / 'share/PROGRAMS.json')
+    shutil.copy2(coord_lib, rel_coord / 'lib/libcuteafd_native.so')
+    shutil.copytree(coord_dir / 'qwen4moe', rel_coord / 'share/qwen4moe')
+    release_scope.check_inventory(rel_coord, 'coordinator', wanted, symbols=set())
+
+    # 4. Fail-closed checks: missing kit, tampered manifest, tampered DSO, wrong ELF machine, wrong lock.
+    bare_coord = tmp_path / 'bare-coord'
+    bare_coord.mkdir()
+    shutil.copy2(coord_dir / 'PROGRAMS.json', bare_coord / 'PROGRAMS.json')
+    with pytest.raises(ValueError, match='ProgramKit sidecar'):
+        aot.check_programs('qwen4_moe', bare_coord / 'PROGRAMS.json', role='coordinator', require_kit=True)
+
+    # finalize-wip-slot.sh refuses a coordinator slot without qwen4moe/ sidecar when family is qwen4_moe.
+    (bare_coord / 'cuteafd').write_text('#!/bin/sh\n')
+    (bare_coord / 'cuteafd').chmod(0o755)
+    shutil.copy2(coord_lib, bare_coord / 'libcuteafd_native.so')
+    res = subprocess.run(
+        ['bash', str(ROOT / 'scripts/build/finalize-wip-slot.sh'), str(ROOT),
+         'coordinator', 'test', str(bare_coord), 'image', 'image-id'],
+        env={**os.environ, 'CUTEAFD_WIP_PROGRAM_FAMILY': 'qwen4_moe'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 2 and 'cannot seal coordinator slot for qwen4_moe' in res.stderr
+
+    # Tampered libcuteafd_native.so fails closed.
+    bad_lib = tmp_path / 'tampered.so'
+    bad_lib.write_bytes(coord_lib.read_bytes() + b'\x90')
+    with pytest.raises(ValueError, match='library_sha256'):
+        kit_mod.verify_kit(role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+                           kit_dir=coord_dir / 'qwen4moe', native_lib_path=bad_lib)
+
+    # Wrong ELF e_machine (aarch64 DSO for coordinator) fails closed at packaging time.
+    wrong_machine = _make_elf64_dso(tmp_path / 'wrong-arch.so', 183)
+    with pytest.raises(ValueError, match='e_machine'):
+        kit_mod.package_kit(role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+                            native_lib_path=wrong_machine, output_dir=tmp_path / 'bad-kit')
+
+    # Tampered PROGRAMS.json fails closed.
+    (rel_coord / 'share/PROGRAMS.json').write_text((rel_coord / 'share/PROGRAMS.json').read_text() + ' ')
+    with pytest.raises(ValueError, match='manifest_sha256'):
+        release_scope.check_inventory(rel_coord, 'coordinator', wanted, symbols=set())
+
+    # Tampered role-receipt.json fails closed.
+    tampered_kit = tmp_path / 'tampered-kit'
+    shutil.copytree(coord_dir / 'qwen4moe', tampered_kit)
+    rr = tampered_kit / 'roles/coordinator/role-receipt.json'
+    rr.write_text(rr.read_text() + ' ')
+    with pytest.raises(ValueError, match='receipt_sha256'):
+        kit_mod.verify_kit(role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+                           kit_dir=tampered_kit, native_lib_path=coord_lib)
+
+    # Mismatched sparkinfer.lock.json fails closed.
+    bad_lock = tmp_path / 'bad-lock.json'
+    bad_lock.write_text(json.dumps({'revision': '0' * 40, 'source_tree_sha256': '1' * 64}))
+    with pytest.raises(ValueError, match='sparkinfer'):
+        kit_mod.verify_kit(role='coordinator', manifest_path=coord_dir / 'PROGRAMS.json',
+                           kit_dir=coord_dir / 'qwen4moe', native_lib_path=coord_lib, sparkinfer_lock_path=bad_lock)
+
+    # 5. Shipping OFF path leaves wip_native_required_items untouched (zero qwen4moe entries).
+    store_script = str(ROOT / 'scripts/build/wip-native-store.sh')
+    for role_name, expected_receipt in (
+        ('coordinator', 'qwen4moe/roles/coordinator/role-receipt.json'),
+        ('expert', 'qwen4moe/roles/spark/role-receipt.json'),
+    ):
+        for flag, expect_kit in (('OFF', False), ('ON', True)):
+            cmd = (f'set -euo pipefail; source "{store_script}"; '
+                   f'host_isas=(x86-64-v4); role={role_name}; v41_coordinator_aot=OFF; v41_nvfp4_aot=OFF; '
+                   f'expert_families=""; bf16_families=""; exl3_aot=OFF; qwen4_moe_aot={flag}; '
+                   'wip_native_required_items')
+            out = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, timeout=30)
+            assert out.returncode == 0, out.stderr
+            assert ('qwen4moe/kit.json' in out.stdout) is expect_kit, out.stdout
+            assert (expected_receipt in out.stdout) is expect_kit, out.stdout

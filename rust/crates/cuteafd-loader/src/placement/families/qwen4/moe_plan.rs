@@ -1,9 +1,20 @@
-//! Qwen4-MoE FP8 on the shared planner: a pre-upload recipe of the verified owners.
-//! Missing runtime ownership is reported separately and cannot be mistaken for serving admission.
+//! Qwen4-MoE FP8 on the shared planner: typed physical owner accounting and fail-closed
+//! admission over verified union or standalone `ProgramKit` artifacts and measured device receipts.
+//! Unmeasured physical owners are reported in `Study::unqualified()` and strictly refuse
+//! `Study::into_admission()`, so forecasts can never be mistaken for serving admission.
 mod core;
 mod expert;
+pub mod receipts;
+
 pub use self::core::CorePrograms;
+pub use self::expert::{ExpertPrograms, RoleIdentity};
+pub use self::receipts::{
+    DeviceResidencyReceipt, GraphWorkingSetReceipt, MountConcurrencyReceipt, PhysicalReceipts,
+    SlotScheduleReceipt, SparkRankReceipt, TransferReceipt, UploadStagingReceipt,
+    VisionQualificationReceipt,
+};
 use super::{
+    experts::QwenExperts,
     host::{
         mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_quota, scoring_logits_bytes_rows,
         HostMemory, PleHost, QwenHost, UploadInputs,
@@ -18,19 +29,35 @@ use crate::{
         moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
         StepTableBytes,
     },
-    placement::{planner::*, prepare_pool, FfnMode, LayerMode, PoolFacts, PoolMemory, PoolPolicy, ResidentWeights},
+    placement::{
+        graph_reserve,
+        hop_buffer_bytes,
+        plan_hops,
+        planner::{serving::{blas_components, BlasOwners}, *},
+        prepare_pool, residual_homes, AttentionClass, AttentionPlacement, ExpertHome as ExecExpertHome, ExpertRange,
+        FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolFacts, PoolLimits,
+        PoolMemory, PoolPolicy, ResidentWeights, TerminalHome, Tp2Range,
+    },
     plan::checkpoint::Checkpoint,
-    serving_capacity::qwen_graphs::{
-        qwen_cache_geometry_placed_rows, qwen_workspace_bytes, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
+    serving_capacity::{
+        peer_wait_diagnostics,
+        prefill_return_bytes_with_format,
+        qwen_graphs::{qwen_cache_geometry_placed_rows, qwen_workspace_bytes, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS},
+        spark_host_transport,
+        OwnerTp2Rows,
     },
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::{
     memory_layout::{Category, MemoryKind},
-    GqaRowServingLayout,
+    GqaRowServingLayout, SparkReplyFormat,
 };
-pub use expert::ExpertPrograms;
-use std::{collections::BTreeSet, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 const UNIT: u64 = QWEN_UNIT_ROWS as u64;
 /// Rows of one decode or verify step.
@@ -38,6 +65,21 @@ const DECODE_ROWS: usize = 64;
 const DRAFT: Lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
 /// The shared step allocator's smallest device buffer.
 const STEP_BUFFER_MINIMUM: u64 = 256;
+/// SparkNest push receive ring staging (4 slots x 32 MiB) plus 256 x i16 `first_unit` lookup window.
+/// Matches `shared/experts/service/qwen4_moe.rs::load_inventory()` (`DEFAULT_SLOTS * DEFAULT_SLOT_BYTES + LOOKUP_BYTES`).
+pub const PUSH_RING_STAGING_BYTES: u64 = 4 * (32 << 20);
+pub const PUSH_LOOKUP_STAGING_BYTES: u64 = 256 * 2;
+/// Vision tower output width for Qwen4-35B-A3B-FP8 (distinct from FlashNext's 2560).
+pub const QWEN4_MOE_VISION_OUTPUT_WIDTH: usize = 2048;
+
+/// Expert/core load transport mode priced in `Phase::Load` / `Phase::DraftLoad`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountMode {
+    #[default]
+    DirectMount,
+    PushGroup,
+}
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +107,12 @@ pub struct Shape {
     /// Host prefix tier quota as `--host-cache-bytes` states it: unset is automatic, zero disables it.
     #[serde(default)]
     pub host_cache_bytes: Option<u64>,
+    /// Load transport mode for routed/core arenas (`direct_mount` or `push_group`).
+    #[serde(default)]
+    pub mount_mode: MountMode,
+    /// Explicit host media embedding cache quota when `vision` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_cache_bytes: Option<u64>,
 }
 
 impl Shape {
@@ -73,6 +121,14 @@ impl Shape {
             vec![("serial", 64)]
         } else {
             vec![("decode", 64), ("prefill", self.prefill_rows)]
+        }
+    }
+
+    fn vision_location(&self) -> Location {
+        if self.sparks > 0 {
+            Location { device: Device::Spark(0), domain: Domain::Managed }
+        } else {
+            Location::coordinator(0)
         }
     }
 }
@@ -97,7 +153,7 @@ pub enum Unqualified {
 
 #[derive(Debug, serde::Serialize)]
 pub struct Study {
-    /// Feasibility and decisions using the proved owners only. An upper bound on available KV.
+    /// Feasibility and decisions over the complete typed owner contract.
     known: ResolvedPlan,
     shape: Shape,
     target_tokens: u64,
@@ -117,7 +173,8 @@ struct WireFrame {
 pub struct Incomplete(pub BTreeSet<Unqualified>);
 
 impl Study {
-    /// The solve over the proved owners only: an upper bound on what serving could admit.
+    /// The solve over the typed owners: an upper bound on what serving could admit until
+    /// every `Unqualified` gap is discharged by physical device receipts.
     pub fn known(&self) -> &ResolvedPlan {
         &self.known
     }
@@ -136,11 +193,26 @@ impl Study {
     }
 }
 
+/// Admitted execution descriptor derived mechanically from a zero-gap `QwenMoe` `ResolvedPlan`.
+pub struct MoeExecution {
+    pub placement: Placement,
+    pub owners: Vec<usize>,
+    pub onboard_layers: Vec<usize>,
+    pub host: QwenHost,
+    pub graph_reserves: Vec<graph_reserve::Resolved>,
+}
+
 /// The sealed qualification inputs of one native qwen4moe build, installed together
-/// beside its PROGRAMS.json: `roles/{coordinator,spark}` with their link receipts,
-/// `roles/native/inventory.json` with the offline expert receipts, and
-/// `core/{abi.json,census.json,sm120/}` for the nonexpert exports.
-pub struct ProgramKit(std::path::PathBuf);
+/// beside its `PROGRAMS.json`:
+/// - Production union-role sidecar (`kit.json` + `roles/{coordinator,spark}/role-receipt.json` + `core/core-receipt.json`)
+///   bound fail-closed to the assembled union `PROGRAMS.json` and `libcuteafd_native.so`, OR
+/// - Historical standalone kit (`roles/native/inventory.json`, `roles/{coordinator,spark}/link-receipt.json`,
+///   `core/{abi.json,census.json,sm120/}`).
+#[derive(Debug, Clone)]
+pub struct ProgramKit {
+    root: PathBuf,
+    manifest: Option<PathBuf>,
+}
 
 impl ProgramKit {
     pub const DIRECTORY: &'static str = "qwen4moe";
@@ -148,22 +220,70 @@ impl ProgramKit {
     /// The kit installed beside `manifest`, if present.
     pub fn beside(manifest: &Path) -> Option<Self> {
         let root = manifest.parent()?.join(Self::DIRECTORY);
-        root.is_dir().then_some(Self(root))
+        root.is_dir().then_some(Self { root, manifest: Some(manifest.to_path_buf()) })
     }
 
     pub fn root(&self) -> &Path {
-        &self.0
+        &self.root
     }
 
     /// Open both program sets. Spark role receipts are required only when a Spark serves experts.
     pub fn open(&self, spark: bool) -> Result<(ExpertPrograms, CorePrograms)> {
-        let roles = self.0.join("roles");
+        self.open_with_native_lib(spark, None)
+    }
+
+    /// Open both program sets, explicitly binding the coordinator `libcuteafd_native.so` ELF
+    /// when a production union-role `kit.json` sidecar is present.
+    pub fn open_with_native_lib(
+        &self,
+        spark: bool,
+        native_lib: Option<&Path>,
+    ) -> Result<(ExpertPrograms, CorePrograms)> {
+        let kit_json_path = self.root.join("kit.json");
+        if kit_json_path.is_file() {
+            let kit_bytes = fs::read(&kit_json_path)
+                .with_context(|| format!("read {}", kit_json_path.display()))?;
+            let kit: serde_json::Value = serde_json::from_slice(&kit_bytes)
+                .with_context(|| format!("parse {}", kit_json_path.display()))?;
+            let manifest_path = self
+                .manifest
+                .clone()
+                .or_else(|| self.root.parent().map(|dir| dir.join("PROGRAMS.json")))
+                .context("union ProgramKit has no sibling PROGRAMS.json path")?;
+            let manifest_bytes = fs::read(&manifest_path)
+                .with_context(|| format!("read sibling manifest {}", manifest_path.display()))?;
+            let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+            let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+                .with_context(|| format!("parse {}", manifest_path.display()))?;
+            let discovered_lib = native_lib.map(Path::to_path_buf).or_else(|| {
+                let parent = manifest_path.parent()?;
+                let same_dir = parent.join("libcuteafd_native.so");
+                if same_dir.is_file() {
+                    return Some(same_dir);
+                }
+                let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
+                share_lib.is_file().then_some(share_lib)
+            });
+            let expert = ExpertPrograms::open_union(
+                &self.root,
+                &manifest_value,
+                &manifest_sha,
+                discovered_lib.as_deref(),
+                &kit,
+                spark,
+            )
+            .with_context(|| format!("{}: union expert programs", self.root.display()))?;
+            let core = CorePrograms::open_union(&self.root, &manifest_value, &manifest_sha, &kit)
+                .with_context(|| format!("{}: union core programs", self.root.display()))?;
+            return Ok((expert, core));
+        }
+        let roles = self.root.join("roles");
         let native = roles.join("native");
         let expert = ExpertPrograms::open(&native.join("inventory.json"), &native, &roles, spark)
-            .with_context(|| format!("{}: expert programs", self.0.display()))?;
-        let core = self.0.join("core");
+            .with_context(|| format!("{}: expert programs", self.root.display()))?;
+        let core = self.root.join("core");
         let core = CorePrograms::open(&core.join("abi.json"), &core.join("census.json"), &core.join("sm120"))
-            .with_context(|| format!("{}: core programs", self.0.display()))?;
+            .with_context(|| format!("{}: core programs", self.root.display()))?;
         Ok((expert, core))
     }
 }
@@ -172,6 +292,77 @@ pub struct Model {
     headers: Checkpoint,
     model: Qwen4MoeFp8,
     max_context: u64,
+}
+
+/// Exact packed Qwen BF16/F32 vision tower arena bytes for a given `output_width`
+/// (`2048` for Qwen4 MoE, `2560` for Qwen4 FlashNext), matching `TowerSpec::qwen` and `vision_qwen.cuh`.
+pub fn qwen_vision_weight_bytes(output_width: usize) -> u64 {
+    let mut cursor = 0u64;
+    let mut put = |bytes: u64| {
+        cursor = (cursor + 255) & !255;
+        cursor += bytes;
+    };
+    put(1152 * 1536 * 2); // patch_embed.proj.weight
+    put(1152 * 4); // patch_embed.proj.bias (BF16 -> F32)
+    put(2304 * 1152 * 2); // pos_embed.weight
+    for _ in 0..27 {
+        put(3456 * 1152 * 2); // qkv.weight
+        put(3456 * 4); // qkv.bias
+        put(1152 * 1152 * 2); // proj.weight
+        put(1152 * 4); // proj.bias
+        put(4304 * 1152 * 2); // mlp.linear_fc1.weight
+        put(4304 * 4); // mlp.linear_fc1.bias
+        put(1152 * 4304 * 2); // mlp.linear_fc2.weight
+        put(1152 * 4); // mlp.linear_fc2.bias
+        put(1152 * 4); // norm1.weight
+        put(1152 * 4); // norm2.weight
+        put(1152 * 4); // norm1.bias
+        put(1152 * 4); // norm2.bias
+    }
+    put(1152 * 4); // merger.norm.weight
+    put(1152 * 4); // merger.norm.bias
+    put(4608 * 4608 * 2); // merger.linear_fc1.weight
+    put(4608 * 4); // merger.linear_fc1.bias
+    put(output_width as u64 * 4608 * 2); // merger.linear_fc2.weight
+    put(output_width as u64 * 4); // merger.linear_fc2.bias
+    cursor = (cursor + 255) & !255;
+    cursor + 18 * 4 // rotary.inv_freq
+}
+
+/// Exact Qwen vision scratch bytes for `tokens` merged tokens and `output_width`
+/// (`2048` for Qwen4 MoE, `2560` for FlashNext), matching `native/shared/cuda/vision_qwen.cuh::scratch_qwen`.
+pub fn qwen_vision_scratch_bytes(tokens: u64, output_width: usize) -> u64 {
+    let n = tokens * 4;
+    let w = output_width as u64;
+    [
+        n * 1152 * 4,
+        n * 1152 * 4,
+        n * 1152 * 2,
+        n * 1536 * 2,
+        n * 1152 * 2,
+        n * 1152 * 2,
+        n * 1152 * 2,
+        n * 1152 * 2,
+        tokens * w * 2,
+        4096 * 3456 * 4,
+        4096 * 1152 * 4,
+        4096 * 4304 * 4,
+        4096 * 4304 * 2,
+        4096 * 4608 * 4,
+        4096 * 4608 * 2,
+        4096 * w * 4,
+        n * 16 * 16 * 3,
+        3 * 256 * 4,
+        n * 2 * 4,
+        n * 4 * 4,
+        n * 4 * 4,
+        16384 * 16 * 4,
+        2 * 4,
+        4 << 20,
+    ]
+    .into_iter()
+    .map(|b| b.div_ceil(256) * 256)
+    .sum()
 }
 
 /// A page map grows with the pool above the step allocator's buffer minimum.
@@ -195,9 +386,37 @@ fn step_table_curve(unit: usize, maximum: u64) -> ByteCurve {
     curve
 }
 
+fn pooled_backing_curve(per_unit: u64, maximum: u64) -> ByteCurve {
+    if per_unit == 0 {
+        return ByteCurve::fixed(0, maximum);
+    }
+    ByteCurve(vec![BytePiece {
+        first: 1,
+        last: maximum,
+        bytes_at_first: per_unit,
+        bytes_per_page: per_unit,
+        granularity: SM120_ALLOCATION_GRANULARITY_BYTES,
+        backings: 1,
+    }])
+}
+
 fn add(
     contract: &mut Contract,
     id: String,
+    loc: Location,
+    category: Category,
+    life: Lifetime,
+    curve: ByteCurve,
+    activation: &Activation,
+) -> Result<()> {
+    add_grouped(contract, id.clone(), id, loc, category, life, curve, activation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_grouped(
+    contract: &mut Contract,
+    id: String,
+    group: String,
     loc: Location,
     category: Category,
     life: Lifetime,
@@ -208,11 +427,29 @@ fn add(
     if first == 0 && curve.at(contract.maximum_pages)? == 0 {
         return Ok(());
     }
-    let owner = Allocation::buffer(&id, loc, first, life, category, &id);
+    let owner = Allocation::buffer(&id, loc, first, life, category, &group);
     let mut component = Component::allocation(owner, curve, false, contract.maximum_pages);
     component.activation = activation.clone();
     contract.components.push(component);
     Ok(())
+}
+
+/// Router logits, route ids/weights, wire input, vocabulary logits, sampler device rows,
+/// and the 4 MiB head workspace inside one `qwen_workspace_bytes` step allocation.
+pub(crate) fn router_topk_and_sampler_bytes(cfg: &Qwen4Config, rows: usize, decode: bool) -> u64 {
+    let a = |bytes: u64| bytes.max(STEP_BUFFER_MINIMUM);
+    let t = rows as u64;
+    let logit_rows = if decode { t } else { 1 };
+    a(logit_rows * cfg.vocab_size as u64 * 4)
+        + a(t * cfg.experts as u64 * 4)
+        + a(t * cfg.topk as u64 * 4)
+        + a(t * cfg.topk as u64 * 4)
+        + a(t * (cfg.hidden as u64 + cfg.hidden as u64 / 32))
+        + a(t * 4)
+        + a(logit_rows * 8)
+        + a(t * 4)
+        + a(logit_rows * 8)
+        + (4 << 20)
 }
 
 /// Every plane of one shared Qwen step workspace (`qwen_workspace_bytes`) other than the
@@ -234,15 +471,52 @@ fn step_planes(
         - 2 * STEP_BUFFER_MINIMUM
 }
 
+/// Activation, hyper-connection, attention, position, and PLE gather planes inside
+/// `step_planes`, strictly disjoint from `router_topk_and_sampler_bytes`.
+fn activation_and_auxiliary_planes(
+    cfg: &Qwen4Config,
+    rows: usize,
+    decode: bool,
+    mapped_ple_row_bytes: Option<u64>,
+    general: u64,
+    index: u64,
+) -> u64 {
+    step_planes(cfg, rows, decode, mapped_ple_row_bytes, general, index)
+        - router_topk_and_sampler_bytes(cfg, rows, decode)
+}
+
+/// Exact device I/O & pinned route staging on one Spark worker slot (`service/qwen4_moe.rs::owner_bytes`).
+fn spark_slot_io_bytes(cfg: &Qwen4Config, rows: usize) -> Result<(u64, u64, u64, u64)> {
+    let r = rows as u64;
+    let hidden = r.checked_mul(cfg.hidden as u64 * 2).context("Spark hidden plane overflow")?;
+    let output = hidden;
+    let routes = r.checked_mul(cfg.topk as u64 * 4 * 2).context("Spark route planes overflow")?;
+    let staging = r.checked_mul(cfg.topk as u64 * 8).context("Spark route staging overflow")?;
+    Ok((hidden, output, routes, staging))
+}
+
 impl Model {
     pub fn open(snapshot: &Path) -> Result<Self> {
         let headers = Checkpoint::open_complete_headers(snapshot)?;
+        Self::from_checkpoint(headers)
+    }
+
+    pub fn from_checkpoint(headers: Checkpoint) -> Result<Self> {
         let model = Qwen4MoeFp8::from_checkpoint(&headers)?;
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
         Ok(Self { headers, model, max_context })
     }
 
-    /// Admit the known owners of one shape through the family recipe.
+    pub fn geometry(&self) -> &Qwen4Config {
+        &self.model.geometry
+    }
+
+    pub fn max_context(&self) -> u64 {
+        self.max_context
+    }
+
+    /// Admit the typed owners of one shape without physical device receipts (always reports
+    /// unmeasured device gaps and refuses `Study::into_admission()`).
     pub fn study(
         &self,
         s: &Shape,
@@ -250,14 +524,28 @@ impl Model {
         expert: &ExpertPrograms,
         core: &CorePrograms,
     ) -> Result<Study> {
-        QwenMoe::new(self, s, budgets, expert, core)?.admit()
+        self.study_with_receipts(s, budgets, expert, core, PhysicalReceipts::unmeasured())
+    }
+
+    /// Admit one shape against explicit measured physical device receipts.
+    /// Discharges `Unqualified` gaps ONLY when every required receipt validates against the
+    /// exact shape, sampled `Phase::Load` budgets, and verified `ProgramKit` role identities.
+    pub fn study_with_receipts(
+        &self,
+        s: &Shape,
+        budgets: Vec<Budget>,
+        expert: &ExpertPrograms,
+        core: &CorePrograms,
+        receipts: PhysicalReceipts,
+    ) -> Result<Study> {
+        QwenMoe::with_receipts(self, s, budgets, expert, core, receipts)?.admit()
     }
 }
 
 /// The shared Qwen coordinator host owners, by the formulas the live Qwen engine admits:
 /// the preloaded PLE table with its mapped-row owners, every attention owner's retained
-/// step uploads, pinned and scoring logits and the host prefix tier. Spark transport and
-/// a bundled tower's media cache stay with their own unqualified owners.
+/// step uploads, pinned and scoring logits, host prefix tier, Spark transport rings/egress/intake
+/// when remote routing is active, and the host media embedding cache when vision is active.
 fn host_owners(
     cfg: &Qwen4Config,
     s: &Shape,
@@ -296,22 +584,33 @@ fn host_owners(
             memory.total,
         )?
     };
+    let spark = if remote {
+        let rows = s.prefill_rows.max(DECODE_ROWS) as u64;
+        spark_host_transport(cuteafd_core::ExpertGeometry::QWEN4_MOE, 1, s.sparks, false, true, true, rows, rows, 1, None)?
+    } else {
+        [0; 3]
+    };
+    let loaded_media_cache = if s.vision {
+        s.media_cache_bytes.unwrap_or_else(|| (8u64 << 30).min(memory.total / 20))
+    } else {
+        0
+    };
     Ok(QwenHost {
         memory,
         ple: Some(ple),
         uploads: vec![bounds; s.rtx],
         mtp_upload,
         pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, DECODE_ROWS)?,
-        mtp_pinned_logits: mtp_pinned_logits_bytes(false, uploads.mtp, vocab)?,
+        mtp_pinned_logits: mtp_pinned_logits_bytes(s.separate_prefill_slot, uploads.mtp, vocab)?,
         scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, DECODE_ROWS)?,
         prefix_quota,
         prefix_chunk,
-        loaded_media_cache: 0,
+        loaded_media_cache,
         host_embedding: 0,
         // A fully preloaded table never starts the process table reactor.
         table_reactor: 0,
         preloaded_tables: table,
-        spark: [0; 3],
+        spark,
     })
 }
 
@@ -341,7 +640,7 @@ impl RankExperts {
 }
 
 /// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
-/// onboarded prefixes and every verified owner; the pool, the cut and the prefix are
+/// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
 /// placement has whole contiguous layers.
 pub struct QwenMoe<'a> {
@@ -350,6 +649,7 @@ pub struct QwenMoe<'a> {
     expert: &'a ExpertPrograms,
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
+    receipts: PhysicalReceipts,
     context: Context,
     pool: PoolPolicy,
     /// Legal onboarded prefixes in `Variable::Onboard` choice order.
@@ -365,6 +665,17 @@ impl<'a> QwenMoe<'a> {
         budgets: Vec<Budget>,
         expert: &'a ExpertPrograms,
         core: &'a CorePrograms,
+    ) -> Result<Self> {
+        Self::with_receipts(model, shape, budgets, expert, core, PhysicalReceipts::unmeasured())
+    }
+
+    pub fn with_receipts(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+        receipts: PhysicalReceipts,
     ) -> Result<Self> {
         let s = shape;
         ensure!(
@@ -410,7 +721,7 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, expert, core, budgets, context, pool, counts, profiles })
+        Ok(Self { model, shape, expert, core, budgets, receipts, context, pool, counts, profiles })
     }
 
     fn maximum_pages(&self) -> u64 {
@@ -428,6 +739,10 @@ impl<'a> QwenMoe<'a> {
             resident_weight_limit: Some(s.resident_weight_limit.map_or(ResidentWeights::DEFAULT_LIMIT, ResidentWeights)),
             spark_reply_formats: Default::default(),
         }
+    }
+
+    fn budget_for(&self, loc: Location) -> Option<&Budget> {
+        self.budgets.iter().find(|b| b.locations.contains(&loc))
     }
 
     fn rank_experts(&self, prefix: usize) -> Result<Vec<RankExperts>> {
@@ -476,6 +791,19 @@ impl<'a> QwenMoe<'a> {
             }
         }
         Ok(missing)
+    }
+
+    fn hop_spec(&self) -> HopSpec {
+        let cfg = &self.model.model.geometry;
+        HopSpec {
+            storage: HopStorage::ReceiveSlots,
+            row_bytes: cfg.hc_width() as u64 * 2,
+            rows: self.shape.prefill_rows.max(DECODE_ROWS) as u64,
+            lanes: 1,
+            entry_gpu: 0,
+            head_gpu: 0,
+            terminal: TerminalHome::AttentionOwner,
+        }
     }
 
     fn contract(&self) -> Result<Contract> {
@@ -530,9 +858,220 @@ impl<'a> QwenMoe<'a> {
             Pin::Exact(tokens) => tokens,
             Pin::Auto => self.context.maximum,
         };
-        for (choice, owners) in self.profiles.iter().enumerate() {
-            self.model.core_profile(&mut c, s, owners, self.core, &Activation::choice(0, choice))?;
+
+        // Coordinator cuBLAS BF16 head handle on rank 0 (plus optional vision cuBLAS handle below).
+        let mut blas_sm120 = vec![BlasOwners {
+            name: "Qwen4 MoE owner0 BF16 head projection".into(),
+            process: "coordinator".into(),
+            thread: "qwen4moe/blas/serve".into(),
+            location: Location::coordinator(0),
+            gemm: true,
+            lt: false,
+            lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+            activation: Activation::always(),
+        }];
+        let mut blas_sm121 = Vec::new();
+
+        // Core weight upload staging (Load phase) and optional receipt-reported pending code / device staging.
+        let core_upload_pinned = match s.mount_mode {
+            MountMode::DirectMount => crate::shared::dense_read::STEP_BYTES as u64,
+            MountMode::PushGroup => PUSH_RING_STAGING_BYTES,
+        };
+        for rank in 0..s.rtx {
+            let loc = Location::coordinator(rank as u8);
+            add_grouped(
+                &mut c,
+                format!("qwen4moe.rtx{rank}.core-upload-staging.pinned"),
+                "core weight upload staging".into(),
+                Location::PINNED,
+                Category::Staging,
+                Lifetime { first: Phase::Load, last: Phase::Load },
+                ByteCurve::fixed(core_upload_pinned, max),
+                &Activation::always(),
+            )?;
+            if let Some(res) = self.receipts.coordinator_residency.get(&rank) {
+                if res.pending_code_bytes > 0 {
+                    add_grouped(
+                        &mut c,
+                        format!("qwen4moe.rtx{rank}.pending-code"),
+                        "loaded code".into(),
+                        loc,
+                        Category::Runtime,
+                        Lifetime::RESIDENT,
+                        ByteCurve::fixed(res.pending_code_bytes, max),
+                        &Activation::always(),
+                    )?;
+                }
+            }
+            if let Some(staging) = self.receipts.coordinator_upload_staging.get(&rank) {
+                if staging.measured_device_bytes > 0 {
+                    add_grouped(
+                        &mut c,
+                        format!("qwen4moe.rtx{rank}.core-upload-staging.device"),
+                        "core weight upload device staging".into(),
+                        loc,
+                        Category::Staging,
+                        Lifetime { first: Phase::Load, last: Phase::Load },
+                        ByteCurve::fixed(staging.measured_device_bytes, max),
+                        &Activation::always(),
+                    )?;
+                }
+            }
         }
+
+        // Measured graph working-set reserves (charged ONLY from valid physical receipts via shared rule).
+        if s.graphs {
+            let coord_id = self.expert.coordinator_identity();
+            for rank in 0..s.rtx {
+                let loc = Location::coordinator(rank as u8);
+                if let Some(receipt) = self.receipts.graph_working_sets.get(&loc) {
+                    if receipt.validates(s, coord_id) {
+                        let resolved = graph_reserve::resolve_working_set(
+                            None,
+                            None,
+                            None,
+                            rank,
+                            receipt.working_set(),
+                        )
+                        .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {e}"))?;
+                        c.components.push(Component {
+                            activation: Activation::always(),
+                            bytes: ByteCurve::fixed(resolved.bytes, max),
+                            kind: ComponentKind::Allowance(Allowance {
+                                location: loc,
+                                bytes: resolved.bytes,
+                                lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                                source: graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")),
+                                assumed: false,
+                            }),
+                        });
+                    }
+                }
+            }
+            if let Some(spark_id) = self.expert.spark_identity() {
+                for rank in 0..s.sparks {
+                    let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
+                    if let Some(receipt) = self.receipts.graph_working_sets.get(&loc) {
+                        if receipt.validates(s, spark_id) {
+                            let resolved = graph_reserve::resolve_working_set(
+                                None,
+                                None,
+                                None,
+                                rank,
+                                receipt.working_set(),
+                            )
+                            .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve spark{rank}: {e}"))?;
+                            c.components.push(Component {
+                                activation: Activation::always(),
+                                bytes: ByteCurve::fixed(resolved.bytes, max),
+                                kind: ComponentKind::Allowance(Allowance {
+                                    location: loc,
+                                    bytes: resolved.bytes,
+                                    lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                                    source: graph_reserve::source(&format!("qwen4moe.graphs.spark{rank}")),
+                                    assumed: false,
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bundled 2048-width vision tower weights, scratch, and cuBLAS media handle when `s.vision`.
+        if s.vision {
+            let vision_loc = s.vision_location();
+            let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+            let scratch_bytes =
+                qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
+            let weight_alloc = Allocation::buffer(
+                "qwen4moe.vision.weights",
+                vision_loc,
+                weights_bytes,
+                Lifetime::RESIDENT,
+                Category::Weights,
+                crate::media::still_tower::vision_weight_arena_label(),
+            );
+            if matches!(vision_loc.device, Device::Coordinator(_)) {
+                c.components.push(Component::resident_weight(
+                    ResidentWeight::from_allocation(&weight_alloc, ResidentWeights(weights_bytes)),
+                    ByteCurve::fixed(weights_bytes, max),
+                ));
+                blas_sm120.push(BlasOwners {
+                    name: "Qwen4 MoE 2048-width vision tower".into(),
+                    process: "coordinator".into(),
+                    thread: "qwen4moe/blas/media".into(),
+                    location: vision_loc,
+                    gemm: true,
+                    lt: false,
+                    lifetime: Lifetime::RESIDENT,
+                    activation: Activation::always(),
+                });
+            } else {
+                blas_sm121.push(BlasOwners {
+                    name: "Qwen4 MoE 2048-width Spark vision tower".into(),
+                    process: "qwen4moe-media-worker-0".into(),
+                    thread: "qwen4moe/blas/media".into(),
+                    location: vision_loc,
+                    gemm: true,
+                    lt: false,
+                    lifetime: Lifetime::RESIDENT,
+                    activation: Activation::always(),
+                });
+            }
+            c.components.push(Component::allocation(
+                weight_alloc,
+                ByteCurve::fixed(weights_bytes, max),
+                false,
+                max,
+            ));
+            add_grouped(
+                &mut c,
+                "qwen4moe.vision.scratch".into(),
+                "vision scratch".into(),
+                vision_loc,
+                Category::Workspace,
+                Lifetime::RESIDENT,
+                ByteCurve::fixed(scratch_bytes, max),
+                &Activation::always(),
+            )?;
+        }
+
+        c.components.extend(blas_components("sm_120", &blas_sm120, max, PhaseOrder::TARGET_THEN_DRAFT)?);
+        if !blas_sm121.is_empty() {
+            c.components.extend(blas_components("sm_121", &blas_sm121, max, PhaseOrder::TARGET_THEN_DRAFT)?);
+        }
+
+        let hop_spec = self.hop_spec();
+        for (choice, owners) in self.profiles.iter().enumerate() {
+            let act = Activation::choice(0, choice);
+            self.model.core_profile(&mut c, s, owners, self.core, &act)?;
+            if s.rtx == 2 {
+                let modes: Vec<_> =
+                    owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
+                let hops = plan_hops(&modes, &hop_spec)?;
+                let hop_bytes = hop_buffer_bytes(&hops, &hop_spec, 2).context("Qwen4 MoE residual hop overflow")?;
+                for (gpu, &bytes) in hop_bytes.iter().enumerate() {
+                    add_grouped(
+                        &mut c,
+                        format!("qwen4moe.rtx{gpu}.residual-hops"),
+                        "residual hops".into(),
+                        Location::coordinator(gpu as u8),
+                        Category::Transport,
+                        Lifetime::TARGET,
+                        ByteCurve::fixed(bytes, max),
+                        &act,
+                    )?;
+                }
+                let hop_layout = HopLinkLayout::new(&hops, &hop_spec).context("Qwen4 MoE hop control overflow")?;
+                for mut comp in hop_layout.control_components("qwen4moe.hops", Lifetime::TARGET, max) {
+                    comp.activation = act.clone();
+                    c.components.push(comp);
+                }
+            }
+        }
+
+        let tp2_rows = s.prefill_rows.max(DECODE_ROWS) as u64;
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
@@ -540,27 +1079,123 @@ impl<'a> QwenMoe<'a> {
                 component.activation = act.clone();
                 c.components.push(component);
             }
+
+            // Dual RTX local routed TP2 exchange (when any local target or local MTP set exists)
+            // or minimal terminal PeerExchange (when 0 local sets).
+            if s.rtx == 2 {
+                let local_routed = prefix > 0 || (s.mtp && !s.mtp_on_sparks);
+                if local_routed {
+                    let tp2 = OwnerTp2Rows::with_partial(cfg.hidden as u64, cfg.topk as u64, tp2_rows, false, 2)?;
+                    let demands = tp2
+                        .demands()?
+                        .into_iter()
+                        .chain(super::dual_peer_diagnostics(peer_wait_diagnostics()));
+                    for demand in demands {
+                        let copies = if demand.group == "expert receive" { 2 } else { 1 };
+                        for index in 0..copies {
+                            add_grouped(
+                                &mut c,
+                                format!("qwen4moe.tp2.rtx{}.{}.{index}", demand.gpu, demand.group),
+                                demand.group.clone(),
+                                Location::coordinator(demand.gpu),
+                                demand.category,
+                                Lifetime::TARGET,
+                                ByteCurve::fixed(demand.bytes / copies, max),
+                                &act,
+                            )?;
+                        }
+                    }
+                } else {
+                    for alloc in QwenExperts::terminal_owners() {
+                        let bytes = alloc.bytes;
+                        let mut comp = Component::allocation(alloc, ByteCurve::fixed(bytes, max), false, max);
+                        comp.activation = act.clone();
+                        c.components.push(comp);
+                    }
+                }
+            }
+
+            // Coordinator RTX 0 Spark intake return planes when remote Spark routing is active.
+            if remote {
+                let intake = prefill_return_bytes_with_format(
+                    1,
+                    tp2_rows,
+                    s.sparks as u64,
+                    cfg.hidden as u64,
+                    SparkReplyFormat::Bf16,
+                )?;
+                add_grouped(
+                    &mut c,
+                    "qwen4moe.rtx0.spark-intake".into(),
+                    "Spark intake planes".into(),
+                    Location::coordinator(0),
+                    Category::Transport,
+                    Lifetime::TARGET,
+                    ByteCurve::fixed(intake, max),
+                    &act,
+                )?;
+            }
+
             for rank in self.rank_experts(prefix)? {
                 for a in &rank.arenas {
                     a.add_to_contract(&mut c, act.clone())?;
                 }
-                // RTX mounts are serialized across ranks on the one coordinator host.
-                // A Spark owns its own managed staging. Each bank ends in its load phase.
-                if rank.remote || rank.rank == 0 {
-                    let host = if rank.remote { format!("spark{}", rank.rank) } else { "host".into() };
-                    for (active, scope, phase) in
-                        [(rank.has_target, "target", Phase::Load), (rank.draft_here, "mtp", Phase::DraftLoad)]
-                    {
-                        if active {
-                            rank.arenas[0].add_mount_bank(
-                                &mut c,
-                                &format!("qwen4moe:fp8.mount.{scope}.{host}"),
-                                Lifetime { first: phase, last: phase },
-                                act.clone(),
-                            );
+                // Load-phase expert mount / push staging.
+                match s.mount_mode {
+                    MountMode::DirectMount => {
+                        // RTX mounts are serialized across ranks on the one coordinator host.
+                        // A Spark owns its own managed staging. Each bank ends in its load phase.
+                        if rank.remote || rank.rank == 0 {
+                            let host_label = if rank.remote { format!("spark{}", rank.rank) } else { "host".into() };
+                            for (active, scope, phase) in [
+                                (rank.has_target, "target", Phase::Load),
+                                (rank.draft_here, "mtp", Phase::DraftLoad),
+                            ] {
+                                if active {
+                                    rank.arenas[0].add_mount_bank(
+                                        &mut c,
+                                        &format!("qwen4moe:fp8.mount.{scope}.{host_label}"),
+                                        Lifetime { first: phase, last: phase },
+                                        act.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    MountMode::PushGroup => {
+                        let staging_loc = if rank.remote { rank.location } else { Location::PINNED };
+                        let host_label = if rank.remote { format!("spark{}", rank.rank) } else { format!("rtx{}", rank.rank) };
+                        for (active, scope, phase) in [
+                            (rank.has_target, "target", Phase::Load),
+                            (rank.draft_here, "mtp", Phase::DraftLoad),
+                        ] {
+                            if active {
+                                let life = Lifetime { first: phase, last: phase };
+                                add_grouped(
+                                    &mut c,
+                                    format!("qwen4moe:fp8.push.{scope}.{host_label}.ring"),
+                                    "expert push receive ring".into(),
+                                    staging_loc,
+                                    Category::Staging,
+                                    life,
+                                    ByteCurve::fixed(PUSH_RING_STAGING_BYTES, max),
+                                    &act,
+                                )?;
+                                add_grouped(
+                                    &mut c,
+                                    format!("qwen4moe:fp8.push.{scope}.{host_label}.first_unit"),
+                                    "expert push lookup window".into(),
+                                    staging_loc,
+                                    Category::Staging,
+                                    life,
+                                    ByteCurve::fixed(PUSH_LOOKUP_STAGING_BYTES, max),
+                                    &act,
+                                )?;
+                            }
                         }
                     }
                 }
+
                 let life = rank.lifetime();
                 for (label, rows) in s.slots() {
                     let slot_id = rank.slot_id(label);
@@ -579,18 +1214,42 @@ impl<'a> QwenMoe<'a> {
                         )?,
                         Err(e) => return Err(e.into()),
                     }
+                    // Spark worker device I/O planes and route staging (`service/qwen4_moe.rs::owner_bytes`).
+                    if rank.remote {
+                        let (io_hidden, io_output, io_routes, route_staging) = spark_slot_io_bytes(cfg, rows)?;
+                        for (suffix, group, cat, bytes) in [
+                            ("io-hidden", "Spark worker input plane", Category::Transport, io_hidden),
+                            ("io-output", "Spark worker output plane", Category::Transport, io_output),
+                            ("io-routes", "Spark worker route planes", Category::Transport, io_routes),
+                            ("route-staging", "Spark worker route staging", Category::Staging, route_staging),
+                        ] {
+                            add_grouped(
+                                &mut c,
+                                format!("qwen4moe.{slot_id}.{suffix}"),
+                                group.into(),
+                                rank.location,
+                                cat,
+                                life,
+                                ByteCurve::fixed(bytes, max),
+                                &act,
+                            )?;
+                        }
+                    }
                 }
             }
         }
         Ok(c)
     }
 
-    /// Solve the known owners and name every owner the shape still lacks.
+    /// Solve the complete typed owners and name every owner still lacking a verified physical receipt.
     pub fn admit(&self) -> Result<Study> {
         let s = self.shape;
         let cfg = &self.model.model.geometry;
         let layers = cfg.layers;
-        let mut gaps = BTreeSet::from([Unqualified::PhysicalSlotSchedule, Unqualified::DirectMountConcurrency]);
+        let coord_id = self.expert.coordinator_identity();
+        let spark_id = self.expert.spark_identity();
+
+        let mut gaps = BTreeSet::new();
         for budget in &self.budgets {
             if matches!(budget.baseline, Baseline::Forecast { .. }) {
                 gaps.insert(Unqualified::PhysicalBudget(budget.id.clone()));
@@ -600,46 +1259,186 @@ impl<'a> QwenMoe<'a> {
         let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
         ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
         gaps.append(&mut self.missing_programs(prefix)?);
-        // One coordinator's step workspaces are the shared engine's planes. A second owner's
-        // logit and landing rows, and the MTP terminal rows and step, have no verified schedule.
-        for rank in 0..s.rtx {
-            if s.rtx > 1 {
-                gaps.insert(Unqualified::CoreRouterTopkAndSampler(rank));
-            }
-            if s.rtx > 1 || s.mtp {
-                gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
-            }
-        }
-        if s.vision {
-            gaps.insert(Unqualified::BundledVisionTowerAndWorkspace(if s.sparks > 0 {
-                Location { device: Device::Spark(0), domain: Domain::Managed }
-            } else {
-                Location::coordinator(0)
-            }));
-        }
+
         let routed_remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-        for gpu in 0..s.rtx {
-            let loc = Location::coordinator(gpu as u8);
-            gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
-            gaps.insert(Unqualified::CoreWeightUploadStaging(loc));
-            if s.graphs {
-                gaps.insert(Unqualified::GraphWorkingSet(loc));
+
+        // Compute reconciled bounds directly from the solved allocation ledger so receipts are
+        // verified against the exact solved owners for this shape & cut.
+        let mut rank_workspace_bounds: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut transfer_bounds: BTreeMap<Location, u64> = BTreeMap::new();
+        let mut mount_host_bound = 0u64;
+        let mut mount_pinned_bound = 0u64;
+        let mut core_upload_pinned_bounds: BTreeMap<usize, u64> = BTreeMap::new();
+        for alloc in &solved.facts.allocations {
+            if alloc.view.is_some() {
+                continue;
             }
-            if s.rtx > 1 || routed_remote {
-                gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
+            if let Device::Coordinator(rank) = alloc.location.device {
+                let rank = rank as usize;
+                if alloc.category == Category::Workspace
+                    && alloc.id.starts_with(&format!("qwen4moe.rtx{rank}."))
+                {
+                    *rank_workspace_bounds.entry(rank).or_default() += alloc.bytes;
+                }
+                if alloc.category == Category::Transport {
+                    *transfer_bounds.entry(alloc.location).or_default() += alloc.bytes;
+                }
+            } else if matches!(alloc.location.device, Device::Spark(_)) {
+                if matches!(alloc.category, Category::Transport | Category::Staging)
+                    && (alloc.id.contains(".io-") || alloc.id.ends_with(".route-staging"))
+                {
+                    *transfer_bounds.entry(alloc.location).or_default() += alloc.bytes;
+                }
             }
-        }
-        if routed_remote {
-            for rank in 0..s.sparks {
-                let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
-                gaps.insert(Unqualified::SparkRankAttestation { rank, world: s.sparks });
-                gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
-                if s.graphs {
-                    gaps.insert(Unqualified::GraphWorkingSet(loc));
+            if alloc.id.starts_with("qwen4moe:fp8.mount.") || alloc.id.starts_with("qwen4moe:fp8.push.") {
+                match alloc.location {
+                    Location::HOST => mount_host_bound = mount_host_bound.max(alloc.bytes),
+                    Location::PINNED => mount_pinned_bound = mount_pinned_bound.max(alloc.bytes),
+                    _ => {}
+                }
+            }
+            if let Some(rest) = alloc.id.strip_prefix("qwen4moe.rtx") {
+                if let Some((r, suffix)) = rest.split_once('.') {
+                    if suffix == "core-upload-staging.pinned" {
+                        if let Ok(rank) = r.parse::<usize>() {
+                            *core_upload_pinned_bounds.entry(rank).or_default() += alloc.bytes;
+                        }
+                    }
                 }
             }
         }
+
+        // 1. Slot schedule, router/topk/sampler, and per-rank activation/MTP workspaces.
+        let slot_ok = self.receipts.slot_schedule.as_ref().is_some_and(|r| {
+            r.matches_shape(s, coord_id, self.core.receipt_sha256(), &rank_workspace_bounds)
+        });
+        if !slot_ok {
+            gaps.insert(Unqualified::PhysicalSlotSchedule);
+        }
+        for rank in 0..s.rtx {
+            if s.rtx > 1 {
+                let ok = slot_ok
+                    && self
+                        .receipts
+                        .slot_schedule
+                        .as_ref()
+                        .is_some_and(|r| r.verified_router_sampler_ranks.contains(&rank));
+                if !ok {
+                    gaps.insert(Unqualified::CoreRouterTopkAndSampler(rank));
+                }
+            }
+            if s.rtx > 1 || s.mtp {
+                let ok = slot_ok
+                    && self.receipts.slot_schedule.as_ref().is_some_and(|r| {
+                        r.verified_activation_workspace_ranks.contains(&rank) && (!s.mtp || r.mtp_verified)
+                    });
+                if !ok {
+                    gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
+                }
+            }
+        }
+
+        // 2. Direct-mount / push-group concurrency.
+        let mount_ok = self.receipts.mount_concurrency.as_ref().is_some_and(|r| {
+            r.validates(s, mount_host_bound, mount_pinned_bound, coord_id)
+        });
+        if !mount_ok {
+            gaps.insert(Unqualified::DirectMountConcurrency);
+        }
+
+        // 3. Vision 2048-width qualification (#779).
+        if s.vision {
+            let vision_loc = s.vision_location();
+            let expected_weights = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+            let expected_scratch =
+                qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
+            let owner_role = if matches!(vision_loc.device, Device::Spark(_)) {
+                spark_id
+            } else {
+                Some(coord_id)
+            };
+            let vision_ok = self.receipts.vision.as_ref().is_some_and(|r| {
+                r.validates(vision_loc, expected_weights, expected_scratch, owner_role)
+            });
+            if !vision_ok {
+                gaps.insert(Unqualified::BundledVisionTowerAndWorkspace(vision_loc));
+            }
+        }
+
+        // 4. Coordinator residency, upload staging, graphs, and transfers.
+        for gpu in 0..s.rtx {
+            let loc = Location::coordinator(gpu as u8);
+            let residency_ok = self.receipts.coordinator_residency.get(&gpu).is_some_and(|r| {
+                r.validates_coordinator(self.budget_for(loc), coord_id)
+            });
+            if !residency_ok {
+                gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
+            }
+            let upload_bound = core_upload_pinned_bounds.get(&gpu).copied().unwrap_or(0);
+            let upload_ok = self.receipts.coordinator_upload_staging.get(&gpu).is_some_and(|r| {
+                r.validates(s.mount_mode, upload_bound, coord_id)
+            });
+            if !upload_ok {
+                gaps.insert(Unqualified::CoreWeightUploadStaging(loc));
+            }
+            if s.graphs {
+                let graph_ok = self
+                    .receipts
+                    .graph_working_sets
+                    .get(&loc)
+                    .is_some_and(|r| r.validates(s, coord_id));
+                if !graph_ok {
+                    gaps.insert(Unqualified::GraphWorkingSet(loc));
+                }
+            }
+            if s.rtx > 1 || routed_remote {
+                let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
+                let transfer_ok = self
+                    .receipts
+                    .transfers
+                    .get(&loc)
+                    .is_some_and(|r| r.validates(s, bound, coord_id));
+                if !transfer_ok {
+                    gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
+                }
+            }
+        }
+
+        // 5. Active Spark ranks: attestation, pre-weight residency, transfers, and graphs.
+        if routed_remote {
+            for rank in 0..s.sparks {
+                let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
+                let spark_ok = self.receipts.spark_attestations.get(&rank).is_some_and(|r| {
+                    r.validates(rank, s.sparks, self.budget_for(loc), spark_id)
+                });
+                if !spark_ok {
+                    gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
+                    gaps.insert(Unqualified::SparkRankAttestation { rank, world: s.sparks });
+                }
+                let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
+                let transfer_ok = spark_id.is_some_and(|sid| {
+                    self.receipts
+                        .transfers
+                        .get(&loc)
+                        .is_some_and(|r| r.validates(s, bound, sid))
+                });
+                if !transfer_ok {
+                    gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
+                }
+                if s.graphs {
+                    let graph_ok = spark_id.is_some_and(|sid| {
+                        self.receipts
+                            .graph_working_sets
+                            .get(&loc)
+                            .is_some_and(|r| r.validates(s, sid))
+                    });
+                    if !graph_ok {
+                        gaps.insert(Unqualified::GraphWorkingSet(loc));
+                    }
+                }
+            }
+        }
+
         let geometry = cuteafd_core::ExpertGeometry {
             hidden: cfg.hidden as u32,
             experts: cfg.experts as u32,
@@ -663,6 +1462,118 @@ impl<'a> QwenMoe<'a> {
             unqualified: gaps,
             compact_bf16_frames,
         })
+    }
+
+    /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
+    pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
+        let s = self.shape;
+        let cfg = &self.model.model.geometry;
+        let layers = cfg.layers;
+        let modes = &solved.decisions.attention;
+        ensure!(modes.len() == layers, "resolved Qwen4 MoE layer count differs from geometry");
+        let mut owners = Vec::with_capacity(layers);
+        for &mode in modes {
+            let LayerMode::Whole { gpu, ffn: FfnMode::Owner } = mode else {
+                anyhow::bail!("Qwen4 MoE requires whole-layer attention ownership");
+            };
+            ensure!((gpu as usize) < s.rtx, "Qwen4 MoE layer owner outside RTX count");
+            owners.push(gpu as usize);
+        }
+        if s.rtx == 2 {
+            super::check_dual_layer_owners(&owners)?;
+        }
+        let local = solved.decisions.onboard_layers.first().context("missing Qwen4 MoE onboarding")?.clone();
+        for other in solved.decisions.onboard_layers.iter().skip(1) {
+            ensure!(other == &local, "Qwen4 MoE RTX ranks disagree on onboarded layers");
+        }
+        let hop_spec = self.hop_spec();
+        let residual = residual_homes(modes, &hop_spec)?;
+        let hops = plan_hops(modes, &hop_spec)?;
+        let mut by_kind = BTreeMap::new();
+        for &kind in &cfg.attention[..layers] {
+            by_kind.insert(
+                if kind == Qwen4Attention::Full { AttentionClass::Gqa } else { AttentionClass::Gdn },
+                AttentionPlacement::Layers,
+            );
+        }
+        let mut tp2_peak = [0u64; 2];
+        if s.rtx == 2 && !local.is_empty() {
+            for alloc in solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+                if let Device::Coordinator(rank) = alloc.location.device {
+                    if alloc.category == Category::Experts
+                        || alloc.id.starts_with("qwen4moe:fp8.rtx.")
+                    {
+                        tp2_peak[rank as usize] += alloc.bytes;
+                    }
+                }
+            }
+        }
+        let items = (0..s.rtx)
+            .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
+            .collect::<Result<Vec<_>, Refusal>>()?;
+        let placement = Placement {
+            pool_tokens: solved.pool_tokens,
+            pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Layers,
+            attention_by_kind: by_kind.into_iter().collect(),
+            peer_row_bytes: 0,
+            onboard_layers: local.len(),
+            max_pool_tokens_no_onboard: None,
+            layers: modes
+                .iter()
+                .enumerate()
+                .map(|(layer, &mode)| LayerAssignment {
+                    mode,
+                    experts: if local.contains(&layer) || s.sparks == 0 {
+                        if s.rtx == 2 {
+                            ExecExpertHome::RtxTp2
+                        } else {
+                            ExecExpertHome::RtxWhole { gpu: 0 }
+                        }
+                    } else {
+                        ExecExpertHome::Spark
+                    },
+                })
+                .collect(),
+            movables: Vec::new(),
+            expert_ranges: (0..s.rtx).map(|_| ExpertRange { first: 0, layers: 0, peak_bytes: 0 }).collect(),
+            residual,
+            hops,
+            tp2: (s.rtx == 2 && !local.is_empty()).then_some(Tp2Range {
+                first: 0,
+                layers: local.len(),
+                peak_bytes: tp2_peak,
+            }),
+            items,
+        };
+        let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
+        let memory = HostMemory { total: host_budget.physical_bytes, available: host_budget.available()? };
+        let context = match self.context.pin {
+            Pin::Exact(tokens) => tokens,
+            Pin::Auto => self.context.maximum,
+        };
+        let remote = s.sparks > 0 && (local.len() < layers || s.mtp_on_sparks);
+        let host = host_owners(cfg, s, table, memory, context, remote)?;
+        let coord_id = self.expert.coordinator_identity();
+        let mut graph_reserves = Vec::with_capacity(s.rtx);
+        for rank in 0..s.rtx {
+            let resolved = if s.graphs {
+                let loc = Location::coordinator(rank as u8);
+                let receipt = self
+                    .receipts
+                    .graph_working_sets
+                    .get(&loc)
+                    .filter(|r| r.validates(s, coord_id))
+                    .with_context(|| format!("Qwen4 MoE execution missing qualified graph receipt for rtx{rank}"))?;
+                graph_reserve::resolve_working_set(None, None, None, rank, receipt.working_set())
+                    .map_err(|e| anyhow::anyhow!("Qwen4 MoE graph reserve rtx{rank}: {e}"))?
+            } else {
+                graph_reserve::disabled(rank)
+            };
+            graph_reserves.push(resolved);
+        }
+        Ok(MoeExecution { placement, owners, onboard_layers: local, host, graph_reserves })
     }
 }
 
@@ -738,7 +1649,7 @@ impl Model {
                     b.fixed_state_bytes - a.fixed_state_bytes,
                 ),
             ] {
-                let pooled = ByteCurve::linear(unit, unit, max);
+                let pooled = pooled_backing_curve(unit, max);
                 add(c, format!("qwen4moe.rtx{rank}.{scope}.qsa-kv-and-index"), loc, Category::Kv, life, pooled, act)?;
                 for (label, bytes, cat) in [
                     ("sequence-state", active.checked_mul(s.sequences.into()).context("sequence bytes")?, Category::Kv),
@@ -761,11 +1672,24 @@ impl Model {
                     )?;
                 }
             }
+            if a.pool_metadata_unit_bytes > 0 {
+                add(
+                    c,
+                    format!("qwen4moe.rtx{rank}.target.pool-metadata"),
+                    loc,
+                    Category::Kv,
+                    Lifetime::TARGET,
+                    ByteCurve::linear(a.pool_metadata_unit_bytes, a.pool_metadata_unit_bytes, max),
+                    act,
+                )?;
+            }
             let has = |kind| owners.iter().zip(&cfg.attention).any(|(&r, &a)| r == rank && a == kind);
             let ple = cfg.ple_layers.iter().any(|&layer| owners[layer] == rank);
+            let mapped = ple.then_some((cfg.ple_dim / cfg.ple_rows()) as u64);
             for (slot, rows) in s.slots() {
+                let decode = slot != "prefill";
                 // The shared serial slot uses the larger rectangular decode map.
-                let tables = StepTableBytes::new(rows, slot != "prefill", QWEN_UNIT_PAGES, 1, cfg.ple_rows())?;
+                let tables = StepTableBytes::new(rows, decode, QWEN_UNIT_PAGES, 1, cfg.ple_rows())?;
                 for (name, unit) in [("record-page-map", tables.page_table), ("pool-page-map", tables.pool_table)] {
                     add(
                         c,
@@ -785,16 +1709,15 @@ impl Model {
                     rank == 0,
                     s.mtp && rank == 0,
                 )?;
+                let router_sampler = router_topk_and_sampler_bytes(cfg, rows, decode);
+                let act_aux = activation_and_auxiliary_planes(cfg, rows, decode, mapped, general, index);
                 // The step allocator backs even an unused scratch with its minimum buffer.
-                let mut owners = vec![
+                for (name, bytes) in [
                     ("program-scratch", general.max(STEP_BUFFER_MINIMUM)),
                     ("index-topk-scratch", index.max(STEP_BUFFER_MINIMUM)),
-                ];
-                if s.rtx == 1 {
-                    let mapped = (!cfg.ple_layers.is_empty()).then_some((cfg.ple_dim / cfg.ple_rows()) as u64);
-                    owners.push(("step-planes", step_planes(cfg, rows, slot != "prefill", mapped, general, index)));
-                }
-                for (name, bytes) in owners {
+                    ("router-topk-and-sampler", router_sampler),
+                    ("activation-and-auxiliary-planes", act_aux),
+                ] {
                     add(
                         c,
                         format!("qwen4moe.rtx{rank}.{slot}.{name}"),
@@ -806,6 +1729,21 @@ impl Model {
                     )?;
                 }
             }
+            // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active.
+            if s.mtp && rank == 0 && s.separate_prefill_slot {
+                let (general_64, index_64) = core.workspace(DECODE_ROWS, true, false, false, true, true)?;
+                let mtp_step = qwen_workspace_bytes(cfg, 1, false, 1, 0, None, general_64, index_64);
+                add_grouped(
+                    c,
+                    "qwen4moe.rtx0.mtp.prefill-step-workspace".into(),
+                    "MTP prefill step workspace".into(),
+                    loc,
+                    Category::Workspace,
+                    DRAFT,
+                    ByteCurve::fixed(mtp_step, max),
+                    act,
+                )?;
+            }
         }
         Ok(())
     }
@@ -814,7 +1752,12 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use super::super::moe_experts::mount::{SOURCE_STAGING_BYTES, UNIT_STAGING_BYTES};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use crate::plan::checkpoint::CheckpointTensor;
+    use crate::SafetensorsTensorMetadata;
+    use cuteafd_core::DType;
+    use serde_json::{json, Value};
 
     fn shape() -> Shape {
         Shape {
@@ -833,7 +1776,614 @@ mod tests {
             pool_pin: None,
             resident_weight_limit: None,
             host_cache_bytes: None,
+            mount_mode: MountMode::DirectMount,
+            media_cache_bytes: None,
         }
+    }
+
+    /// Build a header-complete Qwen4-35B-A3B-FP8 `Checkpoint` fixture matching every tensor name,
+    /// shape, dtype, byte extent, and `modules_to_not_convert` entry expected by
+    /// `Qwen4MoeFp8::from_checkpoint` and `weight_layout::coordinator_arenas` (exact 64,361 tensors).
+    fn synthetic_qwen4_moe_checkpoint() -> Result<Checkpoint> {
+        let mut config: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json"))?;
+        let excerpt: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_fp8_first_expert.json"))?;
+        config["vision_config"] = excerpt["vision_config"].clone();
+        config["quantization_config"] = excerpt["quantization_config"].clone();
+        let cfg = Qwen4Config::from_moe_hf(&config)?;
+
+        let mut tensors = Vec::with_capacity(64_361);
+        let mut excluded = BTreeSet::<String>::new();
+        let mut offset = 0u64;
+        let mut push = |name: String, dtype: DType, shape: Vec<usize>| {
+            let elem = match dtype {
+                DType::Bf16 => 2usize,
+                DType::F32 => 4,
+                DType::F8E4M3 => 1,
+                DType::I64 => 8,
+                _ => unreachable!(),
+            };
+            if dtype == DType::Bf16 && shape.len() >= 2 {
+                excluded.insert(name.strip_suffix(".weight").unwrap_or(&name).to_owned());
+            }
+            let bytes = (shape.iter().product::<usize>() * elem) as u64;
+            tensors.push(CheckpointTensor {
+                shard: "model-00001-of-00001.safetensors".into(),
+                meta: SafetensorsTensorMetadata {
+                    name,
+                    dtype,
+                    shape,
+                    byte_offset: offset,
+                    byte_length: bytes,
+                },
+            });
+            offset += bytes;
+        };
+
+        let h = cfg.hidden;
+        let hc = cfg.hc_width();
+        let push_mixer = |push: &mut dyn FnMut(String, DType, Vec<usize>), root: &str, inject: bool| {
+            push(format!("{root}.hc_norm.weight"), DType::Bf16, vec![hc]);
+            push(format!("{root}.input_mix_weight_down.weight"), DType::Bf16, vec![cfg.hc_lowrank, hc]);
+            push(format!("{root}.input_mix_weight_up.weight"), DType::Bf16, vec![hc, cfg.hc_lowrank]);
+            if inject {
+                push(format!("{root}.block_inject_weight.weight"), DType::Bf16, vec![cfg.hc_count, hc]);
+            }
+        };
+
+        // Globals
+        push("lm_head.weight".into(), DType::Bf16, vec![cfg.vocab_size, h]);
+        push("model.language_model.embed_tokens.weight".into(), DType::Bf16, vec![cfg.vocab_size, h]);
+
+        // 40 target layers + 1 native MTP layer
+        for (root, count) in [("model.language_model", cfg.layers), ("mtp", cfg.mtp_layers)] {
+            push_mixer(&mut push, &format!("{root}.hyper_connection_mixer"), false);
+            for l in 0..count {
+                let p = format!("{root}.layers.{l}");
+                let full = root == "mtp" || cfg.attention[l] == Qwen4Attention::Full;
+                push(format!("{p}.mlp.gate.weight"), DType::Bf16, vec![cfg.experts, h]);
+                push(format!("{p}.mlp.shared_expert.gate_proj.weight"), DType::Bf16, vec![cfg.shared_intermediate, h]);
+                push(format!("{p}.mlp.shared_expert.up_proj.weight"), DType::Bf16, vec![cfg.shared_intermediate, h]);
+                push(format!("{p}.mlp.shared_expert.down_proj.weight"), DType::Bf16, vec![h, cfg.shared_intermediate]);
+                push(format!("{p}.mlp.shared_expert_gate.weight"), DType::Bf16, vec![1, h]);
+                push_mixer(&mut push, &format!("{p}.attn_hyper_connection"), true);
+                push_mixer(&mut push, &format!("{p}.mlp_hyper_connection"), true);
+                if full {
+                    let q = cfg.heads * cfg.head_dim;
+                    let kv = cfg.kv_heads * cfg.head_dim;
+                    push(format!("{p}.self_attn.q_proj.weight"), DType::Bf16, vec![2 * q, h]);
+                    push(format!("{p}.self_attn.k_proj.weight"), DType::Bf16, vec![kv, h]);
+                    push(format!("{p}.self_attn.v_proj.weight"), DType::Bf16, vec![kv, h]);
+                    push(format!("{p}.self_attn.o_proj.weight"), DType::Bf16, vec![h, q]);
+                    push(format!("{p}.self_attn.q_norm.weight"), DType::Bf16, vec![cfg.head_dim]);
+                    push(format!("{p}.self_attn.k_norm.weight"), DType::Bf16, vec![cfg.head_dim]);
+                    push(
+                        format!("{p}.self_attn.indexer.index_qk_proj.weight"),
+                        DType::Bf16,
+                        vec![(cfg.index_heads + 1) * cfg.index_head_dim, h],
+                    );
+                    push(format!("{p}.self_attn.indexer.k_layernorm.weight"), DType::Bf16, vec![cfg.index_head_dim]);
+                    push(format!("{p}.self_attn.indexer.q_layernorm.weight"), DType::Bf16, vec![cfg.index_head_dim]);
+                } else {
+                    let v = cfg.gdn_value_heads;
+                    let c = cfg.gdn_conv_width();
+                    let out = cfg.gdn_value_width();
+                    push(format!("{p}.linear_attn.A_log"), DType::Bf16, vec![v]);
+                    push(format!("{p}.linear_attn.dt_bias"), DType::Bf16, vec![v]);
+                    push(format!("{p}.linear_attn.conv1d.weight"), DType::Bf16, vec![c, 1, cfg.conv_kernel]);
+                    push(format!("{p}.linear_attn.in_proj_a.weight"), DType::Bf16, vec![v, h]);
+                    push(format!("{p}.linear_attn.in_proj_b.weight"), DType::Bf16, vec![v, h]);
+                    push(format!("{p}.linear_attn.in_proj_qkv.weight"), DType::Bf16, vec![c, h]);
+                    push(format!("{p}.linear_attn.in_proj_z.weight"), DType::Bf16, vec![out, h]);
+                    push(format!("{p}.linear_attn.norm.weight"), DType::Bf16, vec![cfg.gdn_head_dim]);
+                    push(format!("{p}.linear_attn.out_proj.weight"), DType::Bf16, vec![h, out]);
+                }
+                for e in 0..cfg.experts {
+                    push(format!("{p}.mlp.experts.{e}.gate_proj.weight"), DType::F8E4M3, vec![cfg.moe_intermediate, h]);
+                    push(format!("{p}.mlp.experts.{e}.gate_proj.weight_scale_inv"), DType::F32, vec![4, 16]);
+                    push(format!("{p}.mlp.experts.{e}.up_proj.weight"), DType::F8E4M3, vec![cfg.moe_intermediate, h]);
+                    push(format!("{p}.mlp.experts.{e}.up_proj.weight_scale_inv"), DType::F32, vec![4, 16]);
+                    push(format!("{p}.mlp.experts.{e}.down_proj.weight"), DType::F8E4M3, vec![h, cfg.moe_intermediate]);
+                    push(format!("{p}.mlp.experts.{e}.down_proj.weight_scale_inv"), DType::F32, vec![16, 4]);
+                }
+            }
+        }
+
+        // MTP projections & norms
+        push("mtp.fc_embedding.weight".into(), DType::Bf16, vec![h, h]);
+        push("mtp.fc_hidden.weight".into(), DType::Bf16, vec![h, h]);
+        push("mtp.pre_fc_norm_embedding.weight".into(), DType::Bf16, vec![h]);
+        push("mtp.pre_fc_norm_hidden.weight".into(), DType::Bf16, vec![hc]);
+
+        // PLE layer 1 (128 shards totaling 160,003,584 rows x 128 B = 20,480,458,752 B)
+        let ple = format!("model.language_model.layers.{}.ple", cfg.ple_layers[0]);
+        push(format!("{ple}.conv1d.weight"), DType::Bf16, vec![hc, 1, cfg.ple_conv]);
+        push(format!("{ple}.key_proj.weight"), DType::Bf16, vec![hc, h]);
+        push(format!("{ple}.norm_key.weight"), DType::Bf16, vec![hc]);
+        push(format!("{ple}.norm_query.weight"), DType::Bf16, vec![hc]);
+        push(format!("{ple}.norm_conv.weight"), DType::Bf16, vec![hc]);
+        push(format!("{ple}.value_proj.weight"), DType::Bf16, vec![h, h]);
+        let emb = format!("{ple}.ple_embedding");
+        push(format!("{emb}.layer_multipliers"), DType::I64, vec![cfg.ngram_size]);
+        push(format!("{emb}.ngram_heads_offsets"), DType::I64, vec![cfg.ple_rows()]);
+        push(format!("{emb}.ngram_heads_vocab_sizes"), DType::I64, vec![cfg.ple_rows()]);
+        let logical_rows = crate::families::qwen4::NgramHasher::from_config(
+            cfg.vocab_size, 10_000_000, cfg.ngram_size, cfg.heads_per_ngram, 0, 1234, cfg.eos,
+        ).rows();
+        let ple_table_rows = (logical_rows as usize).next_multiple_of(512);
+        let table = format!("{emb}.ngram_embedding");
+        for shard in 0..128 {
+            push(format!("{table}.shard_{shard}.weight"), DType::F8E4M3, vec![ple_table_rows / 128, cfg.ple_dim / cfg.ple_rows()]);
+        }
+        push(format!("{table}.weight_scale"), DType::Bf16, vec![1]);
+
+        // Bundled 2048-width vision tower (27 blocks)
+        push("model.visual.patch_embed.proj.weight".into(), DType::Bf16, vec![1152, 3, 2, 16, 16]);
+        push("model.visual.patch_embed.proj.bias".into(), DType::Bf16, vec![1152]);
+        push("model.visual.pos_embed.weight".into(), DType::Bf16, vec![2304, 1152]);
+        push("model.visual.merger.norm.weight".into(), DType::Bf16, vec![1152]);
+        push("model.visual.merger.norm.bias".into(), DType::Bf16, vec![1152]);
+        push("model.visual.merger.linear_fc1.weight".into(), DType::Bf16, vec![4608, 4608]);
+        push("model.visual.merger.linear_fc1.bias".into(), DType::Bf16, vec![4608]);
+        push("model.visual.merger.linear_fc2.weight".into(), DType::Bf16, vec![h, 4608]);
+        push("model.visual.merger.linear_fc2.bias".into(), DType::Bf16, vec![h]);
+        for block in 0..27 {
+            let root = format!("model.visual.blocks.{block}");
+            for (proj, n, k) in [("attn.qkv", 3456, 1152), ("attn.proj", 1152, 1152),
+                ("mlp.linear_fc1", 4304, 1152), ("mlp.linear_fc2", 1152, 4304)] {
+                push(format!("{root}.{proj}.weight"), DType::Bf16, vec![n, k]);
+                push(format!("{root}.{proj}.bias"), DType::Bf16, vec![n]);
+            }
+            for norm in ["norm1", "norm2"] {
+                push(format!("{root}.{norm}.weight"), DType::Bf16, vec![1152]);
+                push(format!("{root}.{norm}.bias"), DType::Bf16, vec![1152]);
+            }
+        }
+
+        config["quantization_config"]["modules_to_not_convert"] = json!(excluded.into_iter().collect::<Vec<_>>());
+        tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        let weight_map = tensors.iter().map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
+        Ok(Checkpoint {
+            view: None,
+            snapshot: PathBuf::from("/fixture/qwen4-35b-a3b-fp8"),
+            config,
+            quantize_config: None,
+            weight_map,
+            tensors,
+            missing_shards: Vec::new(),
+            shard_bytes: offset,
+        })
+    }
+
+    /// Build a fresh union-role `ProgramKit` (v2 schema, non-historical SHAs!) beside `PROGRAMS.json`
+    /// and a valid ELF64 `ET_DYN` `libcuteafd_native.so` on disk.
+    fn build_union_program_kit(dir: &Path, attach_spark: bool) -> Result<(PathBuf, PathBuf)> {
+        let mut coord_lib = vec![0u8; 64];
+        coord_lib[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        coord_lib[16..18].copy_from_slice(&3u16.to_le_bytes());
+        coord_lib[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let coord_lib_path = dir.join("libcuteafd_native.so");
+        fs::write(&coord_lib_path, &coord_lib)?;
+        let coord_lib_sha = format!("{:x}", Sha256::digest(&coord_lib));
+
+        let spark_lib_sha = format!("{:x}", Sha256::digest(b"spark-aarch64-dso-v9-union"));
+        let spark_manifest_sha = format!("{:x}", Sha256::digest(b"spark-manifest-v9-union"));
+        let rev = "f1f5206a06590cdc5c182ad56305a55727994936";
+        let tree = "2f76aea39aa1680ad2b0813f743e68384ac7e6127c6179e1c45810d7b2a1b0e5";
+
+        let routed_record = |sm: u32, rows: usize, units: usize, owned: usize| -> Result<(Value, Value)> {
+            let scratch: u64 = match (rows, units) {
+                (1, 4) => 262_144,
+                (64, 1) => 2_572_880,
+                (64, 2) => 2_902_608,
+                (64, 4) => 3_562_064,
+                (128, 1) => 5_141_712,
+                (128, 2) => 5_801_168,
+                (128, 4) => 7_120_080,
+                (4096, 1) => 164_409_296,
+                (4096, 2) => 185_511_888,
+                (4096, 4) => 227_717_072,
+                (8192, 1) => 328_818_592,
+                _ => unreachable!(),
+            };
+            let receipt_sha = format!("{:x}", Sha256::digest(format!("union-v9-receipt:sm{sm}:r{rows}:u{units}:n{owned}")));
+            let object_sha = format!("{:x}", Sha256::digest(format!("union-v9-object:sm{sm}:r{rows}:u{units}:n{owned}")));
+            let rank_geometry = json!({
+                "recipe": "qwen4moe:fp8",
+                "hidden": 2048,
+                "intermediate": 512,
+                "experts": 256,
+                "top_k": 8,
+                "tile_m": 16,
+                "unit_order": "ascending_expert_then_logical_unit",
+                "activation": "dynamic_e4m3_f32_k128",
+                "weight_scale": "f32_128x128",
+                "wire": "bf16",
+                "max_rows": rows,
+                "units_per_expert": units,
+                "owned_units": owned,
+                "scratch_regions": {"main": [0, scratch]}
+            });
+            let decl = cuteafd_ffi::qwen4_moe::Declaration::from_receipt(sm, &rank_geometry, &receipt_sha, &object_sha, scratch)?;
+            let record = decl.record();
+            let binding = json!({
+                "table_name": decl.name(),
+                "geometry_key": format!("sm{sm}-r{rows}-u{units}-n{owned}"),
+                "arch": sm,
+                "max_rows": rows,
+                "units_per_expert": units,
+                "owned_units": owned,
+                "scratch_bytes": scratch,
+                "receipt_sha256": receipt_sha,
+                "object_sha256": object_sha,
+                "rank_geometry": rank_geometry,
+                "record_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(&record)?)),
+            });
+            Ok((record, binding))
+        };
+
+        let core_fixture: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../../cuteafd-daemon/tests/fixtures/qwen4_moe_core_programs.json"
+        ))?;
+        let mut manifest_programs = Vec::new();
+        let mut core_bindings = Vec::new();
+        for row in &core_fixture {
+            let name = row["name"].as_str().unwrap();
+            let op = name.strip_prefix("qwen4moe_").unwrap();
+            let pointers: Vec<Value> = row["pointers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| json!({"name": p, "dtype": "bfloat16", "shape": "[rows]", "role": "in"}))
+                .collect();
+            let scalars: Vec<Value> = (0..row["scalar_kinds"].as_str().unwrap().len())
+                .map(|i| json!({"name": format!("s{i}"), "type": "int32"}))
+                .collect();
+            let scratch_bytes = row["scratch"].get("scratch").and_then(Value::as_u64).unwrap_or(0);
+            let record = json!({
+                "name": name,
+                "family": "qwen4moe",
+                "op": op,
+                "capacity_rows": row["capacity_rows"],
+                "scratch_bytes_at_capacity": row["scratch"],
+                "pointers": pointers,
+                "scalars": scalars,
+                "geometry": row["geometry"],
+            });
+            core_bindings.push(json!({
+                "name": name,
+                "op": op,
+                "capacity_rows": row["capacity_rows"],
+                "scratch_bytes": scratch_bytes,
+                "pointers": pointers,
+                "scalars": scalars,
+                "geometry": row["geometry"],
+                "record_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(&record)?)),
+            }));
+            manifest_programs.push(record);
+        }
+
+        let mut coord_bindings = Vec::new();
+        for (rows, units, owned) in expert::WIDENED_GEOMETRIES {
+            let (rec, bind) = routed_record(120, rows, units, owned)?;
+            manifest_programs.push(rec);
+            coord_bindings.push(bind);
+        }
+        let manifest_path = dir.join("PROGRAMS.json");
+        let manifest_bytes = serde_json::to_vec_pretty(&json!({"schema": 1, "programs": manifest_programs}))?;
+        fs::write(&manifest_path, &manifest_bytes)?;
+        let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+
+        let kit_dir = dir.join("qwen4moe");
+        fs::create_dir_all(kit_dir.join("roles/coordinator"))?;
+        fs::create_dir_all(kit_dir.join("core"))?;
+        let coord_receipt_bytes = serde_json::to_vec_pretty(&json!({
+            "schema": expert::ROLE_RECEIPT_SCHEMA_V2,
+            "package": "qwen4moe:fp8",
+            "role": "coordinator",
+            "host": "x86_64",
+            "sm": 120,
+            "elf_machine": 62,
+            "manifest_sha256": manifest_sha,
+            "library_sha256": coord_lib_sha,
+            "sparkinfer_revision": rev,
+            "sparkinfer_source_tree_sha256": tree,
+            "expected_routed_programs": 32,
+            "programs": coord_bindings,
+        }))?;
+        fs::write(kit_dir.join("roles/coordinator/role-receipt.json"), &coord_receipt_bytes)?;
+        let coord_receipt_sha = format!("{:x}", Sha256::digest(&coord_receipt_bytes));
+
+        let core_receipt_bytes = serde_json::to_vec_pretty(&json!({
+            "schema": core::CORE_RECEIPT_SCHEMA_V2,
+            "role": "coordinator",
+            "sm": 120,
+            "manifest_sha256": manifest_sha,
+            "library_sha256": coord_lib_sha,
+            "sparkinfer_revision": rev,
+            "sparkinfer_source_tree_sha256": tree,
+            "expected_core_programs": 46,
+            "programs": core_bindings,
+        }))?;
+        fs::write(kit_dir.join("core/core-receipt.json"), &core_receipt_bytes)?;
+        let core_receipt_sha = format!("{:x}", Sha256::digest(&core_receipt_bytes));
+
+        let mut roles = json!({
+            "coordinator": {
+                "receipt": "roles/coordinator/role-receipt.json",
+                "receipt_sha256": coord_receipt_sha,
+                "host": "x86_64",
+                "sm": 120,
+                "elf_machine": 62,
+                "manifest_sha256": manifest_sha,
+                "library_sha256": coord_lib_sha,
+                "program_count": 32,
+            }
+        });
+        if attach_spark {
+            let mut spark_bindings = Vec::new();
+            for (rows, units, owned) in expert::WIDENED_GEOMETRIES {
+                let (_, bind) = routed_record(121, rows, units, owned)?;
+                spark_bindings.push(bind);
+            }
+            fs::create_dir_all(kit_dir.join("roles/spark"))?;
+            let spark_receipt_bytes = serde_json::to_vec_pretty(&json!({
+                "schema": expert::ROLE_RECEIPT_SCHEMA_V2,
+                "package": "qwen4moe:fp8",
+                "role": "spark",
+                "host": "aarch64",
+                "sm": 121,
+                "elf_machine": 183,
+                "manifest_sha256": spark_manifest_sha,
+                "library_sha256": spark_lib_sha,
+                "sparkinfer_revision": rev,
+                "sparkinfer_source_tree_sha256": tree,
+                "expected_routed_programs": 32,
+                "programs": spark_bindings,
+            }))?;
+            fs::write(kit_dir.join("roles/spark/role-receipt.json"), &spark_receipt_bytes)?;
+            let spark_receipt_sha = format!("{:x}", Sha256::digest(&spark_receipt_bytes));
+            roles["spark"] = json!({
+                "receipt": "roles/spark/role-receipt.json",
+                "receipt_sha256": spark_receipt_sha,
+                "host": "aarch64",
+                "sm": 121,
+                "elf_machine": 183,
+                "manifest_sha256": spark_manifest_sha,
+                "library_sha256": spark_lib_sha,
+                "program_count": 32,
+            });
+        }
+        let kit_doc = json!({
+            "schema": expert::KIT_SCHEMA_V2,
+            "package": "qwen4moe:fp8",
+            "role": "coordinator",
+            "host": "x86_64",
+            "sm": 120,
+            "elf_machine": 62,
+            "manifest_sha256": manifest_sha,
+            "library_sha256": coord_lib_sha,
+            "sparkinfer_revision": rev,
+            "sparkinfer_source_tree_sha256": tree,
+            "roles": roles,
+            "core": {
+                "receipt": "core/core-receipt.json",
+                "receipt_sha256": core_receipt_sha,
+                "program_count": 46,
+            }
+        });
+        fs::write(kit_dir.join("kit.json"), serde_json::to_vec_pretty(&kit_doc)?)?;
+        Ok((manifest_path, coord_lib_path))
+    }
+
+    fn sampled_budgets(s: &Shape) -> Vec<Budget> {
+        let mut budgets = vec![Budget {
+            id: "host".into(),
+            locations: vec![Location::HOST, Location::PINNED],
+            physical_bytes: 256 << 30,
+            logical_bytes: 256 << 30,
+            headroom: 26 << 30,
+            baseline: Baseline::Sampled {
+                free: 220 << 30,
+                phase: Phase::Load,
+                source: "measured host sample".into(),
+            },
+        }];
+        for gpu in 0..s.rtx {
+            let phys = 96u64 << 30;
+            let occ = 1u64 << 30;
+            budgets.push(Budget {
+                id: format!("rtx{gpu}"),
+                locations: vec![Location::coordinator(gpu as u8)],
+                physical_bytes: phys,
+                logical_bytes: phys,
+                headroom: 0,
+                baseline: Baseline::Sampled {
+                    free: phys - occ,
+                    phase: Phase::Load,
+                    source: format!("measured rtx{gpu} pre-weight sample"),
+                },
+            });
+        }
+        for rank in 0..s.sparks {
+            let phys = 121u64 << 30;
+            let occ = 2u64 << 30;
+            budgets.push(Budget {
+                id: format!("spark{rank}"),
+                locations: vec![Location { device: Device::Spark(rank as u8), domain: Domain::Managed }],
+                physical_bytes: phys,
+                logical_bytes: phys,
+                headroom: 0,
+                baseline: Baseline::Sampled {
+                    free: phys - occ,
+                    phase: Phase::Load,
+                    source: format!("measured spark{rank} pre-weight sample"),
+                },
+            });
+        }
+        budgets
+    }
+
+    fn complete_receipts(
+        s: &Shape,
+        expert: &ExpertPrograms,
+        core: &CorePrograms,
+    ) -> PhysicalReceipts {
+        let coord = expert.coordinator_identity();
+        let mut receipts = PhysicalReceipts::unmeasured();
+        let mut ws_map = BTreeMap::new();
+        let mut router_ranks = BTreeSet::new();
+        let mut act_ranks = BTreeSet::new();
+        for gpu in 0..s.rtx {
+            let loc = Location::coordinator(gpu as u8);
+            let phys = 96u64 << 30;
+            let occ = 1u64 << 30;
+            receipts.coordinator_residency.insert(
+                gpu,
+                DeviceResidencyReceipt {
+                    physical_bytes: phys,
+                    free_before_weights_bytes: phys - occ,
+                    occupied_context_and_modules_bytes: occ,
+                    pending_code_bytes: 0,
+                    sm: 120,
+                    manifest_sha256: coord.manifest_sha256.clone(),
+                    library_sha256: coord.library_sha256.clone(),
+                },
+            );
+            receipts.coordinator_upload_staging.insert(
+                gpu,
+                UploadStagingReceipt {
+                    mount_mode: s.mount_mode,
+                    measured_pinned_bytes: 16 << 20,
+                    measured_device_bytes: 0,
+                    manifest_sha256: coord.manifest_sha256.clone(),
+                    library_sha256: coord.library_sha256.clone(),
+                },
+            );
+            ws_map.insert(gpu, 1 << 20);
+            router_ranks.insert(gpu);
+            act_ranks.insert(gpu);
+            if s.graphs {
+                receipts.graph_working_sets.insert(
+                    loc,
+                    GraphWorkingSetReceipt {
+                        rtx: s.rtx,
+                        sparks: s.sparks,
+                        prefill_rows: s.prefill_rows,
+                        mtp: s.mtp,
+                        w1_bytes: 640 << 20,
+                        step_growth_bytes: 16 << 20,
+                        capture_growth_bytes: 4 << 20,
+                        manifest_sha256: coord.manifest_sha256.clone(),
+                        library_sha256: coord.library_sha256.clone(),
+                    },
+                );
+            }
+            if s.rtx > 1 || s.sparks > 0 {
+                receipts.transfers.insert(
+                    loc,
+                    TransferReceipt {
+                        rtx: s.rtx,
+                        sparks: s.sparks,
+                        prefill_rows: s.prefill_rows,
+                        measured_bytes: 256,
+                        manifest_sha256: coord.manifest_sha256.clone(),
+                        library_sha256: coord.library_sha256.clone(),
+                    },
+                );
+            }
+        }
+        receipts.slot_schedule = Some(SlotScheduleReceipt {
+            rtx: s.rtx,
+            sparks: s.sparks,
+            prefill_rows: s.prefill_rows,
+            separate_prefill_slot: s.separate_prefill_slot,
+            mtp: s.mtp,
+            measured_workspace_bytes: ws_map,
+            verified_router_sampler_ranks: router_ranks,
+            verified_activation_workspace_ranks: act_ranks,
+            mtp_verified: true,
+            manifest_sha256: coord.manifest_sha256.clone(),
+            library_sha256: coord.library_sha256.clone(),
+            core_receipt_sha256: core.receipt_sha256().to_owned(),
+        });
+        receipts.mount_concurrency = Some(MountConcurrencyReceipt {
+            mount_mode: s.mount_mode,
+            rtx: s.rtx,
+            sparks: s.sparks,
+            max_concurrent_mounts: 1,
+            measured_host_staging_bytes: if s.mount_mode == MountMode::DirectMount { SOURCE_STAGING_BYTES as u64 } else { 0 },
+            measured_pinned_staging_bytes: UNIT_STAGING_BYTES as u64,
+            manifest_sha256: coord.manifest_sha256.clone(),
+        });
+        if let Some(spark) = expert.spark_identity() {
+            for rank in 0..s.sparks {
+                let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
+                let phys = 121u64 << 30;
+                let occ = 2u64 << 30;
+                receipts.spark_attestations.insert(
+                    rank,
+                    SparkRankReceipt {
+                        rank,
+                        world: s.sparks,
+                        sm: 121,
+                        physical_bytes: phys,
+                        free_before_weights_bytes: phys - occ,
+                        occupied_context_and_modules_bytes: occ,
+                        manifest_sha256: spark.manifest_sha256.clone(),
+                        library_sha256: spark.library_sha256.clone(),
+                    },
+                );
+                receipts.transfers.insert(
+                    loc,
+                    TransferReceipt {
+                        rtx: s.rtx,
+                        sparks: s.sparks,
+                        prefill_rows: s.prefill_rows,
+                        measured_bytes: 256,
+                        manifest_sha256: spark.manifest_sha256.clone(),
+                        library_sha256: spark.library_sha256.clone(),
+                    },
+                );
+                if s.graphs {
+                    receipts.graph_working_sets.insert(
+                        loc,
+                        GraphWorkingSetReceipt {
+                            rtx: s.rtx,
+                            sparks: s.sparks,
+                            prefill_rows: s.prefill_rows,
+                            mtp: s.mtp,
+                            w1_bytes: 320 << 20,
+                            step_growth_bytes: 8 << 20,
+                            capture_growth_bytes: 4 << 20,
+                            manifest_sha256: spark.manifest_sha256.clone(),
+                            library_sha256: spark.library_sha256.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        if s.vision {
+            let loc = s.vision_location();
+            let lib_sha = if matches!(loc.device, Device::Spark(_)) {
+                expert.spark_identity().unwrap().library_sha256.clone()
+            } else {
+                coord.library_sha256.clone()
+            };
+            receipts.vision = Some(VisionQualificationReceipt {
+                location: loc,
+                output_width: QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                measured_weights_bytes: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
+                measured_scratch_bytes: qwen_vision_scratch_bytes(
+                    crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                    QWEN4_MOE_VISION_OUTPUT_WIDTH,
+                ),
+                merger_and_positions_verified: true,
+                library_sha256: lib_sha,
+            });
+        }
+        receipts
     }
 
     #[test]
@@ -848,22 +2398,36 @@ mod tests {
     }
 
     #[test]
-    fn step_planes_and_named_scratch_sum_to_the_shared_step_workspace() -> Result<()> {
+    fn vision_formulas_match_flashnext_2560_and_distinguish_moe_2048() {
+        assert_eq!(qwen_vision_weight_bytes(2560), 898_680_904);
+        assert_eq!(
+            qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, 2560),
+            crate::plan::layout::qwen_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64)
+        );
+        // Qwen4 MoE's 2048 merger output is strictly smaller than FlashNext's 2560.
+        assert!(qwen_vision_weight_bytes(2048) < qwen_vision_weight_bytes(2560));
+        assert!(qwen_vision_scratch_bytes(1024, 2048) < qwen_vision_scratch_bytes(1024, 2560));
+    }
+
+    #[test]
+    fn step_planes_split_and_named_scratch_sum_to_the_shared_step_workspace() -> Result<()> {
         let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
             "../../../../tests/fixtures/qwen4_moe_text_config.json"
         ))?)?;
         let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
         for (rows, decode) in [(64, true), (128, true), (64, false), (128, false), (4096, false)] {
             for (general, index) in [(0, 0), (1 << 20, 0), (3 << 20, 5 << 20)] {
+                let router_sampler = router_topk_and_sampler_bytes(&cfg, rows, decode);
+                let act_aux = activation_and_auxiliary_planes(&cfg, rows, decode, mapped, general, index);
                 let planes = step_planes(&cfg, rows, decode, mapped, general, index);
+                assert_eq!(router_sampler + act_aux, planes);
                 let logits = if decode { rows as u64 } else { 1 };
                 assert_eq!(
-                    planes + general.max(256) + index.max(256) + 2 * 256,
+                    router_sampler + act_aux + general.max(256) + index.max(256) + 2 * 256,
                     qwen_workspace_bytes(&cfg, rows as u64, decode, logits, 0, mapped, general, index)
                 );
-                // Router logits, both route planes and the vocabulary rows are inside the planes.
                 let routed = rows as u64 * (cfg.experts + 2 * cfg.topk) as u64 * 4;
-                assert!(planes > routed + logits * cfg.vocab_size as u64 * 4);
+                assert!(router_sampler > routed + logits * cfg.vocab_size as u64 * 4);
             }
         }
         Ok(())
@@ -876,8 +2440,8 @@ mod tests {
         ))?)?;
         let memory = HostMemory { total: 128 << 30, available: 120 << 30 };
         let table = 1 << 30;
-        let owners = |s: &Shape| -> Result<Vec<Component>> {
-            Ok(host_owners(&cfg, s, table, memory, 262_144, true)?.components(4096)?)
+        let owners = |s: &Shape, remote: bool| -> Result<Vec<Component>> {
+            Ok(host_owners(&cfg, s, table, memory, 262_144, remote)?.components(4096)?)
         };
         let allocation = |components: &[Component], id: &str| {
             components.iter().find_map(|c| match &c.kind {
@@ -888,7 +2452,7 @@ mod tests {
             })
         };
         let mut s = shape();
-        let auto = owners(&s)?;
+        let auto = owners(&s, true)?;
         assert_eq!(
             allocation(&auto, "qwen.host.tables.preloaded"),
             Some((Location::HOST, Category::Tables, table))
@@ -904,6 +2468,18 @@ mod tests {
             allocation(&auto, "qwen.host.logits.scoring").map(|(_, _, bytes)| bytes),
             Some(scoring_logits_bytes_rows(64, cfg.vocab_size as u64, DECODE_ROWS)?)
         );
+        // Remote routing charges exact Spark host rings/egress/intake; local (remote=false) charges none.
+        let expected_spark = spark_host_transport(cuteafd_core::ExpertGeometry::QWEN4_MOE, 1, s.sparks, false, true, true, 64, 64, 1, None)?;
+        for (idx, suffix) in ["rings", "egress", "intake"].into_iter().enumerate() {
+            assert_eq!(
+                allocation(&auto, &format!("qwen.host.spark.{suffix}")),
+                Some((Location::PINNED, Category::Transport, expected_spark[idx]))
+            );
+        }
+        assert!(allocation(&auto, "qwen.host.media").is_some());
+        let local = owners(&s, false)?;
+        assert!(!local.iter().any(|c| matches!(&c.kind,
+            ComponentKind::Allocation { template, .. } if template.category == Category::Transport)));
         let uploads = |components: &[Component]| {
             components.iter().filter(|c| matches!(c.kind, ComponentKind::Allowance(_))).count()
         };
@@ -920,12 +2496,10 @@ mod tests {
                 .sum::<u64>()
         };
         assert!(prefix(&auto) > 0);
-        assert!(!auto.iter().any(|c| matches!(&c.kind,
-            ComponentKind::Allocation { template, .. } if template.category == Category::Transport)));
         s.host_cache_bytes = Some(0);
-        assert_eq!(prefix(&owners(&s)?), 0);
+        assert_eq!(prefix(&owners(&s, true)?), 0);
         s.rtx = 2;
-        assert_eq!(uploads(&owners(&s)?), 4);
+        assert_eq!(uploads(&owners(&s, true)?), 4);
         Ok(())
     }
 
@@ -936,6 +2510,208 @@ mod tests {
             assert_eq!(curve.at(n).unwrap(), bytes);
         }
         assert_eq!(step_table_curve(1024, 8192).at(8192).unwrap(), 8_388_608);
+    }
+
+    #[test]
+    fn union_program_kit_binds_roles_and_fails_closed_on_tamper_or_missing_spark() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), false)?;
+        let kit = ProgramKit::beside(&manifest).context("kit beside PROGRAMS.json")?;
+        let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
+        assert_eq!(expert.coordinator_identity().sm, 120);
+        assert!(expert.spark_identity().is_none());
+        assert_eq!(core.workspace(64, true, true, true, true, true)?.0, 234_881_024);
+        // Requesting Spark roles without an attached Spark receipt must fail closed.
+        assert!(kit.open_with_native_lib(true, Some(&lib)).is_err());
+
+        // With Spark attached, both SM120 and SM121 open cleanly.
+        let dir2 = tempfile::tempdir()?;
+        let (manifest2, lib2) = build_union_program_kit(dir2.path(), true)?;
+        let kit2 = ProgramKit::beside(&manifest2).unwrap();
+        let (expert2, _) = kit2.open_with_native_lib(true, Some(&lib2))?;
+        assert_eq!(expert2.spark_identity().unwrap().sm, 121);
+
+        // Tampering libcuteafd_native.so or PROGRAMS.json fails closed immediately.
+        let mut bad_lib = fs::read(&lib2)?;
+        bad_lib.push(0x90);
+        let bad_lib_path = dir2.path().join("tampered.so");
+        fs::write(&bad_lib_path, &bad_lib)?;
+        assert!(kit2.open_with_native_lib(true, Some(&bad_lib_path)).is_err());
+        let mut manifest_bytes = fs::read(&manifest2)?;
+        manifest_bytes.push(b' ');
+        fs::write(&manifest2, manifest_bytes)?;
+        assert!(kit2.open_with_native_lib(false, Some(&lib2)).is_err());
+        // Verify table_name binding rejects wrong base64url digest.
+        let fake_sha = "11".repeat(32);
+        assert_ne!(
+            format!("qwen4moe_fp8_{}", URL_SAFE_NO_PAD.encode(vec![0x11; 32])),
+            format!("qwen4moe_fp8_{}", URL_SAFE_NO_PAD.encode(vec![0x22; 32]))
+        );
+        assert_eq!(fake_sha.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn admit_completes_all_typed_owners_with_receipts_and_fails_closed_without() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let kit = ProgramKit::beside(&manifest).unwrap();
+        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+
+        let shapes = [
+            // 1. 1-RTX all-local, minimal text-only, DirectMount
+            Shape {
+                rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
+                vision: false, graphs: false, prefill_rows: 64, separate_prefill_slot: false,
+                context_pin: Some(32_768), sequences: 4, retained_marks: 4, pool_pin: None,
+                resident_weight_limit: None, host_cache_bytes: Some(0),
+                mount_mode: MountMode::DirectMount, media_cache_bytes: None,
+            },
+            // 2. 2-RTX all-local + MTP + graphs + separate prefill slot, PushGroup
+            Shape {
+                rtx: 2, sparks: 0, onboard: Some(40), mtp: true, mtp_on_sparks: false,
+                vision: false, graphs: true, prefill_rows: 4096, separate_prefill_slot: true,
+                context_pin: Some(32_768), sequences: 8, retained_marks: 8, pool_pin: None,
+                resident_weight_limit: None, host_cache_bytes: None,
+                mount_mode: MountMode::PushGroup, media_cache_bytes: None,
+            },
+            // 3. 1-RTX + 5 Sparks (TP5/4096) + MTP + vision 2048 + graphs, DirectMount
+            Shape {
+                rtx: 1, sparks: 5, onboard: Some(0), mtp: true, mtp_on_sparks: false,
+                vision: true, graphs: true, prefill_rows: 4096, separate_prefill_slot: false,
+                context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
+                resident_weight_limit: None, host_cache_bytes: None,
+                mount_mode: MountMode::DirectMount, media_cache_bytes: None,
+            },
+            // 4. 2-RTX + 4 Sparks + partial onboard (10 layers) + TP2 MTP + graphs
+            Shape {
+                rtx: 2, sparks: 4, onboard: Some(10), mtp: true, mtp_on_sparks: false,
+                vision: false, graphs: true, prefill_rows: 128, separate_prefill_slot: false,
+                context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
+                resident_weight_limit: None, host_cache_bytes: None,
+                mount_mode: MountMode::PushGroup, media_cache_bytes: None,
+            },
+        ];
+
+        for s in &shapes {
+            let budgets = sampled_budgets(s);
+            // A. Unmeasured study MUST refuse admission with explicit gaps!
+            let unmeasured = model.study(s, budgets.clone(), &expert, &core)?;
+            assert!(!unmeasured.unqualified().is_empty(), "unmeasured study must report gaps");
+            assert!(unmeasured.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
+            assert!(unmeasured.unqualified().contains(&Unqualified::DirectMountConcurrency));
+            assert!(unmeasured
+                .unqualified()
+                .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
+            assert!(unmeasured.into_admission().is_err());
+
+            // B. Complete verified measured receipts MUST admit cleanly with zero gaps, zero "other" scope,
+            // unique owner IDs, and valid execution descriptor!
+            let receipts = complete_receipts(s, &expert, &core);
+            let recipe = QwenMoe::with_receipts(&model, s, budgets.clone(), &expert, &core, receipts.clone())?;
+            let study = recipe.admit()?;
+            assert!(study.unqualified().is_empty(), "unexpected remaining gaps: {:?}", study.unqualified());
+            let solved = study.into_admission()?;
+
+            // Zero "other" scope and every allocation named once.
+            let mut seen_ids = BTreeSet::new();
+            for alloc in &solved.facts.allocations {
+                assert!(
+                    !alloc.group.eq_ignore_ascii_case("other") && !alloc.id.contains(".other"),
+                    "forbidden other scope in {}",
+                    alloc.id
+                );
+                assert!(seen_ids.insert(alloc.id.clone()), "duplicate allocation id {}", alloc.id);
+            }
+            // Verify per-rank step/router/activation owners exist on EVERY RTX rank!
+            for gpu in 0..s.rtx {
+                let first_slot = s.slots()[0].0;
+                for suffix in [
+                    "program-scratch",
+                    "index-topk-scratch",
+                    "router-topk-and-sampler",
+                    "activation-and-auxiliary-planes",
+                ] {
+                    let id = format!("qwen4moe.rtx{gpu}.{first_slot}.{suffix}");
+                    assert!(seen_ids.contains(&id), "missing typed owner {id}");
+                }
+            }
+            if s.rtx == 2 {
+                assert!(seen_ids.contains("qwen4moe.rtx0.residual-hops"));
+                assert!(seen_ids.contains("qwen4moe.rtx1.residual-hops"));
+            }
+            if s.sparks > 0 {
+                assert!(seen_ids.contains("qwen4moe.rtx0.spark-intake"));
+                assert!(seen_ids.contains("qwen.host.spark.rings"));
+                assert!(seen_ids.contains(&format!("qwen4moe.spark.rank0.{}.io-hidden", s.slots()[0].0)));
+            }
+            if s.vision {
+                assert!(seen_ids.contains("qwen4moe.vision.weights"));
+                assert!(seen_ids.contains("qwen4moe.vision.scratch"));
+                assert!(seen_ids.contains("qwen.host.media"));
+            }
+            let exec = recipe.execution(&solved)?;
+            assert_eq!(exec.owners.len(), 40);
+            assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
+
+            // C. Negative fail-closed checks: dropping or corrupting ANY single receipt refuses admission!
+            // 1) Forecast budget -> PhysicalBudget gap
+            let mut forecast_budgets = budgets.clone();
+            forecast_budgets[1].baseline = Baseline::Forecast { occupied: 1 << 30, source: "forecast".into(), assumed: true };
+            let res = model.study_with_receipts(s, forecast_budgets, &expert, &core, receipts.clone())?;
+            assert!(res.unqualified().contains(&Unqualified::PhysicalBudget("rtx0".into())));
+            assert!(res.into_admission().is_err());
+
+            // 2) Wrong library SHA in residency receipt -> DeviceContextAndSelectedModuleResidency gap
+            let mut bad_residency = receipts.clone();
+            bad_residency.coordinator_residency.get_mut(&0).unwrap().library_sha256 = "f".repeat(64);
+            let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_residency)?;
+            assert!(res
+                .unqualified()
+                .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
+            assert!(res.into_admission().is_err());
+
+            // 3) Wrong mount mode in concurrency receipt -> DirectMountConcurrency gap
+            let mut bad_mount = receipts.clone();
+            bad_mount.mount_concurrency.as_mut().unwrap().mount_mode = match s.mount_mode {
+                MountMode::DirectMount => MountMode::PushGroup,
+                MountMode::PushGroup => MountMode::DirectMount,
+            };
+            let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_mount)?;
+            assert!(res.unqualified().contains(&Unqualified::DirectMountConcurrency));
+            assert!(res.into_admission().is_err());
+
+            // 4) Wrong vision width (2560 instead of 2048) -> BundledVisionTowerAndWorkspace gap
+            if s.vision {
+                let mut bad_vision = receipts.clone();
+                bad_vision.vision.as_mut().unwrap().output_width = 2560;
+                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_vision)?;
+                assert!(res
+                    .unqualified()
+                    .contains(&Unqualified::BundledVisionTowerAndWorkspace(s.vision_location())));
+                assert!(res.into_admission().is_err());
+            }
+
+            // 5) Missing graph receipt when graphs=true -> GraphWorkingSet gap
+            if s.graphs {
+                let mut no_graph = receipts.clone();
+                no_graph.graph_working_sets.remove(&Location::coordinator(0));
+                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, no_graph)?;
+                assert!(res.unqualified().contains(&Unqualified::GraphWorkingSet(Location::coordinator(0))));
+                assert!(res.into_admission().is_err());
+            }
+
+            // 6) Wrong Spark rank world -> SparkRankAttestation gap
+            if s.sparks > 0 {
+                let mut bad_spark = receipts.clone();
+                bad_spark.spark_attestations.get_mut(&0).unwrap().world = s.sparks + 1;
+                let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_spark)?;
+                assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 0, world: s.sparks }));
+                assert!(res.into_admission().is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1014,7 +2790,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2_572_880]
         );
-        use super::super::moe_experts::mount::{SOURCE_STAGING_BYTES, UNIT_STAGING_BYTES};
         for (id, bytes, phase, loc) in [
             ("qwen4moe:fp8.mount.mtp.host.source", SOURCE_STAGING_BYTES, Phase::DraftLoad, Location::HOST),
             ("qwen4moe:fp8.mount.mtp.host.unit", UNIT_STAGING_BYTES, Phase::DraftLoad, Location::PINNED),

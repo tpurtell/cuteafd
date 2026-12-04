@@ -226,6 +226,7 @@ wip_phase_mark() {
 native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/native-store}"
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
+[[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
 source "$source_dir/scripts/build/wip-native-store.sh"
 wip_native_key() {
   {
@@ -296,6 +297,7 @@ native_started=$SECONDS
 # The output holds exactly this build's native files: no package from an earlier
 # build's scopes survives into the slot.
 for item in "${native_items[@]}"; do rm -rf "${output_dir:?}/$item"; done
+rm -rf "${output_dir:?}/qwen4moe"
 if ((native_hit)); then
   echo "WIP native outputs: reusing $native_entry (no CMake, no export)"
   # Only native files are restored: the daemon and its provenance come from Cargo.
@@ -516,6 +518,24 @@ elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
 fi
+if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
+  qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
+  if ((${native_hit:-0} == 0)); then
+    python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" package \
+      --role "$qwen4_moe_role" \
+      --manifest "$output_dir/PROGRAMS.json" \
+      --native-lib "$output_dir/libcuteafd_native.so" \
+      --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+      --objects-dir "$build_dir/native/dsv4_programs" \
+      --output "$output_dir/qwen4moe"
+  fi
+  python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
+    --role "$qwen4_moe_role" \
+    --manifest "$output_dir/PROGRAMS.json" \
+    --native-lib "$output_dir/libcuteafd_native.so" \
+    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+    --kit "$output_dir/qwen4moe"
+fi
 # Publish this build's native outputs for the next build with the same key.
 if [[ -n "${native_key:-}" ]] && ((${native_hit:-0} == 0)); then
   native_stage="$native_store_root/$role-$cuda_arch/.stage-$native_key-$$"
@@ -548,7 +568,10 @@ fi
 [[ "${phase:-all}" != export ]] || exit 0
 (
   cd "$output_dir"
+  qwen4_moe_kit_files=()
+  [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
   sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json \
-    $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) >ARTIFACT_SHA256SUMS
+    $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
+    ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS
   sha256sum -c ARTIFACT_SHA256SUMS
 )

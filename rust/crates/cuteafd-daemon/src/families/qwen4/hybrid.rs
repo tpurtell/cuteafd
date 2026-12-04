@@ -235,8 +235,11 @@ impl Opened {
     fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {
-        let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
-        let layers = candidate.layers.clone();
+        let layers = match (&admitted.moe_layers, &admitted.candidate) {
+            (Some(layers), _) => layers.clone(),
+            (None, Some(candidate)) => candidate.layers.clone(),
+            (None, None) => anyhow::bail!("Qwen4 MoE expert prefix was not admitted"),
+        };
         admitted.validate_layers(&layers)?;
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
@@ -245,9 +248,10 @@ impl Opened {
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         let mtp = admitted.draft_budget > 0;
         let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &remote, gpus, mtp)?;
-        let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
+        let decode_rows = args.resolved_decode_rows_for(self.cfg.family_id(), args.slots as u64)?;
+        let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
         // One statically selected capacity per rank: no live row count enters program selection.
-        let rows = args.prefill_wave_rows().max(decode_rows);
+        let rows = usize::try_from(prefill.unit_rows)?.max(decode_rows);
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
         let mut pushed = if plan.has_local_sets() {
             let policy = PushPolicy::for_snapshot(source)?;
@@ -324,7 +328,7 @@ impl Opened {
             // admission reconciles every rank's reported arena bytes and sealed unit-map
             // slices before any link connects.
             crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
-                super::admission::moe_spark_model(args.prefill_wave_rows(), args.resolved_prefill()?.waves,
+                super::admission::moe_spark_model(rows, prefill.waves,
                     decode_rows)?)?.select(&peers)?;
             transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
         }
@@ -333,15 +337,16 @@ impl Opened {
 
     fn spark_link<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr])
         -> Result<crate::shared::spark_intake::SparkLink<'a>> {
-        let shape = args.prefill_shape()?;
+        let shape = args.prefill_shape_for(self.cfg.architecture)?;
+        let wave_rows = args.prefill_wave_rows_for(self.cfg.architecture);
         let mut link = crate::shared::spark_intake::SparkLink::new_waves(&self.library,
             cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, peers,
-            u32::try_from(args.prefill_wave_rows())?, cuteafd_transport::TcpTransportConfig {
+            u32::try_from(wave_rows)?, cuteafd_transport::TcpTransportConfig {
                 timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: std::time::Duration::from_secs(120),
                 max_frame_bytes: 64 << 20 }, self.cfg.hidden * 2, shape.map_or(1, |shape| shape.waves as usize),
             u32::try_from(rows_for_link(args, shape))?)?;
         link.enable_terminal_ownership(self.library.clone())?;
-        link.bootstrap(&engine::spark_session_shape(&self.cfg, args.prefill_wave_rows(),
+        link.bootstrap(&engine::spark_session_shape(&self.cfg, wave_rows,
             self.spark_bf16())?)?;
         Ok(link)
     }
