@@ -30,10 +30,12 @@ DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
 LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
+# Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
+ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3', muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3')
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ergo='ERGO')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
@@ -652,6 +654,13 @@ def family_scopes(cards, config_reader):
                 if not 1 <= count <= 8:
                     raise ValueError(f'invalid Spark TP {count}')
                 counts.add(f"ernie55f={count}")
+        if family == 'ergo':
+            # Ergo coordinator and Spark programs live in the union PROGRAMS.json
+            # table (ergo_attention, ergo_mxfp4, ergo_exl3, ergo_tp, dense_trellis_k6
+            # on SM120; ergo_mxfp4, ergo_exl3 on SM121), with no external expert packages.
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Spark TP {count}')
+            env['CUTEAFD_WIP_ERGO_AOT'] = 'ON'
         # EXLR8 checkpoints retain family coordinator programs without expert packages.
         exlr8 = bool(values.get('EXLR8_MANIFEST'))
         if exlr8:
@@ -744,6 +753,8 @@ def config_family(values):
         return 'deepseek_v41'
     if model in LFM3_RELEASES:
         return 'lfm3'
+    if model in ERGO_RELEASES:
+        return 'ergo'
     raise ValueError(f'cannot derive WIP AOT family for {model}: checkpoint config.json is missing; '
                      'download its metadata or set FAMILY in the build config')
 
@@ -834,6 +845,14 @@ def check_programs(family, path):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
     if family == 'lfm3' and not lfm3_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
+    if family == 'ergo':
+        present = {p.get('family') for p in programs if isinstance(p, dict)}
+        missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present
+        if missing:
+            raise ValueError(
+                f'cannot seal coordinator slot for {family}: {path} lacks Ergo program families '
+                f'{sorted(missing)}; enable CUTEAFD_WIP_ERGO_AOT=ON and rebuild'
+            )
 
 
 def main():

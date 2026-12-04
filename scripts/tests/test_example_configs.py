@@ -30,6 +30,8 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
+                 "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",
+                 "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config",
@@ -1238,6 +1240,36 @@ def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, spark
     # Exact set: omitting KV/drafter/graph/onboard/host keys deliberately tests the
     # public FP8/dSpark/measured graph/auto-onboarding/retained-host defaults.
     assert keys(EXAMPLES / name) == expected
+    assert name in QUALIFICATION
+
+
+@pytest.mark.parametrize("variant,model,revision,core_view", [
+    ("mxfp4", "Amazon-FMR/Ergo", "746d7568105afa62f08e88f7632cef007897e1be", None),
+    ("exl3-k4-mc", "wrldsuksgo2mars/Ergo-EXL3-K4-MC", None, "k8-compact"),
+])
+@pytest.mark.parametrize("profile,rtx", [("min", "1"), ("max", "2")])
+def test_ergo_qualification_configs_keep_auto_fit_defaults(variant, model, revision, core_view, profile, rtx):
+    name = f"ergo-{variant}-{profile}.config"
+    path = EXAMPLES / name
+    text = path.read_text()
+    assert not any(private in text for private in PRIVATE), name
+    expected = {
+        "MODEL_ID": model,
+        "RTX_GPUS": rtx,
+        "SPARK_COUNT": "6",
+        "EXPERT_BACKEND": "spark",
+        "VISION": "off",
+        "AUDIO": "off",
+        "POOL_TOKENS": "auto",
+    }
+    if revision is not None:
+        expected["MODEL_REVISION"] = revision
+    if core_view is not None:
+        expected["CORE_VIEW"] = core_view
+    for rank in range(6):
+        expected[f"SPARK_{rank}_HOST"] = f"REPLACE-ME-spark-{rank}"
+        expected[f"SPARK_{rank}_LANE_A"] = f"192.0.2.{rank + 1}"
+    assert keys(path) == expected
     assert name in QUALIFICATION
 
 

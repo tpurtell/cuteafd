@@ -179,7 +179,7 @@ def test_cmake_spark_programs_are_the_union_of_the_enabled_spark_needs():
         < cmake.index('if(CUTEAFD_ENABLE_MUSE_AOT)') < cmake.index('if(CUTEAFD_ENABLE_EXLR8_AOT)\n  # Last')
     assert 'set(CUTEAFD_EXLR8_ROLE coordinator)' in cmake and 'set(CUTEAFD_EXLR8_ROLE spark)' in cmake
     # SM121 builds the Spark programs only (never a family table), and only when a Spark need asks.
-    assert ('MATCHES "^121" AND (CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
+    assert ('MATCHES "^121" AND (CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)\n'
             '       AND NOT CUTEAFD_FAMILY_PROGRAMS') in cmake
     assert 'SM121 builds only the Spark programs' in cmake
     assert '--exlr8-family "${exlr8_families}")' in cmake
@@ -294,6 +294,48 @@ def test_lfm3_target_geometry_is_explicit_sm120_coordinator_scope(tmp_path):
     assert 'CUTEAFD_WIP_LFM3_AOT=' in wip_coord
     assert 'CUTEAFD_WIP_LFM3_AOT' not in wip_expert
     assert '[[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue' in wip
+
+
+def test_ergo_aot_geometry_is_additive_on_sm120_and_sm121(tmp_path):
+    sm120, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_ERGO_AOT='ON')
+    assert sm120 == {
+        'GEOMETRY': 'ergo_attention,ergo_mxfp4,ergo_exl3,ergo_tp,dense_trellis_k6,expert_reply',
+        'DENSE': 'ergo',
+        'ROLE': 'coordinator',
+    }
+    base, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON')
+    off, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_ERGO_AOT='OFF')
+    assert off == base
+    combined, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_ERGO_AOT='ON')
+    assert combined['DENSE'] == 'glm;ergo'
+    assert combined['GEOMETRY'] == (
+        'glm,glm2,dense_trellis_k6,glm_stage,glm2_stage,ergo_attention,ergo_mxfp4,ergo_exl3,ergo_tp,expert_reply'
+    )
+    assert combined['GEOMETRY'].split(',').count('dense_trellis_k6') == 1
+    sm121, _ = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_ENABLE_ERGO_AOT='ON')
+    assert sm121 == {
+        'GEOMETRY': 'ergo_mxfp4,ergo_exl3,expert_reply',
+        'DENSE': '',
+        'ROLE': 'spark',
+    }
+    sm121_combined, _ = _program_geometry(
+        tmp_path,
+        CUTEAFD_CUDA_ARCHITECTURES='121',
+        CUTEAFD_PARTIAL_REPLY_PROGRAMS='ON',
+        CUTEAFD_ENABLE_ERGO_AOT='ON',
+    )
+    assert sm121_combined == {
+        'GEOMETRY': 'expert_partial,ergo_mxfp4,ergo_exl3,expert_reply',
+        'DENSE': '',
+        'ROLE': 'spark',
+    }
+    fields, error = _program_geometry(
+        tmp_path,
+        CUTEAFD_ENABLE_ERGO_AOT='ON',
+        CUTEAFD_ENABLE_GLM_AOT='ON',
+        CUTEAFD_CONTEXT_SPLIT_AOT='ONLY',
+    )
+    assert fields is None and 'Ergo programs cannot be exported with context-split ONLY' in error
 
 
 def test_exporter_forwards_role_to_the_fork_and_appends_last():

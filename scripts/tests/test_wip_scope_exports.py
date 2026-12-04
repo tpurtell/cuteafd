@@ -84,6 +84,7 @@ def test_release_all_scope_is_unchanged_by_wip_only_switches():
     derived, _ = module.derive(ROOT, ROOT / module.DEFAULT_MATRIX, 'all', {})
     assert not any(key.endswith(('_V41_AOT', '_VISION_ATTENTION_AOT')) for key in derived)
     assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'ON'
+    assert derived['CUTEAFD_RELEASE_ERGO_AOT'] == 'OFF'
     assert 'ernie55f:exl3-k45-mul1' in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')
     assert derived['CUTEAFD_RELEASE_LFM3_AOT'] == 'OFF'
     # The release builder keeps both always on.
@@ -203,7 +204,7 @@ def test_ernie_scope_seal_refuses_unrelated_programs(tmp_path):
         aot.check_programs('ernie55_flash', manifest)
 
 
-@pytest.mark.parametrize('key', ['CUTEAFD_WIP_V41_AOT', 'CUTEAFD_WIP_VISION_ATTENTION_AOT', 'CUTEAFD_WIP_LFM3_AOT'])
+@pytest.mark.parametrize('key', ['CUTEAFD_WIP_V41_AOT', 'CUTEAFD_WIP_VISION_ATTENTION_AOT', 'CUTEAFD_WIP_LFM3_AOT', 'CUTEAFD_WIP_ERGO_AOT'])
 def test_invalid_switch_values_are_refused(tmp_path, key):
     result = subprocess.run(['bash', str(ROOT / 'scripts/build/build-wip-artifacts.sh'), str(ROOT), 'expert', '121',
                              str(tmp_path / 'b'), str(tmp_path / 'o'), 'rust'],
@@ -228,7 +229,7 @@ def test_wip_forwards_both_switches_to_both_legs_and_the_build_key():
     assert 'VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do' in wip
 
 
-def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None, lfm3=None):
+def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None, lfm3=None, ergo=None):
     """build-wip-artifacts.sh's wip_native_key over SOURCE (environment held fixed)."""
     script = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
     start = script.index('wip_native_key() {')
@@ -245,6 +246,8 @@ def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON'
         env['CUTEAFD_WIP_ERNIE55F_AOT'] = ernie55f
     if lfm3 is not None:
         env['CUTEAFD_WIP_LFM3_AOT'] = lfm3
+    if ergo is not None:
+        env['CUTEAFD_WIP_ERGO_AOT'] = ergo
     command = ('set -euo pipefail\nsource "$source_dir/scripts/build/wip-native-store.sh"\n'
                'host_isas=(x86-64-v4)\n' + function + 'wip_native_key\n')
     result = subprocess.run(['bash', '-c', command],
@@ -477,3 +480,69 @@ def test_vision_scope_matches_every_shared_tower_family():
     launcher = (ROOT / 'scripts/launch/run-family.sh').read_text()
     case = re.search(r'\n\s*([\w|]+)\) media_caps\+=\(vision\) ;;', launcher)
     assert case and set(case.group(1).split('|')) == expected
+
+
+def test_native_key_binds_ergo_only_when_on(source_copy, tmp_path):
+    baseline = native_key(source_copy, tmp_path)
+    assert native_key(source_copy, tmp_path, ergo='OFF') == baseline
+    assert native_key(source_copy, tmp_path, ergo='ON') != baseline
+
+
+def test_ergo_scope_enables_union_aot_on_both_roles_without_external_packages(tmp_path):
+    for config_name in ('ergo-mxfp4-min.config', 'ergo-mxfp4-max.config',
+                        'ergo-exl3-k4-mc-min.config', 'ergo-exl3-k4-mc-max.config'):
+        values = aot.read_config(ROOT / 'examples/configs' / config_name)
+        family, derived = aot.config_scopes(values)
+        assert family == 'ergo'
+        assert derived == {
+            'CUTEAFD_WIP_ERGO_AOT': 'ON',
+            'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': '',
+            'CUTEAFD_WIP_EXPERT_FAMILIES': '',
+            'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': '',
+            'CUTEAFD_WIP_SPARK_TP_ROLES': '',
+        }
+        for role in ('coordinator', 'expert'):
+            flags = cmake_flags(role, derived)
+            assert flags['CUTEAFD_ENABLE_ERGO_AOT'] == 'ON'
+            assert flags['CUTEAFD_ENABLE_V41_EXPERT_AOT'] == 'OFF'
+            assert flags['CUTEAFD_ENABLE_VISION_ATTENTION_AOT'] == 'OFF'
+    assert cmake_flags('coordinator', {})['CUTEAFD_ENABLE_ERGO_AOT'] == 'OFF'
+    assert cmake_flags('expert', {})['CUTEAFD_ENABLE_ERGO_AOT'] == 'OFF'
+    wip = (ROOT / 'wip.sh').read_text()
+    coordinator = wip.split('local -a coordinator_build=(docker exec', 1)[1].split('"$coordinator_container"', 1)[0]
+    expert = wip.split('build_command="docker exec', 1)[1].split('\n', 1)[0]
+    assert 'CUTEAFD_WIP_ERGO_AOT=' in coordinator and 'CUTEAFD_WIP_ERGO_AOT=' in expert
+    manifest = tmp_path / 'PROGRAMS.json'
+    manifest.write_text(json.dumps({'programs': [{'family': 'glm'}]}))
+    with pytest.raises(ValueError, match='lacks Ergo program families'):
+        aot.check_programs('ergo', manifest)
+    manifest.write_text(json.dumps({'programs': [
+        {'family': name} for name in ('ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6')
+    ]}))
+    aot.check_programs('ergo', manifest)
+    # Scoped release builds derive CUTEAFD_RELEASE_ERGO_AOT=ON and validate both roles' PROGRAMS.json.
+    spec = importlib.util.spec_from_file_location('release_scope_ergo', ROOT / 'scripts/build/release-scope.py')
+    scope_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scope_mod)
+    matrix = tmp_path / 'ergo-matrix.json'
+    matrix.write_text(json.dumps({'entries': [{
+        'name': 'ergo-mxfp4-min', 'family': 'ergo', 'config': 'examples/configs/ergo-mxfp4-min.config', 'set': {},
+    }]}))
+    derived, _ = scope_mod.derive(ROOT, matrix, 'ergo', {})
+    assert derived['CUTEAFD_RELEASE_ERGO_AOT'] == 'ON'
+    assert all(v == 'OFF' for k, v in derived.items() if k.endswith('_AOT') and k != 'CUTEAFD_RELEASE_ERGO_AOT')
+    wanted = scope_mod.requirements(ROOT, matrix, 'ergo')
+    assert wanted[0]['programs'] == ['dense_trellis_k6', 'ergo_attention', 'ergo_exl3', 'ergo_mxfp4', 'ergo_tp']
+    coord_root = tmp_path / 'coord'
+    (coord_root / 'share').mkdir(parents=True)
+    (coord_root / 'share/PROGRAMS.json').write_text(manifest.read_text())
+    scope_mod.check_inventory(coord_root, 'coordinator', wanted, symbols=set())
+    spark_root = tmp_path / 'spark'
+    (spark_root / 'share').mkdir(parents=True)
+    (spark_root / 'share/PROGRAMS.json').write_text(json.dumps({'programs': [
+        {'family': 'ergo_mxfp4'}, {'family': 'ergo_exl3'},
+    ]}))
+    scope_mod.check_inventory(spark_root, 'expert', wanted, symbols=set())
+    (spark_root / 'share/PROGRAMS.json').write_text(json.dumps({'programs': [{'family': 'ergo_mxfp4'}]}))
+    with pytest.raises(ValueError, match='missing Ergo Spark program families'):
+        scope_mod.check_inventory(spark_root, 'expert', wanted, symbols=set())

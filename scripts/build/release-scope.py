@@ -17,7 +17,7 @@ import re
 import tarfile
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3')
+SWITCHES = ('DSV4', 'GLM', 'GLMF', 'MIMO', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
@@ -302,6 +302,8 @@ def requirements(repo, matrix, scope):
             programs = {'ernie55f', 'dense_trellis_k6'}
         elif family == 'lfm3':
             programs = {'lfm3'}
+        elif family == 'ergo':
+            programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
         elif family == 'muse_spark':
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
@@ -432,6 +434,11 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
+            if role == 'expert' and entry['family'] == 'ergo':
+                manifest = read_json(share / 'PROGRAMS.json')
+                present = {p.get('family') for p in manifest.get('programs', [])}
+                missing = {'ergo_mxfp4', 'ergo_exl3'} - present
+                require(not missing, f'PROGRAMS.json missing Ergo Spark program families {sorted(missing)}')
             if entry.get('exlr8'):
                 # Each role's table carries the fork's EXLR8 set for that role (the
                 # exporter records it); the coordinator's sits beside the family programs.

@@ -68,6 +68,7 @@ fi
 # cannot keep an earlier ON.
 case "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_EXLR8_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LFM3_AOT must be ON or OFF" >&2; exit 2 ;; esac
+case "${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_ERGO_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "$role" in
   coordinator)
     coordinator_aot=ON
@@ -287,6 +288,7 @@ cmake \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_ERGO_AOT="${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" \
   -DCUTEAFD_ENABLE_EXLR8_AOT="${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" \
   -DCUTEAFD_EXLR8_FAMILIES="${CUTEAFD_RELEASE_EXLR8_FAMILIES:-}" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$coordinator_aot" \

@@ -2139,7 +2139,7 @@ spark_capacity = size_bytes(value("--spark-memory-cap")) if value("--spark-memor
 placement_ready = report.get("placement_supported", True) and report.get("fits", True)
 shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qwen4", "mistral_large4"}
 # The planner's fixed depth (prefill_waves::depth): three units with Sparks.
-waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family == "ernie55_flash") or ranks == 0 else 3)
+waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family in {"ernie55_flash", "ergo"}) or ranks == 0 else 3)
 if family == "mimo_v2":
     waves = 3
 # ERNIE without Sparks takes the measured 2048-row dSpark unit; with Sparks it cuts the shared reserve.
@@ -8651,3 +8651,118 @@ def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message
     )
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-lfm3 --snapshot" not in result.stderr
+
+
+ERGO_FIXTURE_CONFIG = {
+    "model_type": "ergo",
+    "architectures": ["ErgoForCausalLM"],
+    "hidden_size": 8192,
+    "num_hidden_layers": 64,
+    "num_dense_blocks": 1,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "intermediate_size": 4096,
+    "first_dense_intermediate_size": 32768,
+    "moe_intermediate_size": 4096,
+    "shared_intermediate_size": 8192,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "global_attention_every_n_layers": 4,
+    "local_attention_window": 512,
+    "max_position_embeddings": 1048576,
+    "vocab_size": 262144,
+    "quantization_config": {"quant_method": "mxfp4"},
+}
+
+
+@pytest.mark.parametrize("variant,core_view", [("mxfp4", "original"), ("exl3-k4-mc", "k8-compact")])
+@pytest.mark.parametrize("topology,rtx", [("min", 1), ("max", 2)])
+def test_ergo_draft_configs_dispatch_through_run_family(tmp_path, variant, core_view, topology, rtx):
+    example = ROOT / f"examples/configs/ergo-{variant}-{topology}.config"
+    keys = _real_planner_keys(example.read_text())
+    result = _family_launch_result(tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo", keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(serve, "--core-view") == _kv_flag(plan, "--core-view") == core_view
+    assert _kv_flag(serve, "--gqa-kv-cache") == _kv_flag(plan, "--gqa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--swa-kv-cache") == _kv_flag(plan, "--swa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
+    assert "--rtx-expert-layers auto" in serve and "--prefix-partial off" in serve
+    assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
+    assert "--graph-no-prewarm" not in serve
+    assert "--embedding-placement" not in serve and "--embedding-placement" not in plan
+    assert "--listen 127.0.0.1:8000" in serve
+    assert "--prefill-rows 2752" in serve and "--prefill-waves 3" in serve and "--prefill-span-rows 8256" in serve
+    assert f"--rtx {rtx}" in plan and "--spark-ranks 6" in plan
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert "cuteafd expertd-native" in result.stderr
+
+
+@pytest.mark.parametrize("extra,serve_checks,plan_checks,env_checks", [
+    (
+        "GQA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\nCORE_VIEW=fp8-compact\n",
+        ["--gqa-kv-cache i8", "--swa-kv-cache bf16", "--core-view fp8-compact"],
+        ["--gqa-kv-cache i8", "--swa-kv-cache bf16", "--core-view fp8-compact"],
+        [],
+    ),
+    (
+        "DECODE_ROWS=32\nGRAPH_PREWARM=off\nPREFILL_PACKING=unrestricted\nPREFILL_WAVES=2\nPREFILL_ROWS=2048\n",
+        ["--decode-rows 32", "--graph-no-prewarm", "--prefill-packing unrestricted", "--prefill-waves 2", "--prefill-rows 2048"],
+        ["--decode-rows 32", "--prefill-waves 2", "--prefill-rows 2048"],
+        [],
+    ),
+    (
+        "EMBEDDING=host\nGPU_GRAPH_RESERVE=512MiB\nGPU_GRAPH_RESERVE_EXTRA=64MiB\nDECODE_GRAPHS=off\n",
+        ["--embedding-placement host", "--decode-graphs false"],
+        ["--embedding-placement host", "--decode-graphs off"],
+        ["CUTEAFD_GPU_GRAPH_RESERVE=512MiB", "CUTEAFD_GPU_GRAPH_RESERVE_EXTRA=64MiB"],
+    ),
+    (
+        "EMBEDDING=gpu\nCORE_VIEW=k6-compact\nHOST_CACHE_BYTES=0\n",
+        ["--embedding-placement gpu", "--core-view k6-compact", "--host-cache-bytes 0"],
+        ["--embedding-placement gpu", "--core-view k6-compact", "--host-cache-bytes 0"],
+        [],
+    ),
+])
+def test_ergo_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_checks, plan_checks, env_checks):
+    result = _family_launch_result(
+        tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo",
+        "RTX_GPUS=2\nSPARK_COUNT=6\n" + extra,
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ergo --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    for token in serve_checks:
+        assert token in serve, (token, serve)
+    for token in plan_checks:
+        assert token in plan, (token, plan)
+    for token in env_checks:
+        assert token in result.stderr, (token, result.stderr)
+
+
+@pytest.mark.parametrize("extra,message", [
+    ("ATTENTION_PLACEMENT=context\n", "Ergo attention placement"),
+    ("ATTENTION_PLACEMENT=layers\n", "Ergo attention placement"),
+    ("GQA_KV_CACHE=i4\n", "is not a ergo KV cache format"),
+    ("GQA_KV_CACHE=i8:i4\n", "is not a ergo KV cache format"),
+    ("SWA_KV_CACHE=i4\n", "is not a ergo KV cache format"),
+    ("MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to ergo"),
+    ("DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to ergo"),
+    ("PREFILL_PACKING=exact\n", "Ergo requires unrestricted prefill packing"),
+    ("PREFILL_WAVES=4\n", "Ergo PREFILL_WAVES must be 1 to 3"),
+    ("DECODE_LANES=2\n", "Ergo supports one decode lane"),
+    ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ergo"),
+    ("VISION=spark\n", "Ergo has no media execution owner"),
+    ("AUDIO=spark\n", "Ergo has no media execution owner"),
+    ("PREFIX_PARTIAL=on\n", "Ergo requires exact prefix frontiers"),
+    ("SPARK_COUNT=9\n", "Ergo supports 0–8 Spark ranks"),
+])
+def test_ergo_launch_refuses_unsupported_settings(tmp_path, extra, message):
+    result = _family_launch_result(
+        tmp_path, ERGO_FIXTURE_CONFIG, "test/ergo",
+        "RTX_GPUS=1\nSPARK_COUNT=6\n" + extra,
+    )
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-ergo --snapshot" not in result.stderr

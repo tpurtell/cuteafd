@@ -74,7 +74,7 @@ release_die() { echo "$*" >&2; exit 2; }
         text = FAMILY.read_text()
         start = text.index('case "$(get EXPERT_USAGE on)" in', text.index('\nfamily_args=('))
         block = text[start:text.index('\nfi', start) + 3]
-        for family in ['glm5_flash', 'muse_spark', 'step5', 'qwen4', 'qwen3_5', 'lfm3']:
+        for family in ['glm5_flash', 'muse_spark', 'step5', 'qwen4', 'qwen3_5', 'lfm3', 'ergo']:
             for setting in ['', 'on', 'off', 'invalid']:
                 with self.subTest(family=family, setting=setting):
                     script = '''set -euo pipefail
@@ -1054,9 +1054,16 @@ class V10BuildTargetTest(unittest.TestCase):
             with self.subTest(example=path.name):
                 text = path.read_text()
                 values = dict(line.split("=", 1) for line in self.assignments(path))
-                if path.name in {"ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config"}:
-                    # ERNIE inherits the promoted pair from cuteafd.config;
-                    # no stale previous-release pin is allowed in either recipe.
+                if path.name in {
+                    "ernie55-flash-exl3-k4-mc-min.config",
+                    "ernie55-flash-exl3-k4-mc-max.config",
+                    "ergo-mxfp4-min.config",
+                    "ergo-mxfp4-max.config",
+                    "ergo-exl3-k4-mc-min.config",
+                    "ergo-exl3-k4-mc-max.config",
+                }:
+                    # ERNIE and Ergo inherit the promoted pair from cuteafd.config;
+                    # no stale previous-release pin is allowed in these recipes.
                     self.assertNotIn("COORDINATOR_DOCKER_INFERENCE", values)
                     self.assertNotIn("SPARK_EXPERT_DOCKER_INFERENCE", values)
                     continue
