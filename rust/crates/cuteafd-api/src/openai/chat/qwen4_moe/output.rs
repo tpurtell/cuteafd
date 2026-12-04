@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use deepseek_recipe::stream::OutputChunk;
 use regex::Regex;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 use std::sync::LazyLock;
 
 const THINK_CLOSE: u32 = 248069;
@@ -37,7 +37,7 @@ fn json_argument(raw: &RawValue, depth: usize) -> Result<Box<RawValue>> {
     let text = raw.get();
     let normalized = match text.as_bytes()[0] {
         b'{' => {
-            let mut values: BTreeMap<String, Box<RawValue>> = serde_json::from_str(text)?;
+            let mut values: IndexMap<String, Box<RawValue>> = serde_json::from_str(text)?;
             for value in values.values_mut() {
                 *value = json_argument(value, depth + 1)?;
             }
@@ -89,7 +89,7 @@ fn parse_call(body: &str) -> Result<OutputChunk> {
     let captures = CALL
         .captures(body)
         .context("invalid tool-call function/parameter markup")?;
-    let mut args = BTreeMap::new();
+    let mut args = IndexMap::new();
     for parameter in PARAM.captures_iter(&captures[2]) {
         args.insert(parameter[1].to_owned(), parameter_value(&parameter[2])?);
     }
@@ -237,6 +237,7 @@ impl OutputParser {
                 self.calls += 1;
                 self.phase = Phase::AfterCall;
             }
+            // The official parser searches only for another real opening ID after a call.
             (Phase::AfterCall, _) => {}
             _ => {
                 if let Some(piece) = self.decoder.step(id)? {
@@ -259,6 +260,16 @@ impl TextParser for OutputParser {
             Vec::new()
         }))
     }
+    fn finish_length(&mut self) -> Vec<OutputChunk> {
+        // A generation budget may expire at any token. Flush visible bytes and
+        // reasoning, and discard an incomplete call that has no valid JSON wire form.
+        let mut output = Vec::new();
+        if let Err(error) = self.flush(&mut output) {
+            self.error = Some(error.to_string());
+        }
+        output
+    }
+
     fn finish(&mut self) -> Vec<OutputChunk> {
         let mut out = Vec::new();
         if self.stopped.is_none() {
@@ -291,6 +302,10 @@ mod tests {
         assert_eq!(parameter_value(r#"["NaN"]"#).unwrap().get(), r#"["NaN"]"#);
         assert!(parameter_value(r#"{"n":-Infinity}"#).is_err());
         assert!(parameter_value("1e999").is_err());
+        let ordered = r#"{"b":1,"a":2,"b":3}"#;
+        assert_eq!(parameter_value(ordered).unwrap().get(), r#"{"b":3,"a":2}"#);
+        let nested = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        assert!(parameter_value(&nested).unwrap_err().to_string().contains("nesting"));
         let input = r#"{"n":0,"n":[18446744073709551615123]}"#;
         assert_eq!(
             parameter_value(input).unwrap().get(),

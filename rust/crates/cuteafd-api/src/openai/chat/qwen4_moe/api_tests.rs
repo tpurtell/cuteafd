@@ -217,13 +217,31 @@ async fn official_qwen4_moe_tool_requests() {
     unsupported["tool_choice"] = json!("required");
     unsupported["tools"][0]["function"]["parameters"] =
         json!({"type":"object","oneOf":[{"required":["x"]},{"required":["y"]}]});
-    assert!(
-        build_request(unsupported)
-            .err()
-            .unwrap()
-            .message
-            .contains("unsupported Qwen4 root tool schema")
-    );
+    let fallback = build_request(unsupported).unwrap().constraint.unwrap();
+    assert!(fallback.0.contains("any_text"));
+    let mut bounds = body.clone();
+    bounds["tool_choice"] = json!("required");
+    bounds["tools"][0]["function"]["parameters"] = json!({"type":"object","required":["code"],
+        "additionalProperties":{"type":"integer","minimum":2,"maximum":4}});
+    let additional = build_request(bounds).unwrap().constraint.unwrap();
+    let mut pattern = body.clone();
+    pattern["tool_choice"] = json!("required");
+    pattern["tools"][0]["function"]["parameters"]["properties"]["code"] =
+        json!({"type":"string","pattern":"^[A-Z]{2}$","default":"OK"});
+    let pattern = build_request(pattern).unwrap().constraint.unwrap();
+    if let Ok(dir) = std::env::var("QWEN4_MOE_GRAMMAR_OUT") {
+        for (name, grammar) in [
+            ("fallback", fallback),
+            ("additional", additional),
+            ("pattern", pattern),
+        ] {
+            std::fs::write(
+                Path::new(&dir).join(format!("grammar-{name}.json")),
+                grammar.0,
+            )
+            .unwrap();
+        }
+    }
     let mut named = body.clone();
     named["tools"]
         .as_array_mut()

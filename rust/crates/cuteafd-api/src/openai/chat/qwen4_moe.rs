@@ -292,3 +292,6 @@ impl Qwen4MoeEncoding {
 mod tests;
 #[cfg(test)]
 mod api_tests;
+
+#[cfg(test)]
+mod contract_tests;

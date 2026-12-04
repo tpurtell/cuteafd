@@ -63,6 +63,15 @@ for policy in ("required", "auto", "thinking"):
                 raise ValueError(f"{policy}/{label}/{eos}: accepted={accepted}, expected={expected}")
     print(f"{policy}: 12 token-level decisions passed", flush=True)
 
+for policy, cases in [
+    ("fallback", [("free-value", call("arbitrary text"), True), ("wrong-function", call("arbitrary", "other"), False)]),
+    ("additional", [("minimum", call("2"), True), ("below-minimum", call("1"), False), ("wrong-type", call('"3"'), False)]),
+    ("pattern", [("upper", call('"OK"'), True), ("lower", call('"ok"'), False)]),
+]:
+    for label, body, accepted in cases:
+        for eos in [248046, 248044]:
+            decisions.append(dict(policy=policy, label=label, ids=body + [eos], accepted=accepted))
+
 for policy in ("json", "regex"):
     for text, expected in ([('{"code":"台北"}', True), ('{"code":123}', False)]
                            if policy == "json" else [("OK", True), ("NO", False)]):

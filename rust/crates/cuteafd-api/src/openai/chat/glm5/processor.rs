@@ -17,6 +17,7 @@ pub trait TextParser: Send {
     fn push(&mut self, text: &str) -> Vec<OutputChunk>;
     fn push_token(&mut self, _token_id: u32) -> Option<Vec<OutputChunk>> { None }
     fn finish(&mut self) -> Vec<OutputChunk>;
+    fn finish_length(&mut self) -> Vec<OutputChunk> { self.finish() }
     fn stop(&self) -> Option<&GlmStop>;
     fn tool_calls(&self) -> usize;
     /// A native parser may reject malformed or truncated protocol output.
@@ -109,7 +110,9 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                     yield Ok(out);
                 }
             }
-            let outputs = parser.finish();
+            let outputs = if matches!(backend_finish, Some(InferenceFinishReason::Length)) {
+                parser.finish_length()
+            } else { parser.finish() };
             if let Some(detail) = parser.error() {
                 yield Err(StreamError::Decode { detail });
                 return;
