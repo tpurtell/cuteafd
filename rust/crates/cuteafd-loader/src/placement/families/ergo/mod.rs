@@ -107,21 +107,22 @@ fn ergo_program_matches(
     true
 }
 
-/// No Ergo C1 census exists yet. A runtime graph experiment must bind an
-/// explicit user total on every rank. Offline layout keeps the prior planning
-/// envelope, marked unmeasured by the recipe, rather than presenting it as
-/// an Ergo observation.
-pub fn graph_policy(gpus: usize, rank: usize, enabled: bool)
-    -> Result<crate::placement::graph_reserve::Resolved> {
-    use crate::placement::graph_reserve as graphs;
-    if !enabled {return Ok(graphs::disabled(rank));}
-    if let Ok(text)=std::env::var("GPU_GRAPH_RESERVE") {
-        let extra=std::env::var("GPU_GRAPH_RESERVE_EXTRA").ok();
-        let cap=std::env::var("GPU_GRAPH_RESERVE_EXTRA_CAP").ok();
-        return Ok(graphs::resolve_envelope(Some(&text),extra.as_deref(),cap.as_deref(),rank,
-            graphs::envelope_bytes(graphs::GraphFamily::Muse,gpus,rank))?);
-    }
-    Ok(graphs::current_envelope(graphs::GraphFamily::Muse,gpus,rank)?)
+/// Default `--decode-graphs` policy when the launch flag is omitted.
+pub fn default_decode_graphs(_gpus: usize, _sparks: usize) -> bool {
+    true
+}
+
+/// Ergo decode-graph reserve policy resolved via `GraphFamily::Ergo` and the
+/// shared `CUTEAFD_GPU_GRAPH_RESERVE*` overrides (provisional pre-census
+/// envelope until GPU `W1` traces exist).
+pub fn graph_policy(
+    gpus: usize,
+    rank: usize,
+    enabled: bool,
+) -> Result<crate::placement::graph_reserve::Resolved> {
+    Ok(crate::serving_capacity::ergo_graphs::reserve_policy(
+        gpus, rank, enabled,
+    )?)
 }
 
 pub fn code_demand(rank: usize, pending: u64) -> Result<Demand> {
@@ -199,21 +200,31 @@ pub fn rope_tables(cfg: &ErgoConfig, context: u64) -> Result<crate::plan::rope::
 
 pub fn tp2_exchange_bytes(cfg: &ErgoConfig, unit_rows: usize) -> Result<usize> {
     use crate::families::ergo::tp2::{receive_slots, slot_bytes, Channel};
-    let slots = 4;
-    let bytes = Channel::ALL.iter().filter(|&&c|c != Channel::Partials)
-        .try_fold(0usize, |sum,&c| {
-            sum.checked_add(slot_bytes(c,cfg.hidden,cfg.topk,unit_rows)? * receive_slots(c))
-                .context("Ergo TP2 exchange overflow")
-        })?;
-    let storage = crate::serving_capacity::PeerStorageLayout::new(slots, unit_rows * cfg.hidden * 4,
-        crate::serving_capacity::peer_wait_diagnostics())?;
+    let fixed = [Channel::Attention, Channel::Moe, Channel::RoutedOut];
+    let slots: usize = fixed.iter().map(|&c| receive_slots(c)).sum();
+    let bytes = fixed.iter().try_fold(0usize, |sum, &c| {
+        sum.checked_add(slot_bytes(c, cfg.hidden, cfg.topk, unit_rows)? * receive_slots(c))
+            .context("Ergo TP2 exchange overflow")
+    })?;
+    let storage = crate::serving_capacity::PeerStorageLayout::new(
+        slots,
+        unit_rows * cfg.hidden * 4,
+        crate::serving_capacity::peer_wait_diagnostics(),
+    )?;
     Ok(bytes + storage.control_bytes.max(256) + storage.progress_bytes + 256)
 }
 
+pub fn local_partial_bytes(cfg: &ErgoConfig, unit_rows: usize) -> usize {
+    unit_rows * cfg.topk * crate::families::ergo::replies::PartialFormat::Bf16.row_bytes(cfg.hidden)
+}
+
 pub fn tp2_partial_bytes(cfg: &ErgoConfig, unit_rows: usize) -> usize {
-    2 * unit_rows
-        * cfg.topk
-        * crate::families::ergo::replies::PartialFormat::Bf16.row_bytes(cfg.hidden)
+    use crate::families::ergo::tp2::{receive_slots, Channel};
+    let partial_slot = local_partial_bytes(cfg, unit_rows);
+    let route_bytes = receive_slots(Channel::RouteIds)
+        * unit_rows
+        * Channel::RouteIds.row_bytes(cfg.hidden, cfg.topk);
+    (1 + receive_slots(Channel::Partials)) * partial_slot + route_bytes
 }
 
 pub fn combine_tables_bytes(capacity: usize) -> usize {
