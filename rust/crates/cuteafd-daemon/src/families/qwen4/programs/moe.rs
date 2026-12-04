@@ -163,6 +163,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires both physically linked Qwen4 MoE PROGRAMS.json files"]
+    fn installed_combined_manifests_bind_all_five_core_layouts() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4MOE_ROLE_TABLES")?);
+        let cfg = config()?;
+        for role in ["coordinator", "spark"] {
+            let path = root.join(format!("combined-{role}")).join("PROGRAMS.json");
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let mut specs = BTreeMap::new();
+            let mut expert_count = 0;
+            for row in manifest["programs"].as_array().unwrap() {
+                let name = row["name"].as_str().unwrap();
+                let routed = row["op"] == "routed_w8a8";
+                assert_eq!(is_routed_receipt(name.strip_prefix("qwen4moe_").unwrap()), routed);
+                expert_count += usize::from(routed);
+                assert!(row["scalars"].as_array().unwrap().iter().all(|s| s["type"] == "int32"));
+                let spec = ProgramSpec { name: name.to_owned(),
+                    pointers: row["pointers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().into()).collect(),
+                    scalar_kinds: vec![b'i'; row["scalars"].as_array().unwrap().len()],
+                    geometry: row["geometry"].clone(), capacity_rows: serde_json::from_value(row["capacity_rows"].clone())?,
+                    scratch: serde_json::from_value(row["scratch_bytes_at_capacity"].clone())? };
+                assert!(specs.insert(name.to_owned(), spec).is_none());
+            }
+            assert_eq!((specs.len(), expert_count), (59, 13));
+            for &layout in GqaRowServingLayout::ALL {
+                bind(&cfg, layout, &specs)?;
+                assert_eq!(specs.keys().filter(|n| selected(cfg.architecture, n, layout)).count(), 30);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_and_stale_nonexpert_bindings_refuse_before_launch() -> Result<()> {
         let cfg = config()?;
         let mut specs = exported()?;
