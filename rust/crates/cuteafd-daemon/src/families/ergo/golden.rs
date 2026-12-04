@@ -854,7 +854,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         &input,
         &req,
         |_, _, _, _, _, _, _| Ok(()),
-        |cfg, adapter, library, meta, _, _| {
+        |cfg, adapter, library, meta, _, _, _| {
             if !args.resume_at.is_empty() {
                 let mut tokens = match &source {
                     ReferenceSource::Published { windows, .. } => {
