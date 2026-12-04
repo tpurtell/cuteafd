@@ -80,11 +80,8 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "mtp_feedback" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
         "router_scores" => json!({"hidden":cfg.hidden,"experts":cfg.experts,"top_k":cfg.topk}),
         "shared" => {
-            let tail = match cfg.architecture {
-                Qwen4Architecture::FlashNext => 16,
-                Qwen4Architecture::Moe => 1,
-            };
-            json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":2 * cfg.shared_intermediate + tail})
+            let layout = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(cfg)?;
+            json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":layout.rows})
         }
         "add" => json!({"hidden":cfg.hidden}),
         "expert_input_quant" if cfg.architecture == Qwen4Architecture::FlashNext => json!({"hidden":cfg.hidden,"row_bytes":cfg.hidden + cfg.hidden / 32,
@@ -184,6 +181,8 @@ mod tests {
         assert_eq!((hc["hidden"].as_u64(), hc["streams"].as_u64(), hc["lowrank"].as_u64()),
             (Some(2048), Some(4), Some(256)));
         assert_eq!(expected(&cfg, "qwen4moe_shared")?["rows"], 1025);
+        let packed = cuteafd_loader::families::qwen4::weight_layout::SharedGateUpLayout::new(&cfg)?;
+        assert_eq!((packed.rows, packed.padding_rows), (1025, 0));
         let gdn = expected(&cfg, "qwen4moe_gdn_m64")?;
         assert_eq!((gdn["key_heads"].as_u64(), gdn["value_heads"].as_u64(), gdn["in_width"].as_u64()),
             (Some(16), Some(32), Some(12352)));

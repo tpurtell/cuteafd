@@ -6,6 +6,26 @@ use cuteafd_core::DType;
 
 const PREFIX: &str = "model.language_model.";
 
+/// The gate and up matrices followed by the single shared-gate row.
+pub struct SharedGateUpLayout {
+    pub rows: usize,
+    pub padding_rows: usize,
+}
+
+impl SharedGateUpLayout {
+    pub fn new(cfg: &Qwen4Config) -> Result<Self> {
+        use super::config::Qwen4Architecture;
+        let live = cfg.shared_intermediate.checked_mul(2).and_then(|n| n.checked_add(1))
+            .context("Qwen shared gate/up row count overflow")?;
+        let rows = match cfg.architecture {
+            Qwen4Architecture::FlashNext => 1296, // compiled Flash Next operand
+            Qwen4Architecture::Moe => live,
+        };
+        let padding_rows = rows.checked_sub(live).context("Qwen shared expert exceeds packed rows")?;
+        Ok(Self { rows, padding_rows })
+    }
+}
+
 pub fn rows_key(names: &[String]) -> String { names.join("+") }
 
 /// Header-only scale recipe for the owning layer's 256-byte FP32 view.
@@ -105,10 +125,9 @@ impl Requests<'_> {
             }
         }
         self.one(format!("{p}.mlp.gate.weight"), false)?;
-        let packed = 2 * cfg.shared_intermediate + 1;
-        ensure!(packed <= 1296, "Qwen shared expert exceeds packed rows");
+        let shared = SharedGateUpLayout::new(cfg)?;
         self.rows(["shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert_gate"].map(|n|
-            format!("{p}.mlp.{n}.weight")).to_vec(), 1296 - packed, false)?;
+            format!("{p}.mlp.{n}.weight")).to_vec(), shared.padding_rows, false)?;
         self.one(format!("{p}.mlp.shared_expert.down_proj.weight"), false)?;
         if ple {
             self.rows(["key_proj", "value_proj"].map(|n| format!("{p}.ple.{n}.weight")).to_vec(), 0, false)?;
@@ -198,6 +217,33 @@ pub fn embedding_table_bytes(checkpoint: &Checkpoint) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::plan::testing::{qwen4_config, t, write_snapshot};
+
+    #[test]
+    #[ignore = "reads pinned Qwen4 MoE checkpoint headers"]
+    fn official_qwen_moe_target_and_mtp_gate_up_extents() -> Result<()> {
+        let dir = std::env::var_os("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT").context("official snapshot path")?;
+        let checkpoint = Checkpoint::open_for_role(std::path::Path::new(&dir), "core-arenas", |name| {
+            !name.contains(".experts.") && !name.starts_with("model.visual.")
+                && (!name.contains(".ngram_embedding.shard_") || name.ends_with("shard_0.weight"))
+        })?;
+        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config)?;
+        for ranks in [1, 2] {
+            let owners: Vec<_> = (0..cfg.layers).map(|l| usize::from(ranks == 2 && l >= 20)).collect();
+            let arenas = coordinator_arenas(&checkpoint, &cfg, &owners, ranks, true, Default::default(), 0)?;
+            assert_eq!(arenas.len(), ranks + 1);
+            let mut count = 0;
+            for (_, arena) in arenas {
+                for (name, view) in arena.views() {
+                    if name.contains(".mlp.shared_expert.gate_proj.weight+") {
+                        assert_eq!(view.bytes(), 1025 * 2048 * 2, "{name}");
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 41);
+        }
+        Ok(())
+    }
 
     fn checkpoint() -> (tempfile::TempDir, Checkpoint, Qwen4Config) {
         let dir = tempfile::tempdir().unwrap();
