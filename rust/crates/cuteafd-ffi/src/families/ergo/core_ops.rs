@@ -525,6 +525,35 @@ impl<'a> AttentionOps<'a> {
         })
     }
 
+    /// Validate an [`AttentionFullBatch`] against native operand rules without launching.
+    pub fn validate_full(&self, batch: &AttentionFullBatch) -> Result<()> {
+        self.full.validate_launch(batch)
+    }
+
+    /// Launch only `full_post` across all packed or single-sequence rows so
+    /// per-segment [`Self::full_attention`] calls can follow on the same stream.
+    ///
+    /// # Safety
+    /// Same as [`Self::full`]; callers must follow with ordered
+    /// [`Self::full_attention`] launches covering the populated rows.
+    pub unsafe fn full_post_only(&self, post: &QkvPostBatch, stream: *mut c_void) -> Result<()> {
+        // SAFETY: caller ensures stream and device lifetimes match Self::load.
+        unsafe { self.full_post.launch(post, stream) }
+    }
+
+    /// Launch only `ergo_attention_gqa_*_full_*` over one contiguous row span.
+    ///
+    /// # Safety
+    /// Same as [`Self::full`]; all operands stay live through `stream` completion.
+    pub unsafe fn full_attention(
+        &self,
+        batch: &AttentionFullBatch,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        // SAFETY: AttentionFull::launch validates extents, alignments, and disjointness.
+        unsafe { self.full.launch(batch, stream) }
+    }
+
     /// # Safety
     /// Each position, page-table or pool index must be valid and all device owners
     /// survive capture and replay. QKV-post writes exactly the slots consumed by GQA.
