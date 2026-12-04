@@ -257,6 +257,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     }
     let key = package.split_whitespace().next().unwrap_or(package);
     let (family, format) = key.split_once(':').ok_or_else(|| SparkRecipeRefusal::UnknownPackage(package.into()))?;
+    // Its per-expert compact first-unit lookup has a separate typed recipe. A fixed-width
+    // serving recipe cannot describe or attest this package, even at matching widths.
+    if key == crate::placement::families::qwen4::moe_experts::PACKAGE {
+        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     let exl3 = exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
