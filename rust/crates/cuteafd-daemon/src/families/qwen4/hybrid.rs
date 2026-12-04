@@ -266,8 +266,9 @@ impl Opened {
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
                 cuteafd_loader::plan::checkpoint::CoreView::Original)?;
-            // Each rank mounts its own unit-major arena; admission reconciles every rank's
-            // reported arena bytes and sealed unit-map slices before any link connects.
+            // Each rank loads its own unit-major arena (pushed on SparkNest, else mounted);
+            // admission reconciles every rank's reported arena bytes and sealed unit-map
+            // slices before any link connects.
             crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
                 super::admission::moe_spark_model(args.prefill_wave_rows(), args.resolved_prefill()?.waves,
                     decode_rows)?)?.select(&peers)?;

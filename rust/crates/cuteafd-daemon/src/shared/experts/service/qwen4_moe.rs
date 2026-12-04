@@ -22,10 +22,12 @@ fn program_rows(config: &NativeExpertServiceConfig) -> Result<usize> {
     Ok(usize::try_from(config.compiled_capacity()?)?.min(LAUNCH_ROWS))
 }
 
-/// The one target set of this Spark rank and the plan it was mounted from.
+/// The one target set of this Spark rank and the plan it was loaded from.
 pub(in crate::shared::experts) struct Qwen4MoeWeights<'a> {
     resident: ResidentExperts<'a, 'a>,
     plan: ExpertArena,
+    /// Delivered by the shared push rather than mounted.
+    pushed: bool,
 }
 
 /// The coordinator's selection as this rank's arena: Spark ranks hold one contiguous
@@ -61,8 +63,6 @@ pub(super) fn load<'a>(
     linked: &'a Programs<'a>,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(backend::Weights<'a>, usize)> {
-    // The coordinator opens a push group only for catalog-backed Spark experts.
-    ensure!(push.is_none(), "Qwen4 MoE Spark experts mount; push delivery is not admitted for them");
     ensure!(cuteafd_core::expert_geometry() == cuteafd_core::ExpertGeometry::QWEN4_MOE,
         "Qwen4 MoE Spark rank needs the process Qwen4 MoE expert geometry");
     let plan = rank_plan(sources, config)?;
@@ -78,12 +78,90 @@ pub(super) fn load<'a>(
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "Qwen4 MoE Spark arena and workspace exceed the device budget: load {} serve {} budget {}",
         peak.load_peak, peak.serve_peak, config.device_budget);
+    let remaining = config.device_budget.checked_sub(resident).context("Qwen4 MoE arena exceeds the device budget")?;
+    if let Some(stream) = push {
+        if let Some(resident) = load_push(library, sources, config, &plan, linked, rows, stream)? {
+            return Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident, plan, pushed: true }), remaining));
+        }
+    }
     admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
     tracing::info!(rank = config.rank, world = config.world, layers = plan.layers.len(), resident_bytes = resident,
         workspace_bytes = workspace, program_rows = rows, "Qwen4 MoE Spark rank admitted before mount");
     let resident_set = ResidentExperts::mount(device, sources, &plan, Registry::Linked, linked, rows)?;
-    let remaining = config.device_budget.checked_sub(resident).context("Qwen4 MoE arena exceeds the device budget")?;
-    Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident: resident_set, plan }), remaining))
+    Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident: resident_set, plan, pushed: false }), remaining))
+}
+
+/// One first_unit lookup (i16 per expert), generated beside the delivered arena.
+const LOOKUP_BYTES: usize = 256 * std::mem::size_of::<i16>();
+
+/// Namespace-required push of this rank's arena, planned exactly as the coordinator plans
+/// the group (`push_qwen4moe::RankPlan`). `None` when the snapshot is outside a SparkNest
+/// namespace, or when the whole group drained before startup fails.
+fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &NativeExpertServiceConfig,
+    plan: &ExpertArena, linked: &'a Programs<'a>, rows: usize, stream: &mut std::net::TcpStream)
+    -> Result<Option<ResidentExperts<'a, 'a>>> {
+    use crate::shared::memory::push_qwen4moe::RankPlan;
+    use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    let first = plan.layers.first().context("Qwen4 MoE Spark rank has no layers")?.map().layer;
+    let layers = first..first + plan.layers.len();
+    let Some(((pushed, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+        let pushed = RankPlan::new(&sources.inventory().geometry, layers, config.world, config.rank)?;
+        let checked = pushed.checked(sources, root, config.world, config.rank)?;
+        ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
+            "Qwen4 MoE push source is not a SparkNest shard");
+        let available = library.cuda_allocatable_memory_info()
+            .context("query Spark push allocatable memory for admission")?.0;
+        let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), pushed.layout.bytes())?;
+        // Delivery validates nothing on the host: the lookups are generated, not received.
+        let peak = super::push::admit_peak(pushed.layout.bytes(), 0, 0, headroom, available)?;
+        tracing::info!(rank = config.rank, resident_bytes = pushed.layout.bytes(),
+            ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, headroom_bytes = headroom, load_peak_bytes = peak,
+            available_bytes = available, "Qwen4 MoE Spark push admitted");
+        let offer = cuteafd_transport::worker_selection::push::Offer { rank: config.rank, host: host.into(),
+            arena_bytes: pushed.layout.logical_bytes() as u64, placement: pushed.placement.clone() };
+        Ok(((pushed, checked), offer))
+    })? else { return Ok(None) };
+    super::push::required_receive(receive(library, &pushed, &checked, linked, rows, config.rank, stream, group, token))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qwen4moe::RankPlan,
+    checked: &cuteafd_loader::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: usize,
+    rank_id: usize, stream: &mut std::net::TcpStream, group: u64, token: u64) -> Result<Option<ResidentExperts<'a, 'a>>> {
+    use crate::shared::memory::{push_consumer, weight_arena::{ExpectedCoverage, LoadingArena}, HostAllocation};
+    use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    use cuteafd_transport::worker_selection::push;
+    use std::os::fd::AsRawFd;
+    tracing::info!(group, rank = rank_id, "Qwen4 MoE Spark push rank joining load group");
+    let device = Device { library, id: library.cuda_get_device()? };
+    let joined = (|| -> Result<_> {
+        let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
+        let arena = LoadingArena::new(device, plan.layout.clone(), expected,
+            cuteafd_core::memory_layout::ArenaTag::experts("qwen4moe/spark-push"))?;
+        let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
+        let window = device.run(|| HostAllocation::new(library, LOOKUP_BYTES, Tag::staging("qwen4moe/push/first_unit")))?;
+        let rank = cuteafd_loader::push_load::PushClient::default().join(cuteafd_loader::push_load::JoinArgs {
+            group, token, rank: u32::try_from(rank_id)?, ring_fd: ring.fd().as_raw_fd(),
+            slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
+        Ok((arena, ring, window, rank))
+    })();
+    push::joined_with(stream, joined.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))?;
+    let candidate = joined.and_then(|(arena, ring, mut window, rank)| {
+        let delivered = push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?;
+        ResidentExperts::adopt(delivered, &mut window, &plan.arena, Registry::Linked, linked, rows)
+    });
+    if let Err(error) = &candidate { tracing::warn!(group, rank = rank_id, %error, "Qwen4 MoE Spark push candidate rejected"); }
+    if push::completed_with(stream, candidate.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))? {
+        let resident = candidate?;
+        tracing::info!(group, rank = rank_id, layers = plan.arena.layers.len(), "Qwen4 MoE Spark push committed");
+        return Ok(Some(resident));
+    }
+    // Drop every rank-arena reference before the drained acknowledgment.
+    drop(candidate);
+    ensure!(!library.is_quarantined_after_failed_drain(), "failed push drain prevents safe startup cleanup");
+    push::drained(stream)?;
+    tracing::info!(group, rank = rank_id, "whole Qwen4 MoE Spark push group discarded before startup failure");
+    Ok(None)
 }
 
 impl<'a> Qwen4MoeWeights<'a> {
@@ -95,14 +173,21 @@ impl<'a> Qwen4MoeWeights<'a> {
         self.resident.layers()
     }
 
-    /// The mount's pinned unit window and its host source read bank, one layer at a time.
+    /// The loader's own transients: the push ring and lookup window, or the mount's pinned
+    /// unit window and host source read bank.
     pub(super) fn load_inventory(&self) -> Vec<cuteafd_core::expert_geometry::SparkAllocationTerm> {
-        [("pinned", "expert_load_staging", UNIT_STAGING_BYTES), ("host", "expert_load_read_scratch", SOURCE_STAGING_BYTES)]
-            .into_iter().map(|(space, scope, bytes)| cuteafd_core::expert_geometry::SparkAllocationTerm {
-                space: space.into(), scope: scope.into(), tensor: None, format: Some("qwen4moe".into()),
-                bytes: bytes as u64, allocations: 0,
-                method: "direct mount unit window and source bank; transient, not retained; allocation count not sampled".into(),
-            }).collect()
+        let (terms, method) = if self.pushed {
+            (vec![("pinned", "expert_load_staging",
+                cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES + LOOKUP_BYTES)],
+                "push receive ring and first_unit window; transient, not retained; allocation count not sampled")
+        } else {
+            (vec![("pinned", "expert_load_staging", UNIT_STAGING_BYTES), ("host", "expert_load_read_scratch", SOURCE_STAGING_BYTES)],
+                "direct mount unit window and source bank; transient, not retained; allocation count not sampled")
+        };
+        terms.into_iter().map(|(space, scope, bytes)| cuteafd_core::expert_geometry::SparkAllocationTerm {
+            space: space.into(), scope: scope.into(), tensor: None, format: Some("qwen4moe".into()),
+            bytes: bytes as u64, allocations: 0, method: method.into(),
+        }).collect()
     }
 
     /// Physical roots of the one arena, and each layer's sealed unit-map slice.
