@@ -451,6 +451,22 @@ impl Backend for Fake {
 }
 
 #[test]
+fn native_reductions_cover_every_row_once_within_the_launch_cap() {
+    for rows in [1, 64, 2752, 4095, 4096, 4097, 8192, 8256, 12289] {
+        let launches: Vec<_> = native_reducer_launches(rows).collect();
+        assert_eq!(launches.len(), rows.div_ceil(NATIVE_REDUCER_ROWS));
+        let mut next = 0;
+        for (first, count) in launches {
+            assert_eq!(first, next, "{rows} rows leave a gap or overlap");
+            assert!((1..=NATIVE_REDUCER_ROWS).contains(&count));
+            next += count;
+        }
+        assert_eq!(next, rows);
+    }
+    assert_eq!(native_reducer_launches(0).count(), 0);
+}
+
+#[test]
 fn worker_census_reports_actual_mock_views_without_post_poll_or_retry() -> Result<()> {
     use cuteafd_transport::{TransportAllocationCensus, TransportHostAllocation};
     struct CensusBackend { bytes: Vec<u8>, observed: Arc<AtomicUsize> }
