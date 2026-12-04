@@ -792,6 +792,24 @@ def test_summary_leaves_throttled_cells_out_of_medians_and_pairs_with_counts(tmp
     assert 'Throttled' not in text and 'throttle-excluded' not in text
 
 
+def test_summary_ratio_ignores_throttle_records_on_failed_or_simulated_rows():
+    # A failed (quality) row keeps its metric and throttle record, and a simulated
+    # row may carry one too; neither enters a median, so neither switches the Ratio.
+    capped = {'verdict': 'throttled', 'throttle_s': 1.4, 'fraction': 1.0, 'reasons': ['sw_power_cap']}
+    rows = [dict(card='c', arm=arm, repeat=r, status='pass', simulated=False, C1=v, prompt_identity={'C1': 'h'})
+            for arm, r, v in [('base', 1, 100.0), ('cand', 1, 90.0), ('base', 2, 200.0), ('cand', 3, 170.0)]]
+    rows.append(dict(card='c', arm='base', repeat=4, status='failed', simulated=False, C1=150.0,
+                     prompt_identity={'C1': 'h'}, throttle={'C1': capped}))
+    rows.append(dict(card='c', arm='cand', repeat=5, status='pass', simulated=True, C1=150.0,
+                     prompt_identity={'C1': 'h'}, throttle={'C1': capped}))
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert 'matched_ratio' not in c1 and 'throttle_excluded_repeats' not in c1
+    # The same record on a passing row does switch it to repeats eligible in both arms.
+    rows[2]['throttle'] = {'C1': capped}
+    c1 = next(p for p in cards.summary_math(rows, ['base', 'cand'], ('C1',))[1])
+    assert c1['matched_ratio'] == pytest.approx(0.9)
+
+
 def test_summary_ratio_uses_the_same_eligible_repeats_in_both_arms(tmp_path):
     # Base r2 ran throttled. Both clean pairs are -10%, but the arms' medians
     # (100 vs median(90, 180) = 135) would read 1.35.

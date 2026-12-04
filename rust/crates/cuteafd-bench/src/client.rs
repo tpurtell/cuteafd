@@ -335,6 +335,12 @@ impl Client {
         value.get("window").cloned().filter(|w| !w.is_null())
     }
 
+    /// The GPU throttle summary over `[from, to]` on the thermal clock.
+    pub fn thermal_between(&self, from: f64, to: f64) -> Option<Value> {
+        let value = self.get(&format!("/v1/thermal?from={from}&to={to}")).ok()?;
+        value.get("window").cloned().filter(|w| !w.is_null())
+    }
+
     /// A streamed chat completion. `body` needs no `model` or `stream`;
     /// `probe` registers benchmark diagnostics for this request.
     pub fn chat(&self, body: Value, probe: Option<ProbeSpec>) -> Result<Chat> {

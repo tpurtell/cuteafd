@@ -10,17 +10,22 @@ use serde_json::Value;
 /// with a power-cap, thermal or power-brake reason active.
 pub const THROTTLED_FRACTION: f64 = 0.1;
 
+/// Slack when comparing covered seconds with the window (both rounded to ms).
+const COVERAGE_TOLERANCE_S: f64 = 0.005;
+
 /// What a measurement's interval establishes.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Every GPU's interval is fully reason-covered and under the threshold.
+    /// Every GPU's samples span the whole window, all with a reason mask, and
+    /// stay under the threshold.
     #[default]
     Clean,
     /// Some GPU reached the threshold.
     Throttled,
     /// No GPU reached it, but some GPU's interval is not fully reason-covered
-    /// (a missed or maskless reading): it cannot be called clean.
+    /// (a sampler gap, a window before the first sample, or a maskless
+    /// reading): it cannot be called clean.
     Unknown,
 }
 
@@ -52,10 +57,13 @@ pub struct Throttle {
 
 /// The throttle record of a `/v1/thermal` window, or `None` when the server has
 /// no sampler or predates per-interval summaries. A GPU whose interval no sample
-/// covers, or not all of it carries a reason mask, makes the record unknown
-/// unless another GPU is already throttled.
+/// covers, or whose samples leave part of the window (`seconds`) uncovered or
+/// without a reason mask, makes the record unknown unless another GPU is
+/// already throttled.
 pub fn of(window: Option<&Value>) -> Option<Throttle> {
-    let gpus = window?["gpus"].as_array()?;
+    let window = window?;
+    let gpus = window["gpus"].as_array()?;
+    let span = window["seconds"].as_f64();
     let mut worst: Option<Throttle> = None;
     let (mut any_throttled, mut incomplete, mut any_interval) = (false, false, false);
     let mut reasons: Vec<String> = Vec::new();
@@ -80,7 +88,8 @@ pub fn of(window: Option<&Value>) -> Option<Throttle> {
         // Known throttle seconds over known seconds: missing masks never dilute it.
         let fraction = if reason_covered > 0.0 { any / reason_covered } else { 0.0 };
         any_throttled |= reason_covered > 0.0 && fraction >= THROTTLED_FRACTION;
-        incomplete |= covered <= 0.0 || reason_covered + 1e-3 < covered;
+        let needed = span.map_or(covered, |s| s.max(covered));
+        incomplete |= covered <= 0.0 || reason_covered + COVERAGE_TOLERANCE_S < needed;
         if worst.as_ref().is_none_or(|w| fraction > w.fraction) {
             worst = Some(Throttle { covered_s: covered, reason_covered_s: reason_covered, throttle_s: any,
                 fraction: (fraction * 1000.0).round() / 1000.0, gpu: gpu["index"].as_u64(), ..Throttle::default() });
@@ -117,8 +126,10 @@ mod tests {
             "throttle_s": {"sw_power_cap": any, "sw_thermal": 0.0, "hw_thermal": 0.0, "hw_power_brake": 0.0, "any": any}}})
     }
 
+    /// A window as long as its first GPU's coverage, so only masks matter.
     fn verdict(gpus: Vec<Value>) -> Throttle {
-        of(Some(&json!({"gpus": gpus}))).unwrap()
+        let seconds = gpus[0]["interval"]["covered_s"].clone();
+        of(Some(&json!({"seconds": seconds, "gpus": gpus}))).unwrap()
     }
 
     #[test]
@@ -151,6 +162,21 @@ mod tests {
         // One GPU with no coverage at all leaves a clean partner unknown.
         assert_eq!(verdict(vec![gpu(0, 1.4, 1.4, 0.0), gpu(1, 0.0, 0.0, 0.0)]).verdict, Verdict::Unknown);
         assert_eq!(serde_json::to_value(&t).unwrap()["verdict"], "unknown");
+    }
+
+    #[test]
+    fn samples_must_span_the_whole_window_to_be_clean() {
+        let window = |seconds: f64, covered: f64| of(Some(&json!({"seconds": seconds,
+            "gpus": [gpu(0, covered, covered, 0.0)]}))).unwrap().verdict;
+        // Rounding slack only: still clean.
+        assert_eq!(window(3.0, 2.998), Verdict::Clean);
+        // A sampler pause or a window before the first sample leaves seconds
+        // no reading holds: fully masked and unthrottled where sampled, yet unknown.
+        assert_eq!(window(8.0, 4.5), Verdict::Unknown);
+        assert_eq!(window(3.0, 1.0), Verdict::Unknown);
+        // A throttled share of the sampled part still throttles.
+        let partial = json!({"seconds": 8.0, "gpus": [gpu(0, 4.5, 4.5, 1.0)]});
+        assert!(of(Some(&partial)).unwrap().throttled());
     }
 
     #[test]

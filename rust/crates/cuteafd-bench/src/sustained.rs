@@ -97,6 +97,12 @@ fn pool(c: usize, multiplier: usize) -> Vec<String> {
 /// not a closed-wave barrier. Errors invalidate the measurement, after joining
 /// all workers, rather than silently reporting a lower effective concurrency.
 pub fn run(client: &Client, c: usize, options: &Options, tokens: u64) -> Result<Window> {
+    run_timed(client, c, options, tokens).map(|(window, _)| window)
+}
+
+/// [`run`], also returning the instant its `*_s` timestamps count from, so a
+/// caller can map the steady-state window onto another clock.
+pub fn run_timed(client: &Client, c: usize, options: &Options, tokens: u64) -> Result<(Window, Instant)> {
     ensure!((1..=256).contains(&c), "sustained concurrency must be 1..=256");
     ensure!((2..=64).contains(&options.multiplier), "concurrency multiplier must be 2..=64");
     let prompts = pool(c, options.multiplier);
@@ -142,13 +148,13 @@ pub fn run(client: &Client, c: usize, options: &Options, tokens: u64) -> Result<
     let end_s = requests.iter().map(|r| r.sent_s).fold(0.0, f64::max);
     ensure!(end_s > start_s, "sustained C{c}: no steady-state window (requests completed before refills)");
     for request in &mut requests { request.credited_tokens = credit(request, start_s, end_s); }
-    Ok(Window { start_s, end_s, elapsed_s: end_s - start_s, initial_requests: c,
+    Ok((Window { start_s, end_s, elapsed_s: end_s - start_s, initial_requests: c,
         total_requests: bodies.len(), refill_requests: bodies.len() - c, completed_requests: requests.len(),
         completions_in_window: requests.iter().filter(|r| r.completed_s >= start_s && r.completed_s <= end_s).count(),
         requests_overlapping_window: requests.iter().filter(|r| r.credited_tokens > 0.0).count(),
         credited_tokens: requests.iter().map(|r| r.credited_tokens).sum(),
         token_accounting: "usage_tokens_prorated_by_first_to_last_token_overlap_assuming_uniform_emission".into(),
-        pool_sha256, requests })
+        pool_sha256, requests }, start))
 }
 
 #[cfg(test)]

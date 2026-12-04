@@ -3035,8 +3035,10 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         extra['unmatched_medians'] = True
                     elif None in before or None in after:
                         extra['unverifiable_medians'] = True
-                if throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card
-                                          and r['arm'] in (baseline, candidate) and isinstance(r.get(m), (int, float))):
+                # Only cells that could have entered a median count: a failed or
+                # simulated row's throttle record never switches the Ratio.
+                if throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
+                                          and r['status'] == 'pass' and not r['simulated'] and isinstance(r.get(m), (int, float))):
                     # Exclusions left the arms' medians on different repeats: the
                     # Ratio uses only repeats eligible in both arms (None: none are).
                     base_values, cand_values = eligible(rows, card, baseline, m), eligible(rows, card, candidate, m)
