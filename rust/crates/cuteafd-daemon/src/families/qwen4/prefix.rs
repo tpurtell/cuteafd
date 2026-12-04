@@ -1,18 +1,12 @@
-//! Qwen 3.8 Flash Next as a prefix-cache family (`cuteafd_engine::prefix`).
+//! Qwen hybrid prefix-cache records and exact frontier marks.
 //!
-//! Paged state, one 256-row allocation unit per page index: on each of the 12 full-attention
-//! layers the unit's four 64-row record pages of BF16 K/V (2,048 B per row) and raw index keys
-//! (256 B per row), and the pool page of the same index (64 pooled block keys of 4 tokens,
-//! 256 B each) = 7.27 MB per unit (28,416 B per token); with `--mtp` the MTP layer's pages ride
-//! along (2,368 B per token more). Refcounted units strictly below the earliest writable row
-//! are shared. The remaining retained units are copied, including the last full unit when
-//! MTP still needs to consume hidden(P-1) at a page-aligned target frontier.
+//! Each 256-row allocation unit holds four KV/index pages and the corresponding pooled
+//! block keys for every full-attention layer (including MTP when enabled). Refcounted
+//! units below the earliest writable row are shared. The remaining units are copied,
+//! including the last full unit when MTP must consume hidden(P-1) at an aligned frontier.
 //!
-//! Mark: the GDN layers' recurrent state is per sequence and overwritten by every step, so a
-//! snapshot copies the sequence's whole state slot: every GDN layer's FP32 state `[48, 128,
-//! 128]` and conv window (the last three q/k/v inputs), 36 layers, and the PLE conv state =
-//! 110.3 MiB. The arena is sized by decoding lanes, with the host tier holding the rest. A
-//! restore copies the mark back into the new sequence's own slot and maps its pool pages. The
+//! A mark copies each GDN layer's FP32 recurrent matrix and three previous convolution
+//! inputs, plus the PLE convolution state, into compact per-owner arenas. The
 //! PLE n-gram context is a pure function of the token ids: the caller recomputes it
 //! (`engine::history_of`). The capture point must be where the state is: `state_len` (a
 //! speculative verify leaves the state behind the placement until its kept rows are committed),
@@ -184,6 +178,14 @@ pub(crate) struct Frontier {
 }
 
 impl Frontier {
+    fn valid_predictors(&self, mtp: bool) -> bool {
+        match (mtp, self.predictors.as_slice()) {
+            (false, []) => !self.pending,
+            (true, [frontier]) => *frontier <= self.target && (!self.pending || self.supports_predictors(self.target)),
+            _ => false,
+        }
+    }
+
     pub fn supports_predictors(&self, frontier: usize) -> bool {
         // Row P-1 consumes token(P), which is outside the retained prefix.
         // Only the unconsumed hidden row is valid for arbitrary continuations.
@@ -201,7 +203,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         let cfg = &self.engine.cfg;
-        identity(self.engine.kv_format, cfg.kv_heads, cfg.head_dim, self.engine.weights.mtp.is_some(), self.owners.len())
+        identity(cfg.architecture, self.engine.kv_format, cfg.kv_heads, cfg.head_dim, self.engine.weights.mtp.is_some(), self.owners.len())
     }
 
     fn layout(&self) -> FamilyLayout {
@@ -237,13 +239,14 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         }
         Ok(Frontier { target: len, predictors: self.engine.weights.mtp.as_ref()
             .map(|_| vec![placement.mtp_frontier.get()]).unwrap_or_default(),
-            pending: placement.mtp_snapshot_pending.get() && placement.mtp_frontier.get() == len.saturating_sub(1) })
+            pending: self.engine.weights.mtp.is_some() && len > 0 && placement.mtp_snapshot_pending.get()
+                && placement.mtp_frontier.get() == len - 1 })
     }
 
     fn restore_with(&self, mark: Option<&Mark>, saved: Option<&Frontier>, placement: &mut Qwen4Placement,
         plan: &RestorePlan, _context: &RestoreContext<'_>) -> Result<(), BoxError> {
         let saved = saved.ok_or("Qwen snapshot predictor metadata absent")?;
-        if saved.target != plan.resume() || saved.predictors.iter().any(|&p| p > saved.target) {
+        if saved.target != plan.resume() || !saved.valid_predictors(self.engine.weights.mtp.is_some()) {
             return Err("Qwen snapshot frontier metadata mismatch".into());
         }
         let Some(Mark::Slot(slot)) = mark else { return Err("Qwen snapshot mark absent".into()); };
@@ -695,10 +698,15 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
 /// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the marks,
 /// owned by whole layers across `owners` attention owners; with `--mtp` the MTP layer's pages
 /// ride in the same rows.
-fn identity(kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
+fn identity(architecture: cuteafd_loader::families::qwen4::config::Qwen4Architecture, kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
     -> cuteafd_core::PrefixIdentity {
     let records = cuteafd_core::KvRecords::gqa_serving_rows(kv, kv_heads, head_dim);
-    cuteafd_core::PrefixIdentity::new("qwen4_index_bf16_gdn_ple_v1", records)
+    use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
+    let schema = match architecture {
+        Qwen4Architecture::FlashNext => "qwen4_index_bf16_gdn_ple_v1",
+        Qwen4Architecture::Moe => "qwen4_moe_index_bf16_gdn_ple_v1",
+    };
+    cuteafd_core::PrefixIdentity::new(schema, records)
         .with_draft(mtp.then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, records)))
         .with_split(cuteafd_core::KvSplit::layers(owners))
 }
@@ -706,20 +714,35 @@ fn identity(kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: us
 #[cfg(test)]
 mod identity_tests {
     #[test]
+    fn predictor_metadata_matches_the_physical_mark() {
+        use super::Frontier;
+        let mark = |predictors: &[usize], pending| Frontier { target: 256, predictors: predictors.to_vec(), pending };
+        assert!(mark(&[], false).valid_predictors(false));
+        assert!(mark(&[255], true).valid_predictors(true));
+        assert!(mark(&[250], false).valid_predictors(true));
+        for bad in [mark(&[], false), mark(&[255, 255], true), mark(&[254], true), mark(&[257], false)] {
+            assert!(!bad.valid_predictors(true));
+        }
+        assert!(!mark(&[255], true).valid_predictors(false));
+    }
+
+    #[test]
     fn owner_split_mtp_and_layout_name_distinct_identities() {
         use cuteafd_core::{GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4}, KvSplit};
-        let one = super::identity(Fp8, 2, 256, false, 1);
-        assert_eq!(one, super::identity(Fp8, 2, 256, false, 1));
+        use cuteafd_loader::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
+        let one = super::identity(FlashNext, Fp8, 2, 256, false, 1);
+        assert_eq!(one, super::identity(FlashNext, Fp8, 2, 256, false, 1));
+        assert_ne!(one, super::identity(Moe, Fp8, 2, 256, false, 1));
         assert_eq!(one.split, KvSplit::Whole);
-        let two = super::identity(Fp8, 2, 256, false, 2);
+        let two = super::identity(FlashNext, Fp8, 2, 256, false, 2);
         assert_eq!(two.split, KvSplit::Layers { ranks: 2 });
-        for other in [two, super::identity(Fp8, 2, 256, true, 1), super::identity(Bf16, 2, 256, false, 1)] {
+        for other in [two, super::identity(FlashNext, Fp8, 2, 256, true, 1), super::identity(FlashNext, Bf16, 2, 256, false, 1)] {
             assert_ne!(other, one);
         }
         assert_eq!(one.kv.record_bytes(), Some(1040));
         let mut identities = Vec::new();
         for format in [Bf16, Fp8, I8, I8I4, I4] {
-            let id = super::identity(format, 2, 256, true, 2);
+            let id = super::identity(FlashNext, format, 2, 256, true, 2);
             assert!(!identities.contains(&id));
             assert_eq!(id.kv.record_bytes(), Some(format.record_bytes(2, 256)));
             identities.push(id);

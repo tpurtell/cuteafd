@@ -81,8 +81,6 @@ const POOL_PAGE_TOKENS: usize = BLOCK * PAGE_ROWS;
 /// index names every paged byte of 256 positions (the prefix cache's page).
 pub(crate) const UNIT_PAGES: usize = BLOCK;
 pub(crate) const UNIT_ROWS: usize = POOL_PAGE_TOKENS;
-/// Rows of the PLE conv state ((taps - 1) x dilation).
-const PLE_STATE_ROWS: usize = 9;
 /// Most rows one launch of the E4M3 head (`qwen4_head_fp8`) takes; wider
 /// logits calls run it in spans of this many rows.
 pub(crate) const FP8_HEAD_ROWS: usize = 64;
@@ -376,6 +374,28 @@ pub(super) fn validate_admitted_host(host: &cuteafd_loader::placement::families:
 #[cfg(test)]
 mod tests {
     use cuteafd_loader::families::qwen4::NgramHasher;
+
+    #[test]
+    fn qwen_moe_hybrid_state_follows_target_and_mtp_geometry() -> anyhow::Result<()> {
+        use super::{hybrid_state_map, Qwen4Config};
+        use cuteafd_loader::families::qwen4::Qwen4Attention::{Full, Gdn};
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        assert_eq!(cfg.attention, [Gdn, Gdn, Gdn, Full].repeat(10));
+        let owners = [vec![0; 20], vec![1; 20]].concat();
+        let map = hybrid_state_map(&cfg, &cfg.attention, Some(Full), &owners, 2)?;
+        assert_eq!(map.gdn_layers, [15, 15]);
+        assert_eq!(map.layers.iter().filter(|home| home.gdn_ordinal.is_none()).count(), 10);
+        let bank = crate::shared::qwen::GdnLayout::new(cfg.gdn_geometry())?;
+        assert_eq!((bank.state_slot_bytes, bank.conv_slot_bytes), (2_097_152, 49_152));
+        assert_eq!(cfg.hc_width() * 2, 16_384); // one MTP pending hidden row
+        assert_eq!((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2, 147_456);
+        assert!(hybrid_state_map(&cfg, &[Full], None, &[0], 1).is_err());
+        assert!(hybrid_state_map(&cfg, &[Gdn], Some(Gdn), &[0], 1).is_err());
+        assert!(hybrid_state_map(&cfg, &[Gdn], None, &[0, 0], 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_decode_top_up_matches_a_placement_built_over_all_its_units() {
@@ -754,6 +774,17 @@ fn validate_layer_owners(owners: &[usize], devices: usize) -> Result<()> {
     cuteafd_loader::placement::families::qwen4::check_dual_layer_owners(owners)
 }
 
+/// Diagnostic runs may load a prefix of the target. Preserve its checkpoint layer order
+/// when assigning compact GDN ordinals, and give the separate MTP layer only QSA state.
+fn hybrid_state_map(cfg: &Qwen4Config, kinds: &[Qwen4Attention], mtp: Option<Qwen4Attention>,
+    owners: &[usize], devices: usize) -> Result<LayerStateMap> {
+    ensure!(cfg.attention.starts_with(kinds), "Qwen target layer kinds disagree with the checkpoint");
+    ensure!(mtp.is_none() || (mtp == Some(Qwen4Attention::Full) && cfg.mtp_layers == 1),
+        "Qwen MTP requires one separate full-attention layer");
+    validate_layer_owners(owners, devices)?;
+    LayerStateMap::new(kinds, owners, devices)
+}
+
 pub(crate) struct Qwen4Engine<'a> {
     terminal: Cell<crate::shared::peer_split::TerminalState>,
     pub(crate) spark_bf16: bool,
@@ -931,7 +962,8 @@ impl<'a> Qwen4Engine<'a> {
         let rank_streams: Vec<_> = ranks.iter().map(|(_, _, s)| Rc::clone(s)).collect();
         let _home_scope = home.enter()?;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
-        validate_layer_owners(owners, ranks.len())?;
+        let kinds: Vec<_> = weights.layers.iter().map(|layer| layer.attention).collect();
+        let state_map = hybrid_state_map(&cfg, &kinds, weights.mtp.as_ref().map(|m| m.layer.attention), owners, ranks.len())?;
         let quantize_grids = ranks.iter().map(|(device, _, _)|
             device.run(|| Ok(Fp8QuantizeGrid::new(library.sm_count()?, None)?))).collect::<Result<Vec<_>>>()?;
         ensure!(embedding.hidden() == cfg.hidden, "embedding rows of {} for hidden {}", embedding.hidden(), cfg.hidden);
@@ -963,8 +995,6 @@ impl<'a> Qwen4Engine<'a> {
         let pages = pages.max(1).next_multiple_of(UNIT_PAGES);
         let pool_pages = pages / UNIT_PAGES;
         let (mut kv, mut index) = (Vec::new(), Vec::new());
-        let kinds: Vec<_> = weights.layers.iter().map(|l| l.attention).collect();
-        let state_map = LayerStateMap::new(&kinds, owners, ranks.len())?;
         for (global, layer) in weights.layers.iter().enumerate() {
             let device = ranks[owners[global]].0;
             ensure!(layer.device()? == device.id, "Qwen layer {global} weights are not on their attention owner");
@@ -998,7 +1028,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         let (ple_state, ple_replay) = if weights.layers.len() > cfg.ple_layers.first().copied().unwrap_or(usize::MAX) {
             let _ple_scope = ranks[ple_owner.context("Qwen PLE state owner")?].0.enter()?;
-            (Some(zeroed(slots * PLE_STATE_ROWS * cfg.hc_width() * 2, Tag::kv("qwen4/ple-state"))?),
+            (Some(zeroed(slots * (cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2, Tag::kv("qwen4/ple-state"))?),
              Some(zeroed(decode_rows * cfg.hc_width() * 2, Tag::kv("qwen4/ple-replay"))?))
         } else {
             (None, None)
@@ -1011,7 +1041,7 @@ impl<'a> Qwen4Engine<'a> {
             (Some((Rc::new(Allocation::view(&arena, 0, records)?),
                 Rc::new(Allocation::view(&arena, records, keys)?),
                 Rc::new(Allocation::view(&arena, records + keys, pooled)?))),
-             Some(zeroed(slots * MTP_PENDING_ROWS * HC * cfg.hidden * 2, Tag::drafter_kv("qwen4/mtp-stash"))?))
+             Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?))
         } else {
             (None, None)
         };
@@ -1662,7 +1692,7 @@ impl<'a> Qwen4Engine<'a> {
     pub(crate) fn snapshot_regions(&self, slot: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut regions = self.slot_regions(slot);
         if let Some(pending) = &self.mtp_pending {
-            let row = HC * self.cfg.hidden * 2;
+            let row = self.cfg.hc_width() * 2;
             regions.push(Self::region(pending, slot * MTP_PENDING_ROWS * row, row));
         }
         regions
@@ -1673,7 +1703,7 @@ impl<'a> Qwen4Engine<'a> {
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots && last < MTP_PENDING_ROWS, "invalid MTP snapshot pending row");
         if last > 0 {
-            let row = HC * self.cfg.hidden * 2;
+            let row = self.cfg.hc_width() * 2;
             let dst = Self::region(pending, slot * MTP_PENDING_ROWS * row, row);
             let src = Self::region(pending, (slot * MTP_PENDING_ROWS + last) * row, row);
             // SAFETY: disjoint rows in retained stash storage, ordered after canonical forwards.

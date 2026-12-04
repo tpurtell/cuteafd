@@ -207,10 +207,6 @@ impl<'a> Qwen4Loader<'a> {
         self.reader().tensor(name)
     }
 
-    pub fn raw(&self, name: &str) -> Result<(Vec<u8>, DType, Vec<usize>)> {
-        self.reader().raw(name)
-    }
-
     /// Rows `rows` of a tensor (whole rows) as a landing rectangle.
     fn rect(&self, name: &str, rows: Option<std::ops::Range<usize>>) -> Result<crate::shared::experts::rtx::dense::Rect> {
         let tensor = self.tensor(name)?;

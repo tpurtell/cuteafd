@@ -2,12 +2,12 @@
 bool valid_qwen(const cuteafd_vision_spec& s) {
   if(s.abi_version!=2 || s.reserved!=2 || s.max_tokens==0 || s.max_tokens>4096 ||
      s.hidden!=1152 || s.depth!=27 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=72 ||
-     s.intermediate!=4304 || s.patch_size!=16 || s.merger_width!=4608 || s.output_width!=2560 ||
+     s.intermediate!=4304 || s.patch_size!=16 || s.merger_width!=4608 || (s.output_width!=2560 && s.output_width!=2048) ||
      s.norm_eps!=1e-6f || s.geometry_reserved || !s.weight_bytes || s.weight_bytes>(2ULL<<30)) return false;
   const uint64_t offsets[]={s.patch,s.patch_bias,s.pos_embed,s.merger_norm,s.merger_norm_bias,
     s.merger_fc1,s.merger_fc1_bias,s.merger_fc2,s.merger_fc2_bias,s.inv_freq};
   const size_t bytes[]={1152ULL*1536*2,1152*4,2304ULL*1152*2,1152*4,1152*4,
-    4608ULL*4608*2,4608*4,2560ULL*4608*2,2560*4,18*4};
+    4608ULL*4608*2,4608*4,size_t(s.output_width)*4608*2,size_t(s.output_width)*4,18*4};
   for(int i=0;i<10;++i)if(!extent(s,offsets[i],bytes[i]))return false;
   for(int i=0;i<27;++i) {
     const auto& b=s.blocks[i];
@@ -107,8 +107,9 @@ __global__ void qwen_cast_float(const uint16_t* x,float* y,size_t count) {
 int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,int gh,int gw,
   uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
+  const int width=s.output_width;
   if(!o->uploaded || gh<2 || gw<2 || gh%2 || gw%2 || count>int64_t(s.max_tokens)*4 ||
-     rgb_bytes!=uint64_t(count)*16*16*3 || output_bytes!=uint64_t(count/4)*2560*2)return cudaErrorInvalidValue;
+     rgb_bytes!=uint64_t(count)*16*16*3 || output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=n/4;auto stream=o->stream;
 #define Q_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
@@ -155,10 +156,10 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
     int rows=std::min(CHUNK,units-u);
     Q_RUN(gemm(o,o->norm+size_t(u)*4608,s.merger_fc1,rows,4608,4608,o->fc1));
     Q_LAUNCH((qwen_biased_gelu<<<grid_for(long(rows)*4608),256,0,stream>>>(o->fc1,w(s.merger_fc1_bias),o->gelu,size_t(rows)*4608,4608,false)));
-    Q_RUN(gemm(o,o->gelu,s.merger_fc2,rows,2560,4608,o->fc2));
-    Q_LAUNCH((qwen_biased_cast<<<grid_for(long(rows)*2560),256,0,stream>>>(o->fc2,w(s.merger_fc2_bias),o->output+size_t(u)*2560,size_t(rows)*2560,2560)));
+    Q_RUN(gemm(o,o->gelu,s.merger_fc2,rows,width,4608,o->fc2));
+    Q_LAUNCH((qwen_biased_cast<<<grid_for(long(rows)*width),256,0,stream>>>(o->fc2,w(s.merger_fc2_bias),o->output+size_t(u)*width,size_t(rows)*width,width)));
   }
-  Q_RUN(observe(o,cb,ctx,30,o->output,units,2560,false));
+  Q_RUN(observe(o,cb,ctx,30,o->output,units,width,false));
   Q_RUN(cudaMemcpyAsync(output,o->output,output_bytes,cudaMemcpyDeviceToHost,stream));
   Q_RUN(cudaStreamSynchronize(stream));++o->ledger.encodes;
 #undef Q_LAUNCH

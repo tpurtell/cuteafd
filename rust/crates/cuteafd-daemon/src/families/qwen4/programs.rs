@@ -1,7 +1,7 @@
 //! Checkpoint/AOT geometry agreement before loading Qwen modules or allocating state.
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen4::{kv_record_program, Qwen4Config};
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, kv_record_operation, kv_record_program, Qwen4Config};
 use serde_json::{json, Value};
 
 pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
@@ -39,12 +39,16 @@ pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
 }
 
 fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
-    let op = name.strip_prefix("qwen4_").unwrap_or(name);
+    let prefix = match cfg.architecture {
+        Qwen4Architecture::FlashNext => "qwen4_",
+        Qwen4Architecture::Moe => "qwen4moe_",
+    };
+    let op = name.strip_prefix(prefix).ok_or_else(|| anyhow::anyhow!("{name}: expected {prefix} program namespace"))?;
     let (stem, rows) = match op.rsplit_once("_m") {
         Some((stem, rows)) => (stem, Some(rows.parse::<usize>()?)),
         None => (op, None),
     };
-    let record = kv_record_program(name);
+    let record = kv_record_operation(op);
     let stem = if let Some(layout) = record { stem.strip_suffix(layout.program_suffix()).expect("record name") } else { stem };
     let (stem, weights) = if let Some(stem) = stem.strip_suffix("_w8") { (stem, json!("only")) }
         else if let Some(stem) = stem.strip_suffix("_fp8").filter(|_| rows.is_some()) { (stem, json!(true)) }
@@ -75,9 +79,15 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "head_fp8" => json!({"hidden":cfg.hidden,"vocab":cfg.vocab_size,"max_rows":64}),
         "mtp_feedback" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,"eps":cfg.rms_norm_eps}),
         "router_scores" => json!({"hidden":cfg.hidden,"experts":cfg.experts,"top_k":cfg.topk}),
-        "shared" => json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":2 * cfg.shared_intermediate + 16}),
+        "shared" => {
+            let tail = match cfg.architecture {
+                Qwen4Architecture::FlashNext => 16,
+                Qwen4Architecture::Moe => 1,
+            };
+            json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate,"rows":2 * cfg.shared_intermediate + tail})
+        }
         "add" => json!({"hidden":cfg.hidden}),
-        "expert_input_quant" => json!({"hidden":cfg.hidden,"row_bytes":cfg.hidden + cfg.hidden / 32,
+        "expert_input_quant" if cfg.architecture == Qwen4Architecture::FlashNext => json!({"hidden":cfg.hidden,"row_bytes":cfg.hidden + cfg.hidden / 32,
             "expected_m":80,"amax_floor":1e-4}),
         "ple_bf16" | "ple_fp8" => json!({"hidden":cfg.hidden,"streams":cfg.hc_count,
             "rows_per_token":cfg.ple_rows(),"row_dim":cfg.ple_dim / cfg.ple_rows(),"taps":cfg.ple_conv,
@@ -134,11 +144,11 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
         if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
-            || spec.name.starts_with("qwen4_attn_post") {
+            || spec.name.contains("_attn_post") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
     }
-    if spec.name.starts_with("qwen4_index_topk_") {
+    if spec.name.contains("_index_topk_") {
         ensure!(context > 0 && spec.geometry["max_context"].as_u64().is_some_and(|n| n >= context as u64),
             "{}: compiled index context does not cover {context}", spec.name);
     }
@@ -162,6 +172,27 @@ mod tests {
         assert_eq!(ple_packed_cap(64, true), 24);
         assert_eq!(ple_packed_cap(16, true), 16);
         assert_eq!(ple_packed_cap(64, false), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_moe_hybrid_state_manifest_shapes_and_namespace() -> Result<()> {
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        let hc = expected(&cfg, "qwen4moe_hc_pre")?;
+        assert_eq!((hc["hidden"].as_u64(), hc["streams"].as_u64(), hc["lowrank"].as_u64()),
+            (Some(2048), Some(4), Some(256)));
+        assert_eq!(expected(&cfg, "qwen4moe_shared")?["rows"], 1025);
+        let gdn = expected(&cfg, "qwen4moe_gdn_m64")?;
+        assert_eq!((gdn["key_heads"].as_u64(), gdn["value_heads"].as_u64(), gdn["in_width"].as_u64()),
+            (Some(16), Some(32), Some(12352)));
+        let attn = expected(&cfg, "qwen4moe_attn_post_kv_fp8")?;
+        assert_eq!((attn["heads"].as_u64(), attn["kv_heads"].as_u64(), attn["record_bytes"].as_u64()),
+            (Some(16), Some(2), Some(1040)));
+        assert_eq!(expected(&cfg, "qwen4moe_mtp_feedback")?["streams"], 4);
+        assert!(expected(&cfg, "qwen4_hc_pre").is_err());
+        assert!(expected(&cfg, "qwen4moe_expert_input_quant").is_err());
         Ok(())
     }
 

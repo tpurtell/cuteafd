@@ -5,7 +5,7 @@
 //!
 //! Shards stay mapped; each step gathers rows into a shared pinned token-table pipeline.
 use crate::shared::mapped_table::MappedTableDevice;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
@@ -22,10 +22,6 @@ pub(crate) struct PleTable<'a> {
     pub hasher: NgramHasher,
 }
 
-fn i64s(bytes: &[u8]) -> Vec<i64> {
-    bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()
-}
-
 impl<'a> PleTable<'a> {
     pub fn mapped(&self) -> &MappedTableDevice<'a> {
         &self.mapped
@@ -39,18 +35,7 @@ impl<'a> PleTable<'a> {
             fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(library)), arenas: None };
         let prefix = format!("{}layers.{layer}.ple.ple_embedding.", super::weights::PREFIX);
-        let multipliers = i64s(&loader.raw(&format!("{prefix}layer_multipliers"))?.0);
-        let sizes = i64s(&loader.raw(&format!("{prefix}ngram_heads_vocab_sizes"))?.0);
-        let offsets = i64s(&loader.raw(&format!("{prefix}ngram_heads_offsets"))?.0);
-        let hasher = NgramHasher { multipliers, sizes, offsets, heads_per_ngram: cfg.heads_per_ngram, eos: cfg.eos };
-        ensure!(hasher.heads() == cfg.ple_rows() && hasher.ngram_size() == cfg.ngram_size,
-            "PLE hash tables do not match the config");
-        let ple_index = cfg.ple_layers.iter().position(|&l| l == layer).context("not a PLE layer")?;
-        let derived = NgramHasher::from_config(cfg.vocab_size, 20_000_000, cfg.ngram_size, cfg.heads_per_ngram,
-            ple_index, 1234, cfg.eos);
-        if derived != hasher {
-            tracing::warn!("PLE hash tables differ from the config-derived ones; using the checkpoint's");
-        }
+        let hasher = NgramHasher::from_checkpoint(checkpoint, cfg, layer)?;
         // The shards, in row order.
         let mut shards = Vec::new();
         for shard in 0.. {
@@ -65,6 +50,7 @@ impl<'a> PleTable<'a> {
             DType::F8E4M3 => true,
             other => anyhow::bail!("PLE table dtype {other:?} is not BF16 or E4M3"),
         };
+        ensure!(shards[0].meta.shape.len() == 2, "PLE table requires rank-two shards");
         let width = shards[0].meta.shape[1];
         ensure!(width * cfg.ple_rows() == cfg.ple_dim, "PLE rows of {width} do not tile {}", cfg.ple_dim);
         ensure!(shards.iter().all(|s| s.meta.dtype == dtype && s.meta.shape.len() == 2 && s.meta.shape[1] == width),
