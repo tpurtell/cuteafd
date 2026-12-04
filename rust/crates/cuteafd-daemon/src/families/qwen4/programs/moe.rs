@@ -4,6 +4,18 @@ use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::ProgramSpec;
 use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, kv_record_operation};
 
+/// The routed table uses an unpadded base64url SHA-256. Its final character
+/// carries four data bits and two zero padding bits (RFC 4648 section 5).
+/// The expert FFI verifies that the encoded digest identifies its exact receipt.
+pub(super) fn is_routed_receipt(op: &str) -> bool {
+    op.strip_prefix("fp8_").is_some_and(|id| {
+        let bytes = id.as_bytes();
+        bytes.len() == 43
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && b"AEIMQUYcgkosw048".contains(&bytes[42])
+    })
+}
+
 pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String> {
     use FixedProgram::*;
     let arch = Qwen4Architecture::Moe;
@@ -116,12 +128,37 @@ mod tests {
             assert!(!selected(cfg.architecture, "qwen4_shared", layout));
             assert!(!selected(Qwen4Architecture::FlashNext, "qwen4moe_shared", layout));
             for unit in [1, 2, 4] {
-                assert!(!selected(cfg.architecture, &format!("qwen4moe_w8a8_h2048_i512_u{unit}"), layout));
+                assert!(selected(cfg.architecture, &format!("qwen4moe_w8a8_h2048_i512_u{unit}"), layout));
             }
             union.extend(selected_names);
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
         assert_eq!(union.len(), 46);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_role_manifest_keeps_only_canonical_routed_ids_with_the_expert_owner() -> Result<()> {
+        // Ordered table IDs from the two host-correct, receipt-qualified expert archives.
+        let roles: Vec<Vec<String>> = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/qwen4_moe_role_expert_names.json"))?;
+        let core = exported()?;
+        for role in roles {
+            assert_eq!(role.len(), 13);
+            for &layout in GqaRowServingLayout::ALL {
+                let names = core.keys().chain(&role).filter(|name| selected(Qwen4Architecture::Moe, name, layout))
+                    .map(String::as_str).collect::<BTreeSet<_>>();
+                let required = required(layout);
+                assert_eq!(names, required.iter().map(String::as_str).collect());
+            }
+            for name in role {
+                let malformed = [&name[..name.len() - 1], &format!("{name}="),
+                    &format!("{}B", &name[..name.len()-1]), &name.replacen("fp8_", "fp8_+", 1)];
+                for wrong in malformed {
+                    assert!(selected(Qwen4Architecture::Moe, wrong, GqaRowServingLayout::Bf16));
+                }
+            }
+        }
         Ok(())
     }
 

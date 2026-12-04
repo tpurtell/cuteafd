@@ -42,7 +42,7 @@ pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core
     }
     name.strip_prefix(prefix(arch)).is_some_and(|op| {
         // Rank-bound routed experts are owned and validated by the expert runtime.
-        !matches!(op, "w8a8_h2048_i512_u1" | "w8a8_h2048_i512_u2" | "w8a8_h2048_i512_u4")
+        !moe::is_routed_receipt(op)
             && kv_record_operation(op).is_none_or(|record| record == layout)
     })
 }
