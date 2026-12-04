@@ -20,7 +20,7 @@ use cuteafd_engine::{
     prefix::{PrefixCache, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::ergo::{ErgoConfig, cache::SWA_RING_STEP, lane::HEAD_ROWS};
+use cuteafd_loader::families::ergo::{ErgoConfig, cache::SWA_RING_STEP, lane::MAX_DECODE_ROWS};
 use std::{
     cell::RefCell,
     ops::Range,
@@ -107,7 +107,7 @@ impl Shape {
                 && (1..=3).contains(&self.waves)
                 && self.context > 0
                 && (1..=64).contains(&self.slots)
-                && (self.slots..=HEAD_ROWS).contains(&self.decode_rows),
+                && (self.slots..=MAX_DECODE_ROWS).contains(&self.decode_rows),
             "Ergo runtime shape differs from admitted lane/head capacities"
         );
         Ok(())

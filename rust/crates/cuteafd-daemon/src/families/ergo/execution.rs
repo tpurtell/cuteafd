@@ -76,10 +76,11 @@ impl<'a> Quantizer<'a> {
                     "scale_mma_ptr",
                 ],
             )?;
+            let geometry = &p.spec().geometry;
             ensure!(
-                p.spec().geometry["hidden"] == 8192
-                    && p.spec().geometry["row_bytes"] == 8448
-                    && p.spec().geometry["amax_floor"] == 1e-4
+                geometry.get("hidden").and_then(|v| v.as_u64()) == Some(8192)
+                    && geometry.get("row_bytes").and_then(|v| v.as_u64()) == Some(8448)
+                    && geometry.get("amax_floor").and_then(|v| v.as_f64()) == Some(1e-4)
                     && p.spec().scalar_kinds == b"ii",
                 "Ergo wire quantizer ABI"
             );
@@ -183,7 +184,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 && ranks.len() == caches.len()
                 && cfg.vocab_size == 262144
                 && step.rows == shape.unit_rows
+                && step.decode_rows == shape.decode_rows
+                && step.stride >= shape.context.div_ceil(cuteafd_loader::families::ergo::cache::PAGE_ROWS as usize)
                 && step.waves == shape.waves
+                && ranks.iter().all(|rank| rank.step.layout() == step)
                 && link
                     .as_ref()
                     .is_none_or(|link| link.device() == ranks[0].stream.device.id
@@ -726,7 +730,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         .as_ref()
         .context("Ergo remote combine absent")?;
-        let scale = r.weights.layers[layer].operands["moe.expert_output_norm"].buffer;
+        let scale = r.weights.layers.get(layer).context("Ergo routed layer outside mounted weights")?
+            .operands.get("moe.expert_output_norm")
+            .context("Ergo mounted routed layer missing expert output norm")?.buffer;
         let routed = r.p("routed_out", wave)?;
         r.device().run(|| unsafe {
             combine.launch(
@@ -806,7 +812,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
             peer.wait(0, PARTIAL)?;
         }
         let (rank_regions, row_map) = self.exchange.local_tables(rows, self.local.len())?;
-        let scale = r.weights.layers[layer].operands["moe.expert_output_norm"].buffer;
+        let scale = r.weights.layers.get(layer).context("Ergo routed layer outside mounted weights")?
+            .operands.get("moe.expert_output_norm")
+            .context("Ergo mounted routed layer missing expert output norm")?.buffer;
         let combine = self
             .local_combine
             .as_ref()

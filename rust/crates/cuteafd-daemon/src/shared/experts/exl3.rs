@@ -17,7 +17,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
         UNGATED_JOBS_PER_EXPERT
     }
 }
-const BANKS: usize = 2;
+use cuteafd_loader::EXL3_READ_BANKS as BANKS;
 pub(crate) mod execution;
 pub(crate) mod partial;
 #[cfg(test)]
@@ -174,7 +174,7 @@ fn budget(catalog: &OfficialV41Catalog, plan: &V41Exl3Residency) -> Result<Exper
     // Admit a fabric-bandwidth-delay window in pageable host RAM.
     let scratch = plan
         .scratch_bytes(catalog)?
-        .checked_mul(64)
+        .checked_mul(cuteafd_loader::EXL3_READ_SCRATCH_FACTOR)
         .context("EXL3 scratch overflow")?
         .max(cuteafd_loader::EXPERT_READ_WINDOW_BYTES);
     Ok(ExpertLoadBudget {
