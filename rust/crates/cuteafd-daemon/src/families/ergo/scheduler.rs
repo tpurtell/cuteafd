@@ -4,6 +4,7 @@
 pub(crate) use super::prefix::Placement;
 use super::prefix::{ErgoPrefix, RankCache};
 use crate::shared::{
+    prefill_packing::{self, Limits, MemberOutcome},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
     prefix::{CudaCopyEngine, PrefixArgs, Reader},
     probe,
@@ -74,6 +75,12 @@ pub(crate) trait Execution<'a> {
     fn end_unit(&mut self, unit: &Unit) -> Result<()>;
     fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
     fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
+    fn packed_limits(&self) -> Limits;
+    fn prefill_packed(
+        &mut self,
+        sequences: &mut [common::PrefillSeq<'_, Placement, NoDraft>],
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+    ) -> Result<Vec<Result<()>>>;
     fn verify(
         &mut self,
         sequences: &[(&mut Placement, &[u32])],
@@ -162,6 +169,33 @@ fn validate_append(pool: &RefPagePool, p: &Placement, rows: usize) -> Result<()>
         );
     }
     Ok(())
+}
+
+fn validate_packed_sequences(
+    sequences: &[common::PrefillSeq<'_, Placement, NoDraft>],
+    pool: &RefPagePool,
+    slots: usize,
+    limits: &Limits,
+) -> Result<Vec<prefill_packing::Segment>> {
+    ensure!(
+        !sequences.is_empty() && sequences.len() <= slots,
+        "Ergo packed submission exceeds admitted slots"
+    );
+    let mut unique_slots = std::collections::BTreeSet::new();
+    let mut chunks = Vec::with_capacity(sequences.len());
+    for s in sequences {
+        ensure!(
+            !s.neural && s.start == s.placement.len,
+            "Ergo packed submission frontier or neural state invalid"
+        );
+        ensure!(
+            s.placement.slot < slots && unique_slots.insert(s.placement.slot),
+            "Ergo packed members alias or exceed a request state slot"
+        );
+        validate_append(pool, s.placement, s.tokens.len())?;
+        chunks.push((s.start, s.tokens.len()));
+    }
+    prefill_packing::plan(&chunks, limits)
 }
 
 enum PrefillSink<'s> {
@@ -575,6 +609,19 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
                 .map(probe::ScoreLogits::Device))
         }
     }
+    fn packed_limits(&self) -> Option<Limits> {
+        Some(self.execution.borrow().packed_limits())
+    }
+    fn prefill_packed(
+        &self,
+        sequences: &mut [common::PrefillSeq<'_, Self::Placement, Self::Draft>],
+        pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        let limits = self.packed_limits().context("Ergo packed limits missing")?;
+        validate_packed_sequences(sequences, pool, self.shape.slots, &limits)?;
+        self.submit(|e| e.prefill_packed(sequences, on_logits))
+    }
     fn verify_device(
         &self,
         s: &mut [(&mut Placement, &[u32])],
@@ -775,6 +822,71 @@ mod tests {
         );
         assert_eq!(units[3].rows.end, 8257);
         assert!(units.iter().all(|u| u.layers == (0..64)));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefill_validation_enforces_slots_frontiers_cow_and_row_cap() -> Result<()> {
+        let mut pool = RefPagePool::new(32, 64);
+        let pages_a = pool.alloc(3)?;
+        let pages_b = pool.alloc(3)?;
+        let p_a = Placement {
+            slot: 0,
+            pages: pages_a,
+            len: 64,
+        };
+        let p_b = Placement {
+            slot: 1,
+            pages: pages_b,
+            len: 10,
+        };
+        let limits = Limits {
+            rows: 128,
+            chunk_rows: 128,
+            max_context: 1024,
+            taps: None,
+        };
+        let mut d0 = NoDraft;
+        let mut d1 = NoDraft;
+        let t_a = vec![1u32; 40];
+        let t_b = vec![2u32; 50];
+        let mut seqs = [
+            common::PrefillSeq {
+                placement: &mut p_a.clone(),
+                tokens: &t_a,
+                start: 64,
+                next: Some(9),
+                draft: &mut d0,
+                neural: false,
+            },
+            common::PrefillSeq {
+                placement: &mut p_b.clone(),
+                tokens: &t_b,
+                start: 10,
+                next: None,
+                draft: &mut d1,
+                neural: false,
+            },
+        ];
+        let segs = validate_packed_sequences(&seqs, &pool, 4, &limits)?;
+        assert_eq!(segs.len(), 2);
+        assert_eq!((segs[0].first, segs[0].rows), (0, 40));
+        assert_eq!((segs[1].first, segs[1].rows), (40, 50));
+
+        // Reject empty, aliased slots, frontier mismatch, neural drafter, or exceeded row budget.
+        assert!(validate_packed_sequences(&[], &pool, 4, &limits).is_err());
+        seqs[1].placement.slot = 0;
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        seqs[1].placement.slot = 1;
+        seqs[1].start = 11;
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        seqs[1].start = 10;
+        seqs[1].neural = true;
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        seqs[1].neural = false;
+        let huge = vec![3u32; 90];
+        seqs[1].tokens = &huge;
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
         Ok(())
     }
 }

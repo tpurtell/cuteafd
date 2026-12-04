@@ -18,9 +18,10 @@ use crate::shared::{
         device::{Allocation, Device, Stream},
     },
     peer_split::{DIRECT, PeerExchange, RankDevice},
+    prefill_packing::{self, Limits, MemberOutcome},
     prefill_pipeline::{FfnRoute, Unit},
     prefix::view,
-    qwen::scheduler::Verified,
+    qwen::scheduler::{PrefillSeq, Verified},
     rope::Table,
     spark_intake::SparkLink,
     token_io::{DeviceLogits, TokenSelector},
@@ -28,7 +29,7 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
-    ergo::{SwaCommitBatch, TpCombineBatch},
+    ergo::{AttentionFullBatch, HEAD_DIM, SwaCommitBatch, TpCombineBatch},
     programs::{Program, Programs, Scalar},
 };
 use cuteafd_loader::families::ergo::{
@@ -123,6 +124,12 @@ pub(crate) fn preload_wire(programs: &Programs<'_>, device: Device<'_>) -> Resul
     Quantizer::load(programs, device).map(|_| ())
 }
 
+#[derive(Clone, Copy)]
+struct PackedSegment {
+    first: usize,
+    rows: usize,
+}
+
 struct Work {
     rows: usize,
     live_rows: usize,
@@ -130,6 +137,7 @@ struct Work {
     origins: Vec<Origin>,
     shared_table: bool,
     kind: ExpertV2SourceKind,
+    segments: Vec<PackedSegment>,
 }
 
 pub(crate) struct Mounted<'r, 'a> {
@@ -471,6 +479,18 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 },
             );
         }
+        let mut seg_first = 0usize;
+        let segments: Vec<_> = sequences
+            .iter()
+            .map(|s| {
+                let seg = PackedSegment {
+                    first: seg_first,
+                    rows: s.rows,
+                };
+                seg_first += s.rows;
+                seg
+            })
+            .collect();
         self.works[wave] = Some(Work {
             rows,
             live_rows,
@@ -478,6 +498,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             origins,
             shared_table: shared,
             kind,
+            segments,
         });
         Ok(())
     }
@@ -501,6 +522,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         peer.push_to(0, DIRECT, src.ptr, dst.ptr, bytes)?;
         peer.wait(1, DIRECT)
     }
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_attention(
         r: &Rank<'a>,
         cache: &RankCache<'a>,
@@ -508,7 +530,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
         wave: usize,
         rows: usize,
         bank: usize,
+        decode_bank: usize,
         stride: usize,
+        q_row_bytes: usize,
+        segments: &[PackedSegment],
         shared: bool,
         full: bool,
     ) -> Result<()> {
@@ -546,14 +571,38 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let out = r.p("attention", wave)?;
         r.device().run(|| unsafe {
             if full {
-                r.core.attention.full(
-                    &post,
-                    r.m("page_table", bank)?,
-                    stride,
-                    shared,
-                    out,
-                    r.raw(),
-                )
+                if shared && segments.len() > 1 {
+                    let page_table = r.m("page_table", decode_bank)?;
+                    let mut batches = Vec::with_capacity(segments.len());
+                    for (seg_idx, seg) in segments.iter().enumerate() {
+                        let batch = AttentionFullBatch {
+                            rows: seg.rows,
+                            table_stride: stride,
+                            shared_page_table: true,
+                            q: view(post.query, seg.first * q_row_bytes, seg.rows * q_row_bytes)?,
+                            kv,
+                            positions: view(post.positions, seg.first * 8, seg.rows * 8)?,
+                            page_table: view(page_table, seg_idx * stride * 4, stride * 4)?,
+                            out: view(out, seg.first * q_row_bytes, seg.rows * q_row_bytes)?,
+                        };
+                        r.core.attention.validate_full(&batch)?;
+                        batches.push(batch);
+                    }
+                    r.core.attention.full_post_only(&post, r.raw())?;
+                    for batch in &batches {
+                        r.core.attention.full_attention(batch, r.raw())?;
+                    }
+                    Ok(())
+                } else {
+                    r.core.attention.full(
+                        &post,
+                        r.m("page_table", bank)?,
+                        stride,
+                        shared,
+                        out,
+                        r.raw(),
+                    )
+                }
             } else {
                 r.core.attention.sliding(
                     &post,
@@ -578,8 +627,12 @@ impl<'r, 'a> Mounted<'r, 'a> {
     }
 
     fn attn(&mut self, layer: usize, wave: usize) -> Result<()> {
-        let work = self.work(wave)?;
-        let (rows, bank, shared) = (work.rows, work.bank, work.shared_table);
+        let (rows, bank, shared, segments) = {
+            let work = self.work(wave)?;
+            (work.rows, work.bank, work.shared_table, work.segments.clone())
+        };
+        let decode_bank = self.step.decode_bank();
+        let q_row_bytes = (self.cfg.heads / self.ranks.len()) * HEAD_DIM * 2;
         let full = self.cfg.attention[layer] == ErgoAttention::Full;
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
@@ -591,7 +644,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     wave,
                     rows,
                     bank,
+                    decode_bank,
                     self.step.stride,
+                    q_row_bytes,
+                    &segments,
                     shared,
                     full,
                 )?;
@@ -625,7 +681,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     wave,
                     rows,
                     bank,
+                    decode_bank,
                     self.step.stride,
+                    q_row_bytes,
+                    &segments,
                     shared,
                     full,
                 )?;
@@ -1446,6 +1505,104 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             "Ergo unit already retired"
         );
         Ok(())
+    }
+    fn packed_limits(&self) -> Limits {
+        Limits {
+            rows: self.shape.unit_rows,
+            chunk_rows: self.shape.unit_rows,
+            max_context: self.shape.context,
+            taps: None,
+        }
+    }
+    fn prefill_packed(
+        &mut self,
+        sequences: &mut [PrefillSeq<'_, Placement, NoDraft>],
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        ensure!(
+            !self.graph_active,
+            "Ergo packed prefill during active graph cycle"
+        );
+        ensure!(
+            !sequences.is_empty()
+                && sequences.len() <= self.shape.slots
+                && sequences.len() <= self.step.decode_rows,
+            "Ergo packed prefill sequence count outside admitted slots"
+        );
+        let chunks: Vec<_> = sequences
+            .iter()
+            .map(|s| (s.start, s.tokens.len()))
+            .collect();
+        let segments = prefill_packing::plan(&chunks, &self.packed_limits())?;
+        let total_rows = segments.last().context("empty Ergo packed unit")?.end_row();
+        let needs_head: Vec<bool> = sequences.iter().map(|s| s.next.is_none()).collect();
+        let new_lens: Vec<usize> = sequences.iter().map(|s| s.start + s.tokens.len()).collect();
+        let mut tokens = Vec::with_capacity(total_rows);
+        for s in sequences.iter() {
+            tokens.extend_from_slice(s.tokens);
+        }
+        let begin = {
+            let metadata_seqs: Vec<_> = sequences
+                .iter()
+                .map(|s| Sequence {
+                    slot: s.placement.slot,
+                    start: s.start,
+                    rows: s.tokens.len(),
+                    pages: &s.placement.pages,
+                })
+                .collect();
+            self.begin(
+                0,
+                0,
+                &metadata_seqs,
+                &tokens,
+                None,
+                ExpertV2SourceKind::Prefill,
+                true,
+            )
+        };
+        if let Err(error) = begin {
+            self.works[0].take();
+            let _ = self.drain_ranks();
+            return Err(error);
+        }
+        let result = (|| -> Result<Vec<Result<()>>> {
+            for layer in 0..self.cfg.layers {
+                self.attn(layer, 0)?;
+                if layer == 0 {
+                    self.dense(layer, 0)?;
+                } else if layer <= self.onboarded {
+                    self.local_moe(layer, 0)?;
+                } else {
+                    let t = self.send(layer, 0)?;
+                    self.land(layer, 0, t)?;
+                }
+            }
+            let outcomes = prefill_packing::finish_members_selected(
+                segments.len(),
+                |i| needs_head[i],
+                |i| {
+                    let last = segments[i].end_row() - 1;
+                    self.logits(0, last..last + 1, None)
+                },
+                on_logits,
+            )?;
+            ensure!(
+                self.works[0].take().is_some(),
+                "Ergo packed prefill work retired unexpectedly"
+            );
+            self.complete()?;
+            Ok(outcomes)
+        })();
+        if result.is_ok() {
+            for (s, &len) in sequences.iter_mut().zip(&new_lens) {
+                s.placement.len = len;
+            }
+        } else {
+            self.works[0].take();
+            let _ = self.drain_ranks();
+        }
+        result
     }
     fn verify(
         &mut self,
