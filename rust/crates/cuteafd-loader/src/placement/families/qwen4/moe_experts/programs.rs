@@ -248,6 +248,9 @@ impl Receipt {
         let mut bindings = BTreeMap::new();
         for b in self.rank_bindings {
             let key = (b.world, b.rank, b.layer);
+            if b.owned_units != n || b.layer >= 41 {
+                return Err(bad());
+            }
             // Unit ownership depends on topology, independent of the physical role's SM.
             let rank = LayerUnits::new(super::ExpertHome::Spark { world: b.world, rank: b.rank }, b.layer)
                 .map_err(|_| bad())?;
@@ -255,12 +258,7 @@ impl Receipt {
             if rank.map().resident_units() != n || present * e.units != n || rank.program() != e.name {
                 return Err(bad());
             }
-            if b.owned_units != n
-                || !(1..=8).contains(&b.world)
-                || b.rank >= b.world
-                || b.layer >= 41
-                || bindings.insert(key, b).is_some()
-            {
+            if bindings.insert(key, b).is_some() {
                 return Err(bad());
             }
         }
