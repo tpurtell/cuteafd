@@ -1486,8 +1486,11 @@ impl ErgoRecipe<'_> {
     }
 }
 
-impl Recipe for ErgoRecipe<'_> {
-    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+impl ErgoRecipe<'_> {
+    /// Directly refused executor pins are distinct from failed fallback fits.
+    /// Keep this typed result separate from the later solver error instead of
+    /// inspecting the human-readable diagnostic (which can change independently).
+    fn check_executor_availability(&self, request: &Request) -> Result<(), Refusal> {
         let missing_package = self.local.is_unavailable();
         if let Some(reason) = &self.unavailable_spark_world {
             if missing_package || matches!(request.onboard, Pin::Exact(n) if n < self.routed_count as u64) {
@@ -1508,6 +1511,12 @@ impl Recipe for ErgoRecipe<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Called only after the executor availability gate.
+    fn prepare_available(&self, request: &Request) -> Result<Contract, Refusal> {
+        let missing_package = self.local.is_unavailable();
         if !(1..=2).contains(&self.gpus)
             || self.cfg.layers == 0
             || self.routed_count == 0
@@ -1622,13 +1631,20 @@ impl Recipe for ErgoRecipe<'_> {
     }
 }
 
+impl Recipe for ErgoRecipe<'_> {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.check_executor_availability(request)?;
+        self.prepare_available(request)
+    }
+}
+
 fn solve_sampled(
     request: Request,
     mut budgets: Vec<Budget>,
     recipe: &ErgoRecipe<'_>,
     pool: &PoolPolicy,
 ) -> Result<ResolvedPlan, Refusal> {
-    let mut contract = recipe.prepare(&request)?;
+    let mut contract = recipe.prepare_available(&request)?;
     for budget in &mut budgets {
         let [location] = budget.locations.as_slice() else {
             continue;
@@ -1698,21 +1714,19 @@ impl PreparedErgo<'_> {
             host,
         } = self;
         let started = std::time::Instant::now();
+        // Report an unsupported explicit selection directly. Any later error
+        // belongs to the admitted topology's fallback attempt.
+        recipe.check_executor_availability(&request)?;
         let solved = match solve_sampled(request, budgets, &recipe, &pool) {
             Ok(solved) => solved,
             Err(error) => {
                 if let Some(reason) = &recipe.unavailable_spark_world {
-                    if !error.to_string().contains(reason) {
-                        return Err(invalid(&format!("{reason}; all-local fallback refused: {error}")));
-                    }
+                    return Err(invalid(&format!("{reason}; all-local fallback refused: {error}")));
                 }
                 if let Some(reason) = local.refusal_message() {
-                    let detail = error.to_string();
-                    if !detail.contains(&reason) {
-                        return Err(invalid(&format!(
-                            "{reason}; all-Spark fallback refused: {error}"
-                        )));
-                    }
+                    return Err(invalid(&format!(
+                        "{reason}; all-Spark fallback refused: {error}"
+                    )));
                 }
                 return Err(error);
             }
@@ -1777,14 +1791,13 @@ mod tests {
             prefix_entries: 0,
             device_sampling: true,
         };
-        let spark_cap = 115 * GIB;
-        let make_budgets = |ranks: usize| {
+        let make_budgets = |ranks: usize, gpu_cap: u64, spark_cap: u64| {
             let mut b = (0..2)
                 .map(|gpu| {
                     planned_budget(
                         gpu,
-                        512 * GIB,
-                        512 * GIB,
+                        gpu_cap,
+                        gpu_cap,
                         crate::placement::reserve::gpu("ergo"),
                         crate::placement::ArchContext::for_device(
                             "sm_120",
@@ -1797,7 +1810,8 @@ mod tests {
             b.extend((0..ranks).map(|rank| spark_budget(rank as u8, spark_cap)));
             b
         };
-        let run_case = |unit_rows: u64, ranks: usize, onboard: Onboard| {
+        let run_with = |unit_rows: u64, ranks: usize, onboard: Onboard,
+                        gpu_cap: u64, spark_cap: u64, local: LocalPackage| {
             let prefill = PrefillPlan {
                 unit_rows,
                 waves: 1,
@@ -1818,7 +1832,7 @@ mod tests {
                 core: &core,
                 projections,
                 catalog,
-                budgets: make_budgets(ranks),
+                budgets: make_budgets(ranks, gpu_cap, spark_cap),
                 host,
                 prefill,
                 bf16_target_head: serving::BlasHead::Gemm,
@@ -1829,7 +1843,7 @@ mod tests {
                 context,
                 pool: pool.clone(),
                 partial_reply_formats: SparkReplyFormats::default(),
-                local: LocalPackage::Installed(134_283_968),
+                local,
                 fixed: Vec::new(),
                 decode_graphs: true,
             }
@@ -1849,6 +1863,9 @@ mod tests {
                     SparkReplyFormats::default(),
                 ))
         };
+
+        let run_case = |unit_rows, ranks, onboard| run_with(unit_rows, ranks, onboard,
+            512 * GIB, 115 * GIB, LocalPackage::Installed(134_283_968));
 
         // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
         // and charges zero Spark transport or partial-reply planes (including 4096-row >64 MiB frames).
@@ -1885,8 +1902,23 @@ mod tests {
                     .any(|item|item.group.starts_with("ergo.spark-link:")));
             }
             let refused = run_case(1024, ranks, Onboard::Layers(62)).err().expect("remote suffix must refuse");
-            assert!(refused.to_string().contains(&format!("Ergo Spark TP{ranks} refused")));
+            let reason = crate::families::ergo::NativeSparkFormat::Mxfp4.refusal(ranks);
+            assert_eq!(refused, invalid(&reason), "a direct refusal must not be wrapped as fallback failure");
+            let shortfall = run_with(1024, ranks, Onboard::Auto, 96 * GIB, 115 * GIB,
+                LocalPackage::Installed(134_283_968)).err().expect("all-local cannot fit");
+            assert!(matches!(shortfall, Refusal::InvalidFact(detail)
+                if detail.starts_with(&format!("Ergo component contract: {reason}; all-local fallback refused: "))));
         }
+
+        let missing = LocalPackage::Missing("test-native-package".into());
+        let reason = missing.refusal_message().unwrap();
+        let direct = run_with(1024, 4, Onboard::Layers(1), 96 * GIB, 115 * GIB, missing.clone())
+            .err().expect("explicit local needs package");
+        assert_eq!(direct, invalid(&format!("{reason}; an explicit 1 RTX expert layers was requested")));
+        let shortfall = run_with(1024, 4, Onboard::Auto, 96 * GIB, 64 * GIB, missing)
+            .err().expect("all-Spark cannot fit");
+        assert!(matches!(shortfall, Refusal::InvalidFact(detail)
+            if detail.starts_with(&format!("Ergo component contract: {reason}; all-Spark fallback refused: "))));
 
         // Contrasting partial Spark placement (12 local, 51 on Sparks) charges transport + partials.
         let partial = run_case(1024, 4, Onboard::Layers(12)).unwrap();
@@ -1905,5 +1937,24 @@ mod tests {
                 .any(|item| item.group == "Spark intake" && item.bytes > 0),
             "partial Spark placement must charge Spark partial reply planes"
         );
+        // The same accepted plan feeds the runtime's shared dashboard adapter.
+        // Check exact typed owner projection (not a second solve or live sample).
+        crate::placement::reserve::log_plan(&partial.solved, "ergo");
+        let inputs = cuteafd_ffi::memory_ledger::fault::inputs();
+        assert_eq!(inputs["pool_tokens"], partial.solved.pool_tokens);
+        let domains = inputs["memory_dashboard_plan"]["domains"].as_array().unwrap();
+        for budget in &partial.solved.budgets {
+            let domain = domains.iter().find(|domain| domain["id"] == budget.id).unwrap();
+            let expected = budget.locations.iter().flat_map(|location|
+                partial.solved.reservation_items_at(*location, Phase::Growth).unwrap()
+            ).collect::<Vec<_>>();
+            assert_eq!(domain["items"], serde_json::to_value(expected).unwrap());
+            if budget.id.starts_with("rtx") || budget.id.starts_with("spark") {
+                let owners: cuteafd_core::memory_policy::DeviceBreakdown = serde_json::from_value(
+                    inputs[format!("device.{}", budget.id)].clone()).unwrap();
+                assert_eq!(owners.device, budget.id);
+                assert!(owners.weights_bytes > 0, "resident owner ledger is absent");
+            }
+        }
     }
 }
