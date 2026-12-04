@@ -155,3 +155,102 @@ fn installed_snapshot_tokenizer_and_literal_shield_match_native_contract() -> an
     assert_eq!(ids.iter().filter(|&&id| id == 248).count(), 2); // structural system/user endings only
     Ok(())
 }
+
+fn assembled_tool_args(chunks: &[OutputChunk]) -> Vec<(String, String)> {
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            OutputChunk::ToolCallBegin => {}
+            OutputChunk::ToolCall { tool_name, arguments } => {
+                calls.push((tool_name.clone(), arguments.clone()));
+            }
+            OutputChunk::ToolArgumentsDelta { content } => {
+                calls.last_mut().expect("delta follows ToolCall").1.push_str(content);
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+#[test]
+fn stream_args_streams_deltas_before_close_and_matches_hold_byte_for_byte() {
+    let text = concat!(
+        "<ctrl1>Plan. <ctrl2>Checking ",
+        "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"query\":\"<ctrl4> 台北\",\"count\":2}}<ctrl4>",
+        "<ctrl3>{\"name\": \"refresh\", \"arguments\": {\"nested\": {\"k\": \"v\"}}}<ctrl4>done",
+        "<ctrl100>",
+    );
+    let opts = ErgoParserOptions { thinking: true, tools: Some(definitions()), stop_sequences: Vec::new() };
+    let mut hold = ErgoOutputParser::with_stream_args(opts.clone(), false);
+    let mut hold_chunks = hold.push(text);
+    hold_chunks.extend(hold.finish());
+    assert!(hold.error().is_none());
+    let hold_calls = assembled_tool_args(&hold_chunks);
+    assert_eq!(hold.tool_calls(), 2);
+
+    // Every single-cut split and single-character stream matches hold byte-for-byte.
+    for cut in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+        let mut streamed = ErgoOutputParser::with_stream_args(opts.clone(), true);
+        let mut chunks = streamed.push(&text[..cut]);
+        chunks.extend(streamed.push(&text[cut..]));
+        chunks.extend(streamed.finish());
+        assert!(streamed.error().is_none(), "cut={cut} {:?}", streamed.error());
+        assert_eq!(streamed.tool_calls(), 2);
+        assert_eq!(assembled_tool_args(&chunks), hold_calls, "cut={cut}");
+    }
+
+    // Prove argument deltas actually stream before the first `<ctrl4>` closes the call.
+    let close = text.find("<ctrl4>done").unwrap();
+    let mut incremental = ErgoOutputParser::with_stream_args(opts, true);
+    let mut saw_delta_before_close = false;
+    let mut chunks = Vec::new();
+    for (idx, ch) in text.char_indices() {
+        let step = incremental.push(&ch.to_string());
+        if idx < close && step.iter().any(|c| matches!(c, OutputChunk::ToolArgumentsDelta { .. })) {
+            saw_delta_before_close = true;
+        }
+        chunks.extend(step);
+    }
+    chunks.extend(incremental.finish());
+    assert!(saw_delta_before_close);
+    assert_eq!(assembled_tool_args(&chunks), hold_calls);
+}
+
+#[test]
+fn stream_args_handles_undeclared_names_and_truncated_calls_safely() {
+    let opts = ErgoParserOptions { tools: Some(definitions()), ..Default::default() };
+
+    // Undeclared tool name never leaks ToolCallBegin / ToolCall / deltas and errors cleanly.
+    let undeclared = "<ctrl3>{\"name\":\"other\",\"arguments\":{\"x\":1}}<ctrl4>";
+    let mut p_un = ErgoOutputParser::with_stream_args(opts.clone(), true);
+    let mut chunks = Vec::new();
+    for ch in undeclared.chars() {
+        chunks.extend(p_un.push(&ch.to_string()));
+    }
+    chunks.extend(p_un.finish());
+    assert!(chunks.is_empty());
+    assert_eq!(p_un.tool_calls(), 0);
+    assert!(p_un.error().is_some());
+
+    // Truncated streamed call fails cleanly and keeps tool_calls == 1 so finish/validator handles it.
+    let truncated = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"query\":\"abc";
+    let mut p_tr = ErgoOutputParser::with_stream_args(opts.clone(), true);
+    let mut tr_chunks = Vec::new();
+    for ch in truncated.chars() {
+        tr_chunks.extend(p_tr.push(&ch.to_string()));
+    }
+    tr_chunks.extend(p_tr.finish());
+    assert!(tr_chunks.iter().any(|c| matches!(c, OutputChunk::ToolCallBegin)));
+    assert!(tr_chunks.iter().any(|c| matches!(c, OutputChunk::ToolArgumentsDelta { .. })));
+    assert!(p_tr.error().is_some());
+    assert_eq!(p_tr.tool_calls(), 1);
+
+    // Extra outer keys after arguments close are rejected.
+    let extra = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{},\"extra\":1}<ctrl4>";
+    let mut p_ex = ErgoOutputParser::with_stream_args(opts, true);
+    let _ = p_ex.push(extra);
+    let _ = p_ex.finish();
+    assert!(p_ex.error().is_some());
+    assert_eq!(p_ex.tool_calls(), 1);
+}

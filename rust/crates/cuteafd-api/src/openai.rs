@@ -1142,11 +1142,11 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 else { Vec::new() };
             let prompt = encoding.render_literals(&raw, thinking.enabled, &tool_names,
                 &mut |text| shield.literal(text, &profile.literal_tokens)).map_err(Rejection::bad)?;
-            let parser = ergo::ErgoOutputParser::new(ergo::ErgoParserOptions {
+            let parser = ergo::ErgoOutputParser::with_stream_args(ergo::ErgoParserOptions {
                 thinking: thinking.enabled,
                 tools: offered.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone(),
-            });
+            }, stream_args);
             (prompt, Vec::new(), OutputProcessor::Ergo(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
