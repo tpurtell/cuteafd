@@ -42,6 +42,52 @@ fn whole_package(args: &EngineArgs, catalog: &OfficialV41Catalog) -> Result<std:
     }
 }
 
+/// Shared-engine coordinator ownership plan for Qwen4 MoE target and MTP sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoeOwnerMode {
+    None,
+    Whole,
+    Tp2,
+}
+
+struct MoeCoordinatorPlan {
+    target: usize,
+    plans: Vec<Vec<ExpertArena>>,
+    target_mode: MoeOwnerMode,
+    draft_mode: MoeOwnerMode,
+}
+
+impl MoeCoordinatorPlan {
+    fn has_local_sets(&self) -> bool {
+        self.target_mode != MoeOwnerMode::None || self.draft_mode != MoeOwnerMode::None
+    }
+}
+
+fn plan_moe_coordinator_sets(
+    cfg: &cuteafd_loader::families::qwen4::Qwen4Config,
+    layers: &[usize],
+    remote: &[usize],
+    gpus: usize,
+    mtp: bool,
+) -> Result<MoeCoordinatorPlan> {
+    ensure!((1..=2).contains(&gpus), "Qwen4 MoE coordinator supports 1 or 2 GPUs");
+    ensure!(layers.iter().copied().eq(0..layers.len()), "Qwen4 MoE onboards a contiguous target prefix");
+    ensure!(remote.iter().copied().eq(layers.len()..layers.len() + remote.len())
+        && layers.len() + remote.len() == cfg.layers,
+        "Qwen4 MoE Spark ranks hold every target layer past the onboarded prefix");
+    let target = layers.len();
+    let plans = (0..gpus)
+        .map(|rank| ExpertArena::assigned(cfg, MoeHome::Rtx { world: gpus, rank }, 0..target, mtp))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mode = |present: bool| match (present, gpus) {
+        (false, _) => MoeOwnerMode::None,
+        (true, 1) => MoeOwnerMode::Whole,
+        (true, 2) => MoeOwnerMode::Tp2,
+        _ => unreachable!(),
+    };
+    Ok(MoeCoordinatorPlan { target, plans, target_mode: mode(target > 0), draft_mode: mode(mtp) })
+}
+
 impl Opened {
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
@@ -185,42 +231,37 @@ impl Opened {
     /// Qwen4 MoE resident ranks: each coordinator GPU's target prefix and, with MTP, its
     /// MTP shard, delivered by the shared coordinator push (mounted outside a SparkNest
     /// namespace), bound to the linked role table by static rank geometry, and served by
-    /// the shared whole or TP2 RTX owner.
+    /// the shared whole or TP2 RTX owner (for both target layers and the MTP draft layer).
     fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
         let layers = candidate.layers.clone();
         admitted.validate_layers(&layers)?;
-        ensure!(layers.iter().copied().eq(0..layers.len()), "Qwen4 MoE onboards a contiguous target prefix");
         let gpus = devices.len();
         ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
             "Qwen4 MoE device, stream and program owners differ");
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts == cuteafd_loader::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
-        ensure!(remote.iter().copied().eq(layers.len()..layers.len() + remote.len())
-            && layers.len() + remote.len() == self.cfg.layers,
-            "Qwen4 MoE Spark ranks hold every target layer past the onboarded prefix");
         let mtp = admitted.draft_budget > 0;
-        ensure!(!mtp || gpus == 1, "Qwen4 MoE TP2 MTP experts have no shared draft owner yet");
+        let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &remote, gpus, mtp)?;
         let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
         // One statically selected capacity per rank: no live row count enters program selection.
         let rows = args.prefill_wave_rows().max(decode_rows);
-        let target = layers.len();
-        let plans = (0..gpus).map(|rank| ExpertArena::assigned(&self.cfg, MoeHome::Rtx { world: gpus, rank }, 0..target, mtp))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
-        let policy = PushPolicy::for_snapshot(source)?;
-        let experts = CoordinatorExperts::Qwen4Moe { sources: sources.clone(), world: gpus, target, mtp };
-        let mut pushed = match policy.plan(|| CoordinatorPush::prepare_alone(source, None, gpus, Some(experts)))? {
-            Some(push) => {
-                let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(devices.to_vec(), None, 0, None, || ());
-                policy.committed(pushed).context("Qwen4 MoE routed expert push")?
+        let mut pushed = if plan.has_local_sets() {
+            let policy = PushPolicy::for_snapshot(source)?;
+            let experts = CoordinatorExperts::Qwen4Moe { sources: sources.clone(), world: gpus, target: plan.target, mtp };
+            match policy.plan(|| CoordinatorPush::prepare_alone(source, None, gpus, Some(experts)))? {
+                Some(push) => {
+                    let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(devices.to_vec(), None, 0, None, || ());
+                    policy.committed(pushed).context("Qwen4 MoE routed expert push")?
+                }
+                None => None,
             }
-            None => None,
-        };
+        } else { None };
         let mut ranks = Vec::with_capacity(gpus);
-        for (rank, sets) in plans.iter().enumerate() {
+        for (rank, sets) in plan.plans.iter().enumerate() {
             let (device, linked) = (devices[rank], programs[rank]);
             let resident = match pushed.as_mut() {
                 Some(pushed) => {
@@ -229,36 +270,49 @@ impl Opened {
                     // Each rank generates its first_unit lookups from its own verified unit map.
                     let mut window = device.run(|| HostAllocation::new(device.library, LOOKUP_BYTES,
                         Tag::staging("qwen4moe/push/first_unit")))?;
-                    sets.iter().zip(delivered).map(|(plan, set)| ResidentExperts::adopt(set.qwen4moe()?,
-                        &mut window, plan, Registry::Linked, linked, rows)).collect::<Result<Vec<_>>>()?
+                    sets.iter().zip(delivered).map(|(set_plan, set)| ResidentExperts::adopt(set.qwen4moe()?,
+                        &mut window, set_plan, Registry::Linked, linked, rows)).collect::<Result<Vec<_>>>()?
                 }
-                None => sets.iter().map(|plan| ResidentExperts::mount(device, sources, plan, Registry::Linked,
+                None => sets.iter().map(|set_plan| ResidentExperts::mount(device, sources, set_plan, Registry::Linked,
                     linked, rows)).collect::<Result<Vec<_>>>()?,
             };
             ranks.push(resident);
         }
         let mut targets = Vec::with_capacity(gpus);
-        let mut draft = None;
+        let mut drafts = Vec::with_capacity(gpus);
         for mut sets in ranks {
-            if mtp { draft = sets.pop(); }
-            if target > 0 { targets.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE target set missing")?)?); }
+            if mtp { drafts.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE MTP set missing")?)?); }
+            if plan.target > 0 { targets.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE target set missing")?)?); }
             ensure!(sets.is_empty(), "unexpected Qwen4 MoE expert set");
         }
         use cuteafd_loader::plan::family::Family;
         let combine = cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
-        let local = match <[_; 2]>::try_from(targets) {
-            Ok(pair) => {
-                let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
-                    device: devices[rank].id, stream: streams[rank] });
+        let rank_devices = || [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
+            device: devices[rank].id, stream: streams[rank] });
+        let local = match (plan.target_mode, <[_; 2]>::try_from(targets)) {
+            (MoeOwnerMode::Tp2, Ok(pair)) => {
                 let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
-                Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library, ranks, pair,
-                    self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe")?)))
+                Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
+                    rank_devices(), pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe")?)))
             }
-            Err(mut whole) => whole.pop().map(|rank| rtx::pair::Whole::with_combine(&self.library, devices[0].id,
-                Box::new(rank), self.cfg.hidden, rows, combine)).transpose()?.map(engine::LocalRouted::Whole),
+            (MoeOwnerMode::Whole, Err(mut whole)) => Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(
+                &self.library, devices[0].id, Box::new(whole.pop().context("Qwen4 MoE whole target missing")?),
+                self.cfg.hidden, rows, combine)?)),
+            (MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
+            _ => anyhow::bail!("Qwen4 MoE target rank count differs from coordinator plan"),
         };
-        let mtp = draft.map(|set| rtx::pair::Whole::with_combine(&self.library, devices[0].id,
-            Box::new(Qwen4MoeRank::new(set)?), self.cfg.hidden, rows, combine)).transpose()?.map(engine::MtpExperts::Whole);
+        let mtp = match (plan.draft_mode, <[_; 2]>::try_from(drafts)) {
+            (MoeOwnerMode::Tp2, Ok(pair)) => {
+                let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
+                Some(engine::MtpExperts::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
+                    rank_devices(), pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe-mtp")?)))
+            }
+            (MoeOwnerMode::Whole, Err(mut whole)) => Some(engine::MtpExperts::Whole(rtx::pair::Whole::with_combine(
+                &self.library, devices[0].id, Box::new(whole.pop().context("Qwen4 MoE whole MTP missing")?),
+                self.cfg.hidden, rows, combine)?)),
+            (MoeOwnerMode::None, Err(empty)) if empty.is_empty() => None,
+            _ => anyhow::bail!("Qwen4 MoE MTP rank count differs from coordinator plan"),
+        };
         let mut transport = Vec::new();
         if !remote.is_empty() {
             let peers = parse_peers(args)?;
@@ -300,4 +354,90 @@ fn parse_peers(args: &EngineArgs) -> Result<Vec<std::net::SocketAddr>> {
 
 fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader::serving_capacity::PrefillShape>) -> usize {
     shape.map_or(args.prefill_rows, |shape| shape.unit_rows as usize).max(engine::DECODE_ROWS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader::families::qwen4::Qwen4Config;
+
+    fn moe_config() -> Result<Qwen4Config> {
+        let hf = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        Qwen4Config::from_moe_hf(&hf)
+    }
+
+    #[test]
+    fn tp2_mtp_coordinator_plan_partitions_layer_40_across_both_ranks() -> Result<()> {
+        let cfg = moe_config()?;
+        let target: Vec<usize> = (0..14).collect();
+        let remote: Vec<usize> = (14..40).collect();
+
+        // 2 RTX with onboarded target prefix + TP2 MTP.
+        let both = plan_moe_coordinator_sets(&cfg, &target, &remote, 2, true)?;
+        assert_eq!((both.target_mode, both.draft_mode), (MoeOwnerMode::Tp2, MoeOwnerMode::Tp2));
+        assert!(both.has_local_sets());
+        assert_eq!(both.plans.len(), 2);
+        let mut mtp_units = 0;
+        let mut mtp_fingerprints = Vec::new();
+        for (rank, sets) in both.plans.iter().enumerate() {
+            assert_eq!(sets.len(), 2, "rank {rank}: target + MTP sets");
+            assert_eq!(sets[0].layers.len(), 14);
+            assert_eq!(sets[1].layers.len(), 1);
+            let mtp_map = sets[1].layers[0].map();
+            assert_eq!((mtp_map.world, mtp_map.rank, mtp_map.layer), (2, rank, 40));
+            assert_eq!(mtp_map.resident_units(), 512);
+            assert_eq!(sets[1].layers[0].program(), "qwen4moe_w8a8_h2048_i512_u2");
+            mtp_units += mtp_map.resident_units();
+            mtp_fingerprints.push(mtp_map.fingerprint());
+        }
+        assert_eq!(mtp_units, 1024);
+        assert_ne!(mtp_fingerprints[0], mtp_fingerprints[1]);
+
+        // 2 RTX with 0 onboarded target layers (all 40 on Sparks) + TP2 MTP on the 2 RTX ranks.
+        let all_remote: Vec<usize> = (0..40).collect();
+        let draft_only = plan_moe_coordinator_sets(&cfg, &[], &all_remote, 2, true)?;
+        assert_eq!((draft_only.target_mode, draft_only.draft_mode), (MoeOwnerMode::None, MoeOwnerMode::Tp2));
+        assert!(draft_only.has_local_sets());
+        for (rank, sets) in draft_only.plans.iter().enumerate() {
+            assert_eq!(sets.len(), 1);
+            let mtp_map = sets[0].layers[0].map();
+            assert_eq!((mtp_map.world, mtp_map.rank, mtp_map.layer), (2, rank, 40));
+            assert_eq!(mtp_map.resident_units(), 512);
+        }
+
+        // 2 RTX with 0 onboarded target layers and MTP disabled skips coordinator push.
+        let none = plan_moe_coordinator_sets(&cfg, &[], &all_remote, 2, false)?;
+        assert_eq!((none.target_mode, none.draft_mode), (MoeOwnerMode::None, MoeOwnerMode::None));
+        assert!(!none.has_local_sets());
+        assert!(none.plans.iter().all(Vec::is_empty));
+
+        // 1 RTX keeps Whole ownership for both target and MTP (u4, 1024 units).
+        let whole = plan_moe_coordinator_sets(&cfg, &all_remote, &[], 1, true)?;
+        assert_eq!((whole.target_mode, whole.draft_mode), (MoeOwnerMode::Whole, MoeOwnerMode::Whole));
+        assert_eq!(whole.plans[0][1].layers[0].map().resident_units(), 1024);
+        assert_eq!(whole.plans[0][1].layers[0].program(), "qwen4moe_w8a8_h2048_i512_u4");
+
+        // Fail-closed on invalid GPU counts, gaps, or non-contiguous prefixes.
+        assert!(plan_moe_coordinator_sets(&cfg, &target, &remote, 0, true).is_err());
+        assert!(plan_moe_coordinator_sets(&cfg, &target, &remote, 3, true).is_err());
+        assert!(plan_moe_coordinator_sets(&cfg, &[1, 2], &(3..40).collect::<Vec<_>>(), 2, true).is_err());
+        assert!(plan_moe_coordinator_sets(&cfg, &target, &(15..40).collect::<Vec<_>>(), 2, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_bf16_owner_tp2_rows_match_shared_transport_layout() -> Result<()> {
+        for rows in [1u64, 64, 128, 4096] {
+            let layout = cuteafd_loader::serving_capacity::OwnerTp2Rows::with_partial(
+                2048, 8, rows, false, 2,
+            )?;
+            assert_eq!(layout.input, rows * 2048 * 2);
+            assert_eq!(layout.partial_bytes, rows * 2048 * 2);
+            assert_eq!(layout.reduction_bytes, rows * 2048 * 2);
+            assert!(layout.exchange_slot_bytes >= layout.bytes.max(layout.partial_bytes));
+        }
+        Ok(())
+    }
 }

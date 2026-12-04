@@ -114,8 +114,26 @@ fn remote_front_plane_bytes(rows: usize, hidden: usize, topk: usize, bf16: bool)
 /// The MTP layer stays resident locally even when backbone experts run on Sparks.
 pub(crate) enum MtpExperts<'a> {
     Whole(crate::shared::experts::rtx::pair::Whole<'a>),
+    Tp2(RefCell<OwnerTp2<'a>>),
     Fp8(Fp8Experts<'a>),
     Exl3(RefCell<crate::families::deepseek_v4::local::LocalExperts<'a>>),
+}
+impl MtpExperts<'_> {
+    pub(crate) fn wire(&self) -> bool {
+        match self {
+            Self::Whole(whole) => whole.uses_fp8_input(),
+            Self::Tp2(pair) => pair.borrow().wire,
+            Self::Fp8(_) => false,
+            Self::Exl3(_) => true,
+        }
+    }
+    pub(crate) fn layers(&self) -> Option<Vec<usize>> {
+        match self {
+            Self::Whole(whole) => Some(whole.layers.clone()),
+            Self::Tp2(pair) => Some(pair.borrow().experts[0].layers().to_vec()),
+            Self::Fp8(_) | Self::Exl3(_) => None,
+        }
+    }
 }
 
 /// Resident routed layers, independent of any Spark fallback.
@@ -165,6 +183,15 @@ impl HybridExperts<'_> {
             Some(LocalRouted::Tp2(pair)) => body(&pair.borrow().exchange).map(Some),
             _ => self.terminal.as_ref().map(body).transpose(),
         }
+    }
+    /// Visits every active TP2 peer exchange (target/terminal and TP2 MTP) for liveness,
+    /// abort publication, and terminal completion.
+    fn for_each_peer(&self, mut body: impl FnMut(&crate::shared::peer_split::PeerExchange<'_>) -> Result<()>) -> Result<()> {
+        self.with_peer(&mut body)?;
+        if let Some(MtpExperts::Tp2(pair)) = &self.mtp {
+            body(&pair.borrow().exchange)?;
+        }
+        Ok(())
     }
 }
 
@@ -1153,6 +1180,14 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(experts.local_layers == planned
             && experts.local.as_ref().map_or_else(Vec::new, LocalRouted::layers) == planned,
             "Qwen resident expert IDs differ from admitted homes");
+        if let Some(mtp) = &experts.mtp {
+            if matches!(mtp, MtpExperts::Tp2(_)) {
+                ensure!(self.gdn_banks.len() == 2, "Qwen TP2 MTP experts require two attention owners");
+            }
+            if let Some(layers) = mtp.layers() {
+                ensure!(layers == [self.cfg.layers], "Qwen MTP expert layer IDs differ from model");
+            }
+        }
         if self.gdn_banks.len() == 2 {
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
                 device: self.gdn_banks[rank].device.id, stream: self.gdn_banks[rank].stream });
@@ -1579,7 +1614,7 @@ impl<'a> Qwen4Engine<'a> {
             return Err(TerminalPeerError::Closed(self.terminal.get()).into());
         }
         if let Some(Experts::Hybrid(experts)) = &self.experts {
-            experts.with_peer(|peer| peer.require_live())?;
+            experts.for_each_peer(|peer| peer.require_live())?;
         }
         Ok(())
     }
@@ -1591,7 +1626,7 @@ impl<'a> Qwen4Engine<'a> {
         let result = teardown(&mut Teardown {
             abort: || {
                 if let Some(Experts::Hybrid(experts)) = &self.experts {
-                    experts.with_peer(|peer| {
+                    experts.for_each_peer(|peer| {
                         if peer.terminal_state() != TerminalState::Aborting {
                             let _scope = self.gdn_banks[0].device.enter()?;
                             peer.publish_abort()?;
@@ -1618,7 +1653,7 @@ impl<'a> Qwen4Engine<'a> {
             },
             finish: |drained| {
                 self.terminal.set(if drained { TerminalState::Drained } else { TerminalState::Retained });
-                if let Some(Experts::Hybrid(experts)) = &self.experts { let _ = experts.with_peer(|peer| { peer.finish_terminal(drained); Ok(()) }); }
+                if let Some(Experts::Hybrid(experts)) = &self.experts { let _ = experts.for_each_peer(|peer| { peer.finish_terminal(drained); Ok(()) }); }
             },
         });
         crate::shared::decode_graph::fatal_drain(result, "Qwen submission shutdown"); Ok(())
@@ -3579,10 +3614,8 @@ impl<'a> Qwen4Engine<'a> {
         let wire = match experts {
             Experts::Hybrid(experts) if index < self.cfg.layers && experts.local_layer(index) =>
                 experts.local.as_ref().context("Qwen resident expert owner")?.wire(),
-            Experts::Hybrid(experts) if index == self.cfg.layers => match &experts.mtp {
-                Some(MtpExperts::Whole(whole)) => whole.uses_fp8_input(),
-                other => matches!(other, Some(MtpExperts::Exl3(_))),
-            },
+            Experts::Hybrid(experts) if index == self.cfg.layers =>
+                experts.mtp.as_ref().is_some_and(MtpExperts::wire),
             Experts::Hybrid(_) => !self.spark_bf16,
             Experts::SharedOnly => false,
         };
@@ -3643,12 +3676,23 @@ impl<'a> Qwen4Engine<'a> {
                 ensure!(index == self.cfg.layers, "unknown Qwen expert layer {index}");
                 match experts.mtp.as_ref().context("Qwen independent MTP expert owner missing")? {
                     MtpExperts::Whole(whole) => {
+                        let input = if whole.uses_fp8_input() { crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr) }
+                            else { crate::shared::experts::rtx::ExpertInput::Bf16(w.live(&w.x, h * 2)) };
                         // SAFETY: target and MTP share one serialized owner-zero stream,
                         // and the shared scratch/output outlive both consumers.
-                        return unsafe { whole.enqueue(index, t, crate::shared::experts::rtx::ExpertInput::Fp8K32(w.wire.buffer.ptr),
+                        return unsafe { whole.enqueue(index, t, input,
                             crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr },
                             w.live_buffer(&w.shared, h * 2), w.live_buffer(&w.delta, h * 2), self.execution_stream(),
                             &mut || crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen MTP abort")) };
+                    }
+                    MtpExperts::Tp2(pair) => {
+                        ensure!(self.active_owner.get() == 0, "Qwen TP2 MTP experts run on head owner zero");
+                        let ptr = if pair.borrow().wire { w.wire.buffer.ptr } else { w.live(&w.x, h * 2) };
+                        let routes = crate::shared::experts::rtx::Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+                        // SAFETY: MTP runs on head owner zero; operands persist until both
+                        // exchange streams drain and OwnerTp2 serializes broadcast/reduce.
+                        return unsafe { pair.borrow_mut().enqueue(self.active_owner.get(), index, t,
+                            ptr, routes, w.live(&w.shared, h * 2), w.live(&w.delta, h * 2)) };
                     }
                     MtpExperts::Fp8(experts) => {
                         let resident = experts.index_of(index)?;
@@ -4709,5 +4753,43 @@ mod owner_state_tests {
         assert!(LayerStateMap::new(&kinds, &[0], 2).is_err());
         assert!(LayerStateMap::new(&[Gdn], &[2], 2).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn tp2_mtp_owner_participates_in_bf16_dispatch_and_terminal_peer_lifecycle() {
+        let source = include_str!("engine.rs");
+        let front = source.split_once("    fn moe_front(").unwrap().1
+            .split_once("    fn shared(").unwrap().0;
+        assert!(front.contains("experts.mtp.as_ref().is_some_and(MtpExperts::wire)"));
+        let dispatch = source.split_once("    fn moe_experts(").unwrap().1
+            .split_once("    fn remote_front(").unwrap().0;
+        // Whole MTP must select BF16 vs FP8 from uses_fp8_input(), never hardcoding Fp8K32.
+        let whole_arm = dispatch.split_once("MtpExperts::Whole(whole) =>").unwrap().1
+            .split_once("MtpExperts::Tp2(pair) =>").unwrap().0;
+        assert!(whole_arm.contains("whole.uses_fp8_input()"));
+        assert!(whole_arm.contains("ExpertInput::Bf16(w.live(&w.x, h * 2))"));
+        // TP2 MTP must run on head owner zero and honor wire/BF16 input selection.
+        let tp2_arm = dispatch.split_once("MtpExperts::Tp2(pair) =>").unwrap().1
+            .split_once("MtpExperts::Fp8(experts) =>").unwrap().0;
+        assert!(tp2_arm.contains("self.active_owner.get() == 0"));
+        assert!(tp2_arm.contains("pair.borrow().wire"));
+        assert!(tp2_arm.contains("pair.borrow_mut().enqueue("));
+        // Liveness, abort publication, and terminal completion must visit every peer exchange,
+        // including MtpExperts::Tp2.
+        let require = source.split_once("    pub(crate) fn require_live(").unwrap().1
+            .split_once("    fn shutdown_submission(").unwrap().0;
+        assert!(require.contains("experts.for_each_peer(|peer| peer.require_live())"));
+        let shutdown = source.split_once("    fn shutdown_submission(").unwrap().1
+            .split_once("    fn cancel_submission(").unwrap().0;
+        assert_eq!(shutdown.matches("experts.for_each_peer(").count(), 2);
+        let install = source.split_once("    pub fn install_hybrid(").unwrap().1
+            .split_once("    pub(crate) fn has_sparks(").unwrap().0;
+        assert!(install.contains("matches!(mtp, MtpExperts::Tp2(_))"));
+        assert!(install.contains("layers == [self.cfg.layers]"));
+        // Serving admission stays fail-closed for Qwen4 MoE pending post-v8 device measurements.
+        let mod_src = include_str!("mod.rs");
+        let media = mod_src.split_once("    pub(super) fn with_engine_media<T>").unwrap().1
+            .split_once("let requested =").unwrap().0;
+        assert!(media.contains("ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext"));
     }
 }
