@@ -18,7 +18,7 @@ impl Opened {
         let devices = [args.device, peer].map(|id| Device { library: &self.library, id });
         let _entry = devices[0].enter()?;
         for rank in 0..2 { devices[rank].run(|| self.library.cuda_enable_peer(devices[1-rank].id))?; }
-        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format);
+        let selected = |name: &str| super::programs::selected(self.cfg.architecture, name, args.kv_format);
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {

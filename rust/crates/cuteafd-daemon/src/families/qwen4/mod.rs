@@ -653,7 +653,7 @@ impl Opened {
         }
         // The family's own programs (`qwen4_*`), sampled as the runtime inventory: the image also carries
         // every other family's modules, which Qwen never launches.
-        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format);
+        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format);
         let device = self.library.cuda_get_device()?;
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &[device], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
             let (loaded, skipped) = programs.load_matching(|name| selected(name))?;

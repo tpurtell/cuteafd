@@ -1,4 +1,4 @@
-//! Qwen 3.8 Flash Next (qwen4_exp) coordinator over the exported qwen4_* programs.
+//! Shared hybrid Qwen coordinator with checkpoint-specific native program bindings.
 //!
 //! Four hyper-connection streams (BF16 `[rows, 4, H]`) run through every
 //! layer: the attention site's input (`hc_pre`, or the previous layer's fused
@@ -20,6 +20,8 @@
 //! rounded to BF16 as the reference), the shared expert with its sigmoid
 //! gate, and routed experts on this GPU (FP8/NVFP4 packages fully resident
 //! by default, EXL3 packages with their admitted resident window) or on the Sparks.
+use super::programs::{prefix, FixedProgram};
+use cuteafd_loader::families::qwen4::config::Qwen4Architecture;
 use super::weights::{Qwen4Head, Qwen4Layer, Qwen4Weights};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
@@ -953,7 +955,8 @@ impl<'a> Qwen4Engine<'a> {
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
         let decode_cap = if decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
-        let gdn_commit_program = if decode_rows <= DECODE_ROWS { "qwen4_gdn_commit" } else { "qwen4_gdn_commit_m128" };
+        let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
+        let gdn_commit_program = gdn_commit.name(cfg.architecture);
         ensure!(!ranks.is_empty() && ranks.len() <= 2, "Qwen supports one or two attention owners");
         ensure!(ranks.iter().all(|(device, _, _)| std::ptr::eq(device.library, library)),
             "Qwen attention owners use different native libraries");
@@ -967,22 +970,24 @@ impl<'a> Qwen4Engine<'a> {
         let quantize_grids = ranks.iter().map(|(device, _, _)|
             device.run(|| Ok(Fp8QuantizeGrid::new(library.sm_count()?, None)?))).collect::<Result<Vec<_>>>()?;
         ensure!(embedding.hidden() == cfg.hidden, "embedding rows of {} for hidden {}", embedding.hidden(), cfg.hidden);
+        // Whole-engine activation still requires admitted routed experts and architecture-specific weights.
         cfg.check_programs()?;
         for (_, programs, _) in ranks {
             super::programs::validate_all(&cfg, programs, max_context, kv_format)?;
         }
         let kv_record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim);
         let kv_suffix = kv_format.program_suffix();
+        let namespace = prefix(cfg.architecture);
         for (owner, (_, owner_programs, _)) in ranks.iter().enumerate() {
             for cap in [decode_cap, "m4096"] {
                 for layer in weights.layers.iter().enumerate()
                     .filter(|(global, _)| owners[*global] == owner).map(|(_, layer)| layer)
                     .chain(weights.mtp.iter().filter(|_| owner == 0).map(|m| &m.layer))
                     .filter(|layer| layer.attention == Qwen4Attention::Full) {
-                    owner_programs.spec(&format!("qwen4_sparse_gqa{kv_suffix}_{cap}"))?;
+                    owner_programs.spec(&format!("{namespace}sparse_gqa{kv_suffix}_{cap}"))?;
                     let stem = if Self::w8(layer) { "attn_projection_w8" } else { "attn_projection" };
-                    owner_programs.spec(&format!("qwen4_{stem}_{cap}"))?;
-                    owner_programs.spec(&format!("qwen4_attn_post{kv_suffix}"))?;
+                    owner_programs.spec(&format!("{namespace}{stem}_{cap}"))?;
+                    owner_programs.spec(&format!("{namespace}attn_post{kv_suffix}"))?;
                 }
             }
         }
@@ -1450,16 +1455,27 @@ impl<'a> Qwen4Engine<'a> {
         let records: usize = contexts.iter().flatten().map(|&n| n.min(SPARSE_TOPK)).sum();
         let hint = self.attention_plan.rows();
         let splits = if hint == 1 { 64 } else if hint <= 4 { 32 } else { 16 };
-        let program = self.kv_stem("sparse_gqa");
+        let program = self.kv_program("sparse_gqa");
         let record_bytes = self.kv_record_bytes;
         let cap = self.decode_cap();
-        crate::shared::speculation_trace::Deferred::new(move || serde_json::json!({"program": format!("qwen4_{program}_{cap}"),
-            "route": "selected_split", "physical_rows": rows, "splits": splits,
-            "qk_tile": [16, 32, 16], "pv_tile": [16, 256, 16], "kv_warps": 2,
+        let arch = self.cfg.architecture;
+        crate::shared::speculation_trace::Deferred::new(move || {
+            let mut trace = serde_json::json!({"program": format!("{program}_{cap}"), "physical_rows": rows,
             "record_bytes": record_bytes, "target_full_layers": full_layers,
             "logical_records_per_layer_upper_bound": records,
             "logical_record_bytes_upper_bound": records as u64 * record_bytes as u64 * full_layers as u64,
-            "traffic_scope": "target verify; exact for dense contexts, upper bound for sparse; excludes index/query, padding and MTP draft; not DRAM bytes"}))
+            "traffic_scope": "target verify; exact for dense contexts, upper bound for sparse; excludes index/query, padding and MTP draft; not DRAM bytes"});
+            if arch == Qwen4Architecture::Moe {
+                trace["route"] = serde_json::json!("direct");
+            } else {
+                trace["route"] = serde_json::json!("selected_split");
+                trace["splits"] = serde_json::json!(splits);
+                trace["qk_tile"] = serde_json::json!([16, 32, 16]);
+                trace["pv_tile"] = serde_json::json!([16, 256, 16]);
+                trace["kv_warps"] = serde_json::json!(2);
+            }
+            trace
+        })
     }
 
     pub fn captured_graphs(&self) -> usize {
@@ -1799,18 +1815,36 @@ impl<'a> Qwen4Engine<'a> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
         let h = self.cfg.hidden;
         let cap = if decode { self.decode_cap() } else { "m4096" };
-        let ple = if self.ple.as_ref().is_some_and(|p| p.fp8) { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" };
-        let mut scratch = 0;
-        for name in ["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(),
-            "qwen4_shared".into(), ple.into(), "qwen4_mtp_feedback".into(), format!("qwen4_gdn_{cap}"),
-            format!("qwen4_attn_projection_{cap}"), format!("qwen4_gdn_w8_{cap}"),
-            format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"),
-            format!("qwen4_{}_{cap}", self.kv_stem("sparse_gqa")), format!("qwen4_attn_o_{cap}")] {
-            if let Ok(bytes) = self.scratch(&name) {
-                scratch = usize::max(scratch, bytes);
+        let arch = self.cfg.architecture;
+        let namespace = prefix(arch);
+        let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
+            FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+        if self.ple.as_ref().is_some_and(|ple| ple.fp8) {
+            names.push(FixedProgram::PleFp8.name(arch).to_owned());
+        } else if arch == Qwen4Architecture::FlashNext {
+            names.push("qwen4_ple_bf16".to_owned());
+        } else {
+            ensure!(self.ple.is_none(), "Qwen4 MoE requires the checkpoint FP8 PLE table");
+        }
+        for stem in ["gdn", "attn_projection", "attn_o"] {
+            names.push(format!("{namespace}{stem}_{cap}"));
+            if arch == Qwen4Architecture::FlashNext {
+                names.push(format!("{namespace}{stem}_w8_{cap}"));
             }
         }
-        let topk_scratch = self.scratch(&format!("qwen4_index_topk_{cap}")).unwrap_or(0);
+        names.push(format!("{}_{cap}", self.kv_program("sparse_gqa")));
+        let mut scratch = 0;
+        for name in names {
+            // Flash Next also probes optional FP8 exports across its supported weight modes.
+            let bytes = self.scratch(&name);
+            scratch = scratch.max(if arch == Qwen4Architecture::Moe {
+                bytes?
+            } else { bytes.unwrap_or(0) });
+        }
+        let topk = self.scratch(&format!("{namespace}index_topk_{cap}"));
+        let topk_scratch = if arch == Qwen4Architecture::Moe {
+            topk?
+        } else { topk.unwrap_or(0) };
         let blocks = self.cfg.index_budget / BLOCK;
         let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
         let tables = super::admission::StepTableBytes::new(t, decode, self.pages, self.pool_pages, self.cfg.ple_rows())?;
@@ -2194,8 +2228,8 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn coordinator_packed_cap(&self, rows: usize) -> Result<usize> {
-        let inventory = super::programs::packed_inventory(
-            self.programs.names().filter(|name| cuteafd_loader::families::qwen4::selected_program(name, self.kv_format)))?;
+        let inventory = super::programs::packed_inventory(self.cfg.architecture,
+            self.programs.names().filter(|name| super::programs::selected(self.cfg.architecture, name, self.kv_format)))?;
         let cap = crate::shared::prefill_packing::coordinator_row_cap(self.programs, inventory, rows)?;
         Ok(super::programs::ple_packed_cap(cap, self.ple.is_some()))
     }
@@ -2440,9 +2474,9 @@ impl<'a> Qwen4Engine<'a> {
         if let (Some(state), Some(replay)) = (&self.ple_state, &self.ple_replay) {
             let bank = self.gdn_banks.iter().find(|bank| bank.device.id == state.device.id)
                 .context("Qwen PLE commit owner")?;
-            let ple_commit = if self.decode_rows <= DECODE_ROWS { "qwen4_ple_commit" } else { "qwen4_ple_commit_m128" };
+            let ple_commit = if self.decode_rows <= DECODE_ROWS { FixedProgram::PleCommit } else { FixedProgram::PleCommit128 };
             bank.device.run(|| {
-                let program = bank.programs.program(ple_commit, &["conv_state", "replay", "tables"])?;
+                let program = bank.programs.program(ple_commit.name(self.cfg.architecture), &["conv_state", "replay", "tables"])?;
                 // SAFETY: PLE pools and this bank's uploaded commit table belong to the same owner.
                 unsafe { program.launch(&[state.buffer.ptr, replay.buffer.ptr, bank.commit_tables.buffer.ptr],
                     &[i32s(n)?], bank.stream) }
@@ -2639,7 +2673,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         let rows = Scalar::I32(t as i32);
         let cap = if decode { self.decode_cap() } else { "m4096" };
-        self.run("qwen4_mtp_feedback", &[("hidden", src), ("hidden_rows", w.hidden_rows.buffer.ptr),
+        self.run(FixedProgram::Feedback.name(self.cfg.architecture), &[("hidden", src), ("hidden_rows", w.hidden_rows.buffer.ptr),
             ("embed", w.live(&w.x, self.cfg.hidden * 2)), ("norm_hidden", mtp.norm_hidden.buffer.ptr),
             ("norm_embed", mtp.norm_embed.buffer.ptr), ("fc_hidden", mtp.fc_hidden.buffer.ptr),
             ("fc_embed", mtp.fc_embed.buffer.ptr), ("streams", w.live(&w.streams[dst], HC * self.cfg.hidden * 2)),
@@ -2658,7 +2692,7 @@ impl<'a> Qwen4Engine<'a> {
             return Ok((Vec::new(), None));
         }
         let [norm, down, up] = &mtp.mixer;
-        self.run("qwen4_head", &[("streams", w.live(&w.streams[out], HC * self.cfg.hidden * 2)), ("norm", norm.buffer.ptr),
+        self.run(FixedProgram::Head.name(self.cfg.architecture), &[("streams", w.live(&w.streams[out], HC * self.cfg.hidden * 2)), ("norm", norm.buffer.ptr),
             ("w_down", down.buffer.ptr), ("w_up", up.buffer.ptr), ("out", w.live(&w.x, self.cfg.hidden * 2)),
             ("scratch", w.scratch.buffer.ptr)], &[rows])?;
         // The head rows, gathered contiguously into `delta`.
@@ -3074,7 +3108,7 @@ impl<'a> Qwen4Engine<'a> {
     /// `greedy` the rows' greedy tokens into `select` (decode graphs).
     fn mix_head(&self, w: &Workspace<'_>, streams: &Dev<'_>, rows: Scalar) -> Result<()> {
         let [norm, down, up] = &self.weights.mixer;
-        self.run("qwen4_head", &[("streams", w.live(streams, HC * self.cfg.hidden * 2)), ("norm", norm.buffer.ptr),
+        self.run(FixedProgram::Head.name(self.cfg.architecture), &[("streams", w.live(streams, HC * self.cfg.hidden * 2)), ("norm", norm.buffer.ptr),
             ("w_down", down.buffer.ptr), ("w_up", up.buffer.ptr), ("out", w.live(&w.x, self.cfg.hidden * 2)),
             ("scratch", w.scratch.buffer.ptr)], &[rows])
     }
@@ -3119,6 +3153,7 @@ impl<'a> Qwen4Engine<'a> {
                     x.cast_const(), head.buffer.ptr.cast_const(), Self::region(&w.logits, w.logit_offset.get() * vocab * 4, rows * vocab * 4).ptr.cast(), rows, self.execution_stream())
             },
             Qwen4Head::Fp8 { values, scales } => {
+                ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE needs its checkpoint BF16 vocabulary head");
                 for (first, n) in fp8_head_spans(rows) {
                     let input = x.cast::<u8>().wrapping_add(first * h * 2).cast();
                     let out = Self::region(&w.logits, (w.logit_offset.get() + first) * vocab * 4, n * vocab * 4).ptr;
@@ -3349,7 +3384,7 @@ impl<'a> Qwen4Engine<'a> {
         if self.cfg.ple_layers.contains(&index) {
             self.ple(w, &w.streams[*cur], layer, rows, spec)?;
         }
-        self.run("qwen4_hc_pre", &[("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)), ("norm", norm), ("w_di", di),
+        self.run(FixedProgram::HcPre.name(self.cfg.architecture), &[("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)), ("norm", norm), ("w_di", di),
             ("w_up", up), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("inject", w.live(&w.inject, HC * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
     }
@@ -3358,7 +3393,7 @@ impl<'a> Qwen4Engine<'a> {
     /// to the other buffer), then `site`'s input from them.
     fn post_pre(&self, w: &Workspace<'_>, cur: usize, layer: &Qwen4Layer<'_>, site: &str, rows: Scalar) -> Result<()> {
         let [norm, di, up] = Self::site(layer, site)?;
-        self.run("qwen4_hc_post_pre", &[("x", w.live(&w.delta, self.cfg.hidden * 2)), ("residual", w.live(&w.streams[cur], HC * self.cfg.hidden * 2)),
+        self.run(FixedProgram::HcPostPre.name(self.cfg.architecture), &[("x", w.live(&w.delta, self.cfg.hidden * 2)), ("residual", w.live(&w.streams[cur], HC * self.cfg.hidden * 2)),
             ("inject", w.live(&w.inject, HC * 2)), ("norm", norm), ("w_di", di), ("w_up", up),
             ("residual_out", w.live(&w.streams[cur ^ 1], HC * self.cfg.hidden * 2)), ("y", w.live(&w.x, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
@@ -3366,7 +3401,7 @@ impl<'a> Qwen4Engine<'a> {
 
     /// `delta` into streams `cur` alone (written to the other buffer).
     fn post(&self, w: &Workspace<'_>, cur: &mut usize, rows: Scalar) -> Result<()> {
-        self.run("qwen4_hc_post", &[("x", w.live(&w.delta, self.cfg.hidden * 2)), ("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)),
+        self.run(FixedProgram::HcPost.name(self.cfg.architecture), &[("x", w.live(&w.delta, self.cfg.hidden * 2)), ("residual", w.live(&w.streams[*cur], HC * self.cfg.hidden * 2)),
             ("inject", w.live(&w.inject, HC * 2)), ("out", w.live(&w.streams[*cur ^ 1], HC * self.cfg.hidden * 2))], &[rows])?;
         *cur ^= 1;
         Ok(())
@@ -3389,7 +3424,10 @@ impl<'a> Qwen4Engine<'a> {
         let table = self.ple.as_ref().context("PLE layer without the n-gram table")?;
         let state = self.ple_state.as_ref().context("PLE conv state")?;
         let replay = self.ple_replay.as_ref().context("PLE replay record")?;
-        let name = if table.fp8 { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" };
+        let name = if table.fp8 { FixedProgram::PleFp8.name(self.cfg.architecture) } else {
+            ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
+            "qwen4_ple_bf16"
+        };
         // Mapped: the step's rows were gathered in id order, so identity ids read them.
         let (gathered, local) = w.ple_rows.as_ref().context("PLE layer without gathered-row workspace")?;
         let (ids, gathered) = (local.buffer.ptr, gathered.buffer.ptr);
@@ -3430,12 +3468,13 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
-    fn kv_stem(&self, stem: &str) -> String {
-        format!("{stem}{}", self.kv_format.program_suffix())
+    fn kv_program(&self, stem: &str) -> String {
+        format!("{}{stem}{}", prefix(self.cfg.architecture), self.kv_format.program_suffix())
     }
 
-    fn program(layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
-        if Self::w8(layer) { format!("qwen4_{stem}_w8_{cap}") } else { format!("qwen4_{stem}_{cap}") }
+    fn program(&self, layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
+        let namespace = prefix(self.cfg.architecture);
+        if Self::w8(layer) { format!("{namespace}{stem}_w8_{cap}") } else { format!("{namespace}{stem}_{cap}") }
     }
 
     fn gdn(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str, spec: bool)
@@ -3454,7 +3493,7 @@ impl<'a> Qwen4Engine<'a> {
             pointers.push(("replay", replay));
         }
         pointers.push(("scratch", w.scratch.buffer.ptr));
-        let name = Self::program(layer, "gdn", cap);
+        let name = self.program(layer, "gdn", cap);
         if decode {
             self.run(&name, &pointers, &[rows, Scalar::I32(i32::from(spec))])
         } else {
@@ -3486,7 +3525,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
         pointers.push(("scratch", w.scratch.buffer.ptr));
-        self.run(&Self::program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+        self.run(&self.program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
         // The BF16 projection is the prefix of the same scratch allocation used by the fused producer.
         let pointers = [("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
@@ -3495,16 +3534,16 @@ impl<'a> Qwen4Engine<'a> {
             ("pool_slots", w.row_table(&w.pool_slots, 8)), ("kv_cache", cache), ("token_keys", keys),
             ("index_cache", blocks), ("query", w.query.buffer.ptr), ("gate", w.gate.buffer.ptr),
             ("index_q", w.index_q.buffer.ptr)];
-        self.run(&format!("qwen4_{}", self.kv_stem("attn_post")), &pointers, &[rows])?;
+        self.run(&self.kv_program("attn_post"), &pointers, &[rows])?;
         if tables.long {
-            self.run(&format!("qwen4_index_topk_{cap}"), &[("index_q", w.index_q.buffer.ptr),
+            self.run(&format!("{}index_topk_{cap}", prefix(self.cfg.architecture)), &[("index_q", w.index_q.buffer.ptr),
                 ("positions", w.row_table(&w.positions, 8)), ("index_cache", blocks),
                 ("page_table", pages.pools), ("output_indices", w.blocks.buffer.ptr),
                 ("scratch", w.topk_scratch.buffer.ptr)], &[rows, Scalar::I32(tables.pool_stride as i32)])?;
         }
-        self.run("qwen4_index_expand", &[("positions", w.row_table(&w.positions, 8)), ("blocks", w.blocks.buffer.ptr),
+        self.run(FixedProgram::IndexExpand.name(self.cfg.architecture), &[("positions", w.row_table(&w.positions, 8)), ("blocks", w.blocks.buffer.ptr),
             ("indices", w.indices.buffer.ptr), ("lengths", w.lengths.buffer.ptr)], &[rows])?;
-        self.run(&format!("qwen4_{}_{cap}", self.kv_stem("sparse_gqa")), &[("query", w.query.buffer.ptr), ("kv_cache", cache),
+        self.run(&format!("{}_{cap}", self.kv_program("sparse_gqa")), &[("query", w.query.buffer.ptr), ("kv_cache", cache),
             ("positions", w.row_table(&w.positions, 8)), ("page_table", pages.pages),
             ("indices", w.indices.buffer.ptr), ("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)],
             &[rows, Scalar::I32(pages.width as i32), Scalar::I32(tables.page_stride as i32),
@@ -3512,7 +3551,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("gate", w.gate.buffer.ptr)];
         pointers.extend(Self::projection(layer, "w_o")?);
         pointers.extend([("out", w.live(&w.delta, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)]);
-        self.run(&Self::program(layer, "attn_o", cap), &pointers, &self.w8_scalars(layer, rows, cap))
+        self.run(&self.program(layer, "attn_o", cap), &pointers, &self.w8_scalars(layer, rows, cap))
     }
 
     /// Router, shared expert and routed experts; leaves `bf16(routed + shared)` in `delta`.
@@ -3529,7 +3568,7 @@ impl<'a> Qwen4Engine<'a> {
         let h = self.cfg.hidden;
         let experts = self.experts.as_ref().with_context(|| format!(
             "layer {index} needs routed experts: pass --local-experts, Spark --peers or --shared-only"))?;
-        self.run("qwen4_router_scores", &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
+        self.run(FixedProgram::Scores.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w", layer.ptr("gate")?),
             ("logits", w.router_logits.buffer.ptr)], &[rows])?;
         // SAFETY: logits and route outputs are live buffers of `t` rows.
         unsafe {
@@ -3549,6 +3588,7 @@ impl<'a> Qwen4Engine<'a> {
         };
         if wire {
             let grid = self.quantize_grids[self.active_owner.get()].blocks(t, h);
+            ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE expert bindings require BF16 input");
             self.run("qwen4_expert_input_quant", &[("source_ptr", w.live(&w.x, self.cfg.hidden * 2)), ("values_ptr", w.wire.buffer.ptr),
                 // SAFETY: the scale rows follow the payload inside each wire row.
                 ("scale_rows_ptr", unsafe { w.wire.buffer.ptr.cast::<u8>().add(h) }.cast()),
@@ -3558,7 +3598,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn shared(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar) -> Result<()> {
-        self.run("qwen4_shared", &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w_gate_up", layer.ptr("shared.w_gate_up")?),
+        self.run(FixedProgram::Shared.name(self.cfg.architecture), &[("x", w.live(&w.x, self.cfg.hidden * 2)), ("w_gate_up", layer.ptr("shared.w_gate_up")?),
             ("w_down", layer.ptr("shared.w_down")?), ("out", w.live(&w.shared, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)],
             &[rows])
     }
@@ -3637,7 +3677,7 @@ impl<'a> Qwen4Engine<'a> {
                 return Ok(());
             }
         }
-        self.run("qwen4_add", &[("a", w.routed.buffer.ptr), ("b", w.live(&w.shared, self.cfg.hidden * 2)), ("out", w.live(&w.delta, self.cfg.hidden * 2))],
+        self.run(FixedProgram::Add.name(self.cfg.architecture), &[("a", w.routed.buffer.ptr), ("b", w.live(&w.shared, self.cfg.hidden * 2)), ("out", w.live(&w.delta, self.cfg.hidden * 2))],
             &[rows])
     }
 
