@@ -455,6 +455,62 @@ mod tests {
         Ok(())
     }
 
+    /// The widened package's expected role table (sparkinfer origin/work/agy/qwen4-wide-spark-267-fork
+    /// 29eac503 inventories, reconciled by the #269 post-wide qualification kit's check.py into
+    /// expected-role-ids.json, SHA-256 335984ca...). No pin is bumped: the linked role roots await
+    /// integration, so the real-header study keeps the old roles' five missing TP5/4096 programs.
+    #[test]
+    fn widened_role_ids_cover_every_tp5_prefill_rank() -> anyhow::Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use std::collections::{BTreeMap, BTreeSet};
+        const KIT: &str = include_str!("../../../../../tests/fixtures/qwen4_moe_expected_role_ids.json");
+        assert_eq!(format!("{:x}", Sha256::digest(KIT)),
+            "335984ca5c7c77b600bef52e1296bc2e5796c50e42f3debf2ca1991b18d40431");
+        let kit: Value = serde_json::from_str(KIT)?;
+        let g = crate::families::qwen4::config::Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        for (role, arch) in [("coordinator", 120u32), ("spark", 121)] {
+            let entry = &kit["roles"][role];
+            assert_eq!(entry["sm"], arch);
+            // Every expected table name is the receipt-derived routed name the linker binds.
+            let mut table = BTreeMap::new();
+            for row in entry["expected_table_rows"].as_array().unwrap() {
+                let geometry = row["geometry"].as_str().unwrap();
+                let key: Vec<usize> = geometry.strip_prefix(&format!("sm{arch}-r")).unwrap()
+                    .split(['-', 'u', 'n']).filter(|part| !part.is_empty()).map(str::parse).collect::<Result<_, _>>()?;
+                let receipt = row["receipt_sha256"].as_str().unwrap();
+                let digest: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&receipt[2 * i..2 * i + 2], 16)).collect::<Result<_, _>>()?;
+                assert_eq!(row["table_name"], format!("qwen4moe_fp8_{}", URL_SAFE_NO_PAD.encode(digest)), "{geometry}");
+                let old = row["old_role_contains"].as_bool().unwrap();
+                assert!(table.insert((key[0], key[1], key[2]), old).is_none(), "{geometry}");
+            }
+            assert_eq!(table.len(), 32);
+            assert_eq!(table.values().filter(|old| **old).count(), 13);
+            // TP5/4096, zero onboard: each Spark rank holds every target layer and the MTP layer.
+            let mut missing_old = BTreeSet::new();
+            for rank in 0..5 {
+                let arenas = ExpertArena::assigned(&g, ExpertHome::Spark { world: 5, rank }, 0..40, true)?;
+                let layers: Vec<_> = arenas.iter().flat_map(|arena| &arena.layers).collect();
+                assert_eq!(layers.len(), 41);
+                for layer in layers {
+                    let map = layer.map();
+                    let key = (4096, map.experts.iter().map(Vec::len).max().unwrap_or_default(), map.resident_units());
+                    let old = table.get(&key).unwrap_or_else(|| panic!("{role}: no widened program for {key:?}"));
+                    if !old {
+                        missing_old.insert(rank);
+                    }
+                    if map.layer == 0 {
+                        assert_eq!(key, (4096, 1, if rank == 4 { 204 } else { 205 }));
+                    }
+                }
+            }
+            // The old roles lack a 4096 program on every one of the five Spark ranks.
+            assert_eq!(missing_old.len(), 5, "{role}");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "set CUTEAFD_QWEN4_MOE_NATIVE_INDEX and CUTEAFD_QWEN4_MOE_NATIVE_ROOT to native offline exports"]
     fn exported_geometry_objects_bind_all_actual_rank_maps() -> anyhow::Result<()> {
