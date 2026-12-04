@@ -2,7 +2,7 @@
 //! scheduler takes the joined first-request sample after request retirement.
 use crate::shared::{console, inventory::RuntimeInventory};
 use anyhow::{Result, ensure};
-use cuteafd_loader::placement::{Placement, graph_reserve::Resolved};
+use cuteafd_loader::placement::{families::ergo::AdmittedErgo, graph_reserve::Resolved};
 use cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ pub(crate) fn publish_inputs(
     native: &Path,
     manifest: &Path,
     inventory: &RuntimeInventory,
-    placement: &Placement,
+    admitted: &AdmittedErgo,
     shape: super::scheduler::Shape,
     sparks: usize,
     prefill: PrefillPlan,
@@ -29,12 +29,21 @@ pub(crate) fn publish_inputs(
         !inventory.gpus.is_empty() && inventory.gpus.len() == policies.len(),
         "Ergo readiness provenance lacks preweight inventory"
     );
+    let placement = &admitted.placement;
+    // Shared planner emits alias-free growth owners, device breakdowns and
+    // KV geometry from the allocating plan. Without these rows the existing
+    // Ready/First reconciler has provenance but nothing to join it to.
+    cuteafd_loader::placement::reserve::log_plan(&admitted.solved, "ergo");
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version":1,"family":"ergo","source_commit":env!("CUTEAFD_BUILD_COMMIT"),"source_dirty":env!("CUTEAFD_BUILD_DIRTY"),
             "toolchain":env!("CUTEAFD_BUILD_TOOLCHAIN"),"native_sha256":hash(native)?,"programs_sha256":hash(manifest)?,
             "layout":format!("snapshot/{}; ranks/{}; sparks/{}; C{}; pool/{}",snapshot.display(),inventory.gpus.len(),sparks,shape.slots,placement.pool_tokens),
-            "devices":inventory.gpus,"spark_world":sparks,"onboard_layers":placement.onboard_layers,"prefill":{"unit_rows":prefill.unit_rows,"waves":prefill.waves,"span_rows":prefill.span_rows},
+            "devices":inventory.gpus,"device_sample_phase":"after native preload before weight allocation",
+            "spark_world":sparks,"onboard_layers":placement.onboard_layers,"spark_layers":admitted.spark.spark_layers,
+            "prefill":{"unit_rows":prefill.unit_rows,"waves":prefill.waves,"span_rows":prefill.span_rows},
+            "decode_rows":shape.decode_rows,"context_tokens":shape.context,"pool_tokens":placement.pool_tokens,
+            "host_cache_bytes":admitted.host.prefix_bytes,
             "graph_basis":{"basis":"bytes","enabled":graphs,"reserve_policy":policies}
         }
     }));
@@ -205,6 +214,38 @@ mod tests {
         Location,
         serving::{SelectorOwners, ServingOwners},
     };
+    #[test]
+    fn publication_uses_allocating_plan_before_weights_and_retains_shared_sampling() {
+        let serve = include_str!("serve.rs");
+        let publish = serve.find("super::ready::publish_inputs(").unwrap();
+        let cache = serve.find("RankCache::allocate(").unwrap();
+        assert!(publish < cache);
+        assert!(serve[publish..cache].contains("library.loaded_path()"));
+        assert!(serve[publish..cache].contains("&admitted,"));
+        assert!(include_str!("ready.rs").contains("reserve::log_plan(&admitted.solved,"));
+        assert_eq!(serve.matches(r#"memory_report::log("ready")"#).count(), 1);
+        // The Ergo adapter enters the same post-retire First hook used by
+        // Qwen-family runtimes, rather than instating another sample point.
+        assert!(include_str!("scheduler.rs").contains("common::schedule("));
+    }
+
+    #[test]
+    fn console_layout_retains_admitted_topology_and_eos() -> Result<()> {
+        let layout = console_layout("Ergo".into(), PathBuf::from("official"), vec![2, 3], 2, 4, 16, 15)?;
+        let json = layout.json(false);
+        assert_eq!(layout.eos, vec![2, 3]);
+        assert_eq!(json["family"], "ergo");
+        assert_eq!(json["text"], false);
+        assert_eq!(json["concurrency"], 16);
+        assert_eq!(json["lanes"], 1);
+        assert_eq!(json["extra"]["rtx_resident_layers"], 15);
+        assert_eq!(json["extra"]["spark_routed_layers"], 48);
+        assert_eq!(json["extra"]["kv_heads_per_rank"], 4);
+        assert!(json["speculator"].is_null());
+        assert_eq!(layout.steps[0].rows[0].0, "round.cycle");
+        Ok(())
+    }
+
     #[test]
     fn selector_keys_follow_generic_allocating_recipe_not_family_private_prefix() -> Result<()> {
         for (rank, rows) in [(0, 16), (1, 64)] {
