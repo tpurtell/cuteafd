@@ -4,7 +4,7 @@ use crate::shared::{
     prefix::{budget::HostMemory, PrefixArgs},
     token_io::SelectPlacement,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 #[cfg(test)]
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
@@ -147,6 +147,7 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use clap::Parser;
     #[derive(Parser)]
     struct Cli {
@@ -250,6 +251,7 @@ mod tests {
 #[cfg(test)]
 mod parity {
     use super::*;
+    use anyhow::Context;
     use clap::Parser;
     use cuteafd_loader::plan::{
         layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
@@ -333,7 +335,7 @@ mod parity {
             ])?
             .prefix;
             prefix.resolve_entries(4);
-            let policy = super::super::graphs::reserve(world)?;
+            let policy = super::super::graphs::reserve(world, true)?;
             let live = solve(
                 input.checkpoint(),
                 Settings {

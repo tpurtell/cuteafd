@@ -155,8 +155,10 @@ impl<'a> Runtime<'a> {
         &self,
         members: &[(&Placement, &[u32])],
         pool: Option<&RefPagePool>,
+        for_decode: bool,
+        padded_rows: usize,
         cycle: Option<Cycle>,
-    ) -> Result<(usize, Vec<UnitSegment>)> {
+    ) -> Result<(usize, Vec<UnitSegment>, Tables, Vec<u32>)> {
         let base = &self.engine.ranks[0];
         let cap = &base.cache.layout;
         let mut segments = Vec::with_capacity(members.len());
@@ -198,9 +200,14 @@ impl<'a> Runtime<'a> {
                 head: false,
             });
         }
+        let count = tokens.len();
+        ensure!(padded_rows >= count, "LFM3 padded rows below live token count");
+        if padded_rows > count {
+            tokens.resize(padded_rows, 0);
+        }
         let mut tables = Tables::new(
             &segments,
-            tokens.len(),
+            padded_rows,
             base.work.context,
             cap.ring,
             cap.pages,
@@ -212,12 +219,11 @@ impl<'a> Runtime<'a> {
                 })
             },
         )?;
-        if cycle.is_some() {
+        tables.decode = for_decode;
+        if for_decode || cycle.is_some() {
             tables.decode_stride(cap.pages, base.work.context)?;
         }
-        self.engine
-            .forward_mode(&tables, &tokens, &segments, cycle)?;
-        Ok((tokens.len(), segments))
+        Ok((count, segments, tables, tokens))
     }
     fn head(&self, range: std::ops::Range<usize>, live: usize) -> Result<DeviceLogits> {
         let rows = range.len();
@@ -250,12 +256,39 @@ impl<'a> Runtime<'a> {
             self.recurrent(&snapshots, true)?;
             *self.pending.borrow_mut() = snapshots;
         }
-        let (count, _) = self.packed(
+        let raw_count: usize = members.iter().map(|(_, i)| i.len()).sum();
+        let padded_rows = if cycle.is_some() {
+            self.verify_bucket_rows(raw_count, speculative)
+        } else {
+            raw_count
+        };
+        let (count, segments, tables, tokens) = self.packed(
             &members.iter().map(|(p, i)| (&**p, *i)).collect::<Vec<_>>(),
             Some(pool),
+            true,
+            padded_rows,
             cycle,
         )?;
-        let logits = self.head(0..count, count)?;
+        let phase = if speculative { "verify" } else { "decode" };
+        let buffer = self.engine.verify_and_head(
+            &tables,
+            &tokens,
+            &segments,
+            0..padded_rows,
+            padded_rows,
+            cycle,
+            phase,
+            members.len(),
+            count,
+        )?;
+        let logits = DeviceLogits {
+            ptr: buffer.ptr,
+            rows: count,
+            vocab: 128000,
+            stride: 128000,
+            stream: self.engine.ranks[0].stream.raw,
+            greedy: None,
+        };
         if !speculative {
             for (p, tokens) in members {
                 p.len += tokens.len()
@@ -391,7 +424,10 @@ impl<'a> Backend<'a> for Runtime<'a> {
             logit_rows <= tokens.len(),
             "invalid LFM3 prefill logit range"
         );
-        let (n, _) = self.packed(&[(p, tokens)], Some(pool), None)?;
+        let (n, segments, tables, padded_tokens) =
+            self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
+        self.engine
+            .forward_mode(&tables, &padded_tokens, &segments, None)?;
         let logits = (logit_rows > 0)
             .then(|| self.head(n - logit_rows..n, n))
             .transpose()?;
@@ -415,7 +451,10 @@ impl<'a> Backend<'a> for Runtime<'a> {
             logit_rows <= tokens.len(),
             "invalid LFM3 scored prefill range"
         );
-        let (live, _) = self.packed(&[(p, tokens)], Some(pool), None)?;
+        let (live, segments, tables, padded_tokens) =
+            self.packed(&[(p, tokens)], Some(pool), false, tokens.len(), None)?;
+        self.engine
+            .forward_mode(&tables, &padded_tokens, &segments, None)?;
         p.len += live;
         if logit_rows == 0 {
             return Ok(None);
@@ -453,14 +492,19 @@ impl<'a> Backend<'a> for Runtime<'a> {
                 .all(|s| s.start == s.placement.len && !s.neural),
             "invalid LFM3 packed member frontier or drafter"
         );
-        let (count, segments) = self.packed(
+        let total_rows: usize = sequences.iter().map(|s| s.tokens.len()).sum();
+        let (count, segments, tables, padded_tokens) = self.packed(
             &sequences
                 .iter()
                 .map(|s| (&*s.placement, s.tokens))
                 .collect::<Vec<_>>(),
             Some(pool),
+            false,
+            total_rows,
             None,
         )?;
+        self.engine
+            .forward_mode(&tables, &padded_tokens, &segments, None)?;
         for (s, span) in sequences.iter_mut().zip(&segments) {
             s.placement.len = span.tokens.end;
         }
@@ -498,7 +542,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         self.verify(s, false, pool, None)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        rows
+        bucket_rows(rows, self.decode_rows)
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> Deferred {
         let contexts = contexts.to_vec();
@@ -553,7 +597,11 @@ impl<'a> Backend<'a> for Runtime<'a> {
             self.recurrent(&rollback, false)?;
         }
         if !replay.is_empty() {
-            self.packed(&replay, None, None)?;
+            let replay_rows: usize = replay.iter().map(|(_, t)| t.len()).sum();
+            let (_, segments, tables, padded_tokens) =
+                self.packed(&replay, None, true, replay_rows, None)?;
+            self.engine
+                .forward_mode(&tables, &padded_tokens, &segments, None)?;
         }
         for (s, p) in v.iter_mut().zip(saved.iter()) {
             s.placement.len = p.len + s.kept.map_or(0, |(n, _)| n);
@@ -569,5 +617,30 @@ impl<'a> Backend<'a> for Runtime<'a> {
             pending.swap_remove(index);
         }
         Ok(())
+    }
+}
+
+pub(crate) fn bucket_rows(rows: usize, decode_rows: usize) -> usize {
+    crate::shared::decode_graph::row_bucket(rows).min(decode_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bucket_rows;
+
+    #[test]
+    fn verify_bucket_rows_quantizes_and_clamps_to_decode_budget() {
+        for (rows, expected) in [
+            (1, 1),
+            (2, 4),
+            (4, 4),
+            (5, 16),
+            (16, 16),
+            (17, 64),
+            (64, 64),
+        ] {
+            assert_eq!(bucket_rows(rows, 64), expected, "rows={rows}");
+        }
+        assert_eq!(bucket_rows(17, 32), 32);
     }
 }

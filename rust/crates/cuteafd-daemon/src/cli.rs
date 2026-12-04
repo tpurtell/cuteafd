@@ -254,8 +254,8 @@ pub(crate) enum Commands {
     #[command(hide = true)]
     GlmGolden(crate::families::glm5::GoldenArgs),
     /// Run the private LFM3 RTX development coordinator.
-    #[command(hide = true)]
-    Lfm3Serve(crate::families::lfm3::serve::Args),
+    #[command(hide = true, name = "serve-lfm3", alias = "lfm3-serve")]
+    ServeLfm3(crate::families::lfm3::serve::Args),
     /// Score a private LFM3 RTX target on exact vendor-generated positions.
     #[command(hide = true)]
     Lfm3Golden(crate::families::lfm3::golden::Args),
