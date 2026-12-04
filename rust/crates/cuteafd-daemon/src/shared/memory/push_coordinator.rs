@@ -25,6 +25,14 @@ pub(crate) struct CoordinatorExpertPlan {
     pub layout: ArenaLayout,
     pub validation: ValidationLayout,
     pub scales: super::push_native::ScalePlan,
+    /// A Qwen4 MoE rank set: its unit-major arena delivered as one region.
+    pub qwen4moe: Option<Qwen4MoeSet>,
+}
+
+/// One Qwen4 MoE coordinator rank set and the checkpoint its entries are read from.
+pub(crate) struct Qwen4MoeSet {
+    pub sources: std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>,
+    pub arena: cuteafd_loader::placement::families::qwen4::moe_experts::ExpertArena,
 }
 
 impl CoordinatorExpertPlan {
@@ -44,7 +52,7 @@ impl CoordinatorExpertPlan {
         let plan = super::push_exlr8::RankPlan::new(catalog.snapshot(), manifest, layers, world, gpu, admitted)?;
         let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
         Ok(Self { residencies: Vec::new(), exlr8: plan.residencies, native: Vec::new(), native_layers: Vec::new(), fp8: None,
-            layers: layers.to_vec(), gpu, world, layout: plan.layout, validation, scales: Default::default() })
+            layers: layers.to_vec(), gpu, world, layout: plan.layout, validation, scales: Default::default(), qwen4moe: None })
     }
 
     /// Whole (world 1) EXL3 residencies on one coordinator GPU, backbone
@@ -71,7 +79,20 @@ impl CoordinatorExpertPlan {
         let layout = layout.with_validation(validation.bytes(), validation.bytes())?;
         let world = residencies.first().map_or(1, |r| r.world);
         Ok(Self { residencies, exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None, layers, gpu, world,
-            layout, validation, scales: Default::default() })
+            layout, validation, scales: Default::default(), qwen4moe: None })
+    }
+
+    /// A Qwen4 MoE rank set (target prefix or MTP shard of coordinator `gpu`): the plan's
+    /// one named backing, with only the first_unit lookups generated on the receiving rank.
+    pub fn qwen4moe(set: Qwen4MoeSet, gpu: usize) -> Result<Self> {
+        let layout = crate::shared::experts::qwen4_moe::push_layout(&set.arena)?;
+        let validation = ValidationLayout::exl3(&[], layout.bytes() as u64, usize::MAX)?;
+        let maps = set.arena.layers.iter().map(|layer| layer.map()).collect::<Vec<_>>();
+        let world = maps.first().context("empty Qwen4 MoE rank set")?.world;
+        ensure!(maps.iter().all(|map| map.world == world && map.rank == gpu), "Qwen4 MoE set differs from its GPU");
+        Ok(Self { residencies: Vec::new(), exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None,
+            layers: maps.iter().map(|map| map.layer).collect(), gpu, world, layout, validation,
+            scales: Default::default(), qwen4moe: Some(set) })
     }
 
     /// Native MXFP4 halves: each layer's four planes for intermediate half
@@ -118,7 +139,7 @@ impl CoordinatorExpertPlan {
             let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
             return Ok(Self { residencies: Vec::new(), exlr8: Vec::new(), native: Vec::new(),
                 native_layers: selections.to_vec(), layers: selected.iter().map(|&(layer, _)| layer).collect(),
-                gpu, world, layout: plan.layout.clone(), validation, scales: Default::default(), fp8: Some(plan) });
+                gpu, world, layout: plan.layout.clone(), validation, scales: Default::default(), fp8: Some(plan), qwen4moe: None });
         }
         let nvfp4 = catalog.nvfp4().is_some();
         let mut seen = Vec::new();
@@ -154,7 +175,7 @@ impl CoordinatorExpertPlan {
         let layout = layout.with_generated(generated)?;
         let scales = super::push_native::ScalePlan::selected(catalog, scale_layers)?;
         Ok(Self { residencies: Vec::new(), exlr8: Vec::new(), native, native_layers: selections.to_vec(),
-            fp8: None, layers: Vec::new(), gpu, world: 1, layout, validation, scales })
+            fp8: None, layers: Vec::new(), gpu, world: 1, layout, validation, scales, qwen4moe: None })
     }
 
     /// EXLR8 keeps its source/index metadata through serving and constructs one
@@ -221,21 +242,28 @@ impl CoordinatorExpertPlan {
     pub fn logical_bytes(&self) -> u64 { self.scales.logical_bytes(&self.layout) }
 
     /// Entries for group rank `rank` (the coordinator GPU's rank in the group).
+    #[cfg(test)]
     pub fn append(&self, builder: &mut Builder, catalog: &OfficialV41Catalog, rank: u32) -> Result<()> {
         self.append_at(builder, catalog, rank, 0)
     }
 
     /// As `append`, with this plan's logical space starting at `base` of the
     /// rank's (the coordinator's dense operands come first).
+    #[cfg(test)]
     pub fn append_at(&self, builder: &mut Builder, catalog: &OfficialV41Catalog, rank: u32, base: u64) -> Result<()> {
-        self.append_split(builder, catalog, rank, base, base + self.layout.bytes() as u64)
+        self.append_split(builder, Some(catalog), rank, base, base + self.layout.bytes() as u64)
     }
 
     /// Device planes and host validation/staging have independent rank offsets.
     /// Multiple separately retired arenas share one contiguous device prefix.
-    pub fn append_split(&self, builder: &mut Builder, catalog: &OfficialV41Catalog,
+    /// Catalog-backed packages need `catalog`; a Qwen4 MoE set reads its own sources.
+    pub fn append_split(&self, builder: &mut Builder, catalog: Option<&OfficialV41Catalog>,
         rank: u32, base: u64, host: u64) -> Result<()> {
         ensure!(host >= base + self.layout.bytes() as u64, "expert host tail overlaps device planes");
+        if let Some(set) = &self.qwen4moe {
+            return set.sources.append_push(&set.arena, builder, rank, base);
+        }
+        let catalog = catalog.context("coordinator expert push needs the expert catalog")?;
         if let Some(plan) = &self.fp8 {
             return plan.append_tensors(builder, &catalog.fp8().context("FP8 expert headers absent")?.for_coordinator(),
                 rank, self.world, if self.world == 1 { 0 } else { self.gpu }, base);
@@ -279,12 +307,12 @@ impl CoordinatorExpertPlan {
     }
 
     /// This rank's checked entries alone, against a group of `world` ranks.
-    pub fn checked(&self, catalog: &OfficialV41Catalog, root: &std::path::Path, world: usize, rank: usize)
+    pub fn checked(&self, catalog: Option<&OfficialV41Catalog>, root: &std::path::Path, world: usize, rank: usize)
         -> Result<CheckedPlan> {
         let mut arenas = vec![0; world];
         *arenas.get_mut(rank).context("coordinator rank outside group")? = self.logical_bytes();
         let mut builder = Builder::new(root, arenas);
-        self.append(&mut builder, catalog, u32::try_from(rank)?)?;
+        self.append_split(&mut builder, catalog, u32::try_from(rank)?, 0, self.layout.bytes() as u64)?;
         Ok(builder.finish()?)
     }
 }

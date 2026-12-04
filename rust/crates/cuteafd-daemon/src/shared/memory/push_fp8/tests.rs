@@ -218,7 +218,7 @@ fn coordinator_whole_and_tp2_selected_planes_match_mount_after_spark_ranks() -> 
                     assert_eq!(plan.layers, [layer]);
                     let fp8 = plan.fp8.as_ref().unwrap();
                     let group_rank = 6 + shard;
-                    let checked = plan.checked(&catalog, root.path(), 8, group_rank)?;
+                    let checked = plan.checked(Some(&catalog), root.path(), 8, group_rank)?;
                     assert!(checked.plan.entries.iter().all(|entry| entry.rank == group_rank as u32));
                     let mut image = landed(&checked, root.path(), group_rank)?;
                     spread_packed(fp8, &mut image);
@@ -280,7 +280,7 @@ fn qwen_absolute_draft_is_a_full_checkpoint_set_on_either_physical_gpu() -> Resu
             assert!(CoordinatorExpertPlan::native_selected(source, &[ExpertLayer::BackboneFull { layer: 1 }],
                 gpu, full.layout.bytes() - 1).is_err());
             for (plan, source, world, shard) in [(&backbone, &catalog, 2, gpu), (&full, source, 1, 0)] {
-                let checked = plan.checked(source, root.path(), 8, 6 + gpu)?;
+                let checked = plan.checked(Some(source), root.path(), 8, 6 + gpu)?;
                 let mut image = landed(&checked, root.path(), 6 + gpu)?;
                 spread_packed(plan.fp8.as_ref().unwrap(), &mut image);
                 // The backbone source is shared by both independently retired sets.

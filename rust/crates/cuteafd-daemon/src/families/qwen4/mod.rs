@@ -307,6 +307,8 @@ pub(crate) struct Opened {
     /// Complete routed headers for local ownership or exact Spark admission;
     /// bundled MTP experts remain coordinator-local with Spark peers.
     pub experts: Option<cuteafd_loader::OfficialV41Catalog>,
+    /// Qwen4 MoE routed sources: the validated publication inventory and its tensor offsets.
+    pub moe: Option<std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>>,
 }
 
 impl Opened {
@@ -587,15 +589,17 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());
-    let geometry = match cfg.architecture {
+    let (geometry, moe) = match cfg.architecture {
         Qwen4Architecture::FlashNext => {
             cfg.check_programs()?;
-            cuteafd_core::ExpertGeometry::QWEN4
+            (cuteafd_core::ExpertGeometry::QWEN4, None)
         }
         Qwen4Architecture::Moe => {
             // The strict publication inventory: every header, extent and module exclusion.
-            cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8::inspect(&args.snapshot)?;
-            cuteafd_core::ExpertGeometry::QWEN4_MOE
+            let sources = cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources::open(
+                &args.snapshot)?;
+            ensure!(sources.inventory().geometry == cfg, "Qwen4 MoE inventory differs from its configuration");
+            (cuteafd_core::ExpertGeometry::QWEN4_MOE, Some(std::sync::Arc::new(sources)))
         }
     };
     // The expert geometry is process-wide and must be fixed before the native
@@ -612,7 +616,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
-    Ok(Opened { checkpoint, cfg, library, experts })
+    Ok(Opened { checkpoint, cfg, library, experts, moe })
 }
 
 impl Opened {
@@ -800,8 +804,8 @@ impl Opened {
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         if args.shared_only {
             engine.set_experts(engine::Experts::SharedOnly);
-        } else if self.experts.is_some() {
-            let experts = self.load_hybrid(args, &[device], &[stream], &admitted_experts)?;
+        } else if self.experts.is_some() || self.moe.is_some() {
+            let experts = self.load_hybrid(args, &[device], &[stream], &[&programs], &admitted_experts)?;
             engine.install_hybrid(experts, &admitted_experts.placement, cuteafd_loader::placement::HopSpec {
                 storage: cuteafd_loader::placement::HopStorage::ReceiveSlots,
                 row_bytes: self.cfg.hc_width() as u64 * 2, rows: args.prefill_rows as u64,

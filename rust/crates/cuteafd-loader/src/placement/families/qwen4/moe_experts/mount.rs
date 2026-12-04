@@ -18,6 +18,7 @@ pub const SOURCE_STAGING_BYTES: usize = HIDDEN * (4 * UNIT);
 pub const UNIT_STAGING_BYTES: usize = HIDDEN * UNIT;
 
 /// Tensor inventory and byte offsets always refer to the same validated checkpoint.
+#[derive(Debug)]
 pub struct ExpertSources {
     checkpoint: Checkpoint,
     inventory: Qwen4MoeFp8,
@@ -51,13 +52,15 @@ impl ExpertSources {
         })
     }
 
-    /// Offer the same source windows directly to the shared push planner.
+    /// Offer the same source windows directly to the shared push planner, with the
+    /// arena starting at `base` of the destination rank's logical space.
     /// first_unit is generated from the verified rank map on the receiving rank.
     pub fn append_push(
         &self,
         arena: &ExpertArena,
         builder: &mut Builder,
         destination_rank: u32,
+        base: u64,
     ) -> Result<()> {
         arena.validate_mount()?;
         for layer in &arena.layers {
@@ -69,7 +72,7 @@ impl ExpertSources {
                             image,
                             Destination {
                                 rank: destination_rank,
-                                offset: offset as u64,
+                                offset: base + offset as u64,
                                 bytes: image.destination_bytes as u64,
                             },
                         )?;
@@ -510,7 +513,7 @@ mod tests {
             );
         }
         let mut builder = Builder::new(&snapshot, vec![target.layout.bytes() as u64]);
-        sources.append_push(&target, &mut builder, 0)?;
+        sources.append_push(&target, &mut builder, 0, 0)?;
         let plan = builder.finish()?;
         assert_eq!(plan.plan.entries.len(), 128 * 6);
         let lookup = target.layout.view("0.first_unit").unwrap();
@@ -521,6 +524,13 @@ mod tests {
             .iter()
             .all(|e| e.dst_base >= (lookup.offset() + lookup.bytes()) as u64));
         assert_eq!(plan.totals.rank_bytes, vec![(delivered - lookup.bytes()) as u64]);
+        // A set placed later in the rank's logical space shifts every destination, nothing else.
+        let base = 1 << 20;
+        let mut shifted = Builder::new(&snapshot, vec![base + target.layout.bytes() as u64]);
+        sources.append_push(&target, &mut shifted, 0, base)?;
+        let shifted = shifted.finish()?;
+        assert_eq!(shifted.plan.entries.len(), plan.plan.entries.len());
+        assert!(shifted.plan.entries.iter().zip(&plan.plan.entries).all(|(s, e)| s.dst_base == e.dst_base + base));
         // A genuine MTP member has its own source namespace and absolute rotation layer 40.
         let mtp = sources
             .inventory()

@@ -120,6 +120,8 @@ pub(crate) enum PushedExperts<'a> {
     Exlr8(Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>),
     Native(Vec<crate::shared::experts::layer::ExpertWeights<'a>>),
     Fp8(Vec<crate::shared::experts::fp8::Fp8Layer<'a>>),
+    /// One Qwen4 MoE rank set's delivered arena; its lookups are generated on adoption.
+    Qwen4Moe(crate::shared::memory::weight_arena::DeliveredArena<'a>),
 }
 
 impl<'a> Default for PushedExperts<'a> {
@@ -127,12 +129,16 @@ impl<'a> Default for PushedExperts<'a> {
 }
 
 impl<'a> PushedExperts<'a> {
-    pub fn len(&self) -> usize { match self { Self::Exl3(w) => w.len(), Self::Native(w) => w.len(), Self::Exlr8(w) => w.len(), Self::Fp8(w) => w.len() } }
+    pub fn len(&self) -> usize { match self { Self::Exl3(w) => w.len(), Self::Native(w) => w.len(), Self::Exlr8(w) => w.len(),
+        Self::Fp8(w) => w.len(), Self::Qwen4Moe(_) => 1 } }
     pub fn exl3(self) -> Result<Vec<crate::shared::experts::exl3::Exl3Weights<'a>>> {
         match self { Self::Exl3(w) => Ok(w), _ => anyhow::bail!("non-EXL3 TP2 halves where EXL3 expected") }
     }
     pub fn exlr8(self) -> Result<Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>> {
         match self { Self::Exlr8(w) => Ok(w), _ => anyhow::bail!("non-EXLR8 TP2 halves where EXLR8 expected") }
+    }
+    pub fn qwen4moe(self) -> Result<crate::shared::memory::weight_arena::DeliveredArena<'a>> {
+        match self { Self::Qwen4Moe(arena) => Ok(arena), _ => anyhow::bail!("non-Qwen4-MoE payload where a Qwen4 MoE set expected") }
     }
     pub fn fp8(self) -> Result<Vec<crate::shared::experts::fp8::Fp8Layer<'a>>> {
         match self { Self::Fp8(w) => Ok(w), _ => anyhow::bail!("non-FP8-family payload where FP8-family expected") }
@@ -229,8 +235,8 @@ pub(crate) fn receive_rank<'a, D: PushDestination<Delivered = ()>>(
     client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: (u64, u64),
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<PushedExperts<'a>>> {
-    receive_sets_rank(device, tp2.into_iter().collect(), dense, rank, client, stream, credentials,
-        slots, slot_bytes)?.map(single_set).transpose()
+    receive_sets_rank(device, tp2.into_iter().map(|(catalog, plan, checked)| (Some(catalog), plan, checked)).collect(),
+        dense, rank, client, stream, credentials, slots, slot_bytes)?.map(single_set).transpose()
 }
 
 fn single_set(mut sets: Vec<PushedExperts<'_>>) -> Result<PushedExperts<'_>> {
@@ -241,7 +247,7 @@ fn single_set(mut sets: Vec<PushedExperts<'_>>) -> Result<PushedExperts<'_>> {
 #[allow(clippy::too_many_arguments)]
 fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     device: crate::shared::memory::device::Device<'a>,
-    tp2: Vec<(&OfficialV41Catalog, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
+    tp2: Vec<(Option<&OfficialV41Catalog>, CoordinatorExpertPlan, &CheckedPlan)>, dense: Option<DenseRank<D>>, rank: usize,
     client: &cuteafd_loader::push_load::PushClient, stream: &mut std::net::TcpStream, credentials: (u64, u64),
     slots: usize, slot_bytes: usize,
 ) -> Result<Option<Vec<PushedExperts<'a>>>> {
@@ -296,6 +302,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
         let delivered = delivered.unwrap_or_default();
         ensure!(tp2.len() == delivered.len(), "expert-set delivery count differs from plans");
         tp2.into_iter().zip(delivered).map(|((catalog, plan, _), delivered)| {
+        if plan.qwen4moe.is_some() { return Ok(PushedExperts::Qwen4Moe(delivered)); }
         if let Some(fp8) = &plan.fp8 {
             let initialize = fp8.layers.iter().map(|layer| match &layer.initialize {
                 push_initialize::Layer::Fp8 { widen, scalars, scalar_convention, inputs, expand } => push_initialize::Layer::Fp8 {
@@ -318,6 +325,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                 crate::shared::experts::exlr8::Exlr8Weights::from_push(ready.clone(), region, layout, budget)
             }).collect::<Result<Vec<_>>>().map(PushedExperts::Exlr8);
         }
+        let catalog = catalog.context("coordinator expert push needs the expert catalog")?;
         if !plan.native.is_empty() {
             // Native halves: the Spark native post-Done plane transform, then views.
             let mut scalar_offset = 0;
@@ -413,6 +421,10 @@ pub(crate) enum CoordinatorExperts {
     Native { owners: Vec<WholeOwner> },
     /// Independently retired expert sets, in publication order on every GPU.
     Sets(Vec<CoordinatorExperts>),
+    /// Qwen4 MoE rank sets of every coordinator GPU (world `world`): the target prefix
+    /// `0..target` and, with `mtp`, the MTP shard, read from the checkpoint's own sources.
+    Qwen4Moe { sources: std::sync::Arc<cuteafd_loader::placement::families::qwen4::moe_experts::mount::ExpertSources>,
+        world: usize, target: usize, mtp: bool },
 }
 
 impl CoordinatorExperts {
@@ -426,6 +438,7 @@ impl CoordinatorExperts {
                 "coordinator TP2 budgets require two ranks"),
             Self::Exlr8 { budgets, .. } => ensure!(budgets.len() == gpus,
                 "coordinator EXLR8 budgets differ from dense ranks"),
+            Self::Qwen4Moe { world, .. } => ensure!(*world == gpus, "Qwen4 MoE rank sets differ from coordinator ranks"),
             Self::Whole { owners } | Self::Native { owners } => {
                 ensure!(!owners.is_empty(), "whole coordinator push needs expert owners");
                 let mut ranks = std::collections::BTreeSet::new();
@@ -438,13 +451,31 @@ impl CoordinatorExperts {
         Ok(())
     }
 
-    fn plans(&self, catalog: &OfficialV41Catalog, gpu: usize) -> Result<Vec<CoordinatorExpertPlan>> {
+    /// Whether any set reads the checkpoint's expert catalog.
+    fn needs_catalog(&self) -> bool {
+        match self {
+            Self::Sets(sets) => sets.iter().any(Self::needs_catalog),
+            Self::Qwen4Moe { .. } => false,
+            _ => true,
+        }
+    }
+
+    fn plans(&self, catalog: Option<&OfficialV41Catalog>, gpu: usize) -> Result<Vec<CoordinatorExpertPlan>> {
         match self {
             Self::Sets(sets) => sets.iter().try_fold(Vec::new(), |mut plans, set| {
                 plans.extend(set.plans(catalog, gpu)?);
                 Ok(plans)
             }),
-            _ => Ok(self.plan(catalog, gpu)?.into_iter().collect()),
+            Self::Qwen4Moe { sources, world, target, mtp } => {
+                use cuteafd_loader::placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome};
+                use crate::shared::memory::push_coordinator::Qwen4MoeSet;
+                ExpertArena::assigned(&sources.inventory().geometry, ExpertHome::Rtx { world: *world, rank: gpu },
+                    0..*target, *mtp)?.into_iter()
+                    .map(|arena| CoordinatorExpertPlan::qwen4moe(Qwen4MoeSet { sources: sources.clone(), arena }, gpu))
+                    .collect()
+            }
+            _ => Ok(self.plan(catalog.context("coordinator expert push needs the expert catalog")?, gpu)?
+                .into_iter().collect()),
         }
     }
 
@@ -452,7 +483,7 @@ impl CoordinatorExperts {
     /// identity never depends on its position in the coordinator group.
     fn plan(&self, catalog: &OfficialV41Catalog, gpu: usize) -> Result<Option<CoordinatorExpertPlan>> {
         let plan = match self {
-            Self::Sets(_) => anyhow::bail!("expert sets require the multi-set planner"),
+            Self::Sets(_) | Self::Qwen4Moe { .. } => anyhow::bail!("expert sets require the multi-set planner"),
             Self::Exlr8 { manifest, layers, budgets } => CoordinatorExpertPlan::exlr8(catalog, manifest, layers, budgets.len(), gpu,
                 *budgets.get(gpu).context("coordinator EXLR8 TP2 budget per GPU")?)?,
             Self::Tp2 { layers, budgets } => CoordinatorExpertPlan::new(catalog, layers, gpu,
@@ -574,7 +605,6 @@ impl CoordinatorPush {
         let plans = match &experts {
             Some(experts) => {
                 experts.validate_ranks(gpus)?;
-                let catalog = catalog.context("coordinator expert push needs the expert catalog")?;
                 (0..gpus).map(|gpu| experts.plans(catalog, gpu)).collect::<Result<Vec<_>>>()?
             }
             None => (0..gpus).map(|_| Vec::new()).collect(),
@@ -599,15 +629,14 @@ impl CoordinatorPush {
             for (gpu, offer) in offers.iter().enumerate() {
                 let rank = u32::try_from(offer.rank)?;
                 let (base, host) = dense.as_ref().map_or((0, 0), |dense| (dense[gpu].base, dense[gpu].host_bytes));
-                let tp2 = append_experts.as_ref().map(|experts| experts.plans(
-                    catalog.context("coordinator expert push needs the expert catalog")?, gpu))
+                let tp2 = append_experts.as_ref().map(|experts| experts.plans(catalog, gpu))
                     .transpose()?.unwrap_or_default();
                 let layout = SetLayout::plans(&tp2)?;
                 let (host_base, total) = rank_bytes(base, layout.logical_bytes(), host);
                 if let Some(dense) = dense.as_ref() { (dense[gpu].append)(builder, rank, host_base)?; }
                 for (index, plan) in tp2.iter().enumerate() {
                     let (device, host) = layout.offsets(index)?;
-                    plan.append_split(builder, catalog.context("expert catalog")?, rank, base + device, base + host)?;
+                    plan.append_split(builder, catalog, rank, base + device, base + host)?;
                 }
                 ensure!(offer.placement.is_empty() && offer.arena_bytes == total,
                     "coordinator push offer differs from its admitted arenas");
@@ -652,7 +681,7 @@ impl CoordinatorPush {
     fn prepare_alone_group(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
         experts: Option<CoordinatorExperts>, socket: Option<String>,
         view: Option<cuteafd_loader::plan::checkpoint::CheckpointView>) -> Result<Self> {
-        let has_experts = experts.is_some();
+        let needs_catalog = experts.as_ref().is_some_and(CoordinatorExperts::needs_catalog);
         let (mut push, streams, ranks) = Self::prepare(snapshot, catalog, gpus, experts)?;
         push.socket = socket.clone();
         let cancel = streams.iter().map(std::net::TcpStream::try_clone).collect::<std::io::Result<Vec<_>>>()?;
@@ -661,7 +690,7 @@ impl CoordinatorPush {
             let mut streams = streams;
             cuteafd_transport::worker_selection::push::coordinate(&mut streams, |offers| {
                 // As the Spark driver: the expert catalog is reopened on this thread.
-                let catalog = has_experts.then(|| match &view {
+                let catalog = needs_catalog.then(|| match &view {
                     Some(view) => cuteafd_loader::read_expert_catalog_view(view),
                     None => cuteafd_loader::read_expert_catalog(&snapshot),
                 }).transpose()?;
@@ -744,7 +773,7 @@ impl CoordinatorPush {
                 ensure!(!declined, "coordinator dense operands were not planned");
                 let (root, _) = cuteafd_loader::push_load::namespace(snapshot)?;
                 tp2.iter().map(|plan| {
-                    let checked = plan.checked(catalog.context("coordinator expert push needs the expert catalog")?, &root, world, rank)?;
+                    let checked = plan.checked(catalog, &root, world, rank)?;
                     ensure!(checked.plan.files.iter().all(|f| cuteafd_loader::push_load::is_push_shard(&root.join(f))),
                         "coordinator push source is not a SparkNest shard");
                     Ok(checked)
@@ -758,8 +787,7 @@ impl CoordinatorPush {
                 .map_err(|error| format!("{error:#}"));
             let credentials = planned_offer(&mut stream, planned, offer)?;
             let Some((checked, credentials)) = credentials else { return Ok(None) };
-            let tp2 = tp2.into_iter().zip(&checked).map(|(plan, checked)|
-                Ok((catalog.context("expert catalog")?, plan, checked))).collect::<Result<Vec<_>>>()?;
+            let tp2 = tp2.into_iter().zip(&checked).map(|(plan, checked)| (catalog, plan, checked)).collect();
             receive_sets_rank(devices[gpu], tp2, dense.map(|destination| DenseRank { destination, base }), rank,
                 &client, &mut stream, credentials, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
         };

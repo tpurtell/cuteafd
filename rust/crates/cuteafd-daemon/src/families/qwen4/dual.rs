@@ -171,7 +171,8 @@ impl Opened {
         weights::arena::probe(&self.library, &[devices[0].id, devices[1].id], &model, &embedding)?;
         let admitted = admission::ExpertAdmission { placement: placement.clone(),
             candidate: Some(experts.selected(&solved.decisions.onboard_layers[0])?.clone()), draft_budget };
-        let hybrid = self.load_hybrid(args, &devices, &streams.each_ref().map(|stream| stream.raw), &admitted)?;
+        let hybrid = self.load_hybrid(args, &devices, &streams.each_ref().map(|stream| stream.raw),
+            &[&programs[0], &programs[1]], &admitted)?;
         let pool = usize::try_from(placement.pool_tokens)?;
         let context = crate::shared::context::pool_context("qwen4", context, pool)?;
         let engine_ranks = [(devices[0], &programs[0], std::rc::Rc::clone(&streams[0])), (devices[1], &programs[1], std::rc::Rc::clone(&streams[1]))];

@@ -3,9 +3,18 @@ use super::{admission::ExpertAdmission, engine, EngineArgs, Opened};
 use crate::shared::{experts::{layer::ExpertLayer, rtx::{self, exl3::Exl3Tp2,
     fp8moe::Fp8MoeTp2, push::{CoordinatorExperts, CoordinatorPush, PushPolicy, WholeOwner},
     RtxExpertLayer, RtxSelectionPolicy}}, memory::device::Device};
+use crate::shared::{experts::{qwen4_moe::{Registry, ResidentExperts}, rtx::qwen4_moe::Qwen4MoeRank},
+    memory::HostAllocation};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::Tag;
+use cuteafd_ffi::programs::Programs;
+use cuteafd_loader::placement::families::qwen4::moe_experts::{mount::ExpertSources, ExpertArena,
+    ExpertHome as MoeHome};
 use cuteafd_loader::{placement::families::qwen4::ExpertCandidate, OfficialV41Catalog};
 use std::{cell::RefCell, path::Path};
+
+/// One rank's first_unit lookup (i16 per expert), generated beside each delivered arena.
+const LOOKUP_BYTES: usize = 256 * std::mem::size_of::<i16>();
 
 pub(super) fn backend_budget(candidate: &ExpertCandidate, rank: usize) -> Result<usize> {
     usize::try_from(*candidate.backend_bytes.get(rank).context("Qwen expert backend owner missing")?)
@@ -35,7 +44,11 @@ fn whole_package(args: &EngineArgs, catalog: &OfficialV41Catalog) -> Result<std:
 
 impl Opened {
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
-        streams: &[*mut std::ffi::c_void], admitted: &ExpertAdmission) -> Result<engine::HybridExperts<'a>> {
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
+        -> Result<engine::HybridExperts<'a>> {
+        if let Some(sources) = &self.moe {
+            return self.load_moe(sources, args, devices, streams, programs, admitted);
+        }
         let catalog = self.experts.as_ref().context("Qwen routed expert catalog missing")?;
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
         let layers = candidate.layers.clone();
@@ -168,6 +181,84 @@ impl Opened {
             transport.push(RefCell::new(link));
         }
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
+    }
+
+    /// Qwen4 MoE resident ranks: each coordinator GPU's target prefix and, with MTP, its
+    /// MTP shard, delivered by the shared coordinator push (mounted outside a SparkNest
+    /// namespace), bound to the linked role table by static rank geometry, and served by
+    /// the shared whole or TP2 RTX owner.
+    fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
+        -> Result<engine::HybridExperts<'a>> {
+        let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
+        let layers = candidate.layers.clone();
+        admitted.validate_layers(&layers)?;
+        ensure!(layers.iter().copied().eq(0..layers.len()), "Qwen4 MoE onboards a contiguous target prefix");
+        let gpus = devices.len();
+        ensure!((1..=2).contains(&gpus) && streams.len() == gpus && programs.len() == gpus,
+            "Qwen4 MoE device, stream and program owners differ");
+        ensure!(admitted.placement.layers.iter().all(|assignment|
+            assignment.experts != cuteafd_loader::placement::ExpertHome::Spark),
+            "Qwen4 MoE Spark expert ranks are not installed by the shared expert service yet");
+        let mtp = admitted.draft_budget > 0;
+        ensure!(!mtp || gpus == 1, "Qwen4 MoE TP2 MTP experts have no shared draft owner yet");
+        let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
+        // One statically selected capacity per rank: no live row count enters program selection.
+        let rows = args.prefill_wave_rows().max(decode_rows);
+        let target = layers.len();
+        let plans = (0..gpus).map(|rank| ExpertArena::assigned(&self.cfg, MoeHome::Rtx { world: gpus, rank }, 0..target, mtp))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
+        let policy = PushPolicy::for_snapshot(source)?;
+        let experts = CoordinatorExperts::Qwen4Moe { sources: sources.clone(), world: gpus, target, mtp };
+        let mut pushed = match policy.plan(|| CoordinatorPush::prepare_alone(source, None, gpus, Some(experts)))? {
+            Some(push) => {
+                let (pushed, ()) = push.receive_sets_with::<rtx::push::NoDense, _>(devices.to_vec(), None, 0, None, || ());
+                policy.committed(pushed).context("Qwen4 MoE routed expert push")?
+            }
+            None => None,
+        };
+        let mut ranks = Vec::with_capacity(gpus);
+        for (rank, sets) in plans.iter().enumerate() {
+            let (device, linked) = (devices[rank], programs[rank]);
+            let resident = match pushed.as_mut() {
+                Some(pushed) => {
+                    let delivered = std::mem::take(pushed.get_mut(rank).context("Qwen4 MoE pushed rank missing")?);
+                    ensure!(delivered.len() == sets.len(), "Qwen4 MoE pushed sets differ from the plans");
+                    // Each rank generates its first_unit lookups from its own verified unit map.
+                    let mut window = device.run(|| HostAllocation::new(device.library, LOOKUP_BYTES,
+                        Tag::staging("qwen4moe/push/first_unit")))?;
+                    sets.iter().zip(delivered).map(|(plan, set)| ResidentExperts::adopt(set.qwen4moe()?,
+                        &mut window, plan, Registry::Linked, linked, rows)).collect::<Result<Vec<_>>>()?
+                }
+                None => sets.iter().map(|plan| ResidentExperts::mount(device, sources, plan, Registry::Linked,
+                    linked, rows)).collect::<Result<Vec<_>>>()?,
+            };
+            ranks.push(resident);
+        }
+        let mut targets = Vec::with_capacity(gpus);
+        let mut draft = None;
+        for mut sets in ranks {
+            if mtp { draft = sets.pop(); }
+            if target > 0 { targets.push(Qwen4MoeRank::new(sets.pop().context("Qwen4 MoE target set missing")?)?); }
+            ensure!(sets.is_empty(), "unexpected Qwen4 MoE expert set");
+        }
+        use cuteafd_loader::plan::family::Family;
+        let combine = cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.whole_expert_combine();
+        let local = match <[_; 2]>::try_from(targets) {
+            Ok(pair) => {
+                let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
+                    device: devices[rank].id, stream: streams[rank] });
+                let pair = pair.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer + 'a>);
+                Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library, ranks, pair,
+                    self.cfg.hidden, self.cfg.topk, rows, decode_rows, false, "qwen4moe")?)))
+            }
+            Err(mut whole) => whole.pop().map(|rank| rtx::pair::Whole::with_combine(&self.library, devices[0].id,
+                Box::new(rank), self.cfg.hidden, rows, combine)).transpose()?.map(engine::LocalRouted::Whole),
+        };
+        let mtp = draft.map(|set| rtx::pair::Whole::with_combine(&self.library, devices[0].id,
+            Box::new(Qwen4MoeRank::new(set)?), self.cfg.hidden, rows, combine)).transpose()?.map(engine::MtpExperts::Whole);
+        Ok(engine::HybridExperts { local, local_layers: layers, transport: Vec::new(), mtp, terminal: None })
     }
 
     fn spark_link<'a>(&'a self, args: &EngineArgs, peers: &[std::net::SocketAddr])
