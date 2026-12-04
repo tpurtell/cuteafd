@@ -12,7 +12,9 @@ fn main() -> Result<()> {
     ensure!(!dest.exists(), "{} already exists", dest.display());
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    OfflinePrograms::open(index, root)?.write_source_declarations(staging.path())?;
-    renameat_with(CWD, staging.path(), CWD, dest, RenameFlags::NOREPLACE).context("publish source declarations")?;
+    let package = staging.path().join("declarations");
+    std::fs::create_dir(&package)?;
+    OfflinePrograms::open(index, root)?.write_source_declarations(&package)?;
+    renameat_with(CWD, &package, CWD, dest, RenameFlags::NOREPLACE).context("publish source declarations")?;
     Ok(())
 }

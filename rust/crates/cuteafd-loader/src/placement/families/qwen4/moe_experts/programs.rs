@@ -114,6 +114,15 @@ fn verified(dir: &Path, leaf: &str, entry: &Entry) -> Result<Vec<u8>, ProgramErr
     Ok(value)
 }
 
+fn header_declares(header: &str, stem: &str, symbol: &str) -> bool {
+    symbol.starts_with(&format!("_mlir_{stem}__"))
+        && symbol.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && header.contains(&format!("void {symbol}(void **args, int32_t num_args);"))
+        && ["cuda_init", "cuda_load_to_device"]
+            .iter()
+            .all(|suffix| header.contains(&format!("void _mlir_{stem}_{suffix}(void **);")))
+}
+
 impl OfflinePrograms {
     /// index_path names the trusted export inventory. The root holds unpacked offline objects.
     /// Validate the bounded geometry names and file identities once, before binding any layer.
@@ -140,9 +149,7 @@ impl OfflinePrograms {
             verified(&dir, &object, &e)?;
             let header = verified(&dir, &format!("{}.h", e.name), &e)?;
             let symbol = receipt.header["symbol"].as_str().unwrap_or_default();
-            if !symbol.starts_with(&format!("_mlir_{}__", e.name))
-                || !symbol.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                || !String::from_utf8_lossy(&header).contains(&format!("void {symbol}(void **args, int32_t num_args);"))
+            if !header_declares(&String::from_utf8_lossy(&header), &e.name, symbol)
                 || e.sha256.get(&object) != Some(&receipt.object_sha256)
             {
                 return Err(ProgramError::Geometry(e.path));
@@ -241,6 +248,13 @@ impl Receipt {
         let mut bindings = BTreeMap::new();
         for b in self.rank_bindings {
             let key = (b.world, b.rank, b.layer);
+            // Unit ownership depends on topology, independent of the physical role's SM.
+            let rank = LayerUnits::new(super::ExpertHome::Spark { world: b.world, rank: b.rank }, b.layer)
+                .map_err(|_| bad())?;
+            let present = rank.map().experts.iter().filter(|units| !units.is_empty()).count();
+            if rank.map().resident_units() != n || present * e.units != n || rank.program() != e.name {
+                return Err(bad());
+            }
             if b.owned_units != n
                 || !(1..=8).contains(&b.world)
                 || b.rank >= b.world
@@ -354,6 +368,9 @@ mod tests {
         wrong_lookup["rank_bindings"][0]["first_unit_le_i16_sha256"] = "incorrect".into();
         let wrong = OfflinePrograms(BTreeMap::from([((120, 64, 1, 205), parse(wrong_lookup)?)]));
         assert!(matches!(wrong.bind(&rank, 120, 64), Err(ProgramError::Binding(_))));
+        let mut wrong_world = fixture["receipt"].clone();
+        wrong_world["rank_bindings"][0]["world"] = 4.into();
+        assert!(matches!(parse(wrong_world), Err(ProgramError::Geometry(_))));
         let mut wrong_dtype = fixture["receipt"].clone();
         wrong_dtype["abi"]["pointers"][5][1] = "uint8".into();
         assert!(matches!(parse(wrong_dtype), Err(ProgramError::Geometry(_))));
@@ -462,7 +479,22 @@ mod tests {
             }
         }
         assert_eq!(selections, 2952);
-        assert_eq!(p.0.len(), 26);
+        let names: std::collections::BTreeSet<_> = p.0.values().map(|p| p.declaration().name()).collect();
+        assert_eq!((p.0.len(), names.len()), (26, 26));
+        let legacy: Value = serde_json::from_slice(&std::fs::read(
+            cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs"),
+        )?)?;
+        let legacy = legacy["programs"].as_array().expect("published program records");
+        assert!(!legacy.is_empty());
+        assert!(legacy.iter().all(|r| !names.contains(r["name"].as_str().unwrap())));
+        for p in p.0.values() {
+            let stem = p.object.file_stem().unwrap().to_str().unwrap();
+            let header = std::fs::read_to_string(p.object.with_extension("h"))?;
+            for suffix in ["cuda_init", "cuda_load_to_device"] {
+                let missing = header.replace(&format!("_mlir_{stem}_{suffix}("), "missing(");
+                assert!(!header_declares(&missing, stem, &p.symbol));
+            }
+        }
         Ok(())
     }
 }

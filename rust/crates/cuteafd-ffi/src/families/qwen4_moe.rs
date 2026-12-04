@@ -82,11 +82,14 @@ impl Declaration {
         digest(object_sha)?;
         let capacity = u32::try_from(geometry["max_rows"].as_u64().context("max_rows")?)?;
         let owned = usize::try_from(geometry["owned_units"].as_u64().context("owned_units")?)?;
+        let units = geometry["units_per_expert"].as_u64().context("units_per_expert")? as usize;
         ensure!(
             matches!(arch, 120 | 121)
                 && (1..=i32::MAX as u32).contains(&capacity)
                 && (1..=1024).contains(&owned)
-                && matches!(geometry["units_per_expert"].as_u64(), Some(1 | 2 | 4))
+                && matches!(units, 1 | 2 | 4)
+                && owned % units == 0
+                && owned / units <= 256
                 && geometry["recipe"] == "qwen4moe:fp8"
                 && geometry["hidden"] == 2048
                 && geometry["intermediate"] == 512
@@ -224,5 +227,21 @@ impl ExpertProgram<'_> {
         ];
         // SAFETY: the caller supplies the ordered device buffers and stream described above.
         unsafe { self.program.launch(&ptrs, &[Scalar::I32(rows)], stream) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn published_glm_records_remain_byte_identical() {
+        let mut published: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/glm_stage_programs_sm120.json")).unwrap();
+        let records = published["programs"].as_array_mut().unwrap();
+        assert!(!records.is_empty());
+        for record in records {
+            let original = serde_json::to_vec(record).unwrap();
+            super::validate_record_entry(record["name"].as_str().unwrap(), record).unwrap();
+            assert_eq!(original, serde_json::to_vec(record).unwrap());
+        }
     }
 }
