@@ -61,20 +61,31 @@ impl Rank<'_> {
     ) -> Result<()> {
         self.launch(op, &[x, weight, out], &[self.rows(rows)?])
     }
-    fn norm(&self, op: &BoundProgram<'_>, x: B, weight: B, out: B, rows: usize) -> Result<()> {
-        // The common affine program has no bias or fused RoPE in these bound variants.
-        // Its optional slots use already-live buffers of the documented type.
+    fn rms_norm(&self, x: B, weight: B, out: B, rows: usize) -> Result<()> {
+        self.launch(&self.programs.rms_norm, &[x, weight, out], &[self.rows(rows)?])
+    }
+    fn post_norm_residual(&self, branch: B, post_weight: B, rows: usize) -> Result<()> {
+        let w = &self.work;
         self.launch(
-            op,
-            &[
-                x,
-                weight,
-                weight,
-                self.work.global_cos,
-                self.work.global_sin,
-                self.work.positions,
-                out,
-            ],
+            &self.programs.post_norm_residual,
+            &[w.hidden, branch, post_weight, w.hidden],
+            &[self.rows(rows)?],
+        )
+    }
+    fn post_norm_residual_pre_norm(
+        &self,
+        branch: B,
+        post_weight: B,
+        pre_weight: B,
+        rows: usize,
+    ) -> Result<()> {
+        let w = &self.work;
+        // Both `hidden_out == hidden` and TP2's `norm_out == branch` (`w.norm`) are
+        // race-free: the kernel reads `branch` into per-thread registers before two CTA
+        // barriers prior to writing `norm_out`.
+        self.launch(
+            &self.programs.post_norm_residual_pre_norm,
+            &[w.hidden, branch, post_weight, pre_weight, w.hidden, w.norm],
             &[self.rows(rows)?],
         )
     }
@@ -124,7 +135,12 @@ impl Rank<'_> {
         )
     }
 
-    pub fn operator_partial(&self, index: usize, tables: &Tables) -> Result<()> {
+    pub fn operator_partial(
+        &self,
+        index: usize,
+        tables: &Tables,
+        prev_ffn_sum: Option<B>,
+    ) -> Result<()> {
         let w = &self.work;
         let p = &self.programs;
         let block = self
@@ -135,7 +151,20 @@ impl Rank<'_> {
         let rows = tables.positions.len();
         let count = self.rows(rows)?;
         let cache = self.cache.layer(index)?;
-        self.norm(&p.rms, w.hidden, block.pre.buffer, w.norm, rows)?;
+        if let Some(prev_sum) = prev_ffn_sum {
+            let prev = index
+                .checked_sub(1)
+                .and_then(|i| self.weights.blocks.get(i))
+                .context("invalid LFM3 previous FFN block")?;
+            self.post_norm_residual_pre_norm(
+                prev_sum,
+                prev.ffn_post.buffer,
+                block.pre.buffer,
+                rows,
+            )?;
+        } else {
+            self.rms_norm(w.hidden, block.pre.buffer, w.norm, rows)?;
+        }
         match &block.operator {
             Operator::Conv {
                 projection,
@@ -159,41 +188,72 @@ impl Rank<'_> {
             }
             Operator::Gqa {
                 sliding,
-                q,
-                k,
-                v,
+                qkvg,
                 q_norm,
                 k_norm,
-                gate,
                 output,
             } => {
-                let [qr, kr, vr] = w.qkv(rows)?;
-                self.projection(&p.q, w.norm, q.buffer, qr, rows)?;
-                self.projection(&p.kv, w.norm, k.buffer, kr, rows)?;
-                self.projection(&p.kv, w.norm, v.buffer, vr, rows)?;
-                self.norm(&p.q_norm, qr, q_norm.buffer, qr, rows)?;
-                self.norm(&p.k_norm, kr, k_norm.buffer, kr, rows)?;
+                let [qkvg_buf, qr] = w.qkvg_and_query(rows)?;
+                self.projection(&p.qkvg, w.norm, qkvg.buffer, qkvg_buf, rows)?;
                 let (att, cos, sin) = if *sliding {
                     (&p.sliding, w.sliding_cos, w.sliding_sin)
                 } else {
                     (&p.global, w.global_cos, w.global_sin)
                 };
-                self.launch(&att.q_rotary, &[qr, cos, sin, w.positions, qr], &[count])?;
-                self.launch(&att.k_rotary, &[kr, cos, sin, w.positions, kr], &[count])?;
                 if *sliding {
-                    self.launch(&att.pack, &[kr, vr, w.step_slots, w.step], &[count])?;
+                    self.launch(
+                        &att.qkvg_post,
+                        &[
+                            qkvg_buf,
+                            q_norm.buffer,
+                            k_norm.buffer,
+                            cos,
+                            sin,
+                            w.positions,
+                            w.step_slots,
+                            qr,
+                            w.step,
+                            w.gate,
+                        ],
+                        &[count],
+                    )?;
                     self.launch(
                         &att.attend,
-                        &[qr, w.step, cache, w.positions, w.ring_slots, w.first, w.op],
+                        &[
+                            qr,
+                            w.step,
+                            cache,
+                            w.positions,
+                            w.ring_slots,
+                            w.first,
+                            w.gate,
+                            w.op,
+                        ],
                         &[
                             count,
                             Scalar::I32(i32::try_from(self.cache.layout.ring.rows)?),
                         ],
                     )?;
                 } else {
-                    self.launch(&att.pack, &[kr, vr, w.full_slots, cache], &[count])?;
+                    self.launch(
+                        &att.qkvg_post,
+                        &[
+                            qkvg_buf,
+                            q_norm.buffer,
+                            k_norm.buffer,
+                            cos,
+                            sin,
+                            w.positions,
+                            w.full_slots,
+                            qr,
+                            cache,
+                            w.gate,
+                        ],
+                        &[count],
+                    )?;
                     let stride = tables.table_stride;
                     let width = w.heads * 128 * 2;
+                    let gate_width = w.heads * 2;
                     let split_cap = w.capacity.max(32);
                     let runs = if tables.decode {
                         let max_chunk = (split_cap / DECODE_SPLITS as usize).max(1);
@@ -201,7 +261,11 @@ impl Rank<'_> {
                             .step_by(max_chunk)
                             .map(|start| {
                                 let end = (start + max_chunk).min(rows);
-                                (start..end, DECODE_SPLITS.min(i32::try_from(split_cap / (end - start)).unwrap_or(1)))
+                                (
+                                    start..end,
+                                    DECODE_SPLITS
+                                        .min(i32::try_from(split_cap / (end - start)).unwrap_or(1)),
+                                )
                             })
                             .collect()
                     } else {
@@ -220,6 +284,7 @@ impl Rank<'_> {
                                 cache,
                                 slice(w.positions, 8)?,
                                 table,
+                                slice(w.gate, gate_width)?,
                                 slice(w.op, width)?,
                                 w.scratch,
                             ],
@@ -231,36 +296,21 @@ impl Rank<'_> {
                         )?;
                     }
                 }
-                self.projection(&p.gate_logits, w.norm, gate.buffer, w.gate, rows)?;
-                self.launch(&p.gate, &[w.op, w.gate, w.op], &[count])?;
                 self.projection(&p.output, w.op, output.buffer, w.delta, rows)
             }
         }
     }
 
-    fn residual(&self, input: B, weight: B, rows: usize) -> Result<()> {
-        let w = &self.work;
-        self.norm(&self.programs.rms, input, weight, w.norm, rows)?;
-        self.launch(
-            &self.programs.residual,
-            &[w.hidden, w.norm, w.hidden],
-            &[self.rows(rows)?],
-        )
-    }
-
     pub fn ffn_partial(&self, index: usize, rows: usize, operator_sum: B) -> Result<()> {
-        let w = &self.work;
         let block = self
             .weights
             .blocks
             .get(index)
             .context("invalid LFM3 FFN index")?;
-        self.residual(operator_sum, block.post.buffer, rows)?;
-        self.norm(
-            &self.programs.rms,
-            w.hidden,
+        self.post_norm_residual_pre_norm(
+            operator_sum,
+            block.post.buffer,
             block.ffn_pre.buffer,
-            w.norm,
             rows,
         )?;
         self.ffn(block, rows)
@@ -294,7 +344,34 @@ impl Rank<'_> {
             .blocks
             .get(index)
             .context("invalid LFM3 residual index")?;
-        self.residual(ffn_sum, block.ffn_post.buffer, rows)
+        self.post_norm_residual(ffn_sum, block.ffn_post.buffer, rows)
+    }
+
+    pub fn finish_block_and_logits(&self, index: usize, rows: usize, ffn_sum: B) -> Result<B> {
+        let w = &self.work;
+        ensure!(
+            rows > 0 && rows <= w.head_rows && rows <= w.capacity,
+            "LFM3 head rows exceed live hidden state"
+        );
+        let block = self
+            .weights
+            .blocks
+            .get(index)
+            .context("invalid LFM3 residual index")?;
+        self.post_norm_residual_pre_norm(
+            ffn_sum,
+            block.ffn_post.buffer,
+            self.weights.final_norm.buffer,
+            rows,
+        )?;
+        self.projection(
+            &self.programs.head,
+            w.norm,
+            self.weights.embed.buffer,
+            w.logits,
+            rows,
+        )?;
+        view(w.logits, 0, rows * (128000 * w.kv_heads / 4) * 2)
     }
 
     pub fn logits(&self, selected: Range<usize>, live_rows: usize) -> Result<B> {
@@ -305,13 +382,7 @@ impl Rank<'_> {
             "LFM3 head rows exceed live hidden state"
         );
         let h = view(w.hidden, selected.start * 4096, rows * 4096)?;
-        self.norm(
-            &self.programs.rms,
-            h,
-            self.weights.final_norm.buffer,
-            w.norm,
-            rows,
-        )?;
+        self.rms_norm(h, self.weights.final_norm.buffer, w.norm, rows)?;
         self.projection(
             &self.programs.head,
             w.norm,

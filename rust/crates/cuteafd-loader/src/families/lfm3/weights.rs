@@ -123,10 +123,40 @@ impl ModelWeights {
         }
         let mut sources = BTreeMap::new();
         let mut requests = Vec::new();
+        let mut consumed = 0usize;
         for (name, &extent) in &extents {
             let (stem, suffix) = split_stem(name);
             if matches!(suffix, "weight_scale_2" | "input_scale") {
                 continue;
+            }
+            if suffix == "weight"
+                && (stem.ends_with(".self_attn.k_proj")
+                    || stem.ends_with(".self_attn.v_proj")
+                    || stem.ends_with(".self_attn.gate_proj"))
+            {
+                // Packed into the sibling self_attn.qkvg_proj.weight view below.
+                continue;
+            }
+            if suffix == "weight" {
+                if let Some(prefix) = stem.strip_suffix(".self_attn.q_proj") {
+                    let fused = format!("{prefix}.self_attn.qkvg_proj.weight");
+                    let mut members = Vec::with_capacity(4);
+                    let mut bytes = 0usize;
+                    for proj in ["q_proj", "k_proj", "v_proj", "gate_proj"] {
+                        let member = format!("{prefix}.self_attn.{proj}.weight");
+                        let member_extent = *extents
+                            .get(&member)
+                            .with_context(|| format!("missing LFM3 QKVG member {member}"))?;
+                        bytes = bytes
+                            .checked_add(member_extent)
+                            .context("LFM3 QKVG arena extent overflow")?;
+                        members.push(member);
+                    }
+                    consumed += members.len();
+                    sources.insert(fused.clone(), members);
+                    requests.push((fused, bytes));
+                    continue;
+                }
             }
             let mut members = vec![name.clone()];
             let mut bytes = extent;
@@ -141,9 +171,15 @@ impl ModelWeights {
                 }
                 bytes = bytes.checked_add(8).context("LFM3 scalar tail overflow")?;
             }
+            consumed += members.len();
             sources.insert(name.clone(), members);
             requests.push((name.clone(), bytes));
         }
+        ensure!(
+            consumed == extents.len(),
+            "LFM3 packed arena views left {} checkpoint tensors unmounted",
+            extents.len().saturating_sub(consumed)
+        );
         let arena = WeightArenaLayout::new(format!("lfm3/target/rtx{rank}"), requests)?;
         Ok(RankWeights {
             sources,
