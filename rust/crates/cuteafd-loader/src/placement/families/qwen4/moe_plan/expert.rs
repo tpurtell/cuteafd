@@ -191,8 +191,16 @@ fn parse_union_role_receipt(
             let record = by_name
                 .get(table_name)
                 .with_context(|| format!("{expected_role}: sibling PROGRAMS.json missing routed program {table_name}"))?;
+            // The full manifest hash is already bound to this role receipt.
+            // Compare every declared ABI/geometry field exactly, while allowing
+            // additive generic exporter provenance (params, entry, object file).
+            // A routed declaration has exactly one static object, not card plans.
+            let declared = declaration.record();
+            let fields = declared.as_object().context("declared routed record")?;
             ensure!(
-                record == &declaration.record(),
+                fields.iter().all(|(key, value)| record.get(key) == Some(value))
+                    && record.get("card_plans").is_none()
+                    && record.get("object_sha256").is_none_or(|value| value.as_str() == Some(object_sha.as_str())),
                 "{expected_role}: sibling PROGRAMS.json record differs from verified receipt for {table_name}"
             );
         }

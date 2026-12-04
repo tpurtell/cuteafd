@@ -2006,7 +2006,13 @@ mod tests {
                 "scratch_regions": {"main": [0, scratch]}
             });
             let decl = cuteafd_ffi::qwen4_moe::Declaration::from_receipt(sm, &rank_geometry, &receipt_sha, &object_sha, scratch)?;
-            let record = decl.record();
+            let mut record = decl.record();
+            // Generic production exporter appends provenance beyond the
+            // standalone declaration; these schema fields must not invalidate
+            // its required, receipt-backed ABI. No physical execution implied.
+            record["params"] = json!({"max_rows": rows, "units_per_expert": units, "owned_units": owned});
+            record["object_sha256"] = json!(object_sha);
+            record["object_file"] = json!(format!("qwen4moe_fp8_r{rows}_u{units}_n{owned}.o"));
             let binding = json!({
                 "table_name": decl.name(),
                 "geometry_key": format!("sm{sm}-r{rows}-u{units}-n{owned}"),
