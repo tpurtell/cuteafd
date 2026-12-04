@@ -62,6 +62,7 @@ family_kv_caches() {
     muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
+    lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
   esac
 }
 # MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.
@@ -113,7 +114,7 @@ release_kv_cache() {
       return
     fi
   done
-  if [[ "$key" == SWA_KV_CACHE && "$value" == i4 && ( "$family" == step5 || "$family" == muse_spark ) ]]; then
+  if [[ "$key" == SWA_KV_CACHE && "$value" == i4 && ( "$family" == step5 || "$family" == muse_spark || "$family" == lfm3 ) ]]; then
     release_die "$key=$value is not a $family windowed KV cache format (supported: fp8, bf16, i8)"
   fi
   release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
@@ -224,6 +225,39 @@ IDLE_PARK_SECONDS
 HOST_ISA
 EOF
     # Inventory hosts are accepted but never contacted by this RTX-only family.
+    _spark_slot_keys HOST LANE_A
+    return
+  fi
+  if [[ "$1" == lfm3 ]]; then
+    cat <<'EOF'
+ATTENTION_PLACEMENT
+CONSOLE_TEXT
+GPU_GRAPH_RESERVE
+GPU_GRAPH_RESERVE_EXTRA
+GPU_GRAPH_RESERVE_EXTRA_CAP
+GRAPH_TRACE
+MAX_CONTEXT_TOKENS
+PREFILL_PACKING
+PREFILL_ROWS
+PREFILL_WAVES
+PREFIX_CACHE_MARK_MIB
+PROBE_DUMP_ROOT
+PROFILE
+PROFILE_DIR
+PROFILE_NCU_KERNEL
+PROFILE_NCU_COUNT
+PROFILE_NCU_SET
+PROFILE_NCU_SKIP
+PROFILE_NSYS_GPU_METRICS
+PROFILE_NSYS_CPU
+PROFILE_NSYS_GRAPH_TRACE
+PROFILE_NSYS_ROOT
+TARGET_HEAD
+HOST_WAIT
+IDLE_PARK_SECONDS
+HOST_ISA
+EOF
+    # Inventory hosts are accepted in shared site configs but never contacted by RTX-only LFM3.
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -462,7 +496,7 @@ EOF
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
 family_prefill_mode() {
   case "$1" in
-    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|deepseek_v4|deepseek_v41) echo units ;;
+    step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|deepseek_v4|deepseek_v41|lfm3) echo units ;;
     glm5|glm5_flash|mimo_v2|ernie55_flash) echo units-span ;;
     *) echo legacy ;;
   esac

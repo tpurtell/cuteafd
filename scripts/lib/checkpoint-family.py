@@ -44,6 +44,7 @@ FAMILIES = {
     "hy_v4_flash": "hy4_flash",
     "hy_v4_vl": "hy4",
     "ernie5_5_moe": "ernie55_flash",
+    "lfm3": "lfm3",
 }
 
 
@@ -102,7 +103,8 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         raise SystemExit(f"unsupported model_type {kind!r}; known: {', '.join(sorted(FAMILIES))}")
     first, last = 0, -1
     if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
-                  "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
+                  "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash",
+                  "lfm3"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -192,6 +194,13 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         if family == "qwen3_5":
             # Empty routed range: dense decoder blocks never start Spark workers.
             first = layers
+    elif family == "lfm3":
+        kinds = {"conv": "conv", "full_attention": "full", "sliding_attention": "swa"}
+        if _pattern(text, layers, {"layer_types": kinds}) is None:
+            raise SystemExit("config lacks layer_types")
+        # Empty routed range: dense RTX-only hybrid never starts Spark workers.
+        first = layers
+        last = layers - 1
     return family, kind, first, last
 
 
@@ -208,6 +217,9 @@ def routed_layers(config: dict) -> int | None:
         return len(_step5_routed(text))
     if family in ("deepseek_v41", "deepseek_v4", "qwen4"):
         return layers
+    if family == "lfm3":
+        describe(config)
+        return 0
     if family == "muse_spark":
         _, _, first, last = describe(config)
         return last - first + 1

@@ -60,11 +60,15 @@ pub(crate) struct Args {
     prefill_rows: Option<usize>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     prefill_waves: Option<u8>,
+    #[arg(long, value_enum, default_value = "unrestricted")]
+    prefill_packing: crate::shared::prefill_packing::PackingMode,
     #[arg(long, default_value_t = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)]
     decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
     /// Bounded rank-local decode/verify CUDA graph replay; false runs eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     decode_graphs: bool,
+    #[arg(long, default_value = "bf16")]
+    pub(crate) attention_precision: cuteafd_core::attention::AttentionPrecision,
     #[arg(long, default_value = "fp8")]
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
@@ -75,6 +79,8 @@ pub(crate) struct Args {
     model_id: Option<String>,
     #[command(flatten)]
     prefix: PrefixArgs,
+    #[command(flatten)]
+    draft_length: DraftLength,
     #[command(flatten)]
     decode_share: DecodeShareArgs,
     #[command(flatten)]
@@ -129,6 +135,16 @@ impl Args {
             self.token_io.embed_placement == EmbedPlacement::Gpu
                 && self.token_io.token_select == SelectPlacement::Device,
             "LFM3 requires on-device embedding and device token selection"
+        );
+        ensure!(
+            self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off
+                && !self.prefix.mimo_prefix_draft,
+            "LFM3 requires exact prefix without neural draft state"
+        );
+        self.prefill_packing.require_unrestricted("LFM3")?;
+        ensure!(
+            self.draft_length.draft_context_window == 0,
+            "LFM3 has no speculator draft context window"
         );
         let devices = self.devices();
         ensure!(
@@ -424,7 +440,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 Runtime::new(engine, decode_rows, admitted.served_context, admitted.host, false)?;
             let _coverage_session = backend.engine.graph_coverage.session();
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
-            let length = DraftLength::default();
+            let length = boot.draft_length.clone();
             length.report_inactive(false);
             scheduler::schedule(
                 &backend,
@@ -580,6 +596,9 @@ mod tests {
             vec!["--attention-placement", "layers"],
             vec!["--attention-placement", "context"],
             vec!["--prefill-waves", "2"],
+            vec!["--prefill-packing", "exact"],
+            vec!["--prefix-partial", "on"],
+            vec!["--draft-context-window", "128"],
             vec!["--embedding-placement", "host"],
             vec!["--token-select", "host"],
         ] {
@@ -593,6 +612,80 @@ mod tests {
             }
         }
         assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+        Ok(())
+    }
+
+    #[test]
+    fn run_family_launcher_argv_parses_cleanly() -> Result<()> {
+        for tp2 in [false, true] {
+            let mut argv = vec![
+                "cuteafd",
+                "--graph-no-prewarm",
+                "--coordinator-weight-budget-gib",
+                "24",
+                "serve-lfm3",
+                "--snapshot",
+                "/fixture",
+                "--native-lib",
+                "/opt/cuteafd/lib/libcuteafd_native.so",
+                "--listen",
+                "127.0.0.1:8000",
+                "--max-sequences",
+                "16",
+                "--max-context-tokens",
+                "auto",
+                "--max-output-tokens",
+                "131072",
+                "--attention-precision",
+                "bf16",
+                "--embedding-placement",
+                "gpu",
+                "--vision",
+                "off",
+                "--audio",
+                "off",
+                "--prefix-cache-entries",
+                "20",
+                "--host-cache-bytes",
+                "auto",
+                "--prefix-cache-mark-mib",
+                "512",
+                "--decode-graphs",
+                "true",
+                "--gqa-kv-cache",
+                "fp8",
+                "--swa-kv-cache",
+                "fp8",
+                "--prefill-packing",
+                "unrestricted",
+                "--decode-rows",
+                "64",
+                "--prefill-rows",
+                "4096",
+                "--prefill-waves",
+                "1",
+                "--draft-policy",
+                "off",
+                "--model-id",
+                "LiquidAI/LFM3-1.7B-NVFP4",
+            ];
+            if tp2 {
+                argv.extend(["--device", "0", "--split-device", "1", "--attention-placement", "heads"]);
+            }
+            let cli = crate::cli::Cli::try_parse_from(argv)?;
+            assert!(cli.graph_no_prewarm);
+            assert_eq!(cli.coordinator_weight_budget_gib, Some(24.0));
+            let crate::cli::Commands::ServeLfm3(mut args) = cli.command else {
+                anyhow::bail!("serve-lfm3 command was not parsed");
+            };
+            let (devices, formats, prefill, decode_rows, attention) = args.validate_cpu()?;
+            assert_eq!(devices, if tp2 { vec![0, 1] } else { vec![0] });
+            assert_eq!(formats, KvFormats::default());
+            assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
+            assert_eq!(decode_rows, 64);
+            assert_eq!(attention, "heads");
+            assert_eq!(args.model_id.as_deref(), Some("LiquidAI/LFM3-1.7B-NVFP4"));
+        }
         Ok(())
     }
 }

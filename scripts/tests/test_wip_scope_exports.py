@@ -85,6 +85,7 @@ def test_release_all_scope_is_unchanged_by_wip_only_switches():
     assert not any(key.endswith(('_V41_AOT', '_VISION_ATTENTION_AOT')) for key in derived)
     assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'ON'
     assert 'ernie55f:exl3-k45-mul1' in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')
+    assert derived['CUTEAFD_RELEASE_LFM3_AOT'] == 'OFF'
     # The release builder keeps both always on.
     release = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
     assert '-DCUTEAFD_ENABLE_V41_EXPERT_AOT=ON \\' in release
@@ -202,7 +203,7 @@ def test_ernie_scope_seal_refuses_unrelated_programs(tmp_path):
         aot.check_programs('ernie55_flash', manifest)
 
 
-@pytest.mark.parametrize('key', ['CUTEAFD_WIP_V41_AOT', 'CUTEAFD_WIP_VISION_ATTENTION_AOT'])
+@pytest.mark.parametrize('key', ['CUTEAFD_WIP_V41_AOT', 'CUTEAFD_WIP_VISION_ATTENTION_AOT', 'CUTEAFD_WIP_LFM3_AOT'])
 def test_invalid_switch_values_are_refused(tmp_path, key):
     result = subprocess.run(['bash', str(ROOT / 'scripts/build/build-wip-artifacts.sh'), str(ROOT), 'expert', '121',
                              str(tmp_path / 'b'), str(tmp_path / 'o'), 'rust'],
@@ -227,7 +228,7 @@ def test_wip_forwards_both_switches_to_both_legs_and_the_build_key():
     assert 'VISION_ATTENTION_AOT V41_AOT CARGO_FEATURES; do' in wip
 
 
-def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None):
+def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON', nvfp4='ON', ernie55f=None, lfm3=None):
     """build-wip-artifacts.sh's wip_native_key over SOURCE (environment held fixed)."""
     script = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
     start = script.index('wip_native_key() {')
@@ -242,6 +243,8 @@ def native_key(source, tmp_path, *, families='', bf16='', tp_roles='', exl3='ON'
            'v41_nvfp4_aot': 'OFF', 'vision_attention_aot': 'OFF'}
     if ernie55f is not None:
         env['CUTEAFD_WIP_ERNIE55F_AOT'] = ernie55f
+    if lfm3 is not None:
+        env['CUTEAFD_WIP_LFM3_AOT'] = lfm3
     command = ('set -euo pipefail\nsource "$source_dir/scripts/build/wip-native-store.sh"\n'
                'host_isas=(x86-64-v4)\n' + function + 'wip_native_key\n')
     result = subprocess.run(['bash', '-c', command],
@@ -305,6 +308,105 @@ def test_native_key_binds_ernie_candidate_only_when_on(source_copy, tmp_path):
     baseline = native_key(source_copy, tmp_path)
     assert native_key(source_copy, tmp_path, ernie55f='OFF') == baseline
     assert native_key(source_copy, tmp_path, ernie55f='ON') != baseline
+
+
+def test_native_key_binds_lfm3_only_when_on(source_copy, tmp_path):
+    baseline = native_key(source_copy, tmp_path)
+    assert native_key(source_copy, tmp_path, lfm3='OFF') == baseline
+    assert native_key(source_copy, tmp_path, lfm3='ON') != baseline
+
+
+def test_lfm3_scope_is_rtx_only_and_validates_50_fused_programs(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    for config_name in ('lfm3-1.7b-nvfp4-min.config', 'lfm3-1.7b-nvfp4-max.config'):
+        values = aot.read_config(ROOT / 'examples/configs' / config_name)
+        family, derived = aot.config_scopes(values)
+        assert family == 'lfm3'
+        assert derived == {
+            'CUTEAFD_WIP_LFM3_AOT': 'ON',
+            'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': '',
+            'CUTEAFD_WIP_EXPERT_FAMILIES': '',
+            'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': '',
+            'CUTEAFD_WIP_SPARK_TP_ROLES': '',
+        }
+        coord = cmake_flags('coordinator', derived)
+        assert coord['CUTEAFD_ENABLE_LFM3_AOT'] == 'ON'
+        assert coord['CUTEAFD_ENABLE_V41_EXPERT_AOT'] == 'OFF'
+        assert coord['CUTEAFD_ENABLE_VISION_ATTENTION_AOT'] == 'OFF'
+        expert = cmake_flags('expert', derived)
+        assert expert['CUTEAFD_ENABLE_LFM3_AOT'] == 'OFF'
+    assert cmake_flags('coordinator', {})['CUTEAFD_ENABLE_LFM3_AOT'] == 'OFF'
+    assert cmake_flags('expert', {})['CUTEAFD_ENABLE_LFM3_AOT'] == 'OFF'
+    for bad in (dict(SPARK_COUNT='1'), dict(EXPERT_BACKEND='spark'), dict(SPARK_HOSTS='s0')):
+        values = {**aot.read_config(ROOT / 'examples/configs/lfm3-1.7b-nvfp4-min.config'), **bad}
+        with pytest.raises(ValueError, match='RTX-only and has no Spark layout'):
+            aot.config_scopes(values)
+    # Stub b12x so lfm3_programs.py can be checked offline against lfm3_manifest_ok.
+    stub_pkg = types.ModuleType('b12x')
+    stub_integ = types.ModuleType('b12x.integration')
+    stub_cuteafd = types.ModuleType('b12x.integration.cuteafd')
+    stub_lfm3 = types.ModuleType('b12x.integration.cuteafd.lfm3')
+    for fn in ('compile_rms_norm', 'compile_post_norm_residual', 'compile_post_norm_residual_pre_norm',
+               'compile_embedding', 'compile_short_conv', 'compile_qkv_post', 'compile_gqa_gated'):
+        setattr(stub_lfm3, fn, lambda *a, **kw: None)
+    stub_pointwise = types.ModuleType('b12x.integration.cuteafd.pointwise')
+    stub_pointwise.compile_bf16_projection_aot = lambda *a, **kw: None
+    stub_rope = types.ModuleType('b12x.integration.cuteafd.rope')
+    stub_rope.compile_rope_tables_aot = lambda *a, **kw: None
+    stub_fp8_moe = types.ModuleType('b12x.integration.cuteafd.fp8_moe')
+    stub_fp8_moe.GEOMETRIES = {'lfm3_dense_nvfp4': types.SimpleNamespace(with_tp=lambda w: ('lfm3', w))}
+    stub_fp8_moe.compile_fp8_moe_aot = lambda *a, **kw: None
+    stub_cuteafd.lfm3 = stub_lfm3
+    stub_cuteafd.pointwise = stub_pointwise
+    stub_cuteafd.rope = stub_rope
+    stub_cuteafd.fp8_moe = stub_fp8_moe
+    for name, mod in (('b12x', stub_pkg), ('b12x.integration', stub_integ),
+                      ('b12x.integration.cuteafd', stub_cuteafd),
+                      ('b12x.integration.cuteafd.lfm3', stub_lfm3),
+                      ('b12x.integration.cuteafd.pointwise', stub_pointwise),
+                      ('b12x.integration.cuteafd.rope', stub_rope),
+                      ('b12x.integration.cuteafd.fp8_moe', stub_fp8_moe)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    spec = importlib.util.spec_from_file_location('lfm3_programs_check', ROOT / 'python/tools/aot/lfm3_programs.py')
+    lfm3_prog = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lfm3_prog)
+    emitted = lfm3_prog.programs(64, 4096)
+    assert len(emitted) == 50
+    manifest_data = {
+        'families': {'lfm3': {'decode_rows': 64, 'prefill_rows': 4096}},
+        'programs': [{'family': 'lfm3', 'name': f'lfm3_{suffix}'} for suffix, _, _, _ in emitted],
+    }
+    manifest = tmp_path / 'PROGRAMS.json'
+    manifest.write_text(json.dumps({'programs': [{'family': 'glm'}]}))
+    with pytest.raises(ValueError, match='fused SM120 LFM3 programs'):
+        aot.check_programs('lfm3', manifest)
+    manifest.write_text(json.dumps(manifest_data))
+    aot.check_programs('lfm3', manifest)
+    # Scoped release builds derive CUTEAFD_RELEASE_LFM3_AOT=ON and validate coordinator PROGRAMS.json only.
+    scope_spec = importlib.util.spec_from_file_location('release_scope_lfm3', ROOT / 'scripts/build/release-scope.py')
+    scope_mod = importlib.util.module_from_spec(scope_spec)
+    scope_spec.loader.exec_module(scope_mod)
+    matrix = tmp_path / 'lfm3-matrix.json'
+    matrix.write_text(json.dumps({'entries': [{
+        'name': 'lfm3-nvfp4-min', 'family': 'lfm3', 'config': 'examples/configs/lfm3-1.7b-nvfp4-min.config', 'set': {},
+    }]}))
+    derived, _ = scope_mod.derive(ROOT, matrix, 'lfm3', {})
+    assert derived['CUTEAFD_RELEASE_LFM3_AOT'] == 'ON'
+    assert all(v == 'OFF' for k, v in derived.items() if k.endswith('_AOT') and k != 'CUTEAFD_RELEASE_LFM3_AOT')
+    wanted = scope_mod.requirements(ROOT, matrix, 'lfm3')
+    assert wanted[0]['programs'] == ['lfm3'] and wanted[0]['spark_count'] == 0
+    coord_root = tmp_path / 'coord'
+    (coord_root / 'share').mkdir(parents=True)
+    (coord_root / 'share/PROGRAMS.json').write_text(json.dumps(manifest_data))
+    scope_mod.check_inventory(coord_root, 'coordinator', wanted, symbols=set())
+    scope_mod.check_inventory(tmp_path / 'spark', 'expert', wanted, symbols=set())
+    bad_manifest = dict(manifest_data, programs=manifest_data['programs'][:-1])
+    (coord_root / 'share/PROGRAMS.json').write_text(json.dumps(bad_manifest))
+    with pytest.raises(ValueError, match='fused SM120 LFM3 programs'):
+        scope_mod.check_inventory(coord_root, 'coordinator', wanted, symbols=set())
 
 
 def test_native_key_covers_every_rust_source_the_native_build_reads():

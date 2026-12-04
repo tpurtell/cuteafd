@@ -29,7 +29,7 @@ fn model_family(model: &str) -> GraphFamily {
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
         ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
         ("qwen3.5-", "qwen3_5"), ("hy4-flash", "hy4_flash"), ("hy4-", "hy4"), ("inkling-2-mini", "inkling2_mini"),
-        ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash")].into_iter()
+        ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash"), ("lfm3-", "lfm3")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))
         .unwrap_or_else(|| panic!("example config MODEL_ID {model} has no graph family; add it here"));
     family_of(family).unwrap()
