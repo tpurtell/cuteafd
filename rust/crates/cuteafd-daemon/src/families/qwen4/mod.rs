@@ -156,6 +156,11 @@ pub(crate) struct EngineArgs {
     pub mtp_fp8_head: bool,
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
+    /// Path to a verified `qwen4moe.physical-receipts.v1` JSON witness for Qwen4 MoE
+    /// admission. Unset (default) keeps `PhysicalReceipts::unmeasured()` so unmeasured
+    /// startup strictly fails closed.
+    #[arg(long = "qwen4-moe-receipts")]
+    pub qwen4_moe_receipts: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -350,6 +355,8 @@ pub(super) fn validate_moe_startup_args(
         attention, families::qwen4::{self, moe_plan}, AttentionPlacement, Onboard,
     };
     ensure!(cfg.architecture == Qwen4Architecture::Moe, "expected Qwen4Architecture::Moe");
+    cuteafd_core::require_p3d_row_serving("qwen4_moe", args.kv_format, None)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let requested = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     ensure!(
         requested.is_none() || requested == Some(AttentionPlacement::Layers),
@@ -437,6 +444,7 @@ pub(super) fn validate_moe_startup_args(
         vision: false,
         graphs: args.decode_graphs,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
+        decode_rows,
         separate_prefill_slot: false,
         context_pin: (args.max_context > 0).then_some(args.max_context as u64),
         sequences: u32::try_from(args.slots.max(1)).unwrap_or(u32::MAX),
@@ -446,8 +454,118 @@ pub(super) fn validate_moe_startup_args(
         host_cache_bytes,
         mount_mode,
         media_cache_bytes: None,
+        kv_format: args.kv_format,
     };
     Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
+}
+
+/// Live pre-weight memory sample for one Spark rank in peer order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SparkPreweightSample {
+    pub physical_bytes: u64,
+    pub free_bytes: u64,
+    pub source: String,
+}
+
+/// Build per-rank Spark budgets for `QwenMoe` live startup.
+///
+/// When live per-rank samples (`--spark-memory-samples` or a live pre-weight Spark probe)
+/// are supplied, emits `Baseline::Sampled { phase: Phase::Load, .. }` budgets honoring
+/// `SPARK_MEMORY_CAP` and `SPARK_RESERVE`. When absent, emits clearly marked
+/// `Baseline::Forecast` budgets so `QwenMoe::admit()?.into_admission()` strictly fails closed.
+pub(super) fn moe_spark_budgets(
+    sparks: usize,
+    peers: &[String],
+    sampled: Option<&[SparkPreweightSample]>,
+    spark_cap: Option<u64>,
+    spark_reserve: u64,
+) -> Result<Vec<cuteafd_loader::placement::planner::Budget>> {
+    use cuteafd_loader::placement::planner::{
+        Baseline as PlanBaseline, Budget as PlanBudget, Device as PlanDevice, Domain as PlanDomain,
+        Location, Phase as PlanPhase,
+    };
+    if sparks == 0 {
+        return Ok(Vec::new());
+    }
+    let mut budgets = Vec::with_capacity(sparks);
+    if let Some(samples) = sampled {
+        ensure!(
+            samples.len() == sparks,
+            "Qwen4 MoE sampled Spark rank count ({}) differs from peer count ({sparks})",
+            samples.len()
+        );
+        for (rank, sample) in samples.iter().enumerate() {
+            ensure!(
+                sample.physical_bytes > 0
+                    && sample.free_bytes > 0
+                    && sample.free_bytes <= sample.physical_bytes,
+                "Qwen4 MoE spark{rank} invalid pre-weight sample ({}/{})",
+                sample.free_bytes,
+                sample.physical_bytes
+            );
+            if let Some(cap) = spark_cap {
+                ensure!(
+                    cap > 0 && cap <= sample.physical_bytes,
+                    "Qwen4 MoE SPARK_MEMORY_CAP ({cap}) exceeds sampled spark{rank} physical capacity ({})",
+                    sample.physical_bytes
+                );
+            }
+            budgets.push(PlanBudget {
+                id: format!("spark{rank}"),
+                locations: vec![Location {
+                    device: PlanDevice::Spark(rank as u8),
+                    domain: PlanDomain::Managed,
+                }],
+                physical_bytes: sample.physical_bytes,
+                logical_bytes: spark_cap.unwrap_or(sample.physical_bytes),
+                headroom: spark_reserve,
+                baseline: PlanBaseline::Sampled {
+                    free: sample.free_bytes,
+                    phase: PlanPhase::Load,
+                    source: sample.source.clone(),
+                },
+            });
+        }
+    } else {
+        for rank in 0..sparks {
+            let forecast_bytes = peers
+                .get(rank)
+                .and_then(|peer| cuteafd_loader::serving_capacity::spark_memory::measured_bytes(peer).ok())
+                .unwrap_or(121u64 << 30);
+            let logical_bytes = spark_cap.map_or(forecast_bytes, |cap| cap.min(forecast_bytes));
+            budgets.push(PlanBudget {
+                id: format!("spark{rank}"),
+                locations: vec![Location {
+                    device: PlanDevice::Spark(rank as u8),
+                    domain: PlanDomain::Managed,
+                }],
+                physical_bytes: forecast_bytes,
+                logical_bytes,
+                headroom: spark_reserve,
+                baseline: PlanBaseline::Forecast {
+                    occupied: 0,
+                    source: format!("unmeasured spark{rank} (missing live --spark-memory-samples)"),
+                    assumed: true,
+                },
+            });
+        }
+    }
+    Ok(budgets)
+}
+
+/// Load a source-bound `qwen4moe.physical-receipts.v1` witness when an explicit path is
+/// configured; default (`None`) returns `PhysicalReceipts::unmeasured()` so unmeasured
+/// startup strictly fails closed.
+pub(super) fn load_moe_physical_receipts(
+    path: Option<&std::path::Path>,
+) -> Result<cuteafd_loader::placement::families::qwen4::moe_plan::PhysicalReceipts> {
+    use cuteafd_loader::placement::families::qwen4::moe_plan::PhysicalReceipts;
+    match path {
+        None => Ok(PhysicalReceipts::unmeasured()),
+        Some(path) => PhysicalReceipts::read_json(path).with_context(|| {
+            format!("load Qwen4 MoE physical receipts from {}", path.display())
+        }),
+    }
 }
 
 /// The checkpoint and native library, opened on the calling thread.
@@ -802,6 +920,95 @@ mod weight_representation_tests {
         assert!(admitted.validate_layers(&(0..9).collect::<Vec<_>>()).is_err());
         Ok(())
     }
+
+    #[test]
+    fn moe_startup_threads_all_five_kv_formats_and_receipt_path_defaults_unmeasured() -> Result<()> {
+        use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+        use cuteafd_loader::placement::families::qwen4::moe_plan::MountMode;
+        let hf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?;
+        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        for &kv in GqaRowServingLayout::ALL {
+            let parsed = args(&["--local-experts", "--prefill-rows", "64", "--gqa-kv-cache", kv.label()])?;
+            assert!(parsed.qwen4_moe_receipts.is_none());
+            let plan = validate_moe_startup_args(&parsed, &cfg, false, MountMode::DirectMount)?;
+            assert_eq!(plan.shape.kv_format, kv);
+            assert_eq!(plan.shape.decode_rows, 64);
+            assert_eq!(plan.decode_rows, 64);
+        }
+        // Default (None) yields strictly unmeasured receipts; missing path fails closed.
+        let unmeasured = load_moe_physical_receipts(None)?;
+        assert!(!unmeasured.is_measured());
+        let missing = std::path::PathBuf::from("/nonexistent/qwen4moe-receipts-267.json");
+        assert!(load_moe_physical_receipts(Some(&missing)).is_err());
+        let with_path = args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json"])?;
+        assert_eq!(with_path.qwen4_moe_receipts.as_deref(), Some(std::path::Path::new("/tmp/witness.json")));
+        Ok(())
+    }
+
+    #[test]
+    fn moe_spark_budgets_use_sampled_baseline_when_measured_and_forecast_when_absent() -> Result<()> {
+        use cuteafd_loader::placement::planner::{Baseline as PlanBaseline, Device as PlanDevice, Domain as PlanDomain, Location, Phase as PlanPhase};
+        // Zero Sparks -> empty budgets.
+        assert!(moe_spark_budgets(0, &[], None, None, 0)?.is_empty());
+
+        let peers = vec!["ostrich:19441".to_owned(), "dodo:19441".to_owned()];
+        let samples = vec![
+            SparkPreweightSample {
+                physical_bytes: 123 << 30,
+                free_bytes: 121 << 30,
+                source: "measured spark0 pre-weight sample".into(),
+            },
+            SparkPreweightSample {
+                physical_bytes: 122 << 30,
+                free_bytes: 120 << 30,
+                source: "measured spark1 pre-weight sample".into(),
+            },
+        ];
+        let sampled = moe_spark_budgets(2, &peers, Some(&samples), Some(118 << 30), 64 << 20)?;
+        assert_eq!(sampled.len(), 2);
+        for (rank, budget) in sampled.iter().enumerate() {
+            assert_eq!(budget.id, format!("spark{rank}"));
+            assert_eq!(
+                budget.locations,
+                vec![Location { device: PlanDevice::Spark(rank as u8), domain: PlanDomain::Managed }]
+            );
+            assert_eq!(budget.physical_bytes, samples[rank].physical_bytes);
+            assert_eq!(budget.logical_bytes, 118 << 30);
+            assert_eq!(budget.headroom, 64 << 20);
+            assert_eq!(
+                budget.baseline,
+                PlanBaseline::Sampled {
+                    free: samples[rank].free_bytes,
+                    phase: PlanPhase::Load,
+                    source: samples[rank].source.clone(),
+                }
+            );
+        }
+        // Cap exceeding sampled capacity, wrong sample count, or free > physical must fail closed.
+        assert!(moe_spark_budgets(2, &peers, Some(&samples), Some(125 << 30), 0).is_err());
+        assert!(moe_spark_budgets(2, &peers, Some(&samples[..1]), None, 0).is_err());
+        let invalid_free = vec![SparkPreweightSample {
+            physical_bytes: 100 << 30,
+            free_bytes: 101 << 30,
+            source: "bad".into(),
+        }];
+        assert!(moe_spark_budgets(1, &peers[..1], Some(&invalid_free), None, 0).is_err());
+
+        // Missing live samples stay explicitly Baseline::Forecast (never fabricated Sampled).
+        let forecast = moe_spark_budgets(2, &peers, None, None, 0)?;
+        assert_eq!(forecast.len(), 2);
+        for (rank, budget) in forecast.iter().enumerate() {
+            assert_eq!(budget.id, format!("spark{rank}"));
+            assert!(
+                matches!(budget.baseline, PlanBaseline::Forecast { assumed: true, .. }),
+                "missing live sample must stay Baseline::Forecast, got {:?}",
+                budget.baseline
+            );
+        }
+        Ok(())
+    }
 }
 
 fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV41Catalog>> {
@@ -872,6 +1079,10 @@ impl Opened {
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
+        ensure!(
+            args.qwen4_moe_receipts.is_none(),
+            "--qwen4-moe-receipts applies only to Qwen4 MoE checkpoints"
+        );
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
@@ -1079,7 +1290,7 @@ impl Opened {
         };
         use cuteafd_loader::placement::{
             families::qwen4::moe_plan::{self, MountMode, PhysicalReceipts, ProgramKit, QwenMoe},
-            planner::{Baseline as PlanBaseline, Budget as PlanBudget, Device as PlanDevice, Domain as PlanDomain, Location, Phase as PlanPhase},
+            planner::{Baseline as PlanBaseline, Budget as PlanBudget, Location, Phase as PlanPhase},
         };
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
         let mount_mode = match push_policy {
@@ -1182,13 +1393,14 @@ impl Opened {
                 source: "measured coordinator host sample".into(),
             },
         }];
+        let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         for (rank, sample) in inventory.gpus.iter().enumerate() {
             budgets.push(PlanBudget {
                 id: format!("rtx{rank}"),
                 locations: vec![Location::coordinator(rank as u8)],
                 physical_bytes: sample.total_bytes,
-                logical_bytes: sample.total_bytes,
-                headroom: 0,
+                logical_bytes: policy.gpu_cap_bytes(sample.total_bytes),
+                headroom: cuteafd_loader::placement::reserve::gpu("qwen4_moe"),
                 baseline: PlanBaseline::Sampled {
                     free: sample.free_bytes,
                     phase: PlanPhase::Load,
@@ -1196,30 +1408,45 @@ impl Opened {
                 },
             });
         }
-        for rank in 0..plan.shape.sparks {
-            // Spark ranks require physical attestation receipts before admission; do not connect
-            // or allocate until QwenMoe::admit succeeds.
-            let default_spark = 121u64 << 30;
-            budgets.push(PlanBudget {
-                id: format!("spark{rank}"),
-                locations: vec![Location { device: PlanDevice::Spark(rank as u8), domain: PlanDomain::Managed }],
-                physical_bytes: default_spark,
-                logical_bytes: default_spark,
-                headroom: 0,
-                baseline: PlanBaseline::Forecast {
-                    occupied: 0,
-                    source: "unmeasured Spark rank (awaiting physical attestation receipt)".into(),
-                    assumed: true,
-                },
-            });
-        }
+        let peer_list: Vec<String> = args
+            .peers
+            .as_deref()
+            .map(|peers| peers.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let live_spark_samples = if plan.shape.sparks > 0 {
+            cuteafd_loader::serving_capacity::spark_memory::live_bytes(plan.shape.sparks)?
+                .map(|bytes| {
+                    bytes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, avail)| SparkPreweightSample {
+                            physical_bytes: avail,
+                            free_bytes: avail,
+                            source: format!("measured spark{rank} pre-weight sample (--spark-memory-samples)"),
+                        })
+                        .collect::<Vec<_>>()
+                })
+        } else {
+            None
+        };
+        budgets.extend(moe_spark_budgets(
+            plan.shape.sparks,
+            &peer_list,
+            live_spark_samples.as_deref(),
+            policy.spark_cap,
+            cuteafd_loader::placement::reserve::spark(),
+        )?);
+        let receipts = match args.qwen4_moe_receipts.as_deref() {
+            Some(path) => load_moe_physical_receipts(Some(path))?,
+            None => PhysicalReceipts::unmeasured(),
+        };
         let recipe = QwenMoe::with_receipts(
             &model,
             &plan.shape,
             budgets,
             &expert_programs,
             &core_programs,
-            PhysicalReceipts::unmeasured(),
+            receipts,
         )?;
         let solved = recipe.admit()?.into_admission().map_err(|incomplete| {
             anyhow::anyhow!(

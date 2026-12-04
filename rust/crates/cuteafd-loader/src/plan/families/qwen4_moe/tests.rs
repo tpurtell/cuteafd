@@ -100,3 +100,30 @@ fn placement_needs_the_sealed_kit_beside_the_manifest() {
     // An empty kit refuses: every role and core receipt is digest-pinned.
     assert!(kit.open(false).is_err());
 }
+
+#[test]
+fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
+    use crate::placement::planner::Baseline;
+    use crate::plan::{layout::LayoutOptions, MediaMode};
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+    let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
+    for &kv in GqaRowServingLayout::ALL {
+        let mut opts = LayoutOptions::default();
+        opts.qwen_kv = kv;
+        opts.rtx_bytes = vec![96 << 30, 96 << 30];
+        let shape = placement::build_shape(&cfg, &opts, 4, 4096, MediaMode::Off);
+        assert_eq!(shape.kv_format, kv);
+        assert_eq!(shape.decode_rows, 64);
+        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows), (2, 4, 4096));
+        let budgets = placement::forecast_budgets(&opts, 4, 256 << 30, 220 << 30);
+        assert_eq!(budgets.len(), 1 + 2 + 4);
+        for b in &budgets {
+            assert!(
+                matches!(b.baseline, Baseline::Forecast { assumed: true, .. }),
+                "offline --layout budget {} must stay Baseline::Forecast, got {:?}",
+                b.id,
+                b.baseline
+            );
+        }
+    }
+}

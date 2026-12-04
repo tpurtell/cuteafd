@@ -4812,6 +4812,9 @@ mod owner_state_tests {
             .split_once("    fn local_mtp_experts<").unwrap().0;
         assert!(moe_start.contains("QwenMoe::with_receipts("));
         assert!(moe_start.contains("PhysicalReceipts::unmeasured()"));
+        assert!(moe_start.contains("load_moe_physical_receipts("));
+        assert!(moe_start.contains("moe_spark_budgets("));
+        assert!(moe_start.contains("spark_memory::live_bytes("));
         assert!(moe_start.contains(".admit()?.into_admission()"));
     }
 }

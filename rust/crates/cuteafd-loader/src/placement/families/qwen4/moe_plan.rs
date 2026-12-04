@@ -9,9 +9,11 @@ pub mod receipts;
 pub use self::core::CorePrograms;
 pub use self::expert::{ExpertPrograms, RoleIdentity};
 pub use self::receipts::{
-    DeviceResidencyReceipt, GraphWorkingSetReceipt, MountConcurrencyReceipt, PhysicalReceipts,
+    DeviceResidencyReceipt, GraphWorkingSetReceipt, MeasuredBudgetSample, MeasuredOwners,
+    MeasurementProvenance, MountConcurrencyReceipt, PhysicalReceipts, PhysicalReceiptsDocument,
+    PhysicalReceiptsPayload, ProgramKitBinding, ReceiptBinding, RoleDigestBinding,
     SlotScheduleReceipt, SparkRankReceipt, TransferReceipt, UploadStagingReceipt,
-    VisionQualificationReceipt,
+    VisionQualificationReceipt, PHYSICAL_RECEIPTS_SCHEMA_V1,
 };
 use super::{
     experts::QwenExperts,
@@ -61,7 +63,7 @@ use std::{
 
 const UNIT: u64 = QWEN_UNIT_ROWS as u64;
 /// Rows of one decode or verify step.
-const DECODE_ROWS: usize = 64;
+pub const DECODE_ROWS: usize = 64;
 const DRAFT: Lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
 /// The shared step allocator's smallest device buffer.
 const STEP_BUFFER_MINIMUM: u64 = 256;
@@ -81,7 +83,15 @@ pub enum MountMode {
     PushGroup,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+fn default_decode_rows() -> usize {
+    DECODE_ROWS
+}
+
+fn default_kv_format() -> GqaRowServingLayout {
+    GqaRowServingLayout::Fp8
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shape {
     pub rtx: usize,
@@ -94,6 +104,9 @@ pub struct Shape {
     pub vision: bool,
     pub graphs: bool,
     pub prefill_rows: usize,
+    /// Decode/verify slot row capacity (currently fixed at `DECODE_ROWS = 64`).
+    #[serde(default = "default_decode_rows")]
+    pub decode_rows: usize,
     /// Two simultaneous phase slots require independent owners even for the same static capacity.
     #[serde(default)]
     pub separate_prefill_slot: bool,
@@ -113,14 +126,17 @@ pub struct Shape {
     /// Explicit host media embedding cache quota when `vision` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_cache_bytes: Option<u64>,
+    /// Full-attention KV record layout (`fp8`, `bf16`, `i8`, `i8:i4`, `i4`); index keys remain BF16.
+    #[serde(default = "default_kv_format")]
+    pub kv_format: GqaRowServingLayout,
 }
 
 impl Shape {
     fn slots(&self) -> Vec<(&'static str, usize)> {
-        if self.prefill_rows == 64 && !self.separate_prefill_slot {
-            vec![("serial", 64)]
+        if self.prefill_rows == self.decode_rows && !self.separate_prefill_slot {
+            vec![("serial", self.decode_rows)]
         } else {
-            vec![("decode", 64), ("prefill", self.prefill_rows)]
+            vec![("decode", self.decode_rows), ("prefill", self.prefill_rows)]
         }
     }
 
@@ -149,6 +165,7 @@ pub enum Unqualified {
     BundledVisionTowerAndWorkspace(Location),
     ExpertProgram { location: Location, capacity: usize, reason: String },
     PhysicalBudget(String),
+    ReceiptBinding(String),
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -562,7 +579,7 @@ fn host_owners(
         s.prefill_rows as u64,
         1,
         (cfg.ple_dim / cfg.ple_rows()) as u64,
-        DECODE_ROWS,
+        s.decode_rows,
     )?;
     let uploads = UploadInputs {
         prefill_rows: s.prefill_rows,
@@ -572,12 +589,12 @@ fn host_owners(
         ple_ids: false,
         packed_decode_tables: s.rtx == 1,
     };
-    let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, DECODE_ROWS)?;
+    let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, s.decode_rows)?;
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
         (0, 0)
     } else {
         prefix_quota(
-            prefix_geometry(cfg, cfg.layers, s.mtp, GqaRowServingLayout::Fp8)?,
+            prefix_geometry(cfg, cfg.layers, s.mtp, s.kv_format)?,
             s.host_cache_bytes,
             context,
             s.sequences.into(),
@@ -585,7 +602,7 @@ fn host_owners(
         )?
     };
     let spark = if remote {
-        let rows = s.prefill_rows.max(DECODE_ROWS) as u64;
+        let rows = s.prefill_rows.max(s.decode_rows) as u64;
         spark_host_transport(cuteafd_core::ExpertGeometry::QWEN4_MOE, 1, s.sparks, false, true, true, rows, rows, 1, None)?
     } else {
         [0; 3]
@@ -600,9 +617,9 @@ fn host_owners(
         ple: Some(ple),
         uploads: vec![bounds; s.rtx],
         mtp_upload,
-        pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, DECODE_ROWS)?,
+        pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, s.decode_rows)?,
         mtp_pinned_logits: mtp_pinned_logits_bytes(s.separate_prefill_slot, uploads.mtp, vocab)?,
-        scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, DECODE_ROWS)?,
+        scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, s.decode_rows)?,
         prefix_quota,
         prefix_chunk,
         loaded_media_cache,
@@ -683,9 +700,12 @@ impl<'a> QwenMoe<'a> {
                 && s.sparks <= 8
                 && s.sequences > 0
                 && (!s.mtp_on_sparks || s.mtp && s.sparks > 0)
-                && matches!(s.prefill_rows, 64 | 128 | 4096),
+                && matches!(s.prefill_rows, 64 | 128 | 4096)
+                && s.decode_rows == DECODE_ROWS,
             "unsupported Qwen4 MoE study shape"
         );
+        cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let cfg = &model.model.geometry;
         let layers = cfg.layers;
         let counts: Vec<_> = match (s.sparks, s.onboard) {
@@ -702,7 +722,7 @@ impl<'a> QwenMoe<'a> {
         };
         let context = Context::resolve(model.max_context, s.context_pin);
         let mut facts = PoolFacts::new(context, s.pool_pin, UNIT);
-        let cache = qwen_cache_geometry_placed_rows(cfg, &vec![0; layers], s.mtp, GqaRowServingLayout::Fp8, 64)?;
+        let cache = qwen_cache_geometry_placed_rows(cfg, &vec![0; layers], s.mtp, s.kv_format, s.decode_rows)?;
         let mut capacity = 0u64;
         // Post-weight free samples already include the very arenas this recipe charges.
         for budget in &budgets {
@@ -798,7 +818,7 @@ impl<'a> QwenMoe<'a> {
         HopSpec {
             storage: HopStorage::ReceiveSlots,
             row_bytes: cfg.hc_width() as u64 * 2,
-            rows: self.shape.prefill_rows.max(DECODE_ROWS) as u64,
+            rows: self.shape.prefill_rows.max(self.shape.decode_rows) as u64,
             lanes: 1,
             entry_gpu: 0,
             head_gpu: 0,
@@ -872,6 +892,11 @@ impl<'a> QwenMoe<'a> {
         }];
         let mut blas_sm121 = Vec::new();
 
+        let receipts_bound = self
+            .receipts
+            .validate_binding(s, &self.budgets, self.expert, self.core)
+            .is_ok();
+
         // Core weight upload staging (Load phase) and optional receipt-reported pending code / device staging.
         let core_upload_pinned = match s.mount_mode {
             MountMode::DirectMount => crate::shared::dense_read::STEP_BYTES as u64,
@@ -889,38 +914,40 @@ impl<'a> QwenMoe<'a> {
                 ByteCurve::fixed(core_upload_pinned, max),
                 &Activation::always(),
             )?;
-            if let Some(res) = self.receipts.coordinator_residency.get(&rank) {
-                if res.pending_code_bytes > 0 {
-                    add_grouped(
-                        &mut c,
-                        format!("qwen4moe.rtx{rank}.pending-code"),
-                        "loaded code".into(),
-                        loc,
-                        Category::Runtime,
-                        Lifetime::RESIDENT,
-                        ByteCurve::fixed(res.pending_code_bytes, max),
-                        &Activation::always(),
-                    )?;
+            if receipts_bound {
+                if let Some(res) = self.receipts.coordinator_residency.get(&rank) {
+                    if res.pending_code_bytes > 0 {
+                        add_grouped(
+                            &mut c,
+                            format!("qwen4moe.rtx{rank}.pending-code"),
+                            "loaded code".into(),
+                            loc,
+                            Category::Runtime,
+                            Lifetime::RESIDENT,
+                            ByteCurve::fixed(res.pending_code_bytes, max),
+                            &Activation::always(),
+                        )?;
+                    }
                 }
-            }
-            if let Some(staging) = self.receipts.coordinator_upload_staging.get(&rank) {
-                if staging.measured_device_bytes > 0 {
-                    add_grouped(
-                        &mut c,
-                        format!("qwen4moe.rtx{rank}.core-upload-staging.device"),
-                        "core weight upload device staging".into(),
-                        loc,
-                        Category::Staging,
-                        Lifetime { first: Phase::Load, last: Phase::Load },
-                        ByteCurve::fixed(staging.measured_device_bytes, max),
-                        &Activation::always(),
-                    )?;
+                if let Some(staging) = self.receipts.coordinator_upload_staging.get(&rank) {
+                    if staging.measured_device_bytes > 0 {
+                        add_grouped(
+                            &mut c,
+                            format!("qwen4moe.rtx{rank}.core-upload-staging.device"),
+                            "core weight upload device staging".into(),
+                            loc,
+                            Category::Staging,
+                            Lifetime { first: Phase::Load, last: Phase::Load },
+                            ByteCurve::fixed(staging.measured_device_bytes, max),
+                            &Activation::always(),
+                        )?;
+                    }
                 }
             }
         }
 
-        // Measured graph working-set reserves (charged ONLY from valid physical receipts via shared rule).
-        if s.graphs {
+        // Measured graph working-set reserves (charged ONLY from valid bound physical receipts via shared rule).
+        if s.graphs && receipts_bound {
             let coord_id = self.expert.coordinator_identity();
             for rank in 0..s.rtx {
                 let loc = Location::coordinator(rank as u8);
@@ -1071,7 +1098,7 @@ impl<'a> QwenMoe<'a> {
             }
         }
 
-        let tp2_rows = s.prefill_rows.max(DECODE_ROWS) as u64;
+        let tp2_rows = s.prefill_rows.max(s.decode_rows) as u64;
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
@@ -1308,10 +1335,22 @@ impl<'a> QwenMoe<'a> {
             }
         }
 
+        let binding_ok = match self
+            .receipts
+            .validate_binding(s, &self.budgets, self.expert, self.core)
+        {
+            Ok(()) => true,
+            Err(reason) => {
+                gaps.insert(Unqualified::ReceiptBinding(reason.to_string()));
+                false
+            }
+        };
+
         // 1. Slot schedule, router/topk/sampler, and per-rank activation/MTP workspaces.
-        let slot_ok = self.receipts.slot_schedule.as_ref().is_some_and(|r| {
-            r.matches_shape(s, coord_id, self.core.receipt_sha256(), &rank_workspace_bounds)
-        });
+        let slot_ok = binding_ok
+            && self.receipts.slot_schedule.as_ref().is_some_and(|r| {
+                r.matches_shape(s, coord_id, self.core.receipt_sha256(), &rank_workspace_bounds)
+            });
         if !slot_ok {
             gaps.insert(Unqualified::PhysicalSlotSchedule);
         }
@@ -1339,9 +1378,10 @@ impl<'a> QwenMoe<'a> {
         }
 
         // 2. Direct-mount / push-group concurrency.
-        let mount_ok = self.receipts.mount_concurrency.as_ref().is_some_and(|r| {
-            r.validates(s, mount_host_bound, mount_pinned_bound, coord_id)
-        });
+        let mount_ok = binding_ok
+            && self.receipts.mount_concurrency.as_ref().is_some_and(|r| {
+                r.validates(s, mount_host_bound, mount_pinned_bound, coord_id)
+            });
         if !mount_ok {
             gaps.insert(Unqualified::DirectMountConcurrency);
         }
@@ -1357,9 +1397,10 @@ impl<'a> QwenMoe<'a> {
             } else {
                 Some(coord_id)
             };
-            let vision_ok = self.receipts.vision.as_ref().is_some_and(|r| {
-                r.validates(vision_loc, expected_weights, expected_scratch, owner_role)
-            });
+            let vision_ok = binding_ok
+                && self.receipts.vision.as_ref().is_some_and(|r| {
+                    r.validates(vision_loc, expected_weights, expected_scratch, owner_role)
+                });
             if !vision_ok {
                 gaps.insert(Unqualified::BundledVisionTowerAndWorkspace(vision_loc));
             }
@@ -1368,36 +1409,40 @@ impl<'a> QwenMoe<'a> {
         // 4. Coordinator residency, upload staging, graphs, and transfers.
         for gpu in 0..s.rtx {
             let loc = Location::coordinator(gpu as u8);
-            let residency_ok = self.receipts.coordinator_residency.get(&gpu).is_some_and(|r| {
-                r.validates_coordinator(self.budget_for(loc), coord_id)
-            });
+            let residency_ok = binding_ok
+                && self.receipts.coordinator_residency.get(&gpu).is_some_and(|r| {
+                    r.validates_coordinator(self.budget_for(loc), coord_id)
+                });
             if !residency_ok {
                 gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
             }
             let upload_bound = core_upload_pinned_bounds.get(&gpu).copied().unwrap_or(0);
-            let upload_ok = self.receipts.coordinator_upload_staging.get(&gpu).is_some_and(|r| {
-                r.validates(s.mount_mode, upload_bound, coord_id)
-            });
+            let upload_ok = binding_ok
+                && self.receipts.coordinator_upload_staging.get(&gpu).is_some_and(|r| {
+                    r.validates(s.mount_mode, upload_bound, coord_id)
+                });
             if !upload_ok {
                 gaps.insert(Unqualified::CoreWeightUploadStaging(loc));
             }
             if s.graphs {
-                let graph_ok = self
-                    .receipts
-                    .graph_working_sets
-                    .get(&loc)
-                    .is_some_and(|r| r.validates(s, coord_id));
+                let graph_ok = binding_ok
+                    && self
+                        .receipts
+                        .graph_working_sets
+                        .get(&loc)
+                        .is_some_and(|r| r.validates(s, coord_id));
                 if !graph_ok {
                     gaps.insert(Unqualified::GraphWorkingSet(loc));
                 }
             }
             if s.rtx > 1 || routed_remote {
                 let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
-                let transfer_ok = self
-                    .receipts
-                    .transfers
-                    .get(&loc)
-                    .is_some_and(|r| r.validates(s, bound, coord_id));
+                let transfer_ok = binding_ok
+                    && self
+                        .receipts
+                        .transfers
+                        .get(&loc)
+                        .is_some_and(|r| r.validates(s, bound, coord_id));
                 if !transfer_ok {
                     gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
                 }
@@ -1408,30 +1453,33 @@ impl<'a> QwenMoe<'a> {
         if routed_remote {
             for rank in 0..s.sparks {
                 let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                let spark_ok = self.receipts.spark_attestations.get(&rank).is_some_and(|r| {
-                    r.validates(rank, s.sparks, self.budget_for(loc), spark_id)
-                });
+                let spark_ok = binding_ok
+                    && self.receipts.spark_attestations.get(&rank).is_some_and(|r| {
+                        r.validates(rank, s.sparks, self.budget_for(loc), spark_id)
+                    });
                 if !spark_ok {
                     gaps.insert(Unqualified::DeviceContextAndSelectedModuleResidency(loc));
                     gaps.insert(Unqualified::SparkRankAttestation { rank, world: s.sparks });
                 }
                 let bound = transfer_bounds.get(&loc).copied().unwrap_or(0);
-                let transfer_ok = spark_id.is_some_and(|sid| {
-                    self.receipts
-                        .transfers
-                        .get(&loc)
-                        .is_some_and(|r| r.validates(s, bound, sid))
-                });
+                let transfer_ok = binding_ok
+                    && spark_id.is_some_and(|sid| {
+                        self.receipts
+                            .transfers
+                            .get(&loc)
+                            .is_some_and(|r| r.validates(s, bound, sid))
+                    });
                 if !transfer_ok {
                     gaps.insert(Unqualified::TransferSlotsAndCompletions(loc));
                 }
                 if s.graphs {
-                    let graph_ok = spark_id.is_some_and(|sid| {
-                        self.receipts
-                            .graph_working_sets
-                            .get(&loc)
-                            .is_some_and(|r| r.validates(s, sid))
-                    });
+                    let graph_ok = binding_ok
+                        && spark_id.is_some_and(|sid| {
+                            self.receipts
+                                .graph_working_sets
+                                .get(&loc)
+                                .is_some_and(|r| r.validates(s, sid))
+                        });
                     if !graph_ok {
                         gaps.insert(Unqualified::GraphWorkingSet(loc));
                     }
@@ -1449,7 +1497,7 @@ impl<'a> QwenMoe<'a> {
         };
         let mut compact_bf16_frames = Vec::new();
         if routed_remote {
-            for rows in BTreeSet::from([64, s.prefill_rows]) {
+            for rows in BTreeSet::from([s.decode_rows, s.prefill_rows]) {
                 let (request_bytes, combined_reply_bytes) =
                     geometry.compact_wire_bytes(rows as u32, true).context("BF16 wire extent")?;
                 compact_bf16_frames.push(WireFrame { rows, request_bytes, combined_reply_bytes });
@@ -1467,6 +1515,9 @@ impl<'a> QwenMoe<'a> {
     /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
         let s = self.shape;
+        self.receipts
+            .validate_binding(s, &self.budgets, self.expert, self.core)
+            .context("Qwen4 MoE execution requires verified physical receipts")?;
         let cfg = &self.model.model.geometry;
         let layers = cfg.layers;
         let modes = &solved.decisions.attention;
@@ -1623,8 +1674,8 @@ impl Model {
             }
             c.components.extend(components);
         }
-        let target = qwen_cache_geometry_placed_rows(cfg, owners, false, GqaRowServingLayout::Fp8, 64)?;
-        let total = qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, GqaRowServingLayout::Fp8, 64)?;
+        let target = qwen_cache_geometry_placed_rows(cfg, owners, false, s.kv_format, s.decode_rows)?;
+        let total = qwen_cache_geometry_placed_rows(cfg, owners, s.mtp, s.kv_format, s.decode_rows)?;
         ensure!(target.logical_unit_rows == UNIT && total.ranks.len() == s.rtx, "unqualified QSA unit geometry");
         for (rank, (a, b)) in target.ranks.iter().zip(&total.ranks).enumerate() {
             let loc = Location::coordinator(rank as u8);
@@ -1708,6 +1759,7 @@ impl Model {
                     ple,
                     rank == 0,
                     s.mtp && rank == 0,
+                    s.kv_format,
                 )?;
                 let router_sampler = router_topk_and_sampler_bytes(cfg, rows, decode);
                 let act_aux = activation_and_auxiliary_planes(cfg, rows, decode, mapped, general, index);
@@ -1731,7 +1783,7 @@ impl Model {
             }
             // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active.
             if s.mtp && rank == 0 && s.separate_prefill_slot {
-                let (general_64, index_64) = core.workspace(DECODE_ROWS, true, false, false, true, true)?;
+                let (general_64, index_64) = core.workspace(s.decode_rows, true, false, false, true, true, s.kv_format)?;
                 let mtp_step = qwen_workspace_bytes(cfg, 1, false, 1, 0, None, general_64, index_64);
                 add_grouped(
                     c,
@@ -1769,6 +1821,7 @@ mod tests {
             vision: true,
             graphs: true,
             prefill_rows: 64,
+            decode_rows: DECODE_ROWS,
             separate_prefill_slot: false,
             context_pin: None,
             sequences: 1,
@@ -1778,6 +1831,7 @@ mod tests {
             host_cache_bytes: None,
             mount_mode: MountMode::DirectMount,
             media_cache_bytes: None,
+            kv_format: GqaRowServingLayout::Fp8,
         }
     }
 
@@ -2231,13 +2285,27 @@ mod tests {
         budgets
     }
 
-    fn complete_receipts(
+    fn test_provenance(s: &Shape) -> MeasurementProvenance {
+        MeasurementProvenance {
+            engine_commit_sha: "619a42db69b1d0be84c47f2f79406187bc9457cc".into(),
+            coordinator_device_uuids: (0..s.rtx)
+                .map(|rank| format!("GPU-8d91c4a2-7b30-4e11-9c52-00000000010{rank}"))
+                .collect(),
+            spark_device_uuids: (0..s.sparks)
+                .map(|rank| format!("GPU-a4f7b290-3d18-4c77-8e21-00000000020{rank}"))
+                .collect(),
+            measured_at: "2026-12-05T06:00:00Z".into(),
+            session_id: "qwen4moe-unit-witness-r1".into(),
+        }
+    }
+
+    fn complete_owners(
         s: &Shape,
         expert: &ExpertPrograms,
         core: &CorePrograms,
-    ) -> PhysicalReceipts {
+    ) -> MeasuredOwners {
         let coord = expert.coordinator_identity();
-        let mut receipts = PhysicalReceipts::unmeasured();
+        let mut owners = MeasuredOwners::default();
         let mut ws_map = BTreeMap::new();
         let mut router_ranks = BTreeSet::new();
         let mut act_ranks = BTreeSet::new();
@@ -2245,7 +2313,7 @@ mod tests {
             let loc = Location::coordinator(gpu as u8);
             let phys = 96u64 << 30;
             let occ = 1u64 << 30;
-            receipts.coordinator_residency.insert(
+            owners.coordinator_residency.insert(
                 gpu,
                 DeviceResidencyReceipt {
                     physical_bytes: phys,
@@ -2257,7 +2325,7 @@ mod tests {
                     library_sha256: coord.library_sha256.clone(),
                 },
             );
-            receipts.coordinator_upload_staging.insert(
+            owners.coordinator_upload_staging.insert(
                 gpu,
                 UploadStagingReceipt {
                     mount_mode: s.mount_mode,
@@ -2271,13 +2339,15 @@ mod tests {
             router_ranks.insert(gpu);
             act_ranks.insert(gpu);
             if s.graphs {
-                receipts.graph_working_sets.insert(
+                owners.graph_working_sets.insert(
                     loc,
                     GraphWorkingSetReceipt {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        decode_rows: s.decode_rows,
                         mtp: s.mtp,
+                        kv_format: s.kv_format,
                         w1_bytes: 640 << 20,
                         step_growth_bytes: 16 << 20,
                         capture_growth_bytes: 4 << 20,
@@ -2287,12 +2357,13 @@ mod tests {
                 );
             }
             if s.rtx > 1 || s.sparks > 0 {
-                receipts.transfers.insert(
+                owners.transfers.insert(
                     loc,
                     TransferReceipt {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        decode_rows: s.decode_rows,
                         measured_bytes: 256,
                         manifest_sha256: coord.manifest_sha256.clone(),
                         library_sha256: coord.library_sha256.clone(),
@@ -2300,12 +2371,14 @@ mod tests {
                 );
             }
         }
-        receipts.slot_schedule = Some(SlotScheduleReceipt {
+        owners.slot_schedule = Some(SlotScheduleReceipt {
             rtx: s.rtx,
             sparks: s.sparks,
             prefill_rows: s.prefill_rows,
+            decode_rows: s.decode_rows,
             separate_prefill_slot: s.separate_prefill_slot,
             mtp: s.mtp,
+            kv_format: s.kv_format,
             measured_workspace_bytes: ws_map,
             verified_router_sampler_ranks: router_ranks,
             verified_activation_workspace_ranks: act_ranks,
@@ -2314,7 +2387,7 @@ mod tests {
             library_sha256: coord.library_sha256.clone(),
             core_receipt_sha256: core.receipt_sha256().to_owned(),
         });
-        receipts.mount_concurrency = Some(MountConcurrencyReceipt {
+        owners.mount_concurrency = Some(MountConcurrencyReceipt {
             mount_mode: s.mount_mode,
             rtx: s.rtx,
             sparks: s.sparks,
@@ -2328,7 +2401,7 @@ mod tests {
                 let loc = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
                 let phys = 121u64 << 30;
                 let occ = 2u64 << 30;
-                receipts.spark_attestations.insert(
+                owners.spark_attestations.insert(
                     rank,
                     SparkRankReceipt {
                         rank,
@@ -2341,25 +2414,28 @@ mod tests {
                         library_sha256: spark.library_sha256.clone(),
                     },
                 );
-                receipts.transfers.insert(
+                owners.transfers.insert(
                     loc,
                     TransferReceipt {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        decode_rows: s.decode_rows,
                         measured_bytes: 256,
                         manifest_sha256: spark.manifest_sha256.clone(),
                         library_sha256: spark.library_sha256.clone(),
                     },
                 );
                 if s.graphs {
-                    receipts.graph_working_sets.insert(
+                    owners.graph_working_sets.insert(
                         loc,
                         GraphWorkingSetReceipt {
                             rtx: s.rtx,
                             sparks: s.sparks,
                             prefill_rows: s.prefill_rows,
+                            decode_rows: s.decode_rows,
                             mtp: s.mtp,
+                            kv_format: s.kv_format,
                             w1_bytes: 320 << 20,
                             step_growth_bytes: 8 << 20,
                             capture_growth_bytes: 4 << 20,
@@ -2377,7 +2453,7 @@ mod tests {
             } else {
                 coord.library_sha256.clone()
             };
-            receipts.vision = Some(VisionQualificationReceipt {
+            owners.vision = Some(VisionQualificationReceipt {
                 location: loc,
                 output_width: QWEN4_MOE_VISION_OUTPUT_WIDTH,
                 measured_weights_bytes: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
@@ -2389,7 +2465,23 @@ mod tests {
                 library_sha256: lib_sha,
             });
         }
-        receipts
+        owners
+    }
+
+    fn complete_receipts(
+        s: &Shape,
+        budgets: &[Budget],
+        expert: &ExpertPrograms,
+        core: &CorePrograms,
+    ) -> Result<PhysicalReceipts> {
+        PhysicalReceipts::record_measured(
+            test_provenance(s),
+            s.clone(),
+            expert,
+            core,
+            budgets,
+            complete_owners(s, expert, core),
+        )
     }
 
     #[test]
@@ -2526,7 +2618,7 @@ mod tests {
         let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
         assert_eq!(expert.coordinator_identity().sm, 120);
         assert!(expert.spark_identity().is_none());
-        assert_eq!(core.workspace(64, true, true, true, true, true)?.0, 234_881_024);
+        assert_eq!(core.workspace(64, true, true, true, true, true, GqaRowServingLayout::Fp8)?.0, 234_881_024);
         // Requesting Spark roles without an attached Spark receipt must fail closed.
         assert!(kit.open_with_native_lib(true, Some(&lib)).is_err());
 
@@ -2569,34 +2661,42 @@ mod tests {
             // 1. 1-RTX all-local, minimal text-only, DirectMount
             Shape {
                 rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                vision: false, graphs: false, prefill_rows: 64, separate_prefill_slot: false,
+                vision: false, graphs: false, prefill_rows: 64, decode_rows: DECODE_ROWS,
+                separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 4, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: Some(0),
                 mount_mode: MountMode::DirectMount, media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
             },
             // 2. 2-RTX all-local + MTP + graphs + separate prefill slot, PushGroup
             Shape {
                 rtx: 2, sparks: 0, onboard: Some(40), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 4096, separate_prefill_slot: true,
+                vision: false, graphs: true, prefill_rows: 4096, decode_rows: DECODE_ROWS,
+                separate_prefill_slot: true,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 8, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
                 mount_mode: MountMode::PushGroup, media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
             },
             // 3. 1-RTX + 5 Sparks (TP5/4096) + MTP + vision 2048 + graphs, DirectMount
             Shape {
                 rtx: 1, sparks: 5, onboard: Some(0), mtp: true, mtp_on_sparks: false,
-                vision: true, graphs: true, prefill_rows: 4096, separate_prefill_slot: false,
+                vision: true, graphs: true, prefill_rows: 4096, decode_rows: DECODE_ROWS,
+                separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
                 mount_mode: MountMode::DirectMount, media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
             },
             // 4. 2-RTX + 4 Sparks + partial onboard (10 layers) + TP2 MTP + graphs
             Shape {
                 rtx: 2, sparks: 4, onboard: Some(10), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 128, separate_prefill_slot: false,
+                vision: false, graphs: true, prefill_rows: 128, decode_rows: DECODE_ROWS,
+                separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
                 mount_mode: MountMode::PushGroup, media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
             },
         ];
 
@@ -2612,9 +2712,12 @@ mod tests {
                 .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
             assert!(unmeasured.into_admission().is_err());
 
-            // B. Complete verified measured receipts MUST admit cleanly with zero gaps, zero "other" scope,
-            // unique owner IDs, and valid execution descriptor!
-            let receipts = complete_receipts(s, &expert, &core);
+            // B. Complete verified measured receipts MUST admit cleanly (including JSON disk round-trip)
+            // with zero gaps, zero "other" scope, unique owner IDs, and valid execution descriptor!
+            let receipts = complete_receipts(s, &budgets, &expert, &core)?;
+            let receipt_path = dir.path().join(format!("receipt-r{}-s{}.json", s.rtx, s.sparks));
+            receipts.write_json(&receipt_path)?;
+            let receipts = PhysicalReceipts::read_json(&receipt_path)?;
             let recipe = QwenMoe::with_receipts(&model, s, budgets.clone(), &expert, &core, receipts.clone())?;
             let study = recipe.admit()?;
             assert!(study.unqualified().is_empty(), "unexpected remaining gaps: {:?}", study.unqualified());
@@ -2669,29 +2772,38 @@ mod tests {
             assert!(res.unqualified().contains(&Unqualified::PhysicalBudget("rtx0".into())));
             assert!(res.into_admission().is_err());
 
-            // 2) Wrong library SHA in residency receipt -> DeviceContextAndSelectedModuleResidency gap
-            let mut bad_residency = receipts.clone();
-            bad_residency.coordinator_residency.get_mut(&0).unwrap().library_sha256 = "f".repeat(64);
+            // 2) Re-sealed wrong library SHA in residency receipt -> DeviceContextAndSelectedModuleResidency gap
+            let mut bad_res_owners = complete_owners(s, &expert, &core);
+            bad_res_owners.coordinator_residency.get_mut(&0).unwrap().library_sha256 = "f".repeat(64);
+            let bad_residency = PhysicalReceipts::record_measured(
+                test_provenance(s), s.clone(), &expert, &core, &budgets, bad_res_owners,
+            )?;
             let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_residency)?;
             assert!(res
                 .unqualified()
                 .contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(0))));
             assert!(res.into_admission().is_err());
 
-            // 3) Wrong mount mode in concurrency receipt -> DirectMountConcurrency gap
-            let mut bad_mount = receipts.clone();
-            bad_mount.mount_concurrency.as_mut().unwrap().mount_mode = match s.mount_mode {
+            // 3) Re-sealed wrong mount mode in concurrency receipt -> DirectMountConcurrency gap
+            let mut bad_mount_owners = complete_owners(s, &expert, &core);
+            bad_mount_owners.mount_concurrency.as_mut().unwrap().mount_mode = match s.mount_mode {
                 MountMode::DirectMount => MountMode::PushGroup,
                 MountMode::PushGroup => MountMode::DirectMount,
             };
+            let bad_mount = PhysicalReceipts::record_measured(
+                test_provenance(s), s.clone(), &expert, &core, &budgets, bad_mount_owners,
+            )?;
             let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_mount)?;
             assert!(res.unqualified().contains(&Unqualified::DirectMountConcurrency));
             assert!(res.into_admission().is_err());
 
-            // 4) Wrong vision width (2560 instead of 2048) -> BundledVisionTowerAndWorkspace gap
+            // 4) Re-sealed wrong vision width (2560 instead of 2048) -> BundledVisionTowerAndWorkspace gap
             if s.vision {
-                let mut bad_vision = receipts.clone();
-                bad_vision.vision.as_mut().unwrap().output_width = 2560;
+                let mut bad_vis_owners = complete_owners(s, &expert, &core);
+                bad_vis_owners.vision.as_mut().unwrap().output_width = 2560;
+                let bad_vision = PhysicalReceipts::record_measured(
+                    test_provenance(s), s.clone(), &expert, &core, &budgets, bad_vis_owners,
+                )?;
                 let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_vision)?;
                 assert!(res
                     .unqualified()
@@ -2699,24 +2811,460 @@ mod tests {
                 assert!(res.into_admission().is_err());
             }
 
-            // 5) Missing graph receipt when graphs=true -> GraphWorkingSet gap
+            // 5) Re-sealed missing graph receipt when graphs=true -> GraphWorkingSet gap
             if s.graphs {
-                let mut no_graph = receipts.clone();
-                no_graph.graph_working_sets.remove(&Location::coordinator(0));
+                let mut no_graph_owners = complete_owners(s, &expert, &core);
+                no_graph_owners.graph_working_sets.remove(&Location::coordinator(0));
+                let no_graph = PhysicalReceipts::record_measured(
+                    test_provenance(s), s.clone(), &expert, &core, &budgets, no_graph_owners,
+                )?;
                 let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, no_graph)?;
                 assert!(res.unqualified().contains(&Unqualified::GraphWorkingSet(Location::coordinator(0))));
                 assert!(res.into_admission().is_err());
             }
 
-            // 6) Wrong Spark rank world -> SparkRankAttestation gap
+            // 6) Re-sealed wrong Spark rank world -> SparkRankAttestation gap
             if s.sparks > 0 {
-                let mut bad_spark = receipts.clone();
-                bad_spark.spark_attestations.get_mut(&0).unwrap().world = s.sparks + 1;
+                let mut bad_spark_owners = complete_owners(s, &expert, &core);
+                bad_spark_owners.spark_attestations.get_mut(&0).unwrap().world = s.sparks + 1;
+                let bad_spark = PhysicalReceipts::record_measured(
+                    test_provenance(s), s.clone(), &expert, &core, &budgets, bad_spark_owners,
+                )?;
                 let res = model.study_with_receipts(s, budgets.clone(), &expert, &core, bad_spark)?;
                 assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 0, world: s.sparks }));
                 assert!(res.into_admission().is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn every_gqa_kv_layout_round_trips_shape_pool_sizing_and_receipt_binding() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), false)?;
+        let kit = ProgramKit::beside(&manifest).unwrap();
+        let (expert, core) = kit.open_with_native_lib(false, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let cfg = model.geometry();
+
+        // Tight single-RTX budget (68 GiB physical, 1 GiB occupied) so the KV pool hits capacity
+        // before the 2M target cap and proves per-format byte-per-token sizing directly.
+        let tight_budgets = vec![
+            Budget {
+                id: "host".into(),
+                locations: vec![Location::HOST, Location::PINNED],
+                physical_bytes: 256 << 30,
+                logical_bytes: 256 << 30,
+                headroom: 26 << 30,
+                baseline: Baseline::Sampled {
+                    free: 220 << 30,
+                    phase: Phase::Load,
+                    source: "measured host sample".into(),
+                },
+            },
+            Budget {
+                id: "rtx0".into(),
+                locations: vec![Location::coordinator(0)],
+                physical_bytes: 68 << 30,
+                logical_bytes: 68 << 30,
+                headroom: 0,
+                baseline: Baseline::Sampled {
+                    free: 67 << 30,
+                    phase: Phase::Load,
+                    source: "measured rtx0 tight sample".into(),
+                },
+            },
+        ];
+
+        let mut pools = BTreeMap::new();
+        let mut kv_bytes_by_layout = BTreeMap::new();
+        let mut receipts_by_layout = BTreeMap::new();
+        let mut shapes_by_layout = BTreeMap::new();
+
+        for &kv in GqaRowServingLayout::ALL {
+            let s = Shape {
+                rtx: 1,
+                sparks: 0,
+                onboard: Some(40),
+                mtp: true,
+                mtp_on_sparks: false,
+                vision: false,
+                graphs: true,
+                prefill_rows: 64,
+                decode_rows: DECODE_ROWS,
+                separate_prefill_slot: false,
+                context_pin: Some(32_768),
+                sequences: 4,
+                retained_marks: 4,
+                pool_pin: None,
+                resident_weight_limit: None,
+                host_cache_bytes: None,
+                mount_mode: MountMode::DirectMount,
+                media_cache_bytes: None,
+                kv_format: kv,
+            };
+            // Shape JSON round-trip preserves exact kv_format spelling.
+            let encoded = serde_json::to_string(&s)?;
+            let decoded: Shape = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, s);
+            assert_eq!(decoded.kv_format, kv);
+
+            // Core program workspace resolves the exact KV format's attn_post & sparse_gqa programs.
+            let (general, index) = core.workspace(64, true, true, true, true, true, kv)?;
+            assert!(general > 0 && index > 0, "kv={kv}: missing core scratch");
+
+            // Build complete owners matching the tight rtx0 sample.
+            let mut owners = complete_owners(&s, &expert, &core);
+            owners.coordinator_residency.get_mut(&0).unwrap().physical_bytes = 68 << 30;
+            owners.coordinator_residency.get_mut(&0).unwrap().free_before_weights_bytes = 67 << 30;
+            owners.coordinator_residency.get_mut(&0).unwrap().occupied_context_and_modules_bytes = 1 << 30;
+
+            let receipt = PhysicalReceipts::record_measured(
+                test_provenance(&s),
+                s.clone(),
+                &expert,
+                &core,
+                &tight_budgets,
+                owners,
+            )?;
+            let path = dir.path().join(format!("receipt-{}.json", kv.program_tag()));
+            receipt.write_json(&path)?;
+            let loaded = PhysicalReceipts::read_json(&path)?;
+            assert_eq!(loaded, receipt);
+
+            let study = model.study_with_receipts(&s, tight_budgets.clone(), &expert, &core, loaded.clone())?;
+            assert!(study.unqualified().is_empty(), "kv={kv}: unexpected gaps {:?}", study.unqualified());
+            let solved = study.into_admission()?;
+
+            let expected_geom = qwen_cache_geometry_placed_rows(cfg, &vec![0; cfg.layers], false, kv, DECODE_ROWS)?;
+            let expected_total = qwen_cache_geometry_placed_rows(cfg, &vec![0; cfg.layers], true, kv, DECODE_ROWS)?;
+            let target_unit = expected_geom.ranks[0].persistent_unit_bytes;
+            let mtp_unit = expected_total.ranks[0].persistent_unit_bytes - target_unit;
+            let alloc_target = solved
+                .facts
+                .allocations
+                .iter()
+                .find(|a| a.id == "qwen4moe.rtx0.target.qsa-kv-and-index")
+                .context("missing target KV allocation")?;
+            let alloc_mtp = solved
+                .facts
+                .allocations
+                .iter()
+                .find(|a| a.id == "qwen4moe.rtx0.mtp.qsa-kv-and-index")
+                .context("missing mtp KV allocation")?;
+            let pages = solved.pool_tokens / UNIT;
+            assert!(alloc_target.bytes >= pages * target_unit);
+            assert!(alloc_mtp.bytes >= pages * mtp_unit);
+
+            pools.insert(kv.label(), solved.pool_tokens);
+            kv_bytes_by_layout.insert(kv.label(), target_unit);
+            receipts_by_layout.insert(kv.label(), loaded);
+            shapes_by_layout.insert(kv.label(), s);
+        }
+
+        // Exact unit-byte ordering: bf16 > i8 >= fp8 > i8:i4 > i4 (strictly distinct pool capacities).
+        assert!(kv_bytes_by_layout["bf16"] > kv_bytes_by_layout["i8"]);
+        assert!(kv_bytes_by_layout["i8"] >= kv_bytes_by_layout["fp8"]);
+        assert!(kv_bytes_by_layout["fp8"] > kv_bytes_by_layout["i8:i4"]);
+        assert!(kv_bytes_by_layout["i8:i4"] > kv_bytes_by_layout["i4"]);
+        assert!(pools["bf16"] < pools["fp8"]);
+        assert!(pools["fp8"] < pools["i8:i4"]);
+        assert!(pools["i8:i4"] < pools["i4"]);
+
+        // Cross-format matrix: EVERY receipt for format A MUST fail closed when replayed on format B != A!
+        for &a in GqaRowServingLayout::ALL {
+            for &b in GqaRowServingLayout::ALL {
+                if a == b {
+                    continue;
+                }
+                let res = model.study_with_receipts(
+                    &shapes_by_layout[b.label()],
+                    tight_budgets.clone(),
+                    &expert,
+                    &core,
+                    receipts_by_layout[a.label()].clone(),
+                )?;
+                assert!(
+                    res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))),
+                    "receipt for {a} must fail binding against {b}"
+                );
+                assert!(res.into_admission().is_err(), "receipt for {a} erroneously admitted {b}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_receipts_json_reader_and_admission_fail_closed_on_all_tamper_and_mismatch_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let kit = ProgramKit::beside(&manifest).unwrap();
+        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+
+        let s = Shape {
+            rtx: 2,
+            sparks: 4,
+            onboard: Some(10),
+            mtp: true,
+            mtp_on_sparks: false,
+            vision: false,
+            graphs: true,
+            prefill_rows: 128,
+            decode_rows: DECODE_ROWS,
+            separate_prefill_slot: false,
+            context_pin: Some(32_768),
+            sequences: 8,
+            retained_marks: 4,
+            pool_pin: None,
+            resident_weight_limit: None,
+            host_cache_bytes: None,
+            mount_mode: MountMode::DirectMount,
+            media_cache_bytes: None,
+            kv_format: GqaRowServingLayout::Fp8,
+        };
+        let budgets = sampled_budgets(&s);
+        let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
+        let json_text = receipts.to_json_pretty()?;
+
+        // 1. Unmeasured receipts cannot be serialized to disk and refuse admission.
+        assert!(PhysicalReceipts::unmeasured().to_json_pretty().is_err());
+        assert!(PhysicalReceipts::unmeasured().write_json(&dir.path().join("nope.json")).is_err());
+        assert!(PhysicalReceipts::read_json(&dir.path().join("missing.json")).is_err());
+
+        // 2. Tampered content_sha256 or tampered payload field without updating digest fails at read time.
+        let mut doc: Value = serde_json::from_str(&json_text)?;
+        doc["content_sha256"] = json!("a".repeat(64));
+        assert!(PhysicalReceipts::from_json_str(&doc.to_string()).is_err());
+
+        let mut tampered_payload: Value = serde_json::from_str(&json_text)?;
+        tampered_payload["payload"]["provenance"]["session_id"] = json!("qwen4moe-unit-witness-r2");
+        assert!(PhysicalReceipts::from_json_str(&tampered_payload.to_string()).is_err());
+
+        // 3. Unknown schema or unknown field fails closed.
+        let mut bad_schema: Value = serde_json::from_str(&json_text)?;
+        bad_schema["schema"] = json!("qwen4moe.physical-receipts.v99");
+        assert!(PhysicalReceipts::from_json_str(&bad_schema.to_string()).is_err());
+
+        let mut extra_field: Value = serde_json::from_str(&json_text)?;
+        extra_field["unexpected"] = json!(true);
+        assert!(PhysicalReceipts::from_json_str(&extra_field.to_string()).is_err());
+
+        // 4. Omitting explicit kv_format or decode_rows from payload.shape fails closed (no silent default!).
+        let mut no_kv: Value = serde_json::from_str(&json_text)?;
+        no_kv["payload"]["shape"].as_object_mut().unwrap().remove("kv_format");
+        assert!(PhysicalReceipts::from_json_str(&no_kv.to_string()).is_err());
+
+        let mut no_decode: Value = serde_json::from_str(&json_text)?;
+        no_decode["payload"]["shape"].as_object_mut().unwrap().remove("decode_rows");
+        assert!(PhysicalReceipts::from_json_str(&no_decode.to_string()).is_err());
+
+        // 5. In-memory mutation after sealing fails digest check in both to_json_pretty() and admit().
+        let mut mutated = receipts.clone();
+        mutated.coordinator_residency.get_mut(&0).unwrap().pending_code_bytes = 4096;
+        assert!(mutated.to_json_pretty().is_err());
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, mutated)?;
+        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
+        assert!(res.into_admission().is_err());
+
+        // 6. Forecast Spark budget fails closed in BOTH record_measured() AND admit().
+        let mut forecast_spark_budgets = budgets.clone();
+        let spark0_idx = forecast_spark_budgets.iter().position(|b| b.id == "spark0").unwrap();
+        forecast_spark_budgets[spark0_idx].baseline = Baseline::Forecast {
+            occupied: 0,
+            source: "nominal spark forecast".into(),
+            assumed: true,
+        };
+        assert!(PhysicalReceipts::record_measured(
+            test_provenance(&s),
+            s.clone(),
+            &expert,
+            &core,
+            &forecast_spark_budgets,
+            complete_owners(&s, &expert, &core),
+        )
+        .is_err());
+        let res = model.study_with_receipts(&s, forecast_spark_budgets, &expert, &core, receipts.clone())?;
+        assert!(res.unqualified().contains(&Unqualified::PhysicalBudget("spark0".into())));
+        assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 0, world: 4 }));
+        assert!(res.into_admission().is_err());
+
+        // 7. Mismatched ProgramKit (different library/manifest SHA) refuses admission even with valid JSON.
+        let dir2 = tempfile::tempdir()?;
+        let (manifest2, lib2) = build_union_program_kit(dir2.path(), true)?;
+        // Mutate lib2 slightly? Instead build a second kit with different coordinator lib bytes.
+        let mut alt_lib = fs::read(&lib2)?;
+        alt_lib.extend_from_slice(&[0u8; 16]);
+        fs::write(&lib2, &alt_lib)?;
+        let alt_lib_sha = format!("{:x}", Sha256::digest(&alt_lib));
+        let kit2_dir = dir2.path().join("qwen4moe");
+        let mut coord_rec: Value = serde_json::from_slice(&fs::read(kit2_dir.join("roles/coordinator/role-receipt.json"))?)?;
+        coord_rec["library_sha256"] = json!(alt_lib_sha);
+        let coord_rec_bytes = serde_json::to_vec_pretty(&coord_rec)?;
+        fs::write(kit2_dir.join("roles/coordinator/role-receipt.json"), &coord_rec_bytes)?;
+        let mut core_rec: Value = serde_json::from_slice(&fs::read(kit2_dir.join("core/core-receipt.json"))?)?;
+        core_rec["library_sha256"] = json!(alt_lib_sha);
+        let core_rec_bytes = serde_json::to_vec_pretty(&core_rec)?;
+        fs::write(kit2_dir.join("core/core-receipt.json"), &core_rec_bytes)?;
+        let mut kit2_doc: Value = serde_json::from_slice(&fs::read(kit2_dir.join("kit.json"))?)?;
+        kit2_doc["library_sha256"] = json!(alt_lib_sha);
+        kit2_doc["roles"]["coordinator"]["library_sha256"] = json!(alt_lib_sha);
+        kit2_doc["roles"]["coordinator"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&coord_rec_bytes)));
+        kit2_doc["core"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&core_rec_bytes)));
+        fs::write(kit2_dir.join("kit.json"), serde_json::to_vec_pretty(&kit2_doc)?)?;
+        let (expert2, core2) = ProgramKit::beside(&manifest2).unwrap().open_with_native_lib(true, Some(&lib2))?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert2, &core2, receipts.clone())?;
+        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
+        assert!(res.into_admission().is_err());
+
+        // 8. Missing/placeholder provenance fields fail closed in record_measured().
+        let base_prov = test_provenance(&s);
+        let bad_provs = [
+            MeasurementProvenance { engine_commit_sha: "".into(), ..base_prov.clone() },
+            MeasurementProvenance { engine_commit_sha: "0".repeat(40), ..base_prov.clone() },
+            MeasurementProvenance { engine_commit_sha: "619a42db".into(), ..base_prov.clone() },
+            MeasurementProvenance { coordinator_device_uuids: vec![base_prov.coordinator_device_uuids[0].clone()], ..base_prov.clone() },
+            MeasurementProvenance { coordinator_device_uuids: vec!["GPU-placeholder-0".into(), "GPU-8d91c4a2-7b30-4e11-9c52-000000000101".into()], ..base_prov.clone() },
+            MeasurementProvenance { coordinator_device_uuids: vec!["00000000-0000-0000-0000-000000000000".into(), "GPU-8d91c4a2-7b30-4e11-9c52-000000000101".into()], ..base_prov.clone() },
+            MeasurementProvenance { coordinator_device_uuids: vec![base_prov.coordinator_device_uuids[0].clone(), base_prov.coordinator_device_uuids[0].clone()], ..base_prov.clone() },
+            MeasurementProvenance { spark_device_uuids: vec!["unknown".into(); 4], ..base_prov.clone() },
+            MeasurementProvenance { spark_device_uuids: vec![], ..base_prov.clone() },
+            MeasurementProvenance { measured_at: "".into(), ..base_prov.clone() },
+            MeasurementProvenance { measured_at: "2026-02-30T12:00:00Z".into(), ..base_prov.clone() },
+            MeasurementProvenance { measured_at: "1970-01-01T00:00:00Z".into(), ..base_prov.clone() },
+            MeasurementProvenance { measured_at: "placeholder".into(), ..base_prov.clone() },
+            MeasurementProvenance { session_id: "".into(), ..base_prov.clone() },
+            MeasurementProvenance { session_id: "fake-session".into(), ..base_prov.clone() },
+        ];
+        for bad_prov in bad_provs {
+            assert!(
+                PhysicalReceipts::record_measured(
+                    bad_prov.clone(),
+                    s.clone(),
+                    &expert,
+                    &core,
+                    &budgets,
+                    complete_owners(&s, &expert, &core),
+                )
+                .is_err(),
+                "expected refusal for provenance {bad_prov:?}"
+            );
+        }
+
+        // 9. Incomplete per-rank owners fail closed even when re-sealed with valid content_sha256.
+        // 9a) Missing coordinator rank 1 residency
+        let mut missing_rtx1 = complete_owners(&s, &expert, &core);
+        missing_rtx1.coordinator_residency.remove(&1);
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_rtx1)?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
+        assert!(res.unqualified().contains(&Unqualified::DeviceContextAndSelectedModuleResidency(Location::coordinator(1))));
+        assert!(res.into_admission().is_err());
+
+        // 9b) Missing rank 1 in slot_schedule.measured_workspace_bytes
+        let mut missing_ws1 = complete_owners(&s, &expert, &core);
+        missing_ws1.slot_schedule.as_mut().unwrap().measured_workspace_bytes.remove(&1);
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_ws1)?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
+        assert!(res.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
+        assert!(res.into_admission().is_err());
+
+        // 9c) Missing Spark rank 3 attestation
+        let mut missing_sp3 = complete_owners(&s, &expert, &core);
+        missing_sp3.spark_attestations.remove(&3);
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, missing_sp3)?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
+        assert!(res.unqualified().contains(&Unqualified::SparkRankAttestation { rank: 3, world: 4 }));
+        assert!(res.into_admission().is_err());
+
+        // 9d) Inner slot_schedule kv_format disagrees with outer Shape kv_format
+        let mut bad_inner_kv = complete_owners(&s, &expert, &core);
+        bad_inner_kv.slot_schedule.as_mut().unwrap().kv_format = GqaRowServingLayout::Bf16;
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, bad_inner_kv)?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?;
+        assert!(res.unqualified().contains(&Unqualified::PhysicalSlotSchedule));
+        assert!(res.into_admission().is_err());
+
+        // 9e) Workspace bytes zero or exceeding solved bound fail closed
+        let mut zero_ws = complete_owners(&s, &expert, &core);
+        zero_ws.slot_schedule.as_mut().unwrap().measured_workspace_bytes.insert(0, 0);
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, zero_ws)?;
+        assert!(model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?.into_admission().is_err());
+
+        let mut huge_ws = complete_owners(&s, &expert, &core);
+        huge_ws.slot_schedule.as_mut().unwrap().measured_workspace_bytes.insert(0, u64::MAX / 2);
+        let r = PhysicalReceipts::record_measured(test_provenance(&s), s.clone(), &expert, &core, &budgets, huge_ws)?;
+        assert!(model.study_with_receipts(&s, budgets.clone(), &expert, &core, r)?.into_admission().is_err());
+
+        // 10. Spark ProgramKit manifest/library hash mismatch refuses admission.
+        let dir3 = tempfile::tempdir()?;
+        let (manifest3, lib3) = build_union_program_kit(dir3.path(), true)?;
+        let kit3_dir = dir3.path().join("qwen4moe");
+        let alt_spark_lib = format!("{:x}", Sha256::digest(b"different-spark-aarch64-dso-v9"));
+        let mut sp_rec: Value = serde_json::from_slice(&fs::read(kit3_dir.join("roles/spark/role-receipt.json"))?)?;
+        sp_rec["library_sha256"] = json!(alt_spark_lib);
+        let sp_rec_bytes = serde_json::to_vec_pretty(&sp_rec)?;
+        fs::write(kit3_dir.join("roles/spark/role-receipt.json"), &sp_rec_bytes)?;
+        let mut kit3_doc: Value = serde_json::from_slice(&fs::read(kit3_dir.join("kit.json"))?)?;
+        kit3_doc["roles"]["spark"]["library_sha256"] = json!(alt_spark_lib);
+        kit3_doc["roles"]["spark"]["receipt_sha256"] = json!(format!("{:x}", Sha256::digest(&sp_rec_bytes)));
+        fs::write(kit3_dir.join("kit.json"), serde_json::to_vec_pretty(&kit3_doc)?)?;
+        let (expert3, core3) = ProgramKit::beside(&manifest3).unwrap().open_with_native_lib(true, Some(&lib3))?;
+        let res = model.study_with_receipts(&s, budgets.clone(), &expert3, &core3, receipts.clone())?;
+        assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
+        assert!(res.into_admission().is_err());
+
+        // 11. Shape mismatch across onboard, prefill_rows, mtp, vision refuses admission.
+        for mismatched in [
+            Shape { onboard: Some(12), ..s.clone() },
+            Shape { prefill_rows: 4096, ..s.clone() },
+            Shape { mtp: false, ..s.clone() },
+            Shape { vision: true, ..s.clone() },
+        ] {
+            let res = model.study_with_receipts(&mismatched, budgets.clone(), &expert, &core, receipts.clone())?;
+            assert!(res.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
+            assert!(res.into_admission().is_err());
+        }
+
+        // 12. Unsupported decode_rows and non-Phase::Load sampled budgets fail closed.
+        let bad_decode = Shape { decode_rows: 128, ..s.clone() };
+        assert!(PhysicalReceipts::record_measured(
+            test_provenance(&bad_decode),
+            bad_decode.clone(),
+            &expert,
+            &core,
+            &budgets,
+            complete_owners(&s, &expert, &core),
+        )
+        .is_err());
+        assert!(model.study(&bad_decode, budgets.clone(), &expert, &core).is_err());
+
+        let mut ready_phase_budgets = budgets.clone();
+        ready_phase_budgets[1].baseline = Baseline::Sampled {
+            free: 95 << 30,
+            phase: Phase::Ready,
+            source: "post-load sample".into(),
+        };
+        assert!(PhysicalReceipts::record_measured(
+            test_provenance(&s),
+            s.clone(),
+            &expert,
+            &core,
+            &ready_phase_budgets,
+            complete_owners(&s, &expert, &core),
+        )
+        .is_err());
+
+        // 13. Non-canonical or duplicate location keys in JSON fail closed.
+        let bad_loc_json = json_text.replacen("\"coordinator:0:device\"", "\"rtx0\"", 1);
+        assert!(PhysicalReceipts::from_json_str(&bad_loc_json).is_err());
+        let dup_loc_json = json_text.replacen(
+            "\"coordinator:0:device\": {",
+            "\"coordinator:0:device\": {\"rtx\":2,\"sparks\":4,\"prefill_rows\":128,\"decode_rows\":64,\"mtp\":true,\"kv_format\":\"fp8\",\"w1_bytes\":1,\"step_growth_bytes\":1,\"capture_growth_bytes\":1,\"manifest_sha256\":\"a\",\"library_sha256\":\"b\"}, \"coordinator:0:device\": {",
+            1,
+        );
+        assert!(PhysicalReceipts::from_json_str(&dup_loc_json).is_err());
+
         Ok(())
     }
 

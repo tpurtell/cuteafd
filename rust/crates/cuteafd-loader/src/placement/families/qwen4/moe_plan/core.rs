@@ -225,6 +225,7 @@ impl CorePrograms {
         ple: bool,
         head: bool,
         mtp: bool,
+        kv_format: cuteafd_core::GqaRowServingLayout,
     ) -> Result<(u64, u64)> {
         let mut names = vec![
             "hc_pre".into(),
@@ -241,12 +242,13 @@ impl CorePrograms {
             names.push("mtp_feedback".into());
         }
         if full {
+            let suffix = kv_format.program_suffix();
             names.extend([
-                "attn_post_kv_fp8".into(),
+                format!("attn_post{suffix}"),
                 "index_expand".into(),
                 format!("attn_projection_m{rows}"),
                 format!("attn_o_m{rows}"),
-                format!("sparse_gqa_kv_fp8_m{rows}"),
+                format!("sparse_gqa{suffix}_m{rows}"),
             ]);
         }
         if gdn {
