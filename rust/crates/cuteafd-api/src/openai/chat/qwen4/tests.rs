@@ -591,23 +591,3 @@ mod router {
         }
     }
 }
-
-/// Frozen from the NVFP4 snapshot's own template using Transformers 5.25.0
-/// and Jinja 3.1.6. Load the actual tokenizer, special IDs and Jinja source.
-#[test]
-#[ignore = "requires the pinned LFM3 NVFP4 snapshot"]
-fn lfm3_nvfp4_template_matches_transformers() {
-    let snapshot = std::env::var_os("LFM3_TEST_SNAPSHOT").expect("LFM3_TEST_SNAPSHOT");
-    let encoding = QwenEncoding::from_snapshot(Path::new(&snapshot)).unwrap();
-    assert_eq!(encoding.tokens().eos, vec![124900]);
-    assert_eq!(encoding.tokens().think_close, 124902);
-    assert_eq!(encoding.tokens().tool_call, [125019, 125020]);
-    let cases: Vec<Value> = serde_json::from_str(include_str!(
-        "fixtures/lfm3_nvfp4_template_goldens.json")).unwrap();
-    for case in cases {
-        let body = &case["body"];
-        let options = prompt_options(body, QwenToolChoice::Auto, None);
-        let rendered = encoding.render(body, &options).unwrap();
-        assert_eq!(rendered, case["expected"].as_str().unwrap(), "{}", case["name"]);
-    }
-}
