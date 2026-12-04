@@ -2,6 +2,7 @@
 //! hashing for the generic engine.
 pub mod config;
 pub mod ngram;
+pub mod moe_fp8;
 pub mod resident;
 pub mod weight_layout;
 pub mod rope;
