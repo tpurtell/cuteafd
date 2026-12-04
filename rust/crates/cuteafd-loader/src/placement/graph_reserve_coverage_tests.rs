@@ -17,6 +17,7 @@ fn family_of(name: &str) -> Option<GraphFamily> {
         "deepseek_v4" => V4, "deepseek_v41" => V41, "minimax_m3" => MiniMax, "glm5" => Glm5,
         "mistral_large4" => Ml4, "glm5_flash" => GlmFlash, "qwen4" => Qwen4, "hy4_flash" => Hy4Flash,
         "hy4" => Hy4, "inkling2" => Inkling2, "inkling2_mini" => Inkling2Mini, "ernie55_flash" => Ernie55Flash,
+        "lfm3" => Lfm3,
         _ => return None,
     })
 }
@@ -75,7 +76,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
 
 fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
-        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash"]
+        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
 }
 
@@ -183,6 +184,9 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
     }
     use crate::serving_capacity::inkling2_mini_graphs::{policy, KeySpace};
     push(Inkling2Mini, vec![policy(0, KeySpace::for_config(64, 64, true), true).unwrap().bytes]);
+    for ranks in [1, 2] {
+        push(Lfm3, (0..ranks).map(|rank| crate::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes).collect());
+    }
     let mut maxima: Vec<(GraphFamily, usize, Vec<u64>)> = Vec::new();
     for (family, ranks, values) in points {
         match maxima.iter_mut().find(|(f, r, _)| *f == family && *r == ranks) {
@@ -288,6 +292,7 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                 for variant in ["h5120-l64-bf16-kvfp8-rtx1", "h5120-l64-fp8-kvfp8-rtx1", "h4096-l32-bf16-kvbf16-rtx1"] {
                     assert!(crate::serving_capacity::qwen35_graphs::reserve(&format!("{variant}{suffix}")).unwrap().bytes > 0);
                 }
+                assert!(crate::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes > 0);
             }
         }
         for sequences in 0..=128 {

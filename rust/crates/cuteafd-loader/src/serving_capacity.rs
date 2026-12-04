@@ -20,6 +20,7 @@ pub mod hy4_graphs;
 pub mod ernie55_graphs;
 pub mod inkling2_graphs;
 pub mod inkling2_mini_graphs;
+pub mod lfm3_graphs;
 mod spark_intake;
 pub mod spark_waves;
 pub mod prefill_waves;

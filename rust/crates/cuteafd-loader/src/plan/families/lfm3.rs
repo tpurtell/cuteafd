@@ -27,10 +27,23 @@ impl Family for Lfm3 {
     fn runtime(&self) -> RuntimeStatus {
         RuntimeStatus::Planned
     }
+    fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+        crate::serving_capacity::prefill_waves::PrefillLimits {
+            max_unit_rows: 4096,
+            ..Default::default()
+        }
+    }
     fn decode_lanes(&self) -> crate::plan::decode_lanes::LaneSupport {
         crate::plan::decode_lanes::LaneSupport::One {
             reason: "RTX-resident dense LFM3 has no remote FFN latency to cover with a second decode lane (#199)",
         }
+    }
+    fn decode_rows(&self) -> crate::plan::decode_rows::DecodeRowSupport {
+        crate::plan::decode_rows::DecodeRowSupport::fixed(
+            crate::plan::decode_rows::DEFAULT_DECODE_ROWS,
+            0,
+            "LFM3 compiled verify/decode programs cover at most 64 rows (no bundled drafter)",
+        )
     }
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Config::parse(checkpoint).map_err(ConfigError::from_anyhow)?;
