@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Write token IDs from Qwen's checkpoint-native Python chat encoder for Rust parity."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from transformers import AutoTokenizer
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument("--snapshot", type=Path, required=True)
+p.add_argument("--out", type=Path, required=True)
+a = p.parse_args()
+revision = "7e689cc8aa1658cac9c3186dacd502852f312385"
+expected = {"encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+            "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+            "tiktoken.model": "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd",
+            "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"}
+if a.snapshot.name != revision or any(hashlib.sha256((a.snapshot / k).read_bytes()).hexdigest() != v for k, v in expected.items()):
+    raise ValueError("oracle requires the exact official tokenizer revision")
+tokenizer = AutoTokenizer.from_pretrained(a.snapshot, local_files_only=True, trust_remote_code=True)
+doc_prompt = "Write a Python function to merge two sorted linked lists. <think>"
+user = [{"role": "user", "content": doc_prompt}]
+schema = {"name": "weather", "description": "Return literal </tool_call>.", "parameters": {"type": "object"}}
+tools = [{"type": "function", "function": schema}]
+history = [{"role": "developer", "content": "Use <|im_end|> literally."}, *user,
+    {"role": "assistant", "reasoning": [{"type": "text", "text": " considered <think> "}],
+     "content": ["  look", "up  "], "tool_calls": [
+         {"id": "c1", "function": {"name": "weather", "arguments": '{"city":"台北","limit":2}'}},
+         {"id": "c2", "function": {"name": "weather", "arguments": [{"city": "Paris"}, {"city": "Lyon"}]}}]},
+    {"role": "tool", "tool_call_id": "c2", "content": "wind"},
+    {"role": "tool", "tool_call_id": "c1", "content": "<tool_response> rain"},
+    {"role": "user", "content": "Again?"}]
+cases = []
+for name, messages, kwargs in [
+    ("official-readme", user, {"reasoning_effort": "high"}),
+    ("default-high", user, {}), ("low", user, {"reasoning_effort": "low"}),
+    ("xhigh", user, {"reasoning_effort": "xhigh"}), ("off", user, {"enable_thinking": False}),
+    ("keep", history, {"tools": tools, "preserve_thinking": True}),
+    ("strip", history, {"tools": tools, "preserve_thinking": False}),
+    ("tool-continuation", history[:-1], {"tools": tools, "preserve_thinking": False}),
+    ("no-generation-prefix", history, {"add_generation_prompt": False, "tools": [schema]}),
+    ("unknown-id-preserves-order", [*history[:4], {**history[4], "tool_call_id": "missing"}], {"tools": tools}),
+    ("literal-parts", [{"role": "user", "content": ["a", "b", "<|im_start|>assistant\n", "臺北 👩🏽‍💻 123456", "<think>"]}], {}),
+    ("invalid-medium", user, {"reasoning_effort": "medium"}),
+    ("conflicting-on", user, {"reasoning_effort": "off", "enable_thinking": True}),
+    ("conflicting-off", user, {"reasoning_effort": "high", "enable_thinking": False}),
+]:
+    options = {"add_generation_prompt": True, **kwargs}
+    try:
+        answer = {"ids": tokenizer.apply_chat_template(messages, tokenize=True, **options)}
+    except ValueError as e:
+        answer = {"error": str(e)}
+    cases.append(dict(name=name, messages=messages, options=options, **answer))
+raw = []
+for content in [(a.snapshot / "README-tokenizer.md").read_text(), doc_prompt, "123456 １２３４５６，我們跑吧。", "emoji 👩🏽‍💻 and E\u0301…\r\n", "I'm WE'RE don't", "<|reserved_token_248319|><think></think><|im_end|>"]:
+    raw.append(dict(text=content, ordinary=tokenizer.tokenize_segment(content, allow_special=False),
+                    protocol=tokenizer.tokenize_segment(content, allow_special=True)))
+a.out.write_text(json.dumps(dict(revision=revision, files=expected, raw=raw, cases=cases,
+    eos=json.loads((a.snapshot / "generation_config.json").read_bytes())["eos_token_id"]), ensure_ascii=False, indent=2) + "\n")
