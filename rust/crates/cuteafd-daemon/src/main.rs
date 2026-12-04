@@ -95,6 +95,7 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
         Commands::Hy4Golden(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeHy4(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeErgo(args) => Some((&args.snapshot, &mut args.attention)),
+        Commands::ErgoGolden(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeErnie55f(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeInkling2(args) => Some((&args.snapshot, &mut args.attention)),
         Commands::ServeInkling2Mini(args) => Some((&args.snapshot, &mut args.attention)),
@@ -142,6 +143,7 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::ServeMuse(args) => ("muse_spark", &mut args.attention.attention_precision),
         Commands::MuseGolden(args) => ("muse_spark", &mut args.engine.attention.attention_precision),
         Commands::ServeErgo(args) => ("ergo", &mut args.attention.attention_precision),
+        Commands::ErgoGolden(args) => ("ergo", &mut args.attention.attention_precision),
         Commands::ServeErnie55f(args) => ("ernie55_flash", &mut args.attention.attention_precision),
         Commands::ServeInkling2(args) => ("inkling2", &mut args.attention.attention_precision),
         Commands::Inkling2Golden(args) => ("inkling2", &mut args.attention.attention_precision),
@@ -563,7 +565,7 @@ async fn run() -> Result<()> {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
             | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -625,6 +627,7 @@ async fn run() -> Result<()> {
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
         Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
+        Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
         Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,
         Commands::ServeInkling2Mini(args) => families::inkling2_mini::serve::run(args).await,

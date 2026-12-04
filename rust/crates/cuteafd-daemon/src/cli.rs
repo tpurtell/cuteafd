@@ -308,6 +308,9 @@ pub(crate) enum Commands {
     /// Private Ergo native-runtime qualification endpoint.
     #[command(name = "serve-ergo", hide = true)]
     ServeErgo(crate::families::ergo::serve::ServeArgs),
+    /// Qualify Ergo coordinator + expert forward, NLL/KL fidelity verdict, decode, and prefix restore.
+    #[command(name = "ergo-golden", hide = true)]
+    ErgoGolden(crate::families::ergo::golden::GoldenArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),

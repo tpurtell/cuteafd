@@ -55,7 +55,7 @@ use cuteafd_transport::{
 };
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -267,7 +267,36 @@ fn open_spark<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RuntimeRequest<'a> {
+    pub snapshot: &'a Path,
+    pub native_lib: &'a Path,
+    pub manifest: &'a Path,
+    pub physical: &'a [i32],
+    pub peers: &'a [SocketAddr],
+    pub pool_tokens: Option<u64>,
+    pub max_context: Option<usize>,
+    pub rtx_expert_layers: OnboardSetting,
+    pub max_sequences: usize,
+    pub decode_rows: DecodeRowsSetting,
+    pub prefill: PrefillPlan,
+    pub kv: ErgoKvFormats,
+    pub decode_graphs: bool,
+    pub prefix: &'a PrefixArgs,
+    pub embed_placement: Option<EmbedPlacement>,
+    pub mark_slots: Option<usize>,
+    pub device_sampling: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MountedMeta {
+    pub shape: Shape,
+    pub decode: u32,
+    pub pool_tokens: u64,
+    pub onboarded: usize,
+    pub active_sparks: usize,
+    pub is_exl3: bool,
+}
+
 fn start(
     args: &ServeArgs,
     input: &PlanInput,
@@ -277,6 +306,113 @@ fn start(
     initialized: impl FnOnce((usize, usize, usize)) -> Result<()>,
 ) -> Result<()> {
     let kv = args.validate()?;
+    let physical = args.devices();
+    let prefill = args.prefill()?;
+    let mut prefix = args.prefix.clone();
+    prefix.resolve_entries(args.max_sequences);
+    let graphs = args.decode_graphs();
+    let req = RuntimeRequest {
+        snapshot: &args.snapshot,
+        native_lib: &args.native_lib,
+        manifest: &args.manifest,
+        physical: &physical,
+        peers: &args.peers,
+        pool_tokens: args.pool_tokens,
+        max_context: args.max_context,
+        rtx_expert_layers: args.rtx_expert_layers,
+        max_sequences: args.max_sequences,
+        decode_rows: args.decode_rows,
+        prefill,
+        kv,
+        decode_graphs: graphs,
+        prefix: &prefix,
+        embed_placement: args.embed_placement,
+        mark_slots: None,
+        device_sampling: true,
+    };
+    with_runtime(
+        input,
+        &req,
+        |library, inventory, admitted, shape, active_sparks, prefill, policies| {
+            super::ready::publish_inputs(
+                &args.snapshot,
+                library.loaded_path(),
+                &args.manifest,
+                inventory,
+                admitted,
+                shape,
+                active_sparks,
+                prefill,
+                policies,
+                graphs,
+            )?;
+            inventory.record(
+                "ergo",
+                &inventory
+                    .gpus
+                    .iter()
+                    .map(|gpu| gpu.free_bytes)
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        },
+        |_cfg, adapter, _library, meta, policies, devices| {
+            // Reserve and validate selector/prefix owners on the scheduler's allocator
+            // before reporting readiness, not from an estimated second solve.
+            publish_resolved_settings(
+                prefill,
+                meta.decode,
+                meta.shape,
+                meta.pool_tokens,
+                meta.onboarded,
+                &prefix,
+                policies,
+                graphs,
+                kv,
+            );
+            let last = devices.last().copied().context("Ergo scheduler device")?;
+            last.run(|| {
+                scheduler::schedule(
+                    adapter,
+                    &args.snapshot,
+                    receive,
+                    stats,
+                    args.max_sequences,
+                    eos,
+                    &prefix,
+                    args.decode_share,
+                    args.loop_abort.config(),
+                    args.token_select,
+                    || initialized((meta.shape.context, meta.onboarded, meta.active_sparks)),
+                )
+            })
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_runtime<T>(
+    input: &PlanInput,
+    req: &RuntimeRequest<'_>,
+    on_admitted: impl FnOnce(
+        &Arc<NativeLibrary>,
+        &RuntimeInventory,
+        &fit::AdmittedErgo,
+        Shape,
+        usize,
+        PrefillPlan,
+        &[cuteafd_loader::placement::graph_reserve::Resolved],
+    ) -> Result<()>,
+    body: impl for<'r, 'l> FnOnce(
+        &ErgoConfig,
+        &scheduler::Adapter<'r, 'l, Mounted<'r, 'l>>,
+        &Arc<NativeLibrary>,
+        MountedMeta,
+        &[cuteafd_loader::placement::graph_reserve::Resolved],
+        &[Device<'l>],
+    ) -> Result<T>,
+) -> Result<T> {
+    let kv = req.kv;
     let checkpoint = input.checkpoint();
     let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
     cfg.release_geometry()?;
@@ -287,19 +423,19 @@ fn start(
     );
     let is_exl3 = catalog.exl3().is_some();
     let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(is_exl3);
-    if !args.peers.is_empty() && !native.supports(args.peers.len())
-        && matches!(args.rtx_expert_layers.resolve(cfg.routed_layers()),
+    if !req.peers.is_empty() && !native.supports(req.peers.len())
+        && matches!(req.rtx_expert_layers.resolve(cfg.routed_layers()),
             placement::Onboard::Layers(n) if n < cfg.routed_layers()) {
-        anyhow::bail!("{}", native.refusal(args.peers.len()));
+        anyhow::bail!("{}", native.refusal(req.peers.len()));
     }
     ensure!(
-        !args.peers.is_empty() || args.rtx_expert_layers != OnboardSetting::Layers(0),
+        !req.peers.is_empty() || req.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
     );
 
-    let physical = args.devices();
+    let physical = req.physical;
     let gpus = physical.len();
-    let prefill = args.prefill()?;
+    let prefill = req.prefill;
     let unit = usize::try_from(prefill.unit_rows)?;
     let waves = usize::try_from(prefill.waves)?;
     ensure!(
@@ -309,8 +445,8 @@ fn start(
     let decode = decode_rows::resolve(
         &cuteafd_loader::plan::families::ergo::ERGO,
         DecodeRowsRequest {
-            requested: args.decode_rows.as_option(),
-            concurrency: args.max_sequences as u64,
+            requested: req.decode_rows.as_option(),
+            concurrency: req.max_sequences as u64,
             decode_lanes: 1,
             rtx_gpus: gpus,
             draft_length: None,
@@ -320,26 +456,24 @@ fn start(
         decode <= cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
         "Ergo decode row allocation outside native capacity"
     );
-    let context = args.max_context.unwrap_or(cfg.max_position);
+    let context = req.max_context.unwrap_or(cfg.max_position);
     ensure!(
         (1..=cfg.max_position).contains(&context),
         "Ergo context exceeds configured position limit"
     );
-    let mut prefix = args.prefix.clone();
-    prefix.resolve_entries(args.max_sequences);
     let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
     let global = GlobalLayout::new(&cfg, &core)?;
     ensure!(
         global.stored_head_outputs(cfg.vocab_size) == cfg.vocab_size,
         "Ergo private native head requires exact stored vocabulary width"
     );
-    let manifest = input.programs_manifest(&args.manifest)?;
+    let manifest = input.programs_manifest(req.manifest)?;
     let projections =
         weight_layout::projections_with_manifest(&cfg, &core, gpus, unit, Some(&manifest))?;
-    let local_package = if args.rtx_expert_layers == OnboardSetting::Layers(0) {
+    let local_package = if req.rtx_expert_layers == OnboardSetting::Layers(0) {
         fit::LocalPackage::Missing("explicitly disabled routed RTX experts".into())
     } else {
-        let local = fit::local_workspace(catalog, Some(&args.manifest), gpus, prefill.unit_rows)?;
+        let local = fit::local_workspace(catalog, Some(req.manifest), gpus, prefill.unit_rows)?;
         ensure!(
             matches!(local, fit::LocalPackage::Installed(_)),
             "requested native local Ergo routed AOT package absent ({local:?})"
@@ -349,12 +483,16 @@ fn start(
     let reply_formats = cuteafd_core::spark_reply::requested();
     let policy = ErgoPartialPolicy::from_formats(reply_formats);
 
-    cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO)
-        .map_err(|old| anyhow::anyhow!("Ergo geometry already set to {old:?}"))?;
+    if let Err(old) = cuteafd_core::set_expert_geometry(ExpertGeometry::ERGO) {
+        ensure!(
+            old == ExpertGeometry::ERGO,
+            "Ergo geometry already set to {old:?}"
+        );
+    }
     use crate::shared::memory::device::Device as Gpu;
     // SAFETY: private manifest/native artifact and checkpoint have been bound to Ergo geometry.
     let library = Arc::new(unsafe {
-        NativeLibrary::load_for_experts(&args.native_lib, ExpertGeometry::ERGO)?
+        NativeLibrary::load_for_experts(req.native_lib, ExpertGeometry::ERGO)?
     });
     if gpus == 2 {
         ensure!(
@@ -372,10 +510,10 @@ fn start(
         .collect();
     let programs: Vec<Programs<'_>> = devices
         .iter()
-        .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
+        .map(|device| device.run(|| library.programs()?.with_manifest(req.manifest)))
         .collect::<Result<_>>()?;
     let inventory =
-        RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |id| {
+        RuntimeInventory::measure(&library, physical, InventoryPhase::PreWeight, |id| {
             let rank = physical
                 .iter()
                 .position(|&x| x == id)
@@ -400,7 +538,7 @@ fn start(
             )?;
             let rope = programs[rank].program("ergo_attention_rope_s128_plain", &["cos", "sin"])?;
             drop(rope);
-            if !args.peers.is_empty() && rank == 0 {
+            if !req.peers.is_empty() && rank == 0 {
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, true))?;
                 CoordinatorCombine::load(&programs[rank], Reply::spark(policy, false))?;
                 super::execution::preload_wire(&programs[rank], devices[rank])?;
@@ -433,19 +571,18 @@ fn start(
             )
         })
         .collect::<Vec<_>>();
-    let spark_bytes = if args.peers.is_empty() {
+    let spark_bytes = if req.peers.is_empty() {
         vec![]
     } else {
         cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(
-            &args
-                .peers
+            &req.peers
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
         )?
     };
     ensure!(
-        spark_bytes.len() == args.peers.len(),
+        spark_bytes.len() == req.peers.len(),
         "Ergo Spark budget world"
     );
     budgets.extend(
@@ -455,8 +592,8 @@ fn start(
             .map(|(rank, &bytes)| fit::spark_budget(rank as u8, bytes)),
     );
     let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
-    let ctx = PoolContext::resolve(cfg.max_position as u64, args.max_context.map(|n| n as u64));
-    let mut facts = PoolFacts::new(ctx, args.pool_tokens, fit::PAGE_ROWS);
+    let ctx = PoolContext::resolve(cfg.max_position as u64, req.max_context.map(|n| n as u64));
+    let mut facts = PoolFacts::new(ctx, req.pool_tokens, fit::PAGE_ROWS);
     facts.memory = cache
         .geometry
         .ranks
@@ -472,23 +609,25 @@ fn start(
     let host = fit::HostInput {
         total: host_total,
         available: host_available,
-        reserve: prefix.host_cache_headroom_bytes,
-        prefix_bytes: match prefix.host_cache_bytes {
+        reserve: req.prefix.host_cache_headroom_bytes,
+        prefix_bytes: match req.prefix.host_cache_bytes {
             HostBudget::Auto => None,
             HostBudget::Bytes(bytes) => Some(bytes),
         },
-        prefix_entries: prefix.prefix_cache_entries as u64,
-        device_sampling: true,
+        prefix_entries: req.prefix.prefix_cache_entries as u64,
+        device_sampling: req.device_sampling,
     };
-    let mark_slots = prefix
-        .mark_rule(args.max_sequences)
-        .slots(fit::total_mark_bytes(&cfg, gpus, kv.sliding) as usize);
-    let homes = match args.embed_placement {
+    let mark_slots = req.mark_slots.unwrap_or_else(|| {
+        req.prefix
+            .mark_rule(req.max_sequences)
+            .slots(fit::total_mark_bytes(&cfg, gpus, kv.sliding) as usize)
+    });
+    let homes = match req.embed_placement {
         Some(EmbedPlacement::Gpu) => vec![EmbeddingHome::Device(0)],
         Some(EmbedPlacement::Host) => vec![EmbeddingHome::HostPinned],
         None => vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
     };
-    let graphs = args.decode_graphs();
+    let graphs = req.decode_graphs;
     let prepared = fit::ProductionInput {
         full_format: kv.full,
         sliding_format: kv.sliding,
@@ -501,7 +640,7 @@ fn start(
         prefill,
         bf16_target_head: BlasHead::Native,
         embedding_homes: homes,
-        slots: args.max_sequences as u64,
+        slots: req.max_sequences as u64,
         decode_rows: decode,
         mark_slots: mark_slots as u64,
         context: context as u64,
@@ -514,8 +653,8 @@ fn start(
     .prepare()?;
     let admitted = prepared.admit(fit::production_request(
         ctx,
-        args.pool_tokens,
-        args.rtx_expert_layers.resolve(cfg.routed_layers()),
+        req.pool_tokens,
+        req.rtx_expert_layers.resolve(cfg.routed_layers()),
         PrefillShape {
             rows: prefill.unit_rows,
             waves: prefill.waves,
@@ -528,7 +667,7 @@ fn start(
     let active_sparks = admitted.spark.spark_ranks;
     ensure!(
         onboarded <= cfg.routed_layers()
-            && (active_sparks == args.peers.len() || active_sparks == 0),
+            && (active_sparks == req.peers.len() || active_sparks == 0),
         "Ergo allocating local/remote cover differs"
     );
     let pages = usize::try_from(admitted.placement.pool_tokens / fit::PAGE_ROWS)?;
@@ -536,7 +675,7 @@ fn start(
         unit_rows: unit,
         waves,
         context: usize::try_from(admitted.solved.served_context())?,
-        slots: args.max_sequences,
+        slots: req.max_sequences,
         decode_rows: decode as usize,
         host_prefix_bytes: admitted.host.prefix_bytes,
     };
@@ -544,33 +683,22 @@ fn start(
     let policies = (0..gpus)
         .map(|rank| fit::graph_policy(gpus, rank, graphs))
         .collect::<Result<Vec<_>>>()?;
-    super::ready::publish_inputs(
-        &args.snapshot,
-        library.loaded_path(),
-        &args.manifest,
+    on_admitted(
+        &library,
         &inventory,
         &admitted,
         shape,
         active_sparks,
         prefill,
         &policies,
-        graphs,
     )?;
-    inventory.record(
-        "ergo",
-        &inventory
-            .gpus
-            .iter()
-            .map(|gpu| gpu.free_bytes)
-            .collect::<Vec<_>>(),
-    );
     let mut caches = Vec::new();
     for &device in &devices {
         caches.push(RankCache::allocate(
             device,
             &cfg,
             &admitted.cache,
-            args.max_sequences,
+            req.max_sequences,
             pages,
         )?);
     }
@@ -665,12 +793,28 @@ fn start(
     if onboarded > 0 {
         for (i, &device) in devices.iter().enumerate() {
             if is_exl3 {
-                local.push(super::local::LocalRank::mount_exl3(&programs[i],device,catalog,
-                    i,gpus,onboarded,unit)?);
+                local.push(super::local::LocalRank::mount_exl3(
+                    &programs[i],
+                    device,
+                    catalog,
+                    i,
+                    gpus,
+                    onboarded,
+                    unit,
+                )?);
             } else {
-                let tensors=catalog.fp8().context("Ergo local requires official MXFP4 tensors")?;
-                local.push(super::local::LocalRank::mount(&programs[i],device,tensors,
-                    i,gpus,onboarded,unit)?);
+                let tensors = catalog
+                    .fp8()
+                    .context("Ergo local requires official MXFP4 tensors")?;
+                local.push(super::local::LocalRank::mount(
+                    &programs[i],
+                    device,
+                    tensors,
+                    i,
+                    gpus,
+                    onboarded,
+                    unit,
+                )?);
             }
         }
     }
@@ -683,7 +827,7 @@ fn start(
             &cfg,
             prefill,
             decode as usize,
-            &args.peers,
+            req.peers,
             policy,
         )?)
     } else {
@@ -716,34 +860,22 @@ fn start(
     executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
     let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape)?;
-    // Reserve and validate selector/prefix owners on the scheduler's allocator
-    // before reporting readiness, not from an estimated second solve.
-    publish_resolved_settings(
-        prefill,
-        decode,
-        shape,
-        admitted.placement.pool_tokens,
-        onboarded,
-        &prefix,
+    let _ = req.snapshot;
+    body(
+        &cfg,
+        &adapter,
+        &library,
+        MountedMeta {
+            shape,
+            decode,
+            pool_tokens: admitted.placement.pool_tokens,
+            onboarded,
+            active_sparks,
+            is_exl3,
+        },
         &policies,
-        graphs,
-        kv,
-    );
-    devices[gpus - 1].run(|| {
-        scheduler::schedule(
-            &adapter,
-            &args.snapshot,
-            receive,
-            stats,
-            args.max_sequences,
-            eos,
-            &prefix,
-            args.decode_share,
-            args.loop_abort.config(),
-            args.token_select,
-            || initialized((shape.context, onboarded, active_sparks)),
-        )
-    })
+        &devices,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -932,7 +1064,7 @@ mod tests {
     #[test]
     fn startup_seam_publishes_all_resolved_settings() -> Result<()> {
         use clap::Parser;
-        crate::commands::bench::assert_resolved_family_seam("serve-ergo", &[], || {
+        crate::commands::bench::assert_resolved_family_seam("ergo", &[], || {
             let mut args = Cmd::try_parse_from([
                 "serve-ergo",
                 "--snapshot",

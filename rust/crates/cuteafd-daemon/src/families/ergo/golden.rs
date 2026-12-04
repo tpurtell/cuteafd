@@ -1,0 +1,1031 @@
+//! Ergo golden runner (`ergo-golden`) supporting published generated-row
+//! fidelity verdicts, legacy raw windows, `--check-headers`, `--decode`,
+//! `--decode-graphs`, multi-wave prefill, and exact `--resume-at` checks.
+use super::{
+    execution::Mounted,
+    prefix::Placement,
+    scheduler::Adapter,
+    serve::{MountedMeta, RuntimeRequest, with_runtime},
+};
+use crate::{
+    families::hy4_common::golden::{
+        digest_f32, load_published_reference, read_u32_bin, score_window_direct_tail,
+    },
+    shared::{
+        golden_scores::{ReferenceRows, RowMetrics, scored_nll},
+        prefix::{HostBudget, PrefixArgs, Toggle},
+        qwen::scheduler::Backend as _,
+        token_io::EmbedPlacement,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_bench::{
+    fidelity::{Run, Verdict, verdict},
+    fidelity_dataset,
+    fidelity_precision::{self, Precision},
+    reference::{Fidelity, Window},
+};
+use cuteafd_core::{ExpertGeometry, GqaKvFormat, KvPrecision};
+use cuteafd_engine::prefix::{After, SnapshotKind};
+use cuteafd_loader::{
+    families::ergo::{
+        ErgoConfig,
+        cache::{ErgoCacheLayout, ErgoKvFormats},
+        core::CoreInventory,
+        weight_layout::{self, GlobalLayout},
+    },
+    placement::{OnboardSetting, families::ergo as fit, planner::EmbeddingHome},
+    plan::{
+        Family, PlanInput,
+        checkpoint::{Checkpoint, CheckpointView},
+        decode_rows::DecodeRowsSetting,
+        families::ergo::ERGO,
+    },
+    serving_capacity::prefill_waves::{PrefillOverrides, PrefillPlan, prefill_shape},
+};
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct GoldenArgs {
+    #[command(flatten)]
+    pub(crate) attention: crate::cli::CoreViewArgs,
+    /// `GQA_KV_CACHE`: full-layer GQA cache format (matches serving default `fp8`).
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
+    pub(crate) gqa_kv_cache: GqaKvFormat,
+    /// `SWA_KV_CACHE`: sliding-window 512 cache format (matches serving default `fp8`).
+    #[arg(long = "swa-kv-cache", default_value = "fp8")]
+    pub(crate) swa_kv_cache: KvPrecision,
+    /// Checkpoint snapshot directory (official MXFP4 or EXL3-K4-MC).
+    #[arg(long)]
+    pub(crate) snapshot: PathBuf,
+    #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
+    pub(crate) native_lib: Option<PathBuf>,
+    #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
+    pub(crate) manifest: PathBuf,
+    /// Directory containing published fidelity set (`manifest.json`) or `tokens.bin`.
+    #[arg(long)]
+    pub(crate) golden: Option<PathBuf>,
+    /// Optional window id(s) (comma-separated, `all-quick`, or subdir under `--golden`).
+    #[arg(long)]
+    pub(crate) window: Option<String>,
+    /// Primary CUDA device index.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) device: i32,
+    /// Optional second CUDA device for 2x RTX TP2 coordinator execution.
+    #[arg(long)]
+    pub(crate) split_device: Option<i32>,
+    /// Spark worker peer endpoints (`host:port,...`) for remote routed experts.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) peers: Vec<SocketAddr>,
+    /// Number of leading routed MoE layers to onboard on RTX (`auto`, `all`, or `N`).
+    #[arg(long, default_value = "auto")]
+    pub(crate) rtx_expert_layers: OnboardSetting,
+    /// Optional KV pool token override.
+    #[arg(long)]
+    pub(crate) pool_tokens: Option<u64>,
+    /// Maximum context length override (`<= 1,048,576`).
+    #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
+    pub(crate) max_context: Option<usize>,
+    /// Embedding home override (`gpu` or `host`).
+    #[arg(long = "embedding-placement", value_enum)]
+    pub(crate) embed_placement: Option<EmbedPlacement>,
+    /// Validate checkpoint headers, core views, expert catalog, arena bytes, and reference without CUDA.
+    #[arg(long)]
+    pub(crate) check_headers: bool,
+    /// Compute NLL/KL/top-1 and run generated-row `fidelity::verdict()` on published sets.
+    #[arg(long)]
+    pub(crate) nll: bool,
+    /// Prefill chunk rows per unit (defaults to the family wave-unit policy).
+    #[arg(long)]
+    pub(crate) prefill_units: Option<usize>,
+    /// Prefill wave slots in flight (`1..=3`).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
+    pub(crate) prefill_waves: u8,
+    #[arg(long = "decode-rows", default_value = "auto")]
+    pub(crate) decode_rows: DecodeRowsSetting,
+    /// Serving-shaped 1-token-at-a-time decode parity past `score_from - 1`.
+    #[arg(long)]
+    pub(crate) decode: bool,
+    /// Enable bounded decode CUDA graphs during `--decode` or `--resume-at`.
+    #[arg(long = "decode-graphs", action = clap::ArgAction::Set)]
+    pub(crate) decode_graphs: Option<bool>,
+    /// Exact prefix-restore gate at prefix lengths (`P1,P2,...`).
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) resume_at: Vec<usize>,
+    /// Number of 1-token decode steps to verify past each `--resume-at` point.
+    #[arg(long, default_value_t = 16)]
+    pub(crate) resume_rows: usize,
+    /// Optional output directory to save `logits.bin` and/or `fidelity.json`.
+    #[arg(long, hide = true)]
+    pub(crate) save_logits: Option<PathBuf>,
+}
+
+impl GoldenArgs {
+    fn devices(&self) -> Vec<i32> {
+        std::iter::once(self.device)
+            .chain(self.split_device)
+            .collect()
+    }
+
+    fn prefill(&self) -> Result<PrefillPlan> {
+        Ok(prefill_shape(
+            self.peers.len(),
+            Family::prefill_limits(&ERGO),
+            PrefillOverrides {
+                unit_rows: self.prefill_units.map(|n| n as u64),
+                waves: Some(u64::from(self.prefill_waves)),
+                span_rows: None,
+                reserve_rows: None,
+            },
+        )?)
+    }
+
+    fn decode_graphs(&self) -> bool {
+        self.decode_graphs.unwrap_or_else(|| {
+            (self.decode || !self.resume_at.is_empty())
+                && fit::default_decode_graphs(self.devices().len(), self.peers.len())
+        })
+    }
+
+    fn kv_formats(&self) -> Result<ErgoKvFormats> {
+        Ok(ErgoKvFormats::resolve(
+            ErgoKvFormats::DEFAULT,
+            Some(self.gqa_kv_cache),
+            Some(self.swa_kv_cache),
+        )?)
+    }
+}
+
+enum ReferenceSource {
+    Published {
+        reference: cuteafd_bench::reference::Reference,
+        windows: Vec<Window>,
+    },
+    Raw {
+        window_dir: PathBuf,
+        tokens: Vec<u32>,
+    },
+}
+
+fn select_windows(
+    ref_set: &cuteafd_bench::reference::Reference,
+    window: Option<&str>,
+) -> Result<Vec<Window>> {
+    let wins = match window {
+        Some(w) if w.trim() == "all-quick" => {
+            let mut ws = Vec::with_capacity(ref_set.quick_windows.len());
+            for id in &ref_set.quick_windows {
+                let win = ref_set
+                    .windows
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .with_context(|| format!("Ergo fidelity window {id:?} not found"))?;
+                ws.push(win.clone());
+            }
+            ws
+        }
+        Some(w) => {
+            let wanted: Vec<String> = w
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut ws = Vec::with_capacity(wanted.len());
+            for id in &wanted {
+                let win = ref_set
+                    .windows
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .with_context(|| format!("Ergo fidelity window {id:?} not found"))?;
+                ws.push(win.clone());
+            }
+            ws
+        }
+        None => fidelity_dataset::quick_windows(ref_set)?,
+    };
+    ensure!(!wins.is_empty(), "Ergo fidelity run selected zero windows");
+    Ok(wins)
+}
+
+fn open_reference(golden_dir: &Path, window: Option<&str>, vocab: usize) -> Result<ReferenceSource> {
+    if golden_dir.join("manifest.json").is_file() {
+        let reference = load_published_reference(
+            golden_dir,
+            vocab,
+            fidelity_dataset::ERGO_CONFIG,
+            fidelity_dataset::ERGO_MANIFEST_SHA256,
+            "Ergo",
+        )?;
+        let windows = select_windows(&reference, window)?;
+        Ok(ReferenceSource::Published { reference, windows })
+    } else {
+        let window_dir = match window {
+            Some(w) => golden_dir.join(w),
+            None => golden_dir.join(""),
+        };
+        let tokens = read_u32_bin(&window_dir.join("tokens.bin"))?;
+        Ok(ReferenceSource::Raw { window_dir, tokens })
+    }
+}
+
+fn check_headers_only(args: &GoldenArgs) -> Result<()> {
+    let kv = args.kv_formats()?;
+    let physical = args.devices();
+    let gpus = physical.len();
+    ensure!(
+        physical.iter().all(|&id| id >= 0) && (gpus == 1 || physical[0] != physical[1]),
+        "Ergo physical devices must be nonnegative and distinct"
+    );
+    let view = args
+        .attention
+        .selected_view
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
+    let input = PlanInput::open_view(&view)?;
+    let checkpoint = input.checkpoint();
+    let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
+    cfg.release_geometry()?;
+    let catalog = input.expert_catalog()?;
+    ensure!(
+        catalog.routed_experts().geometry()? == ExpertGeometry::ERGO,
+        "Ergo exact expert catalog required"
+    );
+    let is_exl3 = catalog.exl3().is_some();
+    let prefill = args.prefill()?;
+    let unit = usize::try_from(prefill.unit_rows)?;
+    let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+    let global = GlobalLayout::new(&cfg, &core)?;
+    ensure!(
+        global.stored_head_outputs(cfg.vocab_size) == cfg.vocab_size,
+        "Ergo private native head requires exact stored vocabulary width"
+    );
+    let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
+    let manifest = args
+        .manifest
+        .is_file()
+        .then(|| input.programs_manifest(&args.manifest))
+        .transpose()?;
+    let projections =
+        weight_layout::projections_with_manifest(&cfg, &core, gpus, unit, manifest.as_deref())?;
+    let mut total_arena_bytes = 0usize;
+    for rank in 0..gpus {
+        let _ = &projections[rank];
+        let mut per_layer = Vec::with_capacity(cfg.layers);
+        for layer in 0..cfg.layers {
+            per_layer.push(
+                cuteafd_loader::families::ergo::weight_layout::LayerLayout::ranks(
+                    &cfg, layer, gpus, &core,
+                )?[rank]
+                    .clone(),
+            );
+        }
+        let borrowed: Vec<_> = per_layer.iter().collect();
+        let arena = weight_layout::coordinator_arena(
+            rank,
+            gpus,
+            &global,
+            &borrowed,
+            EmbeddingHome::HostPinned,
+        )?;
+        total_arena_bytes += arena.bytes();
+    }
+    let ref_note = match &args.golden {
+        Some(dir) => match open_reference(dir, args.window.as_deref(), cfg.vocab_size)? {
+            ReferenceSource::Published { windows, .. } => format!("published_windows={}", windows.len()),
+            ReferenceSource::Raw { tokens, .. } => format!("raw_tokens={}", tokens.len()),
+        },
+        None => "reference=none".into(),
+    };
+    println!(
+        "ergo-golden check-headers OK: view={} exl3={} gpus={} layers={} full_records={}B swa_records={}B coordinator_arena_bytes={} {}",
+        view.mode().name(),
+        is_exl3,
+        gpus,
+        cfg.layers,
+        cache.record_bytes,
+        cache.sliding_record_bytes,
+        total_arena_bytes,
+        ref_note,
+    );
+    Ok(())
+}
+
+fn ergo_precision(
+    snapshot: &Path,
+    checkpoint: &Checkpoint,
+    view: &CheckpointView,
+    is_exl3: bool,
+) -> Result<Precision> {
+    let model = cuteafd_api::openai::snapshot_model_id(snapshot)
+        .unwrap_or_else(|| checkpoint.model_type().unwrap_or("Amazon-FMR/Ergo").to_owned());
+    match fidelity_precision::resolve(
+        &model,
+        Some(view.snapshot()),
+        &serde_json::json!([]),
+        fidelity_dataset::ERGO_ROOT,
+        None,
+    ) {
+        Ok(p) => Ok(p),
+        Err(_) => Precision::new(
+            4.0,
+            if is_exl3 { "exl3" } else { "mxfp4" },
+            false,
+            if is_exl3 {
+                "Ergo EXL3 K4-MC routed experts"
+            } else {
+                "Amazon-FMR/Ergo official MXFP4 routed experts"
+            },
+        )
+        .map_err(anyhow::Error::msg),
+    }
+}
+
+fn default_prefix_args(entries: usize) -> PrefixArgs {
+    #[derive(clap::Parser)]
+    struct PrefixCli {
+        #[command(flatten)]
+        prefix: PrefixArgs,
+    }
+    let mut prefix = <PrefixCli as clap::Parser>::try_parse_from(["ergo-golden"])
+        .expect("default Ergo golden prefix args")
+        .prefix;
+    prefix.prefix_cache_entries = entries;
+    prefix.host_cache_bytes = HostBudget::Bytes(0);
+    prefix.prefix_partial = Toggle::Off;
+    prefix
+}
+
+fn run_published<'r, 'a>(
+    args: &GoldenArgs,
+    cfg: &ErgoConfig,
+    adapter: &Adapter<'r, 'a, Mounted<'r, 'a>>,
+    library: &std::sync::Arc<cuteafd_ffi::NativeLibrary>,
+    meta: MountedMeta,
+    view: &CheckpointView,
+    checkpoint: &Checkpoint,
+    reference: &cuteafd_bench::reference::Reference,
+    windows: &[Window],
+    kv: ErgoKvFormats,
+) -> Result<()> {
+    let prefix_args = default_prefix_args(0);
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let vocab = cfg.vocab_size;
+    let started = Instant::now();
+    let mut all_records = Vec::new();
+    let decode_graphs = args.decode_graphs();
+
+    for win in windows {
+        ensure!(
+            win.tokens.len() <= meta.shape.context,
+            "Ergo window {} length {} exceeds admitted context {}",
+            win.id,
+            win.tokens.len(),
+            meta.shape.context
+        );
+        let mut placement = cache
+            .admit_cold(&family, win.tokens.len(), win.tokens.len(), |pages| Placement {
+                slot: 0,
+                pages,
+                len: 0,
+            })?
+            .placement;
+        let mut full_logits: Option<Vec<f32>> = None;
+        let mut scored_slices: Vec<(usize, Vec<f32>)> = Vec::with_capacity(win.positions.len());
+
+        let result = (|| -> Result<()> {
+            if args.decode {
+                let prefix = win.score_from.saturating_sub(1);
+                adapter.prefill_slices(
+                    &mut placement,
+                    &win.tokens[..prefix],
+                    0,
+                    cache.pool(),
+                    &mut |_, _| Ok(()),
+                )?;
+                let wanted_set: BTreeSet<usize> = win.positions.iter().map(|p| p.pos).collect();
+                for pos in prefix..(win.tokens.len() - 1) {
+                    let next_pos = pos + 1;
+                    let logits = adapter
+                        .verify_step(
+                            &mut [(&mut placement, &win.tokens[pos..pos + 1])],
+                            !decode_graphs,
+                            cache.pool(),
+                        )?
+                        .context("Ergo decode logits missing")?;
+                    if wanted_set.contains(&next_pos) {
+                        scored_slices.push((next_pos, logits.row_host(library, 0)?));
+                    }
+                }
+            } else {
+                let logit_rows = win.tokens.len() - (win.score_from - 1);
+                let wanted: BTreeSet<usize> = win.positions.iter().map(|p| p.pos).collect();
+                let mut rows_collected: Vec<(usize, Vec<f32>)> = Vec::new();
+                adapter.prefill_slices(
+                    &mut placement,
+                    &win.tokens,
+                    logit_rows,
+                    cache.pool(),
+                    &mut |at, dev_logits| {
+                        let host = dev_logits.to_host(library)?;
+                        for (i, slice) in host.chunks_exact(vocab).enumerate() {
+                            let pos_id = at + i + 1;
+                            if wanted.contains(&pos_id) {
+                                rows_collected.push((pos_id, slice.to_vec()));
+                            }
+                        }
+                        if windows.len() == 1 && args.save_logits.is_some() {
+                            full_logits.get_or_insert_with(Vec::new).extend_from_slice(&host);
+                        }
+                        Ok(())
+                    },
+                )?;
+                rows_collected.sort_by_key(|(pos, _)| *pos);
+                scored_slices = rows_collected;
+            }
+            Ok(())
+        })();
+        let _ = adapter.cancel(&placement);
+        cache.release(&family, &placement.pages)?;
+        result?;
+
+        let mut scored_flat = Vec::with_capacity(scored_slices.len() * vocab);
+        for (_, slice) in &scored_slices {
+            scored_flat.extend_from_slice(slice);
+        }
+        let score = score_window_direct_tail(win, &scored_slices, vocab);
+        let gen_win = Fidelity::from_records(
+            score
+                .records
+                .iter()
+                .filter(|r| r.role == "gen")
+                .cloned()
+                .collect(),
+        );
+        let ctx_win = Fidelity::from_records(
+            score
+                .records
+                .iter()
+                .filter(|r| r.role == "ctx")
+                .cloned()
+                .collect(),
+        );
+        let mode = if args.decode { "decode" } else { "prefill" };
+        let digest_str = full_logits
+            .as_deref()
+            .map(digest_f32)
+            .unwrap_or_else(|| digest_f32(&scored_flat));
+        println!(
+            "ergo-golden mode={} waves={} window={} rows={} scored_digest={} mean NLL={:.6} (ref {:.6}) mean KL={:.6} (gen={:.6}/{:.2}%/{} ctx={:.6}/{:.2}%/{}) top-1={:.2}% top-3={:.2}%",
+            mode,
+            meta.shape.waves,
+            win.id,
+            score.positions,
+            digest_str,
+            score.nll,
+            score.ref_nll,
+            score.kl,
+            if gen_win.positions > 0 { gen_win.kl } else { 0.0 },
+            if gen_win.positions > 0 { gen_win.top1 * 100.0 } else { 0.0 },
+            gen_win.positions,
+            if ctx_win.positions > 0 { ctx_win.kl } else { 0.0 },
+            if ctx_win.positions > 0 { ctx_win.top1 * 100.0 } else { 0.0 },
+            ctx_win.positions,
+            score.top1 * 100.0,
+            score.top3_contained * 100.0,
+        );
+        if let Some(out_dir) = &args.save_logits {
+            if windows.len() == 1 {
+                std::fs::create_dir_all(out_dir)?;
+                let to_save = full_logits.as_deref().unwrap_or(&scored_flat);
+                let out_bytes: Vec<u8> = to_save.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(out_dir.join("logits.bin"), out_bytes)?;
+            }
+        }
+        all_records.extend(score.records);
+    }
+
+    let agg = Fidelity::from_records(all_records);
+    let checkpoint_id = cuteafd_api::openai::snapshot_model_id(&args.snapshot)
+        .unwrap_or_else(|| args.snapshot.display().to_string());
+    let run = Run {
+        schema: "cuteafd.fidelity.run/2".into(),
+        arm: view.mode().name().into(),
+        checkpoint: checkpoint_id,
+        family: Some("ergo".into()),
+        set_sha256: reference.set_sha256.clone(),
+        reference_sha256: fidelity_dataset::ERGO_MANIFEST_SHA256.into(),
+        tier: "quick".into(),
+        path_shape: if args.decode {
+            "decode-shaped"
+        } else {
+            "prefill-shaped"
+        }
+        .into(),
+        kl_kind: "reference-top1024-plus-tail".into(),
+        verify_rows: args.decode.then_some(meta.shape.decode_rows),
+        dataset: Some(serde_json::json!({
+            "repository": fidelity_dataset::REPOSITORY,
+            "revision": fidelity_dataset::ERGO_REVISION,
+            "config": fidelity_dataset::ERGO_CONFIG,
+            "qualification": "independent-windows",
+        })),
+        reference_selection: None,
+        standard_balance: None,
+        engine: "ergo-native".into(),
+        settings: serde_json::json!({
+            "core_view": view.mode().name(),
+            "gqa_kv_cache": kv.full.label(),
+            "swa_kv_cache": kv.sliding.label(),
+            "prefill_units": meta.shape.unit_rows,
+            "prefill_waves": meta.shape.waves,
+            "decode": args.decode,
+            "decode_graphs": decode_graphs,
+        }),
+        seconds: started.elapsed().as_secs_f64(),
+        score: agg.clone(),
+        floor_top1: reference.expect.top1_min,
+        floor_kl: reference.expect.kl_max,
+        precision: Some(ergo_precision(&args.snapshot, checkpoint, view, meta.is_exl3)?),
+        tripwire_expect: reference.expect.tripwires.clone(),
+    };
+    let decision: Verdict = verdict(&run);
+    println!(
+        "ergo-golden aggregate ({} windows, {} rows): mean NLL={:.6} (ref {:.6}, delta {:+.6}) mean KL={:.6} top-1={:.2}% top-3={:.2}%",
+        windows.len(),
+        agg.positions,
+        agg.nll,
+        agg.ref_nll,
+        agg.nll - agg.ref_nll,
+        agg.kl,
+        agg.top1 * 100.0,
+        agg.top3_contained * 100.0,
+    );
+    println!(
+        "ergo-golden generated-only ({} rows, verdict subset): pass={} mean NLL={:.6} (ref {:.6}, delta {:+.6}) mean KL={:.6} (max {:.2}) top-1={:.2}% (min {:.2}%) top-3={:.2}% reasons={:?}",
+        decision.generated.positions,
+        decision.pass,
+        decision.generated.nll,
+        decision.generated.ref_nll,
+        decision.generated.nll - decision.generated.ref_nll,
+        decision.generated.kl,
+        decision.kl_max,
+        decision.generated.top1 * 100.0,
+        decision.top1_min * 100.0,
+        decision.generated.top3_contained * 100.0,
+        decision.reasons,
+    );
+    if let Some(out_dir) = &args.save_logits {
+        std::fs::create_dir_all(out_dir)?;
+        std::fs::write(
+            out_dir.join("fidelity.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "run": run,
+                "verdict": decision,
+            }))?,
+        )?;
+    }
+    if args.nll {
+        ensure!(
+            decision.pass,
+            "ergo-golden generated-row fidelity verdict failed: {:?}",
+            decision.reasons
+        );
+    }
+    Ok(())
+}
+
+fn run_raw_window<'r, 'a>(
+    args: &GoldenArgs,
+    cfg: &ErgoConfig,
+    adapter: &Adapter<'r, 'a, Mounted<'r, 'a>>,
+    library: &std::sync::Arc<cuteafd_ffi::NativeLibrary>,
+    meta: MountedMeta,
+    window_dir: &Path,
+    tokens: &[u32],
+) -> Result<()> {
+    let prefix_args = default_prefix_args(0);
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let vocab = cfg.vocab_size;
+    let mut placement = cache
+        .admit_cold(&family, tokens.len(), tokens.len(), |pages| Placement {
+            slot: 0,
+            pages,
+            len: 0,
+        })?
+        .placement;
+    let mut logits = Vec::with_capacity(tokens.len() * vocab);
+    let decode_graphs = args.decode_graphs();
+    let result = (|| -> Result<()> {
+        if args.decode {
+            for pos in 0..tokens.len() {
+                let row = adapter
+                    .verify_step(
+                        &mut [(&mut placement, &tokens[pos..pos + 1])],
+                        !decode_graphs,
+                        cache.pool(),
+                    )?
+                    .context("Ergo decode raw logits missing")?;
+                logits.extend_from_slice(&row.to_host(library)?);
+            }
+        } else {
+            adapter.prefill_slices(
+                &mut placement,
+                tokens,
+                tokens.len(),
+                cache.pool(),
+                &mut |_, dev_logits| {
+                    logits.extend_from_slice(&dev_logits.to_host(library)?);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    let _ = adapter.cancel(&placement);
+    cache.release(&family, &placement.pages)?;
+    result?;
+
+    let digest = digest_f32(&logits);
+    println!(
+        "ergo-golden logits digest={} rows={} vocab={} unit={} waves={}",
+        digest,
+        tokens.len(),
+        vocab,
+        meta.shape.unit_rows,
+        meta.shape.waves,
+    );
+    if let Some(out_dir) = &args.save_logits {
+        std::fs::create_dir_all(out_dir)?;
+        let out_bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out_dir.join("logits.bin"), out_bytes)?;
+    }
+    if args.nll {
+        let reference = ReferenceRows::open(&window_dir.join("logits.bin"), tokens.len(), vocab, true)?;
+        let mean_nll = if tokens.len() > 1 {
+            scored_nll(&logits[..(tokens.len() - 1) * vocab], &tokens[1..], vocab)?
+        } else {
+            0.0
+        };
+        let mut metrics = RowMetrics::default();
+        for row in 0..tokens.len() {
+            let slice = &logits[row * vocab..(row + 1) * vocab];
+            let ref_row = reference.as_ref().map(|r| r.row(row)).transpose()?;
+            metrics.push(slice, ref_row.as_deref(), tokens.get(row + 1).copied())?;
+        }
+        println!(
+            "ergo-golden raw mean NLL={mean_nll:.6}\n{}",
+            metrics.context_only_line("ergo-golden")
+        );
+    }
+    Ok(())
+}
+
+fn run_resume_check<'r, 'a>(
+    args: &GoldenArgs,
+    cfg: &ErgoConfig,
+    adapter: &Adapter<'r, 'a, Mounted<'r, 'a>>,
+    library: &std::sync::Arc<cuteafd_ffi::NativeLibrary>,
+    tokens: &[u32],
+) -> Result<()> {
+    ensure!(args.resume_rows > 0, "--resume-rows must be positive");
+    let prefix_args = default_prefix_args(4);
+    let (family, mut cache) = adapter.prefix_cache(&prefix_args, 1)?;
+    let decode_graphs = args.decode_graphs();
+    let vocab = cfg.vocab_size;
+
+    for &at in &args.resume_at {
+        ensure!(
+            at > 0 && at + args.resume_rows <= tokens.len(),
+            "--resume-at {at} + {} exceeds {} tokens",
+            args.resume_rows,
+            tokens.len()
+        );
+        let cap = at + args.resume_rows + 16;
+        let mut p_a = cache
+            .admit_cold(&family, at, cap, |pages| Placement {
+                slot: 0,
+                pages,
+                len: 0,
+            })?
+            .placement;
+        let mut last_row = Vec::new();
+        adapter.prefill_slices(
+            &mut p_a,
+            &tokens[..at],
+            1,
+            cache.pool(),
+            &mut |_, logits| {
+                last_row = logits.to_host(library)?;
+                Ok(())
+            },
+        )?;
+        ensure!(last_row.len() == vocab, "Ergo resume prefix last-row len differs");
+        ensure!(
+            cache.capture(
+                &family,
+                SnapshotKind::Prompt,
+                &tokens[..at],
+                &p_a,
+                After::from_logits(&last_row, true),
+            )?,
+            "--resume-at {at}: prefix capture skipped"
+        );
+        let admitted_b = cache.admit(&family, &tokens[..at + args.resume_rows], cap, false, |pages| {
+            Placement {
+                slot: 1,
+                pages,
+                len: 0,
+            }
+        })?;
+        ensure!(
+            admitted_b.resume == at,
+            "--resume-at {at}: expected resume={at}, got {}",
+            admitted_b.resume
+        );
+        let mut p_b = admitted_b.placement;
+        let mut max_abs = 0.0f32;
+        let mut bitwise_eq = 0usize;
+        for step in 0..args.resume_rows {
+            let tok = &tokens[at + step..at + step + 1];
+            let la = adapter
+                .verify_step(&mut [(&mut p_a, tok)], !decode_graphs, cache.pool())?
+                .context("Ergo resume path A logits missing")?
+                .row_host(library, 0)?;
+            let lb = adapter
+                .verify_step(&mut [(&mut p_b, tok)], !decode_graphs, cache.pool())?
+                .context("Ergo resume path B logits missing")?
+                .row_host(library, 0)?;
+            let exact = la
+                .iter()
+                .zip(&lb)
+                .all(|(x, y)| x.to_bits() == y.to_bits());
+            let step_abs = la
+                .iter()
+                .zip(&lb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            max_abs = max_abs.max(step_abs);
+            bitwise_eq += usize::from(exact);
+            ensure!(
+                exact,
+                "ergo-golden --resume-at {at} step={step}: prefix restore divergence max_abs={step_abs:.8e}"
+            );
+        }
+        cache.release(&family, &p_a.pages)?;
+        cache.release(&family, &p_b.pages)?;
+        println!(
+            "ergo-golden --resume-at {at} PASS: decode_graphs={} exact={bitwise_eq}/{} max_abs={max_abs:.8e}",
+            decode_graphs, args.resume_rows,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+    tokio::task::spawn_blocking(move || run_blocking(args)).await?
+}
+
+fn run_blocking(args: GoldenArgs) -> Result<()> {
+    if args.check_headers {
+        return check_headers_only(&args);
+    }
+    let kv = args.kv_formats()?;
+    let physical = args.devices();
+    let gpus = physical.len();
+    ensure!(
+        physical.iter().all(|&id| id >= 0) && (gpus == 1 || physical[0] != physical[1]),
+        "Ergo physical devices must be nonnegative and distinct"
+    );
+    let native_lib = args
+        .native_lib
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/opt/cuteafd/lib/libcuteafd_native.so"));
+    let view = args
+        .attention
+        .selected_view
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
+    crate::cli::publish_core_view(&view);
+
+    let input = PlanInput::open_view(&view)?;
+    let cfg = ErgoConfig::from_hf(&input.checkpoint().config)?;
+    cfg.release_geometry()?;
+    let golden_dir = args
+        .golden
+        .as_ref()
+        .context("ergo-golden requires --golden <DIR> (unless --check-headers)")?;
+    let source = open_reference(golden_dir, args.window.as_deref(), cfg.vocab_size)?;
+
+    let prefill = args.prefill()?;
+    let max_sequences = if args.resume_at.is_empty() { 1 } else { 2 };
+    let mut prefix = default_prefix_args(if args.resume_at.is_empty() { 0 } else { 4 });
+    prefix.resolve_entries(max_sequences);
+
+    let req = RuntimeRequest {
+        snapshot: &args.snapshot,
+        native_lib: &native_lib,
+        manifest: &args.manifest,
+        physical: &physical,
+        peers: &args.peers,
+        pool_tokens: args.pool_tokens,
+        max_context: args.max_context,
+        rtx_expert_layers: args.rtx_expert_layers,
+        max_sequences,
+        decode_rows: args.decode_rows,
+        prefill,
+        kv,
+        decode_graphs: args.decode_graphs(),
+        prefix: &prefix,
+        embed_placement: args.embed_placement,
+        mark_slots: Some(if args.resume_at.is_empty() { 0 } else { 4 }),
+        device_sampling: false,
+    };
+
+    with_runtime(
+        &input,
+        &req,
+        |_, _, _, _, _, _, _| Ok(()),
+        |cfg, adapter, library, meta, _, _| {
+            if !args.resume_at.is_empty() {
+                let mut tokens = match &source {
+                    ReferenceSource::Published { windows, .. } => {
+                        let mut joined = Vec::new();
+                        let max_resume = args
+                            .resume_at
+                            .iter()
+                            .copied()
+                            .max()
+                            .unwrap_or(0)
+                            + args.resume_rows;
+                        for w in windows {
+                            joined.extend_from_slice(&w.tokens);
+                            if joined.len() >= max_resume {
+                                break;
+                            }
+                        }
+                        joined
+                    }
+                    ReferenceSource::Raw { tokens, .. } => tokens.clone(),
+                };
+                let max_resume = args
+                    .resume_at
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    + args.resume_rows;
+                if tokens.len() < max_resume && !tokens.is_empty() {
+                    let base = tokens.clone();
+                    while tokens.len() < max_resume {
+                        tokens.extend_from_slice(&base);
+                    }
+                    tokens.truncate(max_resume);
+                }
+                return run_resume_check(&args, cfg, adapter, library, &tokens);
+            }
+            match &source {
+                ReferenceSource::Published { reference, windows } => run_published(
+                    &args,
+                    cfg,
+                    adapter,
+                    library,
+                    meta,
+                    &view,
+                    input.checkpoint(),
+                    reference,
+                    windows,
+                    kv,
+                ),
+                ReferenceSource::Raw { window_dir, tokens } => {
+                    run_raw_window(&args, cfg, adapter, library, meta, window_dir, tokens)
+                }
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct Cmd {
+        #[command(flatten)]
+        args: GoldenArgs,
+    }
+
+    #[test]
+    fn check_headers_runs_cpu_only_for_mxfp4_and_mc_snapshots() -> Result<()> {
+        for is_mc in [false, true] {
+            let dir = tempfile::tempdir()?;
+            if is_mc {
+                cuteafd_loader::plan::testing::write_ergo_mc_snapshot(dir.path());
+            } else {
+                cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+            }
+            let manifest = cuteafd_loader::plan::testing::write_ergo_installed_inventory(dir.path());
+            let args = Cmd::try_parse_from([
+                "ergo-golden",
+                "--snapshot",
+                dir.path().to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--check-headers",
+            ])?
+            .args;
+            check_headers_only(&args)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn golden_cli_dispatches_and_enforces_generated_row_verdict_contract() -> Result<()> {
+        use cuteafd_bench::reference::Position;
+
+        let argv = crate::commands::family::resolve(
+            crate::commands::family::Kind::Golden,
+            crate::commands::family::FamilyArgs {
+                family: Some("ergo".into()),
+                args: vec![
+                    "--snapshot".into(),
+                    "/s".into(),
+                    "--golden".into(),
+                    "/g".into(),
+                    "--nll".into(),
+                    "--decode".into(),
+                    "--resume-at".into(),
+                    "1024".into(),
+                ],
+            },
+        )?
+        .context("ergo golden dispatch")?
+        .argv;
+        assert_eq!(argv[1], "ergo-golden");
+        let parsed = Cmd::try_parse_from(&argv[1..])?.args;
+        assert!(parsed.nll && parsed.decode && parsed.decode_graphs());
+        assert_eq!(parsed.resume_at, vec![1024]);
+
+        // Generated-row fidelity contract: pass requires generated rows passing tier bar;
+        // context rows cannot rescue failing generated rows, and good generated rows pass.
+        let pos = |role: &str, p: usize, agree: bool, kl: f64| Position {
+            window: "a00".into(),
+            block: "A".into(),
+            bucket: "long".into(),
+            role: role.into(),
+            position: p,
+            agree,
+            confident: true,
+            top3_contained: true,
+            agree_text: agree,
+            finite: true,
+            kl,
+            nll: 1.0,
+            ref_nll: 1.0,
+            argmax: 1,
+            reference_argmax: if agree { 1 } else { 2 },
+        };
+        let bad_gen = vec![pos("ctx", 1, true, 0.0), pos("gen", 2, false, 0.25)];
+        let run_fail = Run {
+            schema: "cuteafd.fidelity.run/2".into(),
+            arm: "original".into(),
+            checkpoint: "Amazon-FMR/Ergo".into(),
+            family: Some("ergo".into()),
+            set_sha256: "set".into(),
+            reference_sha256: fidelity_dataset::ERGO_MANIFEST_SHA256.into(),
+            tier: "quick".into(),
+            path_shape: "prefill-shaped".into(),
+            kl_kind: "reference-top1024-plus-tail".into(),
+            verify_rows: None,
+            dataset: None,
+            reference_selection: None,
+            standard_balance: None,
+            engine: "ergo-native".into(),
+            settings: serde_json::json!({}),
+            seconds: 1.0,
+            score: Fidelity::from_records(bad_gen),
+            floor_top1: 0.93,
+            floor_kl: 0.05,
+            precision: Some(Precision::new(4.0, "mxfp4", false, "fixture")?),
+            tripwire_expect: None,
+        };
+        assert!(!verdict(&run_fail).pass);
+
+        let good_gen = vec![pos("ctx", 1, false, 1.0), pos("gen", 2, true, 0.01)];
+        let run_pass = Run {
+            score: Fidelity::from_records(good_gen),
+            ..run_fail
+        };
+        assert!(verdict(&run_pass).pass);
+        Ok(())
+    }
+}
