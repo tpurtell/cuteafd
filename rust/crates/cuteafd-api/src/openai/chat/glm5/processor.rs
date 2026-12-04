@@ -15,6 +15,7 @@ use super::parser::{GlmOutputParser, GlmStop};
 /// An incremental generated-text parser the stream processor drives.
 pub trait TextParser: Send {
     fn push(&mut self, text: &str) -> Vec<OutputChunk>;
+    fn push_token(&mut self, _token_id: u32) -> Option<Vec<OutputChunk>> { None }
     fn finish(&mut self) -> Vec<OutputChunk>;
     fn stop(&self) -> Option<&GlmStop>;
     fn tool_calls(&self) -> usize;
@@ -44,7 +45,7 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
     /// `content_tokens` of every processed text chunk. A stop by marker or
     /// backend `Stop` after a parsed tool call finishes with `tool_calls`; a
     /// call returned as content does not count.
-    /// `InferenceChunk::Token` is unsupported (the engines send text).
+    /// Token-aware parsers receive original token IDs; text parsers reject token-only events.
     pub fn process(
         self,
         inference: impl Stream<Item = InferenceChunk> + Send,
@@ -75,9 +76,13 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                         backend_finish = Some(finish_reason);
                         break;
                     }
-                    InferenceChunk::Token { .. } => {
-                        yield Err(StreamError::MissingTokenizer);
-                        return;
+                    InferenceChunk::Token { token_id } => {
+                        let Some(outputs) = parser.push_token(token_id) else {
+                            yield Err(StreamError::MissingTokenizer);
+                            return;
+                        };
+                        completion_usage.completion_tokens += 1;
+                        outputs
                     }
                     InferenceChunk::Text { content, content_tokens } => {
                         completion_usage.completion_tokens += content_tokens;

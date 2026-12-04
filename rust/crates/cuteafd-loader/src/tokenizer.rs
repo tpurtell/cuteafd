@@ -333,13 +333,19 @@ pub fn streaming_token_decoder(
     snapshot_path: &Path,
     skip_special_tokens: bool,
 ) -> Result<StreamingTokenDecoder> {
-    Ok(StreamingTokenDecoder {
-        tokenizer: cached_tokenizer(snapshot_path)?,
-        skip_special_tokens,
-        ids: Vec::new(),
-        prefix: String::new(),
-        prefix_index: 0,
-    })
+    Ok(cached_tokenizer(snapshot_path)?.stream_decoder(skip_special_tokens))
+}
+
+impl LoadedTokenizer {
+    pub fn stream_decoder(self: &Arc<Self>, skip_special_tokens: bool) -> StreamingTokenDecoder {
+        StreamingTokenDecoder {
+            tokenizer: Arc::clone(self),
+            skip_special_tokens,
+            ids: Vec::new(),
+            prefix: String::new(),
+            prefix_index: 0,
+        }
+    }
 }
 
 mod pieces;

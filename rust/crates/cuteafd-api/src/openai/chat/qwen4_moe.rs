@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+pub(crate) mod output;
+pub(crate) mod grammar;
 mod tools;
 use super::glm5::template::python_json;
 use tools::{calls, ordered_messages, tool_definitions};
@@ -175,7 +177,7 @@ fn render(messages: &[Value], options: &Options) -> Result<Vec<Segment>> {
 
 /// Text-only encoder for `qwen4_moe`. Serving admission is separate.
 pub struct Qwen4MoeEncoding {
-    tokenizer: LoadedTokenizer,
+    tokenizer: std::sync::Arc<LoadedTokenizer>,
     stop_token_ids: Vec<u32>,
 }
 
@@ -199,7 +201,9 @@ impl Qwen4MoeEncoding {
             stop_token_ids == [248046, 248044] && generation["eos_token_id"] == json!(stop_token_ids),
             "Qwen4 generation EOS IDs differ from checkpoint tokenizer"
         );
-        Ok(Self { tokenizer, stop_token_ids })
+        let delimiters = tokenizer.added_token_ids(&["</think>", "<tool_call>", "</tool_call>"]);
+        ensure!(delimiters == [248069, 248058, 248059], "unexpected Qwen4 output control IDs");
+        Ok(Self { tokenizer: std::sync::Arc::new(tokenizer), stop_token_ids })
     }
 
     pub fn stop_token_ids(&self) -> &[u32] {
@@ -219,5 +223,72 @@ impl Qwen4MoeEncoding {
     }
 }
 
+impl std::fmt::Debug for Qwen4MoeEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4MoeEncoding").field("stop_token_ids", &self.stop_token_ids).finish_non_exhaustive()
+    }
+}
+
+impl Options {
+    pub(crate) fn from_chat(body: &Value) -> Result<Self> {
+        let kwargs = &body["chat_template_kwargs"];
+        ensure!(kwargs.is_null() || kwargs.is_object(), "chat_template_kwargs must be an object");
+        if let Some(kwargs) = kwargs.as_object() {
+            ensure!(kwargs.keys().all(|k| matches!(k.as_str(), "enable_thinking" | "preserve_thinking" | "reasoning_effort" | "add_generation_prompt")),
+                "unsupported Qwen4 chat_template_kwargs option");
+            ensure!(kwargs.get("add_generation_prompt").is_none_or(|v| v.as_bool() == Some(true)), "Qwen4 completion requires the assistant generation prefix");
+        }
+        let mut fields = serde_json::Map::new();
+        for key in ["reasoning_effort", "enable_thinking", "preserve_thinking"] {
+            let top = body.get(key).filter(|v| !v.is_null());
+            let nested = kwargs.get(key).filter(|v| !v.is_null());
+            ensure!(top.is_none() || nested.is_none() || top == nested, "conflicting {key} settings");
+            if let Some(value) = top.or(nested) { fields.insert(key.into(), value.clone()); }
+        }
+        if let Some(thinking) = body.get("thinking").filter(|v| !v.is_null()) {
+            ensure!(thinking.as_object().is_none_or(|v| v.keys().all(|key| key == "type")),
+                "unsupported Qwen4 thinking controls");
+            let kind = thinking.as_str().or_else(|| thinking["type"].as_str());
+            let enabled = match kind {
+                Some("enabled" | "adaptive") => true,
+                Some("disabled") => false,
+                _ => bail!("invalid Qwen4 thinking setting"),
+            };
+            ensure!(fields.get("enable_thinking").is_none_or(|s| s == &json!(enabled)), "conflicting thinking switches");
+            fields.insert("enable_thinking".into(), json!(enabled));
+        }
+        let options: Self = serde_json::from_value(Value::Object(fields))?;
+        options.effort()?;
+        Ok(options)
+    }
+
+    pub(crate) fn thinking(&self) -> Result<bool> { Ok(self.effort()? != Effort::Off) }
+}
+
+impl Qwen4MoeEncoding {
+    /// Preserve every BPE boundary in the native request's (text, literal ranges)
+    /// representation. Empty ranges split consecutive protocol segments.
+    pub(crate) fn render_chat(&self, messages: &[Value], options: &Options) -> Result<(String, cuteafd_loader::LiteralSpans)> {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for part in render(messages, options)? {
+            match part {
+                Segment::Data(value) => {
+                    let start = text.len();
+                    text.push_str(&value);
+                    spans.push(start..text.len());
+                }
+                Segment::Protocol(value) => {
+                    text.push_str(&value);
+                    spans.push(text.len()..text.len());
+                }
+            }
+        }
+        Ok((text, spans))
+    }
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod api_tests;

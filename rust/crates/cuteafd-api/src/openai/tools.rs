@@ -40,6 +40,7 @@ pub(super) enum ToolSyntax {
     /// Qwen3-Coder `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
     /// (XGrammar's `qwen_xml` style, as its `qwen_3_5` structural tag).
     QwenXml,
+    Qwen4Moe,
     /// Kimi XTML; assisted decoding uses its native JSON-object call form.
     KimiXtml,
     /// Muse `<atem:function_calls>` in a tool-addressed message
@@ -286,6 +287,8 @@ impl ToolConstraints {
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
                     "content":{"type":"ds41_json_schema", "strict":strict, "json_schema":schema}, "end":""}),
+                ToolSyntax::Qwen4Moe if constrained => super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?,
+                ToolSyntax::Qwen4Moe => Value::Null,
                 ToolSyntax::QwenXml => json!({"type":"tag", "begin":format!("<tool_call>\n<function={}>\n", tool.name),
                     "content":{"type":"json_schema", "json_schema":schema, "style":"qwen_xml", "any_order":false},
                     "end":"\n</function>\n</tool_call>"}),
@@ -373,6 +376,7 @@ impl ToolConstraints {
                 json!({"type":"triggered_tags", "triggers":["[TOOL_CALLS]"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
+            ToolSyntax::Qwen4Moe => super::chat::qwen4_moe::grammar::calls(tags, parallel),
             ToolSyntax::QwenXml => (
                 json!({"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true,
                     "stop_after_first":!parallel}),
