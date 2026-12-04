@@ -3,23 +3,26 @@ use super::{admission, backend::Runtime, engine::Engine, programs};
 use crate::shared::{
     api, console,
     draft::length::DraftLength,
+    inventory::{startup_probe, startup_probe_enabled, InventoryPhase, RuntimeInventory, StartupEvidence},
     loop_abort::LoopAbortArgs,
-    memory::{budget::serving_concurrency, device::Device},
     prefill_share::DecodeShareArgs,
     prefix::{budget::host_memory, PrefixArgs},
     qwen::{scheduler, Encoder},
-    token_io::{EmbedPlacement, TokenIoArgs},
+    token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_api::openai::{chat::qwen4::QwenEncoding, ModelEncoding, ModelProfile, NativeRequest};
+use cuteafd_api::openai::{chat::lfm3::Lfm3Encoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_core::{GqaKvFormat, KvPrecision};
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
-    families::lfm3::cache::KvFormats, placement::planner::Context as ContextLimit, plan::Checkpoint,
+    families::lfm3::{admission as shared_admission, cache::KvFormats},
+    placement::planner::Context as ContextLimit,
+    plan::{families::lfm3::LFM3, Checkpoint, Family},
+    serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -40,20 +43,36 @@ pub(crate) struct Args {
     device: i32,
     #[arg(long)]
     split_device: Option<i32>,
+    #[arg(
+        long,
+        env = "CUTEAFD_ATTENTION_PLACEMENT",
+        default_value = "auto",
+        value_parser = ["auto", "heads", "layers", "context"]
+    )]
+    attention_placement: String,
     #[arg(long)]
     pool_tokens: Option<u64>,
-    #[arg(long="max-context-tokens",value_parser=crate::shared::context::parse_tokens::<usize>)]
+    #[arg(long="max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     max_context: Option<usize>,
+    #[arg(long, default_value_t = 16)]
+    max_sequences: usize,
     #[arg(long)]
-    max_sequences: Option<usize>,
+    prefill_rows: Option<usize>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+    prefill_waves: Option<u8>,
+    #[arg(long, default_value_t = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)]
+    decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    /// Bounded rank-local decode/verify CUDA graph replay; false runs eagerly and charges no reserve.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    decode_graphs: bool,
     #[arg(long, default_value = "fp8")]
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
     swa_kv_cache: KvPrecision,
-    #[arg(long, default_value = "127.0.0.1:8000")]
+    #[arg(long, default_value = "0.0.0.0:8000")]
     listen: String,
-    #[arg(long, default_value = "LiquidAI/LFM3-1.7B-NVFP4")]
-    model_id: String,
+    #[arg(long)]
+    model_id: Option<String>,
     #[command(flatten)]
     prefix: PrefixArgs,
     #[command(flatten)]
@@ -64,22 +83,196 @@ pub(crate) struct Args {
     token_io: TokenIoArgs,
     #[command(flatten)]
     api: api::ApiArgs,
+    #[command(flatten)]
+    console: console::ConsoleArgs,
+}
+
+impl Args {
+    fn devices(&self) -> Vec<i32> {
+        std::iter::once(self.device).chain(self.split_device).collect()
+    }
+
+    fn prefill(&self) -> Result<PrefillPlan> {
+        let plan = prefill_shape(
+            0,
+            LFM3.prefill_limits(),
+            PrefillOverrides {
+                unit_rows: self.prefill_rows.map(|rows| rows as u64),
+                waves: self.prefill_waves.map(u64::from),
+                span_rows: None,
+                reserve_rows: None,
+            },
+        )?;
+        ensure!(
+            plan.waves == 1,
+            "RTX-resident LFM3 runs one prefill wave; got {} waves",
+            plan.waves
+        );
+        Ok(plan)
+    }
+
+    fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
+        Ok(cuteafd_loader::plan::decode_rows::resolve(
+            &LFM3,
+            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                requested: self.decode_rows.as_option(),
+                concurrency: self.max_sequences as u64,
+                decode_lanes: 1,
+                rtx_gpus: gpus,
+                draft_length: Some(0),
+            },
+        )? as usize)
+    }
+
+    fn validate_cpu(&mut self) -> Result<(Vec<i32>, KvFormats, PrefillPlan, usize, &'static str)> {
+        ensure!(
+            self.token_io.embed_placement == EmbedPlacement::Gpu
+                && self.token_io.token_select == SelectPlacement::Device,
+            "LFM3 requires on-device embedding and device token selection"
+        );
+        let devices = self.devices();
+        ensure!(
+            devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1]),
+            "LFM3 needs distinct non-negative RTX ranks"
+        );
+        let requested_attention = cuteafd_loader::placement::attention::parse(&self.attention_placement)
+            .map_err(anyhow::Error::msg)?;
+        let placement = shared_admission::EXECUTOR.check_attention(
+            requested_attention,
+            devices.len(),
+            devices.len() == 2,
+        )?;
+        let attention_label = match placement {
+            cuteafd_loader::placement::AttentionPlacement::Heads => "heads",
+            other => anyhow::bail!("unexpected LFM3 attention placement: {other}"),
+        };
+        cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
+        let formats = KvFormats::resolve(Some(self.gqa_kv_cache), Some(self.swa_kv_cache))?;
+        self.prefix.resolve_entries(self.max_sequences);
+        let prefill = self.prefill()?;
+        let decode_rows = self.resolved_decode_rows(devices.len())?;
+        cuteafd_bench::context::ResolvedSettings::prefill(prefill)
+            .value("decode-rows", decode_rows)
+            .value("decode-graphs", self.decode_graphs)
+            .value("max-sequences", self.max_sequences)
+            .value("gqa-kv-cache", formats.full.label())
+            .value("swa-kv-cache", formats.sliding().label())
+            .value("attention-placement", attention_label)
+            .value("prefix-cache-entries", self.prefix.prefix_cache_entries)
+            .publish();
+        Ok((devices, formats, prefill, decode_rows, attention_label))
+    }
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn publish_provenance(
+    args: &Args,
+    runtime: &RuntimeInventory,
+    admitted: &admission::Admitted,
+    graph_policy: &[cuteafd_loader::placement::graph_reserve::Resolved],
+    formats: KvFormats,
+    prefill: PrefillPlan,
+    decode_rows: usize,
+    attention: &str,
+) -> Result<()> {
+    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
+        "memory_reconciliation_provenance": {
+            "schema_version": 1,
+            "family": "lfm3",
+            "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
+            "source_dirty": env!("CUTEAFD_BUILD_DIRTY"),
+            "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
+            "native_sha256": file_sha256(&args.native_lib)?,
+            "programs_sha256": file_sha256(&args.manifest)?,
+            "layout": format!(
+                "{} RTX/0 Sparks; {attention}; context/{}; slots/{}",
+                runtime.gpus.len(),
+                admitted.served_context,
+                args.max_sequences
+            ),
+            "devices": runtime.gpus,
+            "spark_world": 0,
+            "prefill": {
+                "unit_rows": prefill.unit_rows,
+                "waves": prefill.waves,
+                "span_rows": prefill.span_rows,
+            },
+            "decode_rows": decode_rows,
+            "gqa_kv_cache": formats.full.label(),
+            "swa_kv_cache": formats.sliding().label(),
+            "decode_graphs": args.decode_graphs,
+            "graph_basis": {
+                "basis": "bytes",
+                "reserve_policy": graph_policy,
+            }
+        }
+    }));
+    Ok(())
+}
+
+fn console_layout(
+    args: &Args,
+    model: &str,
+    eos: &[u32],
+    context: usize,
+    prefill_rows: usize,
+    decode_rows: usize,
+    formats: KvFormats,
+) -> console::Layout {
+    use console::{Color::*, StepGroup};
+    let gpus = 1 + usize::from(args.split_device.is_some());
+    let mut layout = console::Layout::new("lfm3", model.into(), args.snapshot.clone());
+    layout.hardware = console::hardware(gpus, 0, true);
+    layout.split = (gpus == 2).then(|| "heads".into());
+    layout.lanes = 1;
+    layout.concurrency = args.max_sequences;
+    layout.eos = eos.to_vec();
+    layout.speculator = None;
+    layout.steps = vec![
+        StepGroup::new(
+            "Decode step",
+            "host clock",
+            &[
+                ("round.cycle", "step", Target),
+                ("verify", "forward + head + selection", Target),
+                ("emit", "accept + stream", Ink),
+                ("commit", "commit kept rows", Accepted),
+            ],
+        ),
+        StepGroup::admission(false),
+    ];
+    layout.extra = serde_json::json!({
+        "prefill_rows": prefill_rows,
+        "decode_rows": decode_rows,
+        "context": context,
+        "decode_graphs": args.decode_graphs,
+        "gqa_kv_cache": formats.full.label(),
+        "swa_kv_cache": formats.sliding().label(),
+    });
+    layout
 }
 
 pub(crate) async fn run(mut args: Args) -> Result<()> {
-    ensure!(
-        args.token_io.embed_placement == EmbedPlacement::Gpu,
-        "LFM3 ties its on-device embedding and vocabulary head"
-    );
-    let lanes = serving_concurrency(args.max_sequences, &args.native_lib, args.device)?;
-    cuteafd_core::concurrency::validate("lfm3", lanes as u64)?;
-    args.prefix.resolve_entries(lanes);
-    let formats = KvFormats::resolve(Some(args.gqa_kv_cache), Some(args.swa_kv_cache))?;
+    let (devices, formats, prefill, decode_rows, attention_label) = args.validate_cpu()?;
+    let unit_rows = usize::try_from(prefill.unit_rows)?;
+    let lanes = args.max_sequences;
     let snapshot = args.snapshot.clone();
     let api = args.api.load()?;
-    let encoding = Arc::new(QwenEncoding::from_snapshot(&snapshot)?);
+    let encoding = Arc::new(Lfm3Encoding::from_snapshot(&snapshot)?);
     let eos = encoding.tokens().eos.clone();
-    let profile = ModelProfile::new(args.model_id.clone(), ModelEncoding::Qwen(encoding));
+    let model = args
+        .model_id
+        .clone()
+        .or_else(|| cuteafd_api::openai::snapshot_model_id(&snapshot))
+        .context("LFM3 snapshot without HF identity requires --model-id")?;
+    let profile = ModelProfile::new(model, ModelEncoding::Lfm3(encoding));
     let (queue, mut receiver) = tokio::sync::mpsc::channel::<NativeRequest>(
         cuteafd_core::concurrency::queue_depth(lanes as u64) as usize,
     );
@@ -92,15 +285,8 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
         let result = (|| -> Result<()> {
             cuteafd_bench::context::set_family("lfm3");
             let checkpoint = Checkpoint::open(&boot.snapshot)?;
-            let devices = std::iter::once(boot.device)
-                .chain(boot.split_device)
-                .collect::<Vec<_>>();
-            ensure!(
-                devices.len() == 1 || devices[0] != devices[1],
-                "LFM3 needs distinct RTX ranks"
-            );
             // SAFETY: the library survives every engine, copy owner and device stream.
-            let library = unsafe { NativeLibrary::load(&boot.native_lib)? };
+            let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let manifest = programs::manifest(&boot.manifest)?;
             let programs = library.programs()?.with_manifest_value(manifest)?;
@@ -115,14 +301,12 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 boot.max_context.filter(|&n| n > 0).map(|n| n as u64),
             );
             let metadata = programs.family_metadata("lfm3")?;
-            let (rows, heads) = programs::capacities(metadata)?;
-            let mut scratch = 0;
-            let mut samples = Vec::new();
+            let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
+            ensure!(
+                unit_rows <= compiled_rows && decode_rows <= compiled_heads,
+                "LFM3 requested rows ({unit_rows}) / decode_rows ({decode_rows}) exceed native capacities ({compiled_rows} / {compiled_heads})"
+            );
             for &id in &devices {
-                let device = Device {
-                    library: &library,
-                    id,
-                };
                 let gpu = library.cuda_device_info(id)?;
                 ensure!(
                     gpu.cuda_available != 0
@@ -130,32 +314,50 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                         && (gpu.compute_capability_major, gpu.compute_capability_minor) == (12, 0),
                     "LFM3 requires a discrete SM120 RTX on every rank"
                 );
-                let (bytes, free, total) = device.run(|| {
-                    let (_, scratch) = programs::RankPrograms::load(
+            }
+            if devices.len() == 2 {
+                let probed = crate::shared::peer_split::probed_device(
+                    &library,
+                    devices[0],
+                    Some(devices[1]),
+                )?;
+                ensure!(
+                    probed == Some(devices[1]),
+                    "LFM3 TP2 requires bidirectional GPU-to-GPU peer access between {} and {}",
+                    devices[0],
+                    devices[1]
+                );
+            }
+            let mut scratch = 0;
+            let pre = RuntimeInventory::measure(
+                &library,
+                &devices,
+                InventoryPhase::PreWeight,
+                |_id| {
+                    let (_, bytes) = programs::RankPrograms::load(
                         &programs,
                         devices.len(),
                         formats,
-                        rows,
+                        unit_rows,
                         ceiling,
                     )?;
-                    crate::shared::inventory::preload_native_modules(&library)?;
+                    scratch = scratch.max(bytes);
                     if devices.len() == 2 {
-                        library.tp2_native_initialize()?;
                         library.peer_exchange_initialize()?;
                         library.peer_abort_initialize()?;
                         if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
                             library.peer_diagnostic_initialize()?;
                         }
                     }
-                    let (free, total) = library.cuda_allocatable_memory_info()?;
-                    Ok((scratch, free, total))
-                })?;
-                scratch = scratch.max(bytes);
-                samples.push((free as u64, total as u64));
-            }
-            // No LFM3 working-set census exists yet. Use the common explicit per-rank
-            // reserve during qualification. Zero is the measured-data-free eager baseline.
-            let graph_policy = super::graphs::reserve(devices.len())?;
+                    Ok(())
+                },
+            )?;
+            let samples: Vec<(u64, u64)> = pre
+                .gpus
+                .iter()
+                .map(|g| (g.free_bytes, g.total_bytes))
+                .collect();
+            let graph_policy = super::graphs::reserve(devices.len(), boot.decode_graphs)?;
             let admitted = admission::solve(
                 &checkpoint,
                 admission::Settings {
@@ -163,8 +365,8 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     context,
                     pool: boot.pool_tokens,
                     slots: lanes,
-                    rows,
-                    head_rows: heads,
+                    rows: unit_rows,
+                    head_rows: decode_rows,
                     prefix: &boot.prefix,
                     selector: boot.token_io.token_select,
                     graphs: &graph_policy,
@@ -175,6 +377,19 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 scratch,
             )?;
             cuteafd_loader::placement::reserve::log_plan(&admitted.plan, "lfm3");
+            publish_provenance(
+                &boot,
+                &pre,
+                &admitted,
+                &graph_policy,
+                formats,
+                prefill,
+                decode_rows,
+                attention_label,
+            )?;
+            let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
+            pre.record("lfm3", &sampled_free);
+
             let mut engine = Engine::open(
                 &programs,
                 &checkpoint,
@@ -183,16 +398,34 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 &admitted.capacity,
             )?;
             engine.enable_graphs(&graph_policy)?;
-            let backend =
-                Runtime::new(engine, heads, admitted.served_context, admitted.host, false)?;
-            let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, 16);
-            let length = DraftLength::default();
-            length.report_inactive(false);
-            cuteafd_bench::context::ResolvedSettings::default()
-                .value("prefill-rows", rows)
+            engine.prewarm_graphs(decode_rows)?;
+            let graph_reserve_str = if graph_policy.iter().all(|r| r.bytes == 0) {
+                "0".to_string()
+            } else {
+                graph_policy
+                    .iter()
+                    .map(|r| r.bytes.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            cuteafd_bench::context::ResolvedSettings::prefill(prefill)
+                .value("decode-rows", decode_rows)
+                .value("decode-graphs", boot.decode_graphs)
+                .value("gpu-graph-reserve", graph_reserve_str)
+                .value("max-sequences", lanes)
+                .value("gqa-kv-cache", formats.full.label())
+                .value("swa-kv-cache", formats.sliding().label())
+                .value("attention-placement", attention_label)
+                .value("prefix-cache-entries", boot.prefix.prefix_cache_entries)
                 .value("max-context-tokens", admitted.served_context)
                 .value("pool-tokens", admitted.plan.pool_tokens)
                 .publish();
+            let backend =
+                Runtime::new(engine, decode_rows, admitted.served_context, admitted.host, false)?;
+            let _coverage_session = backend.engine.graph_coverage.session();
+            let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
+            let length = DraftLength::default();
+            length.report_inactive(false);
             scheduler::schedule(
                 &backend,
                 &boot.snapshot,
@@ -210,12 +443,26 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 None,
                 || {
                     backend.engine.drain()?;
-                    crate::shared::inventory::startup_probe(
+                    crate::shared::memory_report::reconcile::capture("ready");
+                    RuntimeInventory::measure(
                         &library,
                         &devices,
-                        "lfm3/ready",
-                        Default::default(),
-                    )?;
+                        InventoryPhase::PostLoad,
+                        |_| Ok(()),
+                    )?
+                    .record("lfm3-serving-loaded", &[]);
+                    if startup_probe_enabled() {
+                        let census = backend.engine.inventory(&devices)?;
+                        startup_probe(
+                            &library,
+                            &devices,
+                            "lfm3/ready",
+                            StartupEvidence {
+                                census: Some(&census),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                     if let Some(send) = ready.take() {
                         let _ = send.send(Ok(admitted.served_context));
                     }
@@ -240,11 +487,19 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
         .await
         .context("LFM3 worker exited before readiness")??;
     let limits = args.prefix.reserve.limits(context)?;
-    let hub = console::hub(false, || {
-        let mut layout = console::Layout::new("lfm3", profile.id.clone(), snapshot.clone());
-        layout.hardware = console::hardware(1 + usize::from(args.split_device.is_some()), 0, true);
-        layout.concurrency = lanes;
-        Ok(layout)
+    let console_args = args.clone();
+    let console_model = profile.id.clone();
+    let console_eos = profile.eos_token_ids.clone();
+    let hub = console::hub(args.console.console_text, move || {
+        Ok(console_layout(
+            &console_args,
+            &console_model,
+            &console_eos,
+            context,
+            unit_rows,
+            decode_rows,
+            formats,
+        ))
     });
     let router = cuteafd_api::openai::router_for_model(
         queue,
@@ -264,4 +519,80 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
     }
     api::finish_scheduler(&mut worker, "lfm3").await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use cuteafd_loader::plan::family::RuntimeStatus;
+
+    #[test]
+    fn serve_lfm3_defaults_resolve_cpu_settings_and_console_layout() -> Result<()> {
+        let argv = [
+            "cuteafd",
+            "serve-lfm3",
+            "--snapshot",
+            "/fixture",
+            "--native-lib",
+            "/native.so",
+        ];
+        let crate::cli::Commands::ServeLfm3(mut args) =
+            crate::cli::Cli::try_parse_from(argv)?.command
+        else {
+            anyhow::bail!("serve-lfm3 command was not parsed");
+        };
+        assert!(args.decode_graphs);
+        assert_eq!(args.max_sequences, 16);
+        assert_eq!(args.listen, "0.0.0.0:8000");
+        assert!(args.model_id.is_none());
+
+        let (devices, formats, prefill, decode_rows, attention) =
+            crate::commands::bench::assert_resolved_family_seam(
+                "serve-lfm3",
+                &["max-context-tokens", "pool-tokens"],
+                || args.validate_cpu(),
+            )?;
+        assert_eq!(devices, [0]);
+        assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
+        assert_eq!(decode_rows, 64);
+        assert_eq!(attention, "heads");
+
+        let layout = console_layout(
+            &args,
+            "LiquidAI/LFM3-1.7B-NVFP4",
+            &[124_900],
+            32768,
+            4096,
+            decode_rows,
+            formats,
+        );
+        assert_eq!(layout.family, "lfm3");
+        assert_eq!(layout.eos, vec![124_900]);
+        assert_eq!(layout.lanes, 1);
+        assert_eq!(layout.concurrency, 16);
+        assert_eq!(layout.split, None);
+        assert_eq!(layout.extra["decode_graphs"], true);
+        assert!(!layout.steps.is_empty());
+
+        for bad in [
+            vec!["--split-device", "0"],
+            vec!["--attention-placement", "layers"],
+            vec!["--attention-placement", "context"],
+            vec!["--prefill-waves", "2"],
+            vec!["--embedding-placement", "host"],
+            vec!["--token-select", "host"],
+        ] {
+            let mut full = argv.to_vec();
+            full.extend(bad);
+            if let Ok(parsed) = crate::cli::Cli::try_parse_from(&full) {
+                let crate::cli::Commands::ServeLfm3(mut bad_args) = parsed.command else {
+                    unreachable!();
+                };
+                assert!(bad_args.validate_cpu().is_err(), "{full:?}");
+            }
+        }
+        assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+        Ok(())
+    }
 }

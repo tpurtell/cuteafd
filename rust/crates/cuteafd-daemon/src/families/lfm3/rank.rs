@@ -16,6 +16,10 @@ use cuteafd_ffi::{
 use cuteafd_loader::families::lfm3::Config;
 use std::{ops::Range, rc::Rc};
 
+/// Fixed KV splits used by decode/verify full-GQA steps so graph keys do not
+/// expand combinatorially over per-row context split counts (program max = 32).
+pub(crate) const DECODE_SPLITS: i32 = 16;
+
 pub struct Rank<'a> {
     pub stream: Rc<Stream<'a>>,
     pub cache: Rc<Cache<'a>>,
@@ -190,7 +194,20 @@ impl Rank<'_> {
                     self.launch(&att.pack, &[kr, vr, w.full_slots, cache], &[count])?;
                     let stride = tables.table_stride;
                     let width = w.heads * 128 * 2;
-                    for (group, splits) in attention_runs(&tables.positions, w.capacity.max(32))? {
+                    let split_cap = w.capacity.max(32);
+                    let runs = if tables.decode {
+                        let max_chunk = (split_cap / DECODE_SPLITS as usize).max(1);
+                        (0..rows)
+                            .step_by(max_chunk)
+                            .map(|start| {
+                                let end = (start + max_chunk).min(rows);
+                                (start..end, DECODE_SPLITS.min(i32::try_from(split_cap / (end - start)).unwrap_or(1)))
+                            })
+                            .collect()
+                    } else {
+                        attention_runs(&tables.positions, split_cap)?
+                    };
+                    for (group, splits) in runs {
                         let slice = |buffer, element| {
                             view(buffer, group.start * element, group.len() * element)
                         };

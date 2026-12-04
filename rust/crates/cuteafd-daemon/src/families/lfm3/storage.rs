@@ -1,6 +1,9 @@
 //! Physical cache planes. Prefix marks use logical window order and preserve every recurrent byte.
 use crate::shared::{
-    memory::device::{Allocation, Device},
+    memory::{
+        device::{Allocation, Device},
+        receipts::Inventory,
+    },
     prefix::view,
 };
 use anyhow::{ensure, Context, Result};
@@ -193,6 +196,14 @@ pub struct Cache<'a> {
     pub mark_slots: usize,
 }
 impl<'a> Cache<'a> {
+    pub fn inventory(&self, inv: &mut Inventory<'_>, rank: usize) -> Result<()> {
+        self.paged.inventory(inv, &format!("lfm3.r{rank}.full"))?;
+        self.live.inventory(inv, &format!("lfm3.r{rank}.active"))?;
+        if let Some(marks) = &self.marks {
+            marks.inventory(inv, &format!("lfm3.r{rank}.marks"))?;
+        }
+        Ok(())
+    }
     pub fn new(device: Device<'a>, layout: CacheLayout, mark_slots: usize) -> Result<Self> {
         let alloc = |bytes, tag| Allocation::new(device, bytes, tag).map(Rc::new);
         let paged = alloc(layout.page_pool, Tag::kv("lfm3/full"))?;
