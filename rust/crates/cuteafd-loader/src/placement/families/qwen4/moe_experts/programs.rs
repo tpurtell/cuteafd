@@ -266,6 +266,9 @@ impl SlotWorkspace {
         arch: u32,
         capacity: usize,
     ) -> Result<Self, ProgramError> {
+        if capacity == 0 {
+            return Err(ProgramError::Geometry("zero expert slot capacity".into()));
+        }
         let location = arenas.first().ok_or_else(|| ProgramError::Geometry("empty expert slot".into()))?.location;
         if !matches!((arch, location.device), (120, Device::Coordinator(_)) | (121, Device::Spark(_))) {
             return Err(ProgramError::Geometry(format!("SM{arch} at {location:?}")));
@@ -278,6 +281,9 @@ impl SlotWorkspace {
             for layer in &arena.layers {
                 scratch_bytes = scratch_bytes.max(programs.bind(layer, arch, capacity)?.scratch_bytes);
             }
+        }
+        if scratch_bytes == 0 {
+            return Err(ProgramError::Geometry("expert slot has no bound layers".into()));
         }
         let output_bytes = capacity as u64 * HIDDEN as u64 * 2;
         Ok(Self { scratch_bytes, output_bytes, location })
@@ -335,6 +341,71 @@ mod tests {
         let mut wrong_workspace = fixture["receipt"].clone();
         wrong_workspace["geometry"]["scratch_regions"]["down_out"][1] = 1.into();
         assert!(matches!(parse(wrong_workspace), Err(ProgramError::Geometry(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn slot_owns_exact_exported_buffers_on_its_physical_device() -> anyhow::Result<()> {
+        use crate::placement::planner::{ComponentKind, PhaseOrder};
+        // First genuine rank binding of each linked native receipt, ce57eebf.
+        let fixtures: Vec<Value> =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/qwen4_moe_fp8_slot_receipts.json"))?;
+        let mut programs = BTreeMap::new();
+        for fixture in fixtures {
+            let entry: Entry = serde_json::from_value(fixture["entry"].clone())?;
+            let receipt: Receipt = serde_json::from_value(fixture["receipt"].clone())?;
+            programs.insert(
+                (entry.arch, entry.max_rows, entry.units, entry.owned_units),
+                receipt.bindings(&entry, entry.path.clone().into())?,
+            );
+        }
+        let programs = OfflinePrograms(programs);
+        let geometry = crate::families::qwen4::config::Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        for (home, arch, scratch) in [
+            (ExpertHome::Rtx { world: 1, rank: 0 }, 120, 3_562_064),
+            (ExpertHome::Spark { world: 5, rank: 0 }, 121, 2_572_880),
+        ] {
+            let mut arenas = ExpertArena::assigned(&geometry, home, 0..1, false)?;
+            assert!(matches!(
+                SlotWorkspace::for_arenas(&programs, &arenas, 241 - arch, 64),
+                Err(ProgramError::Geometry(_))
+            ));
+            assert!(matches!(SlotWorkspace::for_arenas(&programs, &arenas, arch, 0), Err(ProgramError::Geometry(_))));
+            let slot = SlotWorkspace::for_arenas(&programs, &arenas, arch, 64)?;
+            let mut contract = Contract {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                spark_reply_formats: None,
+                resident_weight_limit: None,
+                page_rows: 64,
+                pool_page_multiple: 1,
+                maximum_pages: 5,
+                gpus: 1,
+                variables: vec![],
+                requires: vec![],
+                components: vec![],
+            };
+            let activation = Activation::choice(1, 2);
+            slot.add_to_contract(&mut contract, "decode0", Lifetime::TARGET, activation.clone());
+            assert_eq!(contract.components.len(), 2);
+            for (c, (suffix, size)) in contract.components.iter().zip([("scratch", scratch), ("out", 262_144)]) {
+                let ComponentKind::Allocation { template, deferred, .. } = &c.kind else {
+                    panic!("expected allocation")
+                };
+                assert!(!deferred);
+                assert_eq!(template.id, format!("{PACKAGE}.decode0.{suffix}"));
+                assert_eq!(template.group, format!("routed expert {suffix}"));
+                assert_eq!(
+                    (template.category, template.bytes, template.location, template.lifetime),
+                    (Category::Workspace, size, arenas[0].location, Lifetime::TARGET)
+                );
+                assert_eq!(c.bytes, ByteCurve::fixed(size, 5));
+                assert_eq!(c.activation, activation);
+            }
+            arenas[0].layers.clear();
+            assert!(matches!(SlotWorkspace::for_arenas(&programs, &arenas, arch, 64), Err(ProgramError::Geometry(_))));
+        }
         Ok(())
     }
 
