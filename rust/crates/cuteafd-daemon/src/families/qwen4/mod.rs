@@ -166,6 +166,10 @@ pub(crate) struct EngineArgs {
     /// stop before any model owner allocation. Does not produce admission.
     #[arg(long = "qwen4-moe-preweight-observation", conflicts_with = "qwen4_moe_receipts")]
     pub qwen4_moe_preweight_observation: Option<PathBuf>,
+    /// Also construct, measure and release the two exact serving step workspaces.
+    /// Requires the pre-weight diagnostic; never qualifies serving.
+    #[arg(long = "qwen4-moe-probe-workspaces", requires = "qwen4_moe_preweight_observation")]
+    pub qwen4_moe_probe_workspaces: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -957,6 +961,11 @@ mod weight_representation_tests {
         assert_eq!(with_path.qwen4_moe_receipts.as_deref(), Some(std::path::Path::new("/tmp/witness.json")));
         let observation = args(&["--local-experts", "--qwen4-moe-preweight-observation", "/tmp/observation.json"])?;
         assert!(observation.qwen4_moe_receipts.is_none());
+        assert!(!observation.qwen4_moe_probe_workspaces);
+        assert!(args(&["--local-experts", "--qwen4-moe-probe-workspaces"]).is_err());
+        let workspace_observation = args(&["--local-experts", "--qwen4-moe-preweight-observation",
+            "/tmp/observation.json", "--qwen4-moe-probe-workspaces"])?;
+        assert!(workspace_observation.qwen4_moe_probe_workspaces);
         assert_eq!(observation.qwen4_moe_preweight_observation.as_deref(), Some(std::path::Path::new("/tmp/observation.json")));
         assert!(args(&["--local-experts", "--qwen4-moe-receipts", "/tmp/witness.json",
             "--qwen4-moe-preweight-observation", "/tmp/observation.json"]).is_err());
@@ -1121,7 +1130,7 @@ impl Opened {
             return self.with_moe_engine_media(args, media, body);
         }
         ensure!(
-            args.qwen4_moe_receipts.is_none() && args.qwen4_moe_preweight_observation.is_none(),
+            args.qwen4_moe_receipts.is_none() && args.qwen4_moe_preweight_observation.is_none() && !args.qwen4_moe_probe_workspaces,
             "Qwen4 MoE physical receipt/observation flags apply only to Qwen4 MoE checkpoints"
         );
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
@@ -1344,6 +1353,10 @@ impl Opened {
             ensure!(args.core_view == cuteafd_loader::plan::checkpoint::CoreView::Original
                 && args.experts_snapshot.is_none(), "pre-weight observation requires the official original checkpoint and no separate expert source");
             moe_measurement::check_observation_shape(&plan.shape, self.cfg.layers)?;
+            if args.qwen4_moe_probe_workspaces {
+                ensure!(args.prefill_shape_for(Qwen4Architecture::Moe)?.is_none(),
+                    "workspace observation requires ordinary single-wave prefill (no explicit unit prefill)");
+            }
         }
         ensure!(self.moe.is_some(), "Qwen4 MoE routed sources were not opened");
 
@@ -1474,9 +1487,38 @@ impl Opened {
             cuteafd_loader::placement::reserve::spark(),
         )?);
         if let Some(path) = args.qwen4_moe_preweight_observation.as_deref() {
+            let probe = args.qwen4_moe_probe_workspaces.then(|| || {
+                // Solve only the known geometry. This is a diagnostic allocation
+                // bound, never a conversion of an incomplete study to admission.
+                let study = model.study(&plan.shape, budgets.clone(), &expert_programs, &core_programs)?;
+                let known = study.known();
+                ensure!(Some(known.pool_tokens) == plan.shape.pool_pin,
+                    "workspace diagnostic requires exactly the pinned pool extent");
+                let slot_bound = |slot: &str| -> Result<u64> {
+                    let prefix = format!("qwen4moe.rtx0.{slot}.");
+                    let mut bytes = 0u64;
+                    let mut count = 0;
+                    for allocation in &known.facts.allocations {
+                        if allocation.location == Location::coordinator(0)
+                            && allocation.view.is_none() && allocation.id.starts_with(&prefix) {
+                            bytes = bytes.checked_add(allocation.bytes).context("workspace diagnostic budget overflow")?;
+                            count += 1;
+                        }
+                    }
+                    ensure!(count == 6 && bytes > 0, "incomplete diagnostic workspace owner budget: {slot}");
+                    Ok(bytes)
+                };
+                engine::probe_local_moe_workspaces(devices[0], &programs[0], model.geometry(),
+                    usize::try_from(known.pool_tokens)?, engine::WorkspaceProbeBounds {
+                        prefill_device: slot_bound("prefill")?,
+                        decode_device: slot_bound("decode")?,
+                        device_reserve: budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
+                        host_reserve: budgets.iter().find(|b| b.id == "host").context("host budget")?.headroom,
+                    })
+            });
             moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &devices,
-                &inventory, &budgets, &expert_programs, &core_programs)?;
-            anyhow::bail!("pre-weight observation completed; owner probes not qualified, no model allocation or Ready");
+                &inventory, &budgets, &expert_programs, &core_programs, probe)?;
+            anyhow::bail!("pre-weight observation completed; owners not qualified, no model weights or Ready");
         }
         let receipts = match args.qwen4_moe_receipts.as_deref() {
             Some(path) => {

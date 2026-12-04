@@ -704,6 +704,308 @@ struct Workspace<'a> {
     _head_workspace: Dev<'a>,
 }
 
+/// Facts needed to construct exactly one serving step workspace. There are no
+/// model weights or state banks in this factory; the owner derives these facts
+/// before making the same allocation calls used by the retained serving slots.
+#[derive(Clone, Copy)]
+struct WorkspacePle { fp8: bool, row_bytes: usize }
+
+struct WorkspaceLimits {
+    device: Cell<u64>,
+    device_reserve: u64,
+    pinned: u64,
+}
+
+struct WorkspaceFactory<'a, 'b> {
+    library: &'a NativeLibrary,
+    programs: &'b Programs<'a>,
+    cfg: &'b Qwen4Config,
+    pages: usize,
+    pool_pages: usize,
+    prefill_rows: usize,
+    decode_rows: usize,
+    kv_format: cuteafd_core::GqaRowServingLayout,
+    ple: Option<WorkspacePle>,
+    unit_prefill: bool,
+    has_sparks: bool,
+    mtp: bool,
+    single_owner: bool,
+    bf16_lead_head: bool,
+    limits: Option<&'b WorkspaceLimits>,
+}
+
+impl<'a> WorkspaceFactory<'a, '_> {
+    fn scratch(&self, name: &str) -> Result<usize> {
+        Ok(self.programs.spec(name)?.scratch.get("scratch").copied().unwrap_or(0) as usize)
+    }
+
+    fn alloc(&self, bytes: usize) -> Result<Dev<'a>> {
+        self.alloc_tagged(bytes, Tag::workspace("qwen4/step-workspace"))
+    }
+
+    fn alloc_tagged(&self, bytes: usize, tag: Tag) -> Result<Dev<'a>> {
+        let bytes = bytes.max(256);
+        if let Some(limit) = self.limits {
+            let (free, _) = self.library.cuda_memory_info()?;
+            ensure!((free as u64).saturating_sub(limit.device_reserve) >= bytes as u64,
+                "workspace diagnostic would cross the admitted device reserve");
+            limit.device.set(limit.device.get().checked_sub(bytes as u64)
+                .context("workspace diagnostic exceeds its exact device budget")?);
+        }
+        Ok(Rc::new(Allocation::new(Device { library: self.library, id: self.library.cuda_get_device()? }, bytes, tag)?))
+    }
+
+    fn create(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize)
+        -> Result<Workspace<'a>> {
+        let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
+        let h = self.cfg.hidden;
+        let cap = if !decode { "m4096" } else if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
+        let arch = self.cfg.architecture;
+        let namespace = prefix(arch);
+        let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
+            FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
+        if self.ple.is_some_and(|ple| ple.fp8) {
+            names.push(FixedProgram::PleFp8.name(arch).to_owned());
+        } else if arch == Qwen4Architecture::FlashNext {
+            names.push("qwen4_ple_bf16".to_owned());
+        } else {
+            ensure!(self.ple.is_none(), "Qwen4 MoE requires the checkpoint FP8 PLE table");
+        }
+        for stem in ["gdn", "attn_projection", "attn_o"] {
+            names.push(format!("{namespace}{stem}_{cap}"));
+            if arch == Qwen4Architecture::FlashNext {
+                names.push(format!("{namespace}{stem}_w8_{cap}"));
+            }
+        }
+        names.push(format!("{namespace}sparse_gqa{}_{cap}", self.kv_format.program_suffix()));
+        let mut scratch = 0;
+        for name in names {
+            // Flash Next also probes optional FP8 exports across its supported weight modes.
+            let bytes = self.scratch(&name);
+            scratch = scratch.max(if arch == Qwen4Architecture::Moe {
+                bytes?
+            } else { bytes.unwrap_or(0) });
+        }
+        let topk = self.scratch(&format!("{namespace}index_topk_{cap}"));
+        let topk_scratch = if arch == Qwen4Architecture::Moe {
+            topk?
+        } else { topk.unwrap_or(0) };
+        let blocks = self.cfg.index_budget / BLOCK;
+        let tables = super::admission::StepTableBytes::new(t, decode, self.pages, self.pool_pages, self.cfg.ple_rows())?;
+        let host = if !decode && self.unit_prefill && units == 0 {
+            super::admission::HostWorkspaceBytes::mtp(&self.cfg, t, self.pages, self.pool_pages, self.prefill_rows.div_ceil(t))?
+        } else {
+            super::admission::HostWorkspaceBytes::new(&self.cfg, t, decode, self.pages, self.pool_pages,
+                units, self.has_sparks, self.mtp,
+                self.ple.is_none(), logit_rows, self.single_owner)?
+        };
+        if let Some(limit) = self.limits {
+            ensure!(host.staging.checked_add(host.logits).context("Qwen workspace pinned size overflow")? <= limit.pinned,
+                "workspace diagnostic exceeds its pinned budget");
+        }
+        let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
+        let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
+        Ok(Workspace {
+            rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
+            streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
+            inject: self.alloc(span * HC * 2)?,
+            x: self.alloc(span * h * 2)?,
+            delta: self.alloc(span * h * 2)?,
+            shared: self.alloc(span * h * 2)?,
+            routed: self.alloc(t * h * 2)?,
+            positions: self.alloc(tables.positions)?,
+            rope_positions: self.alloc(tables.rope_positions)?,
+            block_rope_positions: self.alloc(tables.block_rope_positions)?,
+            kv_slots: self.alloc(tables.kv_slots)?,
+            slots: self.alloc(tables.slots)?,
+            seq_first: self.alloc(tables.seq_first)?,
+            local_seq_first: if decode { None } else {
+                let zero = self.alloc(tables.seq_first)?;
+                self.library.cuda_zero_bytes(zero.buffer, zero.buffer.bytes)?;
+                Some(zero)
+            },
+            table_view: Cell::new(None),
+            pool_slots: self.alloc(tables.pool_slots)?,
+            cache_lengths: self.alloc(tables.cache_lengths)?,
+            page_table: self.alloc(tables.page_table)?,
+            pool_table: self.alloc(tables.pool_table)?,
+            ple_ids: self.alloc(tables.ple_ids)?,
+            ple_rows: match self.ple.as_ref() {
+                Some(ple) => {
+                    let n = t * self.cfg.ple_rows();
+                    let local = self.alloc(n * 8)?;
+                    let ids = (0..n as i64).collect::<Vec<i64>>();
+                    let bytes = bytes_of(&ids);
+                    self.library.copy_h2d(cuteafd_ffi::CuteafdDeviceBuffer { bytes: bytes.len(), ..local.buffer }, bytes)?;
+                    Some((self.alloc_tagged(n * ple.row_bytes, Tag::staging("qwen4/ple-gather-rows"))?, local))
+                }
+                None => None,
+            },
+            query: self.alloc(t * heads * hd * 2)?,
+            gate: self.alloc(t * heads * hd * 2)?,
+            index_q: self.alloc(t * self.cfg.index_heads * INDEX_DIM * 2)?,
+            attn: self.alloc(t * heads * hd * 2)?,
+            blocks: self.alloc(t * blocks * 4)?,
+            indices: self.alloc(t * SPARSE_TOPK * 4)?,
+            lengths: self.alloc(t * 4)?,
+            scratch: self.alloc(scratch)?,
+            topk_scratch: {
+                let zero = self.alloc(topk_scratch)?;
+                self.library.cuda_zero_bytes(zero.buffer, zero.buffer.bytes)?;
+                zero
+            },
+            logits: self.alloc(logit_rows * self.cfg.vocab_size * 4)?,
+            logit_rows, logit_offset: Cell::new(0),
+            terminal_streams: (terminal_rows > 0).then(|| self.alloc(terminal_rows * HC * h * 2)).transpose()?,
+            terminal_valid: Cell::new(false),
+            router_logits: self.alloc(t * self.cfg.experts * 4)?,
+            route_ids: self.alloc(t * topk * 4)?,
+            route_weights: self.alloc(t * topk * 4)?,
+            wire: self.alloc(t * (h + h / 32))?,
+            hidden_rows: self.alloc(t * 4)?,
+            argmax: self.alloc(logit_rows * 8)?,
+            ids: self.alloc(tables.ids)?,
+            select: self.alloc(logit_rows * 8)?,
+            logits_host: RefCell::new(HostAllocation::new(self.library,
+                usize::try_from(host.logits)?, Tag::staging("qwen4/logits-host"))?),
+            staging: RefCell::new(crate::shared::token_table::RetainedUploads::new(
+                Device { library: self.library, id: self.library.cuda_get_device()? }, host.uploads)?),
+            // Target and MTP logits return to owner zero; peer workspaces never project.
+            // SAFETY: the workspace buffer lives in the same struct and drops after the head.
+            head: if self.bf16_lead_head {
+                Some(unsafe { self.library.vocabulary_head_rows(head_workspace.buffer.ptr, h as u32, logit_rows as u32,
+                    self.cfg.vocab_size as u32, crate::shared::target_head::TargetHead::configured().native_mode())? })
+            } else { None },
+            _head_workspace: head_workspace,
+        })
+    }
+}
+
+/// Byte census from the actual retained device buffers, not a planner formula.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct WorkspacePlanes {
+    router_topk_and_sampler: u64,
+    activation_and_auxiliary: u64,
+    program_scratch: u64,
+    index_topk_scratch: u64,
+    record_page_map: u64,
+    pool_page_map: u64,
+}
+
+impl WorkspacePlanes {
+    fn total(&self) -> u64 {
+        self.router_topk_and_sampler + self.activation_and_auxiliary
+            + self.program_scratch + self.index_topk_scratch
+            + self.record_page_map + self.pool_page_map
+    }
+}
+
+impl Workspace<'_> {
+    fn measured_planes(&self) -> WorkspacePlanes {
+        let sum = |planes: &[&Dev<'_>]| planes.iter().map(|p| p.buffer.bytes as u64).sum::<u64>();
+        WorkspacePlanes {
+            router_topk_and_sampler: sum(&[&self.logits, &self.router_logits, &self.route_ids,
+                &self.route_weights, &self.wire, &self.hidden_rows, &self.argmax, &self.ids,
+                &self.select, &self._head_workspace]),
+            activation_and_auxiliary: sum(&[&self.streams[0], &self.streams[1], &self.inject, &self.x,
+                &self.delta, &self.shared, &self.routed, &self.positions, &self.rope_positions,
+                &self.block_rope_positions, &self.kv_slots, &self.slots, &self.seq_first,
+                &self.pool_slots, &self.cache_lengths, &self.ple_ids, &self.query, &self.gate,
+                &self.index_q, &self.attn, &self.blocks, &self.indices, &self.lengths])
+                + self.local_seq_first.as_ref().map_or(0, |p| sum(&[p]))
+                + self.ple_rows.as_ref().map_or(0, |(rows, ids)| sum(&[rows, ids]))
+                + self.terminal_streams.as_ref().map_or(0, |p| sum(&[p])),
+            program_scratch: sum(&[&self.scratch]),
+            index_topk_scratch: sum(&[&self.topk_scratch]),
+            record_page_map: sum(&[&self.page_table]),
+            pool_page_map: sum(&[&self.pool_table]),
+        }
+    }
+}
+
+pub(super) struct WorkspaceProbeBounds {
+    pub prefill_device: u64,
+    pub decode_device: u64,
+    pub device_reserve: u64,
+    pub host_reserve: u64,
+}
+
+/// This diagnostic constructs precisely the first supported serving geometry,
+/// without allocating weights, KV, PLE's mapped pipeline or any model state.
+/// Retain both slots simultaneously; no request, no graph capture, no Ready.
+pub(super) fn probe_local_moe_workspaces<'a>(
+    device: Device<'a>, programs: &Programs<'a>, cfg: &Qwen4Config,
+    pool_tokens: usize, bounds: WorkspaceProbeBounds,
+) -> Result<serde_json::Value> {
+    use cuteafd_ffi::memory_ledger::AllocationAudit;
+    ensure!(cfg.architecture == Qwen4Architecture::Moe && pool_tokens > 0
+        && pool_tokens % UNIT_ROWS == 0 && cfg.ple_layers.len() == 1
+        && cfg.ple_rows() > 0 && cfg.ple_dim % cfg.ple_rows() == 0,
+        "unsupported diagnostic workspace geometry");
+    let pages = pool_tokens / PAGE_ROWS;
+    device.run(|| {
+        let library = device.library;
+        let _scope = cuteafd_ffi::memory_ledger::owner("qwen4/moe-workspace-observation");
+        library.cuda_device_synchronize()?;
+        let before = super::moe_measurement::sample_device(device)?;
+        let audit = AllocationAudit::begin();
+        let create = |decode: bool, device_limit| {
+            let rows = if decode { 64 } else { 128 };
+            let (free, _) = library.cuda_memory_info()?;
+            ensure!((free as u64).saturating_sub(bounds.device_reserve) >= device_limit,
+                "workspace diagnostic would cross the admitted device reserve");
+            let (_, host_free) = cuteafd_ffi::host_memory()?;
+            let limits = WorkspaceLimits {
+                device: Cell::new(device_limit),
+                device_reserve: bounds.device_reserve,
+                pinned: host_free.saturating_sub(bounds.host_reserve),
+            };
+            // The original MoE checkpoint source checker requires a BF16 head
+            // and E4M3 PLE. These are the same views used in model startup.
+            WorkspaceFactory {
+                library, programs, cfg, pages, pool_pages: pages / UNIT_PAGES,
+                prefill_rows: 128, decode_rows: 64,
+                kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                ple: Some(WorkspacePle { fp8: true, row_bytes: cfg.ple_dim / cfg.ple_rows() }),
+                unit_prefill: false, has_sparks: false, mtp: false, single_owner: true,
+                bf16_lead_head: true, limits: Some(&limits),
+            }.create(rows, decode, if decode { rows } else { 1 }, rows, 0, 0)
+        };
+        let prefill = create(false, bounds.prefill_device)?;
+        library.cuda_device_synchronize()?;
+        let (prefill_event, prefill_live) = audit.checkpoint_allocations();
+        let prefill_sample = super::moe_measurement::sample_device(device)?;
+        let prefill_planes = prefill.measured_planes();
+        let decode = create(true, bounds.decode_device)?;
+        library.cuda_device_synchronize()?;
+        let (both_event, both_live) = audit.checkpoint_allocations();
+        let both_sample = super::moe_measurement::sample_device(device)?;
+        let decode_planes = decode.measured_planes();
+        // Same retained lifetimes as startup. The shared destructors release
+        // the streams/events, native head, pinned storage and device planes.
+        drop(decode);
+        drop(prefill);
+        library.cuda_device_synchronize()?;
+        let history = audit.finish();
+        let after = super::moe_measurement::sample_device(device)?;
+        let ledger = super::moe_measurement::workspace_history(
+            history, (prefill_event, &prefill_live), (both_event, &both_live),
+            device.id, prefill_planes.total(), decode_planes.total())?;
+        let (free, _) = library.cuda_memory_info()?;
+        ensure!(free as u64 >= bounds.device_reserve,
+            "workspace diagnostic crossed the admitted device reserve");
+        Ok(serde_json::json!({
+            "namespace": "actual shared step workspace owner allocations only",
+            "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,
+            "before": before, "prefill_retained": prefill_sample,
+            "prefill_planes": prefill_planes, "both_retained": both_sample,
+            "decode_planes": decode_planes, "after": after, "tracked_ledger": ledger,
+            "physical_transient_peak_bytes": null,
+            "owners_qualified": false,
+        }))
+    })
+}
+
 /// Address pair for a sequence's contiguous metadata. The caller borrows its
 /// workspace through submission; the engine retains that workspace through drain.
 #[derive(Clone, Copy)]
@@ -1833,15 +2135,6 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
-    /// Per-step scratch of the executing step's workspace.
-    fn alloc(&self, bytes: usize) -> Result<Dev<'a>> {
-        self.alloc_tagged(bytes, Tag::workspace("qwen4/step-workspace"))
-    }
-
-    fn alloc_tagged(&self, bytes: usize, tag: Tag) -> Result<Dev<'a>> {
-        Ok(Rc::new(Allocation::new(Device { library: self.library, id: self.library.cuda_get_device()? }, bytes.max(256), tag)?))
-    }
-
     fn run(&self, name: &str, pointers: &[(&str, *mut c_void)], scalars: &[Scalar]) -> Result<()> {
         let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
         let program = self.execution_programs().program(name, &names)?;
@@ -1851,10 +2144,6 @@ impl<'a> Qwen4Engine<'a> {
         unsafe { program.launch(&raw, scalars, self.execution_stream()) }.with_context(|| format!("{name} with {scalars:?}"))
     }
 
-    fn scratch(&self, name: &str) -> Result<usize> {
-        Ok(self.execution_programs().spec(name)?.scratch.get("scratch").copied().unwrap_or(0) as usize)
-    }
-
     fn workspace(&self, t: usize, decode: bool, logit_rows: usize) -> Result<Workspace<'a>> {
         self.workspace_rows(t, decode, logit_rows, t, 0, 0)
     }
@@ -1862,121 +2151,16 @@ impl<'a> Qwen4Engine<'a> {
     fn workspace_rows(&self, t: usize, decode: bool, logit_rows: usize, span: usize, terminal_rows: usize, units: usize)
         -> Result<Workspace<'a>> {
         self.allow_workspace_creation()?;
-        let _memory_scope = cuteafd_ffi::memory_ledger::scope("workspace");
-        let h = self.cfg.hidden;
-        let cap = if decode { self.decode_cap() } else { "m4096" };
-        let arch = self.cfg.architecture;
-        let namespace = prefix(arch);
-        let mut names: Vec<_> = [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::Head,
-            FixedProgram::Shared, FixedProgram::Feedback].into_iter().map(|program| program.name(arch).to_owned()).collect();
-        if self.ple.as_ref().is_some_and(|ple| ple.fp8) {
-            names.push(FixedProgram::PleFp8.name(arch).to_owned());
-        } else if arch == Qwen4Architecture::FlashNext {
-            names.push("qwen4_ple_bf16".to_owned());
-        } else {
-            ensure!(self.ple.is_none(), "Qwen4 MoE requires the checkpoint FP8 PLE table");
-        }
-        for stem in ["gdn", "attn_projection", "attn_o"] {
-            names.push(format!("{namespace}{stem}_{cap}"));
-            if arch == Qwen4Architecture::FlashNext {
-                names.push(format!("{namespace}{stem}_w8_{cap}"));
-            }
-        }
-        names.push(format!("{}_{cap}", self.kv_program("sparse_gqa")));
-        let mut scratch = 0;
-        for name in names {
-            // Flash Next also probes optional FP8 exports across its supported weight modes.
-            let bytes = self.scratch(&name);
-            scratch = scratch.max(if arch == Qwen4Architecture::Moe {
-                bytes?
-            } else { bytes.unwrap_or(0) });
-        }
-        let topk = self.scratch(&format!("{namespace}index_topk_{cap}"));
-        let topk_scratch = if arch == Qwen4Architecture::Moe {
-            topk?
-        } else { topk.unwrap_or(0) };
-        let blocks = self.cfg.index_budget / BLOCK;
-        let head_workspace = self.alloc(VOCABULARY_HEAD_WORKSPACE)?;
-        let tables = super::admission::StepTableBytes::new(t, decode, self.pages, self.pool_pages, self.cfg.ple_rows())?;
-        let host = if !decode && self.prefill_shape.is_some() && units == 0 {
-            super::admission::HostWorkspaceBytes::mtp(&self.cfg, t, self.pages, self.pool_pages, self.prefill_rows.div_ceil(t))?
-        } else {
-            super::admission::HostWorkspaceBytes::new(&self.cfg, t, decode, self.pages, self.pool_pages,
-                units, self.has_sparks(), self.weights.mtp.is_some(),
-                self.ple.as_ref().map(|ple| ple.mapped()).is_none(), logit_rows, self.gdn_banks.len() == 1)?
-        };
-        let (topk, heads, hd) = (self.cfg.topk, self.cfg.heads, self.cfg.head_dim);
-        Ok(Workspace {
-            rows: t, slot_rows: span, row_offset: Cell::new(0), position: Cell::new(0), units: Cell::new(false),
-            streams: [self.alloc(span * HC * h * 2)?, self.alloc(span * HC * h * 2)?],
-            inject: self.alloc(span * HC * 2)?,
-            x: self.alloc(span * h * 2)?,
-            delta: self.alloc(span * h * 2)?,
-            shared: self.alloc(span * h * 2)?,
-            routed: self.alloc(t * h * 2)?,
-            positions: self.alloc(tables.positions)?,
-            rope_positions: self.alloc(tables.rope_positions)?,
-            block_rope_positions: self.alloc(tables.block_rope_positions)?,
-            kv_slots: self.alloc(tables.kv_slots)?,
-            slots: self.alloc(tables.slots)?,
-            seq_first: self.alloc(tables.seq_first)?,
-            local_seq_first: if decode { None } else {
-                let zero = self.alloc(tables.seq_first)?;
-                self.library.cuda_zero_bytes(zero.buffer, zero.buffer.bytes)?;
-                Some(zero)
-            },
-            table_view: Cell::new(None),
-            pool_slots: self.alloc(tables.pool_slots)?,
-            cache_lengths: self.alloc(tables.cache_lengths)?,
-            page_table: self.alloc(tables.page_table)?,
-            pool_table: self.alloc(tables.pool_table)?,
-            ple_ids: self.alloc(tables.ple_ids)?,
-            ple_rows: match self.ple.as_ref() {
-                Some(ple) => {
-                    let n = t * self.cfg.ple_rows();
-                    let local = self.alloc(n * 8)?;
-                    self.put(&local, &(0..n as i64).collect::<Vec<i64>>())?;
-                    Some((self.alloc_tagged(n * ple.row_bytes, Tag::staging("qwen4/ple-gather-rows"))?, local))
-                }
-                None => None,
-            },
-            query: self.alloc(t * heads * hd * 2)?,
-            gate: self.alloc(t * heads * hd * 2)?,
-            index_q: self.alloc(t * self.cfg.index_heads * INDEX_DIM * 2)?,
-            attn: self.alloc(t * heads * hd * 2)?,
-            blocks: self.alloc(t * blocks * 4)?,
-            indices: self.alloc(t * SPARSE_TOPK * 4)?,
-            lengths: self.alloc(t * 4)?,
-            scratch: self.alloc(scratch)?,
-            topk_scratch: {
-                let zero = self.alloc(topk_scratch)?;
-                self.library.cuda_zero_bytes(zero.buffer, zero.buffer.bytes)?;
-                zero
-            },
-            logits: self.alloc(logit_rows * self.cfg.vocab_size * 4)?,
-            logit_rows, logit_offset: Cell::new(0),
-            terminal_streams: (terminal_rows > 0).then(|| self.alloc(terminal_rows * HC * h * 2)).transpose()?,
-            terminal_valid: Cell::new(false),
-            router_logits: self.alloc(t * self.cfg.experts * 4)?,
-            route_ids: self.alloc(t * topk * 4)?,
-            route_weights: self.alloc(t * topk * 4)?,
-            wire: self.alloc(t * (h + h / 32))?,
-            hidden_rows: self.alloc(t * 4)?,
-            argmax: self.alloc(logit_rows * 8)?,
-            ids: self.alloc(tables.ids)?,
-            select: self.alloc(logit_rows * 8)?,
-            logits_host: RefCell::new(HostAllocation::new(self.library,
-                usize::try_from(host.logits)?, Tag::staging("qwen4/logits-host"))?),
-            staging: RefCell::new(crate::shared::token_table::RetainedUploads::new(
-                Device { library: self.library, id: self.library.cuda_get_device()? }, host.uploads)?),
-            // Target and MTP logits return to owner zero; peer workspaces never project.
-            // SAFETY: the workspace buffer lives in the same struct and drops after the head.
-            head: if self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)) {
-                Some(unsafe { self.library.vocabulary_head_rows(head_workspace.buffer.ptr, h as u32, logit_rows as u32,
-                    self.cfg.vocab_size as u32, crate::shared::target_head::TargetHead::configured().native_mode())? })
-            } else { None },
-            _head_workspace: head_workspace,
-        })
+        WorkspaceFactory {
+            library: self.library, programs: self.execution_programs(), cfg: &self.cfg,
+            pages: self.pages, pool_pages: self.pool_pages, prefill_rows: self.prefill_rows,
+            decode_rows: self.decode_rows, kv_format: self.kv_format,
+            ple: self.ple.as_ref().map(|ple| WorkspacePle { fp8: ple.fp8, row_bytes: ple.row_bytes }),
+            unit_prefill: self.prefill_shape.is_some(), has_sparks: self.has_sparks(),
+            mtp: self.weights.mtp.is_some(), single_owner: self.gdn_banks.len() == 1,
+            bf16_lead_head: self.active_owner.get() == 0 && matches!(self.weights.head, Qwen4Head::Bf16(_)),
+            limits: None,
+        }.create(t, decode, logit_rows, span, terminal_rows, units)
     }
 
     fn put<T: Copy>(&self, dev: &Dev<'_>, values: &[T]) -> Result<()> {

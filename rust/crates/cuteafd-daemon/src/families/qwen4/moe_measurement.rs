@@ -70,6 +70,118 @@ pub(super) fn validate_external_receipt(
     binding.provenance.validate_runtime(&actual_provenance(devices, snapshot, view)?)
 }
 
+/// Capture the three distinct memory views at an actual phase boundary.
+pub(super) fn sample_device(device: Device<'_>) -> Result<serde_json::Value> {
+    use cuteafd_ffi::memory_ledger::{self, Space};
+    let (raw_free, raw_total) = device.run(|| device.library.cuda_physical_memory_info())?;
+    let (available, total) = device.run(|| device.library.cuda_allocatable_memory_info())?;
+    let (effective_free, effective_total) = device.run(|| device.library.cuda_memory_info())?;
+    ensure!(raw_free <= raw_total && raw_total > 0 && available <= total && total > 0
+        && effective_free <= effective_total && effective_total > 0, "invalid workspace memory sample");
+    let ledger = memory_ledger::snapshot();
+    Ok(serde_json::json!({
+        "device": device.id, "raw_free_bytes": raw_free, "raw_total_bytes": raw_total,
+        "allocatable_free_bytes": available, "allocatable_total_bytes": total,
+        "effective_free_bytes": effective_free, "effective_total_bytes": effective_total,
+        "tracked_device_bytes": ledger.total(Space::Device, device.id),
+        "tracked_pinned_bytes": ledger.total(Space::Pinned, -1),
+    }))
+}
+
+/// Replay the actual scoped allocation stream, preserving exact lifetime and
+/// checkpoint identity. This measures tracked allocation peaks, never a native
+/// driver's unseen physical peak. Unknown releases invalidate the evidence.
+pub(super) fn workspace_history(
+    history: cuteafd_ffi::memory_ledger::AllocationHistory,
+    prefill: (usize, &[cuteafd_ffi::memory_ledger::AllocationRecord]),
+    both: (usize, &[cuteafd_ffi::memory_ledger::AllocationRecord]),
+    device: i32,
+    prefill_planes: u64,
+    decode_planes: u64,
+) -> Result<serde_json::Value> {
+    use cuteafd_ffi::memory_ledger::{AllocationRecord, AllocationEvent, Space};
+    use std::collections::BTreeMap;
+    type Totals = BTreeMap<(Space, i32), u64>;
+    let record_map = |records: &[AllocationRecord]| -> Result<BTreeMap<usize, AllocationRecord>> {
+        let map: BTreeMap<_, _> = records.iter().map(|r| (r.address, *r)).collect();
+        ensure!(map.len() == records.len(), "duplicate address in workspace audit");
+        Ok(map)
+    };
+    let initial = record_map(&history.initial)?;
+    ensure!(initial == record_map(&history.final_allocations)?,
+        "workspace probe did not release all tracked storage or altered an existing owner");
+    ensure!(prefill.0 > 0 && prefill.0 < both.0 && both.0 <= history.events.len(),
+        "workspace audit lacks ordered retained-slot boundaries");
+    let mut live = initial.clone();
+    let mut current = Totals::new();
+    let mut peak = Totals::new();
+    let mut at_prefill = Totals::new();
+    let mut at_both = Totals::new();
+    let mut event_json = Vec::new();
+    for (index, event) in history.events.iter().enumerate() {
+        let (action, record) = match event {
+            AllocationEvent::Allocated(r) => {
+                ensure!(r.key.owner == Some("qwen4/moe-workspace-observation")
+                    && !initial.contains_key(&r.address) && live.insert(r.address, *r).is_none(),
+                    "allocation outside the isolated workspace probe scope");
+                let k = (r.key.space, r.key.device);
+                let bytes = current.entry(k).or_default();
+                *bytes = bytes.checked_add(r.bytes as u64).context("workspace audit bytes overflow")?;
+                let max = peak.entry(k).or_default();
+                *max = (*max).max(*bytes);
+                ("allocated", r)
+            }
+            AllocationEvent::Freed(r) => {
+                ensure!(!initial.contains_key(&r.address) && live.remove(&r.address) == Some(*r),
+                    "workspace audit free does not match its live allocation");
+                let bytes = current.get_mut(&(r.key.space, r.key.device)).context("unknown workspace audit pool")?;
+                *bytes = bytes.checked_sub(r.bytes as u64).context("workspace audit byte underflow")?;
+                ("freed", r)
+            }
+            AllocationEvent::Enriched(r) => {
+                let old = live.get_mut(&r.address).context("unknown workspace allocation enrichment")?;
+                ensure!(!initial.contains_key(&r.address) && old.bytes == r.bytes
+                    && old.key.space == r.key.space && old.key.device == r.key.device
+                    && r.key.owner == Some("qwen4/moe-workspace-observation"),
+                    "workspace enrichment changes physical identity");
+                *old = *r;
+                ("enriched", r)
+            }
+            AllocationEvent::UnobservedRelease(_) => anyhow::bail!("workspace audit contains an unobserved release"),
+        };
+        event_json.push(serde_json::json!({"action": action, "address": record.address,
+            "space": record.key.space.label(), "device": record.key.device, "bytes": record.bytes,
+            "tag": record.key.tag, "scope": record.key.scope}));
+        if index + 1 == prefill.0 {
+            ensure!(live == record_map(prefill.1)?, "prefill checkpoint differs from allocation replay");
+            at_prefill = current.clone();
+        }
+        if index + 1 == both.0 {
+            ensure!(live == record_map(both.1)?, "simultaneous slots checkpoint differs from allocation replay");
+            at_both = current.clone();
+        }
+    }
+    ensure!(live == initial && current.values().all(|&n| n == 0),
+        "workspace audit did not return to its starting state");
+    let key = (Space::Device, device);
+    let prefill_device = at_prefill.get(&key).copied().unwrap_or(0);
+    let both_device = at_both.get(&key).copied().unwrap_or(0);
+    ensure!(prefill_device == prefill_planes
+        && both_device == prefill_planes.checked_add(decode_planes).context("workspace plane overflow")?,
+        "tracked device bytes do not reconcile to the disjoint workspace buffer census");
+    let peak_json: Vec<_> = peak.iter().map(|(&(space, device), &n)| serde_json::json!({
+        "space": space.label(), "device": device, "tracked_total_peak_bytes": n,
+        "prefill_retained_bytes": at_prefill.get(&(space, device)).copied().unwrap_or(0),
+        "both_retained_bytes": at_both.get(&(space, device)).copied().unwrap_or(0),
+    })).collect();
+    Ok(serde_json::json!({
+        "tracked_cleanup_verified": true, "prefill_device_bytes": prefill_device,
+        "both_device_bytes": both_device, "decode_additional_device_bytes": both_device - prefill_device,
+        "pool_peaks": peak_json, "prefill_event_count": prefill.0, "both_event_count": both.0,
+        "events": event_json,
+    }))
+}
+
 pub(super) fn write_preweight_observation(
     path: &std::path::Path,
     snapshot: &std::path::Path,
@@ -80,8 +192,10 @@ pub(super) fn write_preweight_observation(
     budgets: &[Budget],
     expert: &ExpertPrograms,
     core: &CorePrograms,
+    workspace_probe: Option<impl FnOnce() -> Result<serde_json::Value>>,
 ) -> Result<()> {
     let provenance = actual_provenance(devices, snapshot, view)?;
+    let workspace_observation = workspace_probe.map(|probe| probe()).transpose()?;
     let mut raw = Vec::new();
     let mut final_budgets = budgets.to_vec();
     for (rank, device) in devices.iter().enumerate() {
@@ -117,6 +231,7 @@ pub(super) fn write_preweight_observation(
         "phase": "after program preload, before model allocation",
         "inventory": inventory.gpus,
         "raw_samples": raw,
+        "workspace_observation": workspace_observation,
         "partial_receipt": partial.to_document()?,
     });
     // Distinct observation wrapper, no clobbering an existing evidence file.

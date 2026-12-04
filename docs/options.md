@@ -1829,7 +1829,16 @@ prevent a diagnostic observation being mistaken for a serving launch. The
 observation records raw, allocatable and effective memory, tracked storage,
 loaded-module inventory, source, checkpoint fingerprint and physical device and
 session identity. It does not qualify unmeasured upload, workspace, mount or
-pending-code owners. `--qwen4-moe-receipts` is a mutually exclusive reader,
+pending-code owners. The optional direct-daemon flag `--qwen4-moe-probe-workspaces`
+requires the observation path and ordinary single-wave prefill (no explicit
+prefill units). It uses the shared serving constructor to retain the 128-row
+prefill and 64-row decode slots together at the exact pinned pool extent,
+within the known workspace and live device/host budgets. It records actual
+buffer bytes for the router/sampler, activation and metadata planes, page maps
+and scratch, plus tracked allocation events and their peaks. It drains and
+releases both slots, verifies tracked cleanup, and resamples memory before
+writing the incomplete observation. This does not measure a driver-level
+transient physical peak or qualify any owner receipt. `--qwen4-moe-receipts` is a mutually exclusive reader,
 not a way to replay another process's pre-weight baseline. Normal deployment
 continues to fail closed until actual owner measurements can be obtained and
 consumed in the same session. Idle Spark memory samples remain forecasts, not
