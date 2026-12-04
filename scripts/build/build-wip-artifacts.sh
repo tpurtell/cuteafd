@@ -102,6 +102,8 @@ v41_nvfp4_aot=OFF
 # would otherwise keep an earlier build's ON.
 exlr8_aot="${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
 case "$exlr8_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_EXLR8_AOT must be ON or OFF, got: $exlr8_aot" >&2; exit 2 ;; esac
+lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
+case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
 [[ "$cuda_arch" =~ ^[0-9]+$ ]] || {
   echo "CUDA_ARCH must be numeric" >&2
   exit 2

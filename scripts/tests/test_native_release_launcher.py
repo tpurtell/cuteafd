@@ -74,7 +74,7 @@ release_die() { echo "$*" >&2; exit 2; }
         text = FAMILY.read_text()
         start = text.index('case "$(get EXPERT_USAGE on)" in', text.index('\nfamily_args=('))
         block = text[start:text.index('\nfi', start) + 3]
-        for family in ['glm5_flash', 'muse_spark', 'step5', 'qwen4', 'qwen3_5']:
+        for family in ['glm5_flash', 'muse_spark', 'step5', 'qwen4', 'qwen3_5', 'lfm3']:
             for setting in ['', 'on', 'off', 'invalid']:
                 with self.subTest(family=family, setting=setting):
                     script = '''set -euo pipefail

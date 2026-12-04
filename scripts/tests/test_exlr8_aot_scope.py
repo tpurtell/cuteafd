@@ -264,6 +264,38 @@ def test_ernie55_target_geometry_is_explicit_coordinator_scope(tmp_path):
     assert fields is None and 'ERNIE target programs cannot be exported with context-split ONLY' in error
 
 
+@pytest.mark.skipif(shutil.which('cmake') is None, reason='needs cmake')
+def test_lfm3_target_geometry_is_explicit_sm120_coordinator_scope(tmp_path):
+    fields, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_LFM3_AOT='ON')
+    assert fields == {'GEOMETRY': 'lfm3,expert_reply', 'DENSE': '', 'ROLE': 'coordinator'}
+    base, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON')
+    off, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_LFM3_AOT='OFF')
+    assert off == base
+    combined, _ = _program_geometry(tmp_path, CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_ENABLE_LFM3_AOT='ON')
+    assert combined['DENSE'] == base['DENSE']
+    assert combined['GEOMETRY'].replace(',lfm3', '') == base['GEOMETRY']
+    assert combined['GEOMETRY'].split(',').count('dense_trellis_k6') == 1
+    fields, error = _program_geometry(tmp_path, CUTEAFD_CUDA_ARCHITECTURES='121', CUTEAFD_ENABLE_LFM3_AOT='ON')
+    assert fields is None and 'coordinator programs require the SM120 build' in error
+    fields, error = _program_geometry(tmp_path, CUTEAFD_ENABLE_LFM3_AOT='ON',
+                                      CUTEAFD_ENABLE_GLM_AOT='ON', CUTEAFD_CONTEXT_SPLIT_AOT='ONLY')
+    assert fields is None and 'LFM3 and ERNIE target programs cannot be exported with context-split ONLY' in error
+    build_sh = (ROOT / 'build.sh').read_text()
+    coord_leg = build_sh.split('build_coordinator_release() (', 1)[1].split('build_spark_release() (', 1)[0]
+    spark_leg = build_sh.split('build_spark_release() (', 1)[1]
+    assert 'CUTEAFD_RELEASE_LFM3_AOT=' in coord_leg
+    assert 'CUTEAFD_RELEASE_LFM3_AOT' not in spark_leg
+    release_artifacts = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
+    assert ('-DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo '
+            '"${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" || echo OFF)"') in release_artifacts
+    wip = (ROOT / 'wip.sh').read_text()
+    wip_coord = wip.split('local -a coordinator_build=(docker exec', 1)[1].split('"$coordinator_container"', 1)[0]
+    wip_expert = wip.split('build_command="docker exec', 1)[1].split('\n', 1)[0]
+    assert 'CUTEAFD_WIP_LFM3_AOT=' in wip_coord
+    assert 'CUTEAFD_WIP_LFM3_AOT' not in wip_expert
+    assert '[[ "$key" != LFM3_AOT || "${CUTEAFD_WIP_LFM3_AOT:-OFF}" != OFF ]] || continue' in wip
+
+
 def test_exporter_forwards_role_to_the_fork_and_appends_last():
     text = (ROOT / 'python/tools/aot/export_b12x_dsv4_aot.py').read_text()
     assert '"--exlr8-role", choices=("all", "coordinator", "spark")' in text

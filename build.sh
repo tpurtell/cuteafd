@@ -696,6 +696,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   -e "CUTEAFD_RELEASE_HY4F_AOT=${CUTEAFD_RELEASE_HY4F_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_HY4_AOT=${CUTEAFD_RELEASE_HY4_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_ERNIE55F_AOT=${CUTEAFD_RELEASE_ERNIE55F_AOT:-OFF}" \
+  -e "CUTEAFD_RELEASE_LFM3_AOT=${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_EXLR8_AOT=${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" \
   -e "CUTEAFD_RELEASE_EXLR8_FAMILIES=${CUTEAFD_RELEASE_EXLR8_FAMILIES:-}" \
   ${release_build_root_args[@]+"${release_build_root_args[@]}"} \

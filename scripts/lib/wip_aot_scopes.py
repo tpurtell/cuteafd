@@ -29,10 +29,11 @@ else:
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
 V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
+LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3', muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F')
+                        ernie55_flash='ERNIE55F', lfm3='LFM3')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
@@ -552,6 +553,10 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('dense Qwen has no Spark layout or dense-FFN offboarding')
             env['CUTEAFD_WIP_' + dense_switch(values) + '_AOT'] = 'ON'
+        if family == 'lfm3':
+            if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
+                raise ValueError('LFM3 is RTX-only and has no Spark layout')
+            env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -737,6 +742,8 @@ def config_family(values):
         return declared
     if model in V41_RELEASES:
         return 'deepseek_v41'
+    if model in LFM3_RELEASES:
+        return 'lfm3'
     raise ValueError(f'cannot derive WIP AOT family for {model}: checkpoint config.json is missing; '
                      'download its metadata or set FAMILY in the build config')
 
@@ -789,6 +796,27 @@ def ernie55_target_manifest_ok(manifest):
             and {(*shape, bits) for shape in required_shapes for bits in (6, 8)} <= present)
 
 
+def lfm3_manifest_ok(manifest):
+    """Seal only the fused SM120 LFM3 coordinator program inventory (50 programs)."""
+    target = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
+    expected = {'rope_tables', 'rms_norm', 'post_norm_residual', 'post_norm_residual_pre_norm'}
+    for world in (1, 2):
+        expected.update(f'tp{world}_{op}' for op in ('embed', 'conv', 'ffn'))
+        for kind, fmts in (('full', ('bf16', 'fp8', 'i8', 'i8_i4', 'i4')), ('swa', ('bf16', 'fp8', 'i8'))):
+            for fmt in fmts:
+                expected.add(f'tp{world}_qkvg_post_{kind}_{fmt}')
+                expected.add(f'tp{world}_{kind}_gated_{fmt}')
+    for k, n in ((1024, 2048), (2048, 1544), (2048, 2048), (2048, 3072),
+                 (2048, 3088), (2048, 6144), (2048, 64000), (2048, 128000)):
+        expected.add(f'linear_{k}_{n}')
+    meta = manifest.get('families', {}).get('lfm3', {})
+    return (len(target) == len(expected) == 50
+            and {p.get('name') for p in target} == {f'lfm3_{name}' for name in expected}
+            and isinstance(meta, dict)
+            and isinstance(meta.get('decode_rows'), int) and meta['decode_rows'] > 0
+            and isinstance(meta.get('prefill_rows'), int) and meta['prefill_rows'] > 0)
+
+
 def check_programs(family, path):
     require_mapping(family)
     switch = PROGRAM_SWITCHES.get(family)
@@ -804,6 +832,8 @@ def check_programs(family, path):
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
     if family == 'ernie55_flash' and not ernie55_target_manifest_ok(manifest):
         raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the target-only ERNIE programs and dense scope')
+    if family == 'lfm3' and not lfm3_manifest_ok(manifest):
+        raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks the fused SM120 LFM3 programs')
 
 
 def main():
