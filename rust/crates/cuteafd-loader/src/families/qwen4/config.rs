@@ -87,6 +87,10 @@ impl Qwen4Config {
         let int = |value: &Value, key: &str| -> Result<usize> {
             value[key].as_u64().map(|x| x as usize).with_context(|| format!("hybrid Qwen config lacks {key}"))
         };
+        let ple_int = |key, flash_next_default| match architecture {
+            Qwen4Architecture::Moe => int(v, key),
+            Qwen4Architecture::FlashNext => Ok(int(v, key).unwrap_or(flash_next_default)),
+        };
         let layers = int(v, "num_hidden_layers")?;
         let types = v["layer_types"].as_array().context("hybrid Qwen config lacks layer_types")?;
         ensure!(types.len() == layers, "layer_types has {} entries for {layers} layers", types.len());
@@ -141,10 +145,10 @@ impl Qwen4Config {
             gdn_head_dim: int(v, "linear_key_head_dim")?,
             conv_kernel: int(v, "linear_conv_kernel_dim")?,
             ple_layers: ple_layers.into_iter().map(|id| id - 1).collect(),
-            ngram_size: int(v, "ngram_size").unwrap_or(3),
-            heads_per_ngram: int(v, "heads_per_ngram").unwrap_or(8),
-            ple_dim: int(v, "ple_embed_dim").unwrap_or(0),
-            ple_conv: int(v, "ple_conv_kernel_size").unwrap_or(4),
+            ngram_size: ple_int("ngram_size", 3)?,
+            heads_per_ngram: ple_int("heads_per_ngram", 8)?,
+            ple_dim: ple_int("ple_embed_dim", 0)?,
+            ple_conv: ple_int("ple_conv_kernel_size", 4)?,
             eos,
             mtp_layers: int(v, "mtp_num_hidden_layers").unwrap_or(0),
         })

@@ -116,6 +116,10 @@ pub struct Checkpoint {
     pub shard_bytes: u64,
 }
 
+/// Which headers the caller needs beyond its selected, indexed tensors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupplementalHeaders { None, Native, CompleteShards }
+
 pub(crate) fn validate_index_headers(shard: &str, names: &BTreeSet<&str>,
     headers: &[SafetensorsTensorMetadata]) -> Result<()> {
     let present: BTreeSet<_> = headers.iter().map(|tensor| tensor.name.as_str()).collect();
@@ -278,6 +282,13 @@ impl Checkpoint {
         Self::open_filtered(snapshot, None, |_| true)
     }
 
+    /// Includes every physical header in each indexed shard so publication inspectors
+    /// can reject unindexed records. Normal planning retains only its selected entries.
+    pub(crate) fn open_complete_headers(snapshot: &Path) -> Result<Self> {
+        let view = CheckpointView::select(snapshot, CoreView::Original)?;
+        Self::open_view_filtered_with_native(&view, None, |_| true, SupplementalHeaders::CompleteShards, None)
+    }
+
     pub fn open_view(view: &CheckpointView) -> Result<Self> {
         Self::open_view_filtered(view, None, |_| true, None)
     }
@@ -371,13 +382,13 @@ impl Checkpoint {
     /// Reads configuration, quantization metadata, and the index for `view`
     /// without opening any safetensors shard files.
     pub(crate) fn open_metadata_view(view: &CheckpointView) -> Result<Self> {
-        Self::open_view_filtered_with_native(view, None, |_| false, false, None)
+        Self::open_view_filtered_with_native(view, None, |_| false, SupplementalHeaders::None, None)
     }
 
     /// Spark role open: reads only shards holding `needed` routed-expert tensors,
     /// without probing or opening coordinator core/classification shards.
     pub(crate) fn open_view_for_spark_role(view: &CheckpointView, role: &str, needed: impl Fn(&str) -> bool) -> Result<Self> {
-        Self::open_view_filtered_with_native(view, Some(role), needed, false, None)
+        Self::open_view_filtered_with_native(view, Some(role), needed, SupplementalHeaders::None, None)
     }
 
     pub fn open_for_role(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool) -> Result<Self> {
@@ -406,11 +417,12 @@ impl Checkpoint {
 
     fn open_view_filtered(view: &CheckpointView, role: Option<&str>, needed: impl Fn(&str) -> bool,
         validation: Option<&mut Result<(), String>>) -> Result<Self> {
-        Self::open_view_filtered_with_native(view, role, needed, role.is_some(), validation)
+        let supplemental = if role.is_some() { SupplementalHeaders::Native } else { SupplementalHeaders::None };
+        Self::open_view_filtered_with_native(view, role, needed, supplemental, validation)
     }
 
     fn open_view_filtered_with_native(view: &CheckpointView, role: Option<&str>, needed: impl Fn(&str) -> bool,
-        native_headers: bool, mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
+        supplemental: SupplementalHeaders, mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
         let snapshot = view.snapshot();
         let config = view.config()?;
         if CheckpointFormat::detect_view(view)? == CheckpointFormat::Exlr8 {
@@ -437,7 +449,7 @@ impl Checkpoint {
         };
         // Native headers classify eager family cores even when this role never
         // reads their payloads. Share the role's once-per-shard header pass.
-        let native = if native_headers { view.native_core_names().collect::<BTreeSet<_>>() }
+        let native = if supplemental == SupplementalHeaders::Native { view.native_core_names().collect::<BTreeSet<_>>() }
             else { BTreeSet::new() };
         // Group once instead of scanning the complete index for every shard.
         let mut shards = BTreeMap::<&String, BTreeSet<&str>>::new();
@@ -495,7 +507,7 @@ impl Checkpoint {
             }
             if names.iter().any(|name| needed(name)) { shard_bytes += metadata.len(); }
             for meta in headers {
-                if names.contains(meta.name.as_str()) {
+                if names.contains(meta.name.as_str()) || supplemental == SupplementalHeaders::CompleteShards {
                     let selected = needed(&meta.name);
                     let tensor = CheckpointTensor { shard: shard.clone(), meta };
                     if selected { tensors.push(tensor); }
