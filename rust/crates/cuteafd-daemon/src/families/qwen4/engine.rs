@@ -4356,14 +4356,23 @@ mod prefill_unit_tests {
 
     #[test]
     fn prefill_workspace_allocations_equal_shared_admission_for_all_wave_counts() -> Result<()> {
-        use cuteafd_loader::serving_capacity::{PrefillShape, qwen_graphs::{qwen_admission, QwenAdmissionInputs}};
         let mut config = cuteafd_loader::plan::testing::qwen4_config(48);
         config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
         config["text_config"]["ple_embed_dim"] = 2560.into();
         config["text_config"]["ngram_size"] = 3.into();
         config["text_config"]["heads_per_ngram"] = 8.into();
         config["text_config"]["mtp_num_hidden_layers"] = 1.into();
-        let cfg = Qwen4Config::from_hf(&config)?;
+        let moe = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))?;
+        // Both architectures allocate their step workspace through the one `workspace_rows`.
+        for cfg in [Qwen4Config::from_hf(&config)?, Qwen4Config::from_moe_hf(&moe)?] {
+            prefill_workspace_allocations_equal_shared_admission(&cfg)?;
+        }
+        Ok(())
+    }
+
+    fn prefill_workspace_allocations_equal_shared_admission(cfg: &Qwen4Config) -> Result<()> {
+        use cuteafd_loader::serving_capacity::{PrefillShape, qwen_graphs::{qwen_admission, QwenAdmissionInputs}};
         let (h, heads, hd, topk) = (cfg.hidden as u64, cfg.heads as u64, cfg.head_dim as u64, cfg.topk as u64);
         for (rows, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4), (512, 4)] {
             let shape = PrefillShape { unit_rows: rows, waves }.validate()?;
@@ -4392,7 +4401,7 @@ mod prefill_unit_tests {
                     if mtp { buffers.push(span * 4 * h * 2); }
                     let runtime = buffers.into_iter().map(|bytes| bytes.max(256)).sum::<u64>();
                     let admitted = qwen_admission(&QwenAdmissionInputs {
-                        cfg: &cfg, layers: 48, mtp,
+                        cfg, layers: cfg.layers, mtp,
                         kv_format: cuteafd_core::GqaRowServingLayout::Fp8, manifest: None,
                         prefill_rows: span, prefill_shape: Some(shape), slots: 8, mark_bytes: 0,
                         ple: mapped.map(|width| (width, width == 160)),

@@ -1,4 +1,4 @@
-//! Pre-upload CPU study of the original Qwen4-MoE FP8 model. The solver prices verified owners.
+//! Qwen4-MoE FP8 on the shared planner: a pre-upload recipe of the verified owners.
 //! Missing runtime ownership is reported separately and cannot be mistaken for serving admission.
 mod core;
 mod expert;
@@ -7,16 +7,19 @@ use super::{
     host::PleHost,
     moe_experts::{
         programs::{ProgramError, SlotWorkspace},
-        ExpertHome,
+        ExpertArena, ExpertHome,
     },
 };
 use crate::{
     families::qwen4::{
-        moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, StepTableBytes,
+        moe_fp8::Qwen4MoeFp8, resident::Qwen4Representation, weight_layout, Qwen4Attention, Qwen4Config,
+        StepTableBytes,
     },
-    placement::{planner::*, prepare_pool, FfnMode, LayerMode, PoolFacts, PoolMemory},
+    placement::{planner::*, prepare_pool, FfnMode, LayerMode, PoolFacts, PoolMemory, PoolPolicy, ResidentWeights},
     plan::checkpoint::Checkpoint,
-    serving_capacity::qwen_graphs::{qwen_cache_geometry_placed_rows, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS},
+    serving_capacity::qwen_graphs::{
+        qwen_cache_geometry_placed_rows, qwen_workspace_bytes, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
+    },
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::{
@@ -28,6 +31,8 @@ use std::{collections::BTreeSet, path::Path};
 
 const UNIT: u64 = QWEN_UNIT_ROWS as u64;
 const DRAFT: Lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+/// The shared step allocator's smallest device buffer.
+const STEP_BUFFER_MINIMUM: u64 = 256;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +54,9 @@ pub struct Shape {
     pub sequences: u32,
     pub retained_marks: u32,
     pub pool_pin: Option<u64>,
+    /// Retained checkpoint bytes per coordinator. Unset uses the shared default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_weight_limit: Option<u64>,
 }
 
 impl Shape {
@@ -65,7 +73,9 @@ impl Shape {
 pub enum Unqualified {
     PhysicalSlotSchedule,
     DirectMountConcurrency,
+    /// A second owner's router, route and logit rows. One coordinator prices them in its step planes.
     CoreRouterTopkAndSampler(usize),
+    /// A second owner's step planes, and any MTP terminal rows and separate MTP step.
     CoreActivationAndAuxiliaryWorkspaces(usize),
     DeviceContextAndSelectedModuleResidency(Location),
     GraphWorkingSet(Location),
@@ -115,21 +125,14 @@ pub struct Model {
     max_context: u64,
 }
 
-struct Prepared(Contract);
-impl Recipe for Prepared {
-    fn prepare(&self, _: &Request) -> Result<Contract, Refusal> {
-        Ok(self.0.clone())
-    }
-}
-
-/// The shared step allocator has a 256-byte buffer minimum.
+/// A page map grows with the pool above the step allocator's buffer minimum.
 fn step_table_curve(unit: usize, maximum: u64) -> ByteCurve {
     let unit = unit as u64;
-    let small = (256 / unit).min(maximum);
+    let small = (STEP_BUFFER_MINIMUM / unit).min(maximum);
     if small == 0 {
         return ByteCurve::linear(unit, unit, maximum);
     }
-    let mut curve = ByteCurve::fixed(256, small);
+    let mut curve = ByteCurve::fixed(STEP_BUFFER_MINIMUM, small);
     if small < maximum {
         curve.0.push(BytePiece {
             first: small + 1,
@@ -163,6 +166,25 @@ fn add(
     Ok(())
 }
 
+/// Every plane of one shared Qwen step workspace (`qwen_workspace_bytes`) other than the
+/// program scratch, index top-k scratch and the two page maps, which are separate owners:
+/// hyper-connection streams, residual and attention planes, router logits and routes,
+/// position tables, PLE gather rows, vocabulary logits and the sampler's device rows.
+fn step_planes(
+    cfg: &Qwen4Config,
+    rows: usize,
+    decode: bool,
+    mapped_ple_row_bytes: Option<u64>,
+    general: u64,
+    index: u64,
+) -> u64 {
+    let rows = rows as u64;
+    qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped_ple_row_bytes, general, index)
+        - general.max(STEP_BUFFER_MINIMUM)
+        - index.max(STEP_BUFFER_MINIMUM)
+        - 2 * STEP_BUFFER_MINIMUM
+}
+
 impl Model {
     pub fn open(snapshot: &Path) -> Result<Self> {
         let headers = Checkpoint::open_complete_headers(snapshot)?;
@@ -171,7 +193,7 @@ impl Model {
         Ok(Self { headers, model, max_context })
     }
 
-    /// Spark ranks serve routed weights only. The RTX attention placement has whole contiguous layers.
+    /// Admit the known owners of one shape through the family recipe.
     pub fn study(
         &self,
         s: &Shape,
@@ -179,6 +201,62 @@ impl Model {
         expert: &ExpertPrograms,
         core: &CorePrograms,
     ) -> Result<Study> {
+        QwenMoe::new(self, s, budgets, expert, core)?.admit()
+    }
+}
+
+/// The routed sets one physical rank holds for one onboarded prefix.
+struct RankExperts {
+    remote: bool,
+    rank: usize,
+    location: Location,
+    arch: u32,
+    arenas: Vec<ExpertArena>,
+    has_target: bool,
+    draft_here: bool,
+}
+
+impl RankExperts {
+    fn slot_id(&self, label: &str) -> String {
+        format!("{}.rank{}.{label}", if self.remote { "spark" } else { "rtx" }, self.rank)
+    }
+
+    fn lifetime(&self) -> Lifetime {
+        if self.has_target {
+            Lifetime::TARGET
+        } else {
+            DRAFT
+        }
+    }
+}
+
+/// The Qwen4 MoE recipe over the shared planner. It states the legal attention cuts,
+/// onboarded prefixes and every verified owner; the pool, the cut and the prefix are
+/// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
+/// placement has whole contiguous layers.
+pub struct QwenMoe<'a> {
+    model: &'a Model,
+    shape: &'a Shape,
+    expert: &'a ExpertPrograms,
+    core: &'a CorePrograms,
+    budgets: Vec<Budget>,
+    context: Context,
+    pool: PoolPolicy,
+    /// Legal onboarded prefixes in `Variable::Onboard` choice order.
+    counts: Vec<usize>,
+    /// Legal layer owners in `Variable::AttentionProfiles` choice order.
+    profiles: Vec<Vec<usize>>,
+}
+
+impl<'a> QwenMoe<'a> {
+    pub fn new(
+        model: &'a Model,
+        shape: &'a Shape,
+        budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms,
+        core: &'a CorePrograms,
+    ) -> Result<Self> {
+        let s = shape;
         ensure!(
             (1..=2).contains(&s.rtx)
                 && s.sparks <= 8
@@ -187,7 +265,7 @@ impl Model {
                 && matches!(s.prefill_rows, 64 | 128 | 4096),
             "unsupported Qwen4 MoE study shape"
         );
-        let cfg = &self.model.geometry;
+        let cfg = &model.model.geometry;
         let layers = cfg.layers;
         let counts: Vec<_> = match (s.sparks, s.onboard) {
             (0, None) => vec![layers],
@@ -201,11 +279,10 @@ impl Model {
         } else {
             (1..layers).map(|cut| (0..layers).map(|l| usize::from(l >= cut)).collect()).collect()
         };
-        let ctx = Context::resolve(self.max_context, s.context_pin);
-        let mut facts = PoolFacts::new(ctx, s.pool_pin, UNIT);
+        let context = Context::resolve(model.max_context, s.context_pin);
+        let mut facts = PoolFacts::new(context, s.pool_pin, UNIT);
         let cache = qwen_cache_geometry_placed_rows(cfg, &vec![0; layers], s.mtp, GqaRowServingLayout::Fp8, 64)?;
         let mut capacity = 0u64;
-        let mut gaps = BTreeSet::from([Unqualified::PhysicalSlotSchedule, Unqualified::DirectMountConcurrency]);
         // Post-weight free samples already include the very arenas this recipe charges.
         for budget in &budgets {
             ensure!(
@@ -213,12 +290,8 @@ impl Model {
                 "{}: expected a pre-upload physical budget",
                 budget.id
             );
-
             if budget.locations.iter().any(|loc| matches!(loc.device, Device::Coordinator(_))) {
                 capacity = capacity.checked_add(budget.available()?).context("coordinator capacity overflow")?;
-            }
-            if matches!(budget.baseline, Baseline::Forecast { .. }) {
-                gaps.insert(Unqualified::PhysicalBudget(budget.id.clone()));
             }
         }
         // Every logical unit needs this many coordinator bytes across the physical layer owners.
@@ -226,8 +299,80 @@ impl Model {
             .memory
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
-        let max = pool.ceiling() / UNIT;
-        ensure!(max > 0, "no complete QSA allocation unit fits the physical budgets");
+        ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
+        Ok(Self { model, shape, expert, core, budgets, context, pool, counts, profiles })
+    }
+
+    fn maximum_pages(&self) -> u64 {
+        self.pool.ceiling() / UNIT
+    }
+
+    pub fn request(&self) -> Request {
+        let s = self.shape;
+        Request {
+            context: self.context,
+            pool: s.pool_pin.map_or(Pin::Auto, Pin::Exact),
+            onboard: s.onboard.map_or(Pin::Auto, |n| Pin::Exact(n as u64)),
+            prefill: Pin::Auto,
+            operation: Operation::Serving,
+            resident_weight_limit: Some(s.resident_weight_limit.map_or(ResidentWeights::DEFAULT_LIMIT, ResidentWeights)),
+            spark_reply_formats: Default::default(),
+        }
+    }
+
+    fn rank_experts(&self, prefix: usize) -> Result<Vec<RankExperts>> {
+        let s = self.shape;
+        let layers = self.model.model.geometry.layers;
+        let mut ranks = Vec::new();
+        for (remote, world) in [(false, s.rtx), (true, s.sparks)] {
+            for rank in 0..world {
+                let (home, location, arch, range) = if remote {
+                    (
+                        ExpertHome::Spark { world, rank },
+                        Location { device: Device::Spark(rank as u8), domain: Domain::Managed },
+                        121,
+                        prefix..layers,
+                    )
+                } else {
+                    (ExpertHome::Rtx { world, rank }, Location::coordinator(rank as u8), 120, 0..prefix)
+                };
+                let draft_here = s.mtp && remote == s.mtp_on_sparks;
+                let has_target = !range.is_empty();
+                let arenas = self.model.model.expert_arenas(home, range, draft_here)?;
+                if !arenas.is_empty() {
+                    ranks.push(RankExperts { remote, rank, location, arch, arenas, has_target, draft_here });
+                }
+            }
+        }
+        Ok(ranks)
+    }
+
+    /// Slots of the solved prefix whose compiled expert scratch is not installed.
+    fn missing_programs(&self, prefix: usize) -> Result<BTreeSet<Unqualified>> {
+        let mut missing = BTreeSet::new();
+        for rank in self.rank_experts(prefix)? {
+            for (_, rows) in self.shape.slots() {
+                match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
+                    Ok(_) => {}
+                    Err(e @ ProgramError::Missing { .. }) => {
+                        missing.insert(Unqualified::ExpertProgram {
+                            location: rank.location,
+                            capacity: rows,
+                            reason: e.to_string(),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    fn contract(&self) -> Result<Contract> {
+        let s = self.shape;
+        let cfg = &self.model.model.geometry;
+        let layers = cfg.layers;
+        let max = self.maximum_pages();
         let mut c = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: None,
@@ -239,7 +384,8 @@ impl Model {
             variables: vec![
                 Variable::AttentionProfiles {
                     layers: (0..layers).collect(),
-                    values: profiles
+                    values: self
+                        .profiles
                         .iter()
                         .map(|p| {
                             p.iter().map(|&rank| LayerMode::Whole { gpu: rank as u8, ffn: FfnMode::Owner }).collect()
@@ -249,7 +395,7 @@ impl Model {
                 Variable::Onboard {
                     layers: (0..layers).collect(),
                     destination: (0..s.rtx as u8).collect(),
-                    counts: counts.clone(),
+                    counts: self.counts.clone(),
                 },
                 Variable::Prefill(vec![PrefillShape { rows: s.prefill_rows as u64, waves: 1 }]),
                 Variable::Lanes(vec![1]),
@@ -264,9 +410,9 @@ impl Model {
             });
         }
         let always = Activation::always();
-        let table = (self.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
+        let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
         ensure!(
-            table.checked_add(2) == Some(self.model.source_bytes.ple_table_and_scale),
+            table.checked_add(2) == Some(self.model.model.source_bytes.ple_table_and_scale),
             "unexpected PLE table scale"
         );
         let ple =
@@ -287,86 +433,82 @@ impl Model {
                 &always,
             )?;
         }
-        for (choice, owners) in profiles.iter().enumerate() {
-            self.core_profile(&mut c, s, owners, core, &Activation::choice(0, choice))?;
+        for (choice, owners) in self.profiles.iter().enumerate() {
+            self.model.core_profile(&mut c, s, owners, self.core, &Activation::choice(0, choice))?;
         }
-        let mut missing = Vec::new();
-        for (choice, &prefix) in counts.iter().enumerate() {
-            let mut unresolved = BTreeSet::new();
-            for (remote, world) in [(false, s.rtx), (true, s.sparks)] {
-                for rank in 0..world {
-                    let (home, loc, arch, range) = if remote {
-                        (
-                            ExpertHome::Spark { world, rank },
-                            Location { device: Device::Spark(rank as u8), domain: Domain::Managed },
-                            121,
-                            prefix..layers,
-                        )
-                    } else {
-                        (ExpertHome::Rtx { world, rank }, Location::coordinator(rank as u8), 120, 0..prefix)
-                    };
-                    let draft_here = s.mtp && remote == s.mtp_on_sparks;
-                    let life = if range.is_empty() { DRAFT } else { Lifetime::TARGET };
-                    let has_target = !range.is_empty();
-                    let arenas = self.model.expert_arenas(home, range, draft_here)?;
-                    if arenas.is_empty() {
-                        continue;
-                    }
-                    let act = Activation::choice(1, choice);
-                    for a in &arenas {
-                        a.add_to_contract(&mut c, act.clone())?;
-                    }
-                    // The study serializes RTX mounts across ranks on the one coordinator host.
-                    // A Spark owns its own managed staging. Each bank ends in its load phase.
-                    if remote || rank == 0 {
-                        let host = if remote { format!("spark{rank}") } else { "host".into() };
-                        for (active, scope, phase) in
-                            [(has_target, "target", Phase::Load), (draft_here, "mtp", Phase::DraftLoad)]
-                        {
-                            if active {
-                                arenas[0].add_mount_bank(
-                                    &mut c,
-                                    &format!("qwen4moe:fp8.mount.{scope}.{host}"),
-                                    Lifetime { first: phase, last: phase },
-                                    act.clone(),
-                                );
-                            }
-                        }
-                    }
-                    for (label, rows) in s.slots() {
-                        let slot_id = format!("{}.rank{rank}.{label}", if remote { "spark" } else { "rtx" });
-                        if remote {
-                            arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
-                        }
-                        match SlotWorkspace::for_arenas(&expert.offline, &arenas, arch, rows) {
-                            Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
-                            Err(e @ ProgramError::Missing { .. }) => {
-                                // Output extent is fixed by the ABI even when the compiled scratch is unavailable.
-                                add(
-                                    &mut c,
-                                    format!("qwen4moe:fp8.{slot_id}.out"),
-                                    loc,
-                                    Category::Workspace,
-                                    life,
-                                    ByteCurve::fixed((rows * cfg.hidden * 2) as u64, max),
-                                    &act,
-                                )?;
-                                unresolved.insert(Unqualified::ExpertProgram {
-                                    location: loc,
-                                    capacity: rows,
-                                    reason: e.to_string(),
-                                });
-                            }
-                            Err(e) => return Err(e.into()),
+        for (choice, &prefix) in self.counts.iter().enumerate() {
+            let act = Activation::choice(1, choice);
+            for rank in self.rank_experts(prefix)? {
+                for a in &rank.arenas {
+                    a.add_to_contract(&mut c, act.clone())?;
+                }
+                // RTX mounts are serialized across ranks on the one coordinator host.
+                // A Spark owns its own managed staging. Each bank ends in its load phase.
+                if rank.remote || rank.rank == 0 {
+                    let host = if rank.remote { format!("spark{}", rank.rank) } else { "host".into() };
+                    for (active, scope, phase) in
+                        [(rank.has_target, "target", Phase::Load), (rank.draft_here, "mtp", Phase::DraftLoad)]
+                    {
+                        if active {
+                            rank.arenas[0].add_mount_bank(
+                                &mut c,
+                                &format!("qwen4moe:fp8.mount.{scope}.{host}"),
+                                Lifetime { first: phase, last: phase },
+                                act.clone(),
+                            );
                         }
                     }
                 }
+                let life = rank.lifetime();
+                for (label, rows) in s.slots() {
+                    let slot_id = rank.slot_id(label);
+                    if rank.remote {
+                        rank.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
+                    }
+                    match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
+                        Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
+                        // Output extent is fixed by the ABI even when the compiled scratch is unavailable.
+                        Err(ProgramError::Missing { .. }) => add(
+                            &mut c,
+                            format!("qwen4moe:fp8.{slot_id}.out"),
+                            rank.location,
+                            Category::Workspace,
+                            life,
+                            ByteCurve::fixed((rows * cfg.hidden * 2) as u64, max),
+                            &act,
+                        )?,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
-            missing.push(unresolved);
         }
+        Ok(c)
+    }
+
+    /// Solve the known owners and name every owner the shape still lacks.
+    pub fn admit(&self) -> Result<Study> {
+        let s = self.shape;
+        let cfg = &self.model.model.geometry;
+        let layers = cfg.layers;
+        let mut gaps = BTreeSet::from([Unqualified::PhysicalSlotSchedule, Unqualified::DirectMountConcurrency]);
+        for budget in &self.budgets {
+            if matches!(budget.baseline, Baseline::Forecast { .. }) {
+                gaps.insert(Unqualified::PhysicalBudget(budget.id.clone()));
+            }
+        }
+        let solved = solve_prepared(self.request(), self.budgets.clone(), self, &self.pool)?;
+        let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
+        ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
+        gaps.append(&mut self.missing_programs(prefix)?);
+        // One coordinator's step workspaces are the shared engine's planes. A second owner's
+        // logit and landing rows, and the MTP terminal rows and step, have no verified schedule.
         for rank in 0..s.rtx {
-            gaps.insert(Unqualified::CoreRouterTopkAndSampler(rank));
-            gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
+            if s.rtx > 1 {
+                gaps.insert(Unqualified::CoreRouterTopkAndSampler(rank));
+            }
+            if s.rtx > 1 || s.mtp {
+                gaps.insert(Unqualified::CoreActivationAndAuxiliaryWorkspaces(rank));
+            }
         }
         gaps.insert(Unqualified::HostPrefixAndScheduler);
         if s.vision {
@@ -376,20 +518,6 @@ impl Model {
                 Location::coordinator(0)
             }));
         }
-        let req = Request {
-            context: ctx,
-            pool: s.pool_pin.map_or(Pin::Auto, Pin::Exact),
-            onboard: s.onboard.map_or(Pin::Auto, |n| Pin::Exact(n as u64)),
-            prefill: Pin::Auto,
-            operation: Operation::Serving,
-            resident_weight_limit: None,
-            spark_reply_formats: Default::default(),
-        };
-        let solved = solve_prepared(req, budgets, &Prepared(c), &pool)?;
-        let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
-        let choice = counts.iter().position(|&n| n == prefix).context("solver returned undeclared prefix")?;
-        gaps.append(&mut missing[choice]);
-
         let routed_remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
         for gpu in 0..s.rtx {
             let loc = Location::coordinator(gpu as u8);
@@ -422,7 +550,7 @@ impl Model {
             activation: cuteafd_core::ExpertActivation::SiluUnclamped,
         };
         let mut compact_bf16_frames = Vec::new();
-        if s.sparks > 0 && (prefix < layers || s.mtp_on_sparks) {
+        if routed_remote {
             for rows in BTreeSet::from([64, s.prefill_rows]) {
                 let (request_bytes, combined_reply_bytes) =
                     geometry.compact_wire_bytes(rows as u32, true).context("BF16 wire extent")?;
@@ -432,12 +560,26 @@ impl Model {
         Ok(Study {
             known: solved,
             shape: s.clone(),
-            target_tokens: pool.target(),
+            target_tokens: self.pool.target(),
             unqualified: gaps,
             compact_bf16_frames,
         })
     }
+}
 
+impl Recipe for QwenMoe<'_> {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        if request.context != self.context {
+            return Err(Refusal::InvalidFact("Qwen4 MoE request differs from the prepared context".into()));
+        }
+        self.contract().map_err(|error| match error.downcast::<Refusal>() {
+            Ok(refusal) => refusal,
+            Err(error) => Refusal::InvalidFact(format!("Qwen4 MoE recipe: {error:#}")),
+        })
+    }
+}
+
+impl Model {
     fn core_profile(
         &self,
         c: &mut Contract,
@@ -544,10 +686,19 @@ impl Model {
                     rank == 0,
                     s.mtp && rank == 0,
                 )?;
-                for (name, bytes) in [("program", general), ("index-topk", index)] {
+                // The step allocator backs even an unused scratch with its minimum buffer.
+                let mut owners = vec![
+                    ("program-scratch", general.max(STEP_BUFFER_MINIMUM)),
+                    ("index-topk-scratch", index.max(STEP_BUFFER_MINIMUM)),
+                ];
+                if s.rtx == 1 {
+                    let mapped = (!cfg.ple_layers.is_empty()).then_some((cfg.ple_dim / cfg.ple_rows()) as u64);
+                    owners.push(("step-planes", step_planes(cfg, rows, slot != "prefill", mapped, general, index)));
+                }
+                for (name, bytes) in owners {
                     add(
                         c,
-                        format!("qwen4moe.rtx{rank}.{slot}.{name}-scratch"),
+                        format!("qwen4moe.rtx{rank}.{slot}.{name}"),
                         loc,
                         Category::Workspace,
                         Lifetime::TARGET,
@@ -581,6 +732,7 @@ mod tests {
             sequences: 1,
             retained_marks: 1,
             pool_pin: None,
+            resident_weight_limit: None,
         }
     }
 
@@ -593,6 +745,28 @@ mod tests {
         s.separate_prefill_slot = false;
         s.prefill_rows = 4096;
         assert_eq!(s.slots(), [("decode", 64), ("prefill", 4096)]);
+    }
+
+    #[test]
+    fn step_planes_and_named_scratch_sum_to_the_shared_step_workspace() -> Result<()> {
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+        for (rows, decode) in [(64, true), (128, true), (64, false), (128, false), (4096, false)] {
+            for (general, index) in [(0, 0), (1 << 20, 0), (3 << 20, 5 << 20)] {
+                let planes = step_planes(&cfg, rows, decode, mapped, general, index);
+                let logits = if decode { rows as u64 } else { 1 };
+                assert_eq!(
+                    planes + general.max(256) + index.max(256) + 2 * 256,
+                    qwen_workspace_bytes(&cfg, rows as u64, decode, logits, 0, mapped, general, index)
+                );
+                // Router logits, both route planes and the vocabulary rows are inside the planes.
+                let routed = rows as u64 * (cfg.experts + 2 * cfg.topk) as u64 * 4;
+                assert!(planes > routed + logits * cfg.vocab_size as u64 * 4);
+            }
+        }
+        Ok(())
     }
 
     #[test]
