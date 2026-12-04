@@ -167,7 +167,8 @@ impl Qwen4MoeFp8 {
 }
 
 impl ExpertArena {
-    fn assigned(
+    /// The independently retired sets of one physical rank, from the model geometry alone.
+    pub fn assigned(
         geometry: &Qwen4Config,
         home: ExpertHome,
         target: Range<usize>,

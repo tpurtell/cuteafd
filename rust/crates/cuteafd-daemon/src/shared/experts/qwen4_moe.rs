@@ -2,7 +2,7 @@
 use crate::shared::memory::{
     device::{Allocation, Device},
     receipts::Inventory,
-    weight_arena::DeviceWeightArena,
+    weight_arena::{ArenaLayout, DeliveredArena, DeviceWeightArena, ReadyArena},
     HostAllocation,
 };
 use anyhow::{ensure, Context, Result};
@@ -18,7 +18,9 @@ use cuteafd_loader::placement::families::qwen4::moe_experts::{
     ExpertArena,
 };
 use cuteafd_transport::{expert::BackboneRequest, ExpertV2Dtype};
-use std::{collections::BTreeMap, ffi::c_void};
+use std::{collections::BTreeMap, ffi::c_void, ops::Range, rc::Rc};
+
+const PLANES: [&str; 7] = ["first_unit", "gate", "gate_scale", "up", "up_scale", "down", "down_scale"];
 
 /// Inputs may be ordinary rank buffers or direct registered device views. Weights are
 /// the selected BF16 router scores; the device-side wire conversion is explicit below.
@@ -28,11 +30,48 @@ pub(crate) struct RoutedRows {
     pub weights_bf16: CuteafdDeviceBuffer,
 }
 
+/// One layer's resident planes with the owner that keeps their single backing alive.
+enum Planes<'a> {
+    /// Views of a directly mounted arena retain it through their Rc owners.
+    Mounted([Allocation<'a>; 7]),
+    /// Regions of the rank arena the shared push delivered.
+    Pushed { buffers: [CuteafdDeviceBuffer; 7], rank: Rc<ReadyArena<'a>> },
+}
+
+impl Planes<'_> {
+    fn buffers(&self) -> [CuteafdDeviceBuffer; 7] {
+        match self {
+            Self::Mounted(views) => views.each_ref().map(|view| view.buffer),
+            Self::Pushed { buffers, .. } => *buffers,
+        }
+    }
+}
+
 struct Layer<'a, 'p> {
     program: ExpertProgram<'p>,
-    // Views retain the single independent weight backing through their Rc owners.
-    weights: [Allocation<'a>; 7],
+    weights: Planes<'a>,
     scratch: usize,
+}
+
+/// Arena byte ranges of the per-layer first_unit lookups, which each rank generates
+/// from its verified unit map instead of receiving.
+fn first_unit_ranges(plan: &ExpertArena) -> Result<Vec<Range<usize>>> {
+    let mut ranges = Vec::with_capacity(plan.layers.len());
+    plan.write_first_units(|start, lookup| {
+        ranges.push(start..start + lookup.len());
+        Ok(())
+    })?;
+    Ok(ranges)
+}
+
+/// The arena a receiving rank allocates for the shared push of one expert set: the
+/// plan's one named backing as a single region, with only the lookups generated locally.
+pub(crate) fn push_layout(plan: &ExpertArena) -> Result<ArenaLayout> {
+    plan.validate_mount()?;
+    let bytes = plan.layout.bytes();
+    ArenaLayout::new([bytes], bytes)?
+        .with_weights(plan.layout.clone())?
+        .with_generated(first_unit_ranges(plan)?)
 }
 
 /// One independently retired target or MTP set. A serialized slot can serve either set.
@@ -51,14 +90,14 @@ fn arch(device: Device<'_>) -> Result<u32> {
 }
 
 impl<'a, 'p> ResidentExperts<'a, 'p> {
-    pub(crate) fn mount(
+    /// Bind every layer's offline receipt against the linked callable before a backing exists.
+    fn bind(
         device: Device<'a>,
-        sources: &ExpertSources,
         plan: &ExpertArena,
         offline: &OfflinePrograms,
         linked: &'p Programs<'a>,
         capacity: usize,
-    ) -> Result<Self> {
+    ) -> Result<BTreeMap<usize, (ExpertProgram<'p>, usize)>> {
         ensure!(
             std::ptr::eq(device.library, linked.library()),
             "expert programs and buffers use different libraries"
@@ -80,6 +119,91 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
                 "repeated expert layer"
             );
         }
+        Ok(bound)
+    }
+
+    fn resident(
+        device: Device<'a>,
+        plan: &ExpertArena,
+        capacity: usize,
+        layers: BTreeMap<usize, Layer<'a, 'p>>,
+    ) -> Self {
+        let map = plan.layers[0].map();
+        Self {
+            device,
+            capacity,
+            rank: (map.world, map.rank),
+            layers,
+        }
+    }
+
+    /// Adopt the rank arena the shared push delivered for `plan` under [`push_layout`]
+    /// (`ExpertSources::append_push`). The lookups are generated through the caller's
+    /// budgeted pinned window before any execution view of the arena exists.
+    pub(crate) fn adopt(
+        delivered: DeliveredArena<'a>,
+        window: &mut HostAllocation<'_>,
+        plan: &ExpertArena,
+        offline: &OfflinePrograms,
+        linked: &'p Programs<'a>,
+        capacity: usize,
+    ) -> Result<Self> {
+        let device = delivered.device();
+        ensure!(std::ptr::eq(window.library, device.library), "foreign upload window");
+        let bound = Self::bind(device, plan, offline, linked, capacity)?;
+        let pinned = window.buffer;
+        let ready = delivered.initialize(|arena| {
+            device.run(|| {
+                plan.write_first_units(|start, lookup| {
+                    window
+                        .bytes_mut()
+                        .get_mut(..lookup.len())
+                        .context("first_unit lookup exceeds the upload window")?
+                        .copy_from_slice(lookup);
+                    device.library.copy_host_buffer_h2d(
+                        arena.buffer(start..start + lookup.len())?,
+                        pinned,
+                        lookup.len(),
+                    )
+                })
+            })
+        })?;
+        let rank = Rc::new(ready);
+        let mut layers = BTreeMap::new();
+        for (layer, (program, scratch)) in bound {
+            let whole = rank.region(0)?;
+            let mut buffers = [whole.buffer(); 7];
+            for (buffer, label) in buffers.iter_mut().zip(PLANES) {
+                let view = plan
+                    .layout
+                    .view(&format!("{layer}.{label}"))
+                    .context("missing packed expert view")?;
+                *buffer = whole.subregion(view.offset(), view.bytes())?.buffer();
+            }
+            layers.insert(
+                layer,
+                Layer {
+                    program,
+                    weights: Planes::Pushed {
+                        buffers,
+                        rank: rank.clone(),
+                    },
+                    scratch,
+                },
+            );
+        }
+        Ok(Self::resident(device, plan, capacity, layers))
+    }
+
+    pub(crate) fn mount(
+        device: Device<'a>,
+        sources: &ExpertSources,
+        plan: &ExpertArena,
+        offline: &OfflinePrograms,
+        linked: &'p Programs<'a>,
+        capacity: usize,
+    ) -> Result<Self> {
+        let bound = Self::bind(device, plan, offline, linked, capacity)?;
         let mtp = bound.contains_key(&sources.inventory().geometry.layers);
         ensure!(
             !mtp || bound.len() == 1,
@@ -125,35 +249,27 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
                 layer,
                 Layer {
                     program,
-                    weights,
+                    weights: Planes::Mounted(weights),
                     scratch,
                 },
             );
         }
-        let map = plan.layers[0].map();
-        Ok(Self {
-            device,
-            capacity,
-            rank: (map.world, map.rank),
-            layers,
-        })
+        Ok(Self::resident(device, plan, capacity, layers))
     }
 
     pub(crate) fn inventory(&self, inventory: &mut Inventory<'_>) -> Result<()> {
         for (layer, weight) in &self.layers {
-            for (name, plane) in [
-                "first_unit",
-                "gate",
-                "gate_scale",
-                "up",
-                "up_scale",
-                "down",
-                "down_scale",
-            ]
-            .iter()
-            .zip(&weight.weights)
-            {
-                plane.inventory(inventory, &format!("{layer}.{name}"))?;
+            match &weight.weights {
+                Planes::Mounted(views) => {
+                    for (name, plane) in PLANES.iter().zip(views) {
+                        plane.inventory(inventory, &format!("{layer}.{name}"))?;
+                    }
+                }
+                Planes::Pushed { buffers, rank } => {
+                    for (name, buffer) in PLANES.iter().zip(buffers) {
+                        rank.inventory_view(inventory, &format!("{layer}.{name}"), *buffer)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -298,18 +414,18 @@ impl<'a> ExpertSlot<'a> {
         ] {
             check(buffer, self.device.id, bytes, align)?;
         }
-        let [first, gate, gs, up, us, down, ds] = &layer.weights;
+        let [first, gate, gs, up, us, down, ds] = layer.weights.buffers();
         let operands = Operands {
             x: inputs.x_bf16.ptr.cast(),
             ids: inputs.ids_i32.ptr.cast(),
             weights: inputs.weights_bf16.ptr.cast(),
-            first_unit: first.buffer.ptr.cast(),
-            gate: gate.buffer.ptr.cast(),
-            gate_scale: gs.buffer.ptr.cast(),
-            up: up.buffer.ptr.cast(),
-            up_scale: us.buffer.ptr.cast(),
-            down: down.buffer.ptr.cast(),
-            down_scale: ds.buffer.ptr.cast(),
+            first_unit: first.ptr.cast(),
+            gate: gate.ptr.cast(),
+            gate_scale: gs.ptr.cast(),
+            up: up.ptr.cast(),
+            up_scale: us.ptr.cast(),
+            down: down.ptr.cast(),
+            down_scale: ds.ptr.cast(),
             out: self.output.buffer.ptr.cast(),
             scratch: self.scratch.buffer.ptr.cast(),
         };
@@ -387,5 +503,41 @@ impl<'a> ExpertSlot<'a> {
                 stream,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader::families::qwen4::Qwen4Config;
+    use cuteafd_loader::placement::families::qwen4::moe_experts::ExpertHome;
+
+    #[test]
+    fn push_arena_is_the_planned_backing_with_only_lookups_generated() -> Result<()> {
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        for (home, target, mtp, sets) in [
+            (ExpertHome::Spark { world: 8, rank: 2 }, 0..40, false, 1),
+            (ExpertHome::Spark { world: 3, rank: 0 }, 37..40, true, 2),
+            (ExpertHome::Rtx { world: 2, rank: 1 }, 0..5, true, 2),
+            (ExpertHome::Rtx { world: 1, rank: 0 }, 0..0, true, 1),
+        ] {
+            let plans = ExpertArena::assigned(&cfg, home, target, mtp)?;
+            assert_eq!(plans.len(), sets);
+            for plan in &plans {
+                let layout = push_layout(plan)?;
+                assert_eq!(layout.bytes(), plan.layout.bytes());
+                assert_eq!(layout.region(0)?, 0..plan.layout.bytes());
+                assert!(layout.region(1).is_err());
+                let lookups = first_unit_ranges(plan)?;
+                assert_eq!(lookups.len(), plan.layers.len());
+                for (range, layer) in lookups.iter().zip(&plan.layers) {
+                    let view = plan.layout.view(&format!("{}.first_unit", layer.map().layer)).unwrap();
+                    assert_eq!(*range, view.offset()..view.offset() + 256 * size_of::<i16>());
+                }
+            }
+        }
+        Ok(())
     }
 }
