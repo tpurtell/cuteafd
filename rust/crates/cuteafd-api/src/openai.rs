@@ -51,6 +51,8 @@ pub enum ModelEncoding {
     Glm(Arc<glm5::GlmEncoding>),
     /// Qwen 3.8 Flash Next: the checkpoint's chat template and Qwen3-Coder XML tool calls.
     Qwen(Arc<qwen4::QwenEncoding>),
+    /// LiquidAI LFM3: checkpoint chat template with BOS / preserved thinking and XML tool calls.
+    Lfm3(Arc<lfm3::Lfm3Encoding>),
     Kimi(Arc<kimi::KimiEncoding>),
     Step5(Arc<step5::Step5Encoding>),
     /// Muse Spark: the checkpoint's template and recipient-addressed messages.
@@ -96,6 +98,7 @@ impl ModelEncoding {
             Self::DeepseekV4 | Self::DeepseekV41 => vec![DEEPSEEK_EOS_TOKEN_ID],
             Self::Glm(encoding) => encoding.tokens().eos.clone(),
             Self::Qwen(encoding) => encoding.tokens().eos.clone(),
+            Self::Lfm3(encoding) => encoding.tokens().eos.clone(),
             Self::Kimi(encoding) => encoding.eos_token_ids(),
             Self::Step5(encoding) => encoding.tokens().eos.clone(),
             Self::Muse(encoding) => encoding.tokens().eos.clone(),
@@ -112,6 +115,7 @@ impl ModelEncoding {
             Self::DeepseekV4 | Self::DeepseekV41 => Some(DEEPSEEK_THINK_CLOSE_TOKEN_ID),
             Self::Glm(encoding) => Some(encoding.tokens().think_close),
             Self::Qwen(encoding) => Some(encoding.tokens().think_close),
+            Self::Lfm3(encoding) => Some(encoding.tokens().think_close),
             Self::Kimi(_) | Self::Mistral(_) | Self::MiniMax(_) | Self::Inkling(_) => None,
             Self::Step5(encoding) => Some(encoding.tokens().think_close),
             Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
@@ -247,10 +251,11 @@ impl ModelProfile {
     /// Token ids that end generation for one request.
     fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {
         match &self.encoding {
-            ModelEncoding::Glm(_) | ModelEncoding::Qwen(_) | ModelEncoding::Step5(_) | ModelEncoding::Mistral(_) | ModelEncoding::MiniMax(_) | ModelEncoding::Inkling(_) | ModelEncoding::Hy4Flash(_) => {
+            ModelEncoding::Glm(_) | ModelEncoding::Qwen(_) | ModelEncoding::Lfm3(_) | ModelEncoding::Step5(_) | ModelEncoding::Mistral(_) | ModelEncoding::MiniMax(_) | ModelEncoding::Inkling(_) | ModelEncoding::Hy4Flash(_) => {
                 let mut ids = match &self.encoding {
                     ModelEncoding::Glm(encoding) => encoding.stop_token_ids(tools_declared),
                     ModelEncoding::Qwen(encoding) => encoding.stop_token_ids(tools_declared),
+                    ModelEncoding::Lfm3(encoding) => encoding.stop_token_ids(tools_declared),
                     ModelEncoding::Step5(encoding) => encoding.stop_token_ids(tools_declared),
                     ModelEncoding::Mistral(encoding) => encoding.stop_token_ids(tools_declared),
                     ModelEncoding::MiniMax(encoding) => encoding.stop_token_ids(tools_declared),
@@ -288,7 +293,7 @@ mod admission;
 mod constraints;
 mod tools;
 pub mod chat;
-use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, muse, mistral, minimax, qwen4, step5};
+use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, muse, mistral, minimax, qwen4, step5};
 pub use constraints::NativeConstraint;
 mod images;
 pub mod media;
@@ -708,6 +713,7 @@ type ChatChunks = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ChatChunk,
 enum Templated {
     Glm(Arc<glm5::GlmEncoding>),
     Qwen(Arc<qwen4::QwenEncoding>),
+    Lfm3(Arc<lfm3::Lfm3Encoding>),
     Kimi(Arc<kimi::KimiEncoding>),
     Step5(Arc<step5::Step5Encoding>),
     Muse(Arc<muse::MuseEncoding>),
@@ -727,7 +733,7 @@ impl Templated {
         match self {
             Self::Ernie55Flash(_) => ernie55_flash::thinking(body),
             Self::Glm(encoding) => glm5::resolve_glm_thinking(body, encoding.thinking_off()),
-            Self::Qwen(_) | Self::Kimi(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
+            Self::Qwen(_) | Self::Lfm3(_) | Self::Kimi(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
             Self::Step5(_) => {
                 step5::prompt::validate_thinking(body)?;
                 Ok(glm5::GlmThinking { enabled: true, effort: None })
@@ -761,6 +767,7 @@ enum OutputProcessor {
     Deepseek(glm5::GlmStreamProcessor<ChatGenerator, deepseek::parser::DeepseekOutputParser>),
     Glm(glm5::GlmStreamProcessor<ChatGenerator>),
     Qwen(glm5::GlmStreamProcessor<ChatGenerator, qwen4::QwenOutputParser>),
+    Lfm3(glm5::GlmStreamProcessor<ChatGenerator, lfm3::Lfm3OutputParser>),
     Kimi(glm5::GlmStreamProcessor<ChatGenerator, kimi::KimiOutputParser>),
     Step5(glm5::GlmStreamProcessor<ChatGenerator, step5::Step5OutputParser>),
     Muse(glm5::GlmStreamProcessor<ChatGenerator, muse::MuseOutputParser>),
@@ -775,6 +782,7 @@ impl OutputProcessor {
             Self::Deepseek(processor) => Box::pin(processor.process(input)),
             Self::Glm(processor) => Box::pin(processor.process(input)),
             Self::Qwen(processor) => Box::pin(processor.process(input)),
+            Self::Lfm3(processor) => Box::pin(processor.process(input)),
             Self::Kimi(processor) => Box::pin(processor.process(input)),
             Self::Step5(processor) => Box::pin(processor.process(input)),
             Self::Muse(processor) => Box::pin(processor.process(input)),
@@ -945,6 +953,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         ModelEncoding::Ernie55Flash(encoding) => Some(Templated::Ernie55Flash(encoding.clone())),
         ModelEncoding::Glm(encoding) => Some(Templated::Glm(encoding.clone())),
         ModelEncoding::Qwen(encoding) => Some(Templated::Qwen(encoding.clone())),
+        ModelEncoding::Lfm3(encoding) => Some(Templated::Lfm3(encoding.clone())),
         ModelEncoding::Kimi(encoding) => Some(Templated::Kimi(encoding.clone())),
         ModelEncoding::Step5(encoding) => Some(Templated::Step5(encoding.clone())),
         ModelEncoding::Muse(encoding) => Some(Templated::Muse(encoding.clone())),
@@ -1071,7 +1080,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let tool_constraints = {
         let syntax = match &glm_request {
             Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
-            Some((Templated::Qwen(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
+            Some((Templated::Qwen(_), _, _)) | Some((Templated::Lfm3(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
             Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
             Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
             Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
@@ -1260,6 +1269,23 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)))
+        }
+        Some((Templated::Lfm3(encoding), raw, thinking)) => {
+            let tool_choice = match (selection.name(), selection.required) {
+                (Some(name), _) => lfm3::Lfm3ToolChoice::Named(name.to_owned()),
+                (None, true) => lfm3::Lfm3ToolChoice::Required,
+                (None, false) => lfm3::Lfm3ToolChoice::Auto,
+            };
+            let options = lfm3::Lfm3PromptOptions { thinking: thinking.enabled,
+                tool_names: converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect(),
+                tool_choice, response_format };
+            let prompt = if expanded_media_probe { String::new() } else {
+                encoding.render(&raw, &options).map_err(Rejection::bad)?
+            };
+            let parser = lfm3::Lfm3OutputParser::with_stream_args(lfm3::Lfm3ParserOptions { thinking: thinking.enabled,
+                tools: tools_declared.then(|| converted.conversation.tools.clone()),
+                stop_sequences: converted.parsing_options.stop_sequences.clone() }, stream_args);
+            (prompt, Vec::new(), OutputProcessor::Lfm3(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         None => {
             if expanded_media_probe {
