@@ -14,10 +14,7 @@ fn main() -> Result<()> {
     let count: usize = args.get(2).map_or(Ok(8192), |n| n.parse())?;
     let opened = std::time::Instant::now();
     let checkpoint = Checkpoint::open(snapshot)?;
-    let cfg = match checkpoint.config["model_type"].as_str() {
-        Some("qwen4_moe") => Qwen4Config::from_moe_hf(&checkpoint.config)?,
-        _ => Qwen4Config::from_hf(&checkpoint.config)?,
-    };
+    let cfg = Qwen4Config::from_config(&checkpoint.config)?;
     let layer = *cfg.ple_layers.first().context("no PLE layer")?;
     let prefix = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_");
     let mut shards: Vec<_> = checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with(&prefix)

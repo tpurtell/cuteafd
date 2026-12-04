@@ -65,7 +65,16 @@ impl Qwen4Config {
     }
 
     pub fn read(snapshot: &Path) -> Result<Self> {
-        Self::from_hf(&read_json(&snapshot.join("config.json"))?)
+        Self::from_config(&read_json(&snapshot.join("config.json"))?)
+    }
+
+    /// Either architecture, by the configuration's declared model type.
+    pub fn from_config(root: &Value) -> Result<Self> {
+        if root["model_type"] == "qwen4_moe" {
+            Self::from_moe_hf(root)
+        } else {
+            Self::from_hf(root)
+        }
     }
 
     /// Existing Flash Next callers use this entry, including tools with Qwen3.8-specific tables.

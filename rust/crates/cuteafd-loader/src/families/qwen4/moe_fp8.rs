@@ -25,6 +25,10 @@ pub enum InventoryError {
     Unexpected(String),
 }
 
+const PLE_VOCAB_BASE: u64 = 10_000_000;
+/// The pinned vendor config class defaults seed to 1234 when omitted on disk.
+const PLE_SEED: u64 = 1234;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SourceBytes {
     /// Source bytes exclude routed experts and the PLE table/scalar.
@@ -51,13 +55,15 @@ impl Qwen4MoeFp8 {
         Self::from_checkpoint(&Checkpoint::open_complete_headers(snapshot)?)
     }
 
-    pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
+    /// The publication's configuration alone: target, MTP, PLE, vision and storage
+    /// geometry, without reading any tensor header.
+    pub fn configuration(config: &serde_json::Value) -> Result<Qwen4Config, InventoryError> {
         use InventoryError::Config;
-        let cfg = Qwen4Config::from_moe_hf(&checkpoint.config).map_err(|e| Config(e.to_string()))?;
-        let text = checkpoint.text_config();
-        let vision = &checkpoint.config["vision_config"];
-        let quant = &checkpoint.config["quantization_config"];
-        for scope in [&checkpoint.config, text, quant] {
+        let cfg = Qwen4Config::from_moe_hf(config).map_err(|e| Config(e.to_string()))?;
+        let text = config.get("text_config").filter(|value| value.is_object()).unwrap_or(config);
+        let vision = &config["vision_config"];
+        let quant = &config["quantization_config"];
+        for scope in [config, text, quant] {
             if let Some(required) = scope.get("required_features") {
                 if required.as_array().is_none_or(|items| !items.is_empty()) {
                     return Err(Config(format!("unrecognized required_features {required}")));
@@ -101,9 +107,6 @@ impl Qwen4MoeFp8 {
         {
             return Err(Config("GDN, QSA or RoPE geometry".into()));
         }
-        const PLE_VOCAB_BASE: u64 = 10_000_000;
-        // The pinned vendor config class defaults seed to 1234 when omitted on disk.
-        const PLE_SEED: u64 = 1234;
         if cfg.ple_layers != [1]
             || text["ple_layer_ids"] != serde_json::json!([2])
             || (cfg.ple_dim, cfg.ngram_size, cfg.heads_per_ngram, cfg.ple_conv) != (2048, 3, 8, 4)
@@ -139,6 +142,13 @@ impl Qwen4MoeFp8 {
         {
             return Err(Config("expected dynamic block FP8 [128,128] and per-tensor PLE embedding".into()));
         }
+        Ok(cfg)
+    }
+
+    pub(crate) fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Self, InventoryError> {
+        use InventoryError::Config;
+        let cfg = Self::configuration(&checkpoint.config)?;
+        let quant = &checkpoint.config["quantization_config"];
         // Every recognized name is consumed once. This also rejects additional storage on
         // a projection (e.g. an alternate scale), including entries on missing shards.
         let exclusions = quant["modules_to_not_convert"]

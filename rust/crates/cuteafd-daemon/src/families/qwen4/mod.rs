@@ -19,7 +19,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
-use cuteafd_loader::families::qwen4::Qwen4Config;
+use cuteafd_loader::families::qwen4::{config::Qwen4Architecture, Qwen4Config};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -587,15 +587,28 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());
-    cfg.check_programs()?;
+    let geometry = match cfg.architecture {
+        Qwen4Architecture::FlashNext => {
+            cfg.check_programs()?;
+            cuteafd_core::ExpertGeometry::QWEN4
+        }
+        Qwen4Architecture::Moe => {
+            // The strict publication inventory: every header, extent and module exclusion.
+            cuteafd_loader::families::qwen4::moe_fp8::Qwen4MoeFp8::inspect(&args.snapshot)?;
+            cuteafd_core::ExpertGeometry::QWEN4_MOE
+        }
+    };
     // The expert geometry is process-wide and must be fixed before the native
     // library loads (its expert helpers size rows from it).
-    let geometry = cuteafd_core::ExpertGeometry::QWEN4;
     ensure!(geometry.hidden as usize == cfg.hidden && geometry.experts as usize == cfg.experts
         && geometry.topk as usize == cfg.topk && geometry.intermediate as usize == cfg.moe_intermediate,
-        "checkpoint experts do not match the Qwen 3.8 Flash Next geometry");
+        "checkpoint experts do not match the {} geometry", cfg.family_id());
     cuteafd_core::set_expert_geometry(geometry).map_err(|g| anyhow::anyhow!("expert geometry already {g:?}"))?;
-    let experts = expert_catalog(args)?;
+    // Qwen4 MoE routed experts are the unit-major qwen4moe:fp8 package, not a catalog backend.
+    let experts = match cfg.architecture {
+        Qwen4Architecture::FlashNext => expert_catalog(args)?,
+        Qwen4Architecture::Moe => None,
+    };
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
@@ -611,6 +624,12 @@ impl Opened {
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
         media: crate::shared::experts::rtx::dense::Records,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
+        // Admission is the QwenMoe recipe's: it refuses while any owner lacks its device
+        // measurement or schedule, so nothing is allocated for an unqualified shape.
+        ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext,
+            "Qwen4 MoE whole-engine admission is unqualified: the QwenMoe recipe's device-measured owners \
+            (context and module residency, graphs, transfer slots, upload staging, Spark attestation) are not \
+            sampled yet");
         let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader::placement::AttentionPlacement::Layers),
