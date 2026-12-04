@@ -1160,6 +1160,12 @@ void mock_sms(int count) {{ sms = count; }}
         }
         // SAFETY: this CPU table returns its last load index without dereferencing operands.
         assert_eq!(unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"mock_loaded")?() }, -1);
+        let mut extended = entry.clone();
+        extended["pointers"][0]["description"] = "model input".into();
+        extended["scalars"][0]["description"] = "runtime rows".into();
+        extended["geometry"]["rank_geometry"]["description"] = "compact expert rank".into();
+        let extended = library.programs()?.with_manifest_value(serde_json::json!({"programs":[extended]}))?;
+        decl.bind(&extended)?;
         let kernel = decl.bind(&programs)?;
         assert_eq!(mock.last(&library, b"mock_loaded"), decl.name());
         let mut addresses = [0u128; 13];

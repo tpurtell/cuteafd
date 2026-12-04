@@ -176,9 +176,7 @@ impl OfflinePrograms {
         }
         Ok(p)
     }
-}
 
-impl OfflinePrograms {
     /// Export each object separately. Several geometries share the same generated linker symbols.
     /// The caller owns an empty private staging directory and publishes it only after success.
     pub fn write_source_declarations(&self, staging: &Path) -> anyhow::Result<()> {
@@ -220,16 +218,6 @@ impl Receipt {
         if self.schema != "qwen4moe.w8a8-rank-program.v1"
             || self.name != e.name
             || self.arch != e.arch
-            || g["recipe"] != PACKAGE
-            || g["hidden"] != 2048
-            || g["intermediate"] != 512
-            || g["experts"] != 256
-            || g["top_k"] != 8
-            || g["unit_order"] != "ascending_expert_then_logical_unit"
-            || g["activation"] != "dynamic_e4m3_f32_k128"
-            || g["weight_scale"] != "f32_128x128"
-            || g["wire"] != "bf16"
-            || g["tile_m"] != 16
             || g["units_per_expert"] != e.units
             || g["owned_units"] != e.owned_units
             || g["max_rows"] != e.max_rows
@@ -250,19 +238,6 @@ impl Receipt {
             return Err(bad());
         }
 
-        let regions: BTreeMap<String, [u64; 2]> = serde_json::from_value(g["scratch_regions"].clone())?;
-        let mut spans: Vec<_> = regions.values().copied().collect();
-        spans.sort_unstable();
-        let mut end = 0;
-        for [start, length] in spans {
-            if length == 0 || start < end {
-                return Err(bad());
-            }
-            end = start.checked_add(length).ok_or_else(bad)?;
-        }
-        if end != e.scratch_bytes {
-            return Err(bad());
-        }
         let mut bindings = BTreeMap::new();
         for b in self.rank_bindings {
             let key = (b.world, b.rank, b.layer);

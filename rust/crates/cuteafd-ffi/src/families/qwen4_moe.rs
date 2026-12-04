@@ -3,7 +3,7 @@ use crate::programs::{Program, Programs, Scalar};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
-use std::ffi::c_void;
+use std::{collections::BTreeMap, ffi::c_void};
 
 const PREFIX: &str = "qwen4moe_fp8_";
 const POINTERS: [&str; 12] = [
@@ -88,9 +88,27 @@ impl Declaration {
                 && (1..=1024).contains(&owned)
                 && matches!(geometry["units_per_expert"].as_u64(), Some(1 | 2 | 4))
                 && geometry["recipe"] == "qwen4moe:fp8"
+                && geometry["hidden"] == 2048
+                && geometry["intermediate"] == 512
+                && geometry["experts"] == 256
+                && geometry["top_k"] == 8
+                && geometry["tile_m"] == 16
+                && geometry["unit_order"] == "ascending_expert_then_logical_unit"
+                && geometry["activation"] == "dynamic_e4m3_f32_k128"
+                && geometry["weight_scale"] == "f32_128x128"
+                && geometry["wire"] == "bf16"
                 && scratch > 0,
             "invalid Qwen4 MoE rank geometry"
         );
+        let regions: BTreeMap<String, [u64; 2]> = serde_json::from_value(geometry["scratch_regions"].clone())?;
+        let mut spans: Vec<_> = regions.into_values().collect();
+        spans.sort_unstable();
+        let mut end = 0;
+        for [start, length] in spans {
+            ensure!(length > 0 && start >= end, "overlapping or empty Qwen4 MoE scratch region");
+            end = start.checked_add(length).context("Qwen4 MoE scratch region overflow")?;
+        }
+        ensure!(end == scratch, "Qwen4 MoE scratch differs from receipt regions");
         let geometry = json!({"arch":arch, "receipt_sha256":receipt_sha, "object_sha256":object_sha,
             "rank_geometry":geometry});
         Ok(Self { name, geometry, capacity, owned, scratch })
@@ -111,7 +129,10 @@ impl Declaration {
         let spec = programs.spec(&self.name)?;
         ensure!(
             spec.name == self.name
-                && spec.geometry == self.geometry
+                && ["arch", "receipt_sha256", "object_sha256"].iter().all(|k| spec.geometry[*k] == self.geometry[*k])
+                && self.geometry["rank_geometry"].as_object().is_some_and(|keys| keys
+                    .iter()
+                    .all(|(key, value)| spec.geometry["rank_geometry"].get(key) == Some(value)))
                 && spec.capacity_rows == self.capacity
                 && spec.scratch.len() == 1
                 && spec.scratch.get("scratch") == Some(&self.scratch)
@@ -136,9 +157,24 @@ pub(crate) fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
         entry["scratch_bytes_at_capacity"]["scratch"].as_u64().context("Qwen4 MoE scratch")?,
     )?;
     let expected = d.record();
-    for key in ["name", "family", "op", "capacity_rows", "pointers", "scalars", "scratch_bytes_at_capacity"] {
+    for key in ["name", "family", "op", "capacity_rows", "scratch_bytes_at_capacity"] {
         ensure!(entry[key] == expected[key], "{name}: inconsistent Qwen4 MoE {key}");
     }
+    let pointers = entry["pointers"].as_array().context("Qwen4 MoE pointers")?;
+    ensure!(
+        pointers.len() == POINTERS.len()
+            && pointers.iter().zip(expected["pointers"].as_array().unwrap()).all(|(p, want)| [
+                "name", "dtype", "shape", "role"
+            ]
+            .iter()
+            .all(|key| p[*key] == want[*key])),
+        "{name}: inconsistent Qwen4 MoE pointer ABI"
+    );
+    let scalars = entry["scalars"].as_array().context("Qwen4 MoE scalars")?;
+    ensure!(
+        scalars.len() == 1 && scalars[0]["name"] == "rows" && scalars[0]["type"] == "int32",
+        "{name}: inconsistent Qwen4 MoE scalar ABI"
+    );
     ensure!(entry.get("card_plans").is_none(), "{name}: expected one static geometry");
     Ok(())
 }
