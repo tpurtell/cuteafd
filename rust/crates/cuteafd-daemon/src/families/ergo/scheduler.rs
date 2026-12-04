@@ -63,6 +63,9 @@ pub(crate) trait Execution<'a> {
     fn cancel(&mut self, p: &Placement) -> Result<()>;
     fn selector_ready(&mut self, selector: &mut TokenSelector<'a>) -> Result<()>;
     fn route(&self, layer: usize) -> FfnRoute;
+    fn verify_bucket_rows(&self, rows: usize) -> usize;
+    fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
+    fn coverage(&self) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>>;
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()>;
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()>;
@@ -541,7 +544,10 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.verify(s, false, true)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
-        rows
+        self.execution.borrow().verify_bucket_rows(rows)
+    }
+    fn verify_explore_bucket(&self, rows: usize) -> Option<usize> {
+        self.execution.borrow().verify_explore_bucket(rows)
     }
     fn verify_attention_trace(
         &self,
@@ -642,6 +648,8 @@ pub(crate) fn schedule<'a, E: Execution<'a>>(
     select: SelectPlacement,
     initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let coverage = adapter.execution.borrow().coverage();
+    let _coverage_session = coverage.as_deref().map(|coverage| coverage.session());
     let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
     common::schedule(
         adapter,

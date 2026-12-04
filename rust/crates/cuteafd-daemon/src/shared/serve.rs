@@ -45,6 +45,7 @@ mod readiness_tests {
     fn all_startup_channels_use_typed_forwarding() {
         for source in [
             include_str!("../families/deepseek_v4/serve.rs"),
+            include_str!("../families/ergo/serve.rs"),
             include_str!("../families/glm5/serve.rs"), include_str!("../families/glm5_flash/serve.rs"),
             include_str!("../families/kimi_k3/serve.rs"), include_str!("../families/mimo_v2/serve.rs"),
             include_str!("../families/muse_spark/serve.rs"), include_str!("../families/qwen3_5/serve.rs"),
