@@ -228,9 +228,10 @@ def merge_program_shards(catalog, directories, output):
         if {key: value for key, value in part.items() if key != "programs"} != {key: value for key, value in manifest.items() if key != "programs"}:
             raise ValueError("shard manifest differs from catalog")
         for program in part["programs"]:
-            if program["name"] in programs:
+            key = program["object_file"].removesuffix(".o") if "object_file" in program else program["name"]
+            if key in programs:
                 raise ValueError("duplicate shard program")
-            programs[program["name"]] = program
+            programs[key] = program
         for name, target in (("program-records.json", records), ("comparison-plans.json", plans)):
             data = json.loads((directory / name).read_text())
             if target.keys() & data.keys():
@@ -246,7 +247,7 @@ def merge_program_shards(catalog, directories, output):
                     headers[entry.split('"')[1]] = entry
         contexts.append(json.loads((directory / "comparison-context.json").read_text()))
         for path in directory.iterdir():
-            if path.suffix in (".o", ".h") and path.name != "dsv4_programs.h":
+            if (path.suffix in (".o", ".h") or path.name.endswith(".rank-receipt.json")) and path.name != "dsv4_programs.h":
                 if (output / path.name).exists():
                     raise ValueError(f"duplicate shard artifact: {path.name}")
                 shutil.copy2(path, output / path.name)
@@ -259,7 +260,7 @@ def merge_program_shards(catalog, directories, output):
     (output / "dsv4_programs.h").write_text("\n".join([
         "#pragma once", *[includes[label] for label in labels],
         f"#define CUTEAFD_DSV4_CC_MINOR {manifest['capability'][1]}",
-        "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(headers[name] for name in names), ""]))
+        "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(headers[programs[name]["name"]] for name in names), ""]))
     for name, data in (("program-records.json", records), ("comparison-plans.json", {label: plans[label] for label in labels})):
         (output / name).write_text(json.dumps(data, indent=2, sort_keys=name == "program-records.json") + "\n")
     context = dict(contexts[0])

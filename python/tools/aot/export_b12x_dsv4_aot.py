@@ -21,6 +21,8 @@ from pathlib import Path as _Path
 _sys.path[:0] = [str(_Path(__file__).resolve().parent), *(str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",))]  # sibling tool dirs
 
 import argparse
+import base64
+import struct
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import dataclasses
 import functools
@@ -2533,9 +2535,94 @@ VALID_GEOMETRIES = frozenset((
     "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen35", "qwen38",
     "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply",
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
+    "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f",
 ))
+
+
+def qwen4moe_work(geometries, capability):
+    """Existing native Qwen4 MoE factories, with distinct static compile labels.
+
+    A routed public name is derived only after the actual object is compiled,
+    from its complete rank receipt; distinct static labels namespace generated
+    host symbols and remain stable across cache hits and parallel export.
+    """
+    from b12x.integration.cuteafd._qwen4moe_topology import program_inventory
+    from b12x.integration.cuteafd.qwen4moe_w8a8 import compile_qwen4moe_w8a8_aot
+    items = []
+    if "qwen4moe" in geometries:
+        if capability != 120:
+            raise ValueError("Qwen4 MoE core exports require SM120")
+        from b12x.integration.cuteafd.qwen4moe_core import compile_qwen4moe_core, program_inventory as core_inventory
+        for name, (capacity, _) in core_inventory().items():
+            suffix = name.removeprefix("qwen4moe_")
+            items.append(("qwen4moe", suffix, suffix, {"max_rows": capacity},
+                          functools.partial(compile_qwen4moe_core, name)))
+    if "qwen4moe_fp8" in geometries:
+        for spec in program_inventory():
+            params = {key: spec[key] for key in ("max_rows", "units_per_expert", "owned_units")}
+            rows, units, owned = params.values()
+            suffix = f"fp8_r{rows}_u{units}_n{owned}"
+            items.append(("qwen4moe", suffix, "routed_w8a8", params,
+                          functools.partial(compile_qwen4moe_w8a8_aot, **params)))
+    return items
+
+
+@functools.lru_cache(maxsize=1)
+def _qwen4moe_rank_bindings():
+    from b12x.integration.cuteafd._qwen4moe_topology import topology_bindings
+    return topology_bindings()
+
+
+def qwen4moe_routed_receipt(output, label, capability, geometry, abi, scratch, checked, expected_object_sha):
+    """Seal the actual AOT object, ABI, rank maps and physical target, not the prior standalone receipt."""
+    object_file = f"{label}.o"
+    blob = (output / object_file).read_bytes()
+    machine = {120: 62, 121: 183}[capability]
+    if (blob[:6] != b"\x7fELF\x02\x01" or len(blob) < 64
+            or struct.unpack_from("<HH", blob, 16) != (1, machine)):
+        raise ValueError(f"{label}: not a host-correct ELF64 relocatable")
+    # CUDA device images are little-endian ELF64 e_machine=190, as checked by
+    # the native standalone rank exporter. Bind the observed target flags.
+    flags = []
+    offset = 0
+    while (offset := blob.find(b"\x7fELF", offset)) != -1:
+        if (blob[offset + 4:offset + 7] == b"\x02\x01\x01"
+                and len(blob) - offset >= 64
+                and struct.unpack_from("<H", blob, offset + 18)[0] == 190):
+            flags.append(struct.unpack_from("<I", blob, offset + 48)[0])
+        offset += 4
+    if not flags or any((flag >> 8) & 0xFF != capability for flag in flags):
+        raise ValueError(f"{label}: invalid embedded CUDA target flags {flags}")
+    object_sha = hashlib.sha256(blob).hexdigest()
+    if object_sha != expected_object_sha:
+        raise ValueError(f"{label}: AOT object changed during export")
+    units, owned = geometry["units_per_expert"], geometry["owned_units"]
+    bindings = _qwen4moe_rank_bindings()[(units, owned)]
+    if not bindings:
+        raise ValueError(f"{label}: no rank topology bindings")
+    receipt = {
+        "schema": "qwen4moe.union-rank-program.v1",
+        "label": label,
+        "arch": capability,
+        "rank_bindings": bindings,
+        "geometry": geometry,
+        "abi": abi,
+        "scratch_bytes": scratch,
+        "header": checked,
+        "header_sha256": hashlib.sha256((output / f"{label}.h").read_bytes()).hexdigest(),
+        "object_sha256": object_sha,
+        "cuda_elf_flags": flags,
+    }
+    raw = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    name = "qwen4moe_fp8_" + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
+    receipt_file = f"{label}.rank-receipt.json"
+    (output / receipt_file).write_bytes(raw)
+    return name, {"arch": capability, "rank_geometry": geometry,
+                  "receipt_sha256": digest, "object_sha256": object_sha}, {
+                      "object_file": object_file, "rank_receipt_file": receipt_file}
 
 
 def program_stem(family: str, suffix: str, op: str) -> str:
@@ -2634,6 +2721,8 @@ def build_worklist(args, props):
     for name in geometries:
         if name == "ernie55f":
             continue  # append target standalone ops after existing families
+        if name in ("qwen4moe", "qwen4moe_fp8"):
+            continue  # append the opt-in MoE family after existing programs
         if name == "native_experts":
             from spark_packages import native_spark_artifacts
             from b12x.moe._shared.kernels.v4_stream_pipeline import compile_v4_stream_segments_aot
@@ -3114,6 +3203,13 @@ def build_worklist(args, props):
         work.extend(mla_programs(rows, extent))
         if props.minor == 0:  # coordinator projections are SM120
             append_ernie55_native_projections(work)
+    if {"qwen4moe", "qwen4moe_fp8"} & set(geometries):
+        if not (0 < args.decode_rows <= 128 and 0 < args.prefill_rows <= 4096
+                and 0 < args.max_context <= 1048576):
+            raise SystemExit("Qwen4 MoE export exceeds the native 128/4096-row and 1M-context capacities")
+        work.extend(qwen4moe_work(geometries, props.major * 10 + props.minor))
+        manifest["families"]["qwen4moe"] = {"hidden": 2048, "routed_experts": 256, "top_k": 8}
+        manifest["family_capacities"]["qwen4_moe"] = {"max_context": min(args.max_context, 1048576)}
     return manifest, work
 
 
@@ -3320,7 +3416,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention and/or ernie55f")
+                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     from b12x._lib.aot_target import describe_target
@@ -3333,7 +3429,7 @@ def main() -> None:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f") for g in geometries)):
+    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f", "qwen4moe_fp8") for g in geometries)):
         raise SystemExit("coordinator programs export on SM120 (K1 and standalone ERNIE primitives also on SM121)")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
@@ -3500,9 +3596,16 @@ def main() -> None:
                           "object_sha256": object_sha256})
             includes.append(f'#include "{label}.h"')
             modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
+        public_name, public_geometry, receipt_files = stem, plans[-1]["geometry"], {}
+        if family == "qwen4moe" and op == "routed_w8a8":
+            if len(plans) != 1:
+                raise ValueError(f"{stem}: routed Qwen4 MoE must have one static rank object")
+            public_name, public_geometry, receipt_files = qwen4moe_routed_receipt(
+                output, plans[0]["label"], target_capability, public_geometry,
+                abi, scratch, checked, plans[0]["object_sha256"])
         manifest["programs"].append({
-            "name": stem, "family": family, "op": op, "params": params,
-            "geometry": plans[-1]["geometry"],
+            "name": public_name, "family": family, "op": op, "params": params,
+            "geometry": public_geometry, **receipt_files,
             "pointers": [dict(zip(("name", "dtype", "shape", "role"), p)) for p in abi["pointers"]],
             "scalars": [dict(zip(("name", "type"), s)) for s in public_scalars],
             "scratch_bytes_at_capacity": scratch, "capacity_rows": capacity,
@@ -3510,7 +3613,7 @@ def main() -> None:
                {"entry": plans[0]["entry"], "object_sha256": plans[0]["object_sha256"]}),
         })
         extra = ", " + modules[1] if len(modules) > 1 else ""
-        entries.append(f'{{"{stem}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
+        entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
         print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
     if program_cache is not None:
         program_cache.report()
