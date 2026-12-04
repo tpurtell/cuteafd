@@ -338,6 +338,8 @@ impl<'a> ErgoRank<'a> {
         capacity: usize,
         formats: &[PartialFormat],
     ) -> Result<()> {
+        let native = cuteafd_loader::families::ergo::NativeSparkFormat::Exl3;
+        ensure!(native.supports(world), "{}", native.refusal(world));
         let exported = |name: &str| -> Result<usize> {
             let rows = programs.spec(name)?.capacity_rows as usize;
             ensure!(

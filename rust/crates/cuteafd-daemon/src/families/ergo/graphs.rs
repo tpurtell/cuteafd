@@ -1,5 +1,6 @@
 //! Rank-local decode segments. No peer waits, network dispatch, host table
-//! uploads or dynamic EXL3 host grouping may run inside these captures.
+//! uploads may run inside these captures. Local EXL3 uses device-grouped
+//! routes; no host grouping is part of a captured segment.
 //! The outer joined cycle observes both ranks through the shared event cache.
 use crate::shared::{
     decode_graph::{
@@ -207,8 +208,8 @@ impl<'a> JoinedGraphs<'a> {
     }
     /// # Safety
     /// `segment` has no peer waits/copies, host metadata or varying captured
-    /// pointers. EXL3 host grouping is not graph-safe until actual device route
-    /// fusion exists: callers must not select that compute section here.
+    /// pointers. Local EXL3 expert sections use native device grouping, not
+    /// host-side route scheduling; peer exchange remains outside capture.
     pub(crate) unsafe fn run(
         &self,
         rank: usize,

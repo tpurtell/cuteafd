@@ -193,11 +193,11 @@ fn checkpoint_spark_recipe_impl(checkpoint: &super::Checkpoint, world: usize, la
             // 704 (MXFP4 TP4/6), and K128 widths 512/640/768/1024/2048/4096
             // for single-tier K4 MUL1. Pre-export sizing alone is not serving.
             let supported = if operand.is_mxfp4(32) {
-                contract.package == "ergo:mxfp4" && [4,6].contains(&world)
+                contract.package == "ergo:mxfp4" && crate::families::ergo::NativeSparkFormat::Mxfp4.supports(world)
             } else {
                 operand.exl3_routed() == Some((4, crate::Exl3Codebook::Mul1))
                     && contract.package == "ergo:exl3-k45-mul1"
-                    && [1,2,4,6,7,8].contains(&world)
+                    && crate::families::ergo::NativeSparkFormat::Exl3.supports(world)
             };
             ensure!(supported, "Ergo native Spark registry has no exact checkpoint program for {} TP{world}", contract.package);
             spark_recipe(&contract.package, intermediate, world)
@@ -218,10 +218,13 @@ use cuteafd_core::tp_units::package_width_keys;
 /// Central pre-export Spark slicing/world contract for Ergo (`ergo:mxfp4` TP2..=8 K32,
 /// `ergo:exl3` TP1/2/4/6/7/8 K128 matching the exported `ergo_exl3_rank` widths) used
 /// only when `spark-package-ranges.json` does not yet carry an exported Ergo entry.
-/// Shared with header-only exact slicing in `formats::fp8_experts`.
+/// Shared with header-only exact slicing in `formats::fp8_experts`. MXFP4's
+/// provisional arithmetic/storage worlds are wider than the executable native
+/// registry; serving admission uses `NativeSparkFormat::worlds`.
 pub(crate) fn pre_export_ergo_policy(mxfp4: bool) -> (cuteafd_core::tp_units::NativeLayout, Vec<usize>, usize) {
     let unit = if mxfp4 { 32 } else { 128 };
-    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { vec![1, 2, 4, 6, 7, 8] };
+    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] }
+        else { crate::families::ergo::NativeSparkFormat::Exl3.worlds().to_vec() };
     let policy = cuteafd_core::tp_units::NativeLayout {
         unit_columns: unit,
         legacy_unit_columns: unit,

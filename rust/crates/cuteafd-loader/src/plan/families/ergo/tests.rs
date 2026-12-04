@@ -691,13 +691,29 @@ fn exl3_unsupported_spark_worlds_tp3_and_tp5_refused_in_placement() {
     for unsupported in [3usize, 5] {
         let mut opts = with_cluster(2, unsupported, &manifest);
         opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(12));
         let report = input.plan(&opts).unwrap();
         assert!(
             !report.fits && !report.placement_supported,
             "EXL3 TP{unsupported} lacks exported widths and must be refused"
         );
+        assert!(report.hints.iter().any(|hint|hint.what.contains(&format!("TP{unsupported} refused"))));
     }
 }
+#[test]
+fn mxfp4_unsupported_spark_worlds_tp2_and_tp8_refused_for_remote_suffix() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    for unsupported in [2usize,8] {
+        let mut opts = with_cluster(2, unsupported, &manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(12));
+        let report = input.plan(&opts).unwrap();
+        assert!(!report.fits && !report.placement_supported);
+        assert!(report.hints.iter().any(|hint|hint.what.contains(&format!("TP{unsupported} refused"))), "{:?}", report.hints);
+    }
+}
+
 
 fn mxfp4_fixture_tensors() -> Vec<testing::Tensor> {
     let mut all = testing::ergo_common_and_core_tensors();

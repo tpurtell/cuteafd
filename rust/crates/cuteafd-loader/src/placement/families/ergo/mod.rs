@@ -179,12 +179,11 @@ pub fn total_mark_bytes(
 
 pub fn step_tables(
     unit_rows: usize,
-    slots: usize,
+    decode_rows: usize,
     context: u64,
     waves: usize,
 ) -> Result<crate::families::ergo::lane::StepTables> {
-    let decode = (slots * crate::families::ergo::cache::SWA_RING_STEP as usize).min(unit_rows);
-    crate::families::ergo::lane::StepTables::new(unit_rows, decode, context, waves)
+    crate::families::ergo::lane::StepTables::new(unit_rows, decode_rows, context, waves)
 }
 
 pub fn rope_tables(cfg: &ErgoConfig, context: u64) -> Result<crate::plan::rope::Tables> {
@@ -293,11 +292,12 @@ pub fn local_exl3_load_bytes(catalog: &crate::OfficialV41Catalog,
     let pinned = plan.loads.chunks_exact(6)
         .map(|jobs| jobs.iter().map(|j| j.bytes).sum::<usize>()).max().unwrap_or(0)
         .max(plan.buffers.iter().map(|b| b.initial_words.len() * 4).max().unwrap_or(0));
-    let host = plan.scratch_bytes(catalog)?.checked_mul(64)
+    let host = plan.scratch_bytes(catalog)?.checked_mul(crate::EXL3_READ_SCRATCH_FACTOR)
         .context("Ergo EXL3 mount read scratch overflow")?.max(crate::EXPERT_READ_WINDOW_BYTES);
+    let readers = crate::EXPERT_READ_LANES * crate::EXL3_READ_BANKS;
     Ok((plan.packing_scratch_bytes(),
-        pinned.checked_mul(32).context("Ergo EXL3 pinned mount overflow")?,
-        host.checked_mul(32).context("Ergo EXL3 host mount overflow")?))
+        pinned.checked_mul(readers).context("Ergo EXL3 pinned mount overflow")?,
+        host.checked_mul(readers).context("Ergo EXL3 host mount overflow")?))
 }
 
 /// Conservative upper-bound workspace estimate for offline planning when

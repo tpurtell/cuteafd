@@ -108,7 +108,7 @@ pub(crate) struct ServeArgs {
     #[command(flatten)]
     pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
     /// Absent selects the allocating recipe's automatic GPU/host embedding home.
-    #[arg(long = "embedding-placement", alias = "embed-placement", value_enum)]
+    #[arg(long = "embedding-placement", value_enum)]
     pub embed_placement: Option<EmbedPlacement>,
     #[arg(long,value_enum,default_value_t=SelectPlacement::Device)]
     pub token_select: SelectPlacement,
@@ -284,10 +284,12 @@ fn start(
         "Ergo exact expert catalog"
     );
     let is_exl3 = catalog.exl3().is_some();
-    ensure!(
-        is_exl3 || args.peers.is_empty() || matches!(args.peers.len(), 4 | 6),
-        "installed native Ergo MXFP4 Spark programs: TP4 or TP6"
-    );
+    let native = cuteafd_loader::families::ergo::NativeSparkFormat::from_exl3(is_exl3);
+    if !args.peers.is_empty() && !native.supports(args.peers.len())
+        && matches!(args.rtx_expert_layers.resolve(cfg.routed_layers()),
+            placement::Onboard::Layers(n) if n < cfg.routed_layers()) {
+        anyhow::bail!("{}", native.refusal(args.peers.len()));
+    }
     ensure!(
         !args.peers.is_empty() || args.rtx_expert_layers != OnboardSetting::Layers(0),
         "Ergo without Spark peers requires local routed experts"
@@ -313,7 +315,7 @@ fn start(
         },
     )?;
     ensure!(
-        decode <= 64 && decode as usize <= unit,
+        decode <= cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS as u32 && decode as usize <= unit,
         "Ergo decode row allocation outside native capacity"
     );
     let context = args.max_context.unwrap_or(cfg.max_position);
@@ -535,7 +537,7 @@ fn start(
         decode_rows: decode as usize,
         host_prefix_bytes: admitted.host.prefix_bytes,
     };
-    let step = fit::step_tables(unit, args.max_sequences, context as u64, waves)?;
+    let step = fit::step_tables(unit, shape.decode_rows, context as u64, waves)?;
     let graphs = args.decode_graphs == Some(true);
     let policies = (0..gpus)
         .map(|rank| fit::graph_policy(gpus, rank, graphs))
