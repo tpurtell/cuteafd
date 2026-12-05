@@ -1256,8 +1256,14 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let exl3 = catalog.exl3().context("ERNIE resident experts need EXL3")?;
         // Each native layer region ends on a 2 MiB boundary in the rank's
         // packed weight arena. This includes both tiers' vectors and descriptors.
-        let resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
             crate::V41Exl3Layer::Backbone(layer), gpus, false)).collect::<Result<Vec<_>>>()?;
+        #[cfg(test)]
+        if let Some((layer, extra)) = EXTRA_RESIDENT.get() {
+            let index = routed.iter().position(|&routed| routed == layer).context("extra arena layer is not routed")?;
+            resident[index].iter_mut().for_each(|bytes| *bytes += extra);
+        }
         let workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
             request.stage_rows as u64, gpus)?;
         (resident, workspace)
@@ -1265,6 +1271,13 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     Ok(PreparedFit { routed, programs, host_geometry, kv, deferred_ranks, devices,
         target_ranks, draft_ranks, transport, selector, spark, physical_backings,
         target_pinned, resident, expert_workspace })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: extra RTX arena bytes for one routed layer, so layer costs differ
+    /// (ERNIE's checkpoint is uniformly K4, so a fixture cannot vary them).
+    pub(crate) static EXTRA_RESIDENT: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A prepared-but-unselected Spark endpoint must not price a zero-weight

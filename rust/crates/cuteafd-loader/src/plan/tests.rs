@@ -7614,18 +7614,27 @@ fn ernie_spread_onboarding_plans_the_exact_spread_set() {
     }
 }
 
-/// #834: automatic spread onboarding prices each count's own set. One heavy
-/// routed layer sits in the spread set one below the admitted count but not in
-/// the admitted set: that lower count must not fit, the admitted one must, and
-/// both the RTX and the Spark arenas must charge the exact layers.
+/// #834: automatic spread onboarding prices each count's own set. One routed
+/// layer gets a much larger RTX arena; it sits in the spread set one below the
+/// admitted count but not in the admitted set: that lower count must not fit,
+/// the admitted one must, and both the RTX and the Spark arenas must charge the
+/// exact layers.
 #[test]
 fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
+    use crate::families::ernie55_flash::fit::EXTRA_RESIDENT;
     use crate::placement::rtx_onboard::onboard_layers;
     use cuteafd_core::memory_layout::{Category, DeviceKind};
+    let (dir, manifest) = families::ernie55_flash::tests::concurrency_matrix_snapshot();
+    let input = PlanInput::open(dir.path()).unwrap();
     let routed: Vec<usize> = (1..=42).collect();
-    let plan = |bits: &dyn Fn(usize) -> usize, rtx: u64, onboard| {
-        let (dir, manifest) = families::ernie55_flash::tests::concurrency_matrix_snapshot_with_bits(bits);
-        let input = PlanInput::open(dir.path()).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let exl3 = catalog.exl3().unwrap();
+    let rtx_cost = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
+        crate::V41Exl3Layer::Backbone(layer), 1, false).unwrap()[0]).collect::<Vec<_>>();
+    let spark_cost = routed.iter().map(|&layer| catalog.exl3_spark_arena_bytes(layer, 2).unwrap()).collect::<Vec<_>>();
+    let cost = rtx_cost[0];
+    assert!(rtx_cost.iter().all(|&bytes| bytes == cost), "the fixture's layers are uniform");
+    let plan = |rtx: u64, onboard, extra: Option<(usize, u64)>| {
         let mut options = wave_plan_options(dir.path(), 2);
         options.attention_placement = None;
         options.draft_ownership = Some(spec::DraftOwnership::None);
@@ -7634,34 +7643,33 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
         layout.decode_graphs = false;
         layout.prefix_slots = None;
         layout.rtx_bytes = vec![rtx];
-        layout.workspace_manifest = Some(manifest);
+        layout.workspace_manifest = Some(manifest.clone());
         layout.onboard = Some(onboard);
         layout.rtx_expert_spread = true;
+        EXTRA_RESIDENT.set(extra);
         let planned = input.plan(&options);
-        let catalog = input.expert_catalog().unwrap();
-        let exl3 = catalog.exl3().unwrap();
-        let rtx_cost = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
-            crate::V41Exl3Layer::Backbone(layer), 1, false).unwrap()[0]).collect::<Vec<_>>();
-        let spark_cost = routed.iter().map(|&layer| catalog.exl3_spark_arena_bytes(layer, 2).unwrap()).collect::<Vec<_>>();
-        (planned, rtx_cost, spark_cost)
+        EXTRA_RESIDENT.set(None);
+        planned
     };
     let auto = crate::placement::OnboardSetting::Auto;
-    let uniform = |_: usize| -> usize { 2 };
-    // Tighten the RTX so the automatic count lands mid-stack, not at the cap.
-    let (wide, cost, _) = plan(&uniform, 96 << 30, auto);
-    let wide = wide.unwrap().onboard_layers.unwrap();
-    assert!(wide > 20, "uniform 2-bit layers fit {wide}");
-    let rtx = (96u64 << 30) - (wide as u64 - 20) * cost[0] - cost[0] / 2;
-    let (base, _, _) = plan(&uniform, rtx, auto);
-    let count = base.unwrap().onboard_layers.unwrap();
-    assert!((2..41).contains(&count), "{count}");
+    let admitted_at = |rtx: u64| plan(rtx, auto, None).ok().and_then(|report| report.onboard_layers).unwrap_or(0);
+    let full = 96u64 << 30;
+    assert!(admitted_at(full) > 21, "uniform layers fit {}", admitted_at(full));
+    // The smallest RTX (2 MiB steps) that admits 12 layers, plus half a layer of slack.
+    let (mut low, mut high) = (0u64, full >> 21);
+    while low + 1 < high {
+        let middle = (low + high) / 2;
+        if admitted_at(middle << 21) >= 12 { high = middle } else { low = middle }
+    }
+    let rtx = (high << 21) + cost / 2;
+    let count = plan(rtx, auto, None).unwrap().onboard_layers.unwrap();
+    assert_eq!(count, 12);
     let below = onboard_layers(&routed, count - 1, true);
     let admitted = onboard_layers(&routed, count, true);
     let heavy = *below.iter().find(|layer| !admitted.contains(layer)).expect("spread sets are not nested");
-    let bits = move |layer: usize| -> usize { if layer == heavy { 8 } else { 2 } };
-    let (planned, rtx_cost, spark_cost) = plan(&bits, rtx, auto);
-    let planned = planned.unwrap();
-    assert!(rtx_cost[heavy - 1] > 2 * rtx_cost[0], "heavy layer {heavy}: {rtx_cost:?}");
+    // Three more layers' worth: the lower count then needs count + 1 layers of room.
+    let extra = Some((heavy, 3 * cost));
+    let planned = plan(rtx, auto, extra).unwrap();
     assert_eq!(planned.onboard_layers, Some(count), "heavy layer {heavy}: {}", render(&planned));
     let remote: Vec<usize> = routed.iter().copied().filter(|layer| !admitted.contains(layer)).collect();
     assert_eq!(planned.spark_expert_layers(), remote.iter().map(|&l| l as u32).collect::<Vec<_>>());
@@ -7669,7 +7677,7 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
     let arena = |kind: DeviceKind| devices.iter().filter(|device| device.kind == kind).map(|device| device.items.iter()
         .filter(|item| item.category == Category::Experts && item.group.starts_with("routed experts"))
         .map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
-    assert_eq!(arena(DeviceKind::Rtx), [admitted.iter().map(|&layer| rtx_cost[layer - 1]).sum::<u64>()]);
+    assert_eq!(arena(DeviceKind::Rtx), [count as u64 * cost]);
     let sparks = arena(DeviceKind::Spark);
     assert_eq!(sparks.len(), 2);
     for (rank, bytes) in sparks.into_iter().enumerate() {
@@ -7677,7 +7685,13 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
         let packed = crate::serving_capacity::PackedWeightRegions::new(regions).unwrap().bytes as u64;
         assert_eq!(bytes, packed, "spark {rank}");
     }
-    // The heavy layer's own count does not fit: a same-sized prefix would have.
-    let (pinned, _, _) = plan(&bits, rtx, crate::placement::OnboardSetting::Layers(count - 1));
-    assert!(pinned.is_err(), "{count} - 1 spread layers with heavy layer {heavy} fit");
+    // The heavy layer's own count does not fit, and its arena charges the heavy layer.
+    let pinned = plan(rtx, crate::placement::OnboardSetting::Layers(count - 1), extra);
+    assert!(pinned.is_err() || pinned.as_ref().unwrap().onboard_layers.is_none(),
+        "{} spread layers with heavy layer {heavy} fit", count - 1);
+    let roomy = plan(rtx + 8 * cost, crate::placement::OnboardSetting::Layers(count - 1), extra).unwrap();
+    let rtx_arena = roomy.memory_layout.as_ref().unwrap().devices.iter().filter(|device| device.kind == DeviceKind::Rtx)
+        .flat_map(|device| &device.items).filter(|item| item.category == Category::Experts
+            && item.group.starts_with("routed experts")).map(|item| item.bytes).sum::<u64>();
+    assert_eq!(rtx_arena, (count as u64 - 1) * cost + 3 * cost);
 }
