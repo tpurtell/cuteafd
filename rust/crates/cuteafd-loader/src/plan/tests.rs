@@ -7732,7 +7732,8 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
     let auto = crate::placement::OnboardSetting::Auto;
     let admitted_at = |rtx: u64| plan(rtx, auto, None).ok().and_then(|report| report.onboard_layers).unwrap_or(0);
     let full = 96u64 << 30;
-    assert!(admitted_at(full) > 21, "uniform layers fit {}", admitted_at(full));
+    // Room for the 14-layer heavy check below (11 layers plus the heavy layer's extra 3).
+    assert!(admitted_at(full) >= 14, "uniform layers fit {}", admitted_at(full));
     // The smallest RTX (2 MiB steps) that admits 12 layers, plus half a layer of slack.
     let (mut low, mut high) = (0u64, full >> 21);
     while low + 1 < high {
@@ -7767,7 +7768,7 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
     let pinned = plan(rtx, crate::placement::OnboardSetting::Layers(count - 1), extra);
     assert!(pinned.is_err() || pinned.as_ref().unwrap().onboard_layers.is_none(),
         "{} spread layers with heavy layer {heavy} fit", count - 1);
-    let roomy = plan(rtx + 8 * cost, crate::placement::OnboardSetting::Layers(count - 1), extra).unwrap();
+    let roomy = plan(full, crate::placement::OnboardSetting::Layers(count - 1), extra).unwrap();
     let rtx_arena = roomy.memory_layout.as_ref().unwrap().devices.iter().filter(|device| device.kind == DeviceKind::Rtx)
         .flat_map(|device| &device.items).filter(|item| item.category == Category::Experts
             && item.group.starts_with("routed experts")).map(|item| item.bytes).sum::<u64>();
