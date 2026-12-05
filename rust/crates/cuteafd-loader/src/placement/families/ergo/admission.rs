@@ -249,7 +249,6 @@ pub struct ProductionInput<'a> {
     pub budgets: Vec<Budget>,
     pub host: HostInput,
     pub prefill: PrefillPlan,
-    pub bf16_target_head: serving::BlasHead,
     pub embedding_homes: Vec<EmbeddingHome>,
     pub slots: u64,
     pub decode_rows: u32,
@@ -316,7 +315,6 @@ pub struct ErgoRecipe<'a> {
     pub cases: Vec<Case<Vec<Component>>>,
     pub peaks: Vec<[u64; 2]>,
     pub local: LocalPackage,
-    pub head_backend: serving::BlasHead,
 }
 
 fn state_geometry_refusal(error: crate::serving_capacity::CacheGeometryError) -> Refusal {
@@ -563,7 +561,6 @@ impl<'a> ProductionInput<'a> {
             mut budgets,
             host,
             prefill,
-            bf16_target_head,
             embedding_homes,
             slots,
             decode_rows,
@@ -1025,17 +1022,6 @@ impl<'a> ProductionInput<'a> {
             "Ergo head logits",
             maximum_pages,
         )?);
-        if global.head.is_none() && global.head_native.is_none() && bf16_target_head != serving::BlasHead::Native {
-            components.extend(buffer(
-                "ergo.head_workspace".into(),
-                Location::coordinator(head_gpu),
-                cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
-                Lifetime::RESIDENT,
-                Category::Workspace,
-                "Ergo native target head workspace",
-                maximum_pages,
-            ));
-        }
         for (index, demand) in fixed.iter().enumerate() {
             if demand.bytes == 0 {
                 continue;
@@ -1432,11 +1418,6 @@ impl<'a> ProductionInput<'a> {
             cases,
             peaks,
             local: local.clone(),
-            head_backend: if global.head.is_none() && global.head_native.is_none() {
-                bf16_target_head
-            } else {
-                serving::BlasHead::Native
-            },
         };
         Ok(PreparedErgo {
             pool,
@@ -1748,25 +1729,9 @@ impl ErgoRecipe<'_> {
                 });
             }
         }
-        let mut blas = Vec::new();
-        if self.head_backend.bf16() {
-            blas.push(serving::BlasOwners {
-                name: "Ergo target head".into(),
-                process: "coordinator".into(),
-                thread: "ergo/blas/serve".into(),
-                location: Location::coordinator((self.gpus - 1) as u8),
-                gemm: self.head_backend.gemm(),
-                lt: self.head_backend.lt(),
-                lifetime: Lifetime::RESIDENT,
-                activation: Activation::always(),
-            });
-        }
-        contract.components.extend(serving::blas_components(
-            "sm_120",
-            &blas,
-            self.maximum_pages,
-            contract.phase_order,
-        )?);
+        // Every Ergo head (BF16, FP8 or native E4M3) runs its native projection
+        // program (`core_ops.rs` logits): no cuBLAS handle, BLAS workspace or
+        // vocabulary-head workspace exists to charge.
 
         let domains = Domains {
             onboard_counts: &onboard_counts,
@@ -1952,7 +1917,6 @@ mod tests {
             host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: 8 << 30,
                 prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
             prefill,
-            bf16_target_head: serving::BlasHead::Native,
             embedding_homes: vec![EmbeddingHome::Device(0)],
             slots: 16,
             decode_rows: 64,
@@ -2031,12 +1995,23 @@ mod tests {
                 assert_eq!(requests[0].iter().sum::<u64>(), partial.bytes);
             }
         }
+        // Head owner parity: the native head program has no BLAS handle, BLAS
+        // workspace or vocabulary-head workspace owner to plan.
+        assert!(owner("ergo.head_workspace").is_none());
+        assert!(owner("ergo.head_logits").is_some());
+        assert!(!all.iter().any(|c| matches!(&c.kind, ComponentKind::Allocation { template, .. }
+            if template.group.contains("Ergo target head"))));
         // The planned tails validate and admit.
         let admitted = prepared.admit(production_request(
             Context::resolve(context, Some(context)), None, Onboard::Layers(12),
             PrefillShape { rows: 1024, waves: 1 }, Operation::Serving,
             Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).unwrap();
         assert_eq!(admitted.placement.onboard_layers, 12);
+        for gpu in 0..2u8 {
+            assert!(!admitted.solved.items(Location::coordinator(gpu)).unwrap().iter()
+                .any(|item| item.group.contains("Ergo target head") || item.group.contains("ergo/blas")),
+                "no BLAS owner may be charged for Ergo's native head");
+        }
 
         // Runtime identities (daemon): two cache backings per rank, one lane
         // backing, rope as separate cos/sin planes.
@@ -2129,7 +2104,6 @@ mod tests {
                 budgets: make_budgets(ranks, gpu_cap, spark_cap),
                 host,
                 prefill,
-                bf16_target_head: serving::BlasHead::Gemm,
                 embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
                 slots: 16,
                 decode_rows: 64,
