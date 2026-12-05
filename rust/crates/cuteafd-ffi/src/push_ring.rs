@@ -38,6 +38,7 @@ impl<'a> RegisteredRing<'a> {
         let bytes = slots
             .checked_mul(slot_bytes)
             .context("push ring size overflow")?;
+        let _diagnostic_guard = crate::memory_ledger::load_diagnostic::host_request(bytes)?;
         let name = CString::new("weight-push")?;
         // SAFETY: valid NUL-terminated name; ownership of the new fd is transferred once.
         let fd = unsafe {

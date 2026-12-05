@@ -259,8 +259,8 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     probe = engine.split("fn probe_local_moe_workspaces", 1)[1].split("/// Address pair", 1)[0]
     assert "WorkspaceFactory {" in probe and "limits: Some(&limits)" in probe
     startup = (root / "mod.rs").read_text().split("fn with_moe_engine_media<T>", 1)[1]
-    assert startup.index("probe_local_moe_workspaces(") < startup.index("no model weights or Ready")
-    assert startup.index("no model weights or Ready") < startup.index("into_admission()")
+    assert startup.index("probe_local_moe_workspaces(") < startup.index("no admitted engine or Ready")
+    assert startup.index("no admitted engine or Ready") < startup.index("into_admission()")
     admission = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/qwen_graphs.rs").read_text()
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
     assert '(Category::Workspace, "prefill MTP step", mtp_workspace)' in admission

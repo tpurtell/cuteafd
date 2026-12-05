@@ -2528,6 +2528,7 @@ impl NativeLibrary {
     #[track_caller]
     fn alloc_host_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdHostBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
+        let _diagnostic_guard = memory_ledger::load_diagnostic::host_request(bytes)?;
         let alloc_fn: AllocHostBufferFn = self.cuteafd_alloc_host_buffer()?;
         let (kind, owner) = native_tag(tag)?;
         let mut buffer = CuteafdHostBuffer::default();
@@ -2804,6 +2805,10 @@ impl NativeLibrary {
     #[track_caller]
     fn alloc_device_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
+        let _diagnostic_guard = if memory_ledger::load_diagnostic::active() {
+            Some(memory_ledger::load_diagnostic::device_request(self.cuda_get_device()?, bytes,
+                || Ok(self.cuda_memory_info()?.0 as u64))?)
+        } else { None };
         let _budget_guard = self.admit_gpu_allocation(bytes)?;
         let alloc_fn: AllocDeviceBufferFn = self.cuteafd_alloc_device_buffer()?;
         let (kind, owner) = native_tag(tag)?;
@@ -2818,6 +2823,7 @@ impl NativeLibrary {
     /// Managed memory holding `tag`.
     #[track_caller]
     pub fn alloc_managed_device_buffer(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
+        anyhow::ensure!(!memory_ledger::load_diagnostic::active(), "managed backing is outside the all-local load diagnostic");
         let _failure_boundary = memory_ledger::fault::boundary();
         let _budget_guard = self.admit_gpu_allocation(bytes)?;
         let alloc_fn: AllocManagedDeviceBufferFn = self.cuteafd_alloc_managed_device_buffer()?;
@@ -2839,6 +2845,7 @@ impl NativeLibrary {
     pub fn alloc_carveout_device_buffer(&self, bytes: usize, lease: &attic::Lease,
         tag: memory_ledger::Tag) -> Result<(CuteafdDeviceBuffer, usize)> {
         use std::os::fd::AsRawFd;
+        anyhow::ensure!(!memory_ledger::load_diagnostic::active(), "carveout is outside the all-local load diagnostic");
         let _failure_boundary = memory_ledger::fault::boundary();
         let alloc_fn: AllocCarveoutDeviceBufferFn = self.cuteafd_alloc_carveout_device_buffer()?;
         let (kind, owner) = native_tag(tag)?;

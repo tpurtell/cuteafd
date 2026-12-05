@@ -57,7 +57,7 @@ impl Rect {
 
     /// [`Self::read`], keeping the whole rows of a partial-width read in
     /// `cache` so the next rank's column window of the same rows reads nothing.
-    pub fn read_cached(&self, out: &mut [u8], cache: &mut Option<(Rect, Vec<u8>)>) -> Result<()> {
+    pub fn read_cached(&self, out: &mut [u8], cache: &mut Option<(Rect, MountSource)>) -> Result<()> {
         ensure!(out.len() == self.bytes() && !self.rows.is_empty() && !self.cols.is_empty()
             && self.cols.end <= self.row_bytes, "{}: rectangle outside its tensor", self.name);
         let file = std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.name))?;
@@ -73,13 +73,13 @@ impl Rect {
             // Release the previous window before allocating its replacement.
             *cache = None;
             let batch = ReadBatch::new(self.rows.len(), self.row_bytes, self.width(), usize::MAX)?;
-            let mut source = vec![0u8; batch.cached_bytes];
-            load_timing::read(source.len(), || file.read_exact_at(&mut source, start))
+            let mut source = MountSource::new(batch.cached_bytes)?;
+            load_timing::read(source.bytes.len(), || file.read_exact_at(&mut source.bytes, start))
                 .with_context(|| format!("reading {}", self.name))?;
             *cache = Some((whole, source));
         }
         let (_, source) = cache.as_ref().context("row cache")?;
-        for (row, chunk) in source.chunks_exact(self.row_bytes).zip(out.chunks_exact_mut(self.width())) {
+        for (row, chunk) in source.bytes.chunks_exact(self.row_bytes).zip(out.chunks_exact_mut(self.width())) {
             chunk.copy_from_slice(&row[self.cols.clone()]);
         }
         Ok(())
@@ -88,6 +88,34 @@ impl Rect {
     /// Rows `rows` (relative to this rectangle) of it.
     pub fn sub(&self, rows: Range<usize>) -> Self {
         Self { rows: self.rows.start + rows.start..self.rows.start + rows.end, ..self.clone() }
+    }
+}
+
+/// Actual partial-row mount backing. Ordinary paths retain the same Vec;
+/// explicit diagnostic additionally bounds and records its native host extent.
+pub(crate) struct MountSource { bytes: Vec<u8>, recorded: bool }
+impl MountSource {
+    fn new(bytes: usize) -> Result<Self> {
+        use cuteafd_ffi::memory_ledger::{self, Space, load_diagnostic};
+        let _guard = load_diagnostic::host_request(bytes)?;
+        let data = vec![0; bytes];
+        let recorded = load_diagnostic::active();
+        if recorded {
+            ensure!(data.capacity() == bytes, "dense mount source capacity differs from request");
+            memory_ledger::record_tagged(Space::Host, -1, data.as_ptr() as usize,
+                data.capacity(), Tag::staging("staging/coordinator-dense-source"));
+        }
+        Ok(Self { bytes: data, recorded })
+    }
+}
+impl Drop for MountSource {
+    fn drop(&mut self) {
+        if self.recorded {
+            let data = std::mem::take(&mut self.bytes);
+            let address = data.as_ptr() as usize;
+            drop(data);
+            cuteafd_ffi::memory_ledger::record_released(address);
+        }
     }
 }
 
@@ -1082,7 +1110,7 @@ pub(crate) struct Mount<'a> {
     kernels: Option<LoadKernels<'a>>,
     staging: Option<HostAllocation<'a>>,
     /// The whole rows of the last partial-width read (column shares of one tensor).
-    rows: Option<(Rect, Vec<u8>)>,
+    rows: Option<(Rect, MountSource)>,
     /// Gathering scratch must retire on its owning GPU, even if the mount
     /// runner is released or unwound with another device current.
     scratch: std::collections::HashMap<i32, crate::shared::memory::device::DeviceOwner<'a, Option<crate::shared::memory::DeviceAllocation<'a>>>>,

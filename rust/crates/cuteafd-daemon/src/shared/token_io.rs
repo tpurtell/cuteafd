@@ -565,6 +565,8 @@ fn host_table(device: i32, source: &EmbedSource, storage: &mut HostAllocation<'_
 fn fill_table(library: &NativeLibrary, device: i32, source: &EmbedSource, address: usize) -> Result<()> {
     use crate::shared::experts::rtx::dense::{DenseLoad, Operand, Rect};
     let _memory_scope = cuteafd_ffi::memory_ledger::scope("embedding");
+    let _operation = (!crate::shared::experts::rtx::dense::is_recording())
+        .then(|| cuteafd_ffi::memory_ledger::load_diagnostic::operation("embedding-direct-mount"));
     let bytes = source.bytes();
     let row_bytes = source.hidden * 2;
     DenseLoad::mount(library).operand(Operand { device,

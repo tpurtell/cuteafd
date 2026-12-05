@@ -5100,9 +5100,14 @@ mod owner_state_tests {
         // Idle MemAvailable plus an expert-only attic is a forecast, not
         // a preweight worker sample. Never promote it to measured residency.
         assert!(!moe_start.contains("spark_memory::live_bytes("));
-        let admit = moe_start.find(".admit()?.into_admission()").unwrap();
-        assert!(moe_start.find("write_preweight_observation(").unwrap() < admit);
-        assert!(moe_start.find("validate_external_receipt(").unwrap() < admit);
+        let admit = moe_start.find(".admit()?.into_admission()").expect("normal MoE startup must enforce complete physical admission");
+        let diagnostic_exit = moe_start.find("no admitted engine or Ready").expect("explicit diagnostic must exit before normal startup");
+        assert!(moe_start.find("write_preweight_observation(").expect("missing diagnostic observation producer") < diagnostic_exit);
+        assert!(diagnostic_exit < admit, "diagnostic can never fall through to normal allocation");
+        assert!(moe_start.find("validate_external_receipt(").expect("external receipt must validate session") < admit);
+        let normal = &moe_start[admit..];
+        assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
+            < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));
         assert!(moe_start.contains(".admit()?.into_admission()"));
     }
 }

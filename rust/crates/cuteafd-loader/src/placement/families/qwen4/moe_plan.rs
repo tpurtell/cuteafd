@@ -210,6 +210,14 @@ impl Study {
     }
 }
 
+/// Mechanical load-only geometry. A diagnostic may use this only to load and
+/// discard bounded owners; it is not an admitted execution descriptor.
+pub struct MoeLoadGeometry {
+    pub placement: Placement,
+    pub owners: Vec<usize>,
+    pub onboard_layers: Vec<usize>,
+}
+
 /// Admitted execution descriptor derived mechanically from a zero-gap `QwenMoe` `ResolvedPlan`.
 pub struct MoeExecution {
     pub placement: Placement,
@@ -1512,12 +1520,29 @@ impl<'a> QwenMoe<'a> {
         })
     }
 
-    /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
-    pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
+    /// The explicit load-only observation is restricted to one exact, local,
+    /// no-MTP FP8 shape. No other incomplete study can obtain this descriptor.
+    pub fn diagnostic_load_geometry(&self) -> Result<(Study, MoeLoadGeometry)> {
+        let study = self.admit()?;
         let s = self.shape;
-        self.receipts
-            .validate_binding(s, &self.budgets, self.expert, self.core)
-            .context("Qwen4 MoE execution requires verified physical receipts")?;
+        ensure!(s == &study.shape && study.known.budgets == self.budgets
+            && s.rtx == 1 && s.sparks == 0 && s.onboard == Some(self.model.geometry().layers)
+            && s.sequences == 1 && s.decode_rows == 64 && s.prefill_rows == 128
+            && s.separate_prefill_slot && s.context_pin.is_some()
+            && s.pool_pin == Some(study.known.pool_tokens) && !s.mtp && !s.vision && !s.graphs
+            && s.host_cache_bytes == Some(0) && s.kv_format == GqaRowServingLayout::Fp8,
+            "unsupported Qwen4 MoE full-load diagnostic geometry");
+        ensure!(!study.unqualified.is_empty() && study.unqualified.iter().all(|gap| matches!(gap,
+            Unqualified::PhysicalSlotSchedule | Unqualified::DirectMountConcurrency
+            | Unqualified::DeviceContextAndSelectedModuleResidency(_)
+            | Unqualified::CoreWeightUploadStaging(_) | Unqualified::ReceiptBinding(_))),
+            "diagnostic requires verified programs, exact capacity and only physical owner gaps");
+        let geometry = self.load_geometry(&study.known)?;
+        Ok((study, geometry))
+    }
+
+    fn load_geometry(&self, solved: &ResolvedPlan) -> Result<MoeLoadGeometry> {
+        let s = self.shape;
         let cfg = &self.model.model.geometry;
         let layers = cfg.layers;
         let modes = &solved.decisions.attention;
@@ -1597,6 +1622,17 @@ impl<'a> QwenMoe<'a> {
             }),
             items,
         };
+        Ok(MoeLoadGeometry { placement, owners, onboard_layers: local })
+    }
+
+    /// Mechanical execution descriptor from an admitted `ResolvedPlan` (no re-solving).
+    pub fn execution(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
+        let s = self.shape;
+        self.receipts
+            .validate_binding(s, &self.budgets, self.expert, self.core)
+            .context("Qwen4 MoE execution requires verified physical receipts")?;
+        let MoeLoadGeometry { placement, owners, onboard_layers: local } = self.load_geometry(solved)?;
+        let cfg = &self.model.model.geometry;
         let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
         let host_budget = self.budgets.iter().find(|b| b.locations.contains(&Location::HOST)).context("host budget")?;
         let memory = HostMemory { total: host_budget.physical_bytes, available: host_budget.available()? };
@@ -1604,7 +1640,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Exact(tokens) => tokens,
             Pin::Auto => self.context.maximum,
         };
-        let remote = s.sparks > 0 && (local.len() < layers || s.mtp_on_sparks);
+        let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
         let host = host_owners(cfg, s, table, memory, context, remote)?;
         let coord_id = self.expert.coordinator_identity();
         let mut graph_reserves = Vec::with_capacity(s.rtx);

@@ -1821,8 +1821,8 @@ and refuses one for a kind of cache the family does not store.
 
 On the private Qwen4 MoE qualification build, the direct daemon engine option
 `--qwen4-moe-preweight-observation PATH` writes an actual, deliberately incomplete
-physical observation to a **new** path after program preload, with no model
-allocation or Ready. It requires one RTX, all routed layers explicitly local,
+physical observation to a **new** path after program preload, without an
+admitted model or Ready. It requires one RTX, all routed layers explicitly local,
 C1, FP8 KV, 64 decode rows and 128 prefill rows, explicit context and pool,
 MTP/vision/graphs/host-prefix-cache off. The command then exits nonzero to
 prevent a diagnostic observation being mistaken for a serving launch. The
@@ -1842,7 +1842,18 @@ the tracked peak, and raw/allocatable/effective sample deltas exactly reconcile
 and the device baseline is restored, it records a partial slot-schedule receipt
 and checks it in the same session against final sampled budgets. This does not
 measure a driver-level transient physical peak or certify operator execution;
-pending code, weight upload and mount concurrency remain unqualified.
+pending code, weight upload and mount concurrency remain unqualified by the
+workspace probe. An additional explicit `--qwen4-moe-probe-full-loader` flag
+requires both diagnostic options. It mounts/pushes all actual dense, embedding,
+PLE and routed expert owners using the shared loader under the exact known
+load-phase owner bounds and live reserve; it drains and discards them without
+building an admitted engine, KV or Ready. It measures actual allocation
+lifetimes/peaks and whole load operations (including concurrent embedding
+mount), and only emits partial upload/mount receipts if actual backings,
+staging peaks, sampled boundaries and final cleanup reconcile. Unexplained
+driver/host residuals keep owners absent; pending serving code remains unknown
+until its exact invocation closure is verified. This is diagnostic work, not
+normal service admission.
 `--qwen4-moe-receipts` is a mutually exclusive reader,
 not a way to replay another process's pre-weight baseline. Normal deployment
 continues to fail closed until actual owner measurements can be obtained and

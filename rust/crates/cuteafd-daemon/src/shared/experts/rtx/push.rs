@@ -729,6 +729,8 @@ impl CoordinatorPush {
         devices: Vec<crate::shared::memory::device::Device<'a>>, catalog: Option<&OfficialV41Catalog>, sparks: usize,
         dense: Option<Result<(Vec<DensePlan>, Vec<D>)>>, beside: impl FnOnce() -> U)
         -> (Result<Option<Vec<Vec<PushedExperts<'a>>>>>, U) {
+        let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation(
+            if dense.is_some() { "core-push-group" } else { "expert-push-group" });
         use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
         let Self { gpus, host, snapshot, dense: slot, driver, socket } = self;
         if devices.len() != gpus.len() || dense.as_ref().is_some_and(|d| d.as_ref()

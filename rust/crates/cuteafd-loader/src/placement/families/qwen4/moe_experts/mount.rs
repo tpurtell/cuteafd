@@ -101,7 +101,7 @@ impl ExpertSources {
             unit[..src.len()].copy_from_slice(src);
             write(offset, &unit[..src.len()])
         })?;
-        let mut bank = ReadBank::new();
+        let mut bank = ReadBank::new()?;
         for layer in &arena.layers {
             for expert in 0..EXPERTS {
                 self.members(arena, layer, expert, |source, windows| {
@@ -312,14 +312,34 @@ fn add_owner(
 struct ReadBank {
     reader: ExpertReader,
     source: Vec<u8>,
+    diagnostic_recorded: bool,
+}
+
+impl Drop for ReadBank {
+    fn drop(&mut self) {
+        if self.diagnostic_recorded {
+            // The capacity is fixed throughout this bank's entire lifetime.
+            // Retire the ledger only after relinquishing its actual backing.
+            let source = std::mem::take(&mut self.source);
+            let address = source.as_ptr() as usize;
+            drop(source);
+            cuteafd_ffi::memory_ledger::record_released(address);
+        }
+    }
 }
 
 impl ReadBank {
-    fn new() -> Self {
-        Self {
-            reader: ExpertReader::default(),
-            source: Vec::with_capacity(SOURCE_STAGING_BYTES),
+    fn new() -> Result<Self> {
+        use cuteafd_ffi::memory_ledger::{self, Space, Tag, load_diagnostic};
+        let _bound = load_diagnostic::host_request(SOURCE_STAGING_BYTES)?;
+        let source = Vec::with_capacity(SOURCE_STAGING_BYTES);
+        let diagnostic_recorded = load_diagnostic::active();
+        if diagnostic_recorded {
+            ensure!(source.capacity() == SOURCE_STAGING_BYTES, "expert source bank extent differs from its diagnostic budget");
+            memory_ledger::record_tagged(Space::Host, -1, source.as_ptr() as usize,
+                source.capacity(), Tag::staging("qwen4moe/mount/source"));
         }
+        Ok(Self { reader: ExpertReader::default(), source, diagnostic_recorded })
     }
 
     fn copy(
@@ -536,7 +556,7 @@ mod tests {
             .inventory()
             .expert_arenas(ExpertHome::Spark { world: 8, rank: 6 }, 0..0, true)?
             .remove(0);
-        let mut bank = ReadBank::new();
+        let mut bank = ReadBank::new()?;
         let mtp_layer = &mtp.layers[0];
         let mut count = 0;
         sources.members(&mtp, mtp_layer, 255, |source, windows| {

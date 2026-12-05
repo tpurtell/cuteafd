@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_loader::placement::{
     families::qwen4::moe_plan::{
         CorePrograms, ExpertPrograms, MeasuredOwners, MeasurementProvenance, Model,
-        PhysicalReceipts, Shape, SlotScheduleReceipt, Unqualified,
+        PhysicalReceipts, Shape, SlotScheduleReceipt, UploadStagingReceipt, MountConcurrencyReceipt, Unqualified,
     },
     planner::{Baseline, Budget, Phase},
 };
@@ -103,6 +103,16 @@ impl DeviceObservation {
         self.reconciles_retained(sample, 0) && self.tracked_pinned_bytes == sample.tracked_pinned_bytes
             && self.host_total_bytes == sample.host_total_bytes
     }
+    pub(super) fn host_delta_matches(&self, sample: &Self, bytes: u64) -> bool {
+        self.host_total_bytes == sample.host_total_bytes
+            && self.host_raw_available_bytes.checked_sub(sample.host_raw_available_bytes) == Some(bytes)
+    }
+    pub(super) fn raw_residual(&self, sample: &Self, tracked: u64) -> i64 {
+        (self.raw_free_bytes as i128 - sample.raw_free_bytes as i128 - tracked as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+    pub(super) fn effective_free(&self) -> u64 { self.effective_free_bytes }
+    pub(super) fn host_free(&self) -> u64 { self.host_raw_available_bytes }
 }
 
 /// Capture the three distinct memory views at an actual phase boundary.
@@ -240,13 +250,17 @@ pub(super) fn write_preweight_observation(
     expert: &ExpertPrograms,
     core: &CorePrograms,
     workspace_probe: Option<impl FnOnce() -> Result<super::engine::WorkspaceProbeObservation>>,
+    full_loader_probe: Option<impl FnOnce() -> Result<super::load_observation::FullLoaderObservation>>,
 ) -> Result<()> {
     ensure!(!path.exists(), "observation output already exists: {}", path.display());
     let provenance = actual_provenance(devices, snapshot, view)?;
     let workspace_observation = workspace_probe.map(|probe| probe()).transpose()?;
+    let full_loader_observation = full_loader_probe.map(|probe| probe()).transpose()?;
     let mut raw = Vec::new();
     let mut final_budgets = budgets.to_vec();
     let mut slot_peak = None;
+    let mut upload_peak = None;
+    let mut mount_peak = None;
     for (rank, device) in devices.iter().enumerate() {
         let sample = sample_device(*device)?;
         ensure!(sample.raw_free_bytes > 0 && sample.allocatable_free_bytes > 0,
@@ -263,6 +277,8 @@ pub(super) fn write_preweight_observation(
         if rank == 0 {
             // Do not bind a probe to an altered live pre-weight baseline.
             slot_peak = workspace_observation.as_ref().and_then(|probe| probe.slot_peak_for(&sample));
+            upload_peak = full_loader_observation.as_ref().and_then(|probe| probe.upload_for(&sample));
+            mount_peak = full_loader_observation.as_ref().and_then(|probe| probe.mount_for(&sample));
         }
         raw.push(sample);
     }
@@ -275,9 +291,15 @@ pub(super) fn write_preweight_observation(
         "host physical total changed during observation");
     host.baseline = Baseline::Sampled { free: host_free, phase: Phase::Load,
         source: "final same-session host sample with process RSS normalization".into() };
+    if raw.first().is_none_or(|sample| sample.host_free() != host_raw_free) {
+        // Ambient host state changed between the final device and host samples.
+        upload_peak = None;
+        mount_peak = None;
+    }
     // Only the actual measured, reconciled single-rank slot allocation is
     // eligible. No assertion of router/sampler/activation numerical execution.
-    // Pending code, full weight upload, and mount concurrency remain absent.
+    // Full-loader candidates below must independently reconcile; pending code
+    // remains absent until the selected serving module closure is verified.
     let mut owners = MeasuredOwners::default();
     if let Some(peak) = slot_peak {
         check_observation_shape(shape, model.geometry().layers)?;
@@ -294,24 +316,41 @@ pub(super) fn write_preweight_observation(
             core_receipt_sha256: core.receipt_sha256().to_owned(),
         });
     }
+    if let Some((pinned, device)) = upload_peak {
+        let role = expert.coordinator_identity();
+        owners.coordinator_upload_staging.insert(0, UploadStagingReceipt {
+            mount_mode: shape.mount_mode, measured_pinned_bytes: pinned, measured_device_bytes: device,
+            manifest_sha256: role.manifest_sha256.clone(), library_sha256: role.library_sha256.clone(),
+        });
+    }
+    if let Some((concurrent, host, pinned)) = mount_peak {
+        owners.mount_concurrency = Some(MountConcurrencyReceipt {
+            mount_mode: shape.mount_mode, rtx: shape.rtx, sparks: shape.sparks,
+            max_concurrent_mounts: concurrent, measured_host_staging_bytes: host,
+            measured_pinned_staging_bytes: pinned, manifest_sha256: expert.coordinator_identity().manifest_sha256.clone(),
+        });
+    }
     let partial = PhysicalReceipts::record_measured(provenance, shape.clone(), expert, core,
         &final_budgets, owners)?;
     // Prove the actual partial receipt is consumed in this same session
     // against the final sampled budgets and pinned pool; never reach startup
     // allocation. The other physical owners must still remain unqualified.
-    let same_session_study = if partial.slot_schedule.is_some() {
+    let slot = partial.slot_schedule.is_some();
+    let upload = partial.coordinator_upload_staging.contains_key(&0);
+    let mount = partial.mount_concurrency.is_some();
+    let same_session_study = if slot || upload || mount {
         let study = model.study_with_receipts(shape, final_budgets.clone(), expert, core, partial.clone())?;
         let gaps = study.unqualified();
+        let loc = cuteafd_loader::placement::planner::Location::coordinator(0);
         ensure!(Some(study.known().pool_tokens) == shape.pool_pin
-            && !gaps.contains(&Unqualified::PhysicalSlotSchedule)
-            && gaps.contains(&Unqualified::DirectMountConcurrency)
-            && gaps.contains(&Unqualified::DeviceContextAndSelectedModuleResidency(
-                cuteafd_loader::placement::planner::Location::coordinator(0)))
-            && gaps.contains(&Unqualified::CoreWeightUploadStaging(
-                cuteafd_loader::placement::planner::Location::coordinator(0))),
-            "same-session partial slot receipt did not preserve exact owner qualification");
+            && gaps.contains(&Unqualified::PhysicalSlotSchedule) != slot
+            && gaps.contains(&Unqualified::DirectMountConcurrency) != mount
+            && gaps.contains(&Unqualified::CoreWeightUploadStaging(loc)) != upload
+            && gaps.contains(&Unqualified::DeviceContextAndSelectedModuleResidency(loc)),
+            "same-session partial full-load receipt did not preserve measured and unknown owner gaps");
         Some(serde_json::json!({"pool_tokens": study.known().pool_tokens,
-            "slot_schedule_accepted": true, "remaining_unqualified": gaps}))
+            "slot_schedule_accepted": slot, "upload_staging_accepted": upload, "mount_concurrency_accepted": mount,
+            "remaining_unqualified": gaps}))
     } else { None };
     let value = serde_json::json!({
         "schema": "qwen4moe.preweight-observation.v1",
@@ -322,6 +361,7 @@ pub(super) fn write_preweight_observation(
         "final_host_sample": {"raw_available_bytes": host_raw_free, "normalized_available_bytes": host_free,
             "total_bytes": host_total},
         "workspace_observation": workspace_observation.as_ref().map(|probe| probe.report()),
+        "full_loader_observation": full_loader_observation.as_ref().map(|probe| probe.report()),
         "same_session_study": same_session_study,
         "final_baseline_slot_peak_bytes": slot_peak,
         "partial_receipt": partial.to_document()?,

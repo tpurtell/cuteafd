@@ -10,6 +10,7 @@
 //! gap between the ledger and `cudaMemGetInfo`.
 
 pub mod fault;
+pub mod load_diagnostic;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};

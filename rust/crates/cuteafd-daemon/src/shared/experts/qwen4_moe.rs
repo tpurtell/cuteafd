@@ -219,6 +219,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         linked: &'p Programs<'a>,
         capacity: usize,
     ) -> Result<Self> {
+        let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("expert-direct-mount");
         let bound = Self::bind(device, plan, registry, linked, capacity)?;
         let mtp = bound.contains_key(&sources.inventory().geometry.layers);
         ensure!(

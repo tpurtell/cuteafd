@@ -31,6 +31,7 @@ impl<'a> PleTable<'a> {
     pub fn load(library: &'a NativeLibrary, checkpoint: &Checkpoint, cfg: &Qwen4Config, layer: usize,
         prefill_rows: usize, prefill_slots: usize, decode_rows: usize) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("ple");
+        let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("ple-mapping");
         let loader = super::weights::Qwen4Loader { library, checkpoint, fp8_decode: false,
             fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(library)), arenas: None };
