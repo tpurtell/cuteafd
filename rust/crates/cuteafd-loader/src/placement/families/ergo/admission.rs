@@ -375,6 +375,32 @@ fn device_buffer(
     Ok(buffer(id, location, bytes, lifetime, category, group, maximum).into_iter().chain(tail).collect())
 }
 
+/// Tails for shared owner groups (selector, Spark intake) whose every
+/// non-view coordinator device allocation is exactly one runtime request.
+/// Applied to those sources only, never to Ergo's multi-request owners.
+fn single_request_tails(components: &[Component], maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let mut tails = Vec::new();
+    for component in components {
+        let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &component.kind
+            else { continue };
+        if template.view.is_some()
+            || !matches!(template.location, Location { device: Device::Coordinator(_), domain: Domain::Device }) {
+            continue;
+        }
+        let [piece] = &component.bytes.0[..] else {
+            return Err(invalid(&format!("{} is not one fixed request", template.id)));
+        };
+        if piece.bytes_per_page != 0 {
+            return Err(invalid(&format!("{} is not one fixed request", template.id)));
+        }
+        if let Some(tail) = backing_tail(&template.id, template.location, template.lifetime,
+            vec![piece.bytes_at_first], maximum)? {
+            tails.push(Component { activation: component.activation.clone(), ..tail });
+        }
+    }
+    Ok(tails)
+}
+
 /// The packed full-layer KV pool: one request of `stride` bytes per page.
 /// Exact below the driver's shared-block boundary, rounded to whole SM120
 /// blocks above it (the same pool form GLM uses for its paged KV).
@@ -728,6 +754,9 @@ impl<'a> ProductionInput<'a> {
             },
         }
         .components(maximum_pages)?;
+        // Selector output and each device sampler plane are one request apiece.
+        let selector_tails = single_request_tails(&components, maximum_pages)?;
+        components.extend(selector_tails);
 
         components.push(Component {
             activation: Activation::always(),
@@ -1252,8 +1281,11 @@ impl<'a> ProductionInput<'a> {
                         requests.extend([slot, slot, route, route]);
                     }
                     let listed = requests.iter().sum::<u64>();
-                    requests.push(partial.checked_sub(listed)
-                        .ok_or_else(|| invalid("local partial requests exceed their owner"))?);
+                    let extra = partial.checked_sub(listed)
+                        .ok_or_else(|| invalid("local partial requests exceed their owner"))?;
+                    if extra > 0 {
+                        requests.push(extra);
+                    }
                     expert_components.extend(backing_tail(&format!("ergo.local_partials.{gpu}.{count}"),
                         Location::coordinator(gpu as u8), Lifetime::RESIDENT, requests, maximum_pages)?);
                 }
@@ -1277,9 +1309,10 @@ impl<'a> ProductionInput<'a> {
                     Location::coordinator(gpu as u8), Lifetime::RESIDENT, vec![expert_arena], maximum_pages)?);
                 if count>0 && exl3_pack[gpu]>0 {
                     let load = Lifetime {first:Phase::Load,last:Phase::Load};
-                    expert_components.extend(buffer(format!("ergo.local_mount.pack.{gpu}.{count}"),
+                    // One transient load allocation (`shared/experts/exl3.rs`).
+                    expert_components.extend(device_buffer(format!("ergo.local_mount.pack.{gpu}.{count}"),
                         Location::coordinator(gpu as u8),exl3_pack[gpu],load,Category::Staging,
-                        "Ergo native packed-unit permutation scratch",maximum_pages));
+                        "Ergo native packed-unit permutation scratch",maximum_pages)?);
                 }
                 if workspace_bytes > 0 {
                     let owner = Allocation::buffer(
@@ -1328,7 +1361,11 @@ impl<'a> ProductionInput<'a> {
                     cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64,load,Category::Staging,"Ergo bounded shared sync upload",maximum_pages));
             }
             if let Some(transport) = transport.as_ref().filter(|_| count < routed_count) {
-                expert_components.extend(transport.components(maximum_pages)?);
+                // Each Spark intake rank plane is one coordinator request.
+                let link = transport.components(maximum_pages)?;
+                let tails = single_request_tails(&link, maximum_pages)?;
+                expert_components.extend(link);
+                expert_components.extend(tails);
             }
             for rank in 0..spark_ranks {
                 let location = Location {
@@ -1890,46 +1927,54 @@ mod tests {
         let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
         let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
         let catalog = input.expert_catalog().unwrap();
-        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
         let context = 262_144u64;
-        let mut pool_facts = crate::placement::PoolFacts::new(
-            Context::resolve(context, Some(context)), None, PAGE_ROWS);
-        pool_facts.memory = cache.geometry.ranks.iter().map(|r| crate::placement::PoolMemory {
-            available_bytes: 512 * GIB,
-            bytes_per_unit: r.persistent_unit_bytes,
-        }).collect();
-        let pool = crate::placement::prepare_pool(pool_facts).unwrap();
-        let mut budgets = (0..2).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
-            crate::placement::reserve::gpu("ergo"),
-            crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
-                .context_bytes)).collect::<Vec<_>>();
-        budgets.extend((0..4).map(|rank| spark_budget(rank, 115 * GIB)));
-        let prefill = PrefillPlan { unit_rows: 1024, waves: 1, span_rows: 1024 };
-        let prepared = ProductionInput {
-            full_format: cache.full_format,
-            sliding_format: cache.sliding_format,
-            cfg: &cfg,
-            core: &core,
-            projections: crate::families::ergo::weight_layout::projections_with_manifest(
-                &cfg, &core, 2, 1024, None).unwrap(),
-            catalog,
-            budgets,
-            host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: 8 << 30,
-                prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
-            prefill,
-            embedding_homes: vec![EmbeddingHome::Device(0)],
-            slots: 16,
-            decode_rows: 64,
-            mark_slots: 2,
-            context,
-            pool,
-            partial_reply_formats: SparkReplyFormats::default(),
-            local: LocalPackage::Installed(134_283_968),
-            fixed: Vec::new(),
-            decode_graphs: true,
-        }
-        .prepare()
-        .unwrap();
+        // Decode rows 48 leave sampler planes (32,768 B per row) off a 2 MiB block.
+        let prepare_with = |gpus: usize, unit_rows: u64| {
+            let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, gpus).unwrap();
+            let mut pool_facts = crate::placement::PoolFacts::new(
+                Context::resolve(context, Some(context)), None, PAGE_ROWS);
+            pool_facts.memory = cache.geometry.ranks.iter().map(|r| crate::placement::PoolMemory {
+                available_bytes: 512 * GIB,
+                bytes_per_unit: r.persistent_unit_bytes,
+            }).collect();
+            let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+            let mut budgets = (0..gpus as u8).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
+                crate::placement::reserve::gpu("ergo"),
+                crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
+                    .context_bytes)).collect::<Vec<_>>();
+            budgets.extend((0..4).map(|rank| spark_budget(rank, 115 * GIB)));
+            let prepared = ProductionInput {
+                full_format: cache.full_format,
+                sliding_format: cache.sliding_format,
+                cfg: &cfg,
+                core: &core,
+                projections: crate::families::ergo::weight_layout::projections_with_manifest(
+                    &cfg, &core, gpus, unit_rows as usize, None).unwrap(),
+                catalog,
+                budgets,
+                host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: 8 << 30,
+                    prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
+                prefill: PrefillPlan { unit_rows, waves: 1, span_rows: unit_rows },
+                embedding_homes: vec![EmbeddingHome::Device(0)],
+                slots: 16,
+                decode_rows: 48,
+                mark_slots: 2,
+                context,
+                pool,
+                partial_reply_formats: SparkReplyFormats::default(),
+                local: LocalPackage::Installed(134_283_968),
+                fixed: Vec::new(),
+                decode_graphs: true,
+            }
+            .prepare()
+            .unwrap();
+            (cache, prepared)
+        };
+        let admit = |prepared: PreparedErgo<'_>, unit_rows: u64| prepared.admit(production_request(
+            Context::resolve(context, Some(context)), None, Onboard::Layers(12),
+            PrefillShape { rows: unit_rows, waves: 1 }, Operation::Serving,
+            Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).unwrap();
+        let (cache, prepared) = prepare_with(2, 1024);
         let all = prepared.recipe.cases.iter().flat_map(|case| &case.value).collect::<Vec<_>>();
         let owner = |id: &str| all.iter().find_map(|c| match &c.kind {
             ComponentKind::Allocation { template, .. } if template.id == id => Some((*c, template.clone())),
@@ -2007,6 +2052,30 @@ mod tests {
                 }
             }
         }
+        // Shared single-request sources: each device sampler plane and each
+        // Spark intake rank plane (128 MiB + 4 KiB) carries its own tail.
+        let samplers = all.iter().filter_map(|c| match &c.kind {
+            ComponentKind::Allocation { template, .. } if template.id.contains(".sampler.")
+                && template.location == Location::coordinator(1) => Some(template.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(samplers.iter().any(|t| t.bytes == 32_768 * 48), "decode-row sampler planes at 48 rows");
+        for sampler in &samplers {
+            expect_tail(&sampler.id, vec![sampler.bytes]);
+        }
+        assert!(samplers.iter().any(|t| !tails(&t.id).is_empty()), "48-row sampler planes leave SM120 slack");
+        let intake = all.iter().filter_map(|c| match &c.kind {
+            ComponentKind::Allocation { template, .. } if template.id.contains("spark-link")
+                && template.id.ends_with(".storage") && template.view.is_none() => Some(template.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let intake = intake.into_iter().map(|t| (t.id.clone(), t)).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(intake.len(), 4, "one intake plane per Spark rank: {:?}", intake.keys());
+        for plane in intake.values() {
+            assert!(plane.location == Location::coordinator(0));
+            assert_eq!(tails(&plane.id), vec![vec![plane.bytes]], "{} backing tail", plane.id);
+            assert!(independent_backing_slack([plane.bytes]).unwrap() > 1 << 20, "~2 MiB per intake rank");
+        }
         // Head owner parity: the native head program has no BLAS handle, BLAS
         // workspace or vocabulary-head workspace owner to plan.
         assert!(owner("ergo.head_workspace").is_none());
@@ -2014,16 +2083,28 @@ mod tests {
         assert!(!all.iter().any(|c| matches!(&c.kind, ComponentKind::Allocation { template, .. }
             if template.group.contains("Ergo target head"))));
         // The planned tails validate and admit.
-        let admitted = prepared.admit(production_request(
-            Context::resolve(context, Some(context)), None, Onboard::Layers(12),
-            PrefillShape { rows: 1024, waves: 1 }, Operation::Serving,
-            Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).unwrap();
+        let admitted = admit(prepared, 1024);
         assert_eq!(admitted.placement.onboard_layers, 12);
         for gpu in 0..2u8 {
             assert!(!admitted.solved.items(Location::coordinator(gpu)).unwrap().iter()
                 .any(|item| item.group.contains("Ergo target head") || item.group.contains("ergo/blas")),
                 "no BLAS owner may be charged for Ergo's native head");
         }
+
+        // One RTX with non-16-row-aligned units: the local partial plane is a
+        // single request with SM120 slack (no empty remainder request) and admits.
+        let (_, single) = prepare_with(1, 1000);
+        let slot = local_partial_bytes(&cfg, 1000) as u64;
+        assert!(independent_backing_slack([slot]).unwrap() > 0);
+        for count in [1usize, 12] {
+            let id = format!("ergo.local_partials.0.{count}");
+            let listed = single.recipe.cases.iter().flat_map(|case| &case.value).filter_map(|c| match &c.kind {
+                ComponentKind::AllocationGranularity(g) => g.backings.iter().find(|b| b.backing == id).map(|b| b.requests.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(listed, vec![vec![slot]], "{id}");
+        }
+        assert_eq!(admit(single, 1000).placement.onboard_layers, 12);
 
         // Runtime identities (daemon): two cache backings per rank, one lane
         // backing, rope as separate cos/sin planes.

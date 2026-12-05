@@ -425,6 +425,7 @@ pub(super) fn with_runtime<T>(
         &cuteafd_loader::placement::planner::ResolvedPlan,
     ) -> Result<T>,
 ) -> Result<T> {
+    refuse_target_head(crate::shared::target_head::TargetHead::configured())?;
     let kv = req.kv;
     let checkpoint = input.checkpoint();
     let cfg = ErgoConfig::from_hf(&checkpoint.config)?;
@@ -891,7 +892,6 @@ pub(super) fn with_runtime<T>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Ergo's target logits always run its native head program (`core_ops.rs`
 /// logits), never the shared BF16 cuBLAS head, so the diagnostic exact
 /// route cannot be honoured. Refuse it instead of silently ignoring it.
@@ -903,6 +903,7 @@ fn refuse_target_head(head: crate::shared::target_head::TargetHead) -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_resolved_settings(
     prefill: PrefillPlan,
     decode: u32,
@@ -941,7 +942,6 @@ fn publish_resolved_settings(
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     let kv = args.validate()?;
     let _ = kv;
-    refuse_target_head(crate::shared::target_head::TargetHead::configured())?;
     let view = args
         .attention
         .selected_view
