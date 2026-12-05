@@ -373,8 +373,15 @@ pub(crate) struct Stream<'a> {
     pub raw: *mut c_void,
 }
 impl<'a> Stream<'a> {
+    #[track_caller]
     pub fn new(device: Device<'a>) -> Result<Self> {
-        Ok(Self { device, raw: device.run(|| device.library.cuda_stream_create())? })
+        let site = std::panic::Location::caller();
+        Ok(Self { device, raw: device.run(|| device.library.cuda_stream_create_at(None, site))? })
+    }
+    #[track_caller]
+    pub fn new_named(device: Device<'a>, owner: &'static str) -> Result<Self> {
+        let site = std::panic::Location::caller();
+        Ok(Self { device, raw: device.run(|| device.library.cuda_stream_create_at(Some(owner), site))? })
     }
     pub(super) fn ready(&self) -> Result<bool> {
         self.device.run(|| unsafe { self.device.library.cuda_stream_query(self.raw) })

@@ -774,27 +774,34 @@ mod tests {
         let configure = unsafe {
             library.lib.get::<unsafe extern "C" fn(i32, i32)>(b"fixture_configure_raw_query_status")?
         };
-        for (device_status, memory_status, expected) in [
-            (-77, 0, "raw device query status -77"),
-            (0, -78, "raw memory query status -78"),
-        ] {
-            unsafe { configure(0, 0); }
-            callback(&fixture(c"cudaMalloc", c"cuda", 2, Some(8192), 0));
-            let sequence = PENDING.with(|pending| pending.borrow().as_ref().unwrap().sequence);
-            unsafe { configure(device_status, memory_status); }
-            let sample = super::super::physical_observation::Sample::read(&library);
-            let sample = serde_json::to_value(sample)?;
-            assert_eq!(sample["error"], expected);
-            assert!(sample["raw_free_bytes"].is_null());
-            assert!(sample["raw_total_bytes"].is_null());
-            let report = take_failure().expect("sampling must not consume the native failure token");
-            assert_eq!(report.sequence, sequence);
-            assert_eq!(report.raw_code, 2);
-            let _ = std::fs::remove_file(&report.path);
-            // Sampling without a pending failure must not fabricate one.
-            let sample = super::super::physical_observation::Sample::read(&library);
-            assert_eq!(serde_json::to_value(sample)?["error"], expected);
-            assert!(take_failure().is_none());
+        for detached in [false, true] {
+            let sample_read = || if detached {
+                super::super::physical_observation::Sample::read_detached(&library.lib)
+            } else {
+                super::super::physical_observation::Sample::read(&library)
+            };
+            for (device_status, memory_status, expected) in [
+                (-77, 0, "raw device query status -77"),
+                (0, -78, "raw memory query status -78"),
+            ] {
+                unsafe { configure(0, 0); }
+                callback(&fixture(c"cudaMalloc", c"cuda", 2, Some(8192), 0));
+                let sequence = PENDING.with(|pending| pending.borrow().as_ref().unwrap().sequence);
+                unsafe { configure(device_status, memory_status); }
+                let sample = sample_read();
+                let sample = serde_json::to_value(sample)?;
+                assert_eq!(sample["error"], expected);
+                assert!(sample["raw_free_bytes"].is_null());
+                assert!(sample["raw_total_bytes"].is_null());
+                let report = take_failure().expect("sampling must not consume the native failure token");
+                assert_eq!(report.sequence, sequence);
+                assert_eq!(report.raw_code, 2);
+                let _ = std::fs::remove_file(&report.path);
+                // Sampling without a pending failure must not fabricate one.
+                let sample = sample_read();
+                assert_eq!(serde_json::to_value(sample)?["error"], expected);
+                assert!(take_failure().is_none());
+            }
         }
         unsafe { configure(0, 0); }
         Ok(())

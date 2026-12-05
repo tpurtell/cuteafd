@@ -1999,10 +1999,22 @@ impl Drop for PinnedBytes {
             return;
         }
         // SAFETY: the source has no readers and this owner retains the module.
-        unsafe { if !self.event.is_null() { let _ = (self.destroy)(self.event); } }
-        memory_ledger::record_free(self.buffer.ptr as usize);
+        if !self.event.is_null() {
+            let trace = memory_ledger::physical_observation::Span::begin_detached(
+                &self.module, "event-destroy", None, None, Some(self.event as usize));
+            // SAFETY: source fence is retired and module is pinned by this owner.
+            let status = unsafe { (self.destroy)(self.event) };
+            if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
+        }
+        let address = self.buffer.ptr as usize;
+        let trace = if memory_ledger::physical_observation::active() {
+            memory_ledger::physical_observation::Span::begin_detached(&self.module, "pinned-free",
+                memory_ledger::allocation_tag(address), Some(self.buffer.bytes), Some(address))
+        } else { None };
+        memory_ledger::record_free(address);
         // SAFETY: exclusive allocation, with all queued readers completed above.
-        unsafe { let _ = (self.free)(&mut self.buffer); }
+        let status = unsafe { (self.free)(&mut self.buffer) };
+        if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
     }
 }
 impl NativeLibrary {
@@ -2899,11 +2911,25 @@ impl NativeLibrary {
         Ok(())
     }
 
+    #[track_caller]
     pub fn cuda_stream_create(&self) -> Result<*mut c_void> {
+        self.cuda_stream_create_at(None, std::panic::Location::caller())
+    }
+
+    /// Named control-plane origin for diagnostic evidence only. Not a memory
+    /// ledger owner or an independently priced backing.
+    #[track_caller]
+    pub fn cuda_stream_create_named(&self, owner: &'static str) -> Result<*mut c_void> {
+        self.cuda_stream_create_at(Some(owner), std::panic::Location::caller())
+    }
+
+    /// Preserve the source site of higher-level device-scoped constructors.
+    pub fn cuda_stream_create_at(&self, owner: Option<&'static str>,
+        site: &'static std::panic::Location<'static>) -> Result<*mut c_void> {
         let _failure_boundary = memory_ledger::fault::boundary();
         let create_fn: CudaStreamCreateFn = self.cuteafd_cuda_stream_create()?;
         let mut cuda_stream = std::ptr::null_mut();
-        let trace = memory_ledger::physical_observation::Span::begin(self, "stream-create", None, None, None);
+        let trace = memory_ledger::physical_observation::Span::begin_at(self, "stream-create", None, None, None, owner, site);
         let status = unsafe { create_fn(&mut cuda_stream) };
         self.status_to_result("cuteafd_cuda_stream_create", status)?;
         let live = LIVE_STREAMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -2912,6 +2938,7 @@ impl NativeLibrary {
         Ok(cuda_stream)
     }
 
+    #[track_caller]
     pub unsafe fn cuda_stream_destroy(&self, cuda_stream: *mut c_void) -> Result<()> {
         let destroy_fn: CudaStreamDestroyFn = self.cuteafd_cuda_stream_destroy()?;
         let trace = memory_ledger::physical_observation::Span::begin(self, "stream-destroy", None, None, Some(cuda_stream as usize));

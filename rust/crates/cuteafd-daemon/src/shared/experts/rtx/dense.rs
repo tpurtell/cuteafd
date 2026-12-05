@@ -303,7 +303,7 @@ impl<'a> DenseArena<'a> {
                     from.checked_add(prior.bytes).is_some_and(|until| end <= from || until <= start)
                 }), "generated load view overlaps delivery or another finish destination");
         }
-        let stream = device.run(|| device.library.cuda_stream_create())?;
+        let stream = device.run(|| device.library.cuda_stream_create_named("shared/coordinator-dense-upload"))?;
         let kernels = match LoadKernels::for_push(device.library, device.id) {
             Ok(kernels) => kernels,
             Err(error) => {

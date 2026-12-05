@@ -53,7 +53,7 @@ impl<'a> RetainedUploads<'a> {
         let storage = HostAllocation::new(device.library, shape.capacity_bytes()?, Tag::staging("shared/token-table-uploads"))?;
         let alias = device.library.cuda_host_buffer_device_alias(storage.buffer)?;
         let events = (0..shape.ranges).map(|_| Event::new(device)).collect::<Result<Vec<_>>>()?;
-        Ok(Self { storage, alias, cursor, events, upload: Stream::new(device)?, previous_reader: Event::new(device)?,
+        Ok(Self { storage, alias, cursor, events, upload: Stream::new_named(device, "shared/token-table-upload")?, previous_reader: Event::new(device)?,
             stream: std::ptr::null_mut(), failed: false, exhaustion_waits: 0 })
     }
 

@@ -3,7 +3,8 @@
 //! can retain backing and unrelated/asynchronous work can affect the counter.
 //! Enabled only by an explicit preweight diagnostic scope.
 use super::Tag;
-use crate::{CUTEAFD_STATUS_OK, NativeLibrary};
+use crate::{CUTEAFD_STATUS_OK, CuteafdStatus, NativeLibrary};
+use std::panic::Location;
 use anyhow::{Context, Result, ensure};
 use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,21 @@ pub struct Sample {
 // the memory-failure callback. Never route sample errors through
 // status_to_result, last_error, failure boundaries or capture_failure: those
 // can consume an unrelated pending native failure token under the trace lock.
-fn raw_device(library: &NativeLibrary) -> Result<i32> {
-    let get = library.cuteafd_cuda_get_device()?;
+/// Borrow either the ordinary library or a detached owner's existing pinned
+/// module. The caller retains the DSO for the entire interval. No Arc back to
+/// NativeLibrary, device rebind, new context owner, or failure bookkeeping.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Library(&'a NativeLibrary),
+    Detached(&'a libloading::Library),
+}
+fn raw_device(source: Source<'_>) -> Result<i32> {
+    type Query = unsafe extern "C" fn(*mut i32) -> CuteafdStatus;
+    let get: Query = match source {
+        Source::Library(library) => library.cuteafd_cuda_get_device()?,
+        // SAFETY: same native ABI; owned detached module outlives this call.
+        Source::Detached(module) => *unsafe { module.get::<Query>(b"cuteafd_cuda_get_device")? },
+    };
     let mut device = -1;
     // SAFETY: native symbol remains pinned by library; output is writable.
     let status = unsafe { get(&mut device) };
@@ -32,8 +46,13 @@ fn raw_device(library: &NativeLibrary) -> Result<i32> {
     ensure!(device >= 0, "raw device query returned invalid ordinal");
     Ok(device)
 }
-fn raw_memory(library: &NativeLibrary) -> Result<(usize, usize)> {
-    let get = library.cuteafd_cuda_memory_info()?;
+fn raw_memory(source: Source<'_>) -> Result<(usize, usize)> {
+    type Query = unsafe extern "C" fn(*mut usize, *mut usize) -> CuteafdStatus;
+    let get: Query = match source {
+        Source::Library(library) => library.cuteafd_cuda_memory_info()?,
+        // SAFETY: raw ABI and the owner's pinned module are valid here.
+        Source::Detached(module) => *unsafe { module.get::<Query>(b"cuteafd_cuda_memory_info")? },
+    };
     let (mut free, mut total) = (0, 0);
     // SAFETY: native symbol is pinned; outputs are distinct writable locals.
     let status = unsafe { get(&mut free, &mut total) };
@@ -43,15 +62,19 @@ fn raw_memory(library: &NativeLibrary) -> Result<(usize, usize)> {
 }
 
 impl Sample {
-    pub(super) fn read(library: &NativeLibrary) -> Self {
+    #[cfg(test)]
+    pub(super) fn read(library: &NativeLibrary) -> Self { Self::sample(Source::Library(library)) }
+    #[cfg(test)]
+    pub(super) fn read_detached(module: &libloading::Library) -> Self { Self::sample(Source::Detached(module)) }
+    fn sample(source: Source<'_>) -> Self {
         // Only the raw query: the logical/allocatable helpers can initialize
         // observer context. Phase boundaries separately record those views.
-        let device = match raw_device(library) {
+        let device = match raw_device(source) {
             Ok(device) => device,
             Err(e) => return Self { device: None, raw_free_bytes: None, raw_total_bytes: None,
                 error: Some(format!("{e:#}")) },
         };
-        match raw_memory(library) {
+        match raw_memory(source) {
             Ok((free,total)) => Self { device: Some(device), raw_free_bytes: Some(free as u64),
                 raw_total_bytes: Some(total as u64), error: None },
             Err(e) => Self { device: Some(device), raw_free_bytes: None, raw_total_bytes: None,
@@ -60,9 +83,21 @@ impl Sample {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+struct Callsite { file: &'static str, line: u32, column: u32 }
+impl Callsite {
+    fn at(site: &'static Location<'static>) -> Self {
+        Self { file: site.file(), line: site.line(), column: site.column() }
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct Interval {
     operation: &'static str,
+    // Control labels identify the actual callsite/constructor, never a new
+    // physical allocation owner. Match destroy by its observed raw handle.
+    control_owner: Option<&'static str>,
+    callsite: Callsite,
     tag: Option<Tag>,
     requested_bytes: Option<usize>,
     address: Option<usize>,
@@ -151,16 +186,36 @@ pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 /// Other traced operations cannot interleave; untraced/asynchronous work may.
 pub(crate) struct Span<'a> {
     state: MutexGuard<'static, Option<Capture>>,
-    library: &'a NativeLibrary,
+    source: Source<'a>,
     operation: &'static str,
+    control_owner: Option<&'static str>,
+    callsite: Callsite,
     tag: Option<Tag>,
     requested_bytes: Option<usize>,
     address: Option<usize>,
     before: Option<Sample>,
 }
 impl<'a> Span<'a> {
+    #[track_caller]
     pub(crate) fn begin(library: &'a NativeLibrary, operation: &'static str, tag: Option<Tag>,
         bytes: Option<usize>, address: Option<usize>) -> Option<Self> {
+        Self::begin_at(library, operation, tag, bytes, address, None, Location::caller())
+    }
+
+    pub(crate) fn begin_at(library: &'a NativeLibrary, operation: &'static str, tag: Option<Tag>,
+        bytes: Option<usize>, address: Option<usize>, control_owner: Option<&'static str>,
+        site: &'static Location<'static>) -> Option<Self> {
+        Self::start(Source::Library(library), operation, tag, bytes, address, control_owner, Callsite::at(site))
+    }
+
+    #[track_caller]
+    pub(crate) fn begin_detached(module: &'a libloading::Library, operation: &'static str,
+        tag: Option<Tag>, bytes: Option<usize>, address: Option<usize>) -> Option<Self> {
+        Self::start(Source::Detached(module), operation, tag, bytes, address, None, Callsite::at(Location::caller()))
+    }
+
+    fn start(source: Source<'a>, operation: &'static str, tag: Option<Tag>, bytes: Option<usize>,
+        address: Option<usize>, control_owner: Option<&'static str>, callsite: Callsite) -> Option<Self> {
         if !active() { return None; }
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let capture = state.as_mut()?;
@@ -168,14 +223,16 @@ impl<'a> Span<'a> {
             capture.skip();
             return None;
         }
-        let before = Sample::read(library);
-        Some(Self { state, library, operation, tag, requested_bytes: bytes, address, before: Some(before) })
+        let before = Sample::sample(source);
+        Some(Self { state, source, operation, control_owner, callsite, tag, requested_bytes: bytes,
+            address, before: Some(before) })
     }
     fn record(&mut self, returned_success: bool) {
         if let Some(before) = self.before.take() {
-            let after = Sample::read(self.library);
+            let after = Sample::sample(self.source);
             if let Some(capture) = self.state.as_mut() {
-                capture.push(Interval { operation: self.operation, tag: self.tag,
+                capture.push(Interval { operation: self.operation, control_owner: self.control_owner,
+                    callsite: self.callsite, tag: self.tag,
                     requested_bytes: self.requested_bytes, address: self.address, before, after, returned_success });
             }
         }
@@ -198,7 +255,7 @@ mod tests {
     fn qwen4_physical_intervals_do_not_promote_unknown_or_raw_peak() {
         let sample = |device, error| Sample { device, raw_free_bytes: None, raw_total_bytes: None, error };
         let mut capture = Capture::new("fixture");
-        capture.push(Interval { operation: "device-alloc", tag: Some(Tag::workspace("fixture/owner")),
+        capture.push(Interval { operation: "device-alloc", control_owner: None, callsite: Callsite::at(Location::caller()), tag: Some(Tag::workspace("fixture/owner")),
             requested_bytes: Some(6), address: Some(10), before: sample(Some(0),Some("unknown".into())),
             after: sample(Some(0),None), returned_success: true });
         capture.skip();
@@ -210,7 +267,7 @@ mod tests {
         let sample = |free| Sample { device: Some(0), raw_free_bytes: Some(free),
             raw_total_bytes: Some(100), error: None };
         for (operation,before,after) in [("device-alloc",90,80),("device-free",80,90)] {
-            capture.push(Interval {operation,tag:Some(Tag::workspace("fixture/owner")),
+            capture.push(Interval {operation,control_owner: None, callsite: Callsite::at(Location::caller()),tag:Some(Tag::workspace("fixture/owner")),
                 requested_bytes:Some(6),address:Some(10),before:sample(before),after:sample(after),returned_success:true});
         }
         assert!(capture.complete_samples);
@@ -280,6 +337,89 @@ mod tests {
         assert!(capture.state_poisoned);
         assert!(!capture.complete_samples());
         assert!(Scope::begin("must-refuse").is_err());
+        Ok(())
+    }
+
+
+    #[test]
+    fn qwen4_detached_pinned_drop_preserves_module_and_raw_interval_order() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_DETACHED_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "memory_ledger::physical_observation::tests::qwen4_detached_pinned_drop_preserves_module_and_raw_interval_order", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            assert!(output.status.success(), "{:?}\n{}\n{}", output.status,
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return Ok(());
+        }
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 16 << 20)?;
+        let tag = Tag::staging("fixture/pinned-drop");
+        // Same real native fixture, no diagnostic scope: no extra raw query
+        // or ownership change on normal constructor/destructor paths.
+        let queries = fixture.memory_queries(&library)?;
+        let normal = library.pinned_bytes(64, tag)?;
+        drop(normal);
+        assert_eq!(fixture.memory_queries(&library)?, queries);
+
+        let scope = Scope::begin("test-detached")?;
+        let pinned = library.pinned_bytes(128, tag)?;
+        let address = pinned.buffer().ptr as usize;
+        let site = line!()+1;
+        let stream = library.cuda_stream_create_named("fixture/copy-stream")?;
+        // SAFETY: the fixture stream owns no work and remains live.
+        unsafe { library.cuda_stream_destroy(stream)?; }
+        drop(library);
+        assert!(fixture.resident()?, "pinned backing retains its module after NativeLibrary drops");
+        drop(pinned);
+        assert!(!fixture.resident()?, "trace must not retain a detached module after free");
+        let capture = scope.finish()?;
+        assert!(capture.complete_samples());
+        assert_eq!(capture.intervals.iter().map(|v| v.operation).collect::<Vec<_>>(),
+            ["pinned-allocate","stream-create","stream-destroy","pinned-free"]);
+        let created = &capture.intervals[1];
+        assert_eq!(created.control_owner, Some("fixture/copy-stream"));
+        assert_eq!(created.callsite.line, site);
+        assert_eq!(created.callsite.file, file!());
+        assert_eq!(created.address, capture.intervals[2].address);
+        let alloc = &capture.intervals[0]; let free = &capture.intervals[3];
+        assert_eq!(alloc.address,Some(address));
+        assert_eq!(free.address,alloc.address);
+        assert_eq!(free.requested_bytes,Some(128));
+        assert_eq!(free.tag,Some(tag));
+        assert!(free.returned_success);
+        assert!(free.callsite.file.ends_with("cuteafd-ffi/src/lib.rs"));
+        assert!(!capture.physical_owner_attribution && capture.physical_transient_peak_bytes.is_none());
+
+        // A detached owner can encounter a raw probe failure when retired on
+        // a different worker. Keep unknown values and native free outcome.
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 16 << 20)?;
+        let pinned = library.pinned_bytes(128, tag)?;
+        let scope = Scope::begin("test-detached-unknown")?;
+        // SAFETY: CPU-only raw status fixture accepts these scalar values.
+        unsafe {
+            let configure = library.lib.get::<unsafe extern "C" fn(i32,i32)>(b"fixture_configure_raw_query_status")?;
+            configure(0,-78);
+        }
+        drop(library);
+        drop(pinned);
+        assert!(!fixture.resident()?);
+        let capture = scope.finish()?;
+        assert!(!capture.complete_samples());
+        assert_eq!(capture.intervals.len(),1);
+        let free = &capture.intervals[0];
+        assert_eq!(free.operation,"pinned-free");
+        assert!(free.returned_success);
+        assert_eq!(free.before.error.as_deref(),Some("raw memory query status -78"));
+        assert_eq!(free.after.error.as_deref(),Some("raw memory query status -78"));
+        assert!(free.before.raw_free_bytes.is_none() && free.after.raw_free_bytes.is_none());
+        assert!(!capture.physical_owner_attribution && capture.physical_transient_peak_bytes.is_none());
+        // Normal runtime did not leave a scope active.
+        assert!(!active());
         Ok(())
     }
 

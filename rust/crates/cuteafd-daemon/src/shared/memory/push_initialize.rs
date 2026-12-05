@@ -210,7 +210,7 @@ impl<'a> Transforms<'a> {
             "push transform scratch exceeds admission"
         );
         let scratch = Allocation::new(device, required, Tag::workspace("experts/push-transforms"))?;
-        let stream = device.run(|| device.library.cuda_stream_create())?;
+        let stream = device.run(|| device.library.cuda_stream_create_named("shared/push-transform-stream"))?;
         Ok(Self {
             device,
             scratch,

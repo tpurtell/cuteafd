@@ -99,7 +99,7 @@ impl<'a> Copies<'a> {
             occupied: BTreeSet::new(),
         };
         for _ in 0..COPY_STREAMS {
-            copies.streams.push(device.run(|| device.library.cuda_stream_create())?);
+            copies.streams.push(device.run(|| device.library.cuda_stream_create_named("shared/push-copy-stream"))?);
         }
         Ok(copies)
     }
