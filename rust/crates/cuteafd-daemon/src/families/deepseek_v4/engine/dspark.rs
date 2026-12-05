@@ -12,7 +12,7 @@
 //! affects draft quality, never the verified output). The last stage's
 //! mHC head, the shared vocabulary head and the Markov head then pick the
 //! drafts greedily on the device.
-use super::{Dev, Engine, UnitSlot, Workspace, LOCAL_EXPERTS, TAP_ROWS};
+use super::{Close, Dev, Engine, UnitSlot, Workspace, LOCAL_EXPERTS, TAP_ROWS};
 use crate::families::deepseek_v4::local::LocalLayer;
 use crate::families::deepseek_v4::metadata::WINDOW;
 use crate::families::deepseek_v4::pool::Placement;
