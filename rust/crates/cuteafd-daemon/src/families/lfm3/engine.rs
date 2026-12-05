@@ -44,12 +44,27 @@ pub struct Capacity {
     pub context: usize,
 }
 
+/// TP2 partial-sum receive slots, alternating per reduction. Before a rank
+/// pushes into the peer's slot S again, it has waited for the peer's push of
+/// slot 1 - S, which the peer queued after its add read slot S. No reverse
+/// DIRECT barrier is needed between consecutive reductions.
+#[derive(Default)]
+struct ReduceSlots(Cell<usize>);
+
+impl ReduceSlots {
+    fn next(&self) -> usize {
+        let slot = self.0.get();
+        self.0.set(1 - slot);
+        slot
+    }
+}
+
 pub struct Engine<'a> {
     // Exchange shutdown precedes retirement of streams and buffers referenced by its queues.
     failed: Cell<bool>,
     graphs: Option<Graphs<'a>>,
     exchange: Option<PeerExchange<'a>>,
-    reduce_slot: Cell<usize>,
+    reduce_slots: ReduceSlots,
     gathered: Option<Allocation<'a>>,
     logits: Allocation<'a>,
     pub(crate) graph_coverage: LaunchCoverage,
@@ -155,7 +170,7 @@ impl<'a> Engine<'a> {
             failed: Cell::new(false),
             graphs: None,
             exchange,
-            reduce_slot: Cell::new(0),
+            reduce_slots: ReduceSlots::default(),
             gathered,
             logits,
             graph_coverage: LaunchCoverage::new(),
@@ -223,9 +238,7 @@ impl<'a> Engine<'a> {
         let Some(x) = self.exchange.as_ref() else {
             return Ok(());
         };
-        // Wait on the incoming push of slot S proves the peer already finished reading the prior slot (1 - S).
-        let slot = self.reduce_slot.get();
-        self.reduce_slot.set(1 - slot);
+        let slot = self.reduce_slots.next();
         let elements = rows * 2048;
         for rank in &self.ranks {
             x.push(rank.index, slot, rank.work.delta.ptr, elements * 2)?;
@@ -885,5 +898,105 @@ impl PrefillHooks for Step<'_, '_> {
     }
     fn commit_unit(&mut self, _: &Unit) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReduceSlots;
+
+    /// One queued operation of `Engine::reduce` on a rank's stream.
+    #[derive(Clone, Copy)]
+    enum Op {
+        /// Copy this rank's partial into the peer's receive slot.
+        Push(usize),
+        /// Block until the peer's next push into this rank's slot lands.
+        Wait(usize),
+        /// `add` reads this rank's receive slot.
+        Read(usize),
+    }
+
+    /// The queue order of `count` reductions as `Engine::reduce` issues them:
+    /// both pushes, then each rank's wait and add.
+    fn reductions(count: usize, mut slot: impl FnMut() -> usize) -> [Vec<Op>; 2] {
+        let mut streams = [Vec::new(), Vec::new()];
+        for _ in 0..count {
+            let slot = slot();
+            for stream in &mut streams {
+                stream.push(Op::Push(slot));
+            }
+            for stream in &mut streams {
+                stream.extend([Op::Wait(slot), Op::Read(slot)]);
+            }
+        }
+        streams
+    }
+
+    /// Every push into a receive slot must happen after the receiver's reads
+    /// of the earlier publications in that slot. Happens-before is in-order
+    /// streams plus each wait joining its matching push (vector clocks).
+    /// Returns the first push that may overwrite a slot the peer still reads.
+    fn overwrite(streams: &[Vec<Op>; 2]) -> Option<String> {
+        type Clock = [usize; 2];
+        let mut at = [0usize; 2];
+        let mut clock: [Clock; 2] = [[0; 2]; 2];
+        // Per (destination rank, slot): every push clock in publication order.
+        let mut pushes: [[Vec<Clock>; 2]; 2] = Default::default();
+        let mut waited = [[0usize; 2]; 2];
+        // Per (rank, slot): (publication index, clock) of every read.
+        let mut reads: [[Vec<(usize, Clock)>; 2]; 2] = Default::default();
+        loop {
+            let mut progressed = false;
+            for rank in 0..2 {
+                let Some(&op) = streams[rank].get(at[rank]) else { continue };
+                let mut now = clock[rank];
+                now[rank] += 1;
+                match op {
+                    Op::Push(slot) => pushes[1 - rank][slot].push(now),
+                    Op::Wait(slot) => {
+                        let Some(push) = pushes[rank][slot].get(waited[rank][slot]) else { continue };
+                        now = [now[0].max(push[0]), now[1].max(push[1])];
+                        waited[rank][slot] += 1;
+                    }
+                    Op::Read(slot) => {
+                        assert!(waited[rank][slot] > 0, "read before any wait");
+                        reads[rank][slot].push((waited[rank][slot] - 1, now));
+                    }
+                }
+                clock[rank] = now;
+                at[rank] += 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        assert!(at.iter().zip(streams).all(|(&i, s)| i == s.len()), "reductions deadlock");
+        for reader in 0..2 {
+            for slot in 0..2 {
+                for (index, push) in pushes[reader][slot].iter().enumerate() {
+                    if let Some((read, _)) = reads[reader][slot]
+                        .iter()
+                        .find(|(read, clock)| *read < index && clock[reader] > push[reader])
+                    {
+                        return Some(format!(
+                            "push {index} into rank {reader} slot {slot} races its read of publication {read}"
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn alternating_reduce_slots_never_overwrite_a_slot_the_peer_still_reads() {
+        // Embedding plus operator and FFN reductions of 24 layers, over three steps.
+        let count = 3 * (1 + 2 * 24);
+        let slots = ReduceSlots::default();
+        let streams = reductions(count, || slots.next());
+        assert_eq!(overwrite(&streams), None);
+        // A single reused slot without the reverse barrier races the peer's add.
+        assert!(overwrite(&reductions(count, || 0)).is_some());
     }
 }
