@@ -362,16 +362,21 @@ impl<'r, 'a> Mounted<'r, 'a> {
         else {
             return Ok(());
         };
-        let per_slot = cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize;
+        // A scratch sequence starts at position 0, so it holds at most one
+        // rollback step and never more than the served context.
+        let per_slot = (cuteafd_loader::families::ergo::cache::SWA_RING_STEP as usize).min(self.shape.context);
+        let page_rows = cuteafd_loader::families::ergo::cache::PAGE_ROWS as usize;
         let started = std::time::Instant::now();
+        let mut warmed = Vec::with_capacity(buckets.len());
         for &rows in &buckets {
-            let page_rows = cuteafd_loader::families::ergo::cache::PAGE_ROWS as usize;
-            let layout = scratch_layout(rows, per_slot, page_rows);
+            let Some(layout) = prewarm_scratch(rows, &buckets, per_slot, self.shape.slots, page_rows) else {
+                tracing::debug!(rows, per_slot, slots = self.shape.slots, "Ergo graph bucket unreachable; not prewarmed");
+                continue;
+            };
             let pages = layout.last().map_or(0, |(_, p)| p.end);
             ensure!(
-                layout.len() <= self.shape.slots && pages <= self.physical_pages,
-                "Ergo graph prewarm bucket {rows} needs {} scratch slots and {pages} pages",
-                layout.len()
+                pages <= self.physical_pages,
+                "Ergo graph prewarm bucket {rows} needs {pages} scratch pages"
             );
             let tokens: Vec<Vec<u32>> = layout.iter().map(|&(n, _)| vec![0; n]).collect();
             let mut placements = layout
@@ -399,9 +404,10 @@ impl<'r, 'a> Mounted<'r, 'a> {
             }
             ensure!(placements.iter().all(|p| p.len == 0), "Ergo graph prewarm committed scratch rows");
             tracing::debug!(rows, passes, "Ergo decode graph bucket prewarmed");
+            warmed.push(rows);
         }
         self.drain_ranks()?;
-        tracing::info!(?buckets, elapsed = ?started.elapsed(), "Ergo decode graph prewarm completed on scratch state");
+        tracing::info!(buckets = ?warmed, elapsed = ?started.elapsed(), "Ergo decode graph prewarm completed on scratch state");
         Ok(())
     }
     fn drain_ranks(&self) -> Result<()> {
@@ -1800,6 +1806,21 @@ fn scratch_layout(rows: usize, per_slot: usize, page_rows: usize) -> Vec<(usize,
         .collect()
 }
 
+/// Scratch sequences that pad to `bucket`: live rows fill up to `slots`
+/// sequences of at most `per_slot` rows each and the step pads the rest.
+/// `None` when no admitted live row count reaches this bucket.
+fn prewarm_scratch(
+    bucket: usize,
+    buckets: &[usize],
+    per_slot: usize,
+    slots: usize,
+    page_rows: usize,
+) -> Option<Vec<(usize, Range<usize>)>> {
+    let live = bucket.min(per_slot.checked_mul(slots)?);
+    (live > 0 && super::graphs::bucket_rows(live, buckets) == bucket)
+        .then(|| scratch_layout(live, per_slot, page_rows))
+}
+
 impl Drop for Mounted<'_, '_> {
     fn drop(&mut self) {
         crate::shared::decode_graph::fatal_drain(self.shutdown(), "Ergo mounted owner drop");
@@ -1840,12 +1861,27 @@ mod tests {
             assert_eq!(layout.iter().map(|(n, _)| n).sum::<usize>(), rows);
             assert!(layout.iter().all(|(n, p)| *n <= 64 && p.len() == n.div_ceil(64)));
         }
+        // A short served context caps every scratch sequence: 64 rows used to
+        // land in one 64-row sequence past a 20-row context. Two slots reach
+        // 40 live rows, which pad to the reachable 64-row bucket.
+        use super::prewarm_scratch;
+        let buckets = [1, 4, 8, 16, 32, 64];
+        assert!(scratch_layout(32, 64, 64).iter().any(|(n, _)| *n > 20));
+        for (bucket, slots, live) in [(32, 2, 32), (64, 2, 40), (64, 4, 64), (16, 1, 16), (32, 1, 20)] {
+            let layout = prewarm_scratch(bucket, &buckets, 20, slots, 64).unwrap();
+            assert!(layout.len() <= slots && layout.iter().all(|(n, _)| *n <= 20));
+            assert_eq!(layout.iter().map(|(n, _)| n).sum::<usize>(), live);
+        }
+        // One 20-row slot pads to 32 at most: the 64-row bucket is skipped, not failed.
+        assert!(prewarm_scratch(64, &buckets, 20, 1, 64).is_none());
+        assert_eq!(prewarm_scratch(64, &buckets, 64, 1, 64).unwrap(), vec![(64, 0..1)]);
         // Rank-local prewarm honours GRAPH_PREWARM through the shared startup scope.
         let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let prewarm = source.split("    pub(crate) fn prewarm_graphs(").nth(1).unwrap()
             .split("\n    fn ").next().unwrap();
         assert!(prewarm.contains("decode_graph::sites::startup(super::graphs::spans())"));
         assert!(prewarm.contains("VerifyMode::Decode") && prewarm.contains("self.complete()"));
+        assert!(prewarm.contains(".min(self.shape.context)"), "scratch rows must respect the served context");
         assert!(!prewarm.contains("accept"), "prewarm must never commit scratch rows");
     }
 

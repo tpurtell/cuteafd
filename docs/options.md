@@ -702,7 +702,7 @@ accepts `auto` or `heads` (`context` and `layers` are refused). `EMBEDDING`
 defaults to automatic GPU/host admission when unset and accepts explicit `gpu`
 or `host`. `DECODE_ROWS` accepts `auto` or an integer up to 64; `PREFILL_WAVES`
 accepts `1` to `3`; `PREFILL_PACKING` requires `unrestricted`; `GRAPH_PREWARM`
-defaults to `on`: startup runs scratch decode steps for every decode row bucket
+defaults to `on`: startup runs scratch decode steps for every reachable decode row bucket
 until no new graph is captured (`off` skips this rank-local prewarm; every Ergo
 graph segment is rank-local). Decode graphs are charged the provisional,
 unmeasured planning envelope (1,536 MiB on one RTX, 1,792 MiB per rank on two)
