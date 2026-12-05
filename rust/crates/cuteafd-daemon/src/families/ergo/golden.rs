@@ -842,6 +842,8 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
         max_sequences,
         decode_rows: args.decode_rows,
         prefill,
+        // One sequence at a time: no packed prefill to cap.
+        packing: Default::default(),
         kv,
         decode_graphs: args.decode_graphs(),
         prefix: &prefix,
