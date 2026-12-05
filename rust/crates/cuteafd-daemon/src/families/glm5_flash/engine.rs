@@ -4312,7 +4312,7 @@ impl<'a> GlmfEngine<'a> {
         ensure!(tables.decode, "decode primitive received prefill tables");
         let decode_workspace = self.decode_workspace_of(0)?;
         let w = decode_workspace.as_ref().context("decode workspace")?;
-        ensure!(t <= w.rows && logit_rows <= t, "step exceeds the workspace");
+        ensure!(t > 0 && t <= w.rows && logit_rows <= t, "step exceeds the workspace");
         self.context_unit.set(0);
         self.context_reuse.set(false);
         self.prepare_route_checks(&[t])?;
