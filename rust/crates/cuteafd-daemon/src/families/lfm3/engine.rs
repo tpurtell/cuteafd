@@ -1,7 +1,8 @@
 //! Private RTX target execution over packed units with one alternating two-slot exchange.
 use super::{
-    batch::Tables,
-    graphs::{Graphs, Key, Part},
+    backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
+    batch::{decode_stride_ladder, Tables},
+    graphs::{decode_step_keys, Graphs, Key},
     prefix::Prefix,
     programs::RankPrograms,
     rank::Rank,
@@ -14,9 +15,7 @@ use crate::shared::{
     decode_graph::{
         self,
         census::LaunchCoverage,
-        decode_page_stride,
         device::Cycle,
-        ROW_BUCKETS,
     },
     memory::{
         device::{Allocation, Device, Stream},
@@ -290,25 +289,21 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// Capture canonical bucketed decode/verify graphs at startup when `GRAPH_PREWARM=on`.
+    /// Capture every decode graph serving can replay at startup when `GRAPH_PREWARM=on`:
+    /// [`prewarm_geometries`] for this pool, admitted context and `decode_rows`.
     /// Under `GRAPH_PREWARM=off`, `sites::startup(false)` returns `None`, skipping startup capture
     /// cleanly so first-touch lazy runtime capture handles live traffic.
     pub fn prewarm_graphs(&self, decode_rows: usize) -> Result<()> {
-        if self.graphs.is_none() || decode_rows == 0 {
+        let Some(graphs) = self.graphs.as_ref() else {
+            return Ok(());
+        };
+        if decode_rows == 0 {
             return Ok(());
         }
         let Some(_startup) = decode_graph::sites::startup(false) else {
             return Ok(());
         };
         let lead = &self.ranks[0];
-        let mut buckets: Vec<usize> = ROW_BUCKETS
-            .into_iter()
-            .filter(|&b| b <= decode_rows)
-            .collect();
-        if !buckets.contains(&decode_rows) {
-            buckets.push(decode_rows);
-            buckets.sort_unstable();
-        }
         let make_tables = |bucket: usize, stride: usize| Tables {
             decode: true,
             positions: vec![-1; bucket],
@@ -336,30 +331,29 @@ impl<'a> Engine<'a> {
         )?;
         self.drain()?;
 
-        let min_stride = decode_page_stride(
-            1,
+        let plan = prewarm_geometries(
+            decode_rows,
+            VERIFY_ROWS_PER_SEQUENCE,
             lead.cache.layout.pages,
-            lead.work.context.div_ceil(64),
+            lead.work.context,
         );
-        for &bucket in &buckets {
-            let t0 = make_tables(bucket, 0);
-            let zeros = vec![0u32; bucket];
-            let _ = self.verify_and_head_with(
-                &t0,
-                &zeros,
-                &[],
-                Some(Cycle::Decode),
-                true,
-                0..bucket,
-                bucket,
-                "decode",
-                1,
-                bucket,
-            )?;
-            if bucket > 1 || buckets.len() == 1 {
-                let ts = make_tables(bucket, min_stride);
+        let full = self.full_attention_layers();
+        let keys = plan
+            .iter()
+            .flat_map(|&(rows, stride)| decode_step_keys(&full, self.ranks.len(), rows, stride))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        tracing::info!(
+            geometries = plan.len(),
+            keys_per_rank = keys,
+            "LFM3 decode graph prewarm"
+        );
+        graphs.warm(|| {
+            for &(bucket, stride) in &plan {
+                let tables = make_tables(bucket, stride);
+                let zeros = vec![0u32; bucket];
                 let _ = self.verify_and_head_with(
-                    &ts,
+                    &tables,
                     &zeros,
                     &[],
                     Some(Cycle::Decode),
@@ -371,9 +365,19 @@ impl<'a> Engine<'a> {
                     bucket,
                 )?;
             }
-        }
-        self.drain()?;
-        Ok(())
+            Ok(())
+        })?;
+        self.drain()
+    }
+
+    /// Full-attention layers, the only ones whose graphs key the page-table stride.
+    fn full_attention_layers(&self) -> Vec<bool> {
+        self.ranks[0]
+            .weights
+            .blocks
+            .iter()
+            .map(|b| is_full_attention(&b.operator))
+            .collect()
     }
 
     pub fn forward_mode(
@@ -558,12 +562,7 @@ impl<'a> Engine<'a> {
         };
         if let Some(bank) = graphs.filter(|_| self.ranks.len() == 1) {
             let rank = &self.ranks[0];
-            let key = Key {
-                part: Part::Target,
-                rows: tokens.len(),
-                table_stride: tables.table_stride,
-                prev_ffn: defer_last_finish,
-            };
+            let key = Key::target(tokens.len(), tables.table_stride, defer_last_finish);
             bank.run(
                 0,
                 &rank.stream,
@@ -669,12 +668,7 @@ impl<'a> Engine<'a> {
             for rank in &self.ranks {
                 let work = || rank_head(rank, None);
                 if let Some(bank) = graphs.filter(|_| can_graph) {
-                    let key = Key {
-                        part: Part::Head,
-                        rows: count,
-                        table_stride: 0,
-                        prev_ffn: finish_layer.is_some(),
-                    };
+                    let key = Key::head(count, finish_layer.is_some());
                     bank.run(
                         rank.index,
                         &rank.stream,
@@ -725,12 +719,7 @@ impl<'a> Engine<'a> {
         } else {
             let work = || rank_head(lead, Some(out));
             if let Some(bank) = graphs.filter(|_| can_graph) {
-                let key = Key {
-                    part: Part::Head,
-                    rows: count,
-                    table_stride: 0,
-                    prev_ffn: finish_layer.is_some(),
-                };
+                let key = Key::head(count, finish_layer.is_some());
                 bank.run(
                     0,
                     &lead.stream,
@@ -752,6 +741,33 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
+}
+
+fn is_full_attention(operator: &super::weights::Operator<'_>) -> bool {
+    matches!(operator, super::weights::Operator::Gqa { sliding: false, .. })
+}
+
+/// Every `(padded rows, table stride)` a graphed decode step can run, ascending.
+/// A step of `n` live rows pads to `bucket_rows(n, decode_rows)`. One sequence
+/// (`n <= rows_per_sequence`) keeps a broadcast stride-zero table; two or more
+/// key a stride from [`decode_stride_ladder`] (`Tables::new`/`decode_stride`).
+pub(super) fn prewarm_geometries(
+    decode_rows: usize,
+    rows_per_sequence: usize,
+    pool_pages: usize,
+    context: usize,
+) -> Vec<(usize, usize)> {
+    let single = (1..=rows_per_sequence.min(decode_rows)).map(|n| (bucket_rows(n, decode_rows), 0));
+    let ladder = decode_stride_ladder(pool_pages, context);
+    let packed = (2..=decode_rows).flat_map(|n| {
+        let rows = bucket_rows(n, decode_rows);
+        ladder.iter().map(move |&stride| (rows, stride))
+    });
+    single
+        .chain(packed)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The target has one local dense lane. Every packed member retains its own
@@ -815,20 +831,11 @@ impl PrefillHooks for Step<'_, '_> {
             };
             let work = || rank.operator_partial(layer, tables, prev_ffn.then_some(sum));
             if let Some(bank) = self.graphs {
-                let full = matches!(
-                    rank.weights.blocks[layer].operator,
-                    super::weights::Operator::Gqa { sliding: false, .. }
-                );
-                let stride = if full { tables.table_stride } else { 0 };
+                let full = is_full_attention(&rank.weights.blocks[layer].operator);
                 bank.run(
                     rank.index,
                     &rank.stream,
-                    Key {
-                        part: Part::Operator(layer),
-                        rows,
-                        table_stride: stride,
-                        prev_ffn,
-                    },
+                    Key::operator(layer, rows, tables.table_stride, full, prev_ffn),
                     self.prewarm,
                     (&e.graph_coverage, self.mode, "operator"),
                     work,
@@ -855,12 +862,7 @@ impl PrefillHooks for Step<'_, '_> {
                 bank.run(
                     r.index,
                     &r.stream,
-                    Key {
-                        part: Part::Ffn(layer),
-                        rows,
-                        table_stride: 0,
-                        prev_ffn: false,
-                    },
+                    Key::ffn(layer, rows),
                     self.prewarm,
                     (&e.graph_coverage, self.mode, "ffn"),
                     work,
@@ -904,6 +906,131 @@ impl PrefillHooks for Step<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::ReduceSlots;
+
+    mod prewarm {
+        use super::super::prewarm_geometries;
+        use crate::families::lfm3::{
+            backend::{bucket_rows, VERIFY_ROWS_PER_SEQUENCE},
+            batch::{Placement, Tables},
+            graphs::{decode_step_keys, Key},
+        };
+        use crate::shared::prefill_pipeline::UnitSegment;
+        use anyhow::Result;
+        use std::collections::{BTreeSet, HashSet};
+
+        /// Official LFM3-1.7B schedule: full attention at these 6 of 24 layers.
+        fn full_layers() -> Vec<bool> {
+            (0..24).map(|l| [4, 8, 12, 16, 20, 23].contains(&l)).collect()
+        }
+
+        /// Stride of a decode table whose members' widest needs `pages` pages,
+        /// built and widened by the serving path (`Tables::new` + `decode_stride`).
+        fn serving_stride(members: usize, pages: usize, pool: usize, context: usize) -> Result<usize> {
+            let segment = |sequence: usize, row: usize, end: usize| UnitSegment {
+                sequence,
+                rows: row..row + 1,
+                tokens: end - 1..end,
+                prompt_end: false,
+                snapshot: false,
+                head: false,
+            };
+            let ids: Vec<u32> = (0..pages as u32).collect();
+            let segments: Vec<_> = (0..members)
+                .map(|m| segment(m, m, if m == 0 { pages * 64 } else { 1 }))
+                .collect();
+            let ring = cuteafd_core::prefix::swa_ring(256, 64, 64).unwrap();
+            let mut tables = Tables::new(&segments, members, context, ring, pool, members, |id| {
+                Ok(Placement { slot: id, pages: &ids })
+            })?;
+            tables.decode = true;
+            tables.decode_stride(pool, context)?;
+            Ok(tables.table_stride)
+        }
+
+        /// Every geometry the serving decode path can produce: `members` sequences of
+        /// up to `per_sequence` rows each, padded by `bucket_rows`, whose widest member
+        /// needs any page count the context and pool admit.
+        fn serving_geometries(
+            decode_rows: usize,
+            per_sequence: usize,
+            pool: usize,
+            context: usize,
+        ) -> Result<BTreeSet<(usize, usize)>> {
+            let widest = context.div_ceil(64).min(pool);
+            let single: BTreeSet<usize> = (1..=widest)
+                .map(|p| serving_stride(1, p, pool, context))
+                .collect::<Result<_>>()?;
+            assert_eq!(single, BTreeSet::from([0]), "one sequence broadcasts its table");
+            let packed: BTreeSet<usize> = (1..=widest)
+                .map(|p| serving_stride(2, p, pool, context))
+                .collect::<Result<_>>()?;
+            let mut out = BTreeSet::new();
+            for members in 1..=decode_rows {
+                for rows in members..=(members * per_sequence).min(decode_rows) {
+                    let padded = bucket_rows(rows, decode_rows);
+                    if members == 1 {
+                        out.insert((padded, 0));
+                    } else {
+                        out.extend(packed.iter().map(|&s| (padded, s)));
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn keys(geometries: &BTreeSet<(usize, usize)>, world: usize) -> HashSet<Key> {
+            let full = full_layers();
+            geometries
+                .iter()
+                .flat_map(|&(rows, stride)| decode_step_keys(&full, world, rows, stride))
+                .collect()
+        }
+
+        #[test]
+        fn prewarm_keys_equal_every_key_serving_can_produce() -> Result<()> {
+            // (context, pool pages, decode rows, verify rows per sequence)
+            let cases = [
+                (262_144, 1 << 20, 64, VERIFY_ROWS_PER_SEQUENCE),
+                (32_768, 1 << 20, 64, VERIFY_ROWS_PER_SEQUENCE),
+                (262_144, 1000, 24, VERIFY_ROWS_PER_SEQUENCE),
+                (8_192, 4096, 1, VERIFY_ROWS_PER_SEQUENCE),
+                (2_048, 4096, 4, VERIFY_ROWS_PER_SEQUENCE),
+                // A drafter would verify several rows of one sequence on stride zero.
+                (32_768, 1 << 20, 64, 4),
+            ];
+            for (context, pool, decode_rows, per_sequence) in cases {
+                let planned: BTreeSet<_> =
+                    prewarm_geometries(decode_rows, per_sequence, pool, context).into_iter().collect();
+                let served = serving_geometries(decode_rows, per_sequence, pool, context)?;
+                assert_eq!(planned, served, "context={context} pool={pool} rows={decode_rows}");
+                for world in [1, 2] {
+                    assert_eq!(keys(&planned, world), keys(&served, world), "world={world}");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn no_draft_prewarm_keys_stride_zero_only_at_one_row() {
+            assert_eq!(VERIFY_ROWS_PER_SEQUENCE, 1);
+            let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144);
+            let zero: Vec<_> = plan.iter().filter(|g| g.1 == 0).collect();
+            assert_eq!(zero, [&(1, 0)]);
+            assert!(plan.iter().all(|&(rows, stride)| (rows == 1) == (stride == 0)));
+            let strides: BTreeSet<_> = plan.iter().map(|g| g.1).filter(|&s| s > 0).collect();
+            assert_eq!(strides, BTreeSet::from([64, 128, 256, 512, 1024, 2048, 4096]));
+            // Native 256K context: TP1 1 + 3 x 7 targets + 4 heads; TP2 per rank
+            // 49 at one row, then 18 stride-free operators + 6 x 7 full operators
+            // + 24 FFNs + 1 head per padded bucket.
+            let geometries = plan.into_iter().collect();
+            assert_eq!(keys(&geometries, 1).len(), 26);
+            assert_eq!(keys(&geometries, 2).len(), 49 + 3 * (18 + 6 * 7 + 24 + 1));
+            let short: BTreeSet<_> =
+                prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 32_768).into_iter().collect();
+            assert_eq!(keys(&short, 1).len(), 17);
+            assert_eq!(keys(&short, 2).len(), 49 + 3 * (18 + 6 * 4 + 24 + 1));
+        }
+    }
 
     /// One queued operation of `Engine::reduce` on a rank's stream.
     #[derive(Clone, Copy)]

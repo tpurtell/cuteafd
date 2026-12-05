@@ -63,8 +63,7 @@ impl Tables {
             return Ok(());
         }
         let old = self.table_stride;
-        let new =
-            crate::shared::decode_graph::decode_page_stride(old, pool_pages, context.div_ceil(64));
+        let new = decode_table_stride(old, pool_pages, context);
         ensure!(new >= old, "LFM3 decode table exceeds admitted page width");
         if new != old {
             let rows = self.positions.len();
@@ -189,6 +188,32 @@ impl Tables {
         }
         Ok(tables)
     }
+}
+
+/// Decode page-table stride of a multi-segment table whose widest member
+/// needs `pages` pages, in a pool of `pool_pages` at the admitted `context`.
+/// Serving (`Tables::decode_stride`) and graph prewarm both use this rule.
+pub fn decode_table_stride(pages: usize, pool_pages: usize, context: usize) -> usize {
+    crate::shared::decode_graph::decode_page_stride(
+        pages,
+        pool_pages,
+        context.div_ceil(PAGE_ROWS as usize),
+    )
+}
+
+/// Every multi-segment decode stride serving can produce, ascending: the
+/// image of [`decode_table_stride`] over each widest-member page count that
+/// fits both the admitted context and the pool and passes the
+/// `Tables::decode_stride` width check.
+pub fn decode_stride_ladder(pool_pages: usize, context: usize) -> Vec<usize> {
+    let widest = context.div_ceil(PAGE_ROWS as usize).min(pool_pages);
+    (1..=widest)
+        .map(|pages| (pages, decode_table_stride(pages, pool_pages, context)))
+        .filter(|&(pages, stride)| stride >= pages)
+        .map(|(_, stride)| stride)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Split decisions use the absolute position of the query. Group adjacent

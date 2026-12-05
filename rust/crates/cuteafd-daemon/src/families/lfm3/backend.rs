@@ -544,6 +544,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         bucket_rows(rows, self.decode_rows)
     }
+    fn max_verify_rows_per_sequence(&self) -> Option<usize> {
+        Some(VERIFY_ROWS_PER_SEQUENCE)
+    }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> Deferred {
         let contexts = contexts.to_vec();
         Deferred::new(
@@ -619,6 +622,11 @@ impl<'a> Backend<'a> for Runtime<'a> {
         Ok(())
     }
 }
+
+/// Verify rows one sequence contributes to a decode step, anchor included.
+/// LFM3 has no drafter (`Drafts::None`), so the scheduler verifies one row per
+/// sequence; graph prewarm keys single-segment (stride-zero) tables on it.
+pub(crate) const VERIFY_ROWS_PER_SEQUENCE: usize = 1;
 
 pub(crate) fn bucket_rows(rows: usize, decode_rows: usize) -> usize {
     crate::shared::decode_graph::row_bucket(rows).min(decode_rows)

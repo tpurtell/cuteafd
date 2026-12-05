@@ -48,6 +48,80 @@ pub struct Key {
     pub prev_ffn: bool,
 }
 
+impl Key {
+    /// TP1 whole-model target. Decode folds the last finish into `Head`.
+    pub(super) fn target(rows: usize, table_stride: usize, prev_ffn: bool) -> Self {
+        Self { part: Part::Target, rows, table_stride, prev_ffn }
+    }
+    /// TP2 operator. Only full attention reads the page table, so other
+    /// layers key stride zero and share graphs across strides.
+    pub(super) fn operator(
+        layer: usize,
+        rows: usize,
+        table_stride: usize,
+        full: bool,
+        prev_ffn: bool,
+    ) -> Self {
+        Self {
+            part: Part::Operator(layer),
+            rows,
+            table_stride: if full { table_stride } else { 0 },
+            prev_ffn,
+        }
+    }
+    pub(super) fn ffn(layer: usize, rows: usize) -> Self {
+        Self { part: Part::Ffn(layer), rows, table_stride: 0, prev_ffn: false }
+    }
+    pub(super) fn head(rows: usize, prev_ffn: bool) -> Self {
+        Self { part: Part::Head, rows, table_stride: 0, prev_ffn }
+    }
+}
+
+/// Keys one rank runs for a graphed decode step of `rows` padded rows at
+/// `table_stride` (`Engine::verify_and_head_with`). `full[layer]` marks
+/// full-attention layers; `world` is the rank count.
+pub(super) fn decode_step_keys(full: &[bool], world: usize, rows: usize, table_stride: usize) -> Vec<Key> {
+    let mut keys = if world == 1 {
+        vec![Key::target(rows, table_stride, true)]
+    } else {
+        full.iter()
+            .enumerate()
+            .flat_map(|(layer, &full)| {
+                [
+                    Key::operator(layer, rows, table_stride, full, layer > 0),
+                    Key::ffn(layer, rows),
+                ]
+            })
+            .collect()
+    };
+    keys.push(Key::head(rows, true));
+    keys
+}
+
+/// Startup prewarm issues one cycle per geometry back to back. The shared
+/// controller refuses a new capture batch until the previous one is measured,
+/// so every prewarm cycle drains and polls (as dense Qwen does while warming).
+#[derive(Default)]
+struct Warming(Cell<bool>);
+
+impl Warming {
+    fn scope<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.set(true);
+        let result = body();
+        self.0.set(false);
+        result
+    }
+    fn active(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// A completed cycle drains every rank and polls the controller after a
+/// first-touch eager launch, for a census boundary, and on every prewarm cycle.
+fn drains_at_boundary(first_touch: bool, census: bool, warming: bool) -> bool {
+    first_touch || census || warming
+}
+
 #[derive(Clone, Copy)]
 struct Limits {
     layers: usize,
@@ -111,6 +185,7 @@ pub struct Graphs<'a> {
     touched: Vec<RefCell<HashSet<Key>>>,
     eager: Vec<RefCell<HashSet<Key>>>,
     first_touch: FirstTouchGate,
+    warming: Warming,
     cycle: Cell<Cycle>,
     cycles: RefCell<EventCycles<'a>>,
     limits: Limits,
@@ -167,10 +242,16 @@ impl<'a> Graphs<'a> {
             touched,
             eager,
             first_touch: FirstTouchGate::default(),
+            warming: Warming::default(),
             cycle: Cell::new(Cycle::Other),
             cycles: RefCell::new(EventCycles::new(lib, &event_streams)?),
             limits,
         }))
+    }
+
+    /// Run startup prewarm with a drain and poll at every cycle boundary.
+    pub(super) fn warm<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.warming.scope(body)
     }
 
     pub fn cycle<T>(
@@ -210,7 +291,7 @@ impl<'a> Graphs<'a> {
                 unsafe {
                     events.complete()?;
                 }
-                if first_touch || census {
+                if drains_at_boundary(first_touch, census, self.warming.active()) {
                     let started = std::time::Instant::now();
                     for r in ranks {
                         r.stream.drain()?;
@@ -488,6 +569,36 @@ mod tests {
                 prev_ffn: true,
             })
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn warming_drains_and_polls_every_prewarm_cycle() -> Result<()> {
+        // Serving drains only after a first touch or for a census boundary.
+        assert!(!drains_at_boundary(false, false, false));
+        assert!(drains_at_boundary(true, false, false));
+        assert!(drains_at_boundary(false, true, false));
+        // Prewarm marks keys touched without a first touch: warming alone drains.
+        assert!(drains_at_boundary(false, false, true));
+
+        let warming = Warming::default();
+        assert!(!warming.active());
+        let seen = warming.scope(|| Ok(warming.active()))?;
+        assert!(seen && !warming.active());
+        assert!(warming.scope(|| -> Result<()> { anyhow::bail!("capture failed") }).is_err());
+        assert!(!warming.active(), "a failed prewarm leaves serving undrained");
+
+        // The cycle boundary consults the flag, and prewarm captures run inside it.
+        let graphs = include_str!("graphs.rs");
+        let graphs = &graphs[..graphs.find("#[cfg(test)]").unwrap()];
+        assert!(graphs.contains("if drains_at_boundary(first_touch, census, self.warming.active()) {"));
+        let engine = include_str!("engine.rs");
+        let prewarm = &engine[engine.find("pub fn prewarm_graphs").unwrap()..];
+        let prewarm = &prewarm[..prewarm.find("\n    }\n").unwrap()];
+        let warm = prewarm.find("graphs.warm(||").expect("prewarm runs inside Graphs::warm");
+        let captures = prewarm.matches("Some(Cycle::Decode)").count();
+        assert_eq!(captures, 1);
+        assert!(prewarm.find("Some(Cycle::Decode)").unwrap() > warm);
         Ok(())
     }
 
