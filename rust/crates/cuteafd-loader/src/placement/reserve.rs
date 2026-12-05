@@ -81,6 +81,15 @@ pub const DEEPSEEK_V41: u64 = 0;
 pub const MIMO_V2: u64 = 0;
 /// Ergo. Zero placeholder constant until full runtime serving memory is measured.
 pub const ERGO: u64 = 0;
+/// LFM3 (RTX-only). Inherited: none; the family was ported after the
+/// 2026-11 reserve campaign and never had a hardcoded headroom. Its admission
+/// (`families/lfm3/admission.rs`) charges every startup owner by name: the
+/// per-rank weight arena and its tail, workspace, paged KV, convolution/SWA
+/// state, prefix marks, the TP2 peer exchange, the logit buffers, the device
+/// selector and the provisional decode-graph allowance. Startup reconciles the
+/// engine's retained owners against that plan before readiness. No Ready
+/// residual has been measured yet; 0 until one is.
+pub const LFM3: u64 = 0;
 
 /// The family's `FAMILY_RESERVE` constant by family id.
 pub fn family_constant(family: &str) -> u64 {
@@ -96,6 +105,7 @@ pub fn family_constant(family: &str) -> u64 {
         "deepseek_v41" => DEEPSEEK_V41,
         "mimo_v2" => MIMO_V2,
         "ergo" => ERGO,
+        "lfm3" => LFM3,
         _ => 0,
     }
 }
@@ -353,7 +363,7 @@ mod tests {
     #[test]
     fn family_constants_default_to_zero_and_policy_overrides() {
         for family in ["glm5", "mistral_large4", "glm5_flash", "kimi_k3", "muse_spark", "step5", "qwen4",
-            "qwen3_5", "deepseek_v4", "deepseek_v41", "mimo_v2"] {
+            "qwen3_5", "deepseek_v4", "deepseek_v41", "mimo_v2", "ergo", "lfm3"] {
             assert_eq!(gpu(family), family_constant(family) + cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING, "{family}");
         }
         MemoryPolicy { family_reserve: Some(5), ..Default::default() }.scoped(|| {

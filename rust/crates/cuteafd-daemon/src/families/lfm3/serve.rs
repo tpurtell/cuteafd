@@ -17,7 +17,7 @@ use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::{
     families::lfm3::{admission as shared_admission, cache::KvFormats},
-    placement::planner::Context as ContextLimit,
+    placement::planner::{self as p, Context as ContextLimit},
     plan::{families::lfm3::LFM3, Checkpoint, Family},
     serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
 };
@@ -233,6 +233,68 @@ fn publish_provenance(
     Ok(())
 }
 
+/// Prefix the engine's retained-owner inventory puts before each admitted owner ID.
+const RETAINED: &str = "lfm3.retained.";
+
+/// Reconcile the engine's physical device owners against the admitted plan
+/// before readiness: every admitted weight arena and `lfm3.r*` device owner is
+/// retained once, on its admitted GPU, at its admitted bytes, and nothing else
+/// is. The alternating peer exchange receives into `peer.recv.{slot}`; its
+/// slots together are the admitted `peer.recv` owner. Selector, pinned upload
+/// and host owners are outside the engine census.
+fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &[p::Receipt]) -> Result<()> {
+    use std::collections::BTreeMap;
+    let mut expected = BTreeMap::new();
+    for owner in planned.iter().filter(|owner| {
+        owner.view.is_none()
+            && owner.location.domain == p::Domain::Device
+            && (owner.group == "weight arena" || owner.id.starts_with("lfm3.r"))
+    }) {
+        ensure!(
+            expected.insert(owner.id.as_str(), (owner.location, owner.bytes)).is_none(),
+            "duplicate admitted LFM3 owner {}",
+            owner.id
+        );
+    }
+    let mut actual = BTreeMap::<String, (p::Location, u64)>::new();
+    for receipt in receipts.iter().filter(|r| r.allocation.view.is_none()) {
+        let owner = &receipt.allocation;
+        let id = owner.id.strip_prefix(RETAINED).unwrap_or(&owner.id);
+        let id = match id.rsplit_once(".peer.recv.") {
+            Some((rank, slot)) if slot.parse::<usize>().is_ok() => format!("{rank}.peer.recv"),
+            _ => id.to_string(),
+        };
+        let (location, bytes) = actual.entry(id.clone()).or_insert((owner.location, 0));
+        ensure!(*location == owner.location, "LFM3 retained owner {id} spans GPUs");
+        *bytes = bytes
+            .checked_add(owner.bytes)
+            .context("LFM3 retained owner extent overflow")?;
+    }
+    let mut drift = Vec::new();
+    for (id, &(location, bytes)) in &actual {
+        match expected.get(id.as_str()) {
+            None => drift.push(format!("{id} retains {bytes} B on {location:?} unadmitted")),
+            Some(&(admitted_location, admitted)) if (admitted_location, admitted) != (location, bytes) => {
+                drift.push(format!(
+                    "{id} retains {bytes} B on {location:?}, admitted {admitted} B on {admitted_location:?}"
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    for (id, (_, bytes)) in &expected {
+        if !actual.contains_key(*id) {
+            drift.push(format!("{id} admitted {bytes} B but not retained"));
+        }
+    }
+    ensure!(
+        drift.is_empty(),
+        "LFM3 runtime inventory differs from admission: {}",
+        drift.join("; ")
+    );
+    Ok(())
+}
+
 fn console_layout(
     args: &Args,
     model: &str,
@@ -413,6 +475,11 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 formats,
                 &admitted.capacity,
             )?;
+            reconcile_runtime_inventory(
+                &admitted.plan.facts.allocations,
+                &engine.inventory(&devices)?.receipts,
+            )?;
+            crate::shared::memory_report::release_load_staging(&library)?;
             engine.enable_graphs(&graph_policy)?;
             engine.prewarm_graphs(decode_rows)?;
             let graph_reserve_str = if graph_policy.iter().all(|r| r.bytes == 0) {
@@ -612,6 +679,87 @@ mod tests {
             }
         }
         assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+        Ok(())
+    }
+
+    /// Receipts are named exactly as `Engine::inventory` names them on TP2;
+    /// physical GPUs 3 and 5 are logical ranks 0 and 1.
+    #[test]
+    fn runtime_inventory_reconciles_every_engine_owner_against_admission() -> Result<()> {
+        use crate::shared::memory::receipts::Inventory;
+        use cuteafd_core::memory_layout::Category;
+        let gpu = p::Location::coordinator;
+        let owner = |id: &str, location, bytes| {
+            p::Allocation::buffer(id, location, bytes, p::Lifetime::RESIDENT, Category::Workspace, "test")
+        };
+        let slot = 4096 * 4096;
+        let mut planned = Vec::new();
+        for rank in 0..2u8 {
+            planned.push(p::Allocation::buffer(
+                format!("lfm3/target/rtx{rank}"),
+                gpu(rank),
+                1 << 30,
+                p::Lifetime::RESIDENT,
+                Category::Weights,
+                "weight arena",
+            ));
+            for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
+                ("marks", 1 << 20), ("peer.recv", 2 * slot), ("peer.control", 256), ("peer.abort", 256)] {
+                planned.push(owner(&format!("lfm3.r{rank}.{name}"), gpu(rank), bytes));
+            }
+            planned.push(owner(&format!("lfm3.r{rank}.upload.tokens"), p::Location::PINNED, 4096));
+        }
+        planned.push(owner("lfm3.r0.f32-logits", gpu(0), 64 * 128_000 * 4));
+        planned.push(owner("lfm3.r0.gathered-logits", gpu(0), 64 * 128_000 * 2));
+        planned.push(owner("selector.device", gpu(0), 4096));
+
+        let physical = [3, 5];
+        let receipts = |skip: &str, extra: Option<&str>| -> Result<Vec<p::Receipt>> {
+            let devices = p::CoordinatorDevices::new(&physical)?;
+            let mut retained =
+                Inventory::new(devices, "lfm3.retained", p::Lifetime::RESIDENT, Category::Workspace, "retained");
+            let mut address = 0;
+            let mut buffer = |device_id, bytes: u64| {
+                address += 1u64 << 40;
+                cuteafd_ffi::CuteafdDeviceBuffer { ptr: address as *mut _, bytes: bytes as usize, device_id, flags: 0 }
+            };
+            let mut arenas = Vec::new();
+            for (rank, &device) in physical.iter().enumerate() {
+                let arena = buffer(device, 1 << 30);
+                arenas.push(p::Receipt { allocation: planned[rank * 9].clone(), address: arena.ptr as u64 });
+                for (name, bytes) in [("workspace", 3 << 20), ("full", 5 << 20), ("active", 7 << 20),
+                    ("marks", 1 << 20), ("peer.recv.0", slot), ("peer.recv.1", slot), ("peer.control", 256),
+                    ("peer.abort", 256)] {
+                    let name = format!("lfm3.r{rank}.{name}");
+                    if name != skip {
+                        retained.device(&name, buffer(device, bytes))?;
+                    }
+                }
+            }
+            retained.device("lfm3.r0.f32-logits", buffer(3, 64 * 128_000 * 4))?;
+            retained.device("lfm3.r0.gathered-logits", buffer(3, 64 * 128_000 * 2))?;
+            if let Some(name) = extra {
+                retained.device(name, buffer(5, 4096))?;
+            }
+            Ok(arenas.into_iter().chain(retained.receipts).collect())
+        };
+        reconcile_runtime_inventory(&planned, &receipts("", None)?)?;
+
+        let error = |planned: &[p::Allocation], receipts: Vec<p::Receipt>| {
+            format!("{:#}", reconcile_runtime_inventory(planned, &receipts).unwrap_err())
+        };
+        // One receive slot charged for two allocated.
+        let mut single = planned.clone();
+        single.iter_mut().find(|o| o.id == "lfm3.r1.peer.recv").unwrap().bytes = slot;
+        assert!(error(&single, receipts("", None)?)
+            .contains(&format!("lfm3.r1.peer.recv retains {} B", 2 * slot)));
+        assert!(error(&planned, receipts("lfm3.r0.marks", None)?)
+            .contains("lfm3.r0.marks admitted 1048576 B but not retained"));
+        assert!(error(&planned, receipts("", Some("lfm3.r1.scratch"))?)
+            .contains("lfm3.r1.scratch retains 4096 B"));
+        let mut moved = planned.clone();
+        moved.iter_mut().find(|o| o.id == "lfm3.r0.f32-logits").unwrap().location = gpu(1);
+        assert!(error(&moved, receipts("", None)?).contains("lfm3.r0.f32-logits retains"));
         Ok(())
     }
 
