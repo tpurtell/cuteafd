@@ -1616,6 +1616,25 @@ mod weight_representation_tests {
         assert!(probe_moe_spark_preweight_samples(&["not-an-addr".into()], std::time::Duration::from_secs(1)).is_err());
         Ok(())
     }
+
+    /// The MoE teardown requires sole ownership of each stream (`Rc::into_inner`); the
+    /// engine owns its clones, so no other local clone may outlive the constructor (#328:
+    /// a function-scoped `engine_ranks` failed every golden arm after its work finished).
+    #[test]
+    fn moe_engine_teardown_holds_no_stream_clone_past_the_engine() {
+        let source = include_str!("mod.rs");
+        // Leading newlines keep these patterns from matching this test's own literals.
+        let body = source.split_once("\n    fn with_moe_engine_media<T>(").unwrap().1
+            .split_once("\n    fn load_moe_owners<'a>(").unwrap().0;
+        let (before, rest) = body.split_once("let mut engine = {").unwrap();
+        let (scoped, after) = rest.split_once("\n        };").unwrap();
+        assert!(scoped.contains("let engine_ranks") && scoped.contains("std::rc::Rc::clone(stream)"));
+        for outside in [before, after] {
+            assert!(!outside.contains("Rc::clone(stream") && !outside.contains("Rc::clone(&stream"));
+        }
+        let teardown = after.find("Rc::into_inner(stream)").unwrap();
+        assert!(after.find("drop(engine);").unwrap() < teardown);
+    }
 }
 
 fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV41Catalog>> {
@@ -2172,28 +2191,32 @@ impl Opened {
                 &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref(), |_, _| Ok(()))?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
-        let engine_ranks: Vec<_> = devices
-            .iter()
-            .copied()
-            .zip(programs.iter())
-            .zip(streams.iter())
-            .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
-            .collect();
-        let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(
-            &self.library,
-            self.cfg.clone(),
-            model_weights,
-            ple,
-            &exec.owners,
-            &engine_ranks,
-            max_context,
-            args.prefill_rows,
-            pool.div_ceil(engine::PAGE_ROWS),
-            args.slots,
-            plan.decode_rows,
-            args.kv_format,
-            embedding,
-        )?;
+        // The engine keeps its own stream clones; scope the constructor's rank list so
+        // its clones are gone by the `Rc::into_inner` teardown below.
+        let mut engine = {
+            let engine_ranks: Vec<_> = devices
+                .iter()
+                .copied()
+                .zip(programs.iter())
+                .zip(streams.iter())
+                .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
+                .collect();
+            engine::Qwen4Engine::new_placed_with_decode_rows(
+                &self.library,
+                self.cfg.clone(),
+                model_weights,
+                ple,
+                &exec.owners,
+                &engine_ranks,
+                max_context,
+                args.prefill_rows,
+                pool.div_ceil(engine::PAGE_ROWS),
+                args.slots,
+                plan.decode_rows,
+                args.kv_format,
+                embedding,
+            )?
+        };
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
         engine.prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
