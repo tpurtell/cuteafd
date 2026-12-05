@@ -329,7 +329,6 @@ pub(crate) fn resolve_decode_graph_buckets(
 /// supports `*d_live_rows` (zero wasted compute or writes on `live_rows..bucket_rows`) AND
 /// the segment passes bitwise `spec == decode` invariance across bucket widths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by W1/W2 family bucket rollouts (#300).
 pub(crate) enum BucketedTailCapturePolicy {
     /// Default canonical policy: keep drafters, taps, LM head, and greedy selection outside
     /// the bucketed graph at exact `live_rows`.
@@ -337,10 +336,10 @@ pub(crate) enum BucketedTailCapturePolicy {
     ExactRowOutsideGraph,
     /// Opt-in exception: capture inside the bucketed graph only when every op in that
     /// tail/drafter segment supports `*d_live_rows` and passes bitwise `spec == decode`.
+    #[allow(dead_code)] // Opt-in exception available to W1/W2 family bucket rollouts (#300).
     LiveInsideGraph,
 }
 
-#[allow(dead_code)] // Consumed by W1/W2 family bucket rollouts (#300).
 impl BucketedTailCapturePolicy {
     /// Validates whether `self` is permitted for `segment` given whether all in-graph ops
     /// support `*d_live_rows` and bitwise `spec == decode` invariance is verified.

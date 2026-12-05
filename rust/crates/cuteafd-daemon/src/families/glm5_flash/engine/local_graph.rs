@@ -192,7 +192,7 @@ impl<'a> GlmfEngine<'a> {
         tables: &StepTables, tables1: &StepTables, actual_rows: usize, bucket_rows: usize,
         bucketed: bool, logit_rows: usize)
         -> Result<Option<DeviceLogits>> {
-        debug_assert!(!BucketedTailCapturePolicy::ExactRowOutsideGraph.captures_in_bucketed_graph());
+        let capture_tail_in_graph = !bucketed || Self::TAIL_CAPTURE_POLICY.captures_in_bucketed_graph();
         let layers = &self.weights.layers;
         let t = actual_rows;
         let graph_rows = if bucketed { bucket_rows } else { t };
@@ -231,13 +231,13 @@ impl<'a> GlmfEngine<'a> {
                         self.run("mhc_post", &[("x", w.delta.buffer.ptr), ("residual", w.streams[1].buffer.ptr),
                             ("prev_post", w.post.buffer.ptr), ("prev_comb", w.comb.buffer.ptr),
                             ("out", w.streams[0].buffer.ptr)], &[seg_scalar])?;
-                        if !bucketed {
+                        if capture_tail_in_graph {
                             if let Some(prev) = index.checked_sub(1) { self.local_tap(prev, w, t)?; }
                         }
                         if head {
                             self.run("head", &[("streams", w.streams[0].buffer.ptr),
                                 ("weight", self.weights.norm.buffer.ptr), ("out", w.x.buffer.ptr)], &[seg_scalar])?;
-                            if !bucketed {
+                            if capture_tail_in_graph {
                                 self.logits(w, t, t, true)?;
                                 self.select_greedy(w, t)?;
                             }
@@ -249,7 +249,7 @@ impl<'a> GlmfEngine<'a> {
                         self.pre(w, &w.streams[0], layer, graph_scalar)?;
                     } else {
                         self.post_pre_on(0, w, w.delta.buffer.ptr, 1, layer, "attn", "input_norm", graph_scalar, cap)?;
-                        if !bucketed { self.local_tap(index - 1, w, t)?; }
+                        if capture_tail_in_graph { self.local_tap(index - 1, w, t)?; }
                     }
                     self.attention(0, w, index, layer, graph_scalar, cap, tables, None)?;
                     self.post_pre_on(0, w, w.delta.buffer.ptr, 0, layer, "ffn", "post_norm", graph_scalar, cap)?;
@@ -263,7 +263,7 @@ impl<'a> GlmfEngine<'a> {
                     }
                 };
                 if index == layers.len() && !head { segment()?; } else { self.replay(key, segment)?; }
-                if bucketed {
+                if !capture_tail_in_graph {
                     if let Some(prev) = index.checked_sub(1) { self.local_tap(prev, w, t)?; }
                     if index == layers.len() && head {
                         self.logits(w, t, t, true)?;
@@ -318,7 +318,7 @@ impl<'a> GlmfEngine<'a> {
                 } else {
                     let prev_out = self.local_add_prev_ffn(0, w, index - 1, graph_rows)?;
                     self.post_pre_on(0, w, prev_out, 1, layer0, "attn", "input_norm", graph_scalar, cap)?;
-                    if !bucketed { self.local_tap(index - 1, w, t)?; }
+                    if capture_tail_in_graph { self.local_tap(index - 1, w, t)?; }
                 }
                 if is_context_mla {
                     self.context_local_produce_score(0, w, index, layer0, graph_scalar, cap, tables)
@@ -326,7 +326,7 @@ impl<'a> GlmfEngine<'a> {
                     self.attention(0, w, index, layer0, graph_scalar, cap, tables, None)
                 }
             })?;
-            if bucketed && index > 0 {
+            if !capture_tail_in_graph && index > 0 {
                 self.local_tap(index - 1, w, t)?;
             }
 
@@ -673,7 +673,7 @@ impl<'a> GlmfEngine<'a> {
             self.run("mhc_post", &[("x", out), ("residual", w.streams[1].buffer.ptr),
                 ("prev_post", w.post.buffer.ptr), ("prev_comb", w.comb.buffer.ptr),
                 ("out", w.streams[0].buffer.ptr)], &[tail_scalar])?;
-            if !bucketed {
+            if capture_tail_in_graph {
                 if let Some(last) = layers.len().checked_sub(1) {
                     self.local_tap(last, w, t)?;
                 }
@@ -681,7 +681,7 @@ impl<'a> GlmfEngine<'a> {
             if head {
                 self.run("head", &[("streams", w.streams[0].buffer.ptr),
                     ("weight", self.weights.norm.buffer.ptr), ("out", w.x.buffer.ptr)], &[tail_scalar])?;
-                if !bucketed {
+                if capture_tail_in_graph {
                     self.logits(w, t, t, true)?;
                     self.select_greedy(w, t)?;
                 }
@@ -689,7 +689,7 @@ impl<'a> GlmfEngine<'a> {
             Ok(())
         };
         if !head { tail_segment()?; } else { self.replay(tail_key, tail_segment)?; }
-        if bucketed {
+        if !capture_tail_in_graph {
             if let Some(last) = layers.len().checked_sub(1) {
                 self.local_tap(last, w, t)?;
             }

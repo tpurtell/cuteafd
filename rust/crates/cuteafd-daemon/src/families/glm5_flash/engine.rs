@@ -2002,6 +2002,10 @@ impl<'a> GlmfEngine<'a> {
     /// `--decode-graphs false` keeps the eager oracle available.
     pub(crate) fn set_decode_graphs(&mut self, enabled: bool) { self.use_graphs = enabled; }
 
+    /// Canonical tail/drafter capture policy for GLM 5.3 Flash under bucketed decode graphs.
+    pub(super) const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
+        BucketedTailCapturePolicy::ExactRowOutsideGraph;
+
     /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
     /// extended with `[96, 128]` for wide decode) after peer, core, native, and attention placement
     /// are attached. Returns whether bucketed decode graphs are active.
@@ -2024,6 +2028,9 @@ impl<'a> GlmfEngine<'a> {
                 check_bucket_thresholds(buckets, &thresholds)
             },
         )?;
+        if active {
+            Self::TAIL_CAPTURE_POLICY.validate("glm5_flash tail", false, true)?;
+        }
         self.decode_buckets_active.set(active);
         Ok(active)
     }

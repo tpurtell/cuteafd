@@ -159,6 +159,10 @@ pub(crate) fn start_worker(args: crate::cli::NativeServeArgs)
 
 fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
     args.expert_usage_enabled()?;
+    ensure!(
+        args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
+        "deepseek_v41: --decode-graph-buckets=on is not yet qualified for serve-native; use auto or off"
+    );
     cuteafd_core::concurrency::validate("deepseek_v41", u64::from(args.concurrency))?;
     ensure!(args.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
         "V4.1 uses built-in bounded replay for partial matches; --prefix-partial is MiMo-only");
@@ -1413,6 +1417,33 @@ mod tests {
                 "module loading belongs to the shared measured window, not the family");
             assert!(!source.contains(concat!("ProgramSet::", "module_bytes")),
                 "the offline program-count estimate never prices the served runtime base");
+        }
+    }
+
+    #[test]
+    fn normalize_serving_fails_closed_on_unqualified_decode_graph_buckets_on() {
+        use clap::Parser;
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            args: crate::cli::NativeServeArgs,
+        }
+        let mut on = Wrap::parse_from([
+            "cuteafd", "--snapshot", "/tmp/unused", "--native-lib", "/tmp/unused.so",
+            "--decode-graph-buckets", "on",
+        ]).args;
+        assert_eq!(on.decode_graph_buckets, DecodeGraphBuckets::On);
+        let err = super::normalize_serving(&mut on).unwrap_err();
+        assert!(format!("{err:#}").contains("--decode-graph-buckets=on is not yet qualified"), "{err:#}");
+
+        for value in ["auto", "off"] {
+            let mut ok = Wrap::parse_from([
+                "cuteafd", "--snapshot", "/tmp/unused", "--native-lib", "/tmp/unused.so",
+                "--decode-graph-buckets", value,
+            ]).args;
+            super::normalize_serving(&mut ok).unwrap_or_else(|e| panic!("value={value} failed: {e:#}"));
         }
     }
 }
