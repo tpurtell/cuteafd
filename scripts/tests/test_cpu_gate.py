@@ -1594,3 +1594,17 @@ def test_each_checkout_has_its_own_test_policy(tmp_path):
     script.write_text("FULL_TESTS = arbitrary_call()\n")
     with pytest.raises((ValueError, KeyError)):
         gate.test_policy(source, args)
+
+
+def test_relaxed_summary_says_no_placement_publication_matches():
+    record = {'task': 't', 'verdict': 'failed', 'head': 'a' * 40, 'dirty': False, 'suites': [
+        {'suite': 'cargo', 'status': 'failed', 'failed': 21,
+         'placement_inputs': {'all': {'key': 'k' * 64, 'how': None, 'path': None},
+                              'v4': {'key': 'unknown', 'how': None, 'path': None}}}]}
+    text = gate.render(record)
+    assert f"No placement publication matches inputs key {'k' * 16} (all)" in text
+    assert 'matches inputs key unknown (v4)' in text
+    assert 'failures (about 21) are expected until master publishes at landing' in text
+    assert gate.NO_MATCHING_INPUTS['all'] in text and 'export-placement-inputs.py' in text
+    record['suites'][0]['placement_inputs']['all'] = {'key': 'k' * 64, 'how': 'latest', 'path': '/p/share/PROGRAMS.json'}
+    assert 'No placement publication matches inputs key kkkk' not in gate.render(record)

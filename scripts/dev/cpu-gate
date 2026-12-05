@@ -1745,6 +1745,13 @@ def render(record):
             entry = placement.get(kind)
             if entry and entry.get('path'):
                 lines.append(f"\nPlacement inputs ({kind}): `{entry['path']}` ({entry['how']}, key {entry['key'][:16]})")
+            elif entry and entry.get('key') and entry.get('matches') is not False:
+                # Relaxed mode runs anyway, with the tests pointed at a path that cannot exist.
+                key = entry['key'] if entry['key'] == 'unknown' else entry['key'][:16]
+                lines.append(f"\nNo placement publication matches inputs key {key} ({kind}): the placement-reading "
+                             f"tests ran against {NO_MATCHING_INPUTS[kind]}, so their failures (about 21) are expected "
+                             f"until master publishes at landing. To clear them now, publish one from this commit: "
+                             f"{EXPORT_COMMANDS[kind]}, then rerun.")
     for suite in record['suites']:
         if suite.get('failing'):
             lines += ['', f"## Failing {suite['suite']} ids", *[f'- {i}' for i in suite['failing']]]

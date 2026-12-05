@@ -852,7 +852,10 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let chats = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
         let windows = Arc::new(Mutex::new(Vec::<(f64, Option<f64>)>::new()));
+        let marks = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let queried = Arc::new(Mutex::new(Vec::<f64>::new()));
         let (stop, seen_chats, seen_windows) = (done.clone(), chats.clone(), windows.clone());
+        let (seen_marks, seen_queries) = (marks.clone(), queried.clone());
         let server = std::thread::spawn(move || {
             let zero = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -888,8 +891,13 @@ mod tests {
                             "usage":{"prompt_tokens":20, "completion_tokens":4}});
                         ("200 OK", "text/event-stream", format!("data: {event}\n\ndata: [DONE]\n\n"))
                     }
-                    "/v1/thermal" => ("200 OK", "application/json", json!({"available": true, "now_s": now()}).to_string()),
+                    "/v1/thermal" => {
+                        let at = now();
+                        seen_marks.lock().unwrap().push(at);
+                        ("200 OK", "application/json", json!({"available": true, "now_s": at}).to_string())
+                    }
                     p if p.starts_with("/v1/thermal?from=") => {
+                        seen_queries.lock().unwrap().push(now());
                         let query = &p["/v1/thermal?from=".len()..];
                         let (from, to) = match query.split_once("&to=") {
                             Some((from, to)) => (from.parse::<f64>().unwrap(), Some(to.parse::<f64>().unwrap())),
@@ -921,11 +929,27 @@ mod tests {
         let steady: Vec<_> = windows.iter().filter_map(|&(from, to)| Some((from, to?))).collect();
         assert_eq!(steady.len(), 1, "{windows:?}");
         let (from, to) = steady[0];
-        // The verdict's bounds are request 0's completion and request 3's send on
-        // the server's clock, 100 ms inside the run's fill and drain.
-        assert!((from - chats[0].1).abs() < 0.05, "from {from} vs first completion {}", chats[0].1);
-        assert!((to - chats[3].0).abs() < 0.05, "to {to} vs last send {}", chats[3].0);
+        // The client maps its own timeline onto the server's thermal clock from a
+        // mark taken just before the run, so the bounds' absolute values drift
+        // with scheduling delay under load. Assert only what holds whatever the
+        // delay: the mark never lands after the run's start, so each bound is at
+        // or before its true position, and every bound is separated from the
+        // fill and drain by the server's own 100 ms per request.
         let window = point.sustained.as_ref().unwrap();
+        let mark = *marks.lock().unwrap().last().unwrap();
+        let query = queried.lock().unwrap()[0];
+        // Fill: the window opens after request 0 completed (>= 100 ms in).
+        assert!(window.start_s >= 0.1, "{window:?}");
+        assert!(from >= mark + window.start_s - 1e-9, "from {from} mark {mark} {window:?}");
+        // Steady state spans the two requests between the first completion and
+        // the last send.
+        assert!(window.elapsed_s >= 0.2, "{window:?}");
+        // Drain: the window closes before request 3 (>= 100 ms) finished and the
+        // query was made.
+        assert!(to <= query - 0.1 + 1e-9, "to {to} vs window query at {query}");
+        assert!(from < to);
+        // Server order is fill, steady state, drain.
+        assert!(chats.windows(2).all(|pair| pair[0].1 <= pair[1].0 + 1e-9), "{chats:?}");
         assert!((to - from - window.elapsed_s).abs() < 1e-6);
         let throttle = point.throttle.as_ref().unwrap();
         assert_eq!(throttle.verdict, crate::throttle::Verdict::Clean);
