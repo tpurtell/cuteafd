@@ -476,7 +476,7 @@ mod tests {
         ] {
             // Min takes the planned waves with the drafter on or off; max holds one unit.
             let arms: &[(bool, &str, &str)] = if sparks == 0 {
-                &[(false, "1024", "1"), (true, "128", "1"), (true, "1024", "1"), (true, "2752", "1")]
+                &[(false, "1024", "1"), (true, "128", "1"), (true, "2048", "1"), (true, "2752", "1")]
             } else {
                 &[(false, "1024", "1"), (true, "128", "1"), (true, "2752", "1"), (true, "2752", "3"),
                     (false, "2752", "3"), (true, "2048", "4"), (true, "128", "3")]
@@ -725,11 +725,11 @@ mod tests {
                 }
             }
         }
-        // The automatic shapes (max 1024 x 1, min 2752 x 3) take the layout's working set:
+        // The automatic shapes (max 2048 x 1, min 2752 x 3) take the layout's working set:
         // 188 MiB on 1 RTX + 2 Sparks, 282/280 MiB on the ranks of 2 RTX.
         for (shape, gpus, sparks, hard_mib, unit, waves) in [
             (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, vec![188u64], 2752, 3),
-            (vec!["--split-device", "1"], 2, 0, vec![282, 280], 1024, 1),
+            (vec!["--split-device", "1"], 2, 0, vec![282, 280], 2048, 1),
         ] {
             let mut extra = shape;
             extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--max-sequences", "64", "--mla-kv-cache", "fp8"]);
@@ -787,14 +787,14 @@ mod tests {
         // Smaller state banks change captured pointers/extents; they require a new census.
         // Until measured, use the existing unmeasured-family envelope.
         for c in ["1", "4", "16", "17", "32"] {
-            // The automatic 1024-row unit and explicit ones alike.
+            // The automatic 2048-row unit and explicit ones alike.
             for rows in [None, Some("64"), Some("128"), Some("4096")] {
                 let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c];
                 extra.extend(rows.map(|rows| ["--prefill-rows", rows]).into_iter().flatten());
                 let args = args(&extra)?;
                 let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                     vec![], Default::default())?;
-                assert_eq!(prefill.unit_rows, rows.map_or(Ok(1024), str::parse::<u64>)?);
+                assert_eq!(prefill.unit_rows, rows.map_or(Ok(2048), str::parse::<u64>)?);
                 assert_eq!(
                     request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
                     vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],

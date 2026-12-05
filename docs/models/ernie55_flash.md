@@ -10,7 +10,10 @@ the six MLA-DSA layers, `DRAFT_KV_CACHE=fp8` for the bundled dSpark drafter and
 On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to `layers`:
 each GPU owns the records and indexer keys of three MLA-DSA layers, and HCA
 splits heads. `GRAPH_PREWARM` defaults to `off` for ERNIE, so rank-local decode
-and verify graph sites capture on first use. Options and limits:
+and verify graph sites capture on first use. With dSpark and no Sparks, prefill
+runs one 2,048-row unit (`PREFILL_ROWS` overrides it). Against the 1,024-row
+unit of the v8 cards it measured about 11% faster 8K prefill with flat C1
+decode, and an 8% smaller KV pool. Options and limits:
 [ERNIE 5.5 Flash](../options.md#ernie-55-flash).
 
 | Layout | Starting config |

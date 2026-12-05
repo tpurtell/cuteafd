@@ -987,7 +987,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 let mut file = tempfile::NamedTempFile::new().unwrap();
                 serde_json::to_writer(file.as_file_mut(), &stale).unwrap();
                 let error = active_programs(&cfg, &input, &request, Some(file.path())).err().unwrap();
-                assert!(format!("{error:#}").contains("startup requires 1024 rows, exported max_rows=128"), "{error:#}");
+                assert!(format!("{error:#}").contains("startup requires 2048 rows, exported max_rows=128"), "{error:#}");
             }
             request.drafter = false;
             let target = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
@@ -1098,7 +1098,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
         (1, 2, true, Some((128, 1)), (128, 1)), (1, 2, true, Some((2752, 1)), (2752, 1)),
         (1, 2, true, None, (2752, 3)), (1, 2, false, None, (2752, 3)),
         (1, 2, true, Some((128, 3)), (128, 3)), (1, 2, true, Some((2048, 4)), (2048, 4)),
-        (2, 0, true, None, (1024, 1)), (2, 0, false, None, (4096, 1)),
+        (2, 0, true, None, (2048, 1)), (2, 0, false, None, (4096, 1)),
         (1, 4, true, None, (2752, 3)), (2, 4, true, None, (2752, 3)),
         (2, 4, true, Some((128, 1)), (128, 1)),
     ];

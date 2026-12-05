@@ -161,8 +161,10 @@ With Sparks (1–8 Sparks, one or two RTX) prefill runs the shared contract: thr
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
 dSpark; each wave holds an ordinary unit slot, a Spark return slot and a dSpark
 tap slot, all charged by the planner. `PREFILL_WAVES` 1-4 and `PREFILL_ROWS`
-pin other shapes. Without Sparks (2 RTX) prefill holds one unit: 1024 rows
-with dSpark unless `PREFILL_ROWS` changes it. Decode graphs charge the
+pin other shapes. Without Sparks (2 RTX) prefill holds one unit: 2048 rows
+with dSpark unless `PREFILL_ROWS` changes it. Against 1024 rows it measured
+about 11% faster 8K prefill with flat C1 decode, for about 8% of the KV pool;
+`PREFILL_ROWS=1024` keeps the larger pool. Decode graphs charge the
 topology's working set above at every admitted prefill shape, with retained
 host off or on.
 

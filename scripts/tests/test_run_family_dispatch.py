@@ -2142,8 +2142,8 @@ shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qw
 waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family == "ernie55_flash") or ranks == 0 else 3)
 if family == "mimo_v2":
     waves = 3
-# ERNIE without Sparks takes the measured 1024-row dSpark unit; with Sparks it cuts the shared reserve.
-unit = int(value("--prefill-rows", "0")) or (1024 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
+# ERNIE without Sparks takes the measured 2048-row dSpark unit; with Sparks it cuts the shared reserve.
+unit = int(value("--prefill-rows", "0")) or (2048 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
 span = int(value("--prefill-span-rows", "0")) or (16384 if family == "mimo_v2" else unit * waves)
 default_lanes = ("2" if gpus >= 2 else "1") if family == "deepseek_v41" else "1"
 decode_lanes = int(value("--decode-lanes", default_lanes))
@@ -8335,12 +8335,12 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 
 
 # Graphs charge the topology's working set at every prefill shape: the automatic ones
-# (max 1024 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
+# (max 2048 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
-    ("max", 2, 0, "", 1024, 1, True),
-    ("max", 2, 0, "ATTENTION_PLACEMENT=context\n", 1024, 1, True),
+    ("max", 2, 0, "", 2048, 1, True),
+    ("max", 2, 0, "ATTENTION_PLACEMENT=context\n", 2048, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\nCONSOLE_TEXT=off\n", 128, 1, True),
-    ("max", 2, 0, "PREFILL_ROWS=2048\n", 2048, 1, True),
+    ("max", 2, 0, "PREFILL_ROWS=1024\n", 1024, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
     ("min", 1, 2, "", 2752, 3, True),
     ("min", 1, 2, "DECODE_GRAPHS=off\n", 2752, 3, False),

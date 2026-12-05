@@ -849,7 +849,7 @@ fn published_min_max_private_host_fit() -> Result<()> {
 
 // Installed K8 headers and native manifest only: host off/auto x graphs
 // off/on x min/max, at the measured 128-row unit and at the shipping shapes
-// (min 2752 x 3 waves, max one 1024-row unit), with automatic pool and expert
+// (min 2752 x 3 waves, max one 2048-row unit), with automatic pool and expert
 // layers. The planner's devices, pool, onboarding and host quota equal the
 // scheduler's header solve and its retained-host resolution over the same
 // fixed host total. Graph mode charges the layout's working set at every
@@ -873,7 +873,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
     let rank0 = fit::Preweight { total: 101_973_491_712, free: 101_286_412_288, modules: 100_663_296 };
     let rank1 = fit::Preweight { total: 101_970_345_984, free: 101_274_877_952, modules: 100_663_296 };
     let cases = [(1, 2, vec![rank1], 128, 1), (1, 2, vec![rank1], 2752, 3),
-        (2, 0, vec![rank0, rank1], 128, 1), (2, 0, vec![rank0, rank1], 1024, 1)];
+        (2, 0, vec![rank0, rank1], 128, 1), (2, 0, vec![rank0, rank1], 2048, 1)];
     for (rtx, sparks, samples, unit_rows, waves) in cases {
         // The same charged graph reserve with and without retained host.
         let mut host_off_reserve = None;

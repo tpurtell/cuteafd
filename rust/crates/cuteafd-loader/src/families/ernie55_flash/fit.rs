@@ -155,10 +155,11 @@ pub const DRAFT_EXPERT_ROWS: usize = DRAFT_MEMBERS * DRAFT_WIDTH;
 pub const DRAFT_TAP_ROWS: usize = 128;
 /// Widest single intake unit (native EXL3, tap, write and KV kernels).
 pub const MAX_UNIT_ROWS: usize = 4096;
-/// Automatic dSpark intake unit without Sparks (2 RTX). Measured 8K prefill
-/// (128/512/1024/2048/2752/4096, interleaved): 1024 has the full gain
-/// (6.04 s -> 3.97 s) with the tightest spread for 7.7% of the pool.
-pub const TP2_DRAFT_UNIT_ROWS: usize = 1024;
+/// Automatic dSpark intake unit without Sparks (2 RTX). Measured K8 max
+/// pairs against 1024 (three, one in reversed order): median 8K prefill
+/// +10.9% with C1 decode flat, for 8.2% of the KV pool (5.64M vs 6.15M
+/// tokens, still well above the 2M target). Wider units cost more pool.
+pub const TP2_DRAFT_UNIT_ROWS: usize = 2048;
 pub const DRAFT_VERIFY_ROWS: usize = 64;
 pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
 
@@ -540,7 +541,7 @@ impl Preweight {
 /// of units cut from the reserve, each wave owning an ordinary slot, a return
 /// slot and (with the drafter) a tap slot. Without Sparks it holds one
 /// serialized unit: with the drafter the automatic unit is the measured
-/// 1024 rows, and an explicit page-aligned PREFILL_ROWS up to 4096 pins it.
+/// 2048 rows, and an explicit page-aligned PREFILL_ROWS up to 4096 pins it.
 /// The tap staging is charged at the admitted unit. EXL3's covering package
 /// may be wider than a logical page-aligned unit (e.g. 128 -> m256).
 pub fn serving_prefill_limits(drafter: bool, sparks: usize) -> crate::serving_capacity::prefill_waves::PrefillLimits {
@@ -1821,7 +1822,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             assert!(wide.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }
         // The shipping shape of each topology keeps it too: three 2752-row
-        // waves with Sparks, one 1024-row unit without.
+        // waves with Sparks, one 2048-row unit without.
         let shipping = if sparks > 0 { (3u64, 2752usize) } else { (1, TP2_DRAFT_UNIT_ROWS) };
         let default = FitRequest { prefill_waves: shipping.0, stage_rows: shipping.1, ..measured.clone() };
         assert_eq!(default.graph_layout(&cfg, CoreView::K8Compact), layout);
