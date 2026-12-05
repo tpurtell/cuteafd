@@ -7646,7 +7646,7 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
         (planned, rtx_cost, spark_cost)
     };
     let auto = crate::placement::OnboardSetting::Auto;
-    let uniform = |_: usize| 2;
+    let uniform = |_: usize| -> usize { 2 };
     // Tighten the RTX so the automatic count lands mid-stack, not at the cap.
     let (wide, cost, _) = plan(&uniform, 96 << 30, auto);
     let wide = wide.unwrap().onboard_layers.unwrap();
@@ -7658,7 +7658,7 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
     let below = onboard_layers(&routed, count - 1, true);
     let admitted = onboard_layers(&routed, count, true);
     let heavy = *below.iter().find(|layer| !admitted.contains(layer)).expect("spread sets are not nested");
-    let bits = move |layer: usize| if layer == heavy { 8 } else { 2 };
+    let bits = move |layer: usize| -> usize { if layer == heavy { 8 } else { 2 } };
     let (planned, rtx_cost, spark_cost) = plan(&bits, rtx, auto);
     let planned = planned.unwrap();
     assert!(rtx_cost[heavy - 1] > 2 * rtx_cost[0], "heavy layer {heavy}: {rtx_cost:?}");
