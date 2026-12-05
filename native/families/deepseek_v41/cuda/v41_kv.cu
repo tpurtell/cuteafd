@@ -4,6 +4,7 @@
 #include <cuda_fp4.h>
 #include <stdint.h>
 #include "cuteafd_v41_kv.h"
+#include "cuteafd_v41_live_rows.h"
 namespace {
 bool valid(const void* p,uint64_t n,int alignment) {
   auto a=reinterpret_cast<uintptr_t>(p);return a && a%alignment==0 && a<=UINTPTR_MAX-n;
@@ -11,9 +12,11 @@ bool valid(const void* p,uint64_t n,int alignment) {
 bool disjoint(const void* a,uint64_t na,const void* b,uint64_t nb) {
   auto x=reinterpret_cast<uintptr_t>(a),y=reinterpret_cast<uintptr_t>(b);return x+na<=y || y+nb<=x;
 }
-template<bool Compressed = false>
-__global__ void pack(const __nv_bfloat16* input,const float* frequencies,uint8_t* values,uint8_t* scales) {
+template<bool Compressed = false,bool Live = false>
+__global__ void pack(const __nv_bfloat16* input,const float* frequencies,uint8_t* values,uint8_t* scales,
+    const uint32_t* live=nullptr) {
   const uint64_t row=blockIdx.x,pair=row*256+threadIdx.x;
+  if constexpr(Live) { if(row>=*live)return; }
   const int col=threadIdx.x*2;
   float a=__bfloat162float(input[pair*2]),b=__bfloat162float(input[pair*2+1]);
   if(frequencies && col>=448) {
@@ -44,9 +47,10 @@ __global__ void pack(const __nv_bfloat16* input,const float* frequencies,uint8_t
   const uint16_t v=__nv_cvt_float2_to_fp8x2(make_float2(__fdiv_rn(a,scale),__fdiv_rn(b,scale)),__NV_SATFINITE,__NV_E4M3);
   values[pair*2]=uint8_t(v);values[pair*2+1]=uint8_t(v>>8);
 }
-template<bool Compressed = false>
+template<bool Compressed = false,bool Live = false>
 __global__ void store(const uint8_t* values,const uint8_t* scales,const uint64_t* destinations,
-    uint8_t* cache,uint8_t* cache_scales,uint64_t capacity) {
+    uint8_t* cache,uint8_t* cache_scales,uint64_t capacity,const uint32_t* live=nullptr) {
+  if constexpr(Live) { if(blockIdx.x>=*live)return; }
   const uint64_t row=blockIdx.x,dst=destinations[row];const int t=threadIdx.x;
   if(dst>=capacity)return;
   constexpr int value_bytes=Compressed?256:512,scale_bytes=Compressed?32:16;
@@ -78,20 +82,32 @@ extern "C" int32_t cuteafd_v41_kv_store_layers(const void* table,int32_t layers,
       reinterpret_cast<const cuteafd_v41_kv_store_layer_t*>(table),chunks);
   return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_v41_kv_pack(const uint16_t* input,const float* frequencies,
-    uint8_t* values,uint8_t* scales,int32_t rows,void* stream) {
+template<bool Live>
+static int32_t kv_pack(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,const uint32_t* live,void* stream) {
   if(rows<1 || rows>4096)return cudaErrorInvalidValue;
   const uint64_t r=rows,in=r*1024,out=r*512,s=r*16,f=r*256;
   if(!valid(input,in,2) || !valid(values,out,1) || !valid(scales,s,1) ||
       !disjoint(input,in,values,out) || !disjoint(input,in,scales,s) || !disjoint(values,out,scales,s) ||
       (frequencies && (!valid(frequencies,f,4) || !disjoint(frequencies,f,values,out) || !disjoint(frequencies,f,scales,s))))
     return cudaErrorInvalidValue;
-  pack<false><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales);
+  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  pack<false,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales,live);
   return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_v41_kv_store(const uint8_t* values,const uint8_t* scales,
+extern "C" int32_t cuteafd_v41_kv_pack(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,void* stream) {
+  return kv_pack<false>(input,frequencies,values,scales,rows,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_kv_pack_live(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,const uint32_t* live_rows_ptr,void* stream) {
+  if(!live_rows_ptr)return kv_pack<false>(input,frequencies,values,scales,rows,nullptr,stream);
+  return kv_pack<true>(input,frequencies,values,scales,rows,live_rows_ptr,stream);
+}
+template<bool Live>
+static int32_t kv_store(const uint8_t* values,const uint8_t* scales,
     const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
-    int32_t rows,uint64_t capacity,void* stream) {
+    int32_t rows,uint64_t capacity,const uint32_t* live,void* stream) {
   if(rows<1 || rows>4096 || capacity<1 || capacity>67108864ull)return cudaErrorInvalidValue;
   const uint64_t r=rows;const void* p[]={values,scales,destinations,cache,cache_scales};
   const uint64_t n[]={r*512,r*16,r*8,capacity*512,capacity*16};const int align[]={1,1,8,1,1};
@@ -99,23 +115,47 @@ extern "C" int32_t cuteafd_v41_kv_store(const uint8_t* values,const uint8_t* sca
     if(!valid(p[i],n[i],align[i]))return cudaErrorInvalidValue;
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(p[i],n[i],p[j],n[j]))return cudaErrorInvalidValue;
   }
-  store<false><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity);
+  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  store<false,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity,live);
   return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_v41_compressed_kv_pack(const uint16_t* input,const float* frequencies,
-    uint8_t* values,uint8_t* scales,int32_t rows,void* stream) {
+extern "C" int32_t cuteafd_v41_kv_store(const uint8_t* values,const uint8_t* scales,
+    const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
+    int32_t rows,uint64_t capacity,void* stream) {
+  return kv_store<false>(values,scales,destinations,cache,cache_scales,rows,capacity,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_kv_store_live(const uint8_t* values,const uint8_t* scales,
+    const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
+    int32_t rows,uint64_t capacity,const uint32_t* live_rows_ptr,void* stream) {
+  if(!live_rows_ptr)return kv_store<false>(values,scales,destinations,cache,cache_scales,rows,capacity,nullptr,stream);
+  return kv_store<true>(values,scales,destinations,cache,cache_scales,rows,capacity,live_rows_ptr,stream);
+}
+template<bool Live>
+static int32_t compressed_kv_pack(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,const uint32_t* live,void* stream) {
   if(rows<1 || rows>4096)return cudaErrorInvalidValue;
   const uint64_t r=rows,in=r*1024,out=r*256,s=r*32,f=r*256;
   if(!valid(input,in,2) || !valid(values,out,1) || !valid(scales,s,1) ||
       !disjoint(input,in,values,out) || !disjoint(input,in,scales,s) || !disjoint(values,out,scales,s) ||
       (frequencies && (!valid(frequencies,f,4) || !disjoint(frequencies,f,values,out) || !disjoint(frequencies,f,scales,s))))
     return cudaErrorInvalidValue;
-  pack<true><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales);
+  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  pack<true,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(reinterpret_cast<const __nv_bfloat16*>(input),frequencies,values,scales,live);
   return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_v41_compressed_kv_store(const uint8_t* values,const uint8_t* scales,
+extern "C" int32_t cuteafd_v41_compressed_kv_pack(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,void* stream) {
+  return compressed_kv_pack<false>(input,frequencies,values,scales,rows,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_compressed_kv_pack_live(const uint16_t* input,const float* frequencies,
+    uint8_t* values,uint8_t* scales,int32_t rows,const uint32_t* live_rows_ptr,void* stream) {
+  if(!live_rows_ptr)return compressed_kv_pack<false>(input,frequencies,values,scales,rows,nullptr,stream);
+  return compressed_kv_pack<true>(input,frequencies,values,scales,rows,live_rows_ptr,stream);
+}
+template<bool Live>
+static int32_t compressed_kv_store(const uint8_t* values,const uint8_t* scales,
     const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
-    int32_t rows,uint64_t capacity,void* stream) {
+    int32_t rows,uint64_t capacity,const uint32_t* live,void* stream) {
   if(rows<1 || rows>4096 || capacity<1 || capacity>67108864ull)return cudaErrorInvalidValue;
   const uint64_t r=rows;const void* p[]={values,scales,destinations,cache,cache_scales};
   const uint64_t n[]={r*256,r*32,r*8,capacity*256,capacity*32};const int align[]={1,1,8,1,1};
@@ -123,6 +163,18 @@ extern "C" int32_t cuteafd_v41_compressed_kv_store(const uint8_t* values,const u
     if(!valid(p[i],n[i],align[i]))return cudaErrorInvalidValue;
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(p[i],n[i],p[j],n[j]))return cudaErrorInvalidValue;
   }
-  store<true><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity);
+  if(Live && !valid(live,4,4))return cudaErrorInvalidValue;
+  store<true,Live><<<rows,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(values,scales,destinations,cache,cache_scales,capacity,live);
   return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_v41_compressed_kv_store(const uint8_t* values,const uint8_t* scales,
+    const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
+    int32_t rows,uint64_t capacity,void* stream) {
+  return compressed_kv_store<false>(values,scales,destinations,cache,cache_scales,rows,capacity,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_compressed_kv_store_live(const uint8_t* values,const uint8_t* scales,
+    const uint64_t* destinations,uint8_t* cache,uint8_t* cache_scales,
+    int32_t rows,uint64_t capacity,const uint32_t* live_rows_ptr,void* stream) {
+  if(!live_rows_ptr)return compressed_kv_store<false>(values,scales,destinations,cache,cache_scales,rows,capacity,nullptr,stream);
+  return compressed_kv_store<true>(values,scales,destinations,cache,cache_scales,rows,capacity,live_rows_ptr,stream);
 }

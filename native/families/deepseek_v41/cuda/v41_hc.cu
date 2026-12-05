@@ -2,23 +2,29 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "cuteafd_v41_hc.h"
+#include "cuteafd_v41_live_rows.h"
 namespace {
+template<bool Live = false>
 __global__ void pre_kernel(const __nv_bfloat16* residual, const float* pre,
-    __nv_bfloat16* output, uint64_t values) {
+    __nv_bfloat16* output, uint64_t values, const uint32_t* live = nullptr) {
   const uint64_t i = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
   if (i >= values) return;
   const uint64_t row = i/5120, col = i%5120;
+  if constexpr (Live) { if (row >= *live) return; }
   float sum = 0;
 #pragma unroll
   for (int copy = 0; copy < 4; ++copy)
     sum = __fadd_rn(sum, __fmul_rn(pre[row*4+copy], __bfloat162float(residual[(row*4+copy)*5120+col])));
   output[i] = __float2bfloat16_rn(sum);
 }
+template<bool Live = false>
 __global__ void post_kernel(const __nv_bfloat16* sublayer, const __nv_bfloat16* residual,
-    const float* post, const float* comb, __nv_bfloat16* output, uint64_t values) {
+    const float* post, const float* comb, __nv_bfloat16* output, uint64_t values,
+    const uint32_t* live = nullptr) {
   const uint64_t i = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x;
   if (i >= values) return;
   const uint64_t row = i/(4*5120), destination = (i/5120)%4, col = i%5120;
+  if constexpr (Live) { if (row >= *live) return; }
   float sum = 0;
 #pragma unroll
   for (int source = 0; source < 4; ++source)
@@ -112,15 +118,17 @@ __device__ __forceinline__ uint2 compute_post_u2(
   return out;
 }
 
-template <bool StreamWrites>
+template <bool StreamWrites, bool Live = false>
 __global__ __launch_bounds__(256, 5)
 void post_vec4_kernel(const __nv_bfloat16* __restrict__ sublayer,
                       const __nv_bfloat16* __restrict__ residual,
                       const float* __restrict__ post,
                       const float* __restrict__ comb,
                       __nv_bfloat16* __restrict__ output,
-                      int32_t cached_rows) {
+                      int32_t cached_rows,
+                      const uint32_t* __restrict__ live = nullptr) {
   const uint64_t row = blockIdx.y;
+  if constexpr (Live) { if (row >= *live) return; }
   const uint32_t col = (blockIdx.x * 256 + threadIdx.x) * 4;
   const uint64_t r_idx = row * 20480 + col;
   const uint64_t s_idx = row * 5120 + col;
@@ -174,19 +182,23 @@ bool disjoint(const void* a, uint64_t na, const void* b, uint64_t nb) {
   return x+na <= y || y+nb <= x;
 }
 }
-extern "C" int32_t cuteafd_v41_hc_pre(const uint16_t* residual, const float* pre,
-    uint16_t* collapsed, int32_t rows, void* stream) {
+template<bool Live>
+static int32_t hc_pre(const uint16_t* residual, const float* pre,
+    uint16_t* collapsed, int32_t rows, const uint32_t* live, void* stream) {
   if (rows < 1 || rows > 4096) return cudaErrorInvalidValue;
   const uint64_t r = uint64_t(rows)*40960, p = uint64_t(rows)*16, c = uint64_t(rows)*10240;
   if (!valid(residual,r,2) || !valid(pre,p,4) || !valid(collapsed,c,2) ||
       !disjoint(residual,r,collapsed,c) || !disjoint(pre,p,collapsed,c)) return cudaErrorInvalidValue;
-  pre_kernel<<<(c/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
+  pre_kernel<Live><<<(c/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(residual),pre,
-      reinterpret_cast<__nv_bfloat16*>(collapsed),c/2);
+      reinterpret_cast<__nv_bfloat16*>(collapsed),c/2,live);
   return cudaGetLastError();
 }
-extern "C" int32_t cuteafd_v41_hc_post(const uint16_t* sublayer, const uint16_t* residual,
-    const float* post, const float* comb, uint16_t* output, int32_t rows, void* stream) {
+template<bool Live>
+static int32_t hc_post(const uint16_t* sublayer, const uint16_t* residual,
+    const float* post, const float* comb, uint16_t* output, int32_t rows,
+    const uint32_t* live, void* stream) {
   if (rows < 1 || rows > 4096) return cudaErrorInvalidValue;
   const uint64_t r = uint64_t(rows)*40960, p = uint64_t(rows)*16, c = uint64_t(rows)*10240;
   const void* inputs[] = {sublayer,residual,post,comb};
@@ -194,19 +206,20 @@ extern "C" int32_t cuteafd_v41_hc_post(const uint16_t* sublayer, const uint16_t*
   if (!valid(output,r,2)) return cudaErrorInvalidValue;
   for (int i=0;i<4;++i)
     if (!valid(inputs[i],sizes[i],i<2?2:4) || !disjoint(inputs[i],sizes[i],output,r)) return cudaErrorInvalidValue;
+  if (Live && !valid(live,4,4)) return cudaErrorInvalidValue;
   if (rows <= 16) {
-    post_kernel<<<(r/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+    post_kernel<Live><<<(r/2+255)/256,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const __nv_bfloat16*>(sublayer),reinterpret_cast<const __nv_bfloat16*>(residual),
-        post,comb,reinterpret_cast<__nv_bfloat16*>(output),r/2);
+        post,comb,reinterpret_cast<__nv_bfloat16*>(output),r/2,live);
   } else {
     const auto s_stream = reinterpret_cast<cudaStream_t>(stream);
     const bool aligned8 = ((reinterpret_cast<uintptr_t>(sublayer) |
                             reinterpret_cast<uintptr_t>(residual) |
                             reinterpret_cast<uintptr_t>(output)) & 7u) == 0;
     if (!aligned8) {
-      post_kernel<<<(r/2+255)/256,256,0,s_stream>>>(
+      post_kernel<Live><<<(r/2+255)/256,256,0,s_stream>>>(
           reinterpret_cast<const __nv_bfloat16*>(sublayer),reinterpret_cast<const __nv_bfloat16*>(residual),
-          post,comb,reinterpret_cast<__nv_bfloat16*>(output),r/2);
+          post,comb,reinterpret_cast<__nv_bfloat16*>(output),r/2,live);
       return cudaGetLastError();
     }
     const DeviceCaps caps = get_device_caps();
@@ -215,18 +228,38 @@ extern "C" int32_t cuteafd_v41_hc_post(const uint16_t* sublayer, const uint16_t*
     const int64_t total_bytes = int64_t(rows) * 92240;
     const dim3 grid(5, uint32_t(rows));
     if (l2_budget > 0 && total_bytes > l2_budget) {
-      post_vec4_kernel<true><<<grid, 256, 0, s_stream>>>(
+      post_vec4_kernel<true, Live><<<grid, 256, 0, s_stream>>>(
           reinterpret_cast<const __nv_bfloat16*>(sublayer),
           reinterpret_cast<const __nv_bfloat16*>(residual),
-          post, comb, reinterpret_cast<__nv_bfloat16*>(output), cached_rows);
+          post, comb, reinterpret_cast<__nv_bfloat16*>(output), cached_rows, live);
     } else {
-      post_vec4_kernel<false><<<grid, 256, 0, s_stream>>>(
+      post_vec4_kernel<false, Live><<<grid, 256, 0, s_stream>>>(
           reinterpret_cast<const __nv_bfloat16*>(sublayer),
           reinterpret_cast<const __nv_bfloat16*>(residual),
-          post, comb, reinterpret_cast<__nv_bfloat16*>(output), rows);
+          post, comb, reinterpret_cast<__nv_bfloat16*>(output), rows, live);
     }
   }
   return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_v41_hc_pre(const uint16_t* residual, const float* pre,
+    uint16_t* collapsed, int32_t rows, void* stream) {
+  return hc_pre<false>(residual,pre,collapsed,rows,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_hc_pre_live(const uint16_t* residual, const float* pre,
+    uint16_t* collapsed, int32_t rows, const uint32_t* live_rows_ptr, void* stream) {
+  if (!live_rows_ptr) return hc_pre<false>(residual,pre,collapsed,rows,nullptr,stream);
+  return hc_pre<true>(residual,pre,collapsed,rows,live_rows_ptr,stream);
+}
+extern "C" int32_t cuteafd_v41_hc_post(const uint16_t* sublayer, const uint16_t* residual,
+    const float* post, const float* comb, uint16_t* output, int32_t rows, void* stream) {
+  return hc_post<false>(sublayer,residual,post,comb,output,rows,nullptr,stream);
+}
+extern "C" int32_t cuteafd_v41_hc_post_live(const uint16_t* sublayer, const uint16_t* residual,
+    const float* post, const float* comb, uint16_t* output, int32_t rows,
+    const uint32_t* live_rows_ptr, void* stream) {
+  if (!live_rows_ptr) return hc_post<false>(sublayer,residual,post,comb,output,rows,nullptr,stream);
+  return hc_post<true>(sublayer,residual,post,comb,output,rows,live_rows_ptr,stream);
 }
 
 namespace {
