@@ -1,8 +1,9 @@
 //! Shared zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299 / #300).
 //!
 //! Single source of truth imported by both `cuteafd-loader` (admission / census) and
-//! `cuteafd-daemon` (capture keying and step padding). Every ladder rung aligns with
-//! common projection and trellis decode arithmetic/tiling thresholds (`8, 16, 32, 48, 64`).
+//! `cuteafd-daemon` (capture keying and step padding). Rungs `8, 16, 32, 48, 64` align with
+//! common projection and trellis decode arithmetic/tiling thresholds; `1` and `4` cover
+//! small batches and `96, 128` cover wide decode.
 
 /// Standard zero-waste `*d_live_rows` bucket ladder for `decode_rows <= 64`.
 pub const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
@@ -21,6 +22,9 @@ pub fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
 }
 
 /// Smallest zero-waste bucket `>= rows` within `max_rows` (clamped at `max_rows`).
+///
+/// Intentional fallback: workspaces with `max_rows > 128` clamp any `rows > 128` to
+/// `max_rows` until wider ladder rungs are qualified.
 pub fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
     debug_assert!(rows > 0 && rows <= max_rows);
     let candidate = zero_waste_row_buckets(max_rows)

@@ -176,10 +176,8 @@ pub(crate) fn row_bucket(rows: usize) -> usize {
 /// Zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299 / #300),
 /// imported directly from `cuteafd-loader` so loader admission and daemon
 /// capture share a single source of truth.
-#[allow(unused_imports)]
 pub(crate) use cuteafd_loader::serving_capacity::decode_graph_buckets::{
-    WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS, zero_waste_row_bucket,
-    zero_waste_row_buckets,
+    zero_waste_row_bucket, zero_waste_row_buckets,
 };
 
 /// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
@@ -284,7 +282,7 @@ pub(crate) fn resolve_decode_graph_buckets(
             "{family}: --decode-graph-buckets on is unsupported for this launch: {}",
             req.ineligible.join("; ")
         );
-        tracing::info!(
+        tracing::warn!(
             family,
             ?mode,
             active = false,
@@ -299,7 +297,7 @@ pub(crate) fn resolve_decode_graph_buckets(
             "{family}: --decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
             req.missing.join(", ")
         );
-        tracing::info!(
+        tracing::warn!(
             family,
             ?mode,
             active = false,
@@ -310,7 +308,7 @@ pub(crate) fn resolve_decode_graph_buckets(
     }
     if let Err(error) = check_thresholds(buckets) {
         anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on: {error:#}");
-        tracing::info!(family, ?mode, active = false, %error, "decode graph buckets: threshold mismatch");
+        tracing::warn!(family, ?mode, active = false, %error, "decode graph buckets: threshold mismatch; keeping exact-row graphs");
         return Ok(false);
     }
     tracing::info!(family, ?mode, active = true, ?buckets, "zero-waste *d_live_rows decode graph buckets active");
@@ -340,27 +338,48 @@ pub(crate) enum BucketedTailCapturePolicy {
     LiveInsideGraph,
 }
 
+/// Typed runtime evidence required before [`BucketedTailCapturePolicy::LiveInsideGraph`]
+/// may be admitted for a tail/drafter segment.
+#[allow(dead_code)] // Constructed by W1/W2 families opting into LiveInsideGraph (#300).
+pub(crate) struct LiveTailEvidence<'a> {
+    /// Checked `*_live` program/ABI requirements for every op inside the tail/drafter segment.
+    pub(crate) requirements: &'a LiveDecodeRequirements,
+    /// Qualification receipt/identifier naming the bitwise `spec == decode` gate that cleared it.
+    pub(crate) bitwise_gate_ref: &'a str,
+}
+
 impl BucketedTailCapturePolicy {
-    /// Validates whether `self` is permitted for `segment` given whether all in-graph ops
-    /// support `*d_live_rows` and bitwise `spec == decode` invariance is verified.
+    /// Validates whether `self` is permitted for `segment`.
+    ///
+    /// [`Self::ExactRowOutsideGraph`] requires no live-tail evidence (`evidence` may be `None`).
+    /// [`Self::LiveInsideGraph`] fails closed unless `Some(evidence)` carries empty
+    /// `requirements.ineligible` / `requirements.missing` and a non-empty `bitwise_gate_ref`.
     pub(crate) fn validate(
         self,
         segment: &str,
-        all_ops_live_capable: bool,
-        bitwise_spec_decode_verified: bool,
+        evidence: Option<&LiveTailEvidence<'_>>,
     ) -> anyhow::Result<()> {
         match self {
             Self::ExactRowOutsideGraph => Ok(()),
             Self::LiveInsideGraph => {
+                let ev = evidence.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "bucketed tail/drafter segment `{segment}` cannot capture live-inside: \
+                         missing LiveTailEvidence (keep ExactRowOutsideGraph)"
+                    )
+                })?;
                 anyhow::ensure!(
-                    all_ops_live_capable,
+                    ev.requirements.ineligible.is_empty() && ev.requirements.missing.is_empty(),
                     "bucketed tail/drafter segment `{segment}` cannot capture live-inside: \
-                     not all in-graph ops support *d_live_rows (keep ExactRowOutsideGraph)"
+                     not all in-graph ops support *d_live_rows (ineligible={:?}, missing={:?}; \
+                     keep ExactRowOutsideGraph)",
+                    ev.requirements.ineligible,
+                    ev.requirements.missing,
                 );
                 anyhow::ensure!(
-                    bitwise_spec_decode_verified,
+                    !ev.bitwise_gate_ref.trim().is_empty(),
                     "bucketed tail/drafter segment `{segment}` cannot capture live-inside: \
-                     bitwise spec == decode invariance is not verified (keep ExactRowOutsideGraph)"
+                     bitwise spec == decode qualification gate ref is empty (keep ExactRowOutsideGraph)"
                 );
                 Ok(())
             }
@@ -546,6 +565,9 @@ mod tests {
             ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
             ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: 64 },
         ];
+        use cuteafd_loader::serving_capacity::decode_graph_buckets::{
+            WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS,
+        };
         check_bucket_thresholds(&ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
         check_bucket_thresholds(&WIDE_ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
     }
@@ -688,18 +710,31 @@ mod tests {
 
     #[test]
     fn bucketed_tail_capture_policy_defaults_outside_and_gates_live_inside() {
-        use super::BucketedTailCapturePolicy;
+        use super::{BucketedTailCapturePolicy, LiveDecodeRequirements, LiveTailEvidence};
         assert_eq!(BucketedTailCapturePolicy::default(), BucketedTailCapturePolicy::ExactRowOutsideGraph);
         assert!(!BucketedTailCapturePolicy::ExactRowOutsideGraph.captures_in_bucketed_graph());
         assert!(BucketedTailCapturePolicy::LiveInsideGraph.captures_in_bucketed_graph());
 
-        // Default ExactRowOutsideGraph is always valid.
-        BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("lm_head", false, false).unwrap();
-        // LiveInsideGraph requires both all-live ops AND verified bitwise spec == decode invariance.
-        BucketedTailCapturePolicy::LiveInsideGraph.validate("lm_head", true, true).unwrap();
-        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("drafter", false, true).unwrap_err();
+        // Default ExactRowOutsideGraph needs no live-tail evidence.
+        BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("lm_head", None).unwrap();
+        // LiveInsideGraph requires checked live requirements AND a bitwise gate reference.
+        let ok_req = LiveDecodeRequirements::default();
+        let ok_ev = LiveTailEvidence { requirements: &ok_req, bitwise_gate_ref: "glmf-299-phase2b" };
+        BucketedTailCapturePolicy::LiveInsideGraph.validate("lm_head", Some(&ok_ev)).unwrap();
+
+        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("drafter", None).unwrap_err();
+        assert!(err.to_string().contains("LiveTailEvidence"), "{err:#}");
+
+        let missing_req = LiveDecodeRequirements {
+            ineligible: Vec::new(),
+            missing: vec!["vocab_head_live".into()],
+        };
+        let bad_ops = LiveTailEvidence { requirements: &missing_req, bitwise_gate_ref: "gate-ok" };
+        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("drafter", Some(&bad_ops)).unwrap_err();
         assert!(err.to_string().contains("*d_live_rows"), "{err:#}");
-        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("taps", true, false).unwrap_err();
+
+        let no_gate = LiveTailEvidence { requirements: &ok_req, bitwise_gate_ref: "  " };
+        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("taps", Some(&no_gate)).unwrap_err();
         assert!(err.to_string().contains("spec == decode"), "{err:#}");
     }
 }

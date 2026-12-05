@@ -311,6 +311,16 @@ set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometr
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --p3c-k3-kv)
 endif()
+file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_LIST_DIR}/../../../python/tools/aot/live_programs/*.py")
+set(_available_live_row_families)
+foreach(_mod IN LISTS CUTEAFD_LIVE_PROGRAM_MODULES)
+  get_filename_component(_stem "${_mod}" NAME_WE)
+  if(NOT _stem MATCHES "^_" AND _stem MATCHES "^[a-z][a-z0-9_]*$")
+    list(APPEND _available_live_row_families "${_stem}")
+  endif()
+endforeach()
+list(SORT _available_live_row_families)
 if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
   string(STRIP "${CUTEAFD_LIVE_ROW_FAMILIES}" _live_row_raw)
   string(TOLOWER "${_live_row_raw}" _live_row_lower)
@@ -323,6 +333,11 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
       string(STRIP "${_ns}" _ns)
       if(_ns STREQUAL "")
         continue()
+      endif()
+      if(NOT "${_ns}" IN_LIST _available_live_row_families)
+        string(JOIN ", " _avail_text ${_available_live_row_families})
+        message(FATAL_ERROR
+          "CUTEAFD_LIVE_ROW_FAMILIES contains unknown/unregistered namespace '${_ns}' (available: ${_avail_text})")
       endif()
       set(_ns_active OFF)
       if(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)all(,|$)")
@@ -378,8 +393,6 @@ set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
 file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}\n")
 # The program list lives in the exporter; objects are collected into one
 # archive so CMake need not know each stem.
-file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/live_programs/*.py")
 set(CUTEAFD_DSV4_ARCHIVE "${CUTEAFD_DSV4_DIR}/libcuteafd_dsv4_programs.a")
 add_custom_command(
   OUTPUT "${CUTEAFD_DSV4_DIR}/dsv4_programs.h" "${CUTEAFD_DSV4_DIR}/dsv4_programs.json"

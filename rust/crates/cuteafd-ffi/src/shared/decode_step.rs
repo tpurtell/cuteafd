@@ -204,11 +204,19 @@ impl crate::NativeLibrary {
 
     /// Whether the loaded native library exports every zero-waste `*live_rows_ptr`
     /// decode kernel ABI symbol in `required`.
+    ///
+    /// Returns `false` for an empty requirement set so an uninitialized
+    /// `LiveDecodeAbiRequirements::default()` can never vacuously pass an ABI gate.
     pub fn has_live_decode_abi(
         &self,
         required: impl IntoIterator<Item = LiveDecodeAbiSymbol>,
     ) -> bool {
-        self.missing_live_decode_abi(required).is_empty()
+        let mut any = false;
+        let all_present = required
+            .into_iter()
+            .inspect(|_| any = true)
+            .all(|sym| self.has_live_decode_symbol(sym));
+        any && all_present
     }
 }
 
@@ -366,8 +374,9 @@ mod tests {
     fn native_library_probe_checks_every_symbol_against_real_dso() -> anyhow::Result<()> {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        // The CPU lifetime fixture exports none of the CUDA *_live kernels.
-        assert!(library.has_live_decode_abi(LiveDecodeAbiRequirements::default()));
+        // The CPU lifetime fixture exports none of the CUDA *_live kernels, and an empty
+        // requirement set must never vacuously open a bucketed-graph gate.
+        assert!(!library.has_live_decode_abi(LiveDecodeAbiRequirements::default()));
         for sym in LiveDecodeAbiSymbol::ALL {
             assert!(!library.has_live_decode_symbol(sym), "{sym:?}");
             assert!(!library.has_live_decode_abi([sym]), "{sym:?}");

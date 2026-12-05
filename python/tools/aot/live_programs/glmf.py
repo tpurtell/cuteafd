@@ -15,7 +15,7 @@ def glmf_live_decode_programs(
     max_context: int,
     kv_caches=("fp8",),
     *,
-    page_rows: int = 64,
+    page_rows: int,
 ):
     """Zero-waste ``*_live`` GLM 5.3 Flash decode/verify programs (#299).
 

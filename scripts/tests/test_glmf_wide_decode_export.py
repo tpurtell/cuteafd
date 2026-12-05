@@ -1464,7 +1464,9 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
         with pytest.raises(ValueError):
             live_programs.parse_live_rows_namespaces(bogus)
 
-    live = glmf_live.glmf_live_decode_programs(GEOMETRY, 64, 128, 131072, kv_caches=("fp8", "bf16", "i8", "i4"))
+    live = glmf_live.glmf_live_decode_programs(
+        GEOMETRY, 64, 128, 131072, kv_caches=("fp8", "bf16", "i8", "i4"), page_rows=64
+    )
     live_map = {stem: (op, params, thunk) for stem, op, params, thunk in live}
     assert len(live_map) == len(live)
     for stem, (_, params, thunk) in live_map.items():
@@ -1566,8 +1568,6 @@ def test_cmake_live_row_families_scoping_and_default_glmf(tmp_path):
     cases = [
         # (enable_flags, live_families, context_split, expected_live_rows)
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf", "OFF", "glmf"),
-        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf;mimo", "OFF", "glmf"),
-        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)\nset(CUTEAFD_ENABLE_MIMO_AOT ON)", "glmf;mimo", "OFF", "glmf,mimo"),
         ("set(CUTEAFD_ENABLE_GLM_AOT ON)", "glmf", "OFF", None),
         ("set(CUTEAFD_ENABLE_MUSE_AOT ON)", "glmf", "OFF", None),
         ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "", "OFF", None),
@@ -1606,3 +1606,30 @@ include("{module}")
             assert "--live-rows" not in argv, (idx, argv)
         else:
             assert argv[argv.index("--live-rows") + 1] == expected, (idx, argv)
+
+    # Configuring an unregistered live-row namespace fails closed at CMake configure time
+    # against the exact same python/tools/aot/live_programs/*.py registry as the exporter.
+    bad_src = tmp_path / "src_unknown"
+    bad_bld = tmp_path / "bld_unknown"
+    bad_src.mkdir()
+    (bad_src / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(live_rows_scope_bad NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_ENABLE_GLMF_AOT ON)
+set(CUTEAFD_ENABLE_MIMO_AOT ON)
+set(CUTEAFD_MIMO_GEOMETRIES "mimo")
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;mimo")
+set(CUTEAFD_CONTEXT_SPLIT_AOT "OFF")
+set(CUTEAFD_DSV4_DECODE_ROWS 64)
+set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
+set(CUTEAFD_GLMF_WIDE_DECODE_ROWS 128)
+set(CUTEAFD_DSV4_MAX_CONTEXT 1048576)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{module}")
+""")
+    bad = subprocess.run(
+        ["cmake", "-S", str(bad_src), "-B", str(bad_bld)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert bad.returncode != 0
+    assert "unknown/unregistered namespace 'mimo'" in bad.stderr

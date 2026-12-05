@@ -2029,7 +2029,7 @@ impl<'a> GlmfEngine<'a> {
             },
         )?;
         if active {
-            Self::TAIL_CAPTURE_POLICY.validate("glm5_flash tail", false, true)?;
+            Self::TAIL_CAPTURE_POLICY.validate("glm5_flash tail", None)?;
         }
         self.decode_buckets_active.set(active);
         Ok(active)
