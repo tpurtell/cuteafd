@@ -1,5 +1,6 @@
 //! Shared startup admission protocols.
 pub(crate) mod layers;
+pub(crate) mod preweight;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ModelAdmissionResponse, SparkRings};

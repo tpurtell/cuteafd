@@ -5170,10 +5170,7 @@ mod owner_state_tests {
         assert!(moe_start.contains("QwenMoe::with_receipts("));
         assert!(moe_start.contains("PhysicalReceipts::unmeasured()"));
         assert!(moe_start.contains("load_moe_physical_receipts("));
-        assert!(moe_start.contains("moe_spark_budgets("));
-        // Idle MemAvailable plus an expert-only attic is a forecast, not
-        // a preweight worker sample. Never promote it to measured residency.
-        assert!(!moe_start.contains("spark_memory::live_bytes("));
+        assert!(moe_start.contains("SparkPreweight::probe("));
         let admit = moe_start.find(".admit()?.into_admission()").expect("nonlocal/optional MoE startup must enforce complete physical admission");
         let shared = moe_start.find("QwenMoe::shared_local_admission(").expect("local MoE must use shared sampled-budget solve");
         assert!(moe_start.find("if shared_local {").unwrap() < shared && shared < admit);
