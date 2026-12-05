@@ -1,6 +1,10 @@
 """Ergo attention, residual and routed TP expert programs for the union AOT exporter."""
 from functools import partial
+from pathlib import Path
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _pinned_sparkinfer
 
 FORMATS = ("bf16", "nvfp4", "fp8")
 FAMILIES = ("ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp")
