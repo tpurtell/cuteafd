@@ -7613,3 +7613,71 @@ fn ernie_spread_onboarding_plans_the_exact_spread_set() {
         }
     }
 }
+
+/// #834: automatic spread onboarding prices each count's own set. One heavy
+/// routed layer sits in the spread set one below the admitted count but not in
+/// the admitted set: that lower count must not fit, the admitted one must, and
+/// both the RTX and the Spark arenas must charge the exact layers.
+#[test]
+fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
+    use crate::placement::rtx_onboard::onboard_layers;
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    let routed: Vec<usize> = (1..=42).collect();
+    let plan = |bits: &dyn Fn(usize) -> usize, rtx: u64, onboard| {
+        let (dir, manifest) = families::ernie55_flash::tests::concurrency_matrix_snapshot_with_bits(bits);
+        let input = PlanInput::open(dir.path()).unwrap();
+        let mut options = wave_plan_options(dir.path(), 2);
+        options.attention_placement = None;
+        options.draft_ownership = Some(spec::DraftOwnership::None);
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.prefix_slots = None;
+        layout.rtx_bytes = vec![rtx];
+        layout.workspace_manifest = Some(manifest);
+        layout.onboard = Some(onboard);
+        layout.rtx_expert_spread = true;
+        let planned = input.plan(&options);
+        let catalog = input.expert_catalog().unwrap();
+        let exl3 = catalog.exl3().unwrap();
+        let rtx_cost = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
+            crate::V41Exl3Layer::Backbone(layer), 1, false).unwrap()[0]).collect::<Vec<_>>();
+        let spark_cost = routed.iter().map(|&layer| catalog.exl3_spark_arena_bytes(layer, 2).unwrap()).collect::<Vec<_>>();
+        (planned, rtx_cost, spark_cost)
+    };
+    let auto = crate::placement::OnboardSetting::Auto;
+    let uniform = |_: usize| 2;
+    // Tighten the RTX so the automatic count lands mid-stack, not at the cap.
+    let (wide, cost, _) = plan(&uniform, 96 << 30, auto);
+    let wide = wide.unwrap().onboard_layers.unwrap();
+    assert!(wide > 20, "uniform 2-bit layers fit {wide}");
+    let rtx = (96u64 << 30) - (wide as u64 - 20) * cost[0] - cost[0] / 2;
+    let (base, _, _) = plan(&uniform, rtx, auto);
+    let count = base.unwrap().onboard_layers.unwrap();
+    assert!((2..41).contains(&count), "{count}");
+    let below = onboard_layers(&routed, count - 1, true);
+    let admitted = onboard_layers(&routed, count, true);
+    let heavy = *below.iter().find(|layer| !admitted.contains(layer)).expect("spread sets are not nested");
+    let bits = move |layer: usize| if layer == heavy { 8 } else { 2 };
+    let (planned, rtx_cost, spark_cost) = plan(&bits, rtx, auto);
+    let planned = planned.unwrap();
+    assert!(rtx_cost[heavy - 1] > 2 * rtx_cost[0], "heavy layer {heavy}: {rtx_cost:?}");
+    assert_eq!(planned.onboard_layers, Some(count), "heavy layer {heavy}: {}", render(&planned));
+    let remote: Vec<usize> = routed.iter().copied().filter(|layer| !admitted.contains(layer)).collect();
+    assert_eq!(planned.spark_expert_layers(), remote.iter().map(|&l| l as u32).collect::<Vec<_>>());
+    let devices = &planned.memory_layout.as_ref().unwrap().devices;
+    let arena = |kind: DeviceKind| devices.iter().filter(|device| device.kind == kind).map(|device| device.items.iter()
+        .filter(|item| item.category == Category::Experts && item.group.starts_with("routed experts"))
+        .map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
+    assert_eq!(arena(DeviceKind::Rtx), [admitted.iter().map(|&layer| rtx_cost[layer - 1]).sum::<u64>()]);
+    let sparks = arena(DeviceKind::Spark);
+    assert_eq!(sparks.len(), 2);
+    for (rank, bytes) in sparks.into_iter().enumerate() {
+        let regions = remote.iter().map(|&layer| spark_cost[layer - 1][rank] as usize).collect();
+        let packed = crate::serving_capacity::PackedWeightRegions::new(regions).unwrap().bytes as u64;
+        assert_eq!(bytes, packed, "spark {rank}");
+    }
+    // The heavy layer's own count does not fit: a same-sized prefix would have.
+    let (pinned, _, _) = plan(&bits, rtx, crate::placement::OnboardSetting::Layers(count - 1));
+    assert!(pinned.is_err(), "{count} - 1 spread layers with heavy layer {heavy} fit");
+}

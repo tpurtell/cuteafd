@@ -2291,6 +2291,22 @@ if [[ $family == ernie55_flash ]]; then
     *) release_die 'RTX_EXPERT_SPREAD must be on or off' ;;
   esac
   family_args+=(${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
+  # An image or WIP slot that predates the flag would only refuse it at the deployment
+  # plan, after --restart stopped the service: probe plan and serve here instead.
+  # Clap rejects an unknown flag before it reaches --help.
+  if ((${#ernie_spread_args[@]})); then
+    spread_probe=(docker run --rm --network none)
+    if [[ -n "$wip_slot" ]]; then
+      spread_probe+=(--mount "type=bind,src=$wip_layout/bin/cuteafd,dst=/opt/cuteafd-spread-probe,readonly"
+        --entrypoint /opt/cuteafd-spread-probe "$coordinator_image")
+    else
+      spread_probe+=("$coordinator_image" cuteafd)
+    fi
+    for spread_command in plan "$serve"; do
+      "${spread_probe[@]}" "$spread_command" --rtx-expert-spread --help >/dev/null 2>&1 ||
+        release_die "RTX_EXPERT_SPREAD=on needs a coordinator whose '$spread_command' takes --rtx-expert-spread; nothing was stopped"
+    done
+  fi
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == minimax_m3 ]]; then
