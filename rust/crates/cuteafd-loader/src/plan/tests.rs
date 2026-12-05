@@ -7562,3 +7562,54 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "V4.1 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
+
+/// #291 `RTX_EXPERT_SPREAD` on ERNIE 1 RTX + 2 Sparks (offline fixture): the
+/// pinned count's layers are the spread set, the first routed layer stays on
+/// the Sparks, the Spark roles hold exactly the complement, and the RTX expert
+/// arena is priced from exactly that set. Plan and serve share this solve
+/// (`fit::eager_request_from_layout` + `fit::solve`), so the runtime receives
+/// the same lists.
+#[test]
+fn ernie_spread_onboarding_plans_the_exact_spread_set() {
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    let (dir, manifest) = families::ernie55_flash::tests::concurrency_matrix_snapshot();
+    let input = PlanInput::open(dir.path()).unwrap();
+    let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(&input.checkpoint().config).unwrap();
+    let routed = cfg.routed_layers();
+    let catalog = input.expert_catalog().unwrap();
+    let exl3 = catalog.exl3().unwrap();
+    let report = |spread: bool, count: usize| {
+        let mut options = wave_plan_options(dir.path(), 2);
+        options.attention_placement = None;
+        options.draft_ownership = Some(spec::DraftOwnership::None);
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.prefix_slots = None;
+        layout.rtx_bytes = vec![96 << 30];
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.onboard = Some(crate::placement::OnboardSetting::Layers(count));
+        layout.rtx_expert_spread = spread;
+        input.plan(&options).unwrap()
+    };
+    for count in [1, 9, 17] {
+        for spread in [false, true] {
+            let planned = report(spread, count);
+            assert_eq!(planned.onboard_layers, Some(count), "spread {spread}: {}", render(&planned));
+            let local = crate::placement::rtx_onboard::onboard_layers(&routed, count, spread);
+            let remote: Vec<u32> = routed.iter().filter(|layer| !local.contains(layer)).map(|&l| l as u32).collect();
+            assert_eq!(planned.spark_expert_layers(), remote, "spread {spread} count {count}");
+            assert_eq!(remote.contains(&(routed[0] as u32)), spread || count == 0);
+            let deployment = crate::plan::deployment::DeploymentSpec::from_report(&planned,
+                &crate::plan::deployment::DeploymentOptions { rtx_gpus: 1, ..Default::default() }).unwrap();
+            assert!(deployment.spark_roles.iter().filter(|role| role.experts).all(|role| role.layers == remote));
+            let expected = local.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
+                crate::V41Exl3Layer::Backbone(layer), 1, false).unwrap()[0]).sum::<u64>();
+            let rtx = planned.memory_layout.as_ref().unwrap().devices.iter()
+                .find(|device| device.kind == DeviceKind::Rtx).unwrap();
+            let arena = rtx.items.iter().filter(|item| item.category == Category::Experts
+                && item.group.starts_with("routed experts")).map(|item| item.bytes).sum::<u64>();
+            assert_eq!(arena, expected, "spread {spread} count {count}");
+        }
+    }
+}

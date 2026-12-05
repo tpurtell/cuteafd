@@ -8461,6 +8461,32 @@ def test_ernie_mla_default_and_explicit_records_reach_plan_and_serve(tmp_path, s
     assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
 
 
+@pytest.mark.parametrize("setting,spread", [("", False), ("off", False), ("on", True)])
+def test_ernie_rtx_expert_spread_reaches_plan_and_serve(tmp_path, setting, spread):
+    # #291: plan and serve resolve the same spread placement, or neither does.
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    extra = f"RTX_EXPERT_SPREAD={setting}\n" if setting else ""
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+    assert result.returncode == 0, result.stderr
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line))
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line))
+    assert ("--rtx-expert-spread" in serve) == ("--rtx-expert-spread" in plan) == spread
+
+
+def test_ernie_rtx_expert_spread_refuses_other_values_and_families(tmp_path):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    (tmp_path / "ernie").mkdir()
+    (tmp_path / "glm").mkdir()
+    result = _family_launch_result(tmp_path / "ernie", config, "test/ernie",
+        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\nRTX_EXPERT_SPREAD=yes\n")
+    assert result.returncode == 2 and "RTX_EXPERT_SPREAD must be on or off" in result.stderr, result.stderr
+    assert "serve-ernie55f --snapshot" not in result.stderr
+    glm = {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
+    result = _family_launch_result(tmp_path / "glm", glm, "test/glm", "RTX_EXPERT_SPREAD=on\n")
+    assert result.returncode == 2 and "unused configuration key: RTX_EXPERT_SPREAD" in result.stderr, result.stderr
+
+
 @pytest.mark.parametrize("sparks", [1, 3, 4, 6, 8])
 def test_ernie_extra_tp1_spark_worlds(tmp_path, sparks):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
