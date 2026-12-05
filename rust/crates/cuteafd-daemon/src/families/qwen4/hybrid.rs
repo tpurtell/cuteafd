@@ -89,6 +89,22 @@ fn plan_moe_coordinator_sets(
 }
 
 impl Opened {
+    /// Same linked expert binding as the actual full local loader, before any
+    /// backing. The diagnostic measures only the observed driver delta here,
+    /// not an assertion that all serving-time lazy code is resident.
+    pub(super) fn bind_diagnostic_routed<'a>(&'a self, device: Device<'a>,
+        programs: &Programs<'a>, shape: &cuteafd_loader::placement::families::qwen4::moe_plan::Shape)
+        -> Result<usize> {
+        super::moe_measurement::check_observation_shape(shape, self.cfg.layers)?;
+        let layers: Vec<_> = (0..self.cfg.layers).collect();
+        let plan = plan_moe_coordinator_sets(&self.cfg, &layers, &[], 1, false)?;
+        ensure!(plan.target_mode == MoeOwnerMode::Whole && plan.draft_mode == MoeOwnerMode::None
+            && plan.plans.len() == 1 && plan.plans[0].len() == 1,
+            "expected exactly the full local target expert rank");
+        ResidentExperts::scratch_bytes(device, &plan.plans[0][0], Registry::Linked,
+            programs, shape.prefill_rows.max(shape.decode_rows))
+    }
+
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {

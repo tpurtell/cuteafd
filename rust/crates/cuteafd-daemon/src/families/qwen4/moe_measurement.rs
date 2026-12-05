@@ -238,6 +238,24 @@ pub(super) fn workspace_history(
     Ok(WorkspaceHistory { report, device_peak: peak.get(&key).copied().unwrap_or(0), expected_spaces_only })
 }
 
+/// Rebind an intermediate diagnostic solve to the actual current preweight
+/// budget, not the earlier sample before selected routed program binding.
+pub(super) fn refresh_diagnostic_budgets(devices: &[Device<'_>], budgets: &[Budget]) -> Result<Vec<Budget>> {
+    let mut refreshed=budgets.to_vec();
+    for (rank,device) in devices.iter().enumerate() {
+        let sample=sample_device(*device)?;
+        let budget=refreshed.iter_mut().find(|b| b.id==format!("rtx{rank}")).context("missing diagnostic rank budget")?;
+        ensure!(budget.physical_bytes==sample.allocatable_total_bytes, "diagnostic physical rank total changed");
+        budget.baseline=Baseline::Sampled { free:sample.allocatable_free_bytes, phase:Phase::Load,
+            source:"intermediate live preweight diagnostic sample".into() };
+    }
+    let (total,free)=cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
+    let host=refreshed.iter_mut().find(|b| b.id=="host").context("missing diagnostic host budget")?;
+    ensure!(host.physical_bytes==total, "diagnostic host total changed");
+    host.baseline=Baseline::Sampled {free,phase:Phase::Load,source:"intermediate live host sample".into()};
+    Ok(refreshed)
+}
+
 pub(super) fn write_preweight_observation(
     path: &std::path::Path,
     snapshot: &std::path::Path,
@@ -249,11 +267,13 @@ pub(super) fn write_preweight_observation(
     budgets: &[Budget],
     expert: &ExpertPrograms,
     core: &CorePrograms,
+    routed_code_probe: Option<impl FnOnce() -> Result<serde_json::Value>>,
     workspace_probe: Option<impl FnOnce() -> Result<super::engine::WorkspaceProbeObservation>>,
     full_loader_probe: Option<impl FnOnce() -> Result<super::load_observation::FullLoaderObservation>>,
 ) -> Result<()> {
     ensure!(!path.exists(), "observation output already exists: {}", path.display());
     let provenance = actual_provenance(devices, snapshot, view)?;
+    let routed_code_observation = routed_code_probe.map(|probe| probe()).transpose()?;
     let workspace_observation = workspace_probe.map(|probe| probe()).transpose()?;
     let full_loader_observation = full_loader_probe.map(|probe| probe()).transpose()?;
     let mut raw = Vec::new();
@@ -360,6 +380,7 @@ pub(super) fn write_preweight_observation(
         "raw_samples": raw,
         "final_host_sample": {"raw_available_bytes": host_raw_free, "normalized_available_bytes": host_free,
             "total_bytes": host_total},
+        "routed_code_observation": routed_code_observation,
         "workspace_observation": workspace_observation.as_ref().map(|probe| probe.report()),
         "full_loader_observation": full_loader_observation.as_ref().map(|probe| probe.report()),
         "same_session_study": same_session_study,

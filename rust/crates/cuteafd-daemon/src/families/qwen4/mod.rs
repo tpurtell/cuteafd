@@ -1509,10 +1509,16 @@ impl Opened {
             cuteafd_loader::placement::reserve::spark(),
         )?);
         if let Some(path) = args.qwen4_moe_preweight_observation.as_deref() {
+            let routed_code = args.qwen4_moe_probe_full_loader.then(|| || {
+                load_observation::observe_routed_bind(devices[0],
+                    budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
+                    || self.bind_diagnostic_routed(devices[0], &programs[0], &plan.shape))
+            });
             let probe = args.qwen4_moe_probe_workspaces.then(|| || {
                 // Solve only the known geometry. This is a diagnostic allocation
                 // bound, never a conversion of an incomplete study to admission.
-                let study = model.study(&plan.shape, budgets.clone(), &expert_programs, &core_programs)?;
+                let live_budgets = moe_measurement::refresh_diagnostic_budgets(&devices, &budgets)?;
+                let study = model.study(&plan.shape, live_budgets, &expert_programs, &core_programs)?;
                 let known = study.known();
                 ensure!(Some(known.pool_tokens) == plan.shape.pool_pin,
                     "workspace diagnostic requires exactly the pinned pool extent");
@@ -1524,7 +1530,8 @@ impl Opened {
             let full_loader = args.qwen4_moe_probe_full_loader.then(|| || {
                 // Separate load-only descriptor: not MoeExecution and never
                 // an admitted engine. All real constructors are shared.
-                let recipe = QwenMoe::new(&model, &plan.shape, budgets.clone(), &expert_programs, &core_programs)?;
+                let live_budgets = moe_measurement::refresh_diagnostic_budgets(&devices, &budgets)?;
+                let recipe = QwenMoe::new(&model, &plan.shape, live_budgets, &expert_programs, &core_programs)?;
                 let (study, geometry) = recipe.diagnostic_load_geometry()?;
                 load_observation::observe_full_loader(devices[0], study.known(), plan.shape.mount_mode, |observe| {
                     let loaded = self.load_moe_owners(args, &plan, push_policy, &devices, &programs,
@@ -1549,7 +1556,7 @@ impl Opened {
                 })
             });
             moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &model, &devices,
-                &inventory, &budgets, &expert_programs, &core_programs, probe, full_loader)?;
+                &inventory, &budgets, &expert_programs, &core_programs, routed_code, probe, full_loader)?;
             anyhow::bail!("pre-weight observation completed; no admitted engine or Ready");
         }
         let receipts = match args.qwen4_moe_receipts.as_deref() {

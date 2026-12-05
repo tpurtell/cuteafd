@@ -95,6 +95,8 @@ impl Rect {
 /// explicit diagnostic additionally bounds and records its native host extent.
 pub(crate) struct MountSource { bytes: Vec<u8>, recorded: bool }
 impl MountSource {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize { self.bytes.len() }
     fn new(bytes: usize) -> Result<Self> {
         use cuteafd_ffi::memory_ledger::{self, Space, load_diagnostic};
         let _guard = load_diagnostic::host_request(bytes)?;

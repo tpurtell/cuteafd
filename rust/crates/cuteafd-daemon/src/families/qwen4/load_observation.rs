@@ -222,6 +222,27 @@ fn expert_operation_peak(operations: &load_diagnostic::Operations, mode: MountMo
     if active==0 { peak } else { 0 }
 }
 
+/// The actual selected linked expert program loader has no weight backing.
+pub(super) fn observe_routed_bind(device: Device<'_>, reserve: u64,
+    bind: impl FnOnce()->Result<usize>) -> Result<serde_json::Value> {
+    device.run(|| {
+        device.library.cuda_device_synchronize()?;
+        let before=sample_device(device)?;
+        let audit=AllocationAudit::begin();
+        let scratch=bind()?;
+        device.library.cuda_device_synchronize()?;
+        let history=audit.finish();
+        let after=sample_device(device)?;
+        ensure!(after.effective_free()>=reserve, "routed binding crossed the device reserve");
+        let no_backing=history.initial==history.final_allocations && history.events.is_empty();
+        ensure!(no_backing, "routed preweight binding unexpectedly allocated a tracked owner");
+        Ok(serde_json::json!({"before":before,"after":after,
+            "linked_routed_scratch_declared_bytes":scratch,
+            "observed_raw_driver_delta_bytes":before.raw_residual(&after,0),
+            "no_tracked_backing":no_backing,"pending_serving_code_bytes":null}))
+    })
+}
+
 /// Applies the actual plan-derived cap to all shared native allocation paths
 /// during this explicit diagnostic and records every real load phase.
 pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode: MountMode,
@@ -245,7 +266,10 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
         let loaded=load(&mut |name| {
             library.cuda_device_synchronize()?;
             let (position,allocations)=audit.checkpoint_allocations();
-            checkpoints.push(Boundary {name,position,allocations,sample:sample_device(device)?});
+            let sample=sample_device(device)?;
+            let reserve_ok=sample.effective_free()>=bounds.native.device_reserve && sample.host_free()>=bounds.native.host_reserve;
+            checkpoints.push(Boundary {name,position,allocations,sample});
+            ensure!(reserve_ok, "full-loader diagnostic crossed an actual reserve at {name}");
             Ok(())
         });
         // The caller discarded loader owners on both success and failure.
@@ -296,4 +320,40 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
             "mount_candidate":mount,"no_engine_or_ready":true});
         Ok(FullLoaderObservation{report,upload,mount,last:after})
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_ffi::memory_ledger::{Key, Tag};
+
+    #[test]
+    fn qwen4_full_loader_counts_registered_ring_once_as_pinned() -> Result<()> {
+        // Pure bookkeeping values, not hardware measurements or receipts.
+        let record = |address,space,bytes,owner| AllocationRecord { address,
+            key: Key {space,device:if space==Space::Device {0} else {-1},tag:Tag::staging(owner),
+                scope:owner,owner:None,tensor:None,format:None},bytes,endpoint:None };
+        let allocations=[
+            record(1,Space::Host,32,"experts/rtx-push-ring"),
+            record(2,Space::Pinned,8,"staging/coordinator-dense"),
+            record(3,Space::Host,4,"qwen4moe/mount/source"),
+            record(4,Space::Device,16,"staging/device"),
+        ];
+        let measured=staging(allocations.iter())?;
+        assert_eq!((measured.pinned,measured.host,measured.device),(40,4,16));
+        assert_eq!(live_totals(allocations.iter(),0)?,(16,44,0));
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_full_loader_whole_operation_peak_is_measured_not_ring_capacity() {
+        let event=|id,owner,begin,active| load_diagnostic::OperationEvent{id,owner,begin,active};
+        let operations=load_diagnostic::Operations{peak:2,untracked_host_envelope_bytes:0,events:vec![
+            event(1,"core-direct-mount",true,1),event(2,"embedding-direct-mount",true,2),
+            event(2,"embedding-direct-mount",false,1),event(1,"core-direct-mount",false,0),
+            event(3,"expert-direct-mount",true,1),event(3,"expert-direct-mount",false,0),
+        ]};
+        assert_eq!(expert_operation_peak(&operations,MountMode::DirectMount),1);
+        assert_eq!(expert_operation_peak(&operations,MountMode::PushGroup),0);
+    }
 }
