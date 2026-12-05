@@ -293,14 +293,21 @@ impl<'a> BackboneSharedWave<'_, 'a> {
     /// Same contract as execute. Warmup is drained before capture.
     pub unsafe fn capture(&mut self, rows: u32) -> Result<()> {
         self.invalidate();
+        let key = self.graph_rows(rows);
         ensure!(
-            self.graphs.get_shape(self.layer, self.weights, rows).is_none(),
+            self.graphs.get_shape(self.layer, self.weights, key).is_none(),
             "shared FFN graph already captured"
         );
         unsafe {
             self.execute(rows)?;
         }
-        unsafe { self.capture_ready(rows) }
+        unsafe { self.capture_ready(key) }
+    }
+    /// Graph key for `rows` live rows (its bucket when bucketed decode graphs
+    /// are active). Padded rows compute stale rows into this wave's planes;
+    /// `SharedOutput` carries the live rows only.
+    fn graph_rows(&self, rows: u32) -> u32 {
+        super::graph_policy::graph_rows(rows, self.capacity)
     }
     // Warmup has completed. Capture never yields with the stream in capture mode.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
@@ -340,10 +347,11 @@ impl<'a> BackboneSharedWave<'_, 'a> {
     /// Same contract as execute; graph live row count must match.
     pub unsafe fn replay(&mut self, rows: u32) -> Result<SharedOutput<'_>> {
         self.validate(rows)?;
-        let Some((graph, count)) = self.graphs.cached_launch(self.layer, self.weights, rows) else {
+        let key = self.graph_rows(rows);
+        let Some((graph, count)) = self.graphs.cached_launch(self.layer, self.weights, key) else {
             return unsafe { self.execute(rows) };
         };
-        ensure!(count == rows, "shared FFN captured rows differ");
+        ensure!(count == key, "shared FFN captured rows differ");
         let launched = unsafe {
             crate::shared::decode_graph::launch(&self.stream().library, graph, self.stream().raw, self.graphs.launch_tally())
         };
@@ -380,7 +388,7 @@ impl<'a> BackboneSharedWave<'_, 'a> {
         }
         if self
             .graphs
-            .get_shape(self.layer, self.weights, rows)
+            .get_shape(self.layer, self.weights, self.graph_rows(rows))
             .is_none()
         {
             unsafe {
@@ -408,11 +416,12 @@ impl<'a> BackboneSharedWave<'_, 'a> {
             "shared FFN block input differs"
         );
         let rows = input.tokens.len() as u32;
-        let cold = self.graphs.get_shape(self.layer, self.weights, rows).is_none();
+        let key = self.graph_rows(rows);
+        let cold = self.graphs.get_shape(self.layer, self.weights, key).is_none();
         let launched = (|| unsafe {
             crate::shared::memory::chain::join(self.stream().library, self.stream().raw)?;
             self.stream().library.copy_d2d_async(self.input(), input.values, input.values.bytes, self.stream().raw)?;
-            let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.layer, self.weights, rows).map(|(raw, _)| raw) };
+            let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.layer, self.weights, key).map(|(raw, _)| raw) };
             let library = self.stream().library; let stream = self.stream().raw;
             if crate::shared::decode_graph::census::dispatch(library, stream, c"layer_row", rows as usize,
                 graph, || self.enqueue(rows))? { self.graphs.record_launch(); }
@@ -425,7 +434,7 @@ impl<'a> BackboneSharedWave<'_, 'a> {
             // The eager execution above already completed these inputs. Capture
             // records future launches without executing them; publish that result
             // instead of running the same work again on every cache miss.
-            unsafe { self.capture_ready(rows)?; }
+            unsafe { self.capture_ready(key)?; }
         }
         self.ready = Some(rows);
         self.origin = Some(input.binding());

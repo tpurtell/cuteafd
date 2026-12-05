@@ -368,8 +368,9 @@ impl IndexQueryWave<'_, '_> {
         self.ready = None;
         self.origin = None;
         self.tokens.clear();
+        let key = self.graph_rows(rows);
         ensure!(
-            self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none(),
+            self.graphs.get_shape(self.weights.layer, self.weights, key).is_none(),
             "index query graph already captured"
         );
         unsafe {
@@ -378,14 +379,23 @@ impl IndexQueryWave<'_, '_> {
         self.ready = None;
         self.origin = None;
         self.tokens.clear();
-        unsafe { self.capture_ready(rows) }
+        unsafe { self.capture_ready(key) }
+    }
+    /// Graph key for `rows` live rows (its bucket when bucketed decode graphs
+    /// are active). Padded rows prepare stale rows into this wave's planes;
+    /// `output` exposes the live rows only.
+    fn graph_rows(&self, rows: u32) -> u32 {
+        super::graph_policy::graph_rows(rows, self.capacity)
     }
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
+        let key = self.graph_rows(rows);
+        // Several prewarm widths share one bucket; capture it once.
+        if key != rows && self.graphs.get_shape(self.weights.layer, self.weights, key).is_some() { return Ok(()); }
         // SAFETY: capture records only owned addresses and the rebound weight
         // owner, without executing or publishing a query/proposal snapshot.
-        unsafe { self.capture_ready(rows) }
+        unsafe { self.capture_ready(key) }
     }
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.hidden.buffer.device_id, rows), None) else {
@@ -424,10 +434,11 @@ impl IndexQueryWave<'_, '_> {
     pub unsafe fn replay(&mut self, rows: u32) -> Result<IndexQueryOutput<'_>> {
         ensure!(!self.window.is_windowed(), "windowed index query cannot replay");
         self.validate(rows)?;
-        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, rows) else {
+        let key = self.graph_rows(rows);
+        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, key) else {
             return unsafe { self.execute(rows) };
         };
-        ensure!(count == rows, "index query capture row count differs");
+        ensure!(count == key, "index query capture row count differs");
         let launched = unsafe {
             crate::shared::decode_graph::launch(&self.storage.stream.library, graph, self.storage.stream.raw, self.graphs.launch_tally())
         };
@@ -478,7 +489,7 @@ impl IndexQueryWave<'_, '_> {
         }
         if self
             .graphs
-            .get_shape(self.weights.layer, self.weights, rows)
+            .get_shape(self.weights.layer, self.weights, self.graph_rows(rows))
             .is_none()
         {
             unsafe {
@@ -503,7 +514,7 @@ impl IndexQueryWave<'_, '_> {
             && query.hidden.device_id == self.storage.hidden.buffer.device_id, "queued index origin differs");
         self.tokens.extend_from_slice(tokens);
         let rows = query.rows as u32;
-        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.weights.layer, self.weights, rows) };
+        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.weights.layer, self.weights, self.graph_rows(rows)) };
         self.pending = Some((rows, binding, !self.window.is_windowed() && graph.is_none() && super::graph_policy::captures_shape(rows)
             && !crate::shared::decode_graph::census::eager("layer_row")));
         let result = (|| -> Result<()> { unsafe {
@@ -529,7 +540,7 @@ impl IndexQueryWave<'_, '_> {
                 // The cold shape already ran eagerly (enqueue_query): record
                 // the graph for later calls without launching it again
                 // (hunt C #3; as the window and attention query do).
-                unsafe { self.capture_ready(rows)?; }
+                unsafe { self.capture_ready(self.graph_rows(rows))?; }
                 self.pending.as_mut().unwrap().2 = false;
             }
             if chained { unsafe { crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw)?; } }

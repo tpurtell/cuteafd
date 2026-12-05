@@ -147,7 +147,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         if self.window.is_windowed() || !crate::families::deepseek_v41::graph_policy::captures_shape(gathered.rows as u32) {
             return unsafe { self.execute(residual, gathered) };
         }
-        if self.graphs.get(gathered.rows).is_none() {
+        if self.graphs.get(self.graph_rows(gathered.rows)).is_none() {
             unsafe { self.capture(residual, gathered)?; }
         }
         unsafe { self.replay(residual, gathered) }
@@ -362,22 +362,32 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         gathered: &EngramDeviceView,
     ) -> Result<()> {
         ensure!(!self.window.is_windowed(), "windowed gate cannot capture");
-        ensure!(self.graphs.get(gathered.rows).is_none(), "engram graph is already captured");
+        let key = self.graph_rows(gathered.rows);
+        ensure!(self.graphs.get(key).is_none(), "engram graph is already captured");
         unsafe {
             self.execute(residual, gathered)?;
         }
         // Decode graph warmup must drain even inside a device-ordered chain.
         self.synchronize()?;
-        unsafe { self.capture_ready(gathered.rows) }
+        unsafe { self.capture_ready(key) }
+    }
+    /// Graph key for `rows` live rows (its bucket when bucketed decode graphs
+    /// are active). Padded rows gate stale rows into this owner's planes; the
+    /// residual write-back copies the live rows only.
+    fn graph_rows(&self, rows: usize) -> usize {
+        crate::families::deepseek_v41::graph_policy::graph_rows(rows as u32, self.capacity as u32) as usize
     }
     pub(crate) fn capture_startup(&mut self, rows: &[usize]) -> Result<()> {
         ensure!(self.ready_rows.is_none() && !self.window.is_windowed(), "Engram startup requires an idle owner");
         self.storage.stream.require_complete()?;
         for &row in rows {
             ensure!(row <= self.capacity, "Engram startup row exceeds capacity");
+            let key = self.graph_rows(row);
+            // Several prewarm widths share one bucket; capture it once.
+            if key != row && self.graphs.get(key).is_some() { continue; }
             // SAFETY: recording owned gate buffers does not execute kernels,
             // gather table rows, or publish residuals or request state.
-            unsafe { self.capture_ready(row)?; }
+            unsafe { self.capture_ready(key)?; }
             crate::shared::decode_graph::device::observe_device(self.storage.stream.library,
                 self.storage.output.buffer.device_id)?;
         }
@@ -428,7 +438,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         self.ready_rows = None;
         let rows = gathered.rows;
         ensure!(!self.window.is_windowed(), "windowed gate cannot replay");
-        let Some(graph) = self.graphs.cached_launch(rows) else {
+        let Some(graph) = self.graphs.cached_launch(self.graph_rows(rows)) else {
             return unsafe { self.execute(residual, gathered) };
         };
         let launched = unsafe {
@@ -445,7 +455,8 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
     pub async unsafe fn execute_into_cooperative(&mut self, residual: CuteafdDeviceBuffer,
         gathered: &EngramDeviceView) -> Result<()> {
         self.ready_rows = None;
-        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(gathered.rows) };
+        let key = self.graph_rows(gathered.rows);
+        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(key) };
         let cold = graph.is_none();
         let launched = (|| unsafe {
             crate::shared::memory::chain::join(self.weights.library, self.storage.stream.raw)?;
@@ -461,7 +472,7 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
             // The cold shape already ran eagerly above: record the graph for
             // later calls without a second launch. Eviction is drained at the
             // enclosing completed-step boundary, never inside this segment.
-            if let Err(error) = unsafe { self.capture_ready(gathered.rows) } { self.synchronize()?; return Err(error); }
+            if let Err(error) = unsafe { self.capture_ready(key) } { self.synchronize()?; return Err(error); }
         }
         let copied = unsafe { self.weights.library.copy_d2d_async(residual, self.storage.output.buffer,
             gathered.rows * 40960, self.storage.stream.raw) };

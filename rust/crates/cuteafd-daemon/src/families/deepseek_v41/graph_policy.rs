@@ -44,6 +44,56 @@ thread_local! {
 pub(crate) fn ranks() -> usize { RANKS.with(std::cell::Cell::get) }
 fn set_layout(ranks: usize) { RANKS.with(|layout| layout.set(ranks)); }
 
+thread_local! {
+    // Same engine-thread scope as RANKS: startup resolves the mode once on the
+    // CUDA worker thread before any bank captures, and serving reads it there.
+    static BUCKETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this engine thread captures bucketed (`*d_live_rows`) decode graphs.
+pub(crate) fn buckets_active() -> bool { BUCKETS.with(std::cell::Cell::get) }
+
+/// Startup: resolve `--decode-graph-buckets` for this engine thread. Call
+/// before [`attach`] and before any startup capture; `On` fails closed.
+pub(crate) fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
+    mode: super::v41_live_rows::DecodeGraphBuckets, decode_graphs: bool) -> Result<bool> {
+    use super::v41_live_rows::{resolve, BucketEligibility, LiveDecodeRequirements};
+    // Correctness needs no `*_live` kernel: every captured V4.1 kernel is
+    // per-row, persistent writes (KV/index/pool commits, route counts, expert
+    // dispatch, D2H) run outside capture at the host live count, and every
+    // consumer reads the host count. Banks that would need sentinel metadata
+    // stay exact-row (see `v41_live_rows` module docs). The zero-waste
+    // entry points only skip padded work, so their absence is reported, not fatal.
+    let active = resolve(mode, BucketEligibility { use_graphs: decode_graphs, max_rows: max_decode_rows() as usize },
+        LiveDecodeRequirements::default)?;
+    if active {
+        let missing = library.v41_missing_live_symbols();
+        tracing::info!(zero_waste = missing.is_empty(), ?missing,
+            "V4.1 bucketed decode graphs compute padded rows in kernels without a *_live entry point");
+    }
+    BUCKETS.with(|buckets| buckets.set(active));
+    Ok(active)
+}
+
+#[cfg(test)]
+pub(crate) fn set_buckets_for_test(active: bool) { BUCKETS.with(|buckets| buckets.set(active)); }
+
+/// The row count a bucketed bank keys, captures and replays a live count of
+/// `rows` at. Exact rows when buckets are off, for shapes above the decode
+/// bank (prefill chunks, decoder replay), or when the rung would exceed the
+/// owner's `capacity`; the owner then keeps its exact-row graph.
+pub(crate) fn graph_rows(rows: u32, capacity: u32) -> u32 {
+    graph_rows_for(buckets_active(), rows, max_decode_rows(), capacity)
+}
+
+fn graph_rows_for(active: bool, rows: u32, max_decode: u32, capacity: u32) -> u32 {
+    if !active || rows == 0 || rows > max_decode { return rows; }
+    match super::v41_live_rows::bucket_rows(rows as usize, max_decode as usize) {
+        Ok(bucket) if bucket as u32 <= capacity => bucket as u32,
+        _ => rows,
+    }
+}
+
 pub(crate) fn pinned_shape(device: i32, rows: u32) -> bool {
     let Ok(rank) = usize::try_from(device) else { return false };
     let Some(list) = cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm(ranks(), rank) else { return false };
@@ -216,6 +266,33 @@ mod tests {
         let at = lane.find("pub(crate) fn capture_startup_prefill").unwrap();
         let end = lane[at..].find("pub(crate) fn startup_prefill_rows").unwrap() + at;
         assert!(lane[at..end].contains("capture_startup_kind(&[], &[], false, false, local)"));
+    }
+
+    #[test]
+    fn bucketed_graph_rows_round_up_only_inside_the_decode_bank() {
+        // Off: every owner keeps its exact-row key.
+        for rows in [1, 5, 33, 64, 128, 2048] {
+            assert_eq!(graph_rows_for(false, rows, 64, 4096), rows);
+        }
+        for (rows, bucket) in [(1, 1), (2, 4), (5, 8), (9, 16), (17, 32), (33, 48), (49, 64), (64, 64)] {
+            assert_eq!(graph_rows_for(true, rows, 64, 64), bucket, "rows={rows}");
+        }
+        for (rows, bucket) in [(65, 96), (97, 128), (128, 128)] {
+            assert_eq!(graph_rows_for(true, rows, 128, 128), bucket, "rows={rows}");
+        }
+        // Prefill chunks and the decoder replay stay exact.
+        assert_eq!(graph_rows_for(true, 2048, 64, 4096), 2048);
+        assert_eq!(graph_rows_for(true, 128, 64, 4096), 128);
+        // A rung wider than the owner's workspace keeps the exact-row graph.
+        assert_eq!(graph_rows_for(true, 5, 64, 6), 5);
+        assert_eq!(graph_rows_for(true, 5, 64, 8), 8);
+        // The engine-thread switch is scoped like RANKS.
+        std::thread::spawn(|| {
+            assert!(!buckets_active());
+            set_buckets_for_test(true);
+            assert!(buckets_active());
+            std::thread::spawn(|| assert!(!buckets_active())).join().unwrap();
+        }).join().unwrap();
     }
 
     #[test]

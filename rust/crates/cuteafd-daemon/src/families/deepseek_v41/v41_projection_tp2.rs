@@ -356,6 +356,10 @@ impl<'w,'a> Wave<'w,'a> {
         ensure!(rows>0 && rows<=self.capacity && self.window.admits(rows as usize) && input.bytes>=rows as usize*k*2
             && !input.ptr.is_null() && self.ranks.iter().any(|r|r.storage.stream.device.id==input.device_id),
             "projection input differs");
+        // Bucketed decode graphs key both ranks and the gather at the bucket:
+        // padded rows project stale input rows into the ranks' planes and are
+        // gathered into this wave's output; the consumer reads `rows` rows.
+        let key=super::graph_policy::graph_rows(rows,self.capacity);
         let mut guard=Drain { wave:self,complete:false };let wave=&mut *guard.wave;
         let input_rank=wave.ranks.iter().position(|r|r.storage.stream.device.id==input.device_id).unwrap();
         if let Some(producer)=producer {
@@ -366,7 +370,7 @@ impl<'w,'a> Wave<'w,'a> {
         for rank in &mut wave.ranks {
             let weights=rank.weights.iter().find(|w|w.layer==layer).context("projection layer absent")?;
             let graph = if wave.window.is_windowed() { None }
-                else { rank.graphs.cached_launch(layer,weights,rows).map(|(raw,_)|raw) };
+                else { rank.graphs.cached_launch(layer,weights,key).map(|(raw,_)|raw) };
             rank.storage.stream.device.run(||unsafe {
                 acquire(&rank.storage.guard, rank.storage.stream.raw)?;
                 if producer.is_some() {
@@ -383,7 +387,7 @@ impl<'w,'a> Wave<'w,'a> {
         peer.storage.stream.device.run(|| unsafe { peer.storage.stream.device.library.cuda_event_record(
             wave.storage.peer_done.raw, peer.storage.stream.raw) })?;
         let gather_graph = if wave.window.is_windowed() { None }
-            else { wave.gather_graphs.cached_launch(0,&owner.weights[0],rows).map(|(raw,_)|raw) };
+            else { wave.gather_graphs.cached_launch(0,&owner.weights[0],key).map(|(raw,_)|raw) };
         owner.storage.stream.device.run(||unsafe {
             acquire(&wave.storage.guard, owner.storage.stream.raw)?;
             owner.storage.stream.device.library.cuda_stream_wait_event(owner.storage.stream.raw,wave.storage.peer_done.raw)?;
@@ -396,8 +400,8 @@ impl<'w,'a> Wave<'w,'a> {
         let result=owner.storage.stream.device.run(||consume(output,owner.storage.stream.raw))?;
         owner.storage.stream.complete().await?;
         if !wave.window.is_windowed() && !crate::shared::memory::chain::deferred() {
-            for rank in &mut wave.ranks { rank.capture_ready(layer,rows)?; }
-            wave.capture_gather_ready(rows)?;
+            for rank in &mut wave.ranks { rank.capture_ready(layer,key)?; }
+            wave.capture_gather_ready(key)?;
         }
         guard.complete=true;Ok(result)
     }

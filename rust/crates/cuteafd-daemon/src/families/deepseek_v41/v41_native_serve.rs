@@ -777,6 +777,10 @@ fn worker(
         if let Some(draft) = &mut draft { draft.visit_graph_banks(f)?; }
         Ok(())
     };
+    // Resolve bucketed decode graphs on this engine thread before any bank
+    // attaches or captures. NativeServeArgs has no --decode-graph-buckets
+    // flag yet (cli.rs), so serving stays on exact-row graphs (Off).
+    super::graph_policy::configure_buckets(&lib, super::v41_live_rows::requested_mode(), args.decode_graphs)?;
     super::graph_policy::attach(&lib, 1, lanes, args.decode_graphs, &mut visit)?;
     unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
         crate::shared::decode_graph::device::observe_completed(&lib, &mut visit) }?;
