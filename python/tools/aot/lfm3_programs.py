@@ -1,5 +1,10 @@
 """Native SM120 programs for the LiquidAI/LFM3-1.7B-NVFP4 coordinator."""
 from functools import partial
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _pinned_sparkinfer
 
 
 def programs(decode_rows, prefill_rows):
