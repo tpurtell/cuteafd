@@ -1028,6 +1028,7 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         }
         let cleanup = ProbeWindow(library);
         let before = super::moe_measurement::sample_device(device)?;
+        let physical_trace = cuteafd_ffi::memory_ledger::physical_observation::Scope::begin("workspace")?;
         let audit = AllocationAudit::begin();
         let create = |decode: bool, device_limit| {
             let rows = if decode { 64 } else { 128 };
@@ -1055,11 +1056,13 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         library.cuda_device_synchronize()?;
         let (prefill_event, prefill_live) = audit.checkpoint_allocations();
         let prefill_sample = super::moe_measurement::sample_device(device)?;
+        let prefill_physical_position = physical_trace.position()?;
         let prefill_planes = prefill.measured_planes();
         let decode = create(true, bounds.decode.checked_total()?)?;
         library.cuda_device_synchronize()?;
         let (both_event, both_live) = audit.checkpoint_allocations();
         let both_sample = super::moe_measurement::sample_device(device)?;
+        let both_physical_position = physical_trace.position()?;
         let decode_planes = decode.measured_planes();
         // Same retained lifetimes as startup. The shared destructors release
         // the streams/events, native head, pinned storage and device planes.
@@ -1068,6 +1071,7 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         library.cuda_device_synchronize()?;
         let released_sync_staging_bytes = library.release_sync_h2d_staging()?;
         drop(cleanup);
+        let physical_trace = physical_trace.finish()?;
         let history = audit.finish();
         let after = super::moe_measurement::sample_device(device)?;
         let ledger = super::moe_measurement::workspace_history(
@@ -1086,7 +1090,7 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         // these named buffers. A tracked temporary peak above the admitted
         // planes also cannot be represented by the current slot contract.
         let tracked_exact = ledger.device_peak == retained_bytes && retained_bytes > 0 && ledger.expected_spaces_only;
-        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact).then_some(ledger.device_peak);
+        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact && physical_trace.complete_samples).then_some(ledger.device_peak);
         let report = serde_json::json!({
             "namespace": "actual shared step workspace owner allocations only",
             "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,
@@ -1096,6 +1100,8 @@ pub(super) fn probe_local_moe_workspaces<'a>(
             "planned_device_planes": {"prefill": bounds.prefill, "decode": bounds.decode},
             "raw_free_restored": before.raw_free_bytes == after.raw_free_bytes,
             "after": after, "tracked_ledger": ledger.report,
+            "physical_interval_positions": {"prefill_retained":prefill_physical_position,"both_retained":both_physical_position},
+            "physical_intervals": physical_trace,
             "physical_transient_peak_bytes": null,
             "released_sync_staging_bytes": released_sync_staging_bytes,
             "per_plane_exact": per_plane_exact, "sampled_device_boundaries_exact": sampled_exact,

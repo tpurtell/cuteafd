@@ -92,6 +92,8 @@ impl<'a> RegisteredRing<'a> {
         let owner = CString::new(tag.owner).context("push ring owner contains NUL")?;
         // SAFETY: native registration accepts this live shared mapping; the
         // owner string lives through the synchronous call.
+        let trace = crate::memory_ledger::physical_observation::Span::begin(library,
+            "push-ring-register", Some(tag), Some(bytes), Some(ptr as usize));
         let status = unsafe {
             let register: Symbol<Register> = library.lib.get(b"cuteafd_register_host_mapping")?;
             register(ptr, bytes, tag.kind.as_raw(), owner.as_ptr())
@@ -99,6 +101,7 @@ impl<'a> RegisteredRing<'a> {
         library.status_to_result("cuteafd_register_host_mapping", status)?;
         ring.registered = true;
         crate::memory_ledger::record_tagged(crate::memory_ledger::Space::Host, -1, ptr as usize, bytes, tag);
+        if let Some(trace) = trace { trace.complete(None); }
         Ok(ring)
     }
     /// What the registered mapping was recorded as.
@@ -169,10 +172,13 @@ impl Drop for RegisteredRing<'_> {
                 let previous = self.library.cuda_get_device()?;
                 self.library.cuda_set_device(self.device)?;
                 // SAFETY: all queued copies must have drained before the ring is dropped.
+                let trace = crate::memory_ledger::physical_observation::Span::begin(self.library,
+                    "push-ring-unregister", Some(self.tag), Some(self.bytes), Some(self.ptr as usize));
                 let status = unsafe { unregister(self.ptr) };
                 let result = self
                     .library
                     .status_to_result("cuteafd_unregister_host_mapping", status);
+                if result.is_ok() { if let Some(trace) = trace { trace.complete(None); } } else { drop(trace); }
                 self.library.cuda_set_device(previous)?;
                 result
             })();

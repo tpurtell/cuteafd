@@ -104,6 +104,21 @@ impl RowCache {
         Ok(Arc::new(Self { width, shares, bytes, inner: Mutex::new(inner), published: Condvar::new(), stats }))
     }
 
+    /// Extents of the *constructed* row-cache backings, not RSS/working-set
+    /// measurements. HashMap occupancy does not expose its allocator extent;
+    /// anonymous mmap reservation does not establish physical commitment.
+    pub fn diagnostic_backing_extents(&self) -> serde_json::Value {
+        let inner = self.lock();
+        serde_json::json!({
+            "anonymous_mmap_extent_bytes": self.bytes.len(),
+            "slot_vec_capacity_bytes": inner.slots.capacity().checked_mul(std::mem::size_of::<Slot>()),
+            "free_vec_capacity_bytes": inner.free.capacity().checked_mul(std::mem::size_of::<u32>()),
+            "hash_index_capacity_entries": inner.index.capacity(),
+            "hash_index_backing_bytes": null,
+            "physical_commit_bytes": null,
+        })
+    }
+
     pub fn width(&self) -> usize { self.width }
     /// New slots `class` could reserve now.
     pub fn room(&self, class: RowClass) -> usize {
@@ -358,6 +373,19 @@ mod tests {
         for (lookup, &row) in lookups.iter().zip(rows) {
             if let Lookup::Fill(slot) = *lookup { pins.publish(slot, &[&(row as u32).to_le_bytes()]).unwrap(); }
         }
+    }
+
+    #[test]
+    fn qwen4_ple_backing_extents_are_actual_not_physical_claims() {
+        let cache = cache([3, 1]);
+        let report = cache.diagnostic_backing_extents();
+        let inner = cache.lock();
+        assert_eq!(report["anonymous_mmap_extent_bytes"], cache.bytes.len());
+        assert_eq!(report["slot_vec_capacity_bytes"], inner.slots.capacity()*std::mem::size_of::<Slot>());
+        assert_eq!(report["free_vec_capacity_bytes"], inner.free.capacity()*std::mem::size_of::<u32>());
+        assert_eq!(report["hash_index_capacity_entries"],inner.index.capacity());
+        assert!(report["hash_index_backing_bytes"].is_null());
+        assert!(report["physical_commit_bytes"].is_null());
     }
 
     #[test]

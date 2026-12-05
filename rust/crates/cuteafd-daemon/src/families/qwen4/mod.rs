@@ -1535,7 +1535,8 @@ impl Opened {
                 let (study, geometry) = recipe.diagnostic_load_geometry()?;
                 load_observation::observe_full_loader(devices[0], study.known(), plan.shape.mount_mode, |observe| {
                     let loaded = self.load_moe_owners(args, &plan, push_policy, &devices, &programs,
-                        &geometry.owners, &geometry.placement, &geometry.onboard_layers, |phase| observe(phase))?;
+                        &geometry.owners, &geometry.placement, &geometry.onboard_layers, |phase, ple|
+                            observe(phase, ple.map(|ple| ple.mapped().diagnostic_host_backing())))?;
                     ensure!(loaded.hybrid.local_layers == geometry.onboard_layers
                         && loaded.hybrid.transport.is_empty() && loaded.hybrid.mtp.is_none()
                         && loaded.hybrid.local.is_some() && loaded.ple.is_some(),
@@ -1595,7 +1596,7 @@ impl Opened {
 
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, &devices, &programs,
-                &exec.owners, &exec.placement, &exec.onboard_layers, |_| Ok(()))?;
+                &exec.owners, &exec.placement, &exec.onboard_layers, |_, _| Ok(()))?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
         let engine_ranks: Vec<_> = devices
@@ -1674,7 +1675,7 @@ impl Opened {
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         owners: &[usize], placement: &cuteafd_loader::placement::Placement,
-        onboard_layers: &[usize], mut observe: impl FnMut(&'static str) -> Result<()>)
+        onboard_layers: &[usize], mut observe: impl FnMut(&'static str, Option<&ple::PleTable<'a>>) -> Result<()>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -1738,7 +1739,7 @@ impl Opened {
                 |name, bytes| loader.embedding_allocation(name, bytes),
             )?,
         };
-        observe("dense-complete")?;
+        observe("dense-complete", None)?;
         let (projections, head) = model_weights.check_single_residency(false, false)?;
         let expected = cuteafd_loader::families::qwen4::resident::resident_bytes(
             &self.cfg,
@@ -1769,7 +1770,7 @@ impl Opened {
             })?),
             None => None,
         };
-        observe("ple-mapped")?;
+        observe("ple-mapped", ple.as_ref())?;
         weights::arena::probe(&self.library, &plan.devices, &model_weights, &embedding)?;
         let admitted_experts = admission::ExpertAdmission {
             placement: placement.clone(),
@@ -1780,7 +1781,7 @@ impl Opened {
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
         let hybrid = self.load_hybrid(args, devices, &raw_streams, &program_refs, &admitted_experts)?;
-        observe("experts-complete")?;
+        observe("experts-complete", None)?;
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
     }
 

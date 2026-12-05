@@ -123,6 +123,21 @@ impl<'a> MappedTableDevice<'a> {
             landed: library.cuda_event_create_ordering()? })
     }
     pub fn host_workspace_bytes(&self) -> usize { self.host_workspace_bytes }
+    /// Diagnostic raw retained extents; neither the mapped file payload nor
+    /// Vec/mmap reservation implies physical commitment. Worker metadata stays
+    /// unknown. Do not alter the existing host admission or formula envelope.
+    pub fn diagnostic_host_backing(&self) -> serde_json::Value {
+        let table = self.lookahead.table();
+        serde_json::json!({
+            "mapped_file_payload_bytes": table.table().bytes(),
+            "mapped_file_parts": table.table().part_count(),
+            "row_cache": table.cache().diagnostic_backing_extents(),
+            "planned_worker_workspace_bytes": self.host_workspace_bytes,
+            "planned_row_cache_bytes": self.cache_bytes,
+            "worker_metadata_bytes": null,
+            "physical_commit_bytes": null,
+        })
+    }
     /// The row cache's host bytes (admitted at construction).
     pub fn cache_bytes(&self) -> usize { self.cache_bytes }
     /// Prefill units staged ahead of the one running.

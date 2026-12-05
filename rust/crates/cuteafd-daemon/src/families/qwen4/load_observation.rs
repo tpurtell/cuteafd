@@ -78,6 +78,7 @@ impl LoadBounds {
 struct Boundary {
     name: &'static str,
     position: usize,
+    physical_position: usize,
     allocations: Vec<AllocationRecord>,
     sample: DeviceObservation,
 }
@@ -230,9 +231,11 @@ pub(super) fn observe_routed_bind(device: Device<'_>, reserve: u64,
     device.run(|| {
         device.library.cuda_device_synchronize()?;
         let before=sample_device(device)?;
+        let physical_trace = memory_ledger::physical_observation::Scope::begin("routed-bind")?;
         let audit=AllocationAudit::begin();
         let scratch=bind()?;
         device.library.cuda_device_synchronize()?;
+        let physical_trace=physical_trace.finish()?;
         let history=audit.finish();
         let after=sample_device(device)?;
         ensure!(after.effective_free()>=reserve, "routed binding crossed the device reserve");
@@ -241,14 +244,14 @@ pub(super) fn observe_routed_bind(device: Device<'_>, reserve: u64,
         Ok(serde_json::json!({"before":before,"after":after,
             "linked_routed_scratch_declared_bytes":scratch,
             "observed_raw_driver_delta_bytes":before.raw_residual(&after,0),
-            "no_tracked_backing":no_backing,"pending_serving_code_bytes":null}))
+            "no_tracked_backing":no_backing,"physical_intervals":physical_trace,"pending_serving_code_bytes":null}))
     })
 }
 
 /// Applies the actual plan-derived cap to all shared native allocation paths
 /// during this explicit diagnostic and records every real load phase.
 pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode: MountMode,
-    load: impl FnOnce(&mut dyn FnMut(&'static str)->Result<()>) -> Result<()>)
+    load: impl FnOnce(&mut dyn FnMut(&'static str, Option<serde_json::Value>)->Result<()>) -> Result<()>)
     -> Result<FullLoaderObservation> {
     device.run(|| {
         let library=device.library;
@@ -263,14 +266,17 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
             device:bounds.native.device, device_bytes:bounds.native.device_bytes, host_bytes:bounds.native.host_bytes,
             device_reserve:bounds.native.device_reserve,host_reserve:bounds.native.host_reserve,
         })?;
+        let physical_trace = memory_ledger::physical_observation::Scope::begin("full-loader")?;
         let audit=AllocationAudit::begin();
         let mut checkpoints=Vec::new();
-        let loaded=load(&mut |name| {
+        let mut ple_host_backing=None;
+        let loaded=load(&mut |name, ple_backing| {
+            if name == "ple-mapped" { ple_host_backing=ple_backing; }
             library.cuda_device_synchronize()?;
             let (position,allocations)=audit.checkpoint_allocations();
             let sample=sample_device(device)?;
             let reserve_ok=sample.effective_free()>=bounds.native.device_reserve && sample.host_free()>=bounds.native.host_reserve;
-            checkpoints.push(Boundary {name,position,allocations,sample});
+            checkpoints.push(Boundary {name,position,physical_position:physical_trace.position()?,allocations,sample});
             ensure!(reserve_ok, "full-loader diagnostic crossed an actual reserve at {name}");
             scope.boundary(name)?;
             Ok(())
@@ -278,6 +284,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
         // The caller discarded loader owners on both success and failure.
         library.cuda_device_synchronize()?;
         let released_sync=library.release_sync_h2d_staging()?;
+        let physical_trace = physical_trace.finish()?;
         let operations=scope.finish(loaded.is_ok())?;
         let history=audit.finish();
         let after=sample_device(device)?;
@@ -297,6 +304,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
                 // candidates. Unknown native residual or host-cache drift
                 // leaves them absent, with all raw observations retained.
                 let exact=operations.complete && loaded.is_ok() && r.boundary_reconciled && r.persistent_exact
+                    && physical_trace.complete_samples
                     && operations.untracked_host_envelope_bytes==0;
                 let upload=(exact && r.core.host==0 && r.core.pinned>0 && r.core.pinned<=bounds.core_pinned
                     && r.core.device<=bounds.core_device).then_some(r.core);
@@ -311,16 +319,17 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
             }
             Err(e)=>(None,None,serde_json::json!({"error":format!("{e:#}"),"tracked_cleanup_verified":false})),
         };
-        let samples:Vec<_>=checkpoints.iter().map(|c|serde_json::json!({"phase":c.name,"sample":c.sample,"event_position":c.position})).collect();
+        let samples:Vec<_>=checkpoints.iter().map(|c|serde_json::json!({"phase":c.name,"sample":c.sample,"event_position":c.position,"physical_interval_position":c.physical_position})).collect();
         let report=serde_json::json!({"completed_full_loader":operations.complete && loaded.is_ok(),
             "operation_history_incomplete":!operations.complete,
             "load_error":loaded.err().map(|e|format!("{e:#}")),"before":before,"samples":samples,"after":after,
             "observed_untracked_device_delta_after_cleanup_bytes":before.raw_residual(&after,0),
             "pending_code_bytes":null,"physical_transient_peak_bytes":null,
             "host_metadata_unmeasured":operations.untracked_host_envelope_bytes>0,
+            "ple_host_backing":ple_host_backing,
             "native_modules_preloaded":library.native_modules_preloaded()?,
             "released_sync_staging_bytes":released_sync,"operations":operations,"expert_operation_peak":expert_peak,
-            "allocation_events":events,"reconciliation":reconciliation,"upload_candidate":upload,
+            "allocation_events":events,"physical_intervals":physical_trace,"reconciliation":reconciliation,"upload_candidate":upload,
             "mount_candidate":mount,"no_engine_or_ready":true});
         Ok(FullLoaderObservation{report,upload,mount,last:after})
     })

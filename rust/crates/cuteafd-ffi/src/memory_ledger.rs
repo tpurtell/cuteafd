@@ -11,6 +11,7 @@
 
 pub mod fault;
 pub mod load_diagnostic;
+pub mod physical_observation;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -193,6 +194,12 @@ fn live_allocations(state: &State) -> Vec<AllocationRecord> {
 pub fn allocations() -> Vec<AllocationRecord> {
     live_allocations(&state().lock().unwrap_or_else(|e| e.into_inner()))
 }
+
+/// Native free diagnostics look up the existing tag without inventing one.
+pub(crate) fn allocation_tag(ptr: usize) -> Option<Tag> {
+    state().lock().unwrap_or_else(|e| e.into_inner()).live.get(&ptr).map(|live| live.key.tag)
+}
+
 
 fn audit_event(state: &mut State, event: AllocationEvent) {
     state.audits.retain(|audit| {

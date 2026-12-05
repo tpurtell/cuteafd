@@ -2777,6 +2777,9 @@ impl NativeLibrary {
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
         let mut handle = std::ptr::null_mut();
+        let trace = crate::memory_ledger::physical_observation::Span::begin(self,
+            match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
+            Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
             create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?, mode as i32, &mut handle)
         };
@@ -2784,6 +2787,7 @@ impl NativeLibrary {
             return Err(crate::memory_ledger::capture_failure(
                 anyhow::anyhow!("vocabulary head creation failed with {status}")));
         }
+        if let Some(trace) = trace { trace.complete(Some(handle as usize)); }
         Ok(VocabularyHead { library: self, handle, launch, launch_tensor_op, launch_tensor_invariant })
     }
 }
@@ -3212,6 +3216,9 @@ impl NativeLibrary {
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
         let mut handle = std::ptr::null_mut();
+        let trace = crate::memory_ledger::physical_observation::Span::begin(self,
+            match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
+            Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
             create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?,
                 i32::try_from(vocab)?, mode as i32, &mut handle)
@@ -3220,6 +3227,7 @@ impl NativeLibrary {
             return Err(crate::memory_ledger::capture_failure(
                 anyhow::anyhow!("vocabulary head creation failed with {status}")));
         }
+        if let Some(trace) = trace { trace.complete(Some(handle as usize)); }
         Ok(VocabularyHead { library: self, handle, launch, launch_tensor_op, launch_tensor_invariant })
     }
 }
@@ -3273,7 +3281,12 @@ impl Drop for VocabularyHead<'_> {
         type Destroy = unsafe extern "C" fn(*mut c_void) -> i32;
         // SAFETY: the handle came from the matching create entry point.
         if let Ok(destroy) = unsafe { self.library.lib.get::<Destroy>(b"cuteafd_v41_markov_destroy") } {
-            unsafe { destroy(self.handle) };
+            let trace = crate::memory_ledger::physical_observation::Span::begin(self.library,
+                "vocabulary-blas-destroy", Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")),
+                None, Some(self.handle as usize));
+            let status = unsafe { destroy(self.handle) };
+            if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
+
         }
     }
 }
