@@ -1402,6 +1402,7 @@ fn hca_batch_padding_preserves_real_rows_and_suppresses_cache_writes() -> Result
     assert_eq!(&batch.compressor[..3], &orig_compressor);
     assert_eq!(&batch.compressor[3..], &[[0, -1, 0, 0, -1]; 5]);
     assert_eq!(&batch.swa_write_slots[..3], &orig_swa_write);
+    assert!(batch.swa_write_slots[..3].iter().all(|slot| *slot >= 0));
     assert_eq!(&batch.swa_write_slots[3..], &[-1; 5]);
     assert_eq!(&batch.swa_read_slots[..3], &orig_swa_read);
     assert_eq!(&batch.swa_read_slots[3..], &[last_read; 5]);
