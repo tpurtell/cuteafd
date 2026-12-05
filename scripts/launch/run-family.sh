@@ -2336,6 +2336,14 @@ if [[ $family == ernie55_flash ]]; then
   release_kv_cache ernie_draft_kv DRAFT_KV_CACHE
   family_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
     --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  # #291: RTX expert layers spread through the routed stack; plan and serve take the same flag.
+  ernie_spread_args=()
+  case "$(get RTX_EXPERT_SPREAD off)" in
+    on) ernie_spread_args=(--rtx-expert-spread) ;;
+    off) ;;
+    *) release_die 'RTX_EXPERT_SPREAD must be on or off' ;;
+  esac
+  family_args+=(${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == ergo ]]; then
@@ -2916,7 +2924,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == ernie55_flash ]]; then
     plan_draft_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
-      --prefix-cache-entries "$effective_prefix_entries")
+      --prefix-cache-entries "$effective_prefix_entries" ${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")

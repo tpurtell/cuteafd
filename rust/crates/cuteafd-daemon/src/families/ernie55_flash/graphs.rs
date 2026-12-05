@@ -622,6 +622,47 @@ mod tests {
         Ok(())
     }
 
+    /// #291 `RTX_EXPERT_SPREAD`: ERNIE's rank-local target sections capture
+    /// lazily (never prewarmed), and a spread layout's decode step uses as many
+    /// keys as the prefix layout with the same count (one section per layer and
+    /// one FFN landing per Spark layer), all inside the bounded key space, so
+    /// the measured working-set census still bounds it.
+    #[test]
+    fn spread_layouts_keep_the_decode_key_count_and_space() -> Result<()> {
+        let cfg = cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::from_hf(
+            &serde_json::from_str(include_str!(
+                "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
+            ))?,
+        )?;
+        let limits = Limits { layers: cfg.layers, rows: 64, slots: 1 };
+        let routed = cfg.routed_layers();
+        let keys = |local: &[usize]| -> Result<HashSet<Key>> {
+            let mut keys = HashSet::new();
+            for layer in 0..cfg.layers {
+                let is_spark = layer >= cfg.first_dense && !local.contains(&layer);
+                let mut sections = Vec::new();
+                if cfg.mla_owner(layer, 1).is_some() {
+                    sections.push(Key::new(layer, 8, Section::MlaPre, layer > 0));
+                    sections.push(Key::new(layer, 8,
+                        if is_spark { Section::MlaPostSpark } else { Section::MlaPostLocal }, false));
+                } else {
+                    sections.push(Key::new(layer, 8,
+                        if is_spark { Section::HcaSpark } else { Section::HcaLocal }, layer > 0));
+                }
+                if is_spark { sections.push(Key::new(layer, 8, Section::FfnLand, false)); }
+                for key in sections { limits.validate(key)?; keys.insert(key); }
+            }
+            Ok(keys)
+        };
+        for count in [0, 9, 18, 30, 41] {
+            let prefix = keys(&cuteafd_loader::placement::rtx_onboard::onboard_layers(&routed, count, false))?;
+            let spread = keys(&cuteafd_loader::placement::rtx_onboard::onboard_layers(&routed, count, true))?;
+            assert_eq!(prefix.len(), spread.len(), "{count} RTX expert layers");
+            assert_eq!(spread.iter().filter(|key| key.section == Section::FfnLand).count(), routed.len() - count);
+        }
+        Ok(())
+    }
+
     #[test]
     fn graph_key_distinguishes_sections_layers_rows_and_prev_ffn() {
         let k = Key::new(5, 8, Section::HcaLocal, false);

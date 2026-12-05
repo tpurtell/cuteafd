@@ -226,6 +226,9 @@ pub struct LayoutOptions {
     /// layer count by each family. A fixed onboard makes the KV pool the
     /// output. `None` takes the family default.
     pub onboard: Option<crate::placement::OnboardSetting>,
+    /// ERNIE (`RTX_EXPERT_SPREAD=on`): spread the onboarded RTX expert layers
+    /// through the routed stack instead of taking its prefix (#291).
+    pub rtx_expert_spread: bool,
     /// V4: force FP32 FFN exchange payloads for prefill as well as TP2 decode.
     pub exchange_f32: bool,
     /// GLM Flash KDA partials and their peer payloads use FP32.
@@ -436,6 +439,7 @@ impl Default for LayoutOptions {
                 fp8_projections: false, fp8_head: false },
             qwen_attention_plan_rows: None,
             onboard: None,
+            rtx_expert_spread: false,
             exchange_f32: false,
             glmf_kda_fp32_partials: false,
             workspace_manifest: None,

@@ -1107,6 +1107,44 @@ mod tests {
         Ok(())
     }
 
+    /// #291 `RTX_EXPERT_SPREAD` on min (18 RTX expert layers spread through the
+    /// 42 routed layers, the first routed layer remote) with the unchanged shared
+    /// schedule: unit 0 sends its first wave at the first routed layer, before any
+    /// RTX expert layer runs, and every RTX expert layer but the call's last runs
+    /// while a wave is out. The routed prefix overlaps only 2 of its 54.
+    #[test]
+    fn spread_routes_send_the_first_wave_at_the_first_routed_layer() -> Result<()> {
+        use crate::shared::prefill_pipeline::{Step, prefill_schedule, sequence_units};
+        let cfg = cfg()?;
+        let routed = cfg.routed_layers();
+        let units = sequence_units(8192, 2752, 3, cfg.layers)?;
+        for (spread, overlapped) in [(false, 2), (true, 53)] {
+            let local = cuteafd_loader::placement::rtx_onboard::onboard_layers(&routed, 18, spread);
+            let routes = prefill_routes(&cfg, &routed.iter().map(|layer|
+                if local.contains(layer) { FfnRoute::Local } else { FfnRoute::Spark }).collect::<Vec<_>>())?;
+            let steps = prefill_schedule(&routes, &units, 3)?;
+            let first = steps.iter().position(|step| matches!(step, Step::Send { .. })).unwrap();
+            let expert = |step: &Step| matches!(*step, Step::Local { layer, .. } if layer >= cfg.first_dense);
+            if spread {
+                assert_eq!(routes[cfg.first_dense], FfnRoute::Spark);
+                assert_eq!(steps[first], Step::Send { layer: cfg.first_dense, unit: 0 });
+                assert!(!steps[..first].iter().any(expert));
+            }
+            let (mut outstanding, mut behind) = (0usize, 0);
+            for step in &steps {
+                match *step {
+                    Step::Send { .. } => outstanding += 1,
+                    Step::Land { .. } => outstanding -= 1,
+                    _ if expert(step) && outstanding > 0 => behind += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(steps.iter().filter(|step| expert(step)).count(), units.len() * 18);
+            assert_eq!(behind, overlapped, "spread {spread}");
+        }
+        Ok(())
+    }
+
     struct Recorder<'l>(&'l std::cell::RefCell<Vec<&'static str>>, bool);
     impl Quiesce for Recorder<'_> {
         fn terminal_quiesce(&mut self) -> Result<()> {

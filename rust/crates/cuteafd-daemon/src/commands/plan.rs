@@ -74,6 +74,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 host_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Host),
                 force_gpu_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Gpu),
                 onboard: args.rtx_expert_layers,
+                rtx_expert_spread: args.rtx_expert_spread,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 prefill_rows: args.prefill_rows,
@@ -761,6 +762,13 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
+    if !args.rtx_expert_spread {
+        args.rtx_expert_spread = match get("RTX_EXPERT_SPREAD").map(String::as_str) {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => anyhow::bail!("RTX_EXPERT_SPREAD must be on or off, not {other}"),
+        };
+    }
     Ok(())
 }
 
@@ -1099,6 +1107,8 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     anyhow::ensure!(args.ernie_draft_qualification.is_none() || family == "ernie55_flash",
         "private dSpark qualification bundle is valid only for ERNIE");
+    anyhow::ensure!(!args.rtx_expert_spread || family == "ernie55_flash",
+        "RTX_EXPERT_SPREAD is implemented only for ERNIE (#291 phase 1)");
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
         anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
@@ -5102,6 +5112,7 @@ mod tests {
             draft_head: crate::shared::speculation::dflash::DraftHead::Exact,
             drafter_gib: 0.0,
             rtx_expert_layers: None,
+            rtx_expert_spread: false,
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),

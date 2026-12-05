@@ -657,6 +657,10 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader::placement::OnboardSetting>,
+    /// ERNIE: spread the RTX expert layers through the routed stack, first
+    /// routed layer on the Sparks (`RTX_EXPERT_SPREAD=on`, #291).
+    #[arg(long)]
+    pub(crate) rtx_expert_spread: bool,
     /// Removed whole-layer GPU1 placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = reject_peer_expert_ranges)]
     pub(crate) deprecated_peer_expert_ranges: bool,

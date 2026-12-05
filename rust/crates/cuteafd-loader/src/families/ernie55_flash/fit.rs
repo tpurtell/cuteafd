@@ -487,6 +487,9 @@ pub struct FitRequest {
     /// solver supplies each GPU's memory to the shared pool policy.
     pub pool: crate::placement::PoolFacts,
     pub onboard: Onboard,
+    /// `RTX_EXPERT_SPREAD`: the onboarded layers spread through the routed
+    /// stack (`rtx_onboard::onboard_layers`) instead of the routed prefix.
+    pub rtx_expert_spread: bool,
     /// Verify rows the F32 head scores per step.
     pub decode_rows: u32,
     /// Live sequence slots, independent of verify rows, marks and intake waves.
@@ -800,6 +803,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         formats,
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
+        rtx_expert_spread: opts.rtx_expert_spread,
         decode_rows,
         state_slots: usize::try_from(opts.resolved_state_slots("ernie55_flash"))?,
         device_sampling: None,
@@ -1341,13 +1345,14 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         mut devices, mut target_ranks, draft_ranks, transport, selector, mut spark,
         mut physical_backings, target_pinned, resident, expert_workspace, .. } = prepared;
     let onboarded = decision.onboarded;
+    let local = decision.local.clone();
+    ensure!(local.len() == onboarded, "ERNIE admitted local expert set differs from its count");
     let pool_tokens = decision.solved.pool_tokens;
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
     use crate::placement::planner::Location;
     if let Some(spark) = &mut spark {
-        let (local, remote) = routed.split_at(onboarded);
-        spark.working.rtx_layers.extend_from_slice(local);
-        spark.working.spark_layers.extend_from_slice(remote);
+        spark.working.rtx_layers.extend_from_slice(&local);
+        spark.working.spark_layers.extend(routed.iter().copied().filter(|layer| !local.contains(layer)));
         let (bytes, tail) = decision.link;
         if tail > 0 { devices[0].items.push(granularity_item(tail)); }
         devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates", bytes, Basis::Formula));
@@ -1355,9 +1360,10 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {
-            let weights = resident[..onboarded].iter().map(|bytes| bytes[gpu]).sum::<u64>();
+            let weights = routed.iter().zip(&resident).filter(|(layer, _)| local.contains(layer))
+                .map(|(_, bytes)| bytes[gpu]).sum::<u64>();
             resident_experts.push(ResidentExpertRank {
-                rank: gpu, ranks: gpus, rows: request.stage_rows, layers: routed[..onboarded].to_vec(),
+                rank: gpu, ranks: gpus, rows: request.stage_rows, layers: local.clone(),
                 weights, workspace: expert_workspace.clone(),
             });
             // Native resident arena is already aligned; record it once, not each layer.
@@ -1586,7 +1592,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
+        onboard: Onboard::Auto, rtx_expert_spread: false, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
         preweight: None, graph_reserve: vec![],
     };
@@ -1620,7 +1626,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
+        onboard: Onboard::Auto, rtx_expert_spread: false, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
         preweight: None, graph_reserve: vec![],
     };
