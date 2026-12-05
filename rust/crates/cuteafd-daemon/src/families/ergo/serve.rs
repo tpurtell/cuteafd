@@ -637,11 +637,16 @@ pub(super) fn with_runtime<T>(
             .mark_rule(req.max_sequences)
             .slots(fit::total_mark_bytes(&cfg, gpus, kv.sliding) as usize)
     });
-    let homes = match req.embed_placement {
-        Some(EmbedPlacement::Gpu) => vec![EmbeddingHome::Device(0)],
-        Some(EmbedPlacement::Host) => vec![EmbeddingHome::HostPinned],
-        None => vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
-    };
+    let sparknest = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&checkpoint.snapshot)?
+        == crate::shared::experts::rtx::push::PushPolicy::Required;
+    let homes = fit::embedding_homes(
+        req.embed_placement.map(|placement| match placement {
+            EmbedPlacement::Gpu => EmbeddingHome::Device(0),
+            EmbedPlacement::Host => EmbeddingHome::HostPinned,
+        }),
+        sparknest,
+    )
+    .map_err(anyhow::Error::msg)?;
     let graphs = req.decode_graphs;
     let prepared = fit::ProductionInput {
         full_format: kv.full,

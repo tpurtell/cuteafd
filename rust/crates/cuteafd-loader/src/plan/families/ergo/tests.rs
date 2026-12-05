@@ -1744,3 +1744,26 @@ fn ergo_native_rank_packing_jobs_cover_each_exact_two_projection_payload() -> an
     }
     Ok(())
 }
+
+#[test]
+fn sparknest_snapshot_plans_only_the_gpu_embedding_serve_ergo_can_load() {
+    let (dir, manifest) = mxfp4_snapshot();
+    rustix::fs::setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"raptor"}"#,
+        rustix::fs::XattrFlags::empty()).unwrap();
+    assert!(crate::push_load::namespace(dir.path()).is_ok());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    // Outside a namespace this topology selects the HostPinned embedding (above).
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+    assert!(!report.host_ledger.as_ref().unwrap().items.iter()
+        .any(|item| item.category == Category::Embedding), "SparkNest auto home must be Device(0)");
+    assert!(report.memory_layout.as_ref().unwrap().notes.iter()
+        .any(|note| note == "embedding placement: gpu (device 0 F32)"));
+    let mut host = opts.clone();
+    host.layout.as_mut().unwrap().host_embedding = true;
+    let refused = input.plan(&host).unwrap();
+    assert!(!refused.fits && refused.hints.iter().any(|hint| hint.what.contains("coordinator push group")),
+        "{:?}", refused.hints);
+}

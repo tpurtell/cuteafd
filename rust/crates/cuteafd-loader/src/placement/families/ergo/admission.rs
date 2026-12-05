@@ -104,6 +104,21 @@ pub fn spark_budget(rank: u8, bytes: u64) -> Budget {
     }
 }
 
+/// Embedding homes Ergo's coordinator can load. Its dense weights load by
+/// mount and it has no coordinator push group, while a host-pinned table in a
+/// SparkNest namespace loads only through one (`dense::host_operand`). Planner
+/// and serve-ergo share this domain so neither admits a home the loader refuses.
+pub fn embedding_homes(requested: Option<EmbeddingHome>, sparknest: bool)
+    -> Result<Vec<EmbeddingHome>, &'static str> {
+    match (requested, sparknest) {
+        (Some(EmbeddingHome::HostPinned), true) => Err("Ergo host embedding from a SparkNest snapshot needs a \
+            coordinator push group, which the Ergo loader does not have; use --embedding-placement gpu"),
+        (Some(home), _) => Ok(vec![home]),
+        (None, true) => Ok(vec![EmbeddingHome::Device(0)]),
+        (None, false) => Ok(vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned]),
+    }
+}
+
 /// The admitted context domain for a served `--max-context-tokens` request:
 /// its maximum is the served context (the recipe's `context`), not the
 /// checkpoint's position limit. Planner and serve-ergo share this so a
@@ -2340,5 +2355,15 @@ mod tests {
                 assert!(owners.weights_bytes > 0, "resident owner ledger is absent");
             }
         }
+    }
+
+    #[test]
+    fn sparknest_snapshots_admit_only_loadable_embedding_homes() {
+        let (gpu, host) = (EmbeddingHome::Device(0), EmbeddingHome::HostPinned);
+        assert_eq!(embedding_homes(None, false), Ok(vec![gpu, host]));
+        assert_eq!(embedding_homes(None, true), Ok(vec![gpu]));
+        assert_eq!(embedding_homes(Some(gpu), true), Ok(vec![gpu]));
+        assert_eq!(embedding_homes(Some(host), false), Ok(vec![host]));
+        assert!(embedding_homes(Some(host), true).unwrap_err().contains("push group"));
     }
 }

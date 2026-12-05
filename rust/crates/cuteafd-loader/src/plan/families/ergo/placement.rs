@@ -41,12 +41,23 @@ pub(super) fn layout(
             "Choose either host or gpu (default allows the solver to select HostPinned or Device(0)).",
         );
     }
-    let embedding_homes = if opts.host_embedding {
-        vec![EmbeddingHome::HostPinned]
+    let requested_home = if opts.host_embedding {
+        Some(EmbeddingHome::HostPinned)
     } else if opts.force_gpu_embedding {
-        vec![EmbeddingHome::Device(0)]
+        Some(EmbeddingHome::Device(0))
     } else {
-        vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned]
+        None
+    };
+    let sparknest = crate::push_load::namespace(&input.checkpoint().snapshot).is_ok();
+    let embedding_homes = match shared::embedding_homes(requested_home, sparknest) {
+        Ok(homes) => homes,
+        Err(error) => {
+            return refused(
+                report,
+                error.into(),
+                "Use --embedding-placement gpu (or the automatic home) for a SparkNest snapshot.",
+            );
+        }
     };
 
     let cfg = model.cfg();
