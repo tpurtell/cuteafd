@@ -2506,8 +2506,10 @@ impl DeviceCache {
                 self.soft.fits(self.native_pools().live_nodes.saturating_add(self.epochs.uncredited_nodes)
                     .saturating_sub(reclaimable).saturating_add(incoming))
             });
-            let hard_room = (!self.event_completion && self.soft.measured_bytes.is_none()) || native_reuse
-                || self.charged.saturating_add(projected) <= self.reserve;
+            // Reserve projection applies from the first capture even before soft
+            // measurement or event completion; only verified native reuse may
+            // bypass arena headroom.
+            let hard_room = native_reuse || self.charged.saturating_add(projected) <= self.reserve;
             projected_hard_stop = !hard_room;
             let room = if !hard_room { SoftRoom::Full }
                 else if self.soft.measured_bytes.is_none() { SoftRoom::Available }
@@ -5245,10 +5247,87 @@ mod tests {
         for n in 0..100 {
             if matches!(cache.miss(key(n), site(Preference::Adaptive), None, false), Miss::Capture(_)) { captures += 1; }
         }
-        assert_eq!(captures, 100, "before measurement no estimate-only pressure is applied");
+        assert_eq!(captures, 10, "cold step is capped by projected reserve even before measurement");
+        assert_eq!(cache.pending_destroy, 0, "before measurement no estimate-only soft eviction is applied");
+        assert_eq!(cache.counters[&Cycle::Decode].eager_projected_hard_stop, 90);
         cache.measured_capture(90);
-        assert!(cache.charged <= cache.reserve + 10);
+        assert!(cache.charged <= cache.reserve);
         assert_eq!(cache.snapshot().pending_capture, 0);
+        assert!(matches!(cache.miss(key(100), site(Preference::Adaptive), None, false), Miss::Capture(_)));
+        assert!(matches!(cache.miss(key(101), site(Preference::Adaptive), None, false), Miss::Eager));
+    }
+
+    #[test]
+    fn unmeasured_non_event_cache_denies_over_reserve_capture_and_admits_within_reserve() -> anyhow::Result<()> {
+        use crate::shared::decode_graph::GraphBank;
+
+        // Reproduces #346 / v41_window::cold_capture_tests: event_completion == false
+        // and soft.measured_bytes == None must never admit a 1 GiB bootstrap against
+        // a 256 MiB reserve.
+        let mut denied: GraphBank<(usize, u64), ()> = GraphBank::new();
+        denied.attach_device_for_test(-34601, 256 << 20, Site {
+            name: "Window.cold.denied",
+            cycle: Cycle::Prefill,
+            preference: Preference::Capture,
+            bootstrap: 1 << 30,
+            basis: Basis::Bytes,
+            spans_devices: false,
+        })?;
+        {
+            let controller = existing_cache(-34601).expect("attached device cache");
+            let cache = controller.lock().unwrap();
+            assert!(!cache.event_completion);
+            assert!(cache.soft.measured_bytes.is_none());
+            assert_eq!(cache.charged, 0);
+        }
+        assert!(denied.cache_ticket(&(1, 1), true, None).is_none());
+        assert!(denied.cache_ticket(&(2, 1), false, None).is_none());
+        {
+            let controller = existing_cache(-34601).expect("attached device cache");
+            let snapshot = controller.lock().unwrap().snapshot();
+            assert!(snapshot.soft.measured_bytes.is_none());
+            assert_eq!(snapshot.pending_capture, 0);
+            assert_eq!(snapshot.cycles[&Cycle::Prefill].captures, 0);
+            assert_eq!(snapshot.cycles[&Cycle::Prefill].eager_projected_hard_stop, 2);
+        }
+
+        // Same configuration admits when charged + projected <= reserve, and still
+        // rejects an over-reserve miss once charged > 0 while soft.measured_bytes
+        // remains None below soft.limit.
+        let mut admitted: GraphBank<(usize, u64), ()> = GraphBank::new();
+        admitted.attach_device_for_test(-34602, 256 << 20, Site {
+            name: "Window.cold.admitted",
+            cycle: Cycle::Prefill,
+            preference: Preference::Capture,
+            bootstrap: 2 << 20,
+            basis: Basis::Bytes,
+            spans_devices: false,
+        })?;
+        let startup = admitted.cache_ticket(&(1, 1), true, None)
+            .expect("2 MiB bootstrap must admit against 256 MiB reserve");
+        admitted.cache_commit((1, 1), (), startup, 4, 1, false);
+        admitted.cache_measured(2 << 20);
+        let query = admitted.cache_ticket(&(2, 1), false, None)
+            .expect("query within remaining reserve must admit before soft measurement");
+        admitted.cache_commit((2, 1), (), query, 4, 1, false);
+        admitted.cache_measured(2 << 20);
+        {
+            let controller = existing_cache(-34602).expect("attached device cache");
+            let cache = controller.lock().unwrap();
+            assert!(!cache.event_completion);
+            assert!(cache.soft.measured_bytes.is_none());
+            assert_eq!(cache.charged, 4 << 20);
+        }
+        let oversized = Estimate {
+            bytes: 253 << 20,
+            nodes: None,
+            node_rate: 1,
+            graph_rate: 0,
+            parallel_width: 1,
+        };
+        assert!(admitted.cache_ticket(&(3, 1), false, Some(oversized)).is_none(),
+            "4 MiB charged + 253 MiB projected exceeds 256 MiB reserve even while unmeasured");
+        Ok(())
     }
     #[test]
     fn arc_frequency_and_ghost_adaptation() {
