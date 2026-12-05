@@ -22,7 +22,18 @@ impl FromStr for HostBudget {
     }
 }
 
+impl std::fmt::Display for HostBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Auto => f.write_str("auto"), Self::Bytes(bytes) => write!(f, "{bytes}") }
+    }
+}
+
 impl HostBudget {
+    /// `--host-cache-bytes` when unset, for `plan` and every serve command alike: the host tier
+    /// decides how many prefix marks stay on the device, so the plan admits serving's placement
+    /// only when both start from this one value.
+    pub const DEFAULT: Self = Self::Auto;
+
     pub fn explicit_bytes(self) -> u64 {
         match self { Self::Auto => 0, Self::Bytes(bytes) => bytes }
     }

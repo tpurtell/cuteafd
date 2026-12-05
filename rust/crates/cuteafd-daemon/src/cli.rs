@@ -717,7 +717,7 @@ pub(crate) struct PlanArgs {
     pub(crate) prefix_slots: Option<u64>,
     /// Pinned prompt-cache quota for --layout (auto: full-context KV for concurrency + 4,
     /// capped at min(32GiB, 25% host RAM); explicit bytes override both).
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value_t = crate::shared::prefix::HostBudget::DEFAULT)]
     pub(crate) host_cache_bytes: crate::shared::prefix::HostBudget,
     /// Host media embedding-cache quota for --layout (default min(8GiB, 5% RAM)).
     #[arg(long, value_parser = crate::shared::prefix::parse_bytes)]
@@ -1486,6 +1486,30 @@ mod tests {
         }
         assert!(super::Cli::try_parse_from(base.into_iter()
             .chain(["--host-cache-bytes", "-1"])).is_err());
+    }
+
+    #[test]
+    fn plan_and_every_serve_command_share_the_host_cache_default() {
+        use clap::{CommandFactory, Parser};
+        use crate::shared::prefix::HostBudget;
+        // The host tier sets how many prefix marks stay on each device, so a different default
+        // moves placement: the plan must admit what an unflagged serve command runs.
+        let cli = Cli::command();
+        let default = |name: &str| -> HostBudget {
+            let command = cli.find_subcommand(name).unwrap_or_else(|| panic!("{name}: no such command"));
+            let arg = command.get_arguments().find(|arg| arg.get_id() == "host_cache_bytes")
+                .unwrap_or_else(|| panic!("{name}: no --host-cache-bytes"));
+            assert!(arg.get_env().is_none(), "{name}: --host-cache-bytes reads the environment");
+            let [value] = arg.get_default_values() else { panic!("{name}: no single default") };
+            value.to_str().unwrap().parse().unwrap()
+        };
+        let super::Commands::Plan(plan) = Cli::try_parse_from(["cuteafd", "plan", "/model"]).unwrap().command else {
+            panic!("expected plan");
+        };
+        assert_eq!((plan.host_cache_bytes, default("plan")), (HostBudget::DEFAULT, HostBudget::DEFAULT));
+        for (family, serve, _) in crate::commands::family::FAMILIES {
+            assert_eq!(default(serve), plan.host_cache_bytes, "{family}: {serve} and plan resolve different host tiers");
+        }
     }
 
     #[test]

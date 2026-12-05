@@ -135,7 +135,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
     if case.rtx == 2 { argv.extend(["--split-device".into(), "1".into()]); }
     if case.dspark { argv.push("--dspark".into()); }
     if case.tp2_draft { argv.push("--tp2-dspark-experts".into()); }
-    if host { argv.extend(["--host-cache-bytes".into(), "auto".into()]); }
+    argv.extend(["--host-cache-bytes".into(), if host { "auto" } else { "0" }.into()]);
     if let Some(attention) = case.attention { argv.extend(["--attention-placement".into(), attention.to_string()]); }
     let mut cli = Cli::try_parse_from(argv)?;
     cli.engine.max_context = case.context as usize;
@@ -949,7 +949,8 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     let family = if cfg.dim == 4096 { "dsv4f" } else { "dsv4p" };
     let peers = (0..case.sparks).map(|r| format!("10.0.0.{}:1970{r}", r + 1)).collect::<Vec<_>>().join(",");
     let mut argv = vec!["serve".to_string(), "--snapshot".into(), case.snapshot.display().to_string(),
-        "--native-lib".into(), "/nonexistent/libcuteafd.so".into(), "--peers".into(), peers, "--dspark".into()];
+        "--native-lib".into(), "/nonexistent/libcuteafd.so".into(), "--peers".into(), peers, "--dspark".into(),
+        "--host-cache-bytes".into(), "0".into()];
     if let Some(onboard) = case.onboard { argv.extend(["--rtx-expert-layers".into(), onboard.to_string()]); }
     if case.rtx == 2 { argv.extend(["--split-device".into(), "1".into()]); }
     let mut cli = Cli::try_parse_from(argv)?;

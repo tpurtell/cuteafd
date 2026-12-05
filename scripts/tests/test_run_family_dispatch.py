@@ -4407,7 +4407,7 @@ def test_glmf_prefix_marks_are_forwarded(tmp_path, keys, expected):
 @pytest.mark.parametrize("keys,expected", [
     ("GLM5_FLASH_PREFIX_MARKS=pool\n", "auto"),
     ("GLM5_FLASH_PREFIX_MARKS=pool\nHOST_CACHE_BYTES=64GiB\n", "64GiB"),
-    ("GLM5_FLASH_PREFIX_MARKS=pool\nHOST_CACHE_BYTES=0\n", None),
+    ("GLM5_FLASH_PREFIX_MARKS=pool\nHOST_CACHE_BYTES=0\n", "0"),
     ("GLM5_FLASH_PREFIX_MARKS=arena\n", "auto"),
     ("", "auto"),
 ])
@@ -4415,10 +4415,7 @@ def test_glmf_marks_default_to_host_retention(tmp_path, keys, expected):
     result = _family_launch_result(tmp_path, GLMF_TWO_LAYER, "test/glmf", keys)
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "cuteafd serve-glmf" in line)
-    if expected is None:
-        assert "--host-cache-bytes" not in launch, launch
-    else:
-        assert launch.count("--host-cache-bytes") == 1 and f"--host-cache-bytes {expected}" in launch, launch
+    assert launch.count("--host-cache-bytes") == 1 and f"--host-cache-bytes {expected}" in launch, launch
 
 
 @pytest.mark.parametrize("keys,expected", [("", None), ("GLM5_FLASH_PREFIX_MARKS=arena\n", "arena"),
@@ -6175,9 +6172,9 @@ def test_speculator_uses_canonical_depth_and_validates_family(tmp_path: Path) ->
     assert "does not apply to mimo_v2" in bad
 
 
-@pytest.mark.parametrize("host, expected", [("", "auto"), ("HOST_CACHE_BYTES=0\n", None),
+@pytest.mark.parametrize("host, expected", [("", "auto"), ("HOST_CACHE_BYTES=0\n", "0"),
                                            ("HOST_CACHE_BYTES=16GiB\n", "16GiB")])
-def test_mimo_port_flags_preserve_explicit_host_budget(tmp_path: Path, host: str, expected: str | None) -> None:
+def test_mimo_port_flags_preserve_explicit_host_budget(tmp_path: Path, host: str, expected: str) -> None:
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 3, "moe_layer_freq": [0, 1, 1]}
     keys = ("MIMO_PREFIX_DRAFT=on\n"
             "MIMO_SNAPSHOT_WAIT=on\nMIMO_PREFILL_CHUNK_S=4\nHTTP_QUEUE_DEPTH=32\nHTTP_QUEUE_WAIT_MS=1234\n") + host
@@ -6187,10 +6184,7 @@ def test_mimo_port_flags_preserve_explicit_host_budget(tmp_path: Path, host: str
     for flag in ("--mimo-prefix-draft",
                  "--mimo-snapshot-wait", "--prefill-chunk-s 4", "--http-queue-depth 32", "--http-queue-wait-ms 1234"):
         assert flag in launch
-    if expected is None:
-        assert "--host-cache-bytes" not in launch
-    else:
-        assert "--host-cache-bytes " + expected in launch
+    assert "--host-cache-bytes " + expected in launch
 
 
 def test_qwen_launches_with_the_prefix_cache_keys(tmp_path: Path) -> None:

@@ -586,7 +586,6 @@ mod tests {
             assert!(args(&["--peers", peers, extra[0], extra[1]]).is_err()
                 || args(&["--peers", peers, extra[0], extra[1]])?.validate().is_err());
         }
-        assert!(!defaults.prefix.host_cache_bytes.enabled(), "host retention remains opt-in");
         for budget in ["0", "auto", "1", "32GiB"] {
             args(&["--peers", peers, "--host-cache-bytes", budget])?.validate()?;
         }

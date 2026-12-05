@@ -33,7 +33,7 @@ pub(crate) struct PrefixArgs {
     /// Pinned retained-prefix memory: auto sizes full-context KV for concurrency + 4,
     /// capped at min(32GiB, 25% of host RAM);
     /// a byte count fixes the quota (e.g. 64GiB), and 0 disables the host tier.
-    #[arg(long, env = "CUTEAFD_HOST_CACHE_BYTES", default_value = "0")]
+    #[arg(long, default_value_t = HostBudget::DEFAULT)]
     pub host_cache_bytes: HostBudget,
     /// KV tokens to keep free after host pressure eviction (0 disables batching).
     #[arg(long, default_value_t = cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS)]
@@ -436,10 +436,10 @@ mod tests {
     }
 
     #[test]
-    fn prefix_knobs_default_on_with_the_host_tier_off() {
+    fn prefix_knobs_default_on_with_the_automatic_host_tier() {
         let mut cli = Cli::parse_from(["serve"]);
         cli.prefix.resolve_entries(16);
-        assert_eq!((cli.prefix.prefix_cache_entries, cli.prefix.host_cache_bytes), (20, HostBudget::Bytes(0)));
+        assert_eq!((cli.prefix.prefix_cache_entries, cli.prefix.host_cache_bytes), (20, HostBudget::Auto));
         assert_eq!(cli.prefix.host_cache_evict_tokens, 16 * 1024);
         assert_eq!(Cli::parse_from(["serve", "--host-cache-evict-tokens", "0"]).prefix.host_cache_evict_tokens, 0);
         assert_eq!(cli.prefix.prefix_partial, Toggle::Off);

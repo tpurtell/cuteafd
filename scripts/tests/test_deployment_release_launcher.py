@@ -493,8 +493,8 @@ def test_host_cache_reaches_plan_and_serve(quota: str) -> None:
     plan = result["plans"][0]
     serve = parse_run(result["containers"][0]["argv"])["command"]
     assert plan[plan.index("--host-cache-bytes") + 1] == quota
-    actual = serve[serve.index("--host-cache-bytes") + 1] if "--host-cache-bytes" in serve else "0"
-    assert actual == quota
+    assert serve.count("--host-cache-bytes") == 1
+    assert serve[serve.index("--host-cache-bytes") + 1] == quota
     assert "--full-prefill-logits" not in plan
     assert "--full-prefill-logits" not in serve
 
@@ -511,9 +511,8 @@ def test_generic_host_default_matches_plan_and_serve(family: str, quota: str | N
     serve = parse_run(result["containers"][0]["argv"])["command"]
     expected = quota if quota is not None else "auto"
     assert plan[plan.index("--host-cache-bytes") + 1] == expected
-    assert serve.count("--host-cache-bytes") == int(expected != "0")
-    if expected != "0":
-        assert serve[serve.index("--host-cache-bytes") + 1] == expected
+    assert serve.count("--host-cache-bytes") == 1
+    assert serve[serve.index("--host-cache-bytes") + 1] == expected
 
 
 @pytest.mark.parametrize("quota", [None, "0", "2GiB"])
@@ -545,7 +544,7 @@ def test_implicit_mimo_host_cache_matches_effective_serve_argv() -> None:
     result = capture(ROOT, "implicit-host-cache", release_entry=entry)
     plan = result["plans"][0]
     serve = parse_run(result["containers"][0]["argv"])["command"]
-    actual = serve[serve.index("--host-cache-bytes") + 1] if "--host-cache-bytes" in serve else "0"
+    actual = serve[serve.index("--host-cache-bytes") + 1]
     assert serve.count("--host-cache-bytes") == 1
     assert actual == "auto"
     assert plan[plan.index("--host-cache-bytes") + 1] == actual

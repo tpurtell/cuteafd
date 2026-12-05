@@ -1129,7 +1129,7 @@ mod tests {
         let mark = kda * (state + conv);
         let bf16 = kda * (kda_layer_bytes(&cfg, cfg.kda_heads, KdaState::Bf16, DECODE_ROWS).0 + conv);
         assert_eq!((mark, bf16, kda * replay, mla * 64 * KEY_BYTES), (147_619_840, 76_316_672, 321_421_312, 360_448));
-        let mut prefix = Cli::parse_from(["serve"]).prefix;
+        let mut prefix = Cli::parse_from(["serve", "--host-cache-bytes", "0"]).prefix;
         prefix.resolve_entries(16);
         for (lanes, f32_slots, bf16_slots) in [(4, 14, 28), (8, 14, 28), (16, 14, 28), (64, 14, 28)] {
             for (index, state, mark, slots) in [(IndexCache::Keys, KdaState::F32, mark, f32_slots),

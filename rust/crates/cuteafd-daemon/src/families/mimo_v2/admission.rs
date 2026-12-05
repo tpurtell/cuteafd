@@ -152,7 +152,8 @@ mod draft_prefix_tests {
                         // Include a budget-tight case to catch the concurrency floor and
                         // a warm mark changing the number of affordable retained slots.
                         for mib in [0, 1024, 2048] {
-                            let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", &mib.to_string()]);
+                            let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", &mib.to_string(),
+                                "--host-cache-bytes", "0"]);
                             let slots = mark_slots(&cli.prefix, concurrency,
                                 aggregate_mark_bytes(target, draft, enabled).unwrap() as usize).unwrap() as u64;
                             let layout = plan(dir.path(), &PlanOptions {
@@ -1089,7 +1090,7 @@ mod tests {
             #[command(flatten)]
             prefix: crate::shared::prefix::PrefixArgs,
         }
-        let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", "0"]);
+        let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", "0", "--host-cache-bytes", "0"]);
         // Device-only retention is disabled when no complete mark fits.
         assert_eq!(mark_slots(&cli.prefix, 16, 37_500_000).unwrap(), 0);
         let hosted = Cli::parse_from(["serve", "--prefix-cache-mark-mib", "0", "--host-cache-bytes", "auto"]);
