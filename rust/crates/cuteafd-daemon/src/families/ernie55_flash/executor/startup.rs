@@ -819,7 +819,8 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         pool.target = Some(3 << 20);
         let raw = fit::FitRequest { attention: cuteafd_loader::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             resident_weight_limit: cuteafd_loader::placement::ResidentWeights(73 << 30),
-            drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
+            drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto },
+            rtx_expert_spread: false, decode_rows,
             state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
                 Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
