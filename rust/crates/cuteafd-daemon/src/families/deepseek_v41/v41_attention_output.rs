@@ -403,14 +403,21 @@ impl AttentionOutputWave<'_, '_> {
         ensure!(!self.window.is_windowed(), "attention output graphs never capture a row window");
         self.ready = None;
         self.origin = None;
+        let key = self.graph_rows(rows);
         ensure!(
-            self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none(),
+            self.graphs.get_shape(self.weights.layer, self.weights, key).is_none(),
             "attention output graph already captured"
         );
         unsafe {
             self.execute(rows)?;
         }
-        unsafe { self.capture_ready_on(rows, self.storage.stream.raw) }
+        unsafe { self.capture_ready_on(key, self.storage.stream.raw) }
+    }
+    /// Graph key for `rows` live rows (its bucket when bucketed decode graphs
+    /// are active). Padded rows project stale rows into this wave's planes;
+    /// consumers read the `ready`/returned live rows only.
+    fn graph_rows(&self, rows: u32) -> u32 {
+        super::graph_policy::graph_rows(rows, self.capacity)
     }
     unsafe fn capture_ready_on(&mut self, rows: u32, stream: *mut std::ffi::c_void) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.b(0).device_id, rows), None) else {
@@ -451,10 +458,11 @@ impl AttentionOutputWave<'_, '_> {
     pub unsafe fn replay(&mut self, rows: u32) -> Result<AttentionOutput<'_>> {
         ensure!(!self.window.is_windowed(), "attention output graphs never replay into a row window");
         self.validate(rows)?;
-        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, rows) else {
+        let key = self.graph_rows(rows);
+        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, key) else {
             return unsafe { self.execute(rows) };
         };
-        ensure!(count == rows, "attention output capture row count differs");
+        ensure!(count == key, "attention output capture row count differs");
         let launched = unsafe {
             crate::shared::decode_graph::launch(&self.storage.stream.library, graph, self.storage.stream.raw, self.graphs.launch_tally())
         };
@@ -492,7 +500,7 @@ impl AttentionOutputWave<'_, '_> {
             }
             let rows = attention.rows as u32;
             if self.graphed(rows) {
-                if self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none() {
+                if self.graphs.get_shape(self.weights.layer, self.weights, self.graph_rows(rows)).is_none() {
                     unsafe { self.capture(rows)?; }
                 }
                 unsafe { self.replay(rows)?; }
@@ -543,12 +551,13 @@ impl AttentionOutputWave<'_, '_> {
             output.bytes = attention.rows * ROW_BYTES[2];
             return Ok(output);
         }
-        if self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none() {
+        let key = self.graph_rows(rows);
+        if self.graphs.get_shape(self.weights.layer, self.weights, key).is_none() {
             // Cold setup uses the existing drained capture path; its input copies
             // must complete before capture's private-stream warmup can read them.
             unsafe { self.storage.stream.library.cuda_stream_synchronize(stream)?; self.capture(rows)?; }
         }
-        let graph = self.graphs.cached_launch(self.weights.layer, self.weights, rows).map(|(raw, _)| raw);
+        let graph = self.graphs.cached_launch(self.weights.layer, self.weights, key).map(|(raw, _)| raw);
         let library = self.storage.stream.library;
         unsafe { if crate::shared::decode_graph::census::dispatch(library, stream, c"layer_row", rows as usize,
             graph, || self.enqueue_on(rows, stream))? { self.graphs.record_launch(); } }
@@ -583,7 +592,7 @@ impl AttentionOutputWave<'_, '_> {
             let mut output = self.b(2); output.bytes = attention.rows * ROW_BYTES[2];
             return Ok(Some(output));
         }
-        let graph = self.graphs.cached_launch(self.weights.layer, self.weights, rows).map(|(raw, _)| raw);
+        let graph = self.graphs.cached_launch(self.weights.layer, self.weights, self.graph_rows(rows)).map(|(raw, _)| raw);
         let library = self.storage.stream.library;
         unsafe { if crate::shared::decode_graph::census::dispatch(library, stream, c"layer_row", rows as usize,
             graph, || self.enqueue_on(rows, stream))? { self.graphs.record_launch(); } }
@@ -600,7 +609,7 @@ impl AttentionOutputWave<'_, '_> {
         stream: *mut std::ffi::c_void) -> Result<CuteafdDeviceBuffer> {
         // The warmup already produced these rows. Capture only records a future
         // invocation; a declined ticket must not make this completed output fail.
-        unsafe { self.capture_ready_on(rows, stream)?; }
+        unsafe { self.capture_ready_on(self.graph_rows(rows), stream)?; }
         let mut output = self.b(2); output.bytes = rows as usize * ROW_BYTES[2];
         Ok(output)
     }

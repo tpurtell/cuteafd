@@ -464,8 +464,9 @@ impl AttentionQueryWave<'_, '_> {
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
+        let key = self.graph_rows(rows);
         ensure!(
-            self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none(),
+            self.graphs.get_shape(self.weights.layer, self.weights, key).is_none(),
             "attention query graph already captured"
         );
         unsafe {
@@ -474,14 +475,25 @@ impl AttentionQueryWave<'_, '_> {
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
-        unsafe { self.capture_ready(rows) }
+        unsafe { self.capture_ready(key) }
+    }
+    /// The graph key for a live count of `rows`: its bucket when bucketed
+    /// decode graphs are active, else `rows`. Padded rows compute on stale
+    /// per-row inputs into this wave's own planes; consumers read `ready` rows.
+    fn graph_rows(&self, rows: u32) -> u32 {
+        super::graph_policy::graph_rows(rows, self.capacity)
     }
     pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
         self.validate(rows)?;
         self.storage.stream.require_complete()?;
+        let key = self.graph_rows(rows);
+        let prefix = self.weights.split_query_b;
+        let graphs = if prefix { &self.tp2_prefix_graphs } else { &self.graphs };
+        // Several prewarm widths share one bucket; capture it once.
+        if key != rows && graphs.get_shape(self.weights.layer, self.weights, key).is_some() { return Ok(()); }
         // SAFETY: capture records only this owner's stable buffers and bound
         // weights. It does not execute kernels or publish a query binding.
-        unsafe { self.capture_ready_kind(rows, self.weights.split_query_b) }
+        unsafe { self.capture_ready_kind(key, prefix) }
     }
     /// Capture only after the input producer and warmup have completed.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
@@ -525,10 +537,11 @@ impl AttentionQueryWave<'_, '_> {
     /// Same matching initialized inputs as execute. Captured live row count is fixed.
     pub unsafe fn replay(&mut self, rows: u32) -> Result<AttentionQueryOutput<'_>> {
         self.validate(rows)?;
-        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, rows) else {
+        let key = self.graph_rows(rows);
+        let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, key) else {
             return unsafe { self.execute(rows) };
         };
-        ensure!(count == rows, "attention query capture row count differs");
+        ensure!(count == key, "attention query capture row count differs");
         let launched = unsafe {
             crate::shared::decode_graph::launch(&self.storage.stream.library, graph, self.storage.stream.raw, self.graphs.launch_tally())
         };
@@ -585,7 +598,7 @@ impl AttentionQueryWave<'_, '_> {
             }
             if self
                 .graphs
-                .get_shape(self.weights.layer, self.weights, rows)
+                .get_shape(self.weights.layer, self.weights, self.graph_rows(rows))
                 .is_none()
             {
                 unsafe { self.capture(rows)?; }
@@ -622,7 +635,8 @@ impl AttentionQueryWave<'_, '_> {
         for (dst, token) in self.position_staging.bytes_mut().chunks_exact_mut(8).zip(tokens) {
             dst.copy_from_slice(&token.to_ne_bytes());
         }
-        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.weights.layer, self.weights, rows) };
+        let key = self.graph_rows(rows);
+        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.weights.layer, self.weights, key) };
         let queued = (|| -> Result<()> { unsafe {
             crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
             self.acquire_scratch()?;
@@ -643,7 +657,7 @@ impl AttentionQueryWave<'_, '_> {
             // Replaying now would duplicate work whenever a shape was evicted.
             if !self.window.is_windowed() && super::graph_policy::captures_shape(rows)
                 && !crate::shared::decode_graph::census::eager("layer_row") {
-                unsafe { self.capture_ready(rows)?; }
+                unsafe { self.capture_ready(key)?; }
             }
         }
         self.ready = Some(rows);
@@ -685,7 +699,8 @@ impl AttentionQueryWave<'_, '_> {
         }
         let storage = std::rc::Rc::clone(&self.storage);
         let mut guard=Drain { stream:&storage.stream,complete:false };
-        let graph=if self.window.is_windowed() { None } else { self.tp2_prefix_graphs.cached_launch(self.weights.layer,self.weights,rows) };
+        let key=self.graph_rows(rows);
+        let graph=if self.window.is_windowed() { None } else { self.tp2_prefix_graphs.cached_launch(self.weights.layer,self.weights,key) };
         unsafe {
             // The projection's own stream writes `b(3)` after this stream's
             // rank stage, so this acquire orders it too.
@@ -704,7 +719,7 @@ impl AttentionQueryWave<'_, '_> {
         }
         if !self.window.is_windowed() && graph.is_none() && super::graph_policy::captures_shape(rows)
             && !crate::shared::decode_graph::census::eager("layer_row") {
-            unsafe { self.capture_ready_kind(rows, true)?; }
+            unsafe { self.capture_ready_kind(key, true)?; }
         }
         guard.complete=true;drop(guard);
         self.ready=Some(rows);self.tokens.extend_from_slice(tokens);self.binding=Some(binding);

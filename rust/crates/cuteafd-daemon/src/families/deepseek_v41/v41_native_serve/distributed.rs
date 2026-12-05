@@ -557,6 +557,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         if let Some(draft) = &mut draft { draft.get_mut().visit_graph_banks(f)?; }
         Ok(())
     };
+    // Resolve bucketed decode graphs on this engine thread before any bank
+    // attaches or captures. NativeServeArgs has no --decode-graph-buckets
+    // flag yet (cli.rs), so serving stays on exact-row graphs (Off).
+    crate::families::deepseek_v41::graph_policy::configure_buckets(&lib, crate::families::deepseek_v41::v41_live_rows::requested_mode(), args.decode_graphs)?;
     crate::families::deepseek_v41::graph_policy::attach(&lib, 2, lanes, args.decode_graphs, &mut visit)?;
     unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
         crate::shared::decode_graph::device::observe_completed(&lib, &mut visit) }?;

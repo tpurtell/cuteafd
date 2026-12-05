@@ -18,6 +18,7 @@ pub(crate) mod v41_hc;
 pub(crate) mod v41_index_lane;
 pub(crate) mod v41_index_query;
 pub(crate) mod v41_index_selection;
+pub(crate) mod v41_live_rows;
 pub(crate) mod graph_policy;
 pub(crate) mod v41_native_serve;
 pub(crate) mod v41_golden;

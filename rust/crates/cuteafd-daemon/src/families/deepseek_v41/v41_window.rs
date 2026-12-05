@@ -732,6 +732,10 @@ impl WindowWave<'_, '_> {
         let _ = keys;
         for &row in rows {
             ensure!(row > 0 && row <= self.capacity, "window startup row exceeds capacity");
+            let key = self.graph_rows(row);
+            // Several prewarm widths share one bucket; capture it once.
+            if key != row && self.graphs.get(&(key, state.owner)).is_some() { continue; }
+            let row = key;
             let library = self.stream().library;
             let stream = self.stream().raw;
             // SAFETY: capture records the exact proposal operations on owned
@@ -798,15 +802,16 @@ impl WindowWave<'_, '_> {
             ensure!(prepared.owner == state.owner, "queued cache owner differs");
             let chained = crate::shared::memory::chain::active();
             if !chained && !unsafe { self.stream().library.cuda_stream_query(self.stream().raw)? } { return Ok(false); }
-            let ticket = if *capture { self.graphs.cache_ticket(&(prepared.rows, state.owner),
-                super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, prepared.rows as u32), None) } else { None };
+            let key = self.graph_rows(prepared.rows);
+            let ticket = if *capture { self.graphs.cache_ticket(&(key, state.owner),
+                super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, key as u32), None) } else { None };
             if let Some(mut ticket) = ticket {
                 unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?; }
-                let queued = unsafe { self.enqueue(prepared.rows) };
+                let queued = unsafe { self.enqueue(key) };
                 let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
                 match (queued, captured) {
                     (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                        self.insert_graph(prepared.rows, state.owner, graph, ticket, nodes as u64, width, spans)?;
+                        self.insert_graph(key, state.owner, graph, ticket, nodes as u64, width, spans)?;
                     }
                     (Err(error), Ok((graph, ..))) => {
                         unsafe { self.stream().library.cuda_graph_exec_destroy(graph)?; }
@@ -915,18 +920,19 @@ impl WindowWave<'_, '_> {
         // Recording does not execute: retain the exact completed proposal,
         // including when admission selects eager fallback.
         let p = self.ready.take().context("window capture eager output missing")?;
-        let Some(mut ticket) = self.graphs.cache_ticket(&(p.rows, state.owner),
-            super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, p.rows as u32), None) else {
+        let key = self.graph_rows(p.rows);
+        let Some(mut ticket) = self.graphs.cache_ticket(&(key, state.owner),
+            super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, key as u32), None) else {
                 self.ready = Some(p);
                 return Ok(());
             };
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?;
         }
-        let launched = unsafe { self.enqueue(p.rows) };
+        let launched = unsafe { self.enqueue(key) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
         match (launched, captured) {
-            (Ok(()), Ok((g, nodes, width, spans, _))) => self.insert_graph(p.rows, state.owner, g, ticket, nodes as u64, width, spans)?,
+            (Ok(()), Ok((g, nodes, width, spans, _))) => self.insert_graph(key, state.owner, g, ticket, nodes as u64, width, spans)?,
             (Err(e), Ok((g, ..))) => {
                 unsafe {
                     self.stream().library.cuda_graph_exec_destroy(g)?;
@@ -950,7 +956,7 @@ impl WindowWave<'_, '_> {
         ensure!(!self.window.is_windowed(), "windowed window production is eager");
         let (g, rows, owner) = self.current_graph().context("window graph missing")?;
         ensure!(
-            rows == p.rows && owner == state.owner,
+            rows == self.graph_rows(p.rows) && owner == state.owner,
             "window capture binding differs"
         );
         let launched = self.upload(&p).and_then(|()| {
@@ -1042,8 +1048,15 @@ impl WindowWave<'_, '_> {
         ensure!(self.pending_query.is_none() && self.pending_commit.is_none(),
             "cannot switch a pending cache producer graph");
         self.ready = None;
-        self.graph = self.graphs.cached_launch(&(rows, owner)).map(|_| (rows, owner));
+        let key = self.graph_rows(rows);
+        self.graph = self.graphs.cached_launch(&(key, owner)).map(|_| (key, owner));
         Ok(())
+    }
+    /// Graph key rows for `rows` live proposal rows (the bucket when bucketed
+    /// decode graphs are active). Padded rows pack stale rows into this
+    /// layer's proposal plane; commits scatter the live rows only.
+    fn graph_rows(&self, rows: usize) -> usize {
+        super::graph_policy::graph_rows(rows as u32, self.capacity as u32) as usize
     }
     fn current_graph(&self) -> Option<(*mut c_void, usize, u64)> {
         let (rows, owner) = self.graph?;
