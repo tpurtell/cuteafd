@@ -163,6 +163,15 @@ impl FamilyModel for Model {
         Some(Ok(placement::layout(&self.cfg, input, report, options, requested)))
     }
 
+    /// Budget-free cache geometry report.
+    ///
+    /// For 2 coordinator ranks, aggregate whole-model totals (`persistent_unit_bytes`,
+    /// `active_state_per_sequence_bytes`, `retained_mark_bytes`) are invariant across every
+    /// contiguous layer cut `1..self.cfg.layers`. Individual per-rank splits reported here
+    /// use an illustrative balanced midpoint cut (`self.cfg.layers / 2`), not a rank-exact
+    /// placement commitment; actual per-rank layer ownership is solved across all legal
+    /// contiguous cuts by [`crate::placement::families::qwen4::moe_plan::QwenMoe`] and
+    /// reported in the solved per-rank phase ledger.
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
         use crate::serving_capacity::{
@@ -183,8 +192,12 @@ impl FamilyModel for Model {
                 })
                 .map(Some)
         } else {
-            let cut = self.cfg.layers / 2;
-            let owners: Vec<_> = (0..self.cfg.layers).map(|layer| usize::from(layer >= cut)).collect();
+            // Illustrative balanced midpoint split for budget-free shape reporting;
+            // the placement solver searches all contiguous cuts `1..self.cfg.layers`.
+            let illustrative_balanced_cut = self.cfg.layers / 2;
+            let owners: Vec<_> = (0..self.cfg.layers)
+                .map(|layer| usize::from(layer >= illustrative_balanced_cut))
+                .collect();
             qwen_cache_geometry_placed_rows(&self.cfg, &owners, mtp, options.qwen_kv, 64)
                 .map_err(|_| CacheGeometryError::Unsupported {
                     family: "qwen4_moe",

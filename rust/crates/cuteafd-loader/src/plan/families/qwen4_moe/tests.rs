@@ -73,7 +73,39 @@ fn cache_geometry_covers_1rtx_2rtx_mtp_and_all_five_kv_formats() {
                 dual.ranks.iter().map(|r| r.active_state_per_sequence_bytes).sum::<u64>(),
                 single.ranks[0].active_state_per_sequence_bytes
             );
+            assert_eq!(
+                dual.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>(),
+                single.ranks[0].retained_mark_bytes
+            );
         }
+    }
+    // Dual-rank `cache_geometry` reports an illustrative balanced midpoint cut;
+    // any solver-selected contiguous cut preserves the exact same aggregate totals.
+    let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
+    let mut opts = CacheOptions::default();
+    opts.coordinator_ranks = 2;
+    opts.native_mtp_layers = 1;
+    let midpoint = model.cache_geometry(opts).unwrap().expect("2-RTX midpoint");
+    for cut in [1usize, 13, 27, 39] {
+        let owners: Vec<_> = (0..cfg.layers).map(|layer| usize::from(layer >= cut)).collect();
+        let solved = crate::serving_capacity::qwen_graphs::qwen_cache_geometry_placed_rows(
+            &cfg, &owners, true, opts.qwen_kv, 64,
+        )
+        .unwrap();
+        assert_eq!(
+            solved.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(),
+            midpoint.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>()
+        );
+        assert_eq!(
+            solved.ranks.iter().map(|r| r.active_state_per_sequence_bytes).sum::<u64>(),
+            midpoint.ranks.iter().map(|r| r.active_state_per_sequence_bytes).sum::<u64>()
+        );
+        assert_eq!(
+            solved.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>(),
+            midpoint.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
+        );
+        // Individual per-rank splits differ for asymmetric solved cuts.
+        assert_ne!(solved.ranks[0].persistent_unit_bytes, midpoint.ranks[0].persistent_unit_bytes);
     }
     let mut bad_ranks = CacheOptions::default();
     bad_ranks.coordinator_ranks = 3;
