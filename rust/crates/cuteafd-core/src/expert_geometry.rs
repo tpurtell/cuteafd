@@ -502,31 +502,32 @@ impl ExpertGeometry {
     /// `same_shape` includes `activation`, so `GLM5` (unclamped) and `HY4`
     /// (SwiGLU clamped at 10) never collide.
     pub fn family(&self) -> Option<&'static str> {
-        [
-            (Self::DEEPSEEK_V41, "v41"),
-            (Self::DEEPSEEK_V4_FLASH, "dsv4f"),
-            (Self::DEEPSEEK_V4_PRO, "dsv4p"),
-            (Self::GLM5, "glm"),
-            (Self::MIMO_V2_FLASH, "mimo"),
-            (Self::MIMO_V26_PRO, "mimop"),
-            (Self::GLM5_FLASH, "glmf"),
-            (Self::QWEN4, "qwen4"),
-            (Self::QWEN4_MOE, "qwen4moe"),
-            (Self::STEP5, "step5"),
-            (Self::KIMI_K3, "kimik3"),
-            (Self::MUSE_SPARK, "muse"),
-            (Self::MISTRAL_LARGE4, "ml4"),
-            (Self::MINIMAX_M3, "minimax"),
-            (Self::INKLING2, "inkling2"),
-            (Self::INKLING2_MINI, "inkling2_mini"),
-            (Self::HY4_FLASH, "hy4f"),
-            (Self::HY4, "hy4"),
-            (Self::ERNIE55_FLASH, "ernie55f"),
-            (Self::ERGO, "ergo"),
-        ]
-        .into_iter()
-        .find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
+        Self::FAMILIES.into_iter().find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
     }
+
+    /// Every family kernel shape and its native kernel family name.
+    pub const FAMILIES: [(Self, &'static str); 20] = [
+        (Self::DEEPSEEK_V41, "v41"),
+        (Self::DEEPSEEK_V4_FLASH, "dsv4f"),
+        (Self::DEEPSEEK_V4_PRO, "dsv4p"),
+        (Self::GLM5, "glm"),
+        (Self::MIMO_V2_FLASH, "mimo"),
+        (Self::MIMO_V26_PRO, "mimop"),
+        (Self::GLM5_FLASH, "glmf"),
+        (Self::QWEN4, "qwen4"),
+        (Self::QWEN4_MOE, "qwen4moe"),
+        (Self::STEP5, "step5"),
+        (Self::KIMI_K3, "kimik3"),
+        (Self::MUSE_SPARK, "muse"),
+        (Self::MISTRAL_LARGE4, "ml4"),
+        (Self::MINIMAX_M3, "minimax"),
+        (Self::INKLING2, "inkling2"),
+        (Self::INKLING2_MINI, "inkling2_mini"),
+        (Self::HY4_FLASH, "hy4f"),
+        (Self::HY4, "hy4"),
+        (Self::ERNIE55_FLASH, "ernie55f"),
+        (Self::ERGO, "ergo"),
+    ];
 
     /// Whether each routed expert's output is RMS-normalized before the routing weight.
     pub fn per_expert_output_norm(&self) -> bool {
@@ -580,6 +581,11 @@ impl ExpertGeometry {
         format!("h{}e{}k{}i{}l{}", self.hidden, self.experts, self.topk, self.intermediate, self.layers)
     }
 }
+
+/// Routed-row widths the native expert helpers instantiate, ascending: the
+/// `CUTEAFD_WITH_HIDDEN` cases in native/shared/cuda/expert_hidden.cuh. Every
+/// [`ExpertGeometry::FAMILIES`] width must be listed (tests check both).
+pub const NATIVE_EXPERT_HIDDEN_SIZES: [u32; 12] = [1536, 2048, 2304, 2560, 3072, 3584, 4096, 4608, 5120, 6144, 7168, 8192];
 
 /// Every EXL3 package's capacity ladder (native/cmake/shared/exl3.cmake):
 /// decode and verify (1/16/80), tails (256/1024), and the prefill wave units
@@ -969,6 +975,22 @@ mod tests {
         assert_eq!(ExpertGeometry::from_wire_dims(8192, 256, 8, 4096, 64), ExpertGeometry::ERGO);
         assert_eq!(ExpertGeometry::from_wire_dims(2048, 256, 8, 512, 40), ExpertGeometry::QWEN4_MOE);
         assert_eq!(ExpertGeometry::ERGO.partial_reply_bound(1), Some(8 * 8192 * 2));
+    }
+
+    #[test]
+    fn native_expert_hidden_sizes_match_the_cuda_switch_and_cover_every_family() {
+        use super::*;
+        // The native helpers fail at library load (a Spark worker's first
+        // step) for an unlisted width; CPU tests only load stub libraries.
+        let cuh = include_str!("../../../../native/shared/cuda/expert_hidden.cuh");
+        let cases: Vec<u32> = cuh.lines().filter_map(|line| line.trim().strip_prefix("CUTEAFD_HIDDEN_CASE("))
+            .map(|case| case.split(',').next().unwrap().trim().parse().unwrap()).collect();
+        assert_eq!(cases, NATIVE_EXPERT_HIDDEN_SIZES, "expert_hidden.cuh and NATIVE_EXPERT_HIDDEN_SIZES differ");
+        assert!(NATIVE_EXPERT_HIDDEN_SIZES.windows(2).all(|pair| pair[0] < pair[1]), "keep the list ascending");
+        for (geometry, family) in ExpertGeometry::FAMILIES {
+            assert!(NATIVE_EXPERT_HIDDEN_SIZES.contains(&geometry.hidden),
+                "{family} hidden {} has no native expert helper instantiation", geometry.hidden);
+        }
     }
 
     #[test]

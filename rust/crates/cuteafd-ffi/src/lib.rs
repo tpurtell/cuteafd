@@ -2442,7 +2442,7 @@ fn sync_expert_hidden(lib: &Library, hidden: u32) -> Result<()> {
             let status = unsafe { set(hidden) };
             anyhow::ensure!(
                 status == 0,
-                "native expert helpers have no instantiation for hidden size {hidden}; add it to native/shared/cuda/expert_hidden.cuh"
+                "native expert helpers have no instantiation for hidden size {hidden}; add it to native/shared/cuda/expert_hidden.cuh and cuteafd_core::NATIVE_EXPERT_HIDDEN_SIZES"
             );
         }
         Err(_) => anyhow::ensure!(
