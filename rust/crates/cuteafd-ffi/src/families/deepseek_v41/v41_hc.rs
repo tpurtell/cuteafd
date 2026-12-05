@@ -51,6 +51,9 @@ type Post = unsafe extern "C" fn(
     i32,
     *mut c_void,
 ) -> i32;
+type PreLive = unsafe extern "C" fn(*const u16, *const f32, *mut u16, i32, *const u32, *mut c_void) -> i32;
+type PostLive = unsafe extern "C" fn(*const u16, *const u16, *const f32, *const f32, *mut u16, i32,
+    *const u32, *mut c_void) -> i32;
 pub struct V41Hc<'a> {
     _library: &'a NativeLibrary,
     pre: Pre,
@@ -58,6 +61,8 @@ pub struct V41Hc<'a> {
     mixes: Mixes,
     mixes_workspace: MixesWorkspace,
     begin: Option<Begin>,
+    pre_live: Option<PreLive>,
+    post_live: Option<PostLive>,
 }
 impl NativeLibrary {
     pub fn v41_hc(&self) -> Result<V41Hc<'_>> {
@@ -83,6 +88,8 @@ impl NativeLibrary {
             mixes: unsafe { *self.lib.get::<Mixes>(b"cuteafd_v41_hc_mixes")? },
             pre: unsafe { *self.lib.get::<Pre>(b"cuteafd_v41_hc_pre")? },
             post: unsafe { *self.lib.get::<Post>(b"cuteafd_v41_hc_post")? },
+            pre_live: super::v41_live_rows::optional(self, b"cuteafd_v41_hc_pre_live"),
+            post_live: super::v41_live_rows::optional(self, b"cuteafd_v41_hc_post_live"),
         })
     }
 }
@@ -260,15 +267,28 @@ impl V41Hc<'_> {
         rows: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        unsafe { self.pre_live(residual, pre, output, rows, std::ptr::null(), stream) }
+    }
+    /// # Safety
+    /// Same contract as pre; a non-null `live` is a 4-byte-aligned device
+    /// live-row count read at replay. Null is the exact-row entry point.
+    pub unsafe fn pre_live(
+        &self,
+        residual: CuteafdDeviceBuffer,
+        pre: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        rows: usize,
+        live: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         buffers(rows, &[(residual, 40960), (pre, 16), (output, 10240)])?;
         let status = unsafe {
-            (self.pre)(
-                residual.ptr.cast(),
-                pre.ptr.cast(),
-                output.ptr.cast(),
-                rows as i32,
-                stream,
-            )
+            if live.is_null() {
+                (self.pre)(residual.ptr.cast(), pre.ptr.cast(), output.ptr.cast(), rows as i32, stream)
+            } else {
+                super::v41_live_rows::require(self.pre_live, "cuteafd_v41_hc_pre_live")?(
+                    residual.ptr.cast(), pre.ptr.cast(), output.ptr.cast(), rows as i32, live, stream)
+            }
         };
         self._library.status_to_result("mHC pre CUDA status", status)?;
         Ok(())
@@ -286,6 +306,21 @@ impl V41Hc<'_> {
         rows: usize,
         stream: *mut c_void,
     ) -> Result<()> {
+        unsafe { self.post_live(sublayer, residual, post, comb, output, rows, std::ptr::null(), stream) }
+    }
+    /// # Safety
+    /// Same contract as post; `live` as in pre_live.
+    pub unsafe fn post_live(
+        &self,
+        sublayer: CuteafdDeviceBuffer,
+        residual: CuteafdDeviceBuffer,
+        post: CuteafdDeviceBuffer,
+        comb: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        rows: usize,
+        live: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
         buffers(
             rows,
             &[
@@ -297,15 +332,14 @@ impl V41Hc<'_> {
             ],
         )?;
         let status = unsafe {
-            (self.post)(
-                sublayer.ptr.cast(),
-                residual.ptr.cast(),
-                post.ptr.cast(),
-                comb.ptr.cast(),
-                output.ptr.cast(),
-                rows as i32,
-                stream,
-            )
+            if live.is_null() {
+                (self.post)(sublayer.ptr.cast(), residual.ptr.cast(), post.ptr.cast(), comb.ptr.cast(),
+                    output.ptr.cast(), rows as i32, stream)
+            } else {
+                super::v41_live_rows::require(self.post_live, "cuteafd_v41_hc_post_live")?(
+                    sublayer.ptr.cast(), residual.ptr.cast(), post.ptr.cast(), comb.ptr.cast(),
+                    output.ptr.cast(), rows as i32, live, stream)
+            }
         };
         self._library.status_to_result("mHC post CUDA status", status)?;
         Ok(())

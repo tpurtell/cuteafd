@@ -13,5 +13,6 @@ pub(crate) mod v41_hc;
 pub(crate) mod v41_index_scores;
 pub(crate) mod v41_index_topk;
 pub(crate) mod v41_kv;
+pub(crate) mod v41_live_rows;
 pub(crate) mod v41_sparse_attention;
 pub(crate) mod v41_vision;

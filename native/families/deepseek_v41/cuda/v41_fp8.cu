@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <cuda_bf16.h>
 #include "cuteafd_v41_fp8.h"
+#include "cuteafd_v41_live_rows.h"
 namespace {
 __global__ void pack_scales(const uint8_t* source, uint8_t* output, uint64_t bytes, uint32_t scale_k) {
   const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -11,17 +12,20 @@ __global__ void pack_scales(const uint8_t* source, uint8_t* output, uint64_t byt
   output[i] = source[(nk * 4 + row4) * scale_k + kk * 4 + k4];
 }
 __global__ void alpha_one(float* alpha) { *alpha = 1.0f; }
+template<bool Live = false>
 __global__ void shared_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
-    __nv_bfloat16* output, uint64_t count) {
+    __nv_bfloat16* output, uint64_t count, uint32_t width = 0, const uint32_t* live = nullptr) {
   const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= count) return;
+  if constexpr (Live) { if (i / width >= *live) return; }
   const float g = fminf(__bfloat162float(gate[i]), 10.0f);
   const float u = fminf(fmaxf(__bfloat162float(up[i]), -10.0f), 10.0f);
   output[i] = __float2bfloat16_rn((g / (1.0f + expf(-g))) * u);
 }
 }
+template<bool Live = false>
 static int32_t shared_swiglu_width(const uint16_t* gate, const uint16_t* up,
-    uint16_t* output, int32_t rows, uint32_t width, void* stream) {
+    uint16_t* output, int32_t rows, uint32_t width, void* stream, const uint32_t* live = nullptr) {
   if (rows < 1 || rows > 4096) return cudaErrorInvalidValue;
   const uint64_t count = uint64_t(rows) * width, bytes = count * 2;
   const uintptr_t g = reinterpret_cast<uintptr_t>(gate), u = reinterpret_cast<uintptr_t>(up),
@@ -30,9 +34,10 @@ static int32_t shared_swiglu_width(const uint16_t* gate, const uint16_t* up,
       u > UINTPTR_MAX - bytes || o > UINTPTR_MAX - bytes ||
       (o < g + bytes && g < o + bytes) || (o < u + bytes && u < o + bytes))
     return cudaErrorInvalidValue;
-  shared_swiglu<<<(count + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  if (Live && reinterpret_cast<uintptr_t>(live) % 4) return cudaErrorInvalidValue;
+  shared_swiglu<Live><<<(count + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<const __nv_bfloat16*>(up),
-      reinterpret_cast<__nv_bfloat16*>(output), count);
+      reinterpret_cast<__nv_bfloat16*>(output), count, width, live);
   return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_v41_shared_swiglu(const uint16_t* gate, const uint16_t* up,
@@ -42,6 +47,16 @@ extern "C" int32_t cuteafd_v41_shared_swiglu(const uint16_t* gate, const uint16_
 extern "C" int32_t cuteafd_v41_shared_tp2_swiglu(const uint16_t* gate, const uint16_t* up,
     uint16_t* output, int32_t rows, void* stream) {
   return shared_swiglu_width(gate, up, output, rows, 1152, stream);
+}
+extern "C" int32_t cuteafd_v41_shared_swiglu_live(const uint16_t* gate, const uint16_t* up,
+    uint16_t* output, int32_t rows, const uint32_t* live_rows_ptr, void* stream) {
+  if (!live_rows_ptr) return shared_swiglu_width(gate, up, output, rows, 2304, stream);
+  return shared_swiglu_width<true>(gate, up, output, rows, 2304, stream, live_rows_ptr);
+}
+extern "C" int32_t cuteafd_v41_shared_tp2_swiglu_live(const uint16_t* gate, const uint16_t* up,
+    uint16_t* output, int32_t rows, const uint32_t* live_rows_ptr, void* stream) {
+  if (!live_rows_ptr) return shared_swiglu_width(gate, up, output, rows, 1152, stream);
+  return shared_swiglu_width<true>(gate, up, output, rows, 1152, stream, live_rows_ptr);
 }
 extern "C" int32_t cuteafd_v41_fp8_matrix_pack_scales(
     const uint8_t* source, uint8_t* destination, int32_t k, int32_t n, void* stream) {
