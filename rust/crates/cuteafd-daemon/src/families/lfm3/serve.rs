@@ -19,7 +19,7 @@ use cuteafd_loader::{
     families::lfm3::{admission as shared_admission, cache::KvFormats},
     placement::planner::{self as p, Context as ContextLimit},
     plan::{families::lfm3::LFM3, Checkpoint, Family},
-    serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
+    serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides, PrefillPlan},
 };
 use std::{
     path::{Path, PathBuf},
@@ -98,8 +98,8 @@ impl Args {
         std::iter::once(self.device).chain(self.split_device).collect()
     }
 
-    fn prefill(&self) -> Result<PrefillPlan> {
-        let plan = prefill_shape(
+    fn prefill(&self) -> Result<PrefillPlan, PrefillError> {
+        prefill_shape(
             0,
             LFM3.prefill_limits(),
             PrefillOverrides {
@@ -108,13 +108,7 @@ impl Args {
                 span_rows: None,
                 reserve_rows: None,
             },
-        )?;
-        ensure!(
-            plan.waves == 1,
-            "RTX-resident LFM3 runs one prefill wave; got {} waves",
-            plan.waves
-        );
-        Ok(plan)
+        )
     }
 
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
@@ -141,7 +135,10 @@ impl Args {
                 && !self.prefix.mimo_prefix_draft,
             "LFM3 requires exact prefix without neural draft state"
         );
-        self.prefill_packing.require_unrestricted("LFM3")?;
+        ensure!(
+            self.attention_precision == cuteafd_core::attention::AttentionPrecision::Bf16,
+            "LFM3 has no FP8 attention tier: its native full and sliding attention programs are BF16-tier only; use --attention-precision bf16"
+        );
         ensure!(
             self.draft_length.draft_context_window == 0,
             "LFM3 has no speculator draft context window"
@@ -504,7 +501,14 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 .value("pool-tokens", admitted.plan.pool_tokens)
                 .publish();
             let backend =
-                Runtime::new(engine, decode_rows, admitted.served_context, admitted.host, false)?;
+                Runtime::new(
+                    engine,
+                    decode_rows,
+                    admitted.served_context,
+                    admitted.host,
+                    false,
+                    boot.prefill_packing,
+                )?;
             let _coverage_session = backend.engine.graph_coverage.session();
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
             let length = boot.draft_length.clone();
@@ -663,7 +667,7 @@ mod tests {
             vec!["--attention-placement", "layers"],
             vec!["--attention-placement", "context"],
             vec!["--prefill-waves", "2"],
-            vec!["--prefill-packing", "exact"],
+            vec!["--attention-precision", "fp8"],
             vec!["--prefix-partial", "on"],
             vec!["--draft-context-window", "128"],
             vec!["--embedding-placement", "host"],
@@ -679,6 +683,28 @@ mod tests {
             }
         }
         assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+
+        let parse = |extra: &[&str]| -> Result<Args> {
+            let crate::cli::Commands::ServeLfm3(args) =
+                crate::cli::Cli::try_parse_from(argv.iter().chain(extra))?.command
+            else {
+                anyhow::bail!("serve-lfm3 command was not parsed");
+            };
+            Ok(args)
+        };
+        // The descriptor's one-wave executor capacity refuses deeper pins in the shared shape.
+        for waves in ["2", "3"] {
+            let error = parse(&["--prefill-waves", waves])?.prefill().unwrap_err();
+            assert!(
+                matches!(error, PrefillError::ExecutorCapacity { max_waves: 1, max_unit_rows: 4096, .. }),
+                "{error}"
+            );
+        }
+        let error = parse(&["--attention-precision", "fp8"])?.validate_cpu().unwrap_err();
+        assert!(format!("{error:#}").contains("LFM3 has no FP8 attention tier"), "{error:#}");
+        let mut exact = parse(&["--prefill-packing", "exact"])?;
+        exact.validate_cpu()?;
+        assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
         Ok(())
     }
 

@@ -8608,6 +8608,14 @@ def test_lfm3_draft_configs_dispatch_through_run_family(tmp_path, topology, rtx)
         ["--decode-graphs off", "--host-cache-bytes 0"],
         ["CUTEAFD_GPU_GRAPH_RESERVE=512MiB", "CUTEAFD_GPU_GRAPH_RESERVE_EXTRA=64MiB"],
     ),
+    # Exact packing runs each prompt alone; the descriptor's one-wave limit
+    # refuses a wave pin in the typed shared prefill shape, not the launcher.
+    (
+        "PREFILL_PACKING=exact\nPREFILL_WAVES=2\nATTENTION_PRECISION=bf16\n",
+        ["--prefill-packing exact", "--prefill-waves 2", "--attention-precision bf16"],
+        ["--prefill-waves 2"],
+        [],
+    ),
 ])
 def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_checks, plan_checks, env_checks):
     result = _family_launch_result(
@@ -8634,8 +8642,7 @@ def test_lfm3_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SWA_KV_CACHE=i4\n", "is not a lfm3 windowed KV cache format"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to lfm3"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to lfm3"),
-    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "PREFILL_PACKING=exact\n", "LFM3 requires unrestricted prefill packing"),
-    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "PREFILL_WAVES=2\n", "LFM3 supports one prefill wave"),
+    ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "ATTENTION_PRECISION=fp8\n", "LFM3 has no FP8 attention tier"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "DECODE_LANES=2\n", "LFM3 supports one decode lane"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to lfm3"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "VISION=spark\n", "LFM3 has no bundled media execution owner"),

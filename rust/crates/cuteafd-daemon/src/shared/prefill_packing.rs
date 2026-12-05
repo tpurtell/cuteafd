@@ -22,6 +22,14 @@ impl PackingMode {
             "{family} PREFILL_PACKING=exact is unsupported: no coordinator packed-route cap is attested; use unrestricted");
         Ok(())
     }
+
+    /// The packed-row cap of a family that attests no coordinator packed-route
+    /// cap but honours `exact`: it packs nothing, so the scheduler sends each
+    /// request alone through `prefill_device`, its C1 path. `unrestricted`
+    /// keeps the admitted unit.
+    pub(crate) fn unattested_route_cap(self) -> Option<usize> {
+        (self == Self::Exact).then_some(0)
+    }
 }
 
 /// How a coordinator program receives rows in a packed pass. No implicit role:
@@ -262,6 +270,21 @@ mod mode_tests {
         assert!(PackingMode::Unrestricted.require_unrestricted("X").is_ok());
         let error = PackingMode::Exact.require_unrestricted("X").unwrap_err().to_string();
         assert!(error.contains("X PREFILL_PACKING=exact is unsupported"), "{error}");
+    }
+
+    /// `exact` without an attested route cap packs nothing: every chunk,
+    /// even a lone one, fails `plan`, so each request prefills alone.
+    #[test]
+    fn unattested_exact_packs_nothing_and_unrestricted_keeps_the_unit() {
+        use super::{groups, plan, Limits};
+        assert_eq!(PackingMode::Unrestricted.unattested_route_cap(), None);
+        assert_eq!(PackingMode::Exact.unattested_route_cap(), Some(0));
+        let unit = Limits { rows: 4096, chunk_rows: 4096, max_context: 1 << 18, taps: None };
+        let capped = Limits { rows: 0, ..unit };
+        let chunks = [(0, 40), (0, 700), (128, 1), (0, 4096)];
+        assert_eq!(groups(chunks.len(), |range| plan(&chunks[range], &unit).is_ok()), [0..3, 3..4]);
+        assert_eq!(groups(chunks.len(), |range| plan(&chunks[range], &capped).is_ok()), [0..1, 1..2, 2..3, 3..4]);
+        assert!(chunks.iter().all(|&chunk| plan(&[chunk], &capped).is_err()));
     }
 }
 

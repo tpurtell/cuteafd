@@ -56,33 +56,16 @@ pub(super) fn layout(
         opts.state_slots.is_none_or(|n| n == slots as u64) && opts.prefix_slots.is_none(),
         "LFM3 state slots follow serving concurrency, marks follow the shared prefix budget"
     );
-    ensure!(
-        opts.prefill_rows == 0
-            || (opts.prefill_rows <= rows as u64
-                && opts.prefill_rows >= 64
-                && opts.prefill_rows % 64 == 0),
-        "LFM3 workspace unit rows must be page-aligned in 64..={rows}"
-    );
-    let unit_rows = if opts.prefill_rows == 0 {
-        rows
-    } else {
-        usize::try_from(opts.prefill_rows)?
-    };
-    ensure!(
-        opts.prefill_waves == 1
-            && opts.decode_lanes == 1
-            && opts.prefill_lanes <= 1
-            && opts.prefill_span_rows.is_none_or(|n| n == unit_rows as u64),
-        "LFM3 owns one resident execution lane"
-    );
+    ensure!(opts.decode_lanes == 1, "LFM3 owns one resident decode lane");
     ensure!(
         opts.decode_rows as usize <= heads,
         "LFM3 decode rows exceed the private program manifest"
     );
-    opts.prefill_unit_rows = Some(unit_rows as u64);
-    report.prefill_unit_rows = Some(unit_rows as u64);
-    report.prefill_waves = Some(1);
-    report.prefill_span_rows = Some(unit_rows as u64);
+    // The descriptor's one-wave limit, capped by the family's compiled rows.
+    use crate::plan::family::Family as _;
+    let mut limits = super::LFM3.prefill_limits();
+    limits.max_unit_rows = limits.max_unit_rows.min(rows as u64);
+    let unit_rows = usize::try_from(layout::resolve_prefill(input, report, opts, 0, limits)?.unit_rows)?;
     let ceiling = manifest["capacities"]["max_context"]
         .as_u64()
         .filter(|&n| n > 0)
