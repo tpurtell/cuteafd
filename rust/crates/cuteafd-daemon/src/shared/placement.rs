@@ -87,7 +87,14 @@ impl SparkAdmission {
             let tp = world;
             let headers = cuteafd_loader::plan::files::open_role_view(view,
                 cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: tp })?;
-            let recipe = cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?;
+            // Ergo workers admit the source-locked native registry (see
+            // service::validate_topology), not the generic package table,
+            // which does not carry Ergo. Expect what the workers load.
+            let recipe = if geometry.family() == Some("ergo") {
+                cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?
+            } else {
+                cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?
+            };
             (0..world).map(|rank| {
                 let shard = rank;
                 let layout = if catalog.exl3().is_some() {
@@ -582,6 +589,86 @@ mod tests {
             endpoints: vec![SparkEndpoint { ring_depth: None, capacity: 80, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
                 SparkEndpoint { ring_depth: None, capacity: 16, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None }],
             rings: SparkRings { max_frame_bytes: 64 << 20, depth: 2, slot_bytes: 1 << 20, alignment: 4096 } }
+    }
+
+    /// serve-ergo's coordinator must expect exactly what each Ergo MXFP4 Spark
+    /// worker loads and reports (service::ergo_mxfp4::load: K32 exact slices,
+    /// raw plane bytes) for every onboard count the solver can pick (Spark
+    /// hosts the routed suffix), at every native world, and only at widths the
+    /// Spark image packages.
+    #[test]
+    fn ergo_mxfp4_spark_admission_matches_worker_load_for_every_onboard_count() -> Result<()> {
+        use cuteafd_loader::families::ergo::NativeSparkFormat;
+        use cuteafd_loader::formats::fp8_experts::Slicing;
+        let root = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(root.path());
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let geometry = catalog.routed_experts().geometry()?;
+        assert_eq!(geometry, ExpertGeometry::ERGO);
+        let tensors = catalog.fp8().context("Ergo MXFP4 expert headers")?;
+        let first = catalog.routed_experts().first_layer;
+        let layers = geometry.layers as usize;
+        // export_b12x_ergo_aot.py: SM121 FP8-input partials, exact K32 widths of TP4 and TP6.
+        let packaged = [672u32, 704, 1024];
+        let headers = cuteafd_loader::plan::files::open_role(root.path(),
+            cuteafd_loader::plan::files::ReadRole::Spark { rank: 0, world: 4 })?;
+        let generic = cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, 4, &[first]).unwrap_err();
+        assert!(format!("{generic:#}").contains("missing Spark package recipe: ergo:mxfp4 TP4"), "{generic:#}");
+        for &world in NativeSparkFormat::Mxfp4.worlds() {
+            for onboard in 0..layers - first {
+                let working = SparkWorkingSet { spark_layers: (first + onboard..layers).collect(),
+                    spark_ranks: world, prefill_lanes: 1, ..Default::default() };
+                let plan = SparkAdmission::plan_original_for_test(root.path(), geometry, Some(&catalog),
+                    &working, world, fixture_model())
+                    .with_context(|| format!("TP{world} with {onboard} onboarded layers"))?;
+                assert_eq!(plan.assignments.len(), world);
+                for assignment in &plan.assignments {
+                    let rank = assignment.rank as usize;
+                    let slices = working.spark_layers.iter().map(|&layer|
+                        crate::shared::memory::push_fp8::slice(tensors, layer, world, rank, Slicing::Blocks(32)))
+                        .collect::<Result<Vec<_>>>()?;
+                    assert_eq!(assignment.slices, slices, "TP{world} rank {rank} onboard {onboard}");
+                    assert!(slices.iter().all(|slice| slice.width == slice.stored_width
+                        && packaged.contains(&slice.width)), "TP{world} rank {rank}: {slices:?}");
+                    let regions = cuteafd_loader::serving_capacity::fp8_expert_regions(tensors,
+                        &working.spark_layers, world, rank, Slicing::Blocks(32))?;
+                    let resident = regions.iter().map(|(_, bytes)| *bytes as u64).sum::<u64>();
+                    assert_eq!(assignment.resident_bytes, resident, "TP{world} rank {rank} onboard {onboard}");
+                    // SparkNest push (sealed per-layer plans) for all-Spark, the
+                    // witness split and one Spark layer: the coordinator's
+                    // checked plan must accept the worker's offer.
+                    if [0, 13, layers - first - 1].contains(&onboard) {
+                        use crate::shared::memory::push_fp8::RankPlan;
+                        let worker_layout = crate::shared::experts::weight_layout::layout(0, "fp8", regions)?;
+                        let worker = RankPlan::new(&catalog, &working.spark_layers.iter()
+                            .map(|&layer| (layer, Slicing::Blocks(32))).collect::<Vec<_>>(),
+                            world, rank, worker_layout.bytes())?;
+                        let selected = assignment.slices.iter().map(|expected| {
+                            let layer = expected.layer as usize;
+                            let layer_tensors = tensors.for_layer_metadata(layer)?;
+                            [Slicing::Padded, layer_tensors.exact_slicing(world)].into_iter()
+                                .find(|&slicing| crate::shared::memory::push_fp8::slice(&layer_tensors, layer, world, rank, slicing)
+                                    .is_ok_and(|slice| &slice == expected))
+                                .map(|slicing| (layer, slicing))
+                                .context("push slice differs from admission")
+                        }).collect::<Result<Vec<_>>>()?;
+                        let coordinator = RankPlan::new(&catalog, &selected, world, rank,
+                            usize::try_from(assignment.resident_bytes)?)?;
+                        assert_eq!(worker.placement, coordinator.placement, "TP{world} rank {rank} onboard {onboard}");
+                        assert_eq!(worker.layout.logical_bytes(), coordinator.layout.bytes(),
+                            "TP{world} rank {rank} onboard {onboard}");
+                    }
+                }
+            }
+        }
+        for world in (1..=8).filter(|&world| !NativeSparkFormat::Mxfp4.supports(world)) {
+            let working = SparkWorkingSet { spark_layers: (first..layers).collect(), spark_ranks: world,
+                prefill_lanes: 1, ..Default::default() };
+            let error = SparkAdmission::plan_original_for_test(root.path(), geometry, Some(&catalog),
+                &working, world, fixture_model()).err().context("unpackaged Ergo world admitted")?;
+            assert!(format!("{error:#}").contains("no exact checkpoint program"), "TP{world}: {error:#}");
+        }
+        Ok(())
     }
 
     #[test]

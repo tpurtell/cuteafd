@@ -154,17 +154,19 @@ pub(super) fn layout(
             "Choose a supported native Spark world or an all-local layout.");
     }
     if effective_ranks > 0 && native.supports(effective_ranks) {
-        let package = if is_exl3 {
-            super::PACKAGE_EXL3
-        } else {
-            super::PACKAGE_MXFP4
-        };
-        if let Err(error) =
-            crate::plan::experts::spark_recipe(package, cfg.moe_intermediate, effective_ranks)
-        {
+        // The same header recipe serve-ergo's coordinator and its Spark workers
+        // admit. Spark always hosts a suffix of the routed layers, and each
+        // operand is checked alone, so passing every routed layer covers every
+        // onboard count the solver can pick.
+        let routed = (cfg.num_dense_blocks..cfg.layers).collect::<Vec<_>>();
+        if let Err(error) = crate::plan::experts::checkpoint_ergo_native_recipe(
+            input.checkpoint(),
+            effective_ranks,
+            &routed,
+        ) {
             return refused(
                 report,
-                format!("Ergo Spark TP{effective_ranks} refused: {error}"),
+                format!("Ergo Spark TP{effective_ranks} refused: {error:#}"),
                 if is_exl3 {
                     "Use an exported Ergo EXL3 Spark world (1, 2, 4, 6, 7, or 8)."
                 } else {
