@@ -4,7 +4,8 @@
 //! This is the correctness path the serving engine grows from: every layer
 //! runs the prototype's op sequence (mHC pre, producer, compressor, index
 //! top-k, sparse MLA, wo, mHC post_pre, router, experts + shared FFN, mHC
-//! post) and each stage's buffers are sized for the prompt.
+//! post) and each stage's buffers are sized for the prompt. Prefill fuses each
+//! FFN mHC post with the next layer's mHC pre into one post_pre ([`Close::Chain`]).
 use super::metadata::{self, StepTables, INDEX_PAGE_BYTES, MAIN_PAGE_BYTES};
 use super::pool::{Placement, PoolShape};
 use std::cell::{Cell, RefCell};
@@ -36,6 +37,8 @@ mod packing;
 mod packed_check;
 #[cfg(test)]
 mod warm_exchange_tests;
+#[cfg(test)]
+mod chain_tests;
 pub(crate) use tp2::ExchangePolicy;
 use tp2::Tp2State;
 pub(crate) use dspark::DraftRequest;
@@ -210,6 +213,35 @@ const LOCAL_EXPERTS: usize = usize::MAX;
 /// `exchange` result for a layer whose routed experts were skipped.
 const SKIPPED_EXPERTS: usize = usize::MAX - 1;
 
+/// How a layer's FFN close leaves its lane, as GLM 5.3 Flash and ERNIE chain mHC: `Post`
+/// writes the residual streams alone (mHC post); `Chain` is one fused mHC post_pre
+/// (the `cap`-row program) that also runs the next layer's attention mHC pre, leaving its
+/// post, comb and normalized input (`attn_in`) in the lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Close {
+    Post,
+    Chain { cap: usize },
+}
+
+/// Where a layer's attention mHC pre comes from: `Run` launches it over stream a; `Fused`
+/// finds it already in the lane, written by the previous layer's [`Close::Chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pre {
+    Run,
+    Fused,
+}
+
+/// Prefill's mHC chaining over a unit's `layers`: every FFN close but the last fuses the next
+/// layer's pre, and only the first attended layer runs its own. Decode and the drafter close
+/// with [`Close::Post`] and run [`Pre::Run`].
+fn chained_close(layer: usize, layers: &std::ops::Range<usize>, cap: usize) -> Close {
+    if layer + 1 < layers.end { Close::Chain { cap } } else { Close::Post }
+}
+
+fn chained_pre(layer: usize, layers: &std::ops::Range<usize>) -> Pre {
+    if layer > layers.start { Pre::Fused } else { Pre::Run }
+}
+
 /// Vocabulary logits rows a workspace holds (every decode/verify row; a prefill
 /// lands at most this many rows at once and downloads longer spans in chunks).
 const LOGIT_ROWS: usize = 64;
@@ -374,6 +406,10 @@ struct UnitSlot<'a> {
     /// Shared-expert output of the lane's current layer (its post reads it
     /// after the other lane's shared expert ran).
     shared: Dev<'a>,
+    /// The lane's next attention input, BF16 [rows, dim]: mHC pre's normalized collapse,
+    /// from a standalone pre or the previous layer's [`Close::Chain`]. Per lane, because
+    /// other lanes' attention runs between a prefill unit's FFN close and its next layer.
+    attn_in: Dev<'a>,
     /// Persistent TP2 payload: consumed before this lane advances to another layer.
     payload: Option<Dev<'a>>,
     tables: StepBuffers<'a>,
@@ -756,6 +792,7 @@ impl<'a> Engine<'a> {
         let post = plane(t * 4 * 4)?;
         let comb = plane(t * 16 * 4)?;
         let shared = plane(t * h * 2)?;
+        let attn_in = plane(t * h * 2)?;
         let payload = self.tp2.as_ref().map(|_| plane(t * h * 4)).transpose()?;
         let lane = |index: usize| -> Result<UnitSlot<'a>> {
             let slot = UnitSlot {
@@ -767,6 +804,7 @@ impl<'a> Engine<'a> {
                 comb: comb.rows(index, t * 16 * 4),
                 tokens: self.alloc(t * 4, WORKSPACE)?,
                 shared: shared.rows(index, t * h * 2),
+                attn_in: attn_in.rows(index, t * h * 2),
                 tables: self.step_buffers(rank, index, shared_page_list, t, if shared_page_list { cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS } else { t },
                     if shared_page_list { cuteafd_loader::serving_capacity::V4_PACKED_MEMBERS } else { 1 })?,
                 taps: self.alloc(draft_bytes(cuteafd_loader::serving_capacity::deepseek_v4_tap_rows(t, shared_page_list)
@@ -1191,13 +1229,13 @@ impl<'a> Engine<'a> {
                             t * 4 * h * 2)?;
                     }
                     if previous > 0 {
-                        self.post_layer(w, lane, 0, previous, decode_reduction.clone(), rows, layer - 1)?;
+                        self.post_layer(w, lane, 0, previous, decode_reduction.clone(), rows, layer - 1, Close::Post)?;
                         self.tap(w, lane, layer - 1, t)?;
                     }
                     if w1.is_some() {
-                        self.attention_split(layer, weights, tables, lane, 0, w, rows, cap)?;
+                        self.attention_split(layer, weights, tables, lane, 0, w, rows, cap, Pre::Run)?;
                     } else {
-                        self.attention(layer, weights, tables, lane, w, rows, cap)?;
+                        self.attention(layer, weights, tables, lane, w, rows, cap, Pre::Run)?;
                     }
                     Ok(())
                 };
@@ -1241,7 +1279,7 @@ impl<'a> Engine<'a> {
                 table_stride: 0, previous: ranks, tp2_broadcast: false, exchange_f32: false };
             let tail = || -> Result<()> {
                 if ranks > 0 {
-                    self.post_layer(w, lane, 0, ranks, decode_reduction.clone(), rows, last)?;
+                    self.post_layer(w, lane, 0, ranks, decode_reduction.clone(), rows, last, Close::Post)?;
                     self.tap(w, lane, last, t)?;
                 }
                 self.write_draft_kv(w, lane, t, cap)?;
@@ -1416,9 +1454,9 @@ impl<'a> Engine<'a> {
         let lane = &w1.slots[0];
         let segment = || -> Result<()> {
             if layer > 0 {
-                self.peer_post(layer - 1, lane, 0, w1, rows)?;
+                self.peer_post(layer - 1, lane, 0, w1, rows, Close::Post)?;
             }
-            self.peer_front(layer, tables, lane, 0, w1, rows, cap)
+            self.peer_front(layer, tables, lane, 0, w1, rows, cap, Pre::Run)
         };
         let key = GraphKey { layer, rows: t, chunked: tables.chunked,
             attention: self.attention_kind(self.peer()?.layers[layer].ratio, tables),
@@ -1429,33 +1467,23 @@ impl<'a> Engine<'a> {
         } else { self.replay_on(1, key, segment) }
     }
 
-    /// The layer's routed partials + shared expert, reduced, then mHC post
-    /// into stream a.
+    /// The layer's routed partials + shared expert, reduced, then its `close`
+    /// ([`Self::close_on`]) into stream a.
     fn post(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, ranks: usize, rows: Scalar,
-        layer: usize) -> Result<()> {
-        if ranks == SKIPPED_EXPERTS {
-            return self.run("mhc_post", &[
-                ("x", lane.shared.buffer.ptr), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-                ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
-            ], &[rows]);
-        }
-        if ranks == LOCAL_EXPERTS {
-            let output = self.local_output(layer, 0)?;
-            return self.run("mhc_post", &[
-                ("x", output), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-                ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
-            ], &[rows]);
-        }
-        self.run("mhc_post", &[
-            ("x", w.delta.buffer.ptr), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-            ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
-        ], &[rows])
+        layer: usize, close: Close) -> Result<()> {
+        let x = match ranks {
+            SKIPPED_EXPERTS => lane.shared.buffer.ptr,
+            LOCAL_EXPERTS => self.local_output(layer, 0)?,
+            _ => w.delta.buffer.ptr,
+        };
+        self.close_on(0, w, lane, x, layer, rows, close)
     }
 
     /// A backbone layer's [`Self::post`] for lane `index`: [`Self::post_split`] under a head split.
     #[allow(clippy::too_many_arguments)]
     fn post_layer(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, index: usize, ranks: usize,
-        reduction: Option<crate::shared::spark_waves::ReplyReduction<'_>>, rows: Scalar, layer: usize) -> Result<()> {
+        reduction: Option<crate::shared::spark_waves::ReplyReduction<'_>>, rows: Scalar, layer: usize, close: Close)
+        -> Result<()> {
         if let Some(reduction) = reduction.filter(|_| !matches!(ranks, LOCAL_EXPERTS | SKIPPED_EXPERTS)) {
             let Scalar::I32(count) = rows else { unreachable!() };
             // SAFETY: the landed decode slot and workspace outlive this graph and every replay.
@@ -1463,21 +1491,22 @@ impl<'a> Engine<'a> {
                 count as usize, self.stream).with_context(|| format!("layer {layer} expert reduction"))?; }
         }
         if self.peer.is_some() {
-            self.post_split(w, lane, index, ranks, rows, layer)
+            self.post_split(w, lane, index, ranks, rows, layer, close)
         } else {
-            self.post(w, lane, ranks, rows, layer)
+            self.post(w, lane, ranks, rows, layer, close)
         }
     }
 
     /// [`Self::post`] on rank 0 under a head split (lane `index`): the routed sum
     /// with this GPU's shared-expert half (or the local layer's output, or the
     /// half alone when routed experts are skipped), sent to rank 1 first (not after
-    /// the last layer), plus rank 1's half, then mHC post.
+    /// the last layer), plus rank 1's half, then its `close`.
     #[allow(clippy::too_many_arguments)]
-    fn post_split(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, index: usize, ranks: usize, rows: Scalar, layer: usize) -> Result<()> {
+    fn post_split(&self, w: &Workspace<'_>, lane: &UnitSlot<'_>, index: usize, ranks: usize, rows: Scalar, layer: usize,
+        close: Close) -> Result<()> {
         let Scalar::I32(count) = rows else { unreachable!() };
         if self.tp2_layer(layer) && ranks == LOCAL_EXPERTS {
-            return self.tp2_post(0, layer, index, w, lane, count as usize);
+            return self.tp2_post(0, layer, index, w, lane, count as usize, close);
         }
         let base = match ranks {
             SKIPPED_EXPERTS => lane.shared.buffer.ptr,
@@ -1492,10 +1521,7 @@ impl<'a> Engine<'a> {
         self.record_peer(0, "ffn", ffn, false, layer, index);
         exchange.wait(0, ffn)?;
         self.add(0, base, exchange.recv(0, ffn)?, w.sum.buffer.ptr, count as usize)?;
-        self.run("mhc_post", &[
-            ("x", w.sum.buffer.ptr), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-            ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
-        ], &[rows])
+        self.close_on(0, w, lane, w.sum.buffer.ptr, layer, rows, close)
     }
 
     /// Rank 1's share of `layer` for its lane `index` (`lane`, `w` its own):
@@ -1503,7 +1529,7 @@ impl<'a> Engine<'a> {
     /// attention all-reduce, mHC post_pre, then its shared-expert half out to rank 0.
     #[allow(clippy::too_many_arguments)]
     fn peer_front(&self, layer: usize, tables: &StepTables, lane: &UnitSlot<'_>, index: usize, w: &Workspace<'_>,
-        rows: Scalar, cap: usize) -> Result<()> {
+        rows: Scalar, cap: usize, pre: Pre) -> Result<()> {
         let peer = self.peer()?;
         let weights = &peer.layers[layer];
         let exchange = self.exchange()?;
@@ -1512,7 +1538,7 @@ impl<'a> Engine<'a> {
             self.record_peer(1, "entry", entry, false, 0, index);
             exchange.wait(1, entry)?;
         }
-        self.attention_front(1, layer, weights, tables, lane, w, rows, cap)?;
+        self.attention_front(1, layer, weights, tables, lane, w, rows, cap, pre)?;
         self.attention_sum(1, layer, index, w, rows)?;
         self.attention_back(1, layer, tables.decode, weights, lane, w, rows, cap, w.sum.buffer.ptr)?;
         self.run_on(1, weights.ffn_split, &format!("shared_ffn_m{}", self.kernel_rows(cap)), &[
@@ -1545,26 +1571,48 @@ impl<'a> Engine<'a> {
 
     /// Rank 1's FFN close of `layer` (not after the last layer): rank 0's routed +
     /// shared sum in, plus its own shared half (the same operands as rank 0's sum),
-    /// then mHC post into its stream a.
-    fn peer_post(&self, layer: usize, lane: &UnitSlot<'_>, index: usize, w: &Workspace<'_>, rows: Scalar) -> Result<()> {
+    /// then its `close` into its stream a.
+    fn peer_post(&self, layer: usize, lane: &UnitSlot<'_>, index: usize, w: &Workspace<'_>, rows: Scalar,
+        close: Close) -> Result<()> {
         if layer + 1 >= self.cfg.n_layers {
             return Ok(());
         }
         let Scalar::I32(count) = rows else { unreachable!() };
         if self.tp2_layer(layer) && !self.skip_routed {
-            return self.tp2_post(1, layer, index, w, lane, count as usize);
+            return self.tp2_post(1, layer, index, w, lane, count as usize, close);
         }
         let (exchange, ffn) = (self.exchange()?, slot(layer, true, index));
         self.record_peer(1, "ffn", ffn, false, layer, index);
         exchange.wait(1, ffn)?;
         self.add(1, exchange.recv(1, ffn)?, lane.shared.buffer.ptr, w.sum.buffer.ptr, count as usize)?;
-        self.run_on(1, false, "mhc_post", &[
-            ("x", w.sum.buffer.ptr), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-            ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
+        self.close_on(1, w, lane, w.sum.buffer.ptr, layer, rows, close)
+    }
+
+    /// Rank `rank`'s FFN close of `layer` over the FFN output `x` (stream b -> stream a). Under
+    /// [`Close::Chain`] the one mHC post_pre also runs `layer + 1`'s attention pre (rank `rank`'s
+    /// copy of its weights): its post and comb into the lane, its input into `attn_in`.
+    #[allow(clippy::too_many_arguments)]
+    fn close_on(&self, rank: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, x: *mut c_void, layer: usize,
+        rows: Scalar, close: Close) -> Result<()> {
+        let (a, b) = (&lane.stream_a, &lane.stream_b);
+        let Close::Chain { cap } = close else {
+            return self.run_on(rank, false, "mhc_post", &[
+                ("x", x), ("residual", b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
+                ("prev_comb", lane.comb.buffer.ptr), ("out", a.buffer.ptr),
+            ], &[rows]);
+        };
+        let layers = if rank == 0 { &self.weights.layers } else { &self.peer()?.layers };
+        let next = layers.get(layer + 1).with_context(|| format!("layer {layer} chains into no next layer"))?;
+        self.run_on(rank, false, &format!("mhc_post_pre_m{}", self.kernel_rows(cap)), &[
+            ("x", x), ("residual", b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
+            ("prev_comb", lane.comb.buffer.ptr), ("fn", next.ptr("attn.fn")?), ("scale", next.ptr("attn.scale")?),
+            ("base", next.ptr("attn.base")?), ("norm", next.ptr("attn.norm")?), ("residual_out", a.buffer.ptr),
+            ("post", lane.post.buffer.ptr), ("comb", lane.comb.buffer.ptr), ("y", lane.attn_in.buffer.ptr),
+            ("scratch", w.scratch.buffer.ptr),
         ], &[rows])
     }
 
-    /// mHC pre, producer, compressor/indexer, sparse MLA, wo, mHC post_pre,
+    /// mHC pre (`pre`), producer, compressor/indexer, sparse MLA, wo, mHC post_pre,
     /// router scores and expert input quantization (stream a -> stream b, y).
     #[allow(clippy::too_many_arguments)]
     fn attention(
@@ -1576,8 +1624,9 @@ impl<'a> Engine<'a> {
         w: &Workspace<'_>,
         rows: Scalar,
         cap: usize,
+        pre: Pre,
     ) -> Result<()> {
-        self.attention_front(0, layer, weights, tables, lane, w, rows, cap)?;
+        self.attention_front(0, layer, weights, tables, lane, w, rows, cap, pre)?;
         self.attention_back(0, layer, tables.decode, weights, lane, w, rows, cap, w.delta.buffer.ptr)
     }
 
@@ -1585,8 +1634,8 @@ impl<'a> Engine<'a> {
     /// all-reduce with rank 1 (lane `index`'s slot), then the back on the sum.
     #[allow(clippy::too_many_arguments)]
     fn attention_split(&self, layer: usize, weights: &LayerWeights<'_>, tables: &StepTables, lane: &UnitSlot<'_>,
-        index: usize, w: &Workspace<'_>, rows: Scalar, cap: usize) -> Result<()> {
-        self.attention_front(0, layer, weights, tables, lane, w, rows, cap)?;
+        index: usize, w: &Workspace<'_>, rows: Scalar, cap: usize, pre: Pre) -> Result<()> {
+        self.attention_front(0, layer, weights, tables, lane, w, rows, cap, pre)?;
         self.attention_sum(0, layer, index, w, rows)?;
         self.attention_back(0, layer, tables.decode, weights, lane, w, rows, cap, w.sum.buffer.ptr)
     }
@@ -1611,7 +1660,7 @@ impl<'a> Engine<'a> {
         self.exchange()?.add(rank, a, b, out, t * self.cfg.dim)
     }
 
-    /// mHC pre, producer, compressor/indexer, sparse MLA and wo into `delta` on
+    /// mHC pre (`pre`), producer, compressor/indexer, sparse MLA and wo into `delta` on
     /// rank `rank` (under a head split: its heads, a partial wo sum).
     #[allow(clippy::too_many_arguments)]
     fn attention_front(
@@ -1624,20 +1673,21 @@ impl<'a> Engine<'a> {
         w: &Workspace<'_>,
         rows: Scalar,
         cap: usize,
+        pre: Pre,
     ) -> Result<()> {
         if self.context.as_ref().is_some_and(|c| c.ordinal(layer).is_some()) {
             if tables.decode {
-                return self.context_decode_front(rank, layer, weights, tables, lane, w, rows, cap);
+                return self.context_decode_front(rank, layer, weights, tables, lane, w, rows, cap, pre);
             }
             let unit = self.context_units.borrow().get(lane.index).map(|u| u[rank].clone())
                 .context("context step tables")?;
-            return self.context_prefill_front(rank, layer, weights, tables, lane, lane.index, w, rows, cap, &unit);
+            return self.context_prefill_front(rank, layer, weights, tables, lane, lane.index, w, rows, cap, &unit, pre);
         }
-        self.attention_produce(rank, layer, weights, lane, w, rows, cap)?;
+        self.attention_produce(rank, layer, weights, lane, w, rows, cap, pre)?;
         let cache = &self.caches_on(rank)[layer];
         let rope = self.attention_rope(rank, weights.ratio);
         let (attention, indexed_cache, indexed_indices, indexed_lengths) =
-            self.compress(rank, layer, weights, cache, None, tables, &lane.tables, w, rope, rows, cap)?;
+            self.compress(rank, layer, weights, cache, None, tables, lane, w, rope, rows, cap)?;
         debug_assert_eq!(attention, self.attention_kind(weights.ratio, tables));
         self.attention_sparse(rank, weights, tables, lane, w, rows, cap,
             cache.main.buffer.ptr, indexed_cache, indexed_indices, indexed_lengths)?;
@@ -1653,10 +1703,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The replicated mHC/latent producer, with only its query heads split.
+    /// The replicated mHC/latent producer, with only its query heads split. Under
+    /// [`Pre::Fused`] the lane already holds the layer's mHC pre (post, comb and `attn_in`).
     #[allow(clippy::too_many_arguments)]
     fn attention_produce(&self, rank: usize, layer: usize, weights: &LayerWeights<'_>,
-        lane: &UnitSlot<'_>, w: &Workspace<'_>, rows: Scalar, cap: usize) -> Result<()> {
+        lane: &UnitSlot<'_>, w: &Workspace<'_>, rows: Scalar, cap: usize, pre: Pre) -> Result<()> {
         let m = &lane.tables;
         let (pools, rope_window, rope_compressed) = match (rank, &self.peer) {
             (1, Some(peer)) => (&peer.pools, &peer.rope_window, &peer.rope_compressed),
@@ -1667,13 +1718,15 @@ impl<'a> Engine<'a> {
         let rope = if ratio == 0 { rope_window } else { rope_compressed };
         let split = weights.attention_split;
         let a = &lane.stream_a;
-        self.run_on(rank, false, "mhc_pre", &[
-            ("residual", a.buffer.ptr), ("fn", weights.ptr("attn.fn")?), ("scale", weights.ptr("attn.scale")?),
-            ("base", weights.ptr("attn.base")?), ("norm", weights.ptr("attn.norm")?), ("post", lane.post.buffer.ptr),
-            ("comb", lane.comb.buffer.ptr), ("y", w.y.buffer.ptr), ("scratch", w.scratch.buffer.ptr),
-        ], &[rows])?;
+        if pre == Pre::Run {
+            self.run_on(rank, false, "mhc_pre", &[
+                ("residual", a.buffer.ptr), ("fn", weights.ptr("attn.fn")?), ("scale", weights.ptr("attn.scale")?),
+                ("base", weights.ptr("attn.base")?), ("norm", weights.ptr("attn.norm")?), ("post", lane.post.buffer.ptr),
+                ("comb", lane.comb.buffer.ptr), ("y", lane.attn_in.buffer.ptr), ("scratch", w.scratch.buffer.ptr),
+            ], &[rows])?;
+        }
         self.run_on(rank, split, &format!("producer_m{}", self.kernel_rows(cap)), &[
-            ("hidden", w.y.buffer.ptr), ("positions", m.positions.buffer.ptr), ("main_slots", m.main_slots.buffer.ptr),
+            ("hidden", lane.attn_in.buffer.ptr), ("positions", m.positions.buffer.ptr), ("main_slots", m.main_slots.buffer.ptr),
             ("cos_sin", rope.buffer.ptr), ("w_qkv", weights.ptr("w_qkv")?), ("w_qkv_scale", weights.ptr("w_qkv_scale")?),
             ("w_q", weights.ptr("w_q")?), ("w_q_scale", weights.ptr("w_q_scale")?), ("q_norm", weights.ptr("q_norm")?),
             ("kv_norm", weights.ptr("kv_norm")?), ("main_kv_cache", cache.main.buffer.ptr), ("query", w.query.buffer.ptr),
@@ -1801,19 +1854,20 @@ impl<'a> Engine<'a> {
         cache: &LayerCache<'_>,
         staged: Option<(*mut c_void, *mut c_void)>,
         tables: &StepTables,
-        m: &StepBuffers<'_>,
+        lane: &UnitSlot<'_>,
         w: &Workspace<'_>,
         rope: &Dev<'_>,
         rows: Scalar,
         cap: usize,
     ) -> Result<(&'static str, *mut c_void, *mut c_void, *mut c_void)> {
+        let m = &lane.tables;
         let dummy = w.dummy.buffer.ptr;
         let window = ("win", dummy, dummy, dummy);
         let ratio = weights.ratio;
         if ratio == 0 {
             return Ok(window);
         }
-        self.compress_records(rank, layer, weights, cache, staged, tables, m, w, rope, rows, cap)?;
+        self.compress_records(rank, layer, weights, cache, staged, tables, lane, w, rope, rows, cap)?;
         let groups = if ratio == 4 { tables.c4_groups } else { tables.c128_groups };
         let (compressed, index) = match staged {
             Some(views) => views,
@@ -1826,7 +1880,7 @@ impl<'a> Engine<'a> {
         if ratio == 128 {
             return Ok(("c128", compressed, m.c128_indices.buffer.ptr, m.c128_lengths.buffer.ptr));
         }
-        self.index_produce(rank, weights, m, w, rope, rows, cap)?;
+        self.index_produce(rank, weights, lane, w, rope, rows, cap)?;
         let mode = if tables.decode { "decode" } else { "prefill" };
         self.run_on(rank, false, &format!("index_topk_{mode}_m{}", self.kernel_rows(cap)), &[
             ("q_fp8", w.index_query.buffer.ptr), ("weights", w.index_weights.buffer.ptr),
@@ -1841,15 +1895,16 @@ impl<'a> Engine<'a> {
     /// gathered context prefill's C4 record and index views (logical slots) instead of the pools.
     #[allow(clippy::too_many_arguments)]
     fn compress_records(&self, rank: usize, layer: usize, weights: &LayerWeights<'_>, cache: &LayerCache<'_>,
-        staged: Option<(*mut c_void, *mut c_void)>, tables: &StepTables, m: &StepBuffers<'_>, w: &Workspace<'_>,
+        staged: Option<(*mut c_void, *mut c_void)>, tables: &StepTables, lane: &UnitSlot<'_>, w: &Workspace<'_>,
         rope: &Dev<'_>, rows: Scalar, cap: usize) -> Result<()> {
+        let m = &lane.tables;
         let ratio = weights.ratio;
         ensure!(matches!(ratio, 4 | 128), "compressor requires C4 or C128");
         ensure!(staged.is_none() || ratio == 4, "only C4 records are staged");
         let (metadata, names) = if ratio == 4 { (&m.c4, &tables.c4_tables) } else { (&m.c128, &tables.c128_tables) };
         let compressed = match staged { Some((records, _)) => records,
             None => cache.compressed.as_ref().context("compressed cache")?.buffer.ptr };
-        let mut pointers: Vec<(&str, *mut c_void)> = vec![("hidden", w.y.buffer.ptr)];
+        let mut pointers: Vec<(&str, *mut c_void)> = vec![("hidden", lane.attn_in.buffer.ptr)];
         pointers.extend(names.iter().zip(metadata).map(|((name, _), buffer)| (*name, buffer.buffer.ptr)));
         pointers.extend([
             ("cos_sin", rope.buffer.ptr), ("joint_projection", weights.ptr("joint_projection")?),
@@ -1882,10 +1937,11 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn index_produce(&self, rank: usize, weights: &LayerWeights<'_>, m: &StepBuffers<'_>, w: &Workspace<'_>,
+    fn index_produce(&self, rank: usize, weights: &LayerWeights<'_>, lane: &UnitSlot<'_>, w: &Workspace<'_>,
         rope: &Dev<'_>, rows: Scalar, cap: usize) -> Result<()> {
+        let m = &lane.tables;
         self.run_on(rank, false, &format!("index_producer_m{}", self.kernel_rows(cap)), &[
-            ("q_rank", w.q_rank.buffer.ptr), ("hidden", w.y.buffer.ptr), ("positions", m.positions.buffer.ptr),
+            ("q_rank", w.q_rank.buffer.ptr), ("hidden", lane.attn_in.buffer.ptr), ("positions", m.positions.buffer.ptr),
             ("cos_sin", rope.buffer.ptr), ("w_q", weights.ptr("index_w_q")?), ("w_q_scale", weights.ptr("index_w_q_scale")?),
             ("w_proj", weights.ptr("index_w_proj")?), ("query", w.index_query.buffer.ptr),
             ("head_weights", w.index_weights.buffer.ptr), ("scratch", w.scratch.buffer.ptr),

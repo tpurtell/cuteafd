@@ -26,8 +26,8 @@ fn the_capture_pass_runs_no_eager_peer_operation() {
     assert!(step.contains("self.peer_segment(0, tables, w1, t, cap)?;"));
     assert!(step.contains("self.peer_experts(layer, 0, w1, t, true)?;"));
     let peer_segment = body(engine, "fn peer_segment(", "fn post(");
-    assert!(peer_segment.contains("self.peer_post(layer - 1, lane, 0, w1, rows)?;"));
-    assert!(peer_segment.contains("self.peer_front(layer, tables, lane, 0, w1, rows, cap)"));
+    assert!(peer_segment.contains("self.peer_post(layer - 1, lane, 0, w1, rows, Close::Post)?;"));
+    assert!(peer_segment.contains("self.peer_front(layer, tables, lane, 0, w1, rows, cap, Pre::Run)"));
     assert!(peer_segment.contains("self.replay_on(1, key, segment)"));
     let replay = body(engine, "fn replay_on(", "fn peer_segment(");
     let peer_experts = body(engine, "fn peer_experts(", "fn expert_key(");

@@ -115,7 +115,7 @@ impl<'a> UnitSlot<'a> {
         }
         Self { index: self.index, stream_a: rows(&self.stream_a, 4 * h * 2),
             stream_b: rows(&self.stream_b, 4 * h * 2), post: rows(&self.post, 16), comb: rows(&self.comb, 64),
-            tokens: rows(&self.tokens, 4), shared: rows(&self.shared, h * 2),
+            tokens: rows(&self.tokens, 4), shared: rows(&self.shared, h * 2), attn_in: rows(&self.attn_in, h * 2),
             payload: self.payload.as_ref().map(|p| rows(p, h * 4)), tables: self.tables.clone(), taps: tapped }
     }
 }
@@ -276,7 +276,9 @@ impl<'a> Engine<'a> {
             })
     }
 
-    pub(super) fn packed_attention(&self, layer: usize, members: &[PackedMember<'a>],
+    /// Each member's attention over its own rows. Under [`Pre::Fused`] the packed FFN close of
+    /// the previous layer already wrote every member's mHC pre (row-local) into slot 0.
+    pub(super) fn packed_attention(&self, layer: usize, pre: Pre, members: &[PackedMember<'a>],
         w: &Workspace<'a>, w1: Option<&Workspace<'a>>) -> Result<()> {
         let total: usize = members.iter().map(|m| m.segment.rows).sum();
         if layer == 0 && w1.is_some() {
@@ -289,10 +291,10 @@ impl<'a> Engine<'a> {
                 self.context_units.borrow_mut()[0][rank] = context.clone();
             }
             self.attention_front(0, layer, &self.weights.layers[layer], &member.tables,
-                &member.views[0], w, rows, self.prefill_rows)?;
+                &member.views[0], w, rows, self.prefill_rows, pre)?;
             if let Some(w1) = w1 {
                 self.attention_front(1, layer, &self.peer()?.layers[layer], &member.tables,
-                    &member.views[1], w1, rows, self.prefill_rows)?;
+                    &member.views[1], w1, rows, self.prefill_rows, pre)?;
                 self.attention_sum(0, layer, 0, w, rows)?;
                 self.attention_sum(1, layer, 0, w1, rows)?;
             }

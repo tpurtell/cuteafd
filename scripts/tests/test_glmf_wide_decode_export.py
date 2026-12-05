@@ -479,6 +479,40 @@ def test_glmf_decode_partial_fusion_is_opt_in_and_prefill_unchanged(exporter):
     assert changed == {"glmf_mhc_post_pre_m64", "glmf_mhc_post_pre_m128"}
 
 
+@pytest.mark.parametrize("hidden,index_topk", [(4096, 512), (7168, 1024)])
+@pytest.mark.parametrize("decode_rows,prefill_rows", [(64, 4096), (64, 2752)])
+def test_dsv4_prefill_mhc_post_pre_takes_the_glmf_tf32_route(exporter, monkeypatch, hidden, index_topk,
+                                                             decode_rows, prefill_rows):
+    # V4 Flash (4096) and Pro (7168) share programs(): prefill fused mHC takes GLM Flash's TF32
+    # route at the same ABI; decode keeps the capacity's prepared route, unchanged.
+    package = sys.modules["b12x.integration.cuteafd"]
+    for name in ("dsv4_compressor", "dsv4_ffn", "weights", "dsv4_indexer", "dsv4_producer", "dsv4_sparse_mla",
+                 "dsv4_wo"):
+        module = _Compilers(f"b12x.integration.cuteafd.{name}")
+        monkeypatch.setattr(package, name, module, raising=False)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    g = types.SimpleNamespace(hidden=hidden, index_topk=index_topk)
+    programs = exporter.programs(g, decode_rows, prefill_rows, 1048576)
+    fused = {stem: (params, thunk()) for stem, op, params, thunk in programs if op == "mhc_post_pre"}
+    assert set(fused) == {f"mhc_post_pre_m{decode_rows}", f"mhc_post_pre_m{prefill_rows}"}
+    params, call = fused[f"mhc_post_pre_m{prefill_rows}"]
+    assert params == {"max_rows": prefill_rows, "route": "tf32"}
+    assert call == ("dsv4_mhc", "compile_dsv4_mhc_post_pre_aot", (g,), {"max_rows": prefill_rows, "route": "tf32"})
+    params, call = fused[f"mhc_post_pre_m{decode_rows}"]
+    assert params == {"max_rows": decode_rows}
+    assert call == ("dsv4_mhc", "compile_dsv4_mhc_post_pre_aot", (g,), {"max_rows": decode_rows})
+    glmf = {stem: params for stem, op, params, _ in exporter.glmf_programs(GEOMETRY, decode_rows, prefill_rows, 1048576)
+            if op == "mhc_post_pre"}
+    assert glmf[f"mhc_post_pre_m{prefill_rows}"]["route"] == fused[f"mhc_post_pre_m{prefill_rows}"][0]["route"]
+    # The standalone pre and post (layer 0's pre, the last layer's post) are unchanged.
+    standalone = {stem: thunk() for stem, op, _, thunk in programs if op in ("mhc_pre", "mhc_post")}
+    assert standalone == {"mhc_pre": ("dsv4_mhc", "compile_dsv4_mhc_pre_aot", (g,), {}),
+                          "mhc_post": ("dsv4_mhc", "compile_dsv4_mhc_post_aot", (g,), {})}
+    # Head splits keep the whole model's mHC programs.
+    split = exporter.head_split_programs(g, decode_rows, prefill_rows, 1048576)
+    assert split and not any(op.startswith("mhc") for _, op, _, _ in split)
+
+
 def test_only_five_bf16_decode_stems_use_parallel_tiled_kda(exporter):
     groups = {
         "glmf": exporter.glmf_programs(GEOMETRY, 64, 4096, 1048576)
