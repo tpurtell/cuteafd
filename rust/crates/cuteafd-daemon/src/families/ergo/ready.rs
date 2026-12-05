@@ -267,7 +267,7 @@ mod tests {
             families::ergo::{ErgoConfig, cache::ErgoCacheLayout, core::CoreInventory, weight_layout},
             placement::{
                 self, Onboard, PoolFacts, PoolMemory, ResidentWeights, families::ergo as fit,
-                planner::{Context, EmbeddingHome, Operation, Phase, PrefillShape, serving::BlasHead},
+                planner::{Context, EmbeddingHome, Operation, Phase, PrefillShape},
             },
             plan::{PlanInput, testing},
             serving_capacity::prefill_waves::PrefillPlan,
@@ -336,7 +336,6 @@ mod tests {
                 device_sampling: true,
             },
             prefill,
-            bf16_target_head: BlasHead::Gemm,
             embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
             slots: 16,
             decode_rows: 64,

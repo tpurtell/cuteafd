@@ -40,7 +40,7 @@ use cuteafd_loader::{
         self, OnboardSetting, PoolFacts, PoolMemory,
         families::ergo as fit,
         planner::{
-            Context as PoolContext, EmbeddingHome, Operation, PrefillShape, serving::BlasHead,
+            Context as PoolContext, EmbeddingHome, Operation, PrefillShape,
         },
     },
     plan::{
@@ -651,7 +651,6 @@ pub(super) fn with_runtime<T>(
         budgets,
         host,
         prefill,
-        bf16_target_head: BlasHead::Native,
         embedding_homes: homes,
         slots: req.max_sequences as u64,
         decode_rows: decode,
@@ -893,6 +892,17 @@ pub(super) fn with_runtime<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Ergo's target logits always run its native head program (`core_ops.rs`
+/// logits), never the shared BF16 cuBLAS head, so the diagnostic exact
+/// route cannot be honoured. Refuse it instead of silently ignoring it.
+fn refuse_target_head(head: crate::shared::target_head::TargetHead) -> Result<()> {
+    anyhow::ensure!(
+        head != crate::shared::target_head::TargetHead::Exact,
+        "Ergo refuses TARGET_HEAD=exact: its target logits run the native Ergo head program, not a BF16 cuBLAS head; leave TARGET_HEAD unset (or tensor)"
+    );
+    Ok(())
+}
+
 fn publish_resolved_settings(
     prefill: PrefillPlan,
     decode: u32,
@@ -931,6 +941,7 @@ fn publish_resolved_settings(
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     let kv = args.validate()?;
     let _ = kv;
+    refuse_target_head(crate::shared::target_head::TargetHead::configured())?;
     let view = args
         .attention
         .selected_view
@@ -1031,6 +1042,18 @@ mod tests {
     struct Cmd {
         #[command(flatten)]
         args: ServeArgs,
+    }
+    #[test]
+    fn target_head_matches_the_native_runtime_head_and_refuses_exact() {
+        use crate::shared::target_head::TargetHead;
+        refuse_target_head(TargetHead::Tensor).unwrap();
+        let refused = refuse_target_head(TargetHead::Exact).unwrap_err().to_string();
+        assert!(refused.contains("TARGET_HEAD=exact"), "{refused}");
+        // The runtime head is the native projection (`core.rs` -> CoreOps::logits);
+        // the planner input therefore carries no BLAS head choice at all.
+        let source = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        assert!(!source.contains("BlasHead"));
+        assert!(include_str!("core.rs").contains("self.math.logits(x, w.buffer, out, rows, stream)"));
     }
     #[test]
     fn private_cli_uses_allocating_auto_embedding_onboard_and_decode_graphs_default() -> Result<()> {

@@ -328,6 +328,15 @@ pub(super) fn layout(
         device_sampling: true,
     };
 
+    // Ergo's vocabulary head is always its native projection program; the
+    // diagnostic FP32 GEMM route (`TARGET_HEAD=exact`) does not exist for it.
+    if opts.bf16_target_head == crate::placement::planner::serving::BlasHead::Gemm {
+        return refused(
+            report,
+            "Ergo refuses TARGET_HEAD=exact: its target logits run the native Ergo head program, not a BF16 cuBLAS head".into(),
+            "Leave TARGET_HEAD unset (or tensor) for Ergo.",
+        );
+    }
     let facts = shared::ProductionInput {
         full_format: opts.ergo_kv.full,
         sliding_format: opts.ergo_kv.sliding,
@@ -338,7 +347,6 @@ pub(super) fn layout(
         budgets,
         host,
         prefill,
-        bf16_target_head: opts.bf16_target_head,
         embedding_homes,
         slots,
         decode_rows: opts.decode_rows,

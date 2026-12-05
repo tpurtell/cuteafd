@@ -497,6 +497,37 @@ fn partial_spark_placement_charges_transport_and_partial_planes() {
 }
 
 #[test]
+fn offline_head_matches_native_runtime_and_exact_target_head_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_ergo_mxfp4_snapshot(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = testing::SimCluster::rtx_pro(2, 4).host_gib(512, 512).plan_options();
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.host_cache_bytes = Some(0);
+        layout.concurrency = 0;
+        layout.context_tokens = 262_144;
+        layout.workspace_manifest = None;
+    }
+    // Default (tensor) plans the native head: no BLAS or head workspace owner.
+    assert_eq!(opts.layout.as_ref().unwrap().bf16_target_head,
+        crate::placement::planner::serving::BlasHead::TensorLt);
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+    let mem = report.memory_layout.as_ref().unwrap();
+    for dev in mem.devices.iter().filter(|d| d.kind == DeviceKind::Rtx) {
+        assert!(!dev.items.iter().any(|item| item.group.contains("target head workspace")
+            || item.group.contains("Ergo target head") || item.group.to_lowercase().contains("cublas")),
+            "phantom BLAS/head owner on GPU{}: {:?}", dev.index, dev.items);
+    }
+    // An explicit exact head cannot be honoured, so it is refused, never ignored.
+    opts.layout.as_mut().unwrap().bf16_target_head = crate::placement::planner::serving::BlasHead::Gemm;
+    let refused = input.plan(&opts).unwrap();
+    assert!(!refused.fits);
+    assert!(refused.hints.iter().any(|hint| hint.what.contains("TARGET_HEAD=exact")), "{:?}", refused.hints);
+}
+
+#[test]
 fn offline_plan_without_manifest_charges_code_and_qualified_workspace() {
     let dir = tempfile::tempdir().unwrap();
     testing::write_ergo_mxfp4_snapshot(dir.path());
