@@ -2293,7 +2293,7 @@ if [[ $family == ernie55_flash ]]; then
   family_args+=(${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
   # An image or WIP slot that predates the flag would only refuse it at the deployment
   # plan, after --restart stopped the service: probe plan and serve here instead.
-  # Clap rejects an unknown flag before it reaches --help.
+  # Clap rejects an unknown flag before it reaches --help (its complaint stays on stderr).
   if ((${#ernie_spread_args[@]})); then
     spread_probe=(docker run --rm --network none)
     if [[ -n "$wip_slot" ]]; then
@@ -2303,7 +2303,7 @@ if [[ $family == ernie55_flash ]]; then
       spread_probe+=("$coordinator_image" cuteafd)
     fi
     for spread_command in plan "$serve"; do
-      "${spread_probe[@]}" "$spread_command" --rtx-expert-spread --help >/dev/null 2>&1 ||
+      "${spread_probe[@]}" "$spread_command" --rtx-expert-spread --help >/dev/null ||
         release_die "RTX_EXPERT_SPREAD=on needs a coordinator whose '$spread_command' takes --rtx-expert-spread; nothing was stopped"
     done
   fi
