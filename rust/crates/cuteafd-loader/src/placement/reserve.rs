@@ -90,7 +90,7 @@ pub fn family_constant(family: &str) -> u64 {
         "kimi_k3" => KIMI_K3,
         "muse_spark" => MUSE_SPARK,
         "step5" => STEP5,
-        "qwen4" => QWEN4,
+        "qwen4" | "qwen4_moe" => QWEN4,
         "qwen3_5" => QWEN3_5,
         "deepseek_v4" => DEEPSEEK_V4,
         "deepseek_v41" => DEEPSEEK_V41,

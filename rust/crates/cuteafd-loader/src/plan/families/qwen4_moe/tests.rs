@@ -119,6 +119,7 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
         assert_eq!(narrow.prefill_rows, narrow.decode_rows);
         assert!(narrow.separate_prefill_slot);
         assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows), (2, 4, 4096));
+        assert_eq!(u64::from(shape.sequences), opts.resolved_state_slots("qwen4_moe"));
         let budgets = placement::forecast_budgets(&opts, 4, 256 << 30, 220 << 30);
         assert_eq!(budgets.len(), 1 + 2 + 4);
         for b in &budgets {

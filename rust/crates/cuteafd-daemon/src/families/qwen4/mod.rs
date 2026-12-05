@@ -1577,12 +1577,16 @@ impl Opened {
             if args.qwen4_moe_receipts.is_some() {
                 receipts.validate_binding(&plan.shape, &budgets, &expert_programs, &core_programs)?;
             }
-            let selected_programs = cuteafd_loader::placement::ProgramSet::from_names(
-                &["qwen4", "qwen4moe"], programs[0].names());
+            let selected_programs = model.shared_local_programs(&plan.shape, &expert_programs, &core_programs)?;
+            ensure!(selected_programs.names.iter().all(|name| programs[0].contains(name))
+                && programs[0].names().filter(|name| selected(name))
+                    .all(|name| selected_programs.names.iter().any(|active| active == name)),
+                "Qwen4 MoE selected core/routed code differs from verified program set");
             let pending_code = crate::shared::inventory::pending_code(
-                &self.library, devices[0].id, 0, false, "qwen4", "fp8", &selected_programs)?;
+                &self.library, devices[0].id, 0, false, "qwen4moe", "fp8", &selected_programs)?;
+            let head = crate::shared::target_head::TargetHead::configured().blas_head(true);
             let (solved, exec, physical_diagnostic_gaps) = QwenMoe::shared_local_admission(
-                &model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code)?;
+                &model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code, head)?;
             tracing::info!(?physical_diagnostic_gaps,
                 "Qwen4 MoE shared local solve admitted; exact physical receipt remains unqualified");
             (solved, exec)

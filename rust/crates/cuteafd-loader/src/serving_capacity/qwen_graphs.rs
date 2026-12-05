@@ -251,14 +251,30 @@ pub fn qwen_cache_geometry_placed_rows(cfg: &crate::families::qwen4::Qwen4Config
     Ok(geometry)
 }
 
-/// Device bytes of one Qwen step workspace (`Qwen4Engine::workspace`) of `t`
-/// rows: every buffer has a 256-byte allocation minimum, the shared program scratch
-/// (`scratch`, the largest of the step's programs) and the index top-k
-/// scratch, `logit_rows` vocabulary rows and the 4 MiB head workspace. `pages`
-/// is the pool's record pages (decode tables hold one row per step row).
+/// Each physical request of one Qwen step workspace. The typed groups
+/// mirror WorkspaceFactory's retained allocations and keep maps/scratch
+/// separate from the router and activation aggregate payload owners.
+pub struct QwenWorkspaceRequests {
+    pub activation: Vec<u64>,
+    pub router_sampler: Vec<u64>,
+    pub program_scratch: u64,
+    pub index_scratch: u64,
+    pub record_map: u64,
+    pub pool_map: u64,
+}
+
+impl QwenWorkspaceRequests {
+    pub fn bytes(&self) -> u64 {
+        self.activation.iter().chain(&self.router_sampler).sum::<u64>()
+            + self.program_scratch + self.index_scratch + self.record_map + self.pool_map
+    }
+}
+
+/// Every buffer has a 256-byte allocation minimum. The maps grow with the
+/// record pool; decode has one map row per step row.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, decode: bool, logit_rows: u64,
-    pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64) -> Vec<u64> {
+    pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64) -> QwenWorkspaceRequests {
     let a = |bytes: u64| bytes.max(256);
     let (h, hc) = (cfg.hidden as u64, 4u64);
     let table_rows = if decode { t } else { 1 };
@@ -267,26 +283,31 @@ pub fn qwen_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64
     let (heads, hd) = (cfg.heads as u64, cfg.head_dim as u64);
     let blocks = (cfg.index_budget / 4) as u64;
     let topk = cfg.topk as u64;
-    let mut requests = vec![a(t * hc * h * 2), a(t * hc * h * 2), a(t * hc * 2), a(t * h * 2), a(t * h * 2), a(t * h * 2),
+    let mut activation = vec![a(t * hc * h * 2), a(t * hc * h * 2), a(t * hc * 2), a(t * h * 2), a(t * h * 2), a(t * h * 2),
         a(t * h * 2), a(t * 8), a(t * 12), a(t * 12), a(t * 8), a(t * 4), a(t * 4), a(t * 8), a(t * 4),
-        a(table_rows * pages * 4), a(table_rows * pool_pages * 4), a(t * ple_rows * 8),
+        a(t * ple_rows * 8),
         a(t * heads * hd * 2), a(t * heads * hd * 2), a(t * cfg.index_heads as u64 * 128 * 2), a(t * heads * hd * 2),
-        a(t * blocks * 4), a(t * 2112 * 4), a(t * 4), a(scratch), a(topk_scratch),
-        a(logit_rows * cfg.vocab_size as u64 * 4), a(t * cfg.experts as u64 * 4), a(t * topk * 4), a(t * topk * 4),
-        a(t * (h + h / 32)), a(t * 4), a(logit_rows * 8), a(t * 4), a(logit_rows * 8), 4 << 20];
-    // Packed attention uses a zero-origin member view; PLE retains global origins.
-    if !decode { requests.push(a(t * 4)); }
+        a(t * blocks * 4), a(t * 2112 * 4), a(t * 4)];
+    if !decode { activation.push(a(t * 4)); }
     if let Some(row_bytes) = mapped_ple_row_bytes {
-        requests.extend([a(t * ple_rows * 8), a(t * ple_rows * row_bytes)]);
+        activation.extend([a(t * ple_rows * 8), a(t * ple_rows * row_bytes)]);
     }
-    requests
+    QwenWorkspaceRequests {
+        activation,
+        router_sampler: vec![a(logit_rows * cfg.vocab_size as u64 * 4), a(t * cfg.experts as u64 * 4),
+            a(t * topk * 4), a(t * topk * 4), a(t * (h + h / 32)), a(t * 4),
+            a(logit_rows * 8), a(t * 4), a(logit_rows * 8), 4 << 20],
+        program_scratch: a(scratch),
+        index_scratch: a(topk_scratch),
+        record_map: a(table_rows * pages * 4),
+        pool_map: a(table_rows * pool_pages * 4),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, t: u64, decode: bool, logit_rows: u64,
     pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64) -> u64 {
-    qwen_workspace_requests(cfg, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch)
-        .into_iter().sum()
+    qwen_workspace_requests(cfg, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch).bytes()
 }
 
 /// Unit-owned live rows plus hook-local scratch; retained terminal rows feed

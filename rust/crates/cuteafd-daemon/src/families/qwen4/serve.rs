@@ -217,7 +217,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     args.planner_media_cache_bytes = bytes as u64;
     let health = encoder.health_handle();
     let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
-    if args.pool_tokens == 0 {
+    // The MoE named mark arena is part of the shared solve even with a
+    // pinned KV pool. Use the same runtime mark rule before either solve.
+    if args.pool_tokens == 0 || opened.cfg.architecture == Qwen4Architecture::Moe {
         let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry(&opened.cfg,
             opened.cfg.layers, args.mtp > 0, args.kv_format)?;
         let mark = geometry.ranks[0].retained_mark_bytes as usize;

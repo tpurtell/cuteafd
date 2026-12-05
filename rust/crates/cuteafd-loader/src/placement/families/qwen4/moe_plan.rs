@@ -35,7 +35,7 @@ use crate::{
         graph_reserve,
         hop_buffer_bytes,
         plan_hops,
-        planner::{serving::{blas_components, BlasOwners}, *},
+        planner::{serving::{blas_components, BlasHead, BlasOwners}, *},
         prepare_pool, residual_homes, AttentionClass, AttentionPlacement, ExpertHome as ExecExpertHome, ExpertRange,
         FfnMode, HopLinkLayout, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolFacts, PoolLimits,
         PoolMemory, PoolPolicy, ResidentWeights, TerminalHome, Tp2Range,
@@ -398,6 +398,13 @@ pub fn qwen_vision_scratch_bytes(tokens: u64, output_width: usize) -> u64 {
     .sum()
 }
 
+/// Peak simultaneous stream handles of the single-owner graph-off path.
+fn shared_local_stream_peak(mount: MountMode, host_cache: bool) -> u64 {
+    let load = match mount { MountMode::PushGroup => 1 + 1 + 4, MountMode::DirectMount => 1 + 1 };
+    let ready = 1 + 1 + 2 + 1 + if host_cache { 2 * 2 } else { 0 };
+    load.max(ready)
+}
+
 /// A page map grows with the pool above the step allocator's buffer minimum.
 fn step_table_curve(unit: usize, maximum: u64) -> ByteCurve {
     let unit = unit as u64;
@@ -417,6 +424,18 @@ fn step_table_curve(unit: usize, maximum: u64) -> ByteCurve {
         });
     }
     curve
+}
+
+fn shared_step_table_curve(unit: usize, maximum: u64) -> Result<ByteCurve> {
+    let first = first_independent_pages(unit as u64, 0)?;
+    let mut curve = if first == 1 { ByteCurve(vec![]) } else {
+        step_table_curve(unit, maximum.min(first - 1))
+    };
+    if first <= maximum {
+        curve.0.push(BytePiece { first, last: maximum, bytes_at_first: first * unit as u64,
+            bytes_per_page: unit as u64, granularity: SM120_ALLOCATION_GRANULARITY_BYTES, backings: 1 });
+    }
+    Ok(curve)
 }
 
 fn pooled_backing_curve(per_unit: u64, maximum: u64) -> ByteCurve {
@@ -546,6 +565,26 @@ impl Model {
 
     pub fn max_context(&self) -> u64 {
         self.max_context
+    }
+
+    /// Exactly the core record variant preloaded by QwenMoE, plus the
+    /// routed program bound to every layer of this one retained local slot.
+    /// No FlashNext, unused KV ABI, other expert world or capacity.
+    pub fn shared_local_programs(&self, shape: &Shape, expert: &ExpertPrograms,
+        core: &CorePrograms) -> Result<crate::placement::ProgramSet> {
+        ensure!(shape.shared_local(), "unsupported shared local program scope");
+        let mut names: BTreeSet<&str> = core.names().filter(|name| name.strip_prefix("qwen4moe_")
+            .is_some_and(|op| crate::families::qwen4::kv_record_operation(op)
+                .is_none_or(|layout| layout == shape.kv_format))).collect();
+        let arenas = self.model.expert_arenas(ExpertHome::Rtx { world: 1, rank: 0 },
+            0..self.geometry().layers, false)?;
+        for arena in &arenas {
+            for layer in &arena.layers {
+                let program = expert.offline.bind(layer, 120, shape.prefill_rows.max(shape.decode_rows))?;
+                names.insert(program.declaration().name());
+            }
+        }
+        Ok(crate::placement::ProgramSet::from_names(&["qwen4moe"], names))
     }
 
     /// Admit the typed owners of one shape without physical device receipts (always reports
@@ -694,6 +733,12 @@ impl RankExperts {
 /// onboarded prefixes and every typed physical owner; the pool, the cut and the prefix are
 /// the solver's decisions. Spark ranks serve routed weights only and the RTX attention
 /// placement has whole contiguous layers.
+#[derive(Clone, Copy)]
+struct SharedLocalAccounting {
+    pending_code: u64,
+    blas_head: BlasHead,
+}
+
 pub struct QwenMoe<'a> {
     model: &'a Model,
     shape: &'a Shape,
@@ -701,7 +746,7 @@ pub struct QwenMoe<'a> {
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
     receipts: PhysicalReceipts,
-    shared_pending_code: Option<u64>,
+    shared_local_accounting: Option<SharedLocalAccounting>,
     context: Context,
     pool: PoolPolicy,
     /// Legal onboarded prefixes in `Variable::Onboard` choice order.
@@ -776,36 +821,78 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, expert, core, budgets, receipts, shared_pending_code: None, context, pool, counts, profiles })
+        Ok(Self { model, shape, expert, core, budgets, receipts, shared_local_accounting: None, context, pool, counts, profiles })
     }
 
-    /// A live pre-weight solve using the shared named backing and code forecasts.
-    /// The typed physical receipt study remains independent and diagnostic.
+    /// A live sampled solve; the typed physical receipt remains diagnostic.
     pub fn shared_local_admission(
         model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
-        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64,
+        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64, blas_head: BlasHead,
     ) -> Result<(ResolvedPlan, MoeExecution, BTreeSet<Unqualified>)> {
-        ensure!(shape.shared_local(), "Qwen4 MoE shared local admission is limited to all-local FP8 text without graphs");
-        ensure!(budgets.len() == 2 && budgets.iter().all(|b| matches!(b.baseline,
-            Baseline::Sampled { phase: Phase::Load, .. })) &&
+        ensure!(budgets.iter().all(|b| matches!(b.baseline,
+            Baseline::Sampled { phase: Phase::Load, .. })),
+            "Qwen4 MoE shared local admission requires sampled pre-weight budgets");
+        let recipe = Self::shared_local_recipe(model, shape, budgets, expert, core, pending_code, blas_head)?;
+        let study = recipe.shared_local_study(false)?;
+        let exec = recipe.execution_geometry(&study.known)?;
+        Ok((study.known, exec, study.unqualified))
+    }
+
+    /// Offline layout with the identical named owner/shape contract, but
+    /// explicitly forecast inputs. Cannot produce a serving execution.
+    pub fn shared_local_forecast(
+        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms, core: &'a CorePrograms, code: u64, blas_head: BlasHead,
+    ) -> Result<Study> {
+        ensure!(budgets.iter().all(|b| matches!(b.baseline, Baseline::Forecast { assumed: true, .. })),
+            "Qwen4 MoE shared local forecast requires assumed forecast budgets");
+        Self::shared_local_recipe(model, shape, budgets, expert, core, code, blas_head)?.shared_local_study(true)
+    }
+
+    fn shared_local_recipe(
+        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64, blas_head: BlasHead,
+    ) -> Result<Self> {
+        ensure!(shape.shared_local() && blas_head.bf16(),
+            "Qwen4 MoE shared local scope requires all-local FP8 text, BF16 head and no graphs");
+        ensure!(budgets.len() == 2 &&
             budgets.iter().any(|b| b.locations == [Location::HOST, Location::PINNED]) &&
             budgets.iter().any(|b| b.locations == [Location::coordinator(0)]),
-            "Qwen4 MoE shared local admission requires sampled host and device pre-weight budgets");
+            "Qwen4 MoE shared local scope requires host and device budgets");
         let mut recipe = Self::new(model, shape, budgets, expert, core)?;
-        recipe.shared_pending_code = Some(pending_code);
-        let study = recipe.admit()?;
-        // These gaps describe *physical diagnostic evidence*, not missing
-        // named payloads. Every other gap (including missing native programs,
-        // budgets and previously unqualified features) remains a refusal.
+        recipe.shared_local_accounting = Some(SharedLocalAccounting { pending_code, blas_head });
+        Ok(recipe)
+    }
+
+    fn shared_local_study(&self, forecast: bool) -> Result<Study> {
+        let study = self.admit()?;
         ensure!(study.unqualified.iter().all(|gap| match gap {
             Unqualified::PhysicalSlotSchedule | Unqualified::DirectMountConcurrency => true,
             Unqualified::DeviceContextAndSelectedModuleResidency(loc) |
                 Unqualified::CoreWeightUploadStaging(loc) => *loc == Location::coordinator(0),
             Unqualified::ReceiptBinding(reason) => reason.starts_with("unmeasured physical receipts"),
+            Unqualified::PhysicalBudget(_) => forecast,
             _ => false,
         }), "Qwen4 MoE shared local admission has unresolved required owners: {:?}", study.unqualified);
-        let exec = recipe.execution_geometry(&study.known)?;
-        Ok((study.known, exec, study.unqualified))
+        Ok(study)
+    }
+
+    /// Transfer the device baseline into its named owner. The original
+    /// sample stays intact for budget ceilings and receipt diagnostics.
+    fn solver_budgets(&self) -> Vec<Budget> {
+        let mut budgets = self.budgets.clone();
+        if self.shared_local_accounting.is_some() {
+            for budget in &mut budgets {
+                if budget.locations == [Location::coordinator(0)] {
+                    let sampled = matches!(budget.baseline, Baseline::Sampled { .. });
+                    budget.baseline = Baseline::Forecast {
+                        occupied: 0, assumed: !sampled,
+                        source: "device occupancy charged as a named context/modules owner".into(),
+                    };
+                }
+            }
+        }
+        budgets
     }
 
     fn maximum_pages(&self) -> u64 {
@@ -949,8 +1036,8 @@ impl<'a> QwenMoe<'a> {
             process: "coordinator".into(),
             thread: "qwen4moe/blas/serve".into(),
             location: Location::coordinator(0),
-            gemm: true,
-            lt: false,
+            gemm: self.shared_local_accounting.map_or(true, |a| a.blas_head.gemm()),
+            lt: self.shared_local_accounting.is_some_and(|a| a.blas_head.lt()),
             lifetime: Lifetime { first: Phase::Warmup, last: Phase::Growth },
             activation: Activation::always(),
         }];
@@ -1010,21 +1097,46 @@ impl<'a> QwenMoe<'a> {
             }
         }
 
-        if let Some(bytes) = self.shared_pending_code {
-            add_grouped(&mut c, "qwen4moe.rtx0.pending-code".into(), "loaded code".into(),
-                Location::coordinator(0), Category::Runtime, Lifetime::RESIDENT,
-                ByteCurve::fixed(bytes, max), &Activation::always())?;
-            // One coordinator stream, one dense push/transform receiver,
-            // four push ring copy streams. The later expert push overlaps the
-            // retained coordinator and PLE streams instead. The pool retains
-            // its high-water slabs; sequential creates are not additive.
-            let peak = 6;
+        if let Some(accounting) = self.shared_local_accounting {
+            let location = Location::coordinator(0);
+            let budget = self.budget_for(location).context("shared device budget")?;
+            let (bytes, source, assumed) = match &budget.baseline {
+                Baseline::Sampled { free, .. } => (
+                    budget.physical_bytes.checked_sub(*free).context("sample exceeds device capacity")?,
+                    crate::placement::sampled_baseline::source("Qwen4 MoE context and selected modules"), false),
+                Baseline::Forecast { occupied, .. } => (*occupied, "Qwen4 MoE forecast CUDA context".into(), true),
+            };
+            if bytes > 0 {
+                c.components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, max),
+                    kind: if assumed {
+                        ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT,
+                            source, assumed })
+                    } else {
+                        ComponentKind::Allowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT,
+                            source, assumed })
+                    } });
+            }
+            c.components.push(Component { activation: Activation::always(),
+                bytes: ByteCurve::fixed(accounting.pending_code, max),
+                kind: ComponentKind::PhysicalAllowance(Allowance {
+                    location, bytes: accounting.pending_code, lifetime: Lifetime::RESIDENT,
+                    source: "qwen4moe.rtx0.pending-code (selected module forecast)".into(),
+                    assumed: true,
+                }) });
+            // Load: coordinator + dense transform + four copy streams, or
+            // coordinator + PLE + four expert push copies. Standalone mount
+            // uses the coordinator and PLE without the push copy ring.
+            // Ready: coordinator, PLE, two RetainedUploads, PrefixCopies
+            // (even with entries=0); CudaCopyEngine's two StreamStates each
+            // own one transfer and one probe stream if host cache is enabled.
+            let host = host_owners(cfg, s, table, memory, context, false)?;
+            let peak = shared_local_stream_peak(s.mount_mode, host.prefix_quota > 0);
             let bytes = cuda_stream_slab_bytes(peak)?;
             c.components.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(bytes, max),
-                kind: ComponentKind::Allowance(Allowance {
-                    location: Location::coordinator(0), bytes, lifetime: Lifetime::RESIDENT,
+                kind: ComponentKind::PhysicalAllowance(Allowance {
+                    location, bytes, lifetime: Lifetime::RESIDENT,
                     source: format!("qwen4moe/driver-stream-slabs/gpu0 ({peak} peak live streams, SM120 forecast)"),
                     assumed: false,
                 }),
@@ -1157,7 +1269,7 @@ impl<'a> QwenMoe<'a> {
         let hop_spec = self.hop_spec();
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, owners, self.core, &act, self.shared_pending_code.is_some())?;
+            self.model.core_profile(&mut c, s, owners, self.core, &act, self.shared_local_accounting.is_some())?;
             if s.rtx == 2 {
                 let modes: Vec<_> =
                     owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
@@ -1350,7 +1462,7 @@ impl<'a> QwenMoe<'a> {
                 }
             }
         }
-        if self.shared_pending_code.is_some() {
+        if self.shared_local_accounting.is_some() {
             let mut tails = Vec::new();
             for component in &c.components {
                 let ComponentKind::Allocation { template, .. } = &component.kind else { continue };
@@ -1383,7 +1495,7 @@ impl<'a> QwenMoe<'a> {
                 gaps.insert(Unqualified::PhysicalBudget(budget.id.clone()));
             }
         }
-        let solved = solve_prepared(self.request(), self.budgets.clone(), self, &self.pool)?;
+        let solved = solve_prepared(self.request(), self.solver_budgets(), self, &self.pool)?;
         let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
         ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
         gaps.append(&mut self.missing_programs(prefix)?);
@@ -1835,7 +1947,11 @@ impl Model {
                     b.fixed_state_bytes - a.fixed_state_bytes,
                 ),
             ] {
-                let pooled = pooled_backing_curve(unit, max);
+                let pooled = if shared_local && scope == "target" {
+                    let full = owners.iter().zip(&cfg.attention).filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count() as u64;
+                    ensure!(full > 0 && unit % full == 0, "Qwen4 MoE per-layer KV arena geometry");
+                    ByteCurve::paged(unit, unit, SM120_ALLOCATION_GRANULARITY_BYTES, full, max)
+                } else { pooled_backing_curve(unit, max) };
                 add(c, format!("qwen4moe.rtx{rank}.{scope}.qsa-kv-and-index"), loc, Category::Kv, life, pooled, act)?;
                 for (label, bytes, cat) in [
                     ("sequence-state", active.checked_mul(s.sequences.into()).context("sequence bytes")?, Category::Kv),
@@ -1856,6 +1972,37 @@ impl Model {
                         ByteCurve::fixed(bytes, max),
                         act,
                     )?;
+                }
+            }
+            if shared_local {
+                let g = cfg.gdn_geometry();
+                let gdn = cfg.attention.iter().filter(|&&kind| kind == Qwen4Attention::Gdn).count() as u64;
+                let conv = ((g.conv_kernel - 1) * g.conv_width() * 2) as u64;
+                let recurrent = (g.value_width() * g.key_dim * 4) as u64;
+                let ple = ((cfg.ple_conv - 1) * cfg.ngram_size * cfg.hc_width() * 2) as u64;
+                let replay_row = (g.key_heads * g.key_dim * 4 + g.value_width() * 4
+                    + g.value_heads * 8 + g.conv_width() * 2) as u64;
+                let gdn_replay = (replay_row * s.decode_rows as u64).div_ceil(1024) * 1024 * gdn;
+                let ple_replay = (s.decode_rows * cfg.hc_width() * 2) as u64;
+                let sequences = u64::from(s.sequences);
+                let marks = u64::from(s.retained_marks);
+                // GdnBank has two state pools and one replay pool; the
+                // PLE state/replay each have their own request. MarkLayout
+                // packs one arena per device.
+                let groups = [
+                    ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences]),
+                    ("prefix-marks", vec![a.retained_mark_bytes * marks]),
+                    ("state-replay", vec![gdn_replay, ple_replay]),
+                ];
+                for (name, mut requests) in groups {
+                    requests.retain(|&bytes| bytes != 0);
+                    if requests.is_empty() { continue; }
+                    let id = format!("qwen4moe.rtx{rank}.target.{name}");
+                    if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc,
+                        Lifetime::TARGET, requests, max)? {
+                        tail.activation = act.clone();
+                        c.components.push(tail);
+                    }
                 }
             }
             if a.pool_metadata_unit_bytes > 0 {
@@ -1883,7 +2030,7 @@ impl Model {
                         loc,
                         Category::Workspace,
                         Lifetime::TARGET,
-                        step_table_curve(unit, max),
+                        if shared_local { shared_step_table_curve(unit, max)? } else { step_table_curve(unit, max) },
                         act,
                     )?;
                 }
@@ -1923,11 +2070,10 @@ impl Model {
                     let requests = qwen_workspace_requests(cfg, rows as u64, decode,
                         if decode { rows as u64 } else { 1 }, 0, mapped, general, index);
                     let planes = [
-                        ("program-scratch", vec![requests[25]]),
-                        ("index-topk-scratch", vec![requests[26]]),
-                        ("router-topk-and-sampler", requests[27..37].to_vec()),
-                        ("activation-and-auxiliary-planes", requests[..15].iter()
-                            .chain(&requests[17..25]).chain(&requests[37..]).copied().collect()),
+                        ("program-scratch", vec![requests.program_scratch]),
+                        ("index-topk-scratch", vec![requests.index_scratch]),
+                        ("router-topk-and-sampler", requests.router_sampler),
+                        ("activation-and-auxiliary-planes", requests.activation),
                     ];
                     let backings = planes.into_iter().map(|(name, requests)| GranularityBacking {
                         backing: format!("qwen4moe.rtx{rank}.{slot}.{name}"), requests,
@@ -2908,17 +3054,59 @@ mod tests {
         };
         let budgets = sampled_budgets(&s);
         let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &s, budgets.clone(),
-            &expert, &core, 1 << 20)?;
+            &expert, &core, 1 << 20, BlasHead::TensorLt)?;
         assert_eq!(exec.onboard_layers.len(), model.geometry().layers);
         assert_eq!(exec.placement.pool_tokens, 32768);
         assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule));
         assert!(model.study(&s, budgets.clone(), &expert, &core)?.into_admission().is_err());
         assert!(solved.facts.allocation_granularity.iter().any(|owner|
             owner.id.contains("prefill.workspace-backing")));
-        assert!(solved.facts.allocations.iter().any(|owner|
-            owner.id == "qwen4moe.rtx0.pending-code" && owner.bytes == 1 << 20));
+        let items = solved.items_at(Location::coordinator(0), Phase::Growth)?;
+        assert!(items.iter().any(|owner|
+            owner.group.starts_with("qwen4moe.rtx0.pending-code") && owner.bytes == 1 << 20));
+        let sampled: Vec<_> = items.iter().filter(|item|
+            crate::placement::sampled_baseline::is_source(&item.group)).collect();
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].bytes, 1 << 30);
+        assert_eq!(solved.budgets[1].available()?, 96 << 30);
+        assert!(matches!(solved.budgets[1].baseline, Baseline::Forecast { occupied: 0, assumed: false, .. }));
+        let reassessed = assess(&solved.facts, &solved.budgets)?;
+        assert!(reassessed.over_budget.is_empty());
+        let row = reassessed.rows.iter().find(|r| r.budget == "rtx0" && r.phase == Phase::Growth).unwrap();
+        assert_eq!(items.iter().map(|item| item.bytes).sum::<u64>(), row.owned + row.opaque);
+        let gemm = QwenMoe::shared_local_admission(&model, &s, budgets.clone(), &expert, &core,
+            1 << 20, BlasHead::Gemm)?.0;
+        let blas = |p: &ResolvedPlan| -> Result<u64> {
+            Ok(p.items_at(Location::coordinator(0), Phase::Growth)?.iter()
+                .filter(|item| item.group.starts_with("cuBLAS handles")).map(|i| i.bytes).sum())
+        };
+        assert_eq!(blas(&gemm)? - blas(&solved)?, 64 << 20);
+        let active_programs = model.shared_local_programs(&s, &expert, &core)?;
+        assert!(active_programs.names.iter().all(|name| name.starts_with("qwen4moe_")
+            && crate::families::qwen4::kv_record_operation(name.strip_prefix("qwen4moe_").unwrap())
+                .is_none_or(|layout| layout == s.kv_format)));
+        assert_eq!(active_programs.names.iter().filter(|name| name.starts_with("qwen4moe_fp8_")).count(), 1);
+        let mut forecast = budgets.clone();
+        for b in &mut forecast {
+            let Baseline::Sampled { free, .. } = b.baseline else { unreachable!() };
+            b.baseline = Baseline::Forecast { occupied: b.physical_bytes - free,
+                source: "fixed forecast test".into(), assumed: true };
+        }
+        let f = QwenMoe::shared_local_forecast(&model, &s, forecast.clone(), &expert, &core,
+            1 << 20, BlasHead::TensorLt)?;
+        assert!(f.unqualified().contains(&Unqualified::PhysicalBudget("rtx0".into())));
+        assert!(f.into_admission().is_err());
+        assert!(QwenMoe::shared_local_admission(&model, &s, forecast, &expert, &core, 0, BlasHead::TensorLt).is_err());
+        assert!(QwenMoe::shared_local_forecast(&model, &s, budgets.clone(), &expert, &core, 0, BlasHead::TensorLt).is_err());
+        assert_eq!(shared_local_stream_peak(MountMode::PushGroup, false), 6);
+        assert_eq!(shared_local_stream_peak(MountMode::DirectMount, false), 5);
+        assert_eq!(shared_local_stream_peak(MountMode::PushGroup, true), 9);
+        let tables = shared_step_table_curve(1024, 2048)?;
+        assert_eq!(tables.at(1024)?, 1 << 20);
+        assert_eq!(tables.at(1025)?, 2 << 20);
+        assert_eq!(tables.at(2048)?, 2 << 20);
         let check = |shape: &Shape, budgets| {
-            QwenMoe::shared_local_admission(&model, shape, budgets, &expert, &core, 0).is_err()
+            QwenMoe::shared_local_admission(&model, shape, budgets, &expert, &core, 0, BlasHead::TensorLt).is_err()
         };
         let mut wrong = s.clone();
         wrong.graphs = true;
@@ -2938,7 +3126,7 @@ mod tests {
             source: "wrong phase".into() };
         assert!(check(&s, postweight));
         expert.offline.remove_capacity_for_test(120, 128);
-        assert!(QwenMoe::shared_local_admission(&model, &s, budgets, &expert, &core, 0).is_err());
+        assert!(QwenMoe::shared_local_admission(&model, &s, budgets, &expert, &core, 0, BlasHead::TensorLt).is_err());
         Ok(())
     }
 
@@ -3558,6 +3746,46 @@ mod tests {
         );
         assert!(PhysicalReceipts::from_json_str(&dup_loc_json).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires actual paired production ProgramKit, official headers and historical observation"]
+    fn installed_union_shared_local_forecasts_replay_actual_header_geometry() -> Result<()> {
+        let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
+        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
+        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
+        let (expert, core) = kit.open_with_native_lib(false, Some(&root.join("libcuteafd_native.so")))?;
+        let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(env("CUTEAFD_QWEN4_MOE_LOCAL_OBSERVATION")?)?)?;
+        let shape: Shape = serde_json::from_value(actual["partial_receipt"]["payload"]["shape"].clone())?;
+        let sample = &actual["raw_samples"][0];
+        let field = |name: &str| sample[name].as_u64().with_context(|| format!("historical {name}"));
+        let (host, host_free) = (field("host_total_bytes")?, field("host_raw_available_bytes")?);
+        let (gpu, gpu_free) = (field("allocatable_total_bytes")?, field("allocatable_free_bytes")?);
+        let mut budgets = vec![
+            Budget { id: "host".into(), locations: vec![Location::HOST, Location::PINNED],
+                physical_bytes: host, logical_bytes: host, headroom: (8u64 << 30).max(host / 10),
+                baseline: Baseline::Sampled { free: host_free, phase: Phase::Load, source: "historical CPU replay".into() } },
+            Budget { id: "rtx0".into(), locations: vec![Location::coordinator(0)],
+                physical_bytes: gpu, logical_bytes: gpu, headroom: crate::placement::reserve::gpu("qwen4_moe"),
+                baseline: Baseline::Sampled { free: gpu_free, phase: Phase::Load, source: "historical CPU replay".into() } },
+        ];
+        let active = model.shared_local_programs(&shape, &expert, &core)?;
+        let arch = crate::placement::ArchContext::coordinator(gpu, None);
+        let code = crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", false, 0, &arch, Some(&active));
+        let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &shape, budgets.clone(),
+            &expert, &core, code.pending(gpu - gpu_free, arch.context_bytes), BlasHead::TensorLt)?;
+        assert_eq!(exec.placement.pool_tokens, shape.pool_pin.unwrap());
+        assert_eq!(exec.onboard_layers.len(), model.geometry().layers);
+        assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule));
+        println!("historical local replay only: pool {}, active programs {}, Growth items: {:?}", solved.pool_tokens,
+            active.names.len(), solved.items_at(Location::coordinator(0), Phase::Growth)?);
+        budgets[0].baseline = Baseline::Forecast { occupied: host - host_free, source: "historical host forecast".into(), assumed: true };
+        budgets[1].baseline = Baseline::Forecast { occupied: arch.context_bytes, source: "SM120 context forecast".into(), assumed: true };
+        let study = QwenMoe::shared_local_forecast(&model, &shape, budgets, &expert, &core, code.bytes, BlasHead::TensorLt)?;
+        assert_eq!(study.known().pool_tokens, shape.pool_pin.unwrap());
+        assert!(study.into_admission().is_err());
         Ok(())
     }
 

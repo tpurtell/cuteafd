@@ -216,7 +216,7 @@ impl CodeAllowance {
 pub fn loaded_code_allowance(program_family: &str, _experts: &str, split: bool, _rank: u8,
     arch: &ArchContext, programs: Option<&ProgramSet>) -> CodeAllowance {
     // Migrated families keep BLAS and driver storage in disjoint typed owners.
-    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "kimik3" | "qwen4" | "mimo" | "muse" | "step5" | "dsv4" | "ergo") {
+    if matches!(loaded_code_family(program_family), "glmf" | "glmf-k6" | "kimik3" | "qwen4" | "qwen4moe" | "mimo" | "muse" | "step5" | "dsv4" | "ergo") {
         return CodeAllowance { bytes: if loaded_code_family(program_family) == "step5" {
             programs.map_or(32 * MIB, ProgramSet::module_bytes)
         } else {

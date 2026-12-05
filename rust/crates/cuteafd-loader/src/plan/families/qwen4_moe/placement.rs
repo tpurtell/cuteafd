@@ -2,7 +2,7 @@
 //! renders the solve of the proved owners and refuses with every owner the
 //! shape still lacks, so a forecast is never mistaken for serving admission.
 use crate::families::qwen4::Qwen4Config;
-use crate::placement::families::qwen4::moe_plan::{Model, MountMode, ProgramKit, Shape, DECODE_ROWS};
+use crate::placement::families::qwen4::moe_plan::{Model, MountMode, ProgramKit, QwenMoe, Shape, DECODE_ROWS};
 use crate::placement::planner::{Baseline, Budget, Device, Domain, Location};
 use crate::placement::{AttentionPlacement, Onboard};
 use crate::plan::{ExpertPlacement, MediaMode, PlanReport};
@@ -98,7 +98,7 @@ pub(super) fn build_shape(
         decode_rows: DECODE_ROWS,
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
-        sequences: u32::try_from(opts.resolved_concurrency("qwen4_moe")).unwrap_or(u32::MAX),
+        sequences: u32::try_from(opts.resolved_state_slots("qwen4_moe")).unwrap_or(u32::MAX),
         retained_marks: u32::try_from(opts.prefix_entries("qwen4_moe")).unwrap_or(u32::MAX),
         pool_pin: opts.pool_tokens.filter(|&tokens| tokens > 0),
         resident_weight_limit: (opts.weight_budget_bytes > 0).then_some(opts.weight_budget_bytes),
@@ -123,6 +123,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Some(other) => return refused(report, format!("Qwen4 MoE attention placement {other} is not planned: the \
             recipe owns whole contiguous layers"), "Use ATTENTION_PLACEMENT=auto or layers."),
     }
+    let explicit_units = opts.prefill_unit_rows.is_some() || opts.prefill_span_rows.is_some();
     let limits = crate::plan::Family::prefill_limits(&super::QWEN4_MOE);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
@@ -154,9 +155,37 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
         Err(error) => return refused(report, format!("Qwen4 MoE host inventory refused: {error:#}"),
             "Provide a host memory sample."),
     };
-    let budgets = forecast_budgets(opts, ranks, total, available);
-    let shape = build_shape(cfg, opts, ranks, prefill.unit_rows as usize, report.vision);
-    let study = match model.study(&shape, budgets, &expert, &core) {
+    let mut budgets = forecast_budgets(opts, ranks, total, available);
+    let mut shape = build_shape(cfg, opts, ranks, prefill.unit_rows as usize, report.vision);
+    let wants_shared_local = shape.shared_local() && !explicit_units;
+    let result = if wants_shared_local {
+        (|| -> anyhow::Result<_> {
+            let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+            let gpu_bytes = budgets[1].physical_bytes;
+            let arch = crate::placement::ArchContext::coordinator(gpu_bytes, None);
+            budgets[1].logical_bytes = policy.gpu_cap_bytes(gpu_bytes);
+            budgets[1].headroom = crate::placement::reserve::gpu("qwen4_moe");
+            budgets[1].baseline = Baseline::Forecast { occupied: arch.context_bytes,
+                source: "shared SM120 context forecast".into(), assumed: true };
+            budgets[0].headroom = (8u64 << 30).max(total / 10);
+            let mark = crate::serving_capacity::qwen_cache_geometry_rows(cfg, cfg.layers, false,
+                shape.kv_format, shape.decode_rows)?.ranks[0].retained_mark_bytes;
+            let entries = opts.prefix_entries("qwen4_moe");
+            let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+                opts.resolved_concurrency("qwen4_moe"), entries, mark, opts.mimo_prefix_mark_bytes,
+                opts.host_cache_bytes != Some(0)));
+            shape.retained_marks = u32::try_from(marks)?;
+            if entries == 0 { shape.host_cache_bytes = Some(0); }
+            let selected = model.shared_local_programs(&shape, &expert, &core)?;
+            let code = crate::placement::inventory::loaded_code_allowance("qwen4moe", "fp8",
+                false, 0, &arch, Some(&selected));
+            QwenMoe::shared_local_forecast(&model, &shape, budgets, &expert, &core, code.bytes,
+                opts.bf16_target_head)
+        })()
+    } else {
+        model.study(&shape, budgets, &expert, &core)
+    };
+    let study = match result {
         Ok(study) => study,
         Err(error) => return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
             "Supported shapes are 1-2 RTX with 0-8 Sparks."),
@@ -179,9 +208,14 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     }
     let onboarded = known.decisions.onboard_layers.first().map_or(0, Vec::len);
     report.onboard_layers = Some(onboarded);
-    let notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
+    let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.unit_rows, opts.qwen_kv)];
-    report.refuse_placement(format!("Qwen4 MoE whole-engine admission is unqualified: {:?}", study.unqualified()),
-        "Each listed owner needs its device measurement or schedule (#267); the layout is an upper bound.");
+    if wants_shared_local {
+        notes.push("Shared local memory-fit forecast only; live pre-weight sample and serving/fidelity qualification still required.".into());
+        report.phase_ledger = Some(crate::plan::SolvedPhaseLedger::from(known));
+    } else {
+        report.refuse_placement(format!("Qwen4 MoE whole-engine admission is unqualified: {:?}", study.unqualified()),
+            "Each listed owner needs its device measurement or schedule (#267); the layout is an upper bound.");
+    }
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }

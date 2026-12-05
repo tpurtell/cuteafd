@@ -218,6 +218,38 @@ fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Valu
 mod tests {
     use super::*;
     #[test]
+    fn qwen4_moe_ready_reconciles_named_preweight_occupancy_once() {
+        use cuteafd_core::memory_layout::{Basis, Category, Item};
+        use cuteafd_core::memory_policy::{DeviceKind, DeviceBreakdown, MemoryPolicy};
+        // Fixed accounting arithmetic, not a model/GPU reference:
+        // 100 already resident at the sample, plus 400 weights, 100 KV, 20 workspace.
+        let items = vec![
+            Item::new(Category::Runtime,
+                cuteafd_loader::placement::sampled_baseline::source("Qwen4 MoE context and selected modules"), "", 100,
+                Basis::Calibrated),
+            Item::new(Category::Weights, "arena", "", 400, Basis::Exact),
+            Item::new(Category::Kv, "pool", "", 100, Basis::Exact),
+            Item::new(Category::Workspace, "step", "", 20, Basis::Exact),
+        ];
+        let owners = MemoryPolicy::default().scoped(|| cuteafd_loader::placement::reserve::breakdown(
+            "rtx0", DeviceKind::Gpu, 1000, cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING, &items));
+        assert_eq!(owners.reserve.iter().filter(|r| r.name == "sampled baseline").map(|r| r.bytes).sum::<u64>(), 100);
+        let inputs = json!({"memory_reconciliation_provenance":{"family":"qwen4_moe",
+            "devices":[{"device":3}]}, "device.rtx0": owners});
+        let run = |free: Option<usize>| capture_with("ready", &inputs, &BTreeMap::new(), &|device| {
+            assert_eq!(device, 3);
+            Ok(free.map(|free| (free, 1000, 50)))
+        }, &|_, _| None).unwrap()["devices"][0].clone();
+        let exact = run(Some(330));
+        assert_eq!(exact["charged_bytes"], 620);
+        assert_eq!(exact["measured_bytes"], 620);
+        assert_eq!(exact["delta_vs_measured"], 0);
+        assert_eq!(run(Some(329))["delta_vs_measured"], 1);
+        assert!(run(None)["delta_vs_measured"].is_null());
+        let _: DeviceBreakdown = serde_json::from_value(inputs["device.rtx0"].clone()).unwrap();
+    }
+
+    #[test]
     fn ernie_allocating_layout_uses_physical_ranks_and_distinguishes_unknown_spark_samples() {
         use cuteafd_core::{memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, ItemLifetime},
             memory_policy::{DeviceBreakdown, MemoryPolicy}};

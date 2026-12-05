@@ -68,6 +68,10 @@ pub struct CorePrograms {
 }
 
 impl CorePrograms {
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.programs.keys().map(String::as_str)
+    }
+
     pub fn receipt_sha256(&self) -> &str {
         &self.receipt_sha256
     }
