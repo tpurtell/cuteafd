@@ -2073,7 +2073,10 @@ mod tests {
         assert_eq!(intake.len(), 4, "one intake plane per Spark rank: {:?}", intake.keys());
         for plane in intake.values() {
             assert!(plane.location == Location::coordinator(0));
-            assert_eq!(tails(&plane.id), vec![vec![plane.bytes]], "{} backing tail", plane.id);
+            // Present in every remote onboard case, once per case (checked below).
+            let listed = tails(&plane.id);
+            assert!(!listed.is_empty() && listed.iter().all(|requests| *requests == vec![plane.bytes]),
+                "{} backing tail: {listed:?}", plane.id);
             assert!(independent_backing_slack([plane.bytes]).unwrap() > 1 << 20, "~2 MiB per intake rank");
         }
         // Head owner parity: the native head program has no BLAS handle, BLAS
