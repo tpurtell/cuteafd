@@ -1562,8 +1562,10 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
             )
         };
         if let Err(error) = begin {
+            // No stream drain here: a queued Spark/peer wait may never be
+            // released. The submission guard runs `shutdown`, which releases
+            // the wait words before it drains.
             self.works[0].take();
-            let _ = self.drain_ranks();
             return Err(error);
         }
         let result = (|| -> Result<Vec<Result<()>>> {
@@ -1599,8 +1601,8 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 s.placement.len = len;
             }
         } else {
+            // Terminal: `shutdown` releases wait words, then drains.
             self.works[0].take();
-            let _ = self.drain_ranks();
         }
         result
     }
@@ -1686,8 +1688,8 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
                 }
                 self.graph_active = false;
             }
+            // Terminal: `shutdown` releases wait words, then drains.
             self.works[0].take();
-            let _ = self.drain_ranks();
         }
         result
     }
@@ -1758,5 +1760,36 @@ mod tests {
         assert_eq!(complete.matches("self.drain_ranks()").count(), 1);
         assert!(!complete.contains("r.stream.drain()"));
         assert!(!source.contains("const PARTIAL: usize = 4"));
+    }
+
+    /// A Spark or peer failure after `land` leaves a device wait queued on a
+    /// rank stream. Error paths must not synchronize those streams: only the
+    /// terminal `shutdown` may drain, after releasing the peer and Spark words.
+    #[test]
+    fn error_paths_leave_draining_to_terminal_shutdown() {
+        let source = include_str!("execution.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let body = |name: &str| {
+            source
+                .split(&format!("    fn {name}("))
+                .nth(1)
+                .unwrap()
+                .split("\n    fn ")
+                .next()
+                .unwrap()
+        };
+        for name in ["prefill_packed", "verify"] {
+            assert!(!body(name).contains("drain_ranks"), "{name} drains on its error path");
+        }
+        let shutdown = body("shutdown");
+        let drain = shutdown.find("self.drain_ranks()").unwrap();
+        for release in ["peer.publish_abort()", "link.terminal_quiesce()"] {
+            assert!(shutdown.find(release).unwrap() < drain, "{release} must precede the drain");
+        }
+        // The adapter routes every body failure to that terminal shutdown.
+        let scheduler = include_str!("scheduler.rs");
+        assert!(scheduler.contains("|| self.execution.borrow_mut().shutdown(),"));
     }
 }
