@@ -205,6 +205,11 @@
       "model": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
       "revision": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
       "family": "ernie55_flash"
+    },
+    {
+      "model": "Amazon-FMR/Ergo",
+      "revision": "746d7568105afa62f08e88f7632cef007897e1be",
+      "family": "ergo"
     }
   ],
   "not_installed": [
