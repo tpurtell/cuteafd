@@ -17,13 +17,6 @@ fn snapshot() -> std::path::PathBuf {
 
 /// Offline synthetic ERNIE 5.5 Flash snapshot and manifest for the boot-concurrency plan matrix.
 pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
-    concurrency_matrix_snapshot_with_bits(|_| 4)
-}
-
-/// The same snapshot with each routed layer's EXL3 bits per weight (dSpark stages keep 4),
-/// so routed layers can differ in arena size.
-pub(crate) fn concurrency_matrix_snapshot_with_bits(bits: impl Fn(usize) -> usize)
-    -> (tempfile::TempDir, std::path::PathBuf) {
     use crate::families::ernie55_flash::{execution, programs, projections::WeightPlan, weights::{self, Storage}, KvFormats};
     use crate::placement::AttentionPlacement;
     use crate::plan::testing::{t, write_snapshot, Tensor};
@@ -40,7 +33,7 @@ pub(crate) fn concurrency_matrix_snapshot_with_bits(bits: impl Fn(usize) -> usiz
         let dtype = match entry.storage { Storage::Bf16 => "BF16", Storage::F32 => "F32" };
         tensors.push(t(name.clone(), dtype, &entry.shape));
     }
-    let mut add_experts = |prefix: String, bits: usize| {
+    let mut add_experts = |prefix: String| {
         for expert in 0..cfg.experts {
             for (proj, n, k) in [
                 ("w1", cfg.moe_intermediate, cfg.latent),
@@ -48,7 +41,7 @@ pub(crate) fn concurrency_matrix_snapshot_with_bits(bits: impl Fn(usize) -> usiz
                 ("w3", cfg.moe_intermediate, cfg.latent),
             ] {
                 let stem = format!("{prefix}.block_sparse_moe.experts.{expert}.{proj}");
-                tensors.push(t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]));
+                tensors.push(t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, 16 * 4]));
                 tensors.push(t(format!("{stem}.suh"), "F16", &[k]));
                 tensors.push(t(format!("{stem}.svh"), "F16", &[n]));
                 tensors.push(t(format!("{stem}.mul1"), "I32", &[]));
@@ -56,10 +49,10 @@ pub(crate) fn concurrency_matrix_snapshot_with_bits(bits: impl Fn(usize) -> usiz
         }
     };
     for layer in cfg.routed_layers() {
-        add_experts(format!("model.layers.{layer}"), bits(layer));
+        add_experts(format!("model.layers.{layer}"));
     }
     for stage in 0..cfg.dspark_stages() {
-        add_experts(format!("model.mtp.{stage}"), 4);
+        add_experts(format!("model.mtp.{stage}"));
     }
 
     let dir = tempfile::tempdir().unwrap();
