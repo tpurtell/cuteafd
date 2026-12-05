@@ -171,6 +171,9 @@ struct RankGraphs<'a> {
     // Sections executed once lazily before graph capture so lazy storage settles.
     touched: RefCell<HashSet<Key>>,
     first_touch_pending: Cell<bool>,
+    // First touches plus committed captures; startup prewarm repeats its
+    // passes until a whole pass adds none.
+    progress: Cell<u64>,
     cycle: Cell<Cycle>,
     coverage: Rc<LaunchCoverage>,
 }
@@ -206,6 +209,7 @@ impl<'a> RankGraphs<'a> {
             eager: RefCell::new(HashSet::new()),
             touched: RefCell::new(HashSet::new()),
             first_touch_pending: Cell::new(false),
+            progress: Cell::new(0),
             cycle: Cell::new(Cycle::Other),
             coverage,
         })
@@ -240,6 +244,7 @@ impl<'a> RankGraphs<'a> {
         }
         if self.touched.borrow_mut().insert(key) {
             self.first_touch_pending.set(true);
+            self.progress.set(self.progress.get() + 1);
             self.record_coverage(key, Launch::Eager, "first-touch");
             return segment();
         }
@@ -321,6 +326,7 @@ impl<'a> RankGraphs<'a> {
         self.bank
             .borrow_mut()
             .cache_commit(key, graph, ticket, nodes as u64, width, false);
+        self.progress.set(self.progress.get() + 1);
         self.record_coverage(key, Launch::CaptureLaunch, "first-miss");
         unsafe {
             decode_graph::launch(
@@ -396,6 +402,16 @@ impl<'a> JoinedGraphs<'a> {
 
     pub(crate) fn attached(&self) -> bool {
         self.ranks.first().is_some_and(|r| r.bank.borrow().cache_attached())
+    }
+
+    /// Target row buckets a decode or verify step pads to.
+    pub(crate) fn buckets(&self) -> &[usize] {
+        &self.buckets
+    }
+
+    /// First touches and committed captures across ranks so far.
+    pub(crate) fn progress(&self) -> u64 {
+        self.ranks.iter().map(|r| r.progress.get()).sum()
     }
 
     pub(crate) fn first_touch_pending(&self) -> bool {
