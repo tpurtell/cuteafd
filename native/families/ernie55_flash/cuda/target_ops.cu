@@ -61,6 +61,20 @@ __global__ void moe_post(const B* routed, const B* shared, const B* residual,
     }
 }
 
+// The ordinary HCA metadata is uploaded once per step and its signed
+// write slots mark padded bucket rows with -1. Retain the router's fixed
+// bucket dispatch and exact live IDs/weights; exclude inactive rows before
+// the routed expert pack consumes them. No write touches an active row.
+__global__ void mask_inactive_routes(const int32_t* slots, int32_t* ids,
+    float* weights, int count) {
+    constexpr int TopK = 10;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count && slots[i / TopK] < 0) {
+        ids[i] = -1;
+        weights[i] = 0.f;
+    }
+}
+
 // The routed weighted sum is F32 through the full rank meet. Normalize it
 // before narrowing; never apply this to an individual rank or expert result.
 __global__ void latent_norm(const float* x, const B* weight, B* y) {
@@ -95,5 +109,14 @@ extern "C" int32_t cuteafd_ernie55_target_moe_post(const B* routed, const B* sha
         return cudaErrorInvalidValue;
     moe_post<<<dim3(4096 / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
         routed, shared, residual, post, comb, out);
+    return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_ernie55_mask_inactive_routes(const int32_t* slots,
+    int32_t* ids, float* weights, int rows, void* stream) {
+    if (!slots || !ids || !weights || rows < 1 || rows > 4096) return cudaErrorInvalidValue;
+    const int count = rows * 10;
+    mask_inactive_routes<<<(count + Threads - 1) / Threads, Threads, 0,
+        static_cast<cudaStream_t>(stream)>>>(slots, ids, weights, count);
     return cudaGetLastError();
 }
