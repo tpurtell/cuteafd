@@ -697,35 +697,54 @@ struct RankExperts {
     draft_here: bool,
 }
 
+/// One physical `ExpertSlot` workspace emitted by a rank.
+struct RankSlotPlan<'a> {
+    label: &'static str,
+    rows: usize,
+    lifetime: Lifetime,
+    arenas: &'a [ExpertArena],
+}
+
 impl RankExperts {
     fn slot_id(&self, label: &str) -> String {
         format!("{}.rank{}.{label}", if self.remote { "spark" } else { "rtx" }, self.rank)
     }
 
-    // The all-local single coordinator constructs one serialized ExpertSlot
-    // in Qwen4MoeRank::new, inside load_hybrid, before the target KV/step
-    // workspace exists. Its capacity is max(prefill, decode). This is distinct
-    // from the two independently retained *core* step workspaces.
-    fn local_serial_target(&self, shape: &Shape) -> bool {
-        !self.remote && self.has_target && shape.rtx == 1 && shape.sparks == 0 && !shape.mtp
-    }
-
-    fn slots(&self, shape: &Shape) -> Vec<(&'static str, usize)> {
-        if self.local_serial_target(shape) {
-            vec![("serial", shape.prefill_rows.max(shape.decode_rows))]
-        } else {
-            shape.slots()
+    // Coordinator RTX ranks construct one serialized `Qwen4MoeRank` (`ExpertSlot::allocate`)
+    // per target set during `Phase::Load` (`Lifetime::RESIDENT`) and one independent
+    // `Qwen4MoeRank` per MTP set during `Phase::DraftLoad` (`DRAFT`) at `max(prefill, decode)`,
+    // across all topologies (1-RTX, 2-RTX, onboarded Spark, MTP; `hybrid.rs:304-305`,
+    // `rtx/qwen4_moe.rs:32`). Spark ranks create separate decode and prefill workers
+    // matching `shape.slots()` (`service/local.rs:474-490`, `service/qwen4_moe.rs:256`).
+    fn slot_plans(&self, shape: &Shape) -> Vec<RankSlotPlan<'_>> {
+        if !self.remote {
+            let rows = shape.prefill_rows.max(shape.decode_rows);
+            let mut out = Vec::new();
+            if self.has_target {
+                out.push(RankSlotPlan {
+                    label: "serial",
+                    rows,
+                    lifetime: Lifetime::RESIDENT,
+                    arenas: &self.arenas[..1],
+                });
+            }
+            if self.draft_here {
+                let start = usize::from(self.has_target);
+                out.push(RankSlotPlan {
+                    label: "mtp.serial",
+                    rows,
+                    lifetime: DRAFT,
+                    arenas: &self.arenas[start..],
+                });
+            }
+            return out;
         }
-    }
-
-    fn lifetime(&self, shape: &Shape) -> Lifetime {
-        if self.local_serial_target(shape) {
-            Lifetime::RESIDENT
-        } else if self.has_target {
-            Lifetime::TARGET
-        } else {
-            DRAFT
-        }
+        let lifetime = if self.has_target { Lifetime::TARGET } else { DRAFT };
+        shape
+            .slots()
+            .into_iter()
+            .map(|(label, rows)| RankSlotPlan { label, rows, lifetime, arenas: &self.arenas })
+            .collect()
     }
 }
 
@@ -947,13 +966,13 @@ impl<'a> QwenMoe<'a> {
     fn missing_programs(&self, prefix: usize) -> Result<BTreeSet<Unqualified>> {
         let mut missing = BTreeSet::new();
         for rank in self.rank_experts(prefix)? {
-            for (_, rows) in rank.slots(self.shape) {
-                match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
+            for slot in rank.slot_plans(self.shape) {
+                match SlotWorkspace::for_arenas(&self.expert.offline, slot.arenas, rank.arch, slot.rows) {
                     Ok(_) => {}
                     Err(e @ ProgramError::Missing { .. }) => {
                         missing.insert(Unqualified::ExpertProgram {
                             location: rank.location,
-                            capacity: rows,
+                            capacity: slot.rows,
                             reason: e.to_string(),
                         });
                     }
@@ -1420,11 +1439,12 @@ impl<'a> QwenMoe<'a> {
                     }
                 }
 
-                let life = rank.lifetime(s);
-                for (label, rows) in rank.slots(s) {
-                    let slot_id = rank.slot_id(label);
-                    rank.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
-                    match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
+                for plan_slot in rank.slot_plans(s) {
+                    let life = plan_slot.lifetime;
+                    let rows = plan_slot.rows;
+                    let slot_id = rank.slot_id(plan_slot.label);
+                    plan_slot.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
+                    match SlotWorkspace::for_arenas(&self.expert.offline, plan_slot.arenas, rank.arch, rows) {
                         Ok(slot) => slot.add_to_contract(&mut c, &slot_id, life, act.clone()),
                         // Output extent is fixed by the ABI even when the compiled scratch is unavailable.
                         Err(ProgramError::Missing { .. }) => add(
@@ -3041,6 +3061,116 @@ mod tests {
         let missing = recipe.missing_programs(40)?;
         assert_eq!(missing.len(), 1);
         assert!(missing.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { capacity:128,.. })));
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_expert_slots_match_runtime_single_serial_slot_across_all_topologies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let (mut expert, core) = ProgramKit::beside(&manifest).context("fixture kit")?
+            .open_with_native_lib(true, Some(&lib))?;
+        // Coordinator RTX ranks bind one serialized ExpertSlot at max(prefill, decode)
+        // across 2-RTX, onboarded Spark, and MTP topologies; SM120 decode64 is unused there.
+        expert.offline.remove_capacity_for_test(120, 64);
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+
+        let cases = [
+            // 2-RTX all-local, no MTP
+            (2usize, 0usize, 40usize, false, 4096usize),
+            // 2-RTX all-local + MTP
+            (2, 0, 40, true, 4096),
+            // 2-RTX + 4 Sparks partial onboard + MTP
+            (2, 4, 10, true, 4096),
+            // 1-RTX + 5 Sparks zero onboard + MTP on RTX
+            (1, 5, 0, true, 4096),
+            // 1-RTX + 4 Sparks partial onboard, no MTP
+            (1, 4, 12, false, 128),
+        ];
+
+        for (rtx, sparks, onboard, mtp, prefill_rows) in cases {
+            let s = Shape {
+                rtx,
+                sparks,
+                onboard: Some(onboard),
+                mtp,
+                mtp_on_sparks: false,
+                vision: false,
+                graphs: false,
+                prefill_rows,
+                decode_rows: DECODE_ROWS,
+                separate_prefill_slot: true,
+                context_pin: Some(32_768),
+                sequences: 4,
+                retained_marks: 4,
+                pool_pin: Some(32_768),
+                resident_weight_limit: None,
+                host_cache_bytes: Some(0),
+                mount_mode: MountMode::PushGroup,
+                media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
+            };
+            let budgets = sampled_budgets(&s);
+            let recipe = QwenMoe::new(&model, &s, budgets.clone(), &expert, &core)?;
+            assert!(
+                recipe.missing_programs(onboard)?.is_empty(),
+                "rtx={rtx} sparks={sparks} onboard={onboard} mtp={mtp}: missing {:?}",
+                recipe.missing_programs(onboard)?
+            );
+            let study = recipe.admit()?;
+            let plan = study.known();
+
+            for gpu in 0..rtx {
+                let prefix = format!("qwen4moe:fp8.rtx.rank{gpu}.");
+                let rtx_owners: Vec<_> = plan
+                    .facts
+                    .allocations
+                    .iter()
+                    .filter(|a| a.id.starts_with(&prefix) && a.category == Category::Workspace)
+                    .collect();
+                // Never emit legacy decode + prefill duplicate slots on RTX ranks.
+                assert!(
+                    !rtx_owners.iter().any(|a| a.id.contains(".decode.") || a.id.contains(".prefill.")),
+                    "unexpected duplicate decode/prefill RTX slot in {rtx_owners:?}"
+                );
+                let expected_sets = usize::from(onboard > 0) + usize::from(mtp);
+                assert_eq!(
+                    rtx_owners.len(),
+                    expected_sets * 3,
+                    "rtx={rtx} sparks={sparks} onboard={onboard} mtp={mtp} gpu={gpu}: {rtx_owners:?}"
+                );
+                if onboard > 0 {
+                    for suffix in ["scratch", "out", "wire_routes_bf16"] {
+                        let id = format!("{prefix}serial.{suffix}");
+                        let owner = rtx_owners.iter().find(|a| a.id == id).with_context(|| format!("missing {id}"))?;
+                        assert_eq!(owner.lifetime, Lifetime::RESIDENT, "{id} must be RESIDENT (Phase::Load)");
+                    }
+                }
+                if mtp {
+                    for suffix in ["scratch", "out", "wire_routes_bf16"] {
+                        let id = format!("{prefix}mtp.serial.{suffix}");
+                        let owner = rtx_owners.iter().find(|a| a.id == id).with_context(|| format!("missing {id}"))?;
+                        assert_eq!(owner.lifetime, DRAFT, "{id} must be DRAFT (Phase::DraftLoad)");
+                    }
+                }
+            }
+
+            if sparks > 0 && onboard < model.geometry().layers {
+                // Spark ranks still carry separate decode (64) + prefill (prefill_rows) workers.
+                for rank in 0..sparks {
+                    for label in ["decode", "prefill"] {
+                        let id = format!("qwen4moe:fp8.spark.rank{rank}.{label}.scratch");
+                        let owner = plan
+                            .facts
+                            .allocations
+                            .iter()
+                            .find(|a| a.id == id)
+                            .with_context(|| format!("missing Spark worker slot {id}"))?;
+                        assert_eq!(owner.lifetime, Lifetime::TARGET, "{id}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
