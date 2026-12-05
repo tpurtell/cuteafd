@@ -65,6 +65,29 @@ pub(crate) struct GlmfLayer<'a> {
 }
 
 impl GlmfLayer<'_> {
+    #[cfg(test)]
+    pub(crate) fn for_live_admission_test<'a>(
+        attention: GlmNextAttention,
+        dense: bool,
+        split: bool,
+        attention_share: AttentionShare,
+        operands: HashMap<&'static str, DeviceAllocation<'a>>,
+        attention_native: std::collections::BTreeMap<String, NativeAttentionWeights<'a>>,
+    ) -> GlmfLayer<'a> {
+        GlmfLayer {
+            attention,
+            dense,
+            split,
+            attention_share,
+            kda_channel: false,
+            core: Default::default(),
+            attention_native,
+            native: HashMap::new(),
+            native_projections: HashMap::new(),
+            operands,
+        }
+    }
+
     pub(super) fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         prefix: &str) -> Result<()> {
         for (name, owner) in &self.operands { owner.inventory(inventory, &format!("{prefix}.{name}"))?; }

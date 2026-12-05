@@ -261,11 +261,19 @@ struct BucketEligibility {
     native: bool,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LiveDecodeRequirements {
+    /// Checkpoint / layer features that have no zero-waste `*_live` runtime dispatcher.
+    ineligible: Vec<String>,
+    /// Required `*_live` programs / ABI entries absent from the loaded package.
+    missing: Vec<String>,
+}
+
 fn resolve_decode_graph_buckets(
     mode: DecodeGraphBuckets,
     eligibility: BucketEligibility,
     buckets: &[usize],
-    missing: impl FnOnce() -> Vec<String>,
+    requirements: impl FnOnce() -> LiveDecodeRequirements,
     check_thresholds: impl FnOnce(&[usize]) -> Result<()>,
 ) -> Result<bool> {
     if mode == DecodeGraphBuckets::Off {
@@ -294,12 +302,20 @@ fn resolve_decode_graph_buckets(
             "GLM 5.3 Flash decode graph buckets");
         return Ok(false);
     }
-    let missing = missing();
-    if !missing.is_empty() {
+    let req = requirements();
+    if !req.ineligible.is_empty() {
+        ensure!(mode != DecodeGraphBuckets::On,
+            "--decode-graph-buckets on is unsupported for this checkpoint: {}",
+            req.ineligible.join("; "));
+        tracing::info!(?mode, active = false, ineligible = ?req.ineligible,
+            "GLM 5.3 Flash decode graph buckets unsupported for this checkpoint; keeping exact-row graphs");
+        return Ok(false);
+    }
+    if !req.missing.is_empty() {
         ensure!(mode != DecodeGraphBuckets::On,
             "--decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
-            missing.join(", "));
-        tracing::info!(?mode, active = false, missing = ?missing,
+            req.missing.join(", "));
+        tracing::info!(?mode, active = false, missing = ?req.missing,
             "GLM 5.3 Flash decode graph buckets unavailable in this build; keeping exact-row graphs");
         return Ok(false);
     }
@@ -312,6 +328,94 @@ fn resolve_decode_graph_buckets(
     tracing::info!(?mode, active = true, ?buckets,
         "GLM 5.3 Flash zero-waste *d_live_rows decode graph buckets active");
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_layer_live_decode_requirements(
+    layer: &GlmfLayer<'_>,
+    cap: &str,
+    dense_intermediate: usize,
+    moe_intermediate: usize,
+    kda_state: KdaState,
+    kda_output_shard: bool,
+    kda_fp32_partials: bool,
+    index_cache: IndexCache,
+    context_split: bool,
+    ineligible: &mut std::collections::BTreeSet<String>,
+    required: &mut std::collections::BTreeSet<String>,
+) {
+    let split_attn = layer.attention_share.split();
+    let attn_prefix = if split_attn { "glmf2" } else { "glmf" };
+    let attn_stage = if split_attn { "glmf2_stage" } else { "glmf_stage" };
+    match layer.attention {
+        GlmNextAttention::Kda => {
+            if core::stage_attention(layer) {
+                required.insert(format!("{attn_stage}_kda_core_{cap}_live"));
+            } else if layer.has("w_in_fp8") {
+                let stem = if split_attn && kda_output_shard {
+                    format!("kda_w8_norm_{cap}")
+                } else if split_attn && kda_fp32_partials {
+                    format!("kda_w8_f32_{cap}")
+                } else {
+                    kda_state.w8_program(cap)
+                };
+                required.insert(format!("{attn_prefix}_{stem}_live"));
+            } else {
+                required.insert(format!("{attn_prefix}_{}_live", kda_state.program(cap)));
+            }
+        }
+        GlmNextAttention::Mla if layer.attention_share.present() => {
+            if core::stage_attention(layer) {
+                required.insert(format!("glmf_stage_rank_norm_{cap}_live"));
+                required.insert(format!("{attn_stage}_absorb_{cap}_live"));
+                required.insert(format!("{attn_stage}_values_{cap}_live"));
+            } else {
+                required.insert(format!("{attn_prefix}_mla_producer_{cap}_live"));
+                required.insert(format!("{attn_prefix}_o_{cap}_live"));
+            }
+            required.insert(format!("glmf_index_producer_{}{cap}_live",
+                if index_cache == IndexCache::Compact { "c_" } else { "" }));
+            if context_split {
+                required.insert("glmf_index_expand_owned_live".to_string());
+                required.insert(format!("glmf_scored_index_topk_decode_m{DECODE_ROWS}_live"));
+            } else {
+                required.insert(format!("glmf_index_topk_decode_{cap}_live"));
+                required.insert("glmf_index_expand_live".to_string());
+                required.insert(format!("{attn_prefix}_sparse_mla_decode_{cap}_live"));
+            }
+        }
+        GlmNextAttention::Mla => {}
+    }
+    if core::native_ffn(layer) {
+        let ffn_stage = if layer.split { "glmf2_stage" } else { "glmf_stage" };
+        let inter = if layer.dense { dense_intermediate } else { moe_intermediate }
+            / if layer.split { 2 } else { 1 };
+        required.insert(format!("{ffn_stage}_swiglu_i{inter}_{cap}_live"));
+    } else if layer.has("nvfp4_w1") {
+        // `ffn_on` always rejects non-null `active_live_rows` for ModelOpt NVFP4 dense MLPs
+        // (no *_live dispatcher exists). Mark ineligible unconditionally so admission never
+        // disagrees with dispatch even if a package ships a `glmf_nvfp4_dense_live` symbol.
+        ineligible.insert("NVFP4 dense FFN has no *_live dispatcher".to_string());
+    } else {
+        let ffn_prefix = if layer.split { "glmf2" } else { "glmf" };
+        let inter = if layer.dense { dense_intermediate } else { moe_intermediate }
+            / if layer.split { 2 } else { 1 };
+        required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
+    }
+    for (name, weight) in &layer.attention_native {
+        if weight.layout.fp8 {
+            let prefix = cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
+            let cap_rows = if cap == "m128" { 128 } else { 64 };
+            required.insert(format!("{}_live",
+                cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
+        } else if name.starts_with("mlp.") {
+            // `core_linear` routes non-FP8 native weights through `DraftProjections::launch`,
+            // which has no *_live dispatcher (`ensure!(active_live_rows.is_null())`).
+            ineligible.insert("BF16 native FFN projection has no *_live dispatcher".to_string());
+        } else {
+            ineligible.insert("BF16 attention projection has no *_live dispatcher".to_string());
+        }
+    }
 }
 
 /// GLM 5.3 Flash projection and trellis decode arithmetic/tiling thresholds validated against the
@@ -1944,7 +2048,7 @@ impl<'a> GlmfEngine<'a> {
                 native: !self.native.is_empty(),
             },
             buckets,
-            || self.missing_live_decode_requirements(),
+            || self.live_decode_requirements(),
             |buckets| {
                 let mut thresholds = glmf_projection_thresholds();
                 for core_rank in self.core.iter().flatten() {
@@ -1972,10 +2076,11 @@ impl<'a> GlmfEngine<'a> {
         LiveRowsScope { engine: self, rank, previous }
     }
 
-    fn missing_live_decode_requirements(&self) -> Vec<String> {
-        let mut missing = Vec::new();
+    fn live_decode_requirements(&self) -> LiveDecodeRequirements {
+        let mut missing_set = std::collections::BTreeSet::new();
+        let mut ineligible = std::collections::BTreeSet::new();
         if !self.library.has_live_decode_abi() {
-            missing.push("libcuteafd_native.so:*_live_abi".to_string());
+            missing_set.insert("libcuteafd_native.so:*_live_abi".to_string());
         }
         let mut required = std::collections::BTreeSet::new();
         let caps: Vec<&str> = if self.decode_rows > DECODE_ROWS { vec!["m64", "m128"] } else { vec!["m64"] };
@@ -1996,82 +2101,35 @@ impl<'a> GlmfEngine<'a> {
         for cap in &caps {
             required.insert(format!("glmf_mhc_post_pre_{cap}_live"));
             for layer in all_layers.clone() {
-                let split_attn = layer.attention_share.split();
-                let attn_prefix = if split_attn { "glmf2" } else { "glmf" };
-                let attn_stage = if split_attn { "glmf2_stage" } else { "glmf_stage" };
-                match layer.attention {
-                    GlmNextAttention::Kda => {
-                        if core::stage_attention(layer) {
-                            required.insert(format!("{attn_stage}_kda_core_{cap}_live"));
-                        } else if layer.has("w_in_fp8") {
-                            let stem = if split_attn && self.kda_output_shard {
-                                format!("kda_w8_norm_{cap}")
-                            } else if split_attn && self.kda_fp32_partials {
-                                format!("kda_w8_f32_{cap}")
-                            } else {
-                                self.kda_state.w8_program(cap)
-                            };
-                            required.insert(format!("{attn_prefix}_{stem}_live"));
-                        } else {
-                            required.insert(format!("{attn_prefix}_{}_live", self.kda_state.program(cap)));
-                        }
-                    }
-                    GlmNextAttention::Mla if layer.attention_share.present() => {
-                        if core::stage_attention(layer) {
-                            required.insert(format!("glmf_stage_rank_norm_{cap}_live"));
-                            required.insert(format!("{attn_stage}_absorb_{cap}_live"));
-                            required.insert(format!("{attn_stage}_values_{cap}_live"));
-                        } else {
-                            required.insert(format!("{attn_prefix}_mla_producer_{cap}_live"));
-                            required.insert(format!("{attn_prefix}_o_{cap}_live"));
-                        }
-                        required.insert(format!("glmf_index_producer_{}{cap}_live",
-                            if self.index_cache == IndexCache::Compact { "c_" } else { "" }));
-                        if self.context.is_some() {
-                            required.insert("glmf_index_expand_owned_live".to_string());
-                            required.insert(format!("glmf_scored_index_topk_decode_m{DECODE_ROWS}_live"));
-                        } else {
-                            required.insert(format!("glmf_index_topk_decode_{cap}_live"));
-                            required.insert("glmf_index_expand_live".to_string());
-                            required.insert(format!("{attn_prefix}_sparse_mla_decode_{cap}_live"));
-                        }
-                    }
-                    GlmNextAttention::Mla => {}
-                }
-                if core::native_ffn(layer) {
-                    let ffn_stage = if layer.split { "glmf2_stage" } else { "glmf_stage" };
-                    let inter = if layer.dense { self.cfg.dense_intermediate } else { self.cfg.moe_intermediate }
-                        / if layer.split { 2 } else { 1 };
-                    required.insert(format!("{ffn_stage}_swiglu_i{inter}_{cap}_live"));
-                } else if layer.has("nvfp4_w1") {
-                    required.insert("glmf_nvfp4_dense_live".to_string());
-                } else {
-                    let ffn_prefix = if layer.split { "glmf2" } else { "glmf" };
-                    let inter = if layer.dense { self.cfg.dense_intermediate } else { self.cfg.moe_intermediate }
-                        / if layer.split { 2 } else { 1 };
-                    required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
-                }
-                for weight in layer.attention_native.values() {
-                    if weight.layout.fp8 {
-                        let prefix = cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
-                        let cap_rows = if *cap == "m128" { 128 } else { 64 };
-                        required.insert(format!("{}_live",
-                            cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
-                    } else {
-                        required.insert(format!("draft_bf16_k{}_n{}_live", weight.layout.shape[1], weight.layout.shape[0]));
-                    }
-                }
+                collect_layer_live_decode_requirements(
+                    layer,
+                    cap,
+                    self.cfg.dense_intermediate,
+                    self.cfg.moe_intermediate,
+                    self.kda_state,
+                    self.kda_output_shard,
+                    self.kda_fp32_partials,
+                    self.index_cache,
+                    self.context.is_some(),
+                    &mut ineligible,
+                    &mut required,
+                );
             }
         }
         for name in required {
             if self.programs.spec(&name).is_err() {
-                missing.push(name);
+                missing_set.insert(name);
             }
         }
         for core_rank in self.core.iter().flatten() {
-            missing.extend(core_rank.missing_fused_live_programs());
+            let (core_ineligible, core_missing) = core_rank.live_decode_requirements();
+            ineligible.extend(core_ineligible);
+            missing_set.extend(core_missing);
         }
-        missing
+        LiveDecodeRequirements {
+            ineligible: ineligible.into_iter().collect(),
+            missing: missing_set.into_iter().collect(),
+        }
     }
 
     /// Attach the admitted rank-local sites before any first-use capture. No
@@ -6334,6 +6392,8 @@ mod decode_extent_tests {
         let malformed = |_b: &[usize]| -> Result<()> { anyhow::bail!("malformed decode_route_thresholds") };
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
 
+        let empty_req = LiveDecodeRequirements::default;
+
         // Off succeeds even with !use_graphs or straddling/malformed thresholds (never runs threshold check).
         for elig in [ok_elig, no_graphs] {
             assert!(!resolve_decode_graph_buckets(
@@ -6350,36 +6410,182 @@ mod decode_extent_tests {
             |_| panic!("!use_graphs must short-circuit before threshold check"),
         )?);
         let err = resolve_decode_graph_buckets(
-            DecodeGraphBuckets::On, no_graphs, buckets, Vec::new, aligned,
+            DecodeGraphBuckets::On, no_graphs, buckets, empty_req, aligned,
         ).unwrap_err();
         assert!(err.to_string().contains("--decode-graphs true"), "{err:#}");
 
         // Straddling threshold (24 between 16..32) and malformed manifest: Auto -> Ok(false), On -> Err.
         for bad in [straddling as fn(&[usize]) -> Result<()>, malformed] {
             assert!(!resolve_decode_graph_buckets(
-                DecodeGraphBuckets::Auto, ok_elig, buckets, Vec::new, bad,
+                DecodeGraphBuckets::Auto, ok_elig, buckets, empty_req, bad,
             )?);
             let err = resolve_decode_graph_buckets(
-                DecodeGraphBuckets::On, ok_elig, buckets, Vec::new, bad,
+                DecodeGraphBuckets::On, ok_elig, buckets, empty_req, bad,
             ).unwrap_err();
             assert!(err.to_string().contains("--decode-graph-buckets on:"), "{err:#}");
         }
 
+        // Ineligible checkpoint features disable Auto and fail On with the honest reason.
+        assert!(!resolve_decode_graph_buckets(
+            DecodeGraphBuckets::Auto, ok_elig, buckets,
+            || LiveDecodeRequirements {
+                ineligible: vec!["BF16 attention projection has no *_live dispatcher".into()],
+                missing: Vec::new(),
+            },
+            |_| panic!("ineligible checkpoint must short-circuit before threshold check"),
+        )?);
+        let err = resolve_decode_graph_buckets(
+            DecodeGraphBuckets::On, ok_elig, buckets,
+            || LiveDecodeRequirements {
+                ineligible: vec!["BF16 attention projection has no *_live dispatcher".into()],
+                missing: Vec::new(),
+            },
+            aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("BF16 attention projection has no *_live dispatcher"), "{err:#}");
+
         // Missing requirements still fail On and disable Auto before threshold check.
         assert!(!resolve_decode_graph_buckets(
             DecodeGraphBuckets::Auto, ok_elig, buckets,
-            || vec!["glmf_scored_index_topk_decode_m64_live".into()],
+            || LiveDecodeRequirements {
+                ineligible: Vec::new(),
+                missing: vec!["glmf_scored_index_topk_decode_m64_live".into()],
+            },
             |_| panic!("missing requirements must short-circuit before threshold check"),
         )?);
         assert!(resolve_decode_graph_buckets(
             DecodeGraphBuckets::On, ok_elig, buckets,
-            || vec!["glmf_scored_index_topk_decode_m64_live".into()],
+            || LiveDecodeRequirements {
+                ineligible: Vec::new(),
+                missing: vec!["glmf_scored_index_topk_decode_m64_live".into()],
+            },
             aligned,
         ).is_err());
 
         // Eligible + aligned thresholds activate both Auto and On.
-        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, Vec::new, aligned)?);
-        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, Vec::new, aligned)?);
+        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, empty_req, aligned)?);
+        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, empty_req, aligned)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_attention_and_nvfp4_dense_reject_even_if_live_program_names_exist_in_table() -> Result<()> {
+        use crate::shared::memory::{DeviceAllocation, device::{Allocation, Device}};
+        use crate::shared::native_attention::NativeAttentionWeights;
+        use crate::shared::placement::layers::AttentionShare;
+        use cuteafd_loader::formats::{native_attention::NativeLayout, trellis_core::CoreSplit};
+        use serde_json::json;
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 24)?;
+        let device = Device { library: &library, id: 0 };
+
+        // Register a program table that explicitly contains BOTH `draft_bf16_k4096_n4096_live`
+        // AND `glmf_nvfp4_dense_live` (plus every real *_live stage program needed by the layers).
+        let dummy_entry = |name: &str| json!({
+            "name": name, "capacity_rows": 64,
+            "pointers": [{"name": "x"}, {"name": "live_rows_ptr"}],
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": {"live_rows": true},
+        });
+        let entries = vec![
+            dummy_entry("draft_bf16_k4096_n4096_live"),
+            dummy_entry("glmf_nvfp4_dense_live"),
+            dummy_entry("glmf_stage_kda_core_m64_live"),
+            dummy_entry("glmf_kda_m64_live"),
+            dummy_entry("glmf_ffn_i12288_m64_live"),
+            dummy_entry("glmf_stage_fp8_linear_k4096_n4096_m64_live"),
+        ];
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+
+        let eval = |layer: &GlmfLayer<'_>| -> LiveDecodeRequirements {
+            let mut ineligible = BTreeSet::new();
+            let mut required = BTreeSet::new();
+            collect_layer_live_decode_requirements(
+                layer, "m64", 12288, 2048, KdaState::F32, false, false,
+                IndexCache::Keys, false, &mut ineligible, &mut required,
+            );
+            let missing = required.into_iter()
+                .filter(|name| programs.spec(name).is_err())
+                .collect();
+            LiveDecodeRequirements {
+                ineligible: ineligible.into_iter().collect(),
+                missing,
+            }
+        };
+
+        let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
+        let buckets = zero_waste_row_buckets(64);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
+
+        // 1. BF16 attention projection: rejected with honest dispatcher ineligibility reason
+        //    EVEN THOUGH `draft_bf16_k4096_n4096_live` exists in `programs`!
+        let bf16_alloc = DeviceAllocation::from_allocation(Allocation::new(device, 64, crate::shared::memory::TEST)?);
+        let mut attn_native = BTreeMap::new();
+        attn_native.insert("self_attn.q_proj".to_string(), NativeAttentionWeights {
+            layout: NativeLayout {
+                stem: "model.layers.0.self_attn.q_proj".into(),
+                shape: [4096, 4096],
+                split: CoreSplit::Output,
+                rank: 0,
+                ranks: 1,
+                fp8: false,
+            },
+            values: bf16_alloc,
+            scales: None,
+        });
+        let bf16_layer = GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, true, false, AttentionShare::Whole, HashMap::new(), attn_native,
+        );
+        let req = eval(&bf16_layer);
+        assert_eq!(req.ineligible, vec!["BF16 attention projection has no *_live dispatcher"]);
+        assert!(req.missing.is_empty(), "must not ask for draft_bf16_*_live: {:?}", req.missing);
+        assert!(!resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, || eval(&bf16_layer), aligned)?);
+        let err = resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&bf16_layer), aligned).unwrap_err();
+        assert!(err.to_string().contains("BF16 attention projection has no *_live dispatcher"), "{err:#}");
+        assert!(!err.to_string().contains("draft_bf16_"), "{err:#}");
+
+        // 2. NVFP4 dense FFN: rejected with honest dispatcher ineligibility reason
+        //    EVEN THOUGH `glmf_nvfp4_dense_live` exists in `programs`!
+        let mut operands = HashMap::new();
+        operands.insert("nvfp4_w1", DeviceAllocation::from_allocation(Allocation::new(device, 64, crate::shared::memory::TEST)?));
+        let nvfp4_layer = GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, true, false, AttentionShare::Whole, operands, BTreeMap::new(),
+        );
+        let req = eval(&nvfp4_layer);
+        assert_eq!(req.ineligible, vec!["NVFP4 dense FFN has no *_live dispatcher"]);
+        assert!(req.missing.is_empty(), "must not ask for glmf_nvfp4_dense_live: {:?}", req.missing);
+        assert!(!resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, || eval(&nvfp4_layer), aligned)?);
+        let err = resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&nvfp4_layer), aligned).unwrap_err();
+        assert!(err.to_string().contains("NVFP4 dense FFN has no *_live dispatcher"), "{err:#}");
+        assert!(!err.to_string().contains("glmf_nvfp4_dense_live"), "{err:#}");
+
+        // 3. Control: FP8 attention_native projection IS eligible when its real *_live program exists.
+        let fp8_alloc = DeviceAllocation::from_allocation(Allocation::new(device, 64, crate::shared::memory::TEST)?);
+        let mut fp8_native = BTreeMap::new();
+        fp8_native.insert("self_attn.q_proj".to_string(), NativeAttentionWeights {
+            layout: NativeLayout {
+                stem: "model.layers.0.self_attn.q_proj".into(),
+                shape: [4096, 4096],
+                split: CoreSplit::Output,
+                rank: 0,
+                ranks: 1,
+                fp8: true,
+            },
+            values: fp8_alloc,
+            scales: None,
+        });
+        let fp8_layer = GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, true, false, AttentionShare::Whole, HashMap::new(), fp8_native,
+        );
+        let req = eval(&fp8_layer);
+        assert!(req.ineligible.is_empty(), "{:?}", req.ineligible);
+        assert!(req.missing.is_empty(), "{:?}", req.missing);
+        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&fp8_layer), aligned)?);
         Ok(())
     }
 }

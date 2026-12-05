@@ -142,18 +142,43 @@ impl<'a> Rank<'a> {
         Ok(out)
     }
 
-    pub(super) fn missing_fused_live_programs(&self) -> Vec<String> {
+    pub(super) fn live_decode_requirements(&self) -> (Vec<String>, Vec<String>) {
+        let mut ineligible = Vec::new();
         let mut missing = Vec::new();
         for projection in self.projections.values() {
-            if !projection.program.has_fused_live() {
-                if let Some(name) = projection.program.policy().fused_program_for(TrellisDType::Bf16) {
-                    missing.push(format!("{name}_live"));
+            if let Some((is_missing, reason)) = classify_trellis_live_requirement(
+                projection.program.has_fused_live(),
+                projection.program.policy(),
+            ) {
+                if is_missing {
+                    missing.push(reason);
                 } else {
-                    missing.push(format!("{}_live", projection.program.policy().native));
+                    ineligible.push(reason);
                 }
             }
         }
-        missing
+        (ineligible, missing)
+    }
+}
+
+/// Classifies a bound dense-trellis projection for zero-waste `*d_live_rows` bucket admission.
+/// Returns `None` when a fused `*_live` program is loaded, `Some((true, program_name))` when a
+/// fused K8 `*_live` program is declared by policy but absent from the package, and
+/// `Some((false, reason))` when the projection is not fused K8 (for example K6 or non-fused K8).
+pub(super) fn classify_trellis_live_requirement(
+    has_fused_live: bool,
+    policy: &cuteafd_ffi::dense_trellis::DenseTrellisPolicy,
+) -> Option<(bool, String)> {
+    if has_fused_live {
+        return None;
+    }
+    if let Some(name) = policy.fused_program_for(TrellisDType::Bf16) {
+        Some((true, format!("{name}_live")))
+    } else {
+        Some((
+            false,
+            format!("{}: no fused K8 *_live trellis (K{} projection)", policy.shape, policy.bits),
+        ))
     }
 }
 
@@ -716,6 +741,121 @@ mod tests {
             assert!(Projection::load_geometry_bits(&mcg_only,
                 mul1_key.0, mul1_key.1, mul1_key.2, mul1_key.4, mul1_key.3, rows, TrellisDType::Bf16).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trellis_live_requirement_reports_honest_non_fused_reason_instead_of_made_up_program_name() -> Result<()> {
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (k, n, side, rows) = (128usize, 256usize, 1usize, 64usize);
+
+        let mut entries = Vec::new();
+        let mut policies = Vec::new();
+        // 1) K6 projection (no fused_program possible),
+        // 2) non-fused K8 projection (fused_program: None),
+        // 3) fused K8 projection missing *_live,
+        // 4) fused K8 projection with *_live present.
+        let specs: [(&str, usize, &str, Option<&str>, bool); 4] = [
+            ("glmf_live_k6", 6, "mcg", None, false),
+            ("glmf_live_k8_unfused", 8, "mcg", None, false),
+            ("glmf_live_k8_fused_missing", 8, "mul1", Some("fused_k8_missing"), false),
+            ("glmf_live_k8_fused_present", 8, "mul1", Some("fused_k8_present"), true),
+        ];
+        for (idx, &(shape, bits, book, fused, with_live)) in specs.iter().enumerate() {
+            let out_n = n + idx * 128; // distinct (k, n, side, bits, book) per policy
+            let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
+            let mut policy = json!({
+                "shape": shape, "input_features": k, "output_features": out_n,
+                "sharded_side": side, "bits": bits, "codebook": book,
+                "native_input": routes[0], "native_program": routes[1], "output_program": routes[2],
+            });
+            if let Some(f) = fused {
+                policy["fused_program"] = json!(f);
+            }
+            policies.push(policy);
+            let geometries = [
+                json!({"features": k, "input_dtype": "bf16", "max_rows": 4096}),
+                json!({"abi_version": 1, "input_features": k, "output_features": out_n, "bits": bits,
+                    "codebook": book, "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
+                    "split_k_blocks": 8, "splits": 1, "ctas_per_sm": 4}),
+                json!({"features": out_n, "output_dtype": "bf16", "max_rows": 4096}),
+            ];
+            let pointers = [
+                vec!["input", "suh", "rotated", "input_block_scales"],
+                vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
+                vec!["input", "svh", "output"],
+            ];
+            for i in 0..3 {
+                entries.push(json!({"name": format!("dense_trellis_k6_{}", routes[i]), "capacity_rows": 4096,
+                    "geometry": geometries[i],
+                    "pointers": pointers[i].iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                    "scalars": vec![json!({"type": "int32"}); if i == 1 { 3 } else { 2 }],
+                    "scratch_bytes_at_capacity": if i == 1 { json!({"partial": 4096 * out_n * 4}) } else { json!({}) }}));
+            }
+            if let Some(f) = fused {
+                let fused_scratch = cuteafd_ffi::dense_trellis::fused_scratch_bytes(64, k, out_n)?;
+                let fused_geom = json!({
+                    "abi_version": 1, "fused_transform": true,
+                    "input_features": k, "output_features": out_n,
+                    "bits": bits, "codebook": book, "sharded_side": side, "max_rows": 64,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                    "output_dtype": "bf16", "ctas_per_sm": 4, "exact_row_cap": 64,
+                    "decode_route_thresholds": [],
+                });
+                let fused_ptrs = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+                entries.push(json!({"name": format!("dense_trellis_k6_{f}"), "capacity_rows": 64,
+                    "geometry": fused_geom,
+                    "pointers": fused_ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                    "scalars": vec![json!({"type": "int32"}); 2],
+                    "scratch_bytes_at_capacity": json!({"scratch": fused_scratch})}));
+                if with_live {
+                    let mut live_ptrs = fused_ptrs.clone();
+                    live_ptrs.push("live_rows_ptr");
+                    let mut live_geom = fused_geom.clone();
+                    live_geom["live_rows"] = json!(true);
+                    entries.push(json!({"name": format!("dense_trellis_k6_{f}_live"), "capacity_rows": 64,
+                        "geometry": live_geom,
+                        "pointers": live_ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                        "scalars": vec![json!({"type": "int32"}); 2],
+                        "scratch_bytes_at_capacity": json!({"scratch": fused_scratch})}));
+                }
+            }
+        }
+        fixture.register_programs(&library, &entries)?;
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("manifest.json");
+        std::fs::write(&manifest, serde_json::to_vec(&json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}},
+            "programs": entries,
+        }))?)?;
+        let programs = library.programs()?.with_manifest(&manifest)?;
+
+        // K6 projection: reports honest ineligibility reason, NOT made-up dense_trellis_k6_*_live.
+        let k6 = Projection::load_geometry_bits(&programs, k, n, side, 6, "mcg", rows, TrellisDType::Bf16)?;
+        let k6_req = classify_trellis_live_requirement(k6.program.has_fused_live(), k6.program.policy());
+        assert_eq!(k6_req, Some((false, "glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into())));
+        assert!(!k6_req.unwrap().1.contains("dense_trellis_k6_"));
+
+        // Non-fused K8 projection: reports honest ineligibility reason, NOT made-up program name.
+        let k8_unfused = Projection::load_geometry_bits(&programs, k, n + 128, side, 8, "mcg", rows, TrellisDType::Bf16)?;
+        let k8_unfused_req = classify_trellis_live_requirement(
+            k8_unfused.program.has_fused_live(), k8_unfused.program.policy());
+        assert_eq!(k8_unfused_req, Some((false, "glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)".into())));
+        assert!(!k8_unfused_req.unwrap().1.contains("dense_trellis_k6_"));
+
+        // Fused K8 projection missing *_live: reports exact missing fused *_live program name.
+        let k8_missing = Projection::load_geometry_bits(&programs, k, n + 256, side, 8, "mul1", rows, TrellisDType::Bf16)?;
+        let k8_missing_req = classify_trellis_live_requirement(
+            k8_missing.program.has_fused_live(), k8_missing.program.policy());
+        assert_eq!(k8_missing_req, Some((true, "dense_trellis_k6_fused_k8_missing_live".into())));
+
+        // Fused K8 projection with *_live present: eligible (None).
+        let k8_present = Projection::load_geometry_bits(&programs, k, n + 384, side, 8, "mul1", rows, TrellisDType::Bf16)?;
+        assert_eq!(classify_trellis_live_requirement(
+            k8_present.program.has_fused_live(), k8_present.program.policy()), None);
         Ok(())
     }
 }
