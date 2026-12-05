@@ -854,7 +854,7 @@ pub(super) fn with_runtime<T>(
         .filter(|a| a.id.starts_with("selector."))
         .cloned()
         .collect::<Vec<_>>();
-    let executor = Mounted::mount(
+    let mut executor = Mounted::mount(
         &programs[0],
         &cfg,
         ranks,
