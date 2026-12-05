@@ -550,6 +550,7 @@ const OPT_IN_PLANNED_PROGRAMS: &[(&str, &[&str])] =
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
 /// - its installed checkpoint's family is Planned and `programs` (when the sweep
 ///   plans against one) lacks that family's opt-in program families.
+///
 /// A pinned config whose checkpoint is missing is never exempt, and an installed
 /// checkpoint is always tested unless its family is Planned without its programs.
 fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_home: &std::path::Path,
