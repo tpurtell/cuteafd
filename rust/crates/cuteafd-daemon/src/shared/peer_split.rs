@@ -900,6 +900,31 @@ impl<'a> PeerExchange<'a> {
         })
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::add`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_live(
+        &self,
+        rank: usize,
+        a: *const c_void,
+        b: *const c_void,
+        out: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        live_rows_ptr: *const u32,
+    ) -> Result<()> {
+        self.on(rank, || unsafe {
+            self.library.peer_add_bf16_live(
+                a,
+                b,
+                out,
+                rows,
+                hidden,
+                live_rows_ptr,
+                self.ranks[rank].stream,
+            )
+        })
+    }
+
     fn partial_ops(&self, rank: usize) -> Result<&PartialOps<'a>> {
         ensure!(rank < 2, "partial ops rank {rank}");
         self.partial_ops[rank]

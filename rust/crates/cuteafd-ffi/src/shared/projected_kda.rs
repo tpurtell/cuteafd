@@ -40,6 +40,7 @@ pub struct Layout {
     pub capacity: usize,
     pub decode: bool,
     pub scratch: usize,
+    pub live_rows: bool,
 }
 impl Layout {
     pub fn width(self) -> usize {
@@ -89,12 +90,22 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     } else {
         return Err(KdaError::Invalid("unknown projected table"));
     };
+    let (suffix, live_rows) = suffix
+        .strip_suffix("_live")
+        .map_or((suffix, false), |s| (s, true));
     let capacity: usize = suffix.parse().map_err(|_| KdaError::Invalid("capacity"))?;
     if !matches!(capacity, 64 | 128 | 4096) || spec.capacity_rows as usize != capacity {
         return Err(KdaError::Invalid("capacity disagrees with table"));
     }
     let decode = capacity <= 128;
+    if live_rows && !decode {
+        return Err(KdaError::Invalid("live_rows only applies to decode KDA"));
+    }
     let g = &spec.geometry;
+    let mut expected_pointers: Vec<&str> = POINTERS.to_vec();
+    if live_rows {
+        expected_pointers.push("live_rows_ptr");
+    }
     if [
         ("hidden", 4096),
         ("kda_heads", heads),
@@ -109,6 +120,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         || g["output_kind"].as_str() != Some("norm")
         || g["projected_inputs"].as_bool() != Some(true)
         || g["decode"].as_bool() != Some(decode)
+        || g["live_rows"].as_bool().unwrap_or(false) != live_rows
         || !g["state_dtype"].is_null()
         || !g["state_rounding"].is_null()
         || !g["output_gate"].is_null()
@@ -119,7 +131,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
             .pointers
             .iter()
             .map(String::as_str)
-            .ne(POINTERS.iter().copied())
+            .ne(expected_pointers.iter().copied())
     {
         return Err(KdaError::Invalid("geometry, arithmetic or ABI"));
     }
@@ -150,6 +162,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         capacity,
         decode,
         scratch,
+        live_rows,
     })
 }
 
@@ -171,8 +184,14 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<L
     let pointers = entry["pointers"]
         .as_array()
         .ok_or(KdaError::Invalid("pointer metadata"))?;
-    if pointers.len() != POINTERS.len()
-        || pointers.iter().zip(POINTERS).zip(l.pointer_contract()).any(
+    let mut expected_names: Vec<&str> = POINTERS.to_vec();
+    let mut contract = l.pointer_contract();
+    if l.live_rows {
+        expected_names.push("live_rows_ptr");
+        contract.push(("int32", "[1]".into(), "in"));
+    }
+    if pointers.len() != expected_names.len()
+        || pointers.iter().zip(&expected_names).zip(contract).any(
             |((p, n), (dtype, shape, role))| {
                 p["name"] != *n || p["dtype"] != dtype || p["shape"] != shape || p["role"] != role
             },
@@ -218,8 +237,12 @@ pub struct ProjectedKda<'a> {
 impl<'a> ProjectedKda<'a> {
     pub fn bind(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let layout = layout(programs.spec(name)?)?;
+        let mut expected: Vec<&str> = POINTERS.to_vec();
+        if layout.live_rows {
+            expected.push("live_rows_ptr");
+        }
         Ok(Self {
-            program: programs.program(name, POINTERS)?,
+            program: programs.program(name, &expected)?,
             layout,
         })
     }
@@ -228,12 +251,43 @@ impl<'a> ProjectedKda<'a> {
     /// Sequence slots/first offsets must describe valid, nonoverlapping sequences
     /// in the admitted states. Retain all allocations and stream until completion.
     pub unsafe fn launch(&self, w: Weights, b: Batch, stream: *mut c_void) -> Result<()> {
+        if self.layout.live_rows {
+            return Err(KdaError::Invalid("live_rows KDA program requires launch_live"));
+        }
         let items = self.layout.operands(w, b)?;
         // SAFETY: extents/devices and disjoint writers are checked below; the
         // caller owns sequence metadata and queued-work/graph lifetimes.
         unsafe {
             self.program.launch(
                 &items.map(|(b, _)| b.ptr),
+                &[
+                    Scalar::I32(b.rows as i32),
+                    Scalar::I32(i32::from(b.speculative)),
+                ],
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` launch for `*_live` projected KDA programs.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` points to a live 4-byte aligned `u32`.
+    pub unsafe fn launch_live(&self, w: Weights, b: Batch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if !self.layout.live_rows {
+            return unsafe { self.launch(w, b, stream) };
+        }
+        if live_rows_ptr.is_null() || live_rows_ptr as usize % 4 != 0 {
+            return Err(KdaError::Invalid("invalid live_rows_ptr"));
+        }
+        let items = self.layout.operands(w, b)?;
+        let mut ptrs: Vec<*mut c_void> = items.iter().map(|(b, _)| b.ptr).collect();
+        ptrs.push(live_rows_ptr.cast_mut().cast());
+        unsafe {
+            self.program.launch(
+                &ptrs,
                 &[
                     Scalar::I32(b.rows as i32),
                     Scalar::I32(i32::from(b.speculative)),
@@ -355,6 +409,7 @@ mod tests {
             capacity,
             decode,
             scratch,
+            live_rows: false,
         };
         let spec = ProgramSpec {
             name: format!(

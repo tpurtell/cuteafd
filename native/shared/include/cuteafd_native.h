@@ -1378,9 +1378,16 @@ cuteafd_status_t cuteafd_cuda_embed_gather_bf16_async(
     const uint16_t* table, size_t vocab, size_t hidden, const uint32_t* token_ids,
     const uint32_t* index, size_t rows, size_t copies, const uint16_t* fallback, uint16_t* out,
     void* cuda_stream);
+cuteafd_status_t cuteafd_cuda_embed_gather_bf16_live_async(
+    const uint16_t* table, size_t vocab, size_t hidden, const uint32_t* token_ids,
+    const uint32_t* index, size_t rows, size_t copies, const uint16_t* fallback, uint16_t* out,
+    const uint32_t* live_rows_ptr, void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_logits_greedy_f32_async(
     const float* logits, size_t rows, size_t vocab, size_t stride, uint32_t* out_ids,
     float* out_logprob, uint32_t* out_status, void* cuda_stream);
+cuteafd_status_t cuteafd_cuda_logits_greedy_f32_live_async(
+    const float* logits, size_t rows, size_t vocab, size_t stride, uint32_t* out_ids,
+    float* out_logprob, uint32_t* out_status, const uint32_t* live_rows_ptr, void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_lm_head_argmax_bf16(const uint16_t* hidden, const uint16_t* lm_head,
                                               uint32_t* out_indices, float* out_scores,
                                               size_t rows, size_t hidden_dim, size_t vocab);

@@ -262,6 +262,15 @@ __global__ void add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bf
     out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a[i]), __bfloat162float(b[i])));
 }
 
+__global__ void add_bf16_live(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+    uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr) {
+  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
+  const uint64_t count = uint64_t(live) * hidden;
+  const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride)
+    out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a[i]), __bfloat162float(b[i])));
+}
+
 __global__ void sm_copy(uint4* destination, const uint4* source, uint64_t units) {
   const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < units; i += stride)
@@ -443,7 +452,8 @@ extern "C" int32_t cuteafd_peer_exchange_initialize() {
   cudaFuncAttributes attributes{};
   for (const void* kernel : {reinterpret_cast<const void*>(push_signal<false>), reinterpret_cast<const void*>(push_planes<false>),
        reinterpret_cast<const void*>(wait_flag),
-       reinterpret_cast<const void*>(add_bf16), reinterpret_cast<const void*>(host_signal),
+       reinterpret_cast<const void*>(add_bf16), reinterpret_cast<const void*>(add_bf16_live),
+       reinterpret_cast<const void*>(host_signal),
        reinterpret_cast<const void*>(copy_regions), reinterpret_cast<const void*>(pull_frames)}) {
     const cudaError_t status = cudaFuncGetAttributes(&attributes, kernel);
     if (status != cudaSuccess) return status;
@@ -463,6 +473,27 @@ extern "C" int32_t cuteafd_peer_add_bf16_async(const void* a, const void* b, voi
   const uint64_t blocks = std::min<uint64_t>((count + 255) / 256, 4096);
   add_bf16<<<unsigned(blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(a), static_cast<const __nv_bfloat16*>(b), static_cast<__nv_bfloat16*>(out), count);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_peer_add_bf16_live_async(const void* a, const void* b, void* out,
+    uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr, void* stream) {
+  if (!rows || !hidden) return cudaErrorInvalidValue;
+  const uint64_t count = uint64_t(rows) * hidden;
+  if (!live_rows_ptr) return cuteafd_peer_add_bf16_async(a, b, out, count, stream);
+  const auto in_range = [count](const void* p, const void* q) {
+    const auto x = reinterpret_cast<uintptr_t>(p), y = reinterpret_cast<uintptr_t>(q);
+    return x + 2 * count <= y || y + 2 * count <= x;
+  };
+  if (!a || !b || !out || !stream || count > (1ull << 36) ||
+      reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 ||
+      ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(out)) & 1) ||
+      !in_range(a, out) || !in_range(b, out))
+    return cudaErrorInvalidValue;
+  const uint64_t blocks = std::min<uint64_t>((count + 255) / 256, 4096);
+  add_bf16_live<<<unsigned(blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16*>(a), static_cast<const __nv_bfloat16*>(b), static_cast<__nv_bfloat16*>(out),
+      rows, hidden, live_rows_ptr);
   return cudaGetLastError();
 }
 

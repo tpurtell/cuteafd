@@ -173,6 +173,30 @@ pub(crate) fn row_bucket(rows: usize) -> usize {
     ROW_BUCKETS.into_iter().find(|&bucket| bucket >= rows).unwrap_or(rows)
 }
 
+/// Zero-waste `*d_live_rows` decode/verify graph bucket ladder (#299):
+/// dense at low concurrency and aligned with every GLM 5.3 Flash projection
+/// and trellis decode arithmetic/tiling threshold (`8, 16, 32, 48, 64`).
+pub(crate) const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
+
+/// Extended zero-waste bucket ladder for wide decode budgets (`--decode-rows 128`).
+pub(crate) const WIDE_ZERO_WASTE_ROW_BUCKETS: [usize; 9] = [1, 4, 8, 16, 32, 48, 64, 96, 128];
+
+/// Active zero-waste bucket slice for a workspace admitted to `max_rows`.
+pub(crate) fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
+    if max_rows > 64 { &WIDE_ZERO_WASTE_ROW_BUCKETS } else { &ZERO_WASTE_ROW_BUCKETS }
+}
+
+/// Smallest zero-waste bucket `>= rows` within `max_rows` (clamped at `max_rows`).
+pub(crate) fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
+    debug_assert!(rows > 0 && rows <= max_rows);
+    let candidate = zero_waste_row_buckets(max_rows)
+        .iter()
+        .copied()
+        .find(|&bucket| bucket >= rows)
+        .unwrap_or(max_rows);
+    candidate.min(max_rows)
+}
+
 /// A projection's inclusive skinny-row crossover from the pinned kernel source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProjectionThreshold {
@@ -295,5 +319,31 @@ mod tests {
         let row = masked_row(10);
         assert_eq!((row.position, row.kv_slot, row.pool_slot, row.state_slot, row.cache_length), (-1, -1, -1, -1, 0));
         assert_eq!(row.seq_first, 10);
+    }
+
+    #[test]
+    fn zero_waste_buckets_align_with_glmf_thresholds() {
+        use super::*;
+        for (rows, bucket) in [
+            (1, 1), (2, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16),
+            (17, 32), (32, 32), (33, 48), (48, 48), (49, 64), (64, 64),
+        ] {
+            assert_eq!(zero_waste_row_bucket(rows, 64), bucket);
+        }
+        assert_eq!(zero_waste_row_bucket(65, 128), 96);
+        assert_eq!(zero_waste_row_bucket(96, 128), 96);
+        assert_eq!(zero_waste_row_bucket(97, 128), 128);
+        assert_eq!(zero_waste_row_bucket(128, 128), 128);
+        // Workspace clamp when max_rows is narrower than a ladder rung.
+        assert_eq!(zero_waste_row_bucket(20, 24), 24);
+        let glmf_projections = [
+            ProjectionThreshold { name: "trellis.m8", skinny_rows: 8 },
+            ProjectionThreshold { name: "trellis.m16", skinny_rows: 16 },
+            ProjectionThreshold { name: "trellis.m32", skinny_rows: 32 },
+            ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
+            ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: 64 },
+        ];
+        check_bucket_thresholds(&ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
+        check_bucket_thresholds(&WIDE_ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
     }
 }

@@ -80,6 +80,38 @@ impl<'a> FusedCombine<'a> {
         }
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::partial`].
+    ///
+    /// # Safety
+    /// As [`Self::partial`], plus `live_rows_ptr` (when non-null) points to a live 4-byte aligned `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn partial_live(
+        &self,
+        routed: *const f32,
+        shared: *const u16,
+        out: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return unsafe { self.partial(routed, shared, out, rows, hidden, stream) };
+        }
+        unsafe {
+            self.kernels.partial_live(
+                routed,
+                shared,
+                out,
+                rows,
+                hidden,
+                self.exchange,
+                live_rows_ptr,
+                stream,
+            )
+        }
+    }
+
     /// Both payloads summed in rank order into BF16 `out`.
     /// # Safety
     /// As [`RtxTp2Combine::sum`], on the current device.

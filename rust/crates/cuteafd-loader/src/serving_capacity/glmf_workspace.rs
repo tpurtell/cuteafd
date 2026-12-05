@@ -248,6 +248,9 @@ pub struct GlmfLaneBytes {
     pub route_ids: u64,
     pub route_weights: u64,
     pub wire: u64,
+    /// Shared 16-byte `DecodeStepHeader` (`live_rows`, `bucket_rows`, `flags`, `reserved`),
+    /// allocated on decode workspaces only (floored at 256 B).
+    pub step_header: Option<u64>,
 }
 
 impl GlmfLaneBytes {
@@ -257,7 +260,8 @@ impl GlmfLaneBytes {
             Some(self.delta), Some(self.shared), Some(self.positions), Some(self.kv_slots), Some(self.kda_slots),
             Some(self.seq_first), Some(self.pool_slots), Some(self.cache_lengths), Some(self.page_table),
             Some(self.pool_table), Some(self.ids), Some(self.select), Some(self.router_logits),
-            Some(self.route_ids), Some(self.route_weights), Some(self.wire), self.zero, self.sum, self.routed]
+            Some(self.route_ids), Some(self.route_weights), Some(self.wire), self.zero, self.sum, self.routed,
+            self.step_header]
             .into_iter()
     }
 
@@ -339,6 +343,7 @@ pub fn glmf_lane_bytes(cfg: &GlmNextConfig, rows: u64, decode: bool, shape: &Glm
         route_ids: route(t * topk * 4),
         route_weights: route(t * topk * 4),
         wire: route(t * (h + h / 32)),
+        step_header: decode.then_some(16),
     }
 }
 
@@ -585,7 +590,8 @@ mod tests {
             lane.device_bytes() + glmf_temporary_bytes(&cfg, rows, decode, &shape, scratch(&cfg, rows, decode))
                 .device_bytes()
         };
-        assert_eq!(unshared(64, true) + 2 * unshared(4096, false), 5_069_385_816);
+        // Decode adds one 256 B floored DecodeStepHeader allocation (#299).
+        assert_eq!(unshared(64, true) + 2 * unshared(4096, false), 5_069_385_816 + FLOOR);
     }
 
     #[test]
@@ -595,13 +601,13 @@ mod tests {
         let workspaces = |lanes: usize, rows: u64| glmf_step_workspaces(&cfg, lanes, rows, GLMF_DECODE_ROWS, &shape,
             scratch(&cfg, 64, true), scratch(&cfg, rows, false));
         let two = workspaces(2, 4096);
-        assert_eq!((two.decode, two.lane, two.prefill_temporaries), (94_955_520, 391_914_752, 1_993_850_880));
-        assert_eq!(two.device_bytes(), 2_872_635_904);
+        assert_eq!((two.decode, two.lane, two.prefill_temporaries), (94_955_520 + FLOOR, 391_914_752, 1_993_850_880));
+        assert_eq!(two.device_bytes(), 2_872_635_904 + FLOOR);
         // Four lanes of 2,048 rows hold the same rows in flight; the per-row temporaries halve,
         // the programs' scratch (laid out for 4,096 rows) does not.
         let four = workspaces(4, 2048);
         assert_eq!((four.lane, four.prefill_temporaries), (195_962_112, 1_688_969_216));
-        assert_eq!(four.device_bytes(), 2_567_773_184);
+        assert_eq!(four.device_bytes(), 2_567_773_184 + FLOOR);
         assert_eq!(workspaces(1, 4096).device_bytes(), two.device_bytes() - two.lane);
     }
 

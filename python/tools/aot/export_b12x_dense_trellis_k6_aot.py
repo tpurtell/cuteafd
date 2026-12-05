@@ -420,6 +420,31 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     return list(unique.values())
 
 
+def glmf_fused_k8_live_programs(*, max_rows=4096, f32_outputs=F32_OUTPUTS):
+    """Zero-waste ``*_live`` fused K8 decode programs for GLM 5.3 Flash bucketed graphs (#299)."""
+    from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
+
+    result = []
+    seen = set()
+    fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
+    for item in shapes_for(("glmf",)):
+        name, k, n, side = item[:4]
+        if _bits(item) != 8 or (k, n, side) in FUSED_K8_EXCLUDED:
+            continue
+        fused_odt = "raw_f32" if side == 2 else output_dtype(k, n, side, f32_outputs)
+        for codebook in _codebooks(name):
+            stem = f"trellis_{name}_{codebook}_k8_fused_live"
+            if stem in seen:
+                continue
+            seen.add(stem)
+            params = dict(input_features=k, output_features=n, bits=8, codebook=codebook,
+                          sharded_side=side, max_rows=fused_rows,
+                          input_dtype="bf16", output_dtype=fused_odt, live_rows=True)
+            result.append((stem, "trellis_linear_fused", params,
+                           partial(compile_trellis_linear_fused_aot, **params)))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)

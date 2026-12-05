@@ -326,9 +326,10 @@ pub fn fp8_base_record(name: &str) -> crate::MlaKvLayout {
     use crate::{MlaKvLayout, PhysicalKvLayout};
     if !matches!(program_namespace(name), Some("glm" | "glm2" | "glm_stage" | "glm2_stage"
         | "glmf" | "glmf2" | "ml4" | "ml42")) { return MlaKvLayout::Fp8; }
-    let stem = name.rsplit_once("_m")
+    let base = name.strip_suffix("_live").unwrap_or(name);
+    let stem = base.rsplit_once("_m")
         .filter(|(_, rows)| !rows.is_empty() && rows.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(name, |(stem, _)| stem);
+        .map_or(base, |(stem, _)| stem);
     MlaKvLayout::ALL.iter().copied()
         .find(|record| *record != MlaKvLayout::Fp8 && stem.ends_with(record.fp8_base_program_suffix(true)))
         .unwrap_or(MlaKvLayout::Fp8)

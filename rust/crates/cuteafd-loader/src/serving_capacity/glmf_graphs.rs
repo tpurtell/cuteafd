@@ -1,5 +1,11 @@
-//! GLM Flash exact-row decode graph geometry and admission.
+//! GLM Flash decode graph geometry and admission (exact-row and zero-waste `*d_live_rows` buckets).
 pub const DECODE_ROWS: usize = 64;
+
+/// Zero-waste `*d_live_rows` bucket ladder for `DECODE_ROWS = 64` (#299).
+pub const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
+
+/// Extended zero-waste bucket ladder for `--decode-rows 128`.
+pub const WIDE_ZERO_WASTE_ROW_BUCKETS: [usize; 9] = [1, 4, 8, 16, 32, 48, 64, 96, 128];
 
 pub fn verify_budget(decode_rows: usize, sms: usize) -> usize {
     if decode_rows <= DECODE_ROWS { decode_rows } else { (3 * sms / 4).clamp(DECODE_ROWS, decode_rows) }

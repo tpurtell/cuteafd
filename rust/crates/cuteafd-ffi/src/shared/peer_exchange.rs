@@ -480,6 +480,50 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::peer_add_bf16`].
+    ///
+    /// # Safety
+    /// As [`Self::peer_add_bf16`], plus `live_rows_ptr` (when non-null) points to a live 4-byte
+    /// aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn peer_add_bf16_live(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        out: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        live_rows_ptr: *const u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        type F = unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const u32,
+            *mut c_void,
+        ) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_peer_add_bf16_live_async") }?;
+        let status = unsafe {
+            f(
+                a,
+                b,
+                out,
+                u32::try_from(rows)?,
+                u32::try_from(hidden)?,
+                live_rows_ptr,
+                stream,
+            )
+        };
+        ensure!(
+            status == 0,
+            "live BF16 add of {rows}x{hidden} elements failed with CUDA error {status}"
+        );
+        Ok(())
+    }
+
     /// Pushes `bytes` from local `source` to peer `destination` and publishes
     /// the next sequence to the peer's `flag` (see `cuteafd_peer_push_signal`).
     ///

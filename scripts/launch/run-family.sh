@@ -2129,6 +2129,15 @@ case $family in
   glm5|glm5_flash|qwen4|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
+if [[ $family == glm5_flash ]]; then
+  decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
+  if [[ -n "$decode_graph_buckets" ]]; then
+    case "$decode_graph_buckets" in
+      auto|on|off) family_args+=(--decode-graph-buckets "$decode_graph_buckets") ;;
+      *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
+    esac
+  fi
+fi
 if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
   # Text-only frozen daemons can predate the optional media-cache flag.
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")

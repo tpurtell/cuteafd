@@ -536,6 +536,31 @@ impl<'a> Projection<'a> {
         let b=scratch.buffers(input,weights);
         self.program.local(rows,b,output,stream)?;Ok(())
     }
+    pub(crate) fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        live_rows_ptr:*const u32,stream:*mut c_void)->Result<Buffer> {
+        ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
+        let policy=self.program.policy();
+        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
+            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            "trellis projection and resident weight geometry/width/codebook differ");
+        let b=scratch.buffers(input,weights);
+        self.program.core_live(rows,b,live_rows_ptr,stream)?;Ok(b.accumulator)
+    }
+    pub(crate) fn local_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
+        let policy=self.program.policy();
+        let side=match weights.side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
+            cuteafd_loader::formats::dense_trellis::TrellisSide::Input=>2};
+        ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
+        ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
+            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            "trellis projection and resident weight geometry/width/codebook differ");
+        let b=scratch.buffers(input,weights);
+        self.program.local_live(rows,b,output,live_rows_ptr,stream)?;Ok(())
+    }
     /// Rank-local core + `H128/svh` egress for an input-split projection whose
     /// caller sums each rank's BF16 partial through a later FFN exchange.
     /// Keeps the pre-egress accumulator in F32 without a pre-H128 BF16 narrow.
@@ -551,6 +576,11 @@ impl<'a> Projection<'a> {
     pub(crate) fn reduced(&self,add:&Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
         weights:&CoreWeights<'_>,output:Buffer,stream:*mut c_void)->Result<()> {
         self.program.reduce_output(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,stream)?;Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduced_live(&self,add:&Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,reduced:Buffer,
+        weights:&CoreWeights<'_>,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        self.program.reduce_output_live(add,rows,rank0,rank1,reduced,weights.svh.buffer,output,live_rows_ptr,stream)?;Ok(())
     }
 }
 

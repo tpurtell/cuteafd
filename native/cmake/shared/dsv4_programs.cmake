@@ -274,6 +274,10 @@ set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometr
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --p3c-k3-kv)
 endif()
+if(CUTEAFD_GLMF_LIVE_ROWS AND NOT context_split_aot STREQUAL "only"
+   AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|glmf|glmf2|glmf_stage|glmf2_stage|dense_trellis_k6)")
+  list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --glmf-live-rows on)
+endif()
 if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")

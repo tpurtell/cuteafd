@@ -1413,3 +1413,35 @@ def test_expanded_channel_siblings_keep_explicit_contract_and_row128_fallback(ex
     assert 'kda_channel: false' in weights
     engine = (ROOT / 'rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs').read_text()
     assert 'layer.kda_channel && !self.precise_attention(layer)' in engine
+
+
+def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
+    live = exporter.glmf_live_decode_programs(GEOMETRY, 64, 128, 131072, kv_caches=("fp8", "bf16", "i8", "i4"))
+    live_map = {stem: (op, params, thunk) for stem, op, params, thunk in live}
+    assert len(live_map) == len(live)
+    for stem, (_, params, thunk) in live_map.items():
+        assert stem.endswith("_live"), stem
+        assert params.get("live_rows") is True, stem
+        call = thunk()
+        assert call[3].get("live_rows") is True, (stem, call)
+    for required in (
+        "mhc_pre_live", "mhc_post_live", "head_live", "add_live", "router_scores_live",
+        "expert_input_quant_live", "index_expand_live", "index_expand_owned_live",
+        "kda_m64_live", "kda_w8_m64_live", "mla_producer_m64_live", "o_m64_live",
+        "sparse_mla_decode_m64_live", "sparse_mla_decode_m64_bf16_live",
+        "index_producer_c_m64_live", "index_topk_decode_m64_live", "mhc_post_pre_m64_live",
+        "ffn_i2048_m64_live", "ffn_i12288_m64_live", "kda_w8_m128_live",
+        "mla_producer_kvi8_m64_live", "sparse_mla_decode_kvi8_m64_live",
+    ):
+        assert required in live_map, required
+    split_live = exporter.glmf_head_split_live_programs(GEOMETRY, 64, 131072)
+    split_stems = {stem for stem, *_ in split_live}
+    assert {"add_fp32_live", "join_heads_live", "kda_w8_m64_live", "kda_w8_norm_m64_live",
+            "kda_w8_f32_m64_live", "mla_producer_m64_live", "o_m64_live",
+            "sparse_mla_decode_m64_live"} <= split_stems
+    stage_live = exporter.glmf_stage_live_programs(GEOMETRY, 64)
+    stage_stems = {stem for stem, *_ in stage_live}
+    assert {"kda_core_m64_live", "rank_norm_m64_live", "absorb_m64_live", "values_m64_live",
+            "swiglu_i2048_m64_live", "kda_projected_m64_live", "absorb_fp8_m64_live",
+            "values_fp8_m64_live", "index_projected_c_m64_live", "index_projected_keys_m64_live",
+            "fp8_linear_k4096_n2048_m64_live"} <= stage_stems

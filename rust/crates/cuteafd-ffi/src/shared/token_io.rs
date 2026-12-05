@@ -29,6 +29,25 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::cuda_embed_gather_bf16_async`].
+    ///
+    /// # Safety
+    /// As [`Self::cuda_embed_gather_bf16_async`], plus `live_rows_ptr` (when non-null) points to
+    /// a live 4-byte aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cuda_embed_gather_bf16_live_async(&self, table: *const c_void, vocab: usize, hidden: usize,
+        ids: *const c_void, index: *const c_void, rows: usize, copies: usize, fallback: *const c_void,
+        out: *mut c_void, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type F = unsafe extern "C" fn(*const u16, usize, usize, *const u32, *const u32, usize, usize, *const u16,
+            *mut u16, *const u32, *mut c_void) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_cuda_embed_gather_bf16_live_async") }?;
+        // SAFETY: the caller's contract.
+        let status = unsafe { f(table.cast(), vocab, hidden, ids.cast(), index.cast(), rows, copies, fallback.cast(),
+            out.cast(), live_rows_ptr, stream) };
+        ensure!(status == 0, "live embedding gather of {rows} rows x {copies} (hidden {hidden}) failed with {status}");
+        Ok(())
+    }
+
     /// Greedy token of each of `rows` FP32 logits rows (`stride` floats apart):
     /// the lowest id among the largest values, NaN never chosen. `status[r]`
     /// is 1 when row `r` holds a non-finite logit; `logprob` (nullable) gets
@@ -59,6 +78,25 @@ impl NativeLibrary {
         // SAFETY: the caller's contract.
         let code = unsafe { f(logits.cast(), rows, vocab, stride, ids.cast(), logprob.cast(), status.cast(), stream) };
         ensure!(code == 0, "greedy selection of {rows} rows x {vocab} failed with {code}");
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::cuda_logits_greedy_f32_async`].
+    ///
+    /// # Safety
+    /// As [`Self::cuda_logits_greedy_f32_async`], plus `live_rows_ptr` (when non-null) points to
+    /// a live 4-byte aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cuda_logits_greedy_f32_live_async(&self, logits: *const c_void, rows: usize, vocab: usize,
+        stride: usize, ids: *mut c_void, logprob: *mut c_void, status: *mut c_void,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type F = unsafe extern "C" fn(*const f32, usize, usize, usize, *mut u32, *mut f32, *mut u32,
+            *const u32, *mut c_void) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_cuda_logits_greedy_f32_live_async") }?;
+        // SAFETY: the caller's contract.
+        let code = unsafe { f(logits.cast(), rows, vocab, stride, ids.cast(), logprob.cast(), status.cast(),
+            live_rows_ptr, stream) };
+        ensure!(code == 0, "live greedy selection of {rows} rows x {vocab} failed with {code}");
         Ok(())
     }
 }

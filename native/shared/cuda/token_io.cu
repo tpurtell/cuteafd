@@ -18,11 +18,15 @@ constexpr int kSelectThreads = 1024;
 // One block per input row: `copies` contiguous copies of table[ids[row]] (with
 // `index`, table[ids[index[row]]]), or of `fallback` for an id outside the
 // table (zeros without one).
+template <bool LiveGuard = false>
 __global__ void __launch_bounds__(kGatherThreads) embed_gather_bf16_kernel(
     const uint16_t* __restrict__ table, size_t vocab, size_t hidden, const uint32_t* __restrict__ ids,
     const uint32_t* __restrict__ index, size_t copies, const uint16_t* __restrict__ fallback,
-    uint16_t* __restrict__ out, int vectorized) {
+    uint16_t* __restrict__ out, int vectorized, const uint32_t* __restrict__ live_rows_ptr = nullptr) {
   const size_t row = blockIdx.x;
+  if constexpr (LiveGuard) {
+    if (live_rows_ptr != nullptr && row >= *live_rows_ptr) return;
+  }
   const uint32_t token = ids[index != nullptr ? index[row] : row];
   const uint16_t* source = token < vocab ? table + static_cast<size_t>(token) * hidden : fallback;
   uint16_t* destination = out + row * copies * hidden;
@@ -78,10 +82,14 @@ __device__ __forceinline__ Lse lse_merge(Lse a, Lse b) {
 // One block per row. `out_status[row]` is 1 when the row holds a non-finite
 // logit (the host argmax refuses such a row), else 0. `out_logprob` (nullable)
 // receives log_softmax(row)[id].
-template <bool LogProb>
+template <bool LogProb, bool LiveGuard = false>
 __global__ void __launch_bounds__(kSelectThreads) logits_greedy_f32_kernel(
     const float* __restrict__ logits, size_t stride, size_t vocab, uint32_t* __restrict__ out_ids,
-    float* __restrict__ out_logprob, uint32_t* __restrict__ out_status, int vectorized) {
+    float* __restrict__ out_logprob, uint32_t* __restrict__ out_status, int vectorized,
+    const uint32_t* __restrict__ live_rows_ptr = nullptr) {
+  if constexpr (LiveGuard) {
+    if (live_rows_ptr != nullptr && blockIdx.x >= *live_rows_ptr) return;
+  }
   __shared__ uint64_t warp_best[kSelectThreads / 32];
   __shared__ int warp_invalid[kSelectThreads / 32];
   __shared__ Lse warp_lse[kSelectThreads / 32];
@@ -190,6 +198,33 @@ extern "C" cuteafd_status_t cuteafd_cuda_embed_gather_bf16_async(
   return status_from_cuda(cudaGetLastError());
 }
 
+extern "C" cuteafd_status_t cuteafd_cuda_embed_gather_bf16_live_async(
+    const uint16_t* table, size_t vocab, size_t hidden, const uint32_t* token_ids,
+    const uint32_t* index, size_t rows, size_t copies, const uint16_t* fallback, uint16_t* out,
+    const uint32_t* live_rows_ptr, void* cuda_stream) {
+  if (live_rows_ptr == nullptr) {
+    return cuteafd_cuda_embed_gather_bf16_async(
+        table, vocab, hidden, token_ids, index, rows, copies, fallback, out, cuda_stream);
+  }
+  if (table == nullptr || token_ids == nullptr || out == nullptr || rows == 0 || vocab == 0 ||
+      hidden == 0 || copies == 0 || rows > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 != 0) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  size_t ignored = 0;
+  if (!checked_mul(vocab, hidden, &ignored) || !checked_mul(rows, copies, &ignored) ||
+      !checked_mul(ignored, hidden, &ignored)) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  const int vectorized = hidden % 8 == 0 && aligned(table) && aligned(out) &&
+                         (fallback == nullptr || aligned(fallback));
+  embed_gather_bf16_kernel<true><<<static_cast<int>(rows), kGatherThreads, 0,
+                                   reinterpret_cast<cudaStream_t>(cuda_stream)>>>(
+      table, vocab, hidden, token_ids, index, copies, fallback, out, vectorized, live_rows_ptr);
+  return status_from_cuda(cudaGetLastError());
+}
+
 // Final-logit soft cap in place: x = tanh(x / cap) * cap in FP32 (Gemma 2,
 // Mistral Large 4: `logits / c; tanh; * c`, each an FP32 op, as the reference).
 __global__ void logits_softcap_f32_kernel(float* __restrict__ logits, size_t rows, size_t vocab,
@@ -231,6 +266,32 @@ extern "C" cuteafd_status_t cuteafd_cuda_logits_greedy_f32_async(
   } else {
     logits_greedy_f32_kernel<false><<<static_cast<int>(rows), kSelectThreads, 0, stream>>>(
         logits, stride, vocab, out_ids, out_logprob, out_status, vectorized);
+  }
+  return status_from_cuda(cudaGetLastError());
+}
+
+extern "C" cuteafd_status_t cuteafd_cuda_logits_greedy_f32_live_async(
+    const float* logits, size_t rows, size_t vocab, size_t stride, uint32_t* out_ids,
+    float* out_logprob, uint32_t* out_status, const uint32_t* live_rows_ptr, void* cuda_stream) {
+  if (live_rows_ptr == nullptr) {
+    return cuteafd_cuda_logits_greedy_f32_async(
+        logits, rows, vocab, stride, out_ids, out_logprob, out_status, cuda_stream);
+  }
+  if (logits == nullptr || out_ids == nullptr || out_status == nullptr || rows == 0 || vocab == 0 ||
+      stride < vocab || vocab > std::numeric_limits<uint32_t>::max() ||
+      rows > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+      reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 != 0) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  const int vectorized =
+      vocab % 4 == 0 && stride % 4 == 0 && reinterpret_cast<uintptr_t>(logits) % 16 == 0;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+  if (out_logprob != nullptr) {
+    logits_greedy_f32_kernel<true, true><<<static_cast<int>(rows), kSelectThreads, 0, stream>>>(
+        logits, stride, vocab, out_ids, out_logprob, out_status, vectorized, live_rows_ptr);
+  } else {
+    logits_greedy_f32_kernel<false, true><<<static_cast<int>(rows), kSelectThreads, 0, stream>>>(
+        logits, stride, vocab, out_ids, out_logprob, out_status, vectorized, live_rows_ptr);
   }
   return status_from_cuda(cudaGetLastError());
 }

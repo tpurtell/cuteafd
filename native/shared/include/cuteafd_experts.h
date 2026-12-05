@@ -276,6 +276,14 @@ int32_t cuteafd_rtx_tp2_partial_async(const float* routed, const uint16_t* share
     void* out, uint64_t count, uint32_t dtype, void* stream);
 int32_t cuteafd_rtx_tp2_sum_async(const void* rank0, const void* rank1, uint16_t* out,
     uint64_t count, uint32_t dtype, void* stream);
+// Zero-waste `*live_rows_ptr` variants for bucketed decode CUDA graphs: skip
+// elements past `min(rows, *live_rows_ptr) * hidden` when `live_rows_ptr` is non-null.
+int32_t cuteafd_add_tp2_shared_live_async(const uint16_t* a, const uint16_t* b,
+    uint16_t* output, uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr, void* stream);
+int32_t cuteafd_rtx_tp2_partial_live_async(const float* routed, const uint16_t* shared,
+    void* out, uint32_t rows, uint32_t hidden, uint32_t dtype, const uint32_t* live_rows_ptr, void* stream);
+int32_t cuteafd_rtx_tp2_sum_live_async(const void* rank0, const void* rank1, uint16_t* out,
+    uint32_t rows, uint32_t hidden, uint32_t dtype, const uint32_t* live_rows_ptr, void* stream);
 #ifdef __cplusplus
 }
 #endif

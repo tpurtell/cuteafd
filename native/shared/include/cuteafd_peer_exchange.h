@@ -20,6 +20,10 @@ int32_t cuteafd_peer_exchange_initialize(void);
 // even: the same bits whichever order a GPU passes the two partials in).
 // `out` must not overlap `a` or `b`.
 int32_t cuteafd_peer_add_bf16_async(const void* a, const void* b, void* out, uint64_t count, void* stream);
+// Zero-waste bucketed-graph variant: adds only `min(rows, *live_rows_ptr) * hidden`
+// elements when `live_rows_ptr` is non-null.
+int32_t cuteafd_peer_add_bf16_live_async(const void* a, const void* b, void* out,
+    uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr, void* stream);
 
 // On A's stream: copy `bytes` (16-byte aligned, at most 2^40) from local
 // `source` to peer `destination`, then publish the next sequence to the peer

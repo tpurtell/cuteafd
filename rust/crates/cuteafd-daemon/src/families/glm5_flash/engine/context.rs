@@ -387,10 +387,10 @@ impl<'a> GlmfEngine<'a> {
                 Scalar::I32(rank as i32), Scalar::I32(admitted)])
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn context_local_merge_and_partials(&self, rank: usize, w: &Workspace<'_>, index: usize,
-        rows: Scalar, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
+        rows: Scalar, t: usize, tables: &StepTables, peer_scores: *mut c_void, peer_indices: *mut c_void,
         assembled_query: *mut c_void) -> Result<()> {
-        let t = tables.positions.len();
         let split = self.context.as_ref().context("context split")?;
         let own = &split.ranks[rank];
         let k = self.cfg.index_topk / KPOOL;

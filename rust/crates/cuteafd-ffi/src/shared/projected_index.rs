@@ -41,6 +41,7 @@ pub struct Layout {
     pub capacity: usize,
     pub replay_rows: usize,
     pub scratch: usize,
+    pub live_rows: bool,
 }
 impl Layout {
     pub fn query_bytes(self, rows: usize) -> Option<usize> {
@@ -84,14 +85,24 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         .strip_prefix("glmf_stage_index_projected_c_m")
         .or_else(|| spec.name.strip_prefix("glmf2_stage_index_projected_c_m"))
         .ok_or(IndexError::Invalid("unknown projected table"))?;
+    let (suffix, live_rows) = suffix
+        .strip_suffix("_live")
+        .map_or((suffix, false), |s| (s, true));
     let capacity: usize = suffix
         .parse()
         .map_err(|_| IndexError::Invalid("capacity"))?;
     if !matches!(capacity, 64 | 128 | 4096) || spec.capacity_rows as usize != capacity {
         return Err(IndexError::Invalid("capacity disagrees with table"));
     }
+    if live_rows && capacity > 128 {
+        return Err(IndexError::Invalid("live_rows only applies to decode index"));
+    }
     let replay_rows = if capacity == 128 { 128 } else { 64 };
     let g = &spec.geometry;
+    let mut expected_pointers: Vec<&str> = POINTERS.to_vec();
+    if live_rows {
+        expected_pointers.push("live_rows_ptr");
+    }
     if [
         ("hidden", 4096),
         ("index_heads", HEADS),
@@ -106,12 +117,13 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     .any(|&(k, v)| g[k].as_u64() != Some(v as u64))
         || g["index_norm_eps"].as_f64() != Some(1e-6)
         || g["projected_inputs"].as_bool() != Some(true)
+        || g["live_rows"].as_bool().unwrap_or(false) != live_rows
         || spec.scalar_kinds != b"ii"
         || spec
             .pointers
             .iter()
             .map(String::as_str)
-            .ne(POINTERS.iter().copied())
+            .ne(expected_pointers.iter().copied())
     {
         return Err(IndexError::Invalid("geometry, arithmetic or ABI"));
     }
@@ -123,6 +135,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         capacity,
         replay_rows,
         scratch,
+        live_rows,
     })
 }
 
@@ -144,8 +157,14 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<L
     let pointers = entry["pointers"]
         .as_array()
         .ok_or(IndexError::Invalid("pointer metadata"))?;
-    if pointers.len() != POINTERS.len()
-        || pointers.iter().zip(POINTERS).zip(l.pointer_contract()).any(
+    let mut expected_names: Vec<&str> = POINTERS.to_vec();
+    let mut contract = l.pointer_contract();
+    if l.live_rows {
+        expected_names.push("live_rows_ptr");
+        contract.push(("int32", "[1]".into(), "in"));
+    }
+    if pointers.len() != expected_names.len()
+        || pointers.iter().zip(&expected_names).zip(contract).any(
             |((p, n), (dtype, shape, role))| {
                 p["name"] != *n || p["dtype"] != dtype || p["shape"] != shape || p["role"] != role
             },
@@ -188,8 +207,12 @@ pub struct ProjectedIndex<'a> {
 impl<'a> ProjectedIndex<'a> {
     pub fn bind(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let layout = layout(programs.spec(name)?)?;
+        let mut expected: Vec<&str> = POINTERS.to_vec();
+        if layout.live_rows {
+            expected.push("live_rows_ptr");
+        }
         Ok(Self {
-            program: programs.program(name, POINTERS)?,
+            program: programs.program(name, &expected)?,
             layout,
         })
     }
@@ -198,12 +221,43 @@ impl<'a> ProjectedIndex<'a> {
     /// offsets describe contiguous ordered sequences; retain storage and stream
     /// until queued work completes. Speculative tails are committed separately.
     pub unsafe fn launch(&self, w: Weights, b: Batch, stream: *mut c_void) -> Result<()> {
+        if self.layout.live_rows {
+            return Err(IndexError::Invalid("live_rows index program requires launch_live"));
+        }
         let items = self.layout.operands(w, b)?;
         // SAFETY: extents/devices/disjoint writers checked below; metadata values
         // and graph/stream lifetimes belong to the caller's contract.
         unsafe {
             self.program.launch(
                 &items.map(|(b, _)| b.ptr),
+                &[
+                    Scalar::I32(b.rows as i32),
+                    Scalar::I32(i32::from(b.speculative)),
+                ],
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` launch for `*_live` compact index programs.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` points to a live 4-byte aligned `u32`.
+    pub unsafe fn launch_live(&self, w: Weights, b: Batch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if !self.layout.live_rows {
+            return unsafe { self.launch(w, b, stream) };
+        }
+        if live_rows_ptr.is_null() || live_rows_ptr as usize % 4 != 0 {
+            return Err(IndexError::Invalid("invalid live_rows_ptr"));
+        }
+        let items = self.layout.operands(w, b)?;
+        let mut ptrs: Vec<*mut c_void> = items.iter().map(|(b, _)| b.ptr).collect();
+        ptrs.push(live_rows_ptr.cast_mut().cast());
+        unsafe {
+            self.program.launch(
+                &ptrs,
                 &[
                     Scalar::I32(b.rows as i32),
                     Scalar::I32(i32::from(b.speculative)),
@@ -282,6 +336,7 @@ const KEY_ALIGNMENTS: [usize; 11] = [16, 16, 8, 8, 16, 16, 16, 16, 16, 16, 16];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeysLayout {
     pub capacity: usize,
+    pub live_rows: bool,
 }
 impl KeysLayout {
     fn pointer_contract(self) -> [(&'static str, &'static str, &'static str); 11] {
@@ -308,10 +363,20 @@ impl KeysLayout {
             .strip_prefix("glmf_stage_index_projected_keys_m")
             .or_else(|| spec.name.strip_prefix("glmf2_stage_index_projected_keys_m"))
             .ok_or(IndexError::Invalid("unknown token-key table"))?;
+        let (suffix, live_rows) = suffix
+            .strip_suffix("_live")
+            .map_or((suffix, false), |s| (s, true));
         let capacity = suffix
             .parse()
             .map_err(|_| IndexError::Invalid("capacity"))?;
+        if live_rows && capacity > 128 {
+            return Err(IndexError::Invalid("live_rows only applies to decode index keys"));
+        }
         let g = &spec.geometry;
+        let mut expected_pointers: Vec<&str> = KEY_POINTERS.to_vec();
+        if live_rows {
+            expected_pointers.push("live_rows_ptr");
+        }
         if !matches!(capacity, 64 | 128 | 4096)
             || spec.capacity_rows as usize != capacity
             || [
@@ -327,17 +392,18 @@ impl KeysLayout {
             .any(|&(key, value)| g[key].as_u64() != Some(value as u64))
             || g["index_norm_eps"].as_f64() != Some(1e-6)
             || g["projected_inputs"].as_bool() != Some(true)
+            || g["live_rows"].as_bool().unwrap_or(false) != live_rows
             || spec.scalar_kinds != b"i"
             || !spec.scratch.is_empty()
             || spec
                 .pointers
                 .iter()
                 .map(String::as_str)
-                .ne(KEY_POINTERS.iter().copied())
+                .ne(expected_pointers.iter().copied())
         {
             return Err(IndexError::Invalid("token-key geometry, arithmetic or ABI"));
         }
-        Ok(Self { capacity })
+        Ok(Self { capacity, live_rows })
     }
     fn operands(self, w: Weights, b: KeysBatch) -> Result<[(Buffer, usize); 11]> {
         if b.rows == 0 || b.rows > self.capacity || b.record_slots == 0 || b.pool_pages == 0 {
@@ -378,20 +444,26 @@ pub fn validate_keys_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Res
     let pointers = entry["pointers"]
         .as_array()
         .ok_or(IndexError::Invalid("pointer metadata"))?;
+    let mut expected_names: Vec<&str> = KEY_POINTERS.to_vec();
+    let mut contract: Vec<(&str, &str, &str)> = layout.pointer_contract().to_vec();
+    if layout.live_rows {
+        expected_names.push("live_rows_ptr");
+        contract.push(("int32", "[1]", "in"));
+    }
     if entry["op"] != "index_producer"
         || scalars.len() != 1
         || scalars[0]["name"] != "rows"
         || scalars[0]["type"] != "int32"
-        || pointers.len() != KEY_POINTERS.len()
+        || pointers.len() != expected_names.len()
         || pointers
             .iter()
-            .zip(KEY_POINTERS)
-            .zip(layout.pointer_contract())
+            .zip(&expected_names)
+            .zip(&contract)
             .any(|((p, name), (dtype, shape, role))| {
                 p["name"] != *name
-                    || p["dtype"] != dtype
-                    || p["shape"] != shape
-                    || p["role"] != role
+                    || p["dtype"] != *dtype
+                    || p["shape"] != *shape
+                    || p["role"] != *role
             })
     {
         return Err(IndexError::Invalid("token-key exported ABI"));
@@ -420,8 +492,12 @@ pub struct ProjectedKeys<'a> {
 impl<'a> ProjectedKeys<'a> {
     pub fn bind(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let layout = KeysLayout::from_spec(programs.spec(name)?)?;
+        let mut expected: Vec<&str> = KEY_POINTERS.to_vec();
+        if layout.live_rows {
+            expected.push("live_rows_ptr");
+        }
         Ok(Self {
-            program: programs.program(name, KEY_POINTERS)?,
+            program: programs.program(name, &expected)?,
             layout,
         })
     }
@@ -431,6 +507,9 @@ impl<'a> ProjectedKeys<'a> {
     /// this launch. Pool slots address admitted pages; negative slots skip writes.
     /// Retain all buffers and the stream until queued work and graph use complete.
     pub unsafe fn launch(&self, w: Weights, b: KeysBatch, stream: *mut c_void) -> Result<()> {
+        if self.layout.live_rows {
+            return Err(IndexError::Invalid("live_rows index keys program requires launch_live"));
+        }
         let items = self.layout.operands(w, b)?;
         // SAFETY: extents, device and writable aliases are checked; device slot
         // values and graph/stream lifetimes are the caller's contract.
@@ -440,6 +519,27 @@ impl<'a> ProjectedKeys<'a> {
                 &[Scalar::I32(b.rows as i32)],
                 stream,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` launch for `*_live` token-key index programs.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` points to a live 4-byte aligned `u32`.
+    pub unsafe fn launch_live(&self, w: Weights, b: KeysBatch, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if !self.layout.live_rows {
+            return unsafe { self.launch(w, b, stream) };
+        }
+        if live_rows_ptr.is_null() || live_rows_ptr as usize % 4 != 0 {
+            return Err(IndexError::Invalid("invalid live_rows_ptr"));
+        }
+        let items = self.layout.operands(w, b)?;
+        let mut ptrs: Vec<*mut c_void> = items.iter().map(|(buffer, _)| buffer.ptr).collect();
+        ptrs.push(live_rows_ptr.cast_mut().cast());
+        unsafe {
+            self.program.launch(&ptrs, &[Scalar::I32(b.rows as i32)], stream)?;
         }
         Ok(())
     }
@@ -462,7 +562,7 @@ mod tests {
         super::super::projected_buffers::assert_operand_contract(
             "projected_index_keys",
             KEY_POINTERS,
-            KeysLayout { capacity: 128 }.pointer_contract(),
+            KeysLayout { capacity: 128, live_rows: false }.pointer_contract(),
             &KEY_ALIGNMENTS,
         );
     }
@@ -471,6 +571,7 @@ mod tests {
             capacity,
             replay_rows: if capacity == 128 { 128 } else { 64 },
             scratch: (capacity * KEY_ROW_BYTES).div_ceil(1024) * 1024,
+            live_rows: false,
         };
         let spec = ProgramSpec {
             name: format!("{prefix}_index_projected_c_m{capacity}"),
@@ -491,7 +592,7 @@ mod tests {
         )
     }
     fn keys_fixture(prefix: &str, capacity: usize) -> (ProgramSpec, serde_json::Value) {
-        let layout = KeysLayout { capacity };
+        let layout = KeysLayout { capacity, live_rows: false };
         let spec = ProgramSpec {
             name: format!("{prefix}_index_projected_keys_m{capacity}"),
             capacity_rows: capacity as u32,
@@ -569,7 +670,7 @@ mod tests {
             query_fp8: compact.query_fp8,
             head_weights: compact.head_weights,
         };
-        let layout = KeysLayout { capacity: 128 };
+        let layout = KeysLayout { capacity: 128, live_rows: false };
         assert!(layout.operands(weights, batch).is_ok());
         let mut subrow = batch;
         subrow.slots.ptr = subrow.slots.ptr.wrapping_byte_add(8);

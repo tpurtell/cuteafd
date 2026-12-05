@@ -2745,6 +2745,27 @@ impl NativeLibrary {
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("DeepSeek V4 router select failed with {status}"))); }
         Ok(())
     }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select`]: masks padded rows
+    /// `row >= *live_rows_ptr` to `ids = UINT32_MAX, routing = 0.0f` before reading logits/bias.
+    ///
+    /// # Safety
+    /// As [`Self::router_select`], plus `live_rows_ptr` (when non-null) points to a live 4-byte
+    /// aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_select_live(&self, logits: *mut c_void, bias: *const c_void, tid2eid: *const c_void,
+        tokens: *const c_void, ids: *mut c_void, routing: *mut c_void, rows: usize, experts: usize, topk: usize,
+        route_scale: f32, sigmoid: bool, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *const c_void, *mut c_void,
+            *mut c_void, i32, i32, i32, f32, i32, *const u32, *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_select_live") }?;
+        let status = unsafe {
+            select(logits, bias, tid2eid, tokens, ids, routing, i32::try_from(rows)?, i32::try_from(experts)?,
+                i32::try_from(topk)?, route_scale, i32::from(sigmoid), live_rows_ptr, stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("live router select failed with {status}"))); }
+        Ok(())
+    }
 }
 
 impl NativeLibrary {
@@ -2768,6 +2789,26 @@ impl NativeLibrary {
                 route_scale, i32::from(round_bf16), stream)
         };
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("softmax router select failed with {status}"))); }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select_softmax`].
+    ///
+    /// # Safety
+    /// As [`Self::router_select_softmax`], plus `live_rows_ptr` (when non-null) points to a live
+    /// 4-byte aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_select_softmax_live(&self, logits: *const c_void, ids: *mut c_void, routing: *mut c_void,
+        rows: usize, experts: usize, topk: usize, route_scale: f32, round_bf16: bool,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type Select = unsafe extern "C" fn(*const c_void, *mut c_void, *mut c_void, i32, i32, i32, f32, i32,
+            *const u32, *mut c_void) -> i32;
+        let select = *unsafe { self.lib.get::<Select>(b"cuteafd_router_select_softmax_live") }?;
+        let status = unsafe {
+            select(logits, ids, routing, i32::try_from(rows)?, i32::try_from(experts)?, i32::try_from(topk)?,
+                route_scale, i32::from(round_bf16), live_rows_ptr, stream)
+        };
+        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("live softmax router select failed with {status}"))); }
         Ok(())
     }
 }

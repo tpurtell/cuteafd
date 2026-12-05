@@ -66,6 +66,10 @@ pub(crate) struct EngineArgs {
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`):
+    /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
+    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: engine::DecodeGraphBuckets,
     /// Packed prefill arithmetic policy. Unset: unrestricted serving, exact --packed-check.
     #[arg(long, value_enum)]
     pub prefill_packing: Option<crate::shared::prefill_packing::PackingMode>,
@@ -1055,7 +1059,13 @@ mod draft_cli_tests {
         // Start-up loads all 16 with 128 rows and none with 64 (`glmf_startup_program`).
         for name in &stems {
             assert!(glmf_startup_program(name, false, true) && !glmf_startup_program(name, false, false), "{name}");
+            let live = format!("{name}_live");
+            assert!(glmf_startup_program(&live, false, true) && !glmf_startup_program(&live, false, false), "{live}");
         }
+        assert!(glmf_startup_program("glmf_kda_m64_live", false, false));
+        assert!(glmf_startup_program("glmf2_kda_m64_live", true, false));
+        assert!(!glmf_startup_program("glmf2_kda_m64_live", false, false));
+        assert!(!glmf_startup_program("glmf_mla_producer_kvi8_m64_live", false, false));
     }
 
     /// The selector and sampler `--decode-rows 128` adds where the serving loop makes them after the pool:
@@ -1755,9 +1765,10 @@ fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::
 /// Every program a step can launch inside a decode graph capture is loaded; the engine launches no
 /// other family's program.
 pub(crate) fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
+    let base = name.strip_suffix("_live").unwrap_or(name);
     cuteafd_core::coordinator_programs::fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
-        && ((name.starts_with("glmf_") && (wide || !name.ends_with("_m128")))
-            || (split && name.starts_with("glmf2_")))
+        && ((base.starts_with("glmf_") && (wide || !base.ends_with("_m128")))
+            || (split && base.starts_with("glmf2_")))
 }
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
@@ -3110,6 +3121,7 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing.unwrap_or_default())?;
         probe("packing")?;
+        engine.set_decode_graph_buckets(args.decode_graph_buckets)?;
         if let Some(dump) = crate::shared::selection_dump::shared("glm5_flash")? {
             engine.attach_selection_dump(dump)?;
         }

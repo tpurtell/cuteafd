@@ -462,6 +462,31 @@ impl<'a> TokenEmbedding<'a> {
             ids, index, rows, copies, fallback, out, stream) }
     }
 
+    /// Whether [`Self::gather_live`] can run directly inside a bucketed decode graph.
+    pub fn supports_live_gather(&self) -> bool {
+        self.row_fp8.is_none()
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::gather`] for BF16 tables.
+    ///
+    /// # Safety
+    /// As for [`Self::gather`], plus `live_rows_ptr` (when non-null) points to a live
+    /// 4-byte aligned `u32` on `producer.device`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gather_live(&self, ids: *const c_void, index: *const c_void, rows: usize, copies: usize,
+        fallback: *const c_void, out: *mut c_void, live_rows_ptr: *const u32, producer: RankDevice) -> Result<()> {
+        ensure!(self.row_fp8.is_none(), "live embedding gather requires BF16 table (run row-FP8 outside bucketed capture)");
+        let table = self.table.buffer();
+        if live_rows_ptr.is_null() {
+            // SAFETY: forwarded from caller contract.
+            return unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.source.vocab, self.source.hidden,
+                ids, index, rows, copies, fallback, out, producer.stream) };
+        }
+        // SAFETY: table, ids, out and live_rows_ptr are live on `producer.device` and ordered on `producer.stream`.
+        unsafe { self.library.cuda_embed_gather_bf16_live_async(table.ptr, self.source.vocab, self.source.hidden,
+            ids, index, rows, copies, fallback, out, live_rows_ptr, producer.stream) }
+    }
+
     /// [`Self::gather`] for either placement, without a device-id download.
     /// `index` and `fallback` pair the device pointer with its host reference.
     ///

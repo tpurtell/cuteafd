@@ -41,7 +41,11 @@
 //! homes. The LM head stays on rank 0; the drafter follows its admitted movable placement.
 //! Explicit per-layer placement keeps KDA/FFNs split and assigns each MLA layer
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
-use crate::shared::decode_graph::{GraphBank, GraphOwner};
+use crate::shared::decode_graph::{
+    GraphBank, GraphOwner, ProjectionThreshold, check_bucket_thresholds, masked_row,
+    zero_waste_row_bucket, zero_waste_row_buckets,
+};
+use cuteafd_ffi::DecodeStepHeader;
 use super::packing;
 use super::weights::{GlmfLayer, GlmfWeights};
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
@@ -201,6 +205,32 @@ pub(crate) const KEY_BYTES: usize = 512;
 /// an i32 row count (0..=3), 12 zero bytes, then the key | gate rows of its open pool, zero
 /// past the count.
 pub(crate) const TAIL_BYTES: usize = 16 + 3 * KEY_BYTES;
+
+/// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum DecodeGraphBuckets {
+    /// Enable zero-waste buckets automatically when the build provides all required `*_live`
+    /// programs and native ABI symbols; otherwise stay on exact-row graphs.
+    #[default]
+    Auto,
+    /// Require zero-waste bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]`
+    /// for wide decode); fail closed at startup if any `*_live` program or ABI symbol is missing.
+    On,
+    /// Disable bucketing and keep exact-row decode graphs (matched A/B control).
+    Off,
+}
+
+/// GLM 5.3 Flash projection and trellis decode arithmetic/tiling thresholds validated against the
+/// active zero-waste bucket ladder (`check_bucket_thresholds`).
+pub(super) fn glmf_projection_thresholds() -> Vec<ProjectionThreshold> {
+    vec![
+        ProjectionThreshold { name: "trellis.m8", skinny_rows: 8 },
+        ProjectionThreshold { name: "trellis.m16", skinny_rows: 16 },
+        ProjectionThreshold { name: "trellis.m32", skinny_rows: 32 },
+        ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
+        ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: FP8_DECODE_ROWS as usize },
+    ]
+}
 
 /// The DSA index cache (`--index-cache`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -589,6 +619,39 @@ impl StepTables {
             self.segments.iter().map(|s| Span { first: s.first, rows: s.rows }).collect()
         }
     }
+
+    /// Returns a copy padded from `self.positions.len()` up to `bucket` rows using
+    /// [`masked_row`] sentinels so padded rows touch no KV/index/KDA state even if inspected.
+    fn padded_to(&self, bucket: usize) -> Result<Self> {
+        let live = self.positions.len();
+        ensure!(self.decode && self.segments.is_empty(), "bucket padding applies only to unpacked decode steps");
+        ensure!(bucket >= live, "bucket {bucket} is narrower than {live} live rows");
+        let mut out = self.clone();
+        if bucket == live {
+            return Ok(out);
+        }
+        let extra = bucket - live;
+        out.positions.reserve(extra);
+        out.kv_slots.reserve(extra);
+        out.kda_slots.reserve(extra);
+        out.seq_first.reserve(extra);
+        out.pool_slots.reserve(extra);
+        out.cache_lengths.reserve(extra);
+        out.page_table.reserve(extra * out.page_stride);
+        out.pool_table.reserve(extra * out.pool_stride);
+        for row in live..bucket {
+            let mask = masked_row(row);
+            out.positions.push(mask.position);
+            out.kv_slots.push(mask.kv_slot);
+            out.kda_slots.push(mask.state_slot);
+            out.seq_first.push(mask.seq_first);
+            out.pool_slots.push(mask.pool_slot);
+            out.cache_lengths.push(mask.cache_length);
+            out.page_table.extend(std::iter::repeat_n(0, out.page_stride));
+            out.pool_table.extend(std::iter::repeat_n(0, out.pool_stride));
+        }
+        Ok(out)
+    }
 }
 
 /// One sequence's rows for the DSA indexer, its pool top-k and the selection
@@ -811,6 +874,9 @@ struct Workspace<'a> {
     route_ids: Dev<'a>,
     route_weights: Dev<'a>,
     wire: Dev<'a>,
+    /// Shared 16-byte `DecodeStepHeader` device scalar uploaded once per bucketed decode/verify step
+    /// (`live_rows` at byte offset 0 doubles as `const uint32_t* live_rows_ptr`); decode lane only.
+    step_header: Option<Dev<'a>>,
     /// Shared by every prefill lane of this GPU (decode: its own).
     temps: Rc<Temporaries<'a>>,
 }
@@ -860,6 +926,13 @@ impl Workspace<'_> {
     /// The local routed experts' partial.
     fn routed_ptr(&self) -> Result<*mut c_void> {
         Ok(self.routed.as_ref().context("the routed partial exists only with local experts")?.buffer.ptr)
+    }
+
+    /// Device pointer to this decode workspace's 16-byte `DecodeStepHeader` (`&live_rows`).
+    fn step_header_ptr(&self) -> Result<*const u32> {
+        Ok(self.step_header.as_ref()
+            .context("decode step header exists only on decode workspaces")?
+            .buffer.ptr.cast_const().cast())
     }
 }
 
@@ -1122,6 +1195,7 @@ impl<'a> StepPlan<'_, 'a> {
             route_ids: alloc(bytes.route_ids)?,
             route_weights: alloc(bytes.route_weights)?,
             wire: alloc(bytes.wire)?,
+            step_header: bytes.step_header.map(|b| alloc(b)).transpose()?,
             temps,
         })
     }
@@ -1470,6 +1544,10 @@ pub(crate) struct GlmfEngine<'a> {
     /// budget when one is set.
     graphs: RefCell<GraphBank<GraphKey, GraphExec<'a>>>,
     use_graphs: bool,
+    decode_graph_buckets: DecodeGraphBuckets,
+    decode_buckets_active: Cell<bool>,
+    /// Per-rank active `const uint32_t* live_rows_ptr` inside bucketed decode graph capture.
+    active_live_rows_ptr: [Cell<*const u32>; 2],
     graph_cycles: RefCell<Option<crate::shared::decode_graph::device::EventCycles<'a>>>,
     graphs_ready: std::cell::Cell<bool>,
     /// Opt-in matched-token/route evidence; never adds a device readback.
@@ -1727,6 +1805,9 @@ impl<'a> GlmfEngine<'a> {
             prefill_slots: RefCell::new(Vec::new()),
             experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, expert_routing: None, dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
             use_graphs: true,
+            decode_graph_buckets: DecodeGraphBuckets::Auto,
+            decode_buckets_active: Cell::new(false),
+            active_live_rows_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
             graph_cycles: RefCell::new(None),
             graphs_ready: std::cell::Cell::new(false),
             split_audit: std::env::var("CUTEAFD_GLMF_SPLIT_AUDIT").is_ok_and(|v| v == "1"),
@@ -1754,6 +1835,168 @@ impl<'a> GlmfEngine<'a> {
 
     /// `--decode-graphs false` keeps the eager oracle available.
     pub(crate) fn set_decode_graphs(&mut self, enabled: bool) { self.use_graphs = enabled; }
+
+    /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
+    /// extended with `[96, 128]` for wide decode) after peer, core, native, and attention placement
+    /// are attached. Returns whether bucketed decode graphs are active.
+    pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
+        self.decode_graph_buckets = mode;
+        let buckets = zero_waste_row_buckets(self.decode_rows);
+        let mut thresholds = glmf_projection_thresholds();
+        for core_rank in self.core.iter().flatten() {
+            for projection in core_rank.projections_thresholds(self.decode_rows)? {
+                thresholds.push(projection);
+            }
+        }
+        check_bucket_thresholds(buckets, &thresholds)?;
+
+        if mode == DecodeGraphBuckets::Off || !self.use_graphs {
+            self.decode_buckets_active.set(false);
+            tracing::info!(?mode, active = false, use_graphs = self.use_graphs,
+                "GLM 5.3 Flash decode graph buckets");
+            return Ok(false);
+        }
+        if self.layer_execution.is_some() {
+            ensure!(mode != DecodeGraphBuckets::On,
+                "--decode-graph-buckets on requires rank-local decode graphs (not per-layer execution)");
+            self.decode_buckets_active.set(false);
+            tracing::info!(?mode, active = false, reason = "per-layer execution",
+                "GLM 5.3 Flash decode graph buckets");
+            return Ok(false);
+        }
+        if !self.native.is_empty() {
+            ensure!(mode != DecodeGraphBuckets::On,
+                "--decode-graph-buckets on is not yet enabled for EXLR8 native checkpoints");
+            self.decode_buckets_active.set(false);
+            tracing::info!(?mode, active = false, reason = "native EXLR8 checkpoint",
+                "GLM 5.3 Flash decode graph buckets");
+            return Ok(false);
+        }
+
+        let missing = self.missing_live_decode_requirements();
+        if !missing.is_empty() {
+            ensure!(mode != DecodeGraphBuckets::On,
+                "--decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
+                missing.join(", "));
+            self.decode_buckets_active.set(false);
+            tracing::info!(?mode, active = false, missing = ?missing,
+                "GLM 5.3 Flash decode graph buckets unavailable in this build; keeping exact-row graphs");
+            return Ok(false);
+        }
+
+        self.decode_buckets_active.set(true);
+        tracing::info!(?mode, active = true, ?buckets,
+            "GLM 5.3 Flash zero-waste *d_live_rows decode graph buckets active");
+        Ok(true)
+    }
+
+    pub(crate) fn decode_buckets_active(&self) -> bool {
+        self.decode_buckets_active.get()
+    }
+
+    pub(super) fn active_live_rows(&self, rank: usize) -> *const u32 {
+        self.active_live_rows_ptr.get(rank).map_or(std::ptr::null(), Cell::get)
+    }
+
+    pub(super) fn enter_live_rows(&self, rank: usize, ptr: *const u32) -> LiveRowsScope<'_, 'a> {
+        let previous = self.active_live_rows_ptr[rank].replace(ptr);
+        LiveRowsScope { engine: self, rank, previous }
+    }
+
+    fn missing_live_decode_requirements(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        if !self.library.has_live_decode_abi() {
+            missing.push("libcuteafd_native.so:*_live_abi".to_string());
+        }
+        let mut required = std::collections::BTreeSet::new();
+        let caps: Vec<&str> = if self.decode_rows > DECODE_ROWS { vec!["m64", "m128"] } else { vec!["m64"] };
+        for common in ["glmf_mhc_pre_live", "glmf_mhc_post_live", "glmf_head_live", "glmf_add_live"] {
+            required.insert(common.to_string());
+        }
+        let has_moe = self.weights.layers.iter().any(|l| !l.dense);
+        if has_moe {
+            required.insert("glmf_router_scores_live".to_string());
+            required.insert("glmf_expert_input_quant_live".to_string());
+        }
+        if self.ranks() > 1 {
+            if self.kda_fp32_partials { required.insert("glmf2_add_fp32_live".to_string()); }
+            if self.kda_output_shard { required.insert("glmf2_join_heads_live".to_string()); }
+        }
+        let all_layers = self.weights.layers.iter()
+            .chain(self.peer.iter().flat_map(|p| p.layers.iter()));
+        for cap in &caps {
+            required.insert(format!("glmf_mhc_post_pre_{cap}_live"));
+            for layer in all_layers.clone() {
+                let split_attn = layer.attention_share.split();
+                let attn_prefix = if split_attn { "glmf2" } else { "glmf" };
+                let attn_stage = if split_attn { "glmf2_stage" } else { "glmf_stage" };
+                match layer.attention {
+                    GlmNextAttention::Kda => {
+                        if core::stage_attention(layer) {
+                            required.insert(format!("{attn_stage}_kda_core_{cap}_live"));
+                        } else if layer.has("w_in_fp8") {
+                            let stem = if split_attn && self.kda_output_shard {
+                                format!("kda_w8_norm_{cap}")
+                            } else if split_attn && self.kda_fp32_partials {
+                                format!("kda_w8_f32_{cap}")
+                            } else {
+                                self.kda_state.w8_program(cap)
+                            };
+                            required.insert(format!("{attn_prefix}_{stem}_live"));
+                        } else {
+                            required.insert(format!("{attn_prefix}_{}_live", self.kda_state.program(cap)));
+                        }
+                    }
+                    GlmNextAttention::Mla if layer.attention_share.present() => {
+                        if core::stage_attention(layer) {
+                            required.insert(format!("glmf_stage_rank_norm_{cap}_live"));
+                            required.insert(format!("{attn_stage}_absorb_{cap}_live"));
+                            required.insert(format!("{attn_stage}_values_{cap}_live"));
+                        } else {
+                            required.insert(format!("{attn_prefix}_mla_producer_{cap}_live"));
+                            required.insert(format!("{attn_prefix}_o_{cap}_live"));
+                        }
+                        required.insert(format!("glmf_index_producer_{}{cap}_live",
+                            if self.index_cache == IndexCache::Compact { "c_" } else { "" }));
+                        if self.context.is_some() {
+                            required.insert("glmf_index_expand_owned_live".to_string());
+                        } else {
+                            required.insert(format!("glmf_index_topk_decode_{cap}_live"));
+                            required.insert("glmf_index_expand_live".to_string());
+                            required.insert(format!("{attn_prefix}_sparse_mla_decode_{cap}_live"));
+                        }
+                    }
+                    GlmNextAttention::Mla => {}
+                }
+                if core::native_ffn(layer) {
+                    let ffn_stage = if layer.split { "glmf2_stage" } else { "glmf_stage" };
+                    let inter = if layer.dense { self.cfg.dense_intermediate } else { self.cfg.moe_intermediate }
+                        / if layer.split { 2 } else { 1 };
+                    required.insert(format!("{ffn_stage}_swiglu_i{inter}_{cap}_live"));
+                } else if !layer.has("nvfp4_w1") {
+                    let ffn_prefix = if layer.split { "glmf2" } else { "glmf" };
+                    let inter = if layer.dense { self.cfg.dense_intermediate } else { self.cfg.moe_intermediate }
+                        / if layer.split { 2 } else { 1 };
+                    required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
+                }
+                for weight in layer.attention_native.values().filter(|w| w.layout.fp8) {
+                    let prefix = cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
+                    let cap_rows = if *cap == "m128" { 128 } else { 64 };
+                    required.insert(format!("{}_live",
+                        cuteafd_loader::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
+                }
+            }
+        }
+        for name in required {
+            if self.programs.spec(&name).is_err() {
+                missing.push(name);
+            }
+        }
+        for core_rank in self.core.iter().flatten() {
+            missing.extend(core_rank.missing_fused_live_programs());
+        }
+        missing
+    }
 
     /// Attach the admitted rank-local sites before any first-use capture. No
     /// observed shape used at least half the cycles of a band, so none pin.
@@ -2388,11 +2631,21 @@ impl<'a> GlmfEngine<'a> {
                 ("w", layer.ptr("gate")?), ("logits", row_at(&w.router_logits, span.first, self.cfg.experts * 4))],
                 &[span.rows()])?;
         }
+        let live_ptr = self.active_live_rows(rank);
         self.on(rank, || {
-            // SAFETY: this rank owns the router replica and outputs sized for real rows.
-            unsafe { self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?,
-                std::ptr::null(), std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr,
-                rows, self.cfg.experts, self.cfg.topk, self.cfg.routed_scale as f32, true, self.stream_of(rank)) }
+            // SAFETY: this rank owns the router replica and outputs sized for real/bucket rows.
+            unsafe {
+                if live_ptr.is_null() {
+                    self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?,
+                        std::ptr::null(), std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr,
+                        rows, self.cfg.experts, self.cfg.topk, self.cfg.routed_scale as f32, true, self.stream_of(rank))
+                } else {
+                    self.library.router_select_live(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?,
+                        std::ptr::null(), std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr,
+                        rows, self.cfg.experts, self.cfg.topk, self.cfg.routed_scale as f32, true, live_ptr,
+                        self.stream_of(rank))
+                }
+            }
         })
     }
 
@@ -2437,10 +2690,11 @@ impl<'a> GlmfEngine<'a> {
             // SAFETY: input/routes and expert scratch are rank-local and serialized on one stream.
             unsafe { experts.enqueue(layer, rows, input, routes, self.stream_of(rank),
                 &mut || self.abort_tp2_or_terminate())?; }
+            let live_ptr = self.active_live_rows(rank);
             if experts.partial() == PartialDtype::F32 {
                 // SAFETY: enqueue's raw FP32 output is copied into this lane's BF16 payload before scratch reuse.
-                unsafe { tp2.combine.partial(experts.output().cast(), w.shared.buffer.ptr.cast(), out,
-                    rows, self.cfg.hidden, self.stream_of(rank))?; }
+                unsafe { tp2.combine.partial_live(experts.output().cast(), w.shared.buffer.ptr.cast(), out,
+                    rows, self.cfg.hidden, live_ptr, self.stream_of(rank))?; }
             } else {
                 self.run_on(rank, false, "add", &[("a", experts.output()), ("b", w.shared.buffer.ptr), ("out", out)],
                     &[Scalar::I32(rows as i32)])?;
@@ -2894,14 +3148,28 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Launches `glmf_{name}` (`split`: a head split's share, `glmf2_{name}`) on rank `rank`'s
-    /// stream (rank 0's launches timed when profiling ops).
+    /// stream (rank 0's launches timed when profiling ops). When inside a zero-waste bucketed decode
+    /// capture (`active_live_rows(rank)` non-null), dispatches to `{name}_live` with `live_rows_ptr`.
     fn run_on(&self, rank: usize, split: bool, name: &str, pointers: &[(&str, *mut c_void)], scalars: &[Scalar])
         -> Result<()> {
         let name = format!("{}_{name}", if split { "glmf2" } else { "glmf" });
+        let live_ptr = self.active_live_rows(rank);
+        let mut names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        let name = if !live_ptr.is_null() {
+            let live_name = format!("{name}_live");
+            if self.programs.spec(&live_name).is_ok() {
+                names.push("live_rows_ptr");
+                raw.push(live_ptr.cast_mut().cast());
+                live_name
+            } else {
+                name
+            }
+        } else {
+            name
+        };
         self.packed_programs.check(&name)?;
-        let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
         let program = self.programs.program(&name, &names)?;
-        let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
         let stream = self.stream_of(rank);
         // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for the rows
         // in `scalars`; that rank's stream orders all its launches.
@@ -3097,6 +3365,14 @@ impl<'a> GlmfEngine<'a> {
 
     /// The device table's rows of the `t` staged ids, four copies each, into stream buffer 0.
     fn gather_streams(&self, w: &Workspace<'_>, t: usize) -> Result<()> {
+        let live_ptr = self.active_live_rows(0);
+        if !live_ptr.is_null() {
+            // SAFETY: ids and live_rows_ptr upload precede this gather on the same stream; streams hold t x 4 rows.
+            return unsafe {
+                self.embedding.gather_live(w.ids.buffer.ptr, std::ptr::null(), t, HC, std::ptr::null(),
+                    w.streams[0].buffer.ptr, live_ptr, RankDevice { device: self.device, stream: self.stream })
+            };
+        }
         // SAFETY: the ids upload precedes this gather on the same stream; streams hold t x 4 rows.
         unsafe { self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, HC, std::ptr::null(),
             w.streams[0].buffer.ptr, Some(w.streams[1].buffer), RankDevice { device: self.device, stream: self.stream }) }
@@ -3952,12 +4228,25 @@ impl<'a> GlmfEngine<'a> {
         self.prepare_route_checks(&[t])?;
         let peer_workspaces = self.peer_workspaces(true, None)?;
         let w1 = peer_workspaces.as_ref().map(|p| p.get(0)).transpose()?;
-        let ranked = self.step_tables(&[(w, w1, tables)], &[placement_units(tables)])?;
-        let [tables, tables1] = &ranked[0];
         let row = h * 2;
         ensure!(tokens.len() == t, "{} tokens for a {t}-row step", tokens.len());
         let graphed = !self.tp2.as_ref().is_some_and(|t| t.checking.get()) && self.graphs_ready.get() && tables.decode && !tables.eager && on_layer.is_none()
             && media.is_none_or(|m| m.spans().is_empty());
+        let bucketed = graphed && self.decode_buckets_active() && self.layer_execution.is_none();
+        let bucket = if bucketed { zero_waste_row_bucket(t, w.rows) } else { t };
+        let padded_tables = if bucketed && bucket > t { Some(tables.padded_to(bucket)?) } else { None };
+        let step_tables = padded_tables.as_ref().unwrap_or(tables);
+        let ranked = self.step_tables(&[(w, w1, step_tables)], &[placement_units(step_tables)])?;
+        let [tables, tables1] = &ranked[0];
+        if bucketed {
+            let header = DecodeStepHeader::new(t, bucket, tables.spec)?;
+            let header0 = w.step_header.as_ref().context("rank 0 decode step header")?;
+            self.put(header0, header.as_bytes())?;
+            if let Some(w1) = w1 {
+                let header1 = w1.step_header.as_ref().context("rank 1 decode step header")?;
+                self.on(1, || self.put(header1, header.as_bytes()))?;
+            }
+        }
         self.load_streams(w, tokens, graphed)?;
         self.inject_media(w, tables, media)?;
         if media.is_some_and(|m| !m.spans().is_empty()) { self.put(&w.ids, tokens)?; }
@@ -3969,7 +4258,7 @@ impl<'a> GlmfEngine<'a> {
                 tables, tables1, t, logit_rows, on_layer);
         }
         if graphed {
-            let result = self.decode_graphed_local(w, w1, tables, tables1, t, rows, logit_rows);
+            let result = self.decode_graphed_local(w, w1, tables, tables1, t, bucket, bucketed, logit_rows);
             self.finish_route_checks()?;
             return result;
         }
@@ -4754,12 +5043,19 @@ impl<'a> GlmfEngine<'a> {
             self.run("router_scores", &[("x", row_at(&w.x, span.first, h * 2)), ("w", layer.ptr("gate")?),
                 ("logits", row_at(&w.router_logits, span.first, self.cfg.experts * 4))], &[rows])?;
         }
+        let live_ptr = self.active_live_rows(0);
         self.timed("router_select", || {
-            // SAFETY: logits, bias and route outputs are live buffers of `t` rows.
+            // SAFETY: logits, bias, route outputs and live_ptr (when non-null) are live buffers of `t` rows.
             unsafe {
-                self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
-                    std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t, self.cfg.experts, topk,
-                    self.cfg.routed_scale as f32, true, self.stream)
+                if live_ptr.is_null() {
+                    self.library.router_select(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
+                        std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t, self.cfg.experts, topk,
+                        self.cfg.routed_scale as f32, true, self.stream)
+                } else {
+                    self.library.router_select_live(w.router_logits.buffer.ptr, layer.ptr("gate.bias")?, std::ptr::null(),
+                        std::ptr::null(), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t, self.cfg.experts, topk,
+                        self.cfg.routed_scale as f32, true, live_ptr, self.stream)
+                }
             }
         })?;
         if !matches!(experts, Some(Experts::Local(_))) && !self.spark_bf16 {
@@ -4830,7 +5126,7 @@ impl<'a> GlmfEngine<'a> {
     /// with no real exchange (`local`), only under CUTEAFD_EMULATE_EXCHANGE_US
     /// (benchmarks), with a Spark-like wait.
     fn exchange_window(&self, index: usize, decode: bool, local: bool) -> Result<()> {
-        if !decode {
+        if !decode || !self.active_live_rows(0).is_null() {
             return Ok(());
         }
         let mark = if local { crate::shared::l2_prefetch::exchange_mark(self.library, self.stream)? } else { None };
@@ -5032,6 +5328,20 @@ impl Drop for GlmfEngine<'_> {
                 let _ = unsafe { self.library.cuda_event_destroy(event) };
             }
         }
+    }
+}
+
+/// RAII scope binding `GlmfEngine::active_live_rows_ptr[rank]` inside a zero-waste bucketed
+/// decode graph capture; restores the previous pointer even on error.
+pub(super) struct LiveRowsScope<'b, 'a> {
+    engine: &'b GlmfEngine<'a>,
+    rank: usize,
+    previous: *const u32,
+}
+
+impl Drop for LiveRowsScope<'_, '_> {
+    fn drop(&mut self) {
+        self.engine.active_live_rows_ptr[self.rank].set(self.previous);
     }
 }
 
@@ -5311,15 +5621,15 @@ mod prefill_lane_tests {
             lane.device_bytes() + glmf_temporary_bytes(&cfg, rows, step_decode, &shape, scratch).device_bytes()
         };
         assert_eq!(whole(4096, false, prefill), 2_486_583_296);
-        assert_eq!(whole(64, true, decode), 106_421_504);
+        assert_eq!(whole(64, true, decode), 106_421_760);
         let tracked = 2 * whole(4096, false, prefill) + whole(64, true, decode);
-        assert_eq!(tracked, 5_079_588_096);
-        assert_eq!(tracked - 5_068_061_409, 11_526_687);
+        assert_eq!(tracked, 5_079_588_352);
+        assert_eq!(tracked - 5_068_061_409, 11_526_943);
         // Two lanes over one set of temporaries, without a head split's rows: 2.13 GB less.
         let shared = glmf_step_workspaces(&cfg, 2, 4096, 64, &shape, decode, prefill).device_bytes();
-        assert_eq!(shared, 2_950_470_912);
+        assert_eq!(shared, 2_950_471_168);
         let spark = GlmfStepShape { local_experts: false, spark: true, ..shape };
-        assert_eq!(glmf_step_workspaces(&cfg, 2, 4096, 64, &spark, decode, prefill).device_bytes(), 2_882_837_760);
+        assert_eq!(glmf_step_workspaces(&cfg, 2, 4096, 64, &spark, decode, prefill).device_bytes(), 2_882_838_016);
         // The programs' scratch keeps its capacity whatever a lane's rows.
         for rows in [1, 64, 512, 4096] {
             let temps = glmf_temporary_bytes(&cfg, rows, false, &shape, prefill);
@@ -5842,6 +6152,45 @@ mod packed_step_tests {
 #[cfg(test)]
 mod decode_extent_tests {
     use super::*;
+
+    #[test]
+    fn step_tables_padded_to_appends_masked_sentinels_without_mutating_live_rows() -> Result<()> {
+        let base = StepTables {
+            decode: true,
+            positions: vec![10, 20, 30],
+            kv_slots: vec![100, 200, 300],
+            kda_slots: vec![1, 2, 3],
+            seq_first: vec![0, 1, 2],
+            pool_slots: vec![-1, 7, -1],
+            cache_lengths: vec![2, 5, 7],
+            page_table: vec![1, 2, 3, 4, 5, 6],
+            pool_table: vec![9, 10, 11],
+            page_stride: 2,
+            pool_stride: 1,
+            pool_width: 1,
+            long: false,
+            spec: true,
+            ..Default::default()
+        };
+        let padded = base.padded_to(8)?;
+        assert_eq!(padded.positions.len(), 8);
+        assert_eq!(&padded.positions[..3], &[10, 20, 30]);
+        assert_eq!(&padded.positions[3..], &[-1; 5]);
+        assert_eq!(&padded.kv_slots[3..], &[-1; 5]);
+        assert_eq!(&padded.kda_slots[3..], &[-1; 5]);
+        assert_eq!(&padded.seq_first[3..], &[3, 4, 5, 6, 7]);
+        assert_eq!(&padded.pool_slots[3..], &[-1; 5]);
+        assert_eq!(&padded.cache_lengths[3..], &[0; 5]);
+        assert_eq!(padded.page_table.len(), 8 * 2);
+        assert_eq!(&padded.page_table[6..], &[0; 10]);
+        assert_eq!(padded.pool_table.len(), 8);
+        assert_eq!(&padded.pool_table[3..], &[0; 5]);
+        assert!(base.padded_to(2).is_err());
+        check_decode_slots(padded.kda_slots.iter().copied())?;
+        check_bucket_thresholds(zero_waste_row_buckets(64), &glmf_projection_thresholds())?;
+        check_bucket_thresholds(zero_waste_row_buckets(128), &glmf_projection_thresholds())?;
+        Ok(())
+    }
 
     #[test]
     fn declared_decode_extent_matches_mhc_and_route_transfers() {

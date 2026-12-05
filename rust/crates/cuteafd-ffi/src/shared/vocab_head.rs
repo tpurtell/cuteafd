@@ -30,4 +30,24 @@ impl NativeLibrary {
         ensure!(status == 0, "vocabulary head of {rows} rows failed with {status}");
         Ok(())
     }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::vocab_head_rows`]: skips 8-row passes
+    /// starting at or past `*live_rows_ptr` and leaves rows `>= *live_rows_ptr` untouched.
+    ///
+    /// # Safety
+    /// As [`Self::vocab_head_rows`], plus `live_rows_ptr` (when non-null) points to a live
+    /// 4-byte aligned `u32` in device memory on `stream`'s device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn vocab_head_rows_live(&self, x: *const c_void, weight: *const c_void, logits: *mut f32,
+        rows: usize, width: usize, vocab: usize, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        type F = unsafe extern "C" fn(*const c_void, *const c_void, *mut f32, i32, i32, i32, *const u32,
+            *mut c_void) -> i32;
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_vocab_head_rows_live") }?;
+        let status = unsafe {
+            f(x, weight, logits, i32::try_from(rows)?, i32::try_from(width)?, i32::try_from(vocab)?,
+                live_rows_ptr, stream)
+        };
+        ensure!(status == 0, "live vocabulary head of {rows} rows failed with {status}");
+        Ok(())
+    }
 }

@@ -109,6 +109,7 @@ struct FusedProgram<'a> {
 pub struct DenseTrellis<'a> {
     input: Program<'a>, core: Program<'a>, output: Program<'a>,
     fused: Option<FusedProgram<'a>>,
+    fused_live: Option<FusedProgram<'a>>,
     geometry: DenseTrellisGeometry, workspace: DenseTrellisWorkspace, ctas: i32,
 }
 
@@ -127,7 +128,7 @@ impl<'a> DenseTrellis<'a> {
         let mut workspace = geometry.workspace()?;
         validate_manifest([programs.spec(names[0])?, programs.spec(names[1])?, programs.spec(names[2])?],
             geometry, codebook, workspace)?;
-        let fused = match fused_name {
+        let (fused, fused_live) = match fused_name {
             Some(name) => {
                 let spec = programs.spec(name)?;
                 let max_rows = validate_fused_manifest(spec, geometry, codebook)?;
@@ -136,9 +137,24 @@ impl<'a> DenseTrellis<'a> {
                 workspace.fused = Some(fused_scratch_bytes(
                     geometry.rows.min(max_rows), geometry.input, geometry.output,
                 )?);
-                Some(FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 })
+                let base = FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 };
+                let live_name = format!("{name}_live");
+                let live = match programs.spec(&live_name) {
+                    Ok(live_spec) => {
+                        let live_max_rows = validate_fused_manifest(live_spec, geometry, codebook)?;
+                        let mut live_ptrs: Vec<&str> = pointers.to_vec();
+                        live_ptrs.push("live_rows_ptr");
+                        Some(FusedProgram {
+                            program: programs.program(&live_name, &live_ptrs)?,
+                            max_rows: live_max_rows,
+                            raw_f32,
+                        })
+                    }
+                    Err(_) => None,
+                };
+                (Some(base), live)
             }
-            None => None,
+            None => (None, None),
         };
         let input = programs.program(names[0], INPUT)?;
         let core = programs.program(names[1], CORE)?;
@@ -146,10 +162,11 @@ impl<'a> DenseTrellis<'a> {
         let ctas = programs.library().sm_count()?.checked_mul(4)
             .and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0)
             .ok_or(DenseTrellisError::Invalid("runtime SM count"))?;
-        Ok(Self { input, core, output, fused, geometry, workspace, ctas })
+        Ok(Self { input, core, output, fused, fused_live, geometry, workspace, ctas })
     }
 
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
+    pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
 
     /// Sorted unique row edges below `max_rows` where compiled decode kernels
     /// switch internal variants for `route`. Matches `can_fused_local` / `can_fused_raw`
@@ -170,6 +187,14 @@ impl<'a> DenseTrellis<'a> {
 
     fn can_fused_raw(&self, rows: usize) -> bool {
         self.fused.as_ref().is_some_and(|f| f.raw_f32 && rows <= f.max_rows)
+    }
+
+    fn can_fused_local_live(&self, rows: usize) -> bool {
+        self.fused_live.as_ref().is_some_and(|f| !f.raw_f32 && rows <= f.max_rows)
+    }
+
+    fn can_fused_raw_live(&self, rows: usize) -> bool {
+        self.fused_live.as_ref().is_some_and(|f| f.raw_f32 && rows <= f.max_rows)
     }
 
     /// Fused H128-ingress + K8 decode + split-K/H128-egress (side=1, single launch).
@@ -222,6 +247,73 @@ impl<'a> DenseTrellis<'a> {
         unsafe {
             fused.program.launch(
                 &[input.ptr, payload.ptr, suh.ptr, scratch.ptr, output.ptr],
+                &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)],
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::fused_local`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_local_live(&self, rows: usize, input: Buffer, payload: Buffer, suh: Buffer, svh: Buffer,
+        scratch: Buffer, output: Buffer, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.fused_local(rows, input, payload, suh, svh, scratch, output, stream);
+        }
+        if live_rows_ptr as usize % 4 != 0 {
+            return Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"));
+        }
+        self.rows(rows)?;
+        let fused = self.fused_live.as_ref().filter(|f| !f.raw_f32 && rows <= f.max_rows)
+            .ok_or(DenseTrellisError::Invalid("live fused local program unavailable for bucket rows"))?;
+        let g = self.geometry;
+        buffers("fused_live", &[
+            ("x", input, rows * g.input * g.input_dtype.bytes()),
+            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("suh", suh, g.input * 2),
+            ("svh", svh, g.output * 2),
+            ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
+            ("output", output, rows * g.output * g.output_dtype.bytes()),
+        ])?;
+        disjoint(&[input, payload, suh, svh, scratch, output])?;
+        unsafe {
+            fused.program.launch(
+                &[input.ptr, payload.ptr, suh.ptr, svh.ptr, scratch.ptr, output.ptr,
+                    live_rows_ptr.cast_mut().cast()],
+                &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)],
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::fused_raw`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_raw_live(&self, rows: usize, input: Buffer, payload: Buffer, suh: Buffer,
+        scratch: Buffer, output: Buffer, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.fused_raw(rows, input, payload, suh, scratch, output, stream);
+        }
+        if live_rows_ptr as usize % 4 != 0 {
+            return Err(DenseTrellisError::Invalid("unaligned live_rows_ptr"));
+        }
+        self.rows(rows)?;
+        let fused = self.fused_live.as_ref().filter(|f| f.raw_f32 && rows <= f.max_rows)
+            .ok_or(DenseTrellisError::Invalid("live fused raw_f32 program unavailable for bucket rows"))?;
+        let g = self.geometry;
+        buffers("fused_raw_live", &[
+            ("x", input, rows * g.input * g.input_dtype.bytes()),
+            ("payload", payload, g.input * g.output * g.bits / 8),
+            ("suh", suh, g.input * 2),
+            ("scratch", scratch, fused_scratch_bytes(rows, g.input, g.output)?),
+            ("output", output, rows * g.output * 4),
+        ])?;
+        disjoint(&[input, payload, suh, scratch, output])?;
+        unsafe {
+            fused.program.launch(
+                &[input.ptr, payload.ptr, suh.ptr, scratch.ptr, output.ptr,
+                    live_rows_ptr.cast_mut().cast()],
                 &[Scalar::I32(rows as i32), Scalar::I32(self.ctas)],
                 stream,
             )?;
@@ -381,7 +473,11 @@ fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook
     if !(1..=TRELLIS_PARTIAL_ROWS).contains(&compiled_rows) {
         return Err(DenseTrellisError::Invalid("fused K8 capacity_rows"));
     }
-    let expected_pointers = if g.side == 2 { FUSED_RAW } else { FUSED_EGRESS };
+    let live_rows = spec.geometry["live_rows"].as_bool().unwrap_or(false);
+    let mut expected_pointers: Vec<&str> = if g.side == 2 { FUSED_RAW } else { FUSED_EGRESS }.to_vec();
+    if live_rows {
+        expected_pointers.push("live_rows_ptr");
+    }
     let expected_output = if g.side == 2 { "raw_f32" } else { g.output_dtype.name() };
     let compiled_scratch = fused_scratch_bytes(compiled_rows, g.input, g.output)?;
     let geom = &spec.geometry;
@@ -848,6 +944,7 @@ impl<'a> DenseTrellisDispatch<'a> {
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
+    pub fn has_fused_live(&self) -> bool { self.native.has_fused_live() }
     pub fn decode_route_thresholds(&self, route: TrellisRoute, max_rows: usize) -> Result<Vec<usize>> {
         self.native.decode_route_thresholds(route, max_rows)
     }
@@ -867,6 +964,15 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.native.input(rows,b.input,b.suh,b.rotated,b.scales,stream)?;
         self.native.core(rows,b.pointer_table,b.payload,b.scales,b.partial,b.accumulator,stream)
     }
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::core`] when fused K8 `_live` is available.
+    pub fn core_live(&self, rows: usize, b: DenseTrellisBuffers, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if !live_rows_ptr.is_null() && self.native.can_fused_raw_live(rows) {
+            return self.native.fused_raw_live(rows, b.input, b.payload, b.suh, b.fused, b.accumulator,
+                live_rows_ptr, stream);
+        }
+        self.core(rows, b, stream)
+    }
     /// Full local projection (side=1): single fused K8 decode launch when available
     /// and within fused row capacity, otherwise the 3-program chain.
     pub fn local(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
@@ -877,6 +983,16 @@ impl<'a> DenseTrellisDispatch<'a> {
         }
         self.core(rows, b, stream)?;
         self.output(rows, b.accumulator, b.svh, output, stream)
+    }
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::local`] when fused K8 `_live` is available.
+    pub fn local_live(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if self.policy.side == 2 { return Err(DenseTrellisError::Invalid("K-split local egress")); }
+        if !live_rows_ptr.is_null() && self.native.can_fused_local_live(rows) {
+            return self.native.fused_local_live(rows, b.input, b.payload, b.suh, b.svh, b.fused, output,
+                live_rows_ptr, stream);
+        }
+        self.local(rows, b, output, stream)
     }
     pub fn output(&self, rows: usize, accumulator: Buffer, svh: Buffer, output: Buffer,
         stream: *mut c_void) -> Result<()> { self.native.output(rows,accumulator,svh,output,stream) }
@@ -988,6 +1104,24 @@ impl DenseTrellisDispatch<'_> {
             // SAFETY: Bf16F32Add validates disjoint extents/devices; the caller
             // publishes peer input first and retains all owners through drain.
             unsafe { add.launch(rank0,rank1,reduced,rows*self.policy.output,stream)?; }
+            Ok(reduced)
+        },|sum|self.output(rows,sum,svh,output,stream))
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::reduce_output`]: skips reading
+    /// `rank0`/`rank1` past `*live_rows_ptr` during the BF16->F32 add.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_output_live(&self,add:&crate::Bf16F32Add<'_>,rows:usize,rank0:Buffer,rank1:Buffer,
+        reduced:Buffer,svh:Buffer,output:Buffer,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.reduce_output(add,rows,rank0,rank1,reduced,svh,output,stream);
+        }
+        self.native.rows(rows)?;
+        if self.policy.side!=2 { return Err(DenseTrellisError::Invalid("K-split reduction side")); }
+        reduced_egress(|| {
+            // SAFETY: Bf16F32Add validates disjoint extents/devices and live_rows_ptr
+            // points to a live 4-byte aligned u32 on the stream's device.
+            unsafe { add.launch_live(rank0,rank1,reduced,rows,self.policy.output,live_rows_ptr,stream)?; }
             Ok(reduced)
         },|sum|self.output(rows,sum,svh,output,stream))
     }

@@ -574,6 +574,36 @@ __global__ void rtx_tp2_sum(const In* rank0, const In* rank1, __nv_bfloat16* out
        i < count; i += uint64_t(gridDim.x) * blockDim.x)
     out[i] = __float2bfloat16_rn(__fadd_rn(tp2_value(rank0[i]), tp2_value(rank1[i])));
 }
+__global__ void add_tp2_shared_live(const __nv_bfloat16* a, const __nv_bfloat16* b,
+    __nv_bfloat16* output, uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr) {
+  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
+  const uint64_t count = uint64_t(live) * hidden;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += uint64_t(gridDim.x) * blockDim.x)
+    output[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a[i]), __bfloat162float(b[i])));
+}
+template<typename Out>
+__global__ void rtx_tp2_partial_live(const float* routed, const __nv_bfloat16* shared, Out* out,
+    uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr) {
+  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
+  const uint64_t count = uint64_t(live) * hidden;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += uint64_t(gridDim.x) * blockDim.x) {
+    float value = routed ? routed[i] : 0.0f;
+    if (shared) value = __fadd_rn(value, __bfloat162float(shared[i]));
+    if constexpr (sizeof(Out) == 4) out[i] = value;
+    else out[i] = __float2bfloat16_rn(value);
+  }
+}
+template<typename In>
+__global__ void rtx_tp2_sum_live(const In* rank0, const In* rank1, __nv_bfloat16* out,
+    uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr) {
+  const uint32_t live = live_rows_ptr ? min(rows, *live_rows_ptr) : rows;
+  const uint64_t count = uint64_t(live) * hidden;
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += uint64_t(gridDim.x) * blockDim.x)
+    out[i] = __float2bfloat16_rn(__fadd_rn(tp2_value(rank0[i]), tp2_value(rank1[i])));
+}
 unsigned rtx_tp2_blocks(uint64_t count) {
   const uint64_t blocks = (count + 255) / 256;
   return static_cast<unsigned>(blocks < 4096 ? blocks : 4096);
@@ -624,5 +654,77 @@ extern "C" int32_t cuteafd_rtx_tp2_sum_async(const void* rank0, const void* rank
   else
     rtx_tp2_sum<__nv_bfloat16><<<rtx_tp2_blocks(count), 256, 0, cuda_stream>>>(
         static_cast<const __nv_bfloat16*>(rank0), static_cast<const __nv_bfloat16*>(rank1), output, count);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_add_tp2_shared_live_async(const uint16_t* a, const uint16_t* b,
+    uint16_t* output, uint32_t rows, uint32_t hidden, const uint32_t* live_rows_ptr, void* stream) {
+  if (!rows || rows > 4096 || !hidden || hidden > 16384) return cudaErrorInvalidValue;
+  const uint64_t count = uint64_t(rows) * hidden;
+  if (!live_rows_ptr) return cuteafd_add_tp2_shared_async(a, b, output, count, stream);
+  if (!a || !b || !output || reinterpret_cast<uintptr_t>(a) % 2 || reinterpret_cast<uintptr_t>(b) % 2 ||
+      reinterpret_cast<uintptr_t>(output) % 2 || reinterpret_cast<uintptr_t>(live_rows_ptr) % 4)
+    return cudaErrorInvalidValue;
+  const uint64_t bytes = count * 2;
+  if (reinterpret_cast<uintptr_t>(a) > UINTPTR_MAX - bytes ||
+      reinterpret_cast<uintptr_t>(b) > UINTPTR_MAX - bytes ||
+      reinterpret_cast<uintptr_t>(output) > UINTPTR_MAX - bytes ||
+      overlaps(a, bytes, output, bytes) || overlaps(b, bytes, output, bytes))
+    return cudaErrorInvalidValue;
+  add_tp2_shared_live<<<rtx_tp2_blocks(count), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      reinterpret_cast<const __nv_bfloat16*>(a), reinterpret_cast<const __nv_bfloat16*>(b),
+      reinterpret_cast<__nv_bfloat16*>(output), rows, hidden, live_rows_ptr);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_rtx_tp2_partial_live_async(const float* routed, const uint16_t* shared,
+    void* out, uint32_t rows, uint32_t hidden, uint32_t dtype, const uint32_t* live_rows_ptr, void* stream) {
+  if (!rows || rows > 4096 || !hidden || hidden > 16384 || dtype > 1) return cudaErrorInvalidValue;
+  const uint64_t count = uint64_t(rows) * hidden;
+  if (!live_rows_ptr) return cuteafd_rtx_tp2_partial_async(routed, shared, out, count, dtype, stream);
+  const uint64_t element = dtype ? 4 : 2;
+  if (!out || reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 ||
+      (routed && reinterpret_cast<uintptr_t>(routed) % 4) || (shared && reinterpret_cast<uintptr_t>(shared) % 2) ||
+      reinterpret_cast<uintptr_t>(out) % element ||
+      reinterpret_cast<uintptr_t>(out) > UINTPTR_MAX - count * element ||
+      (routed && reinterpret_cast<uintptr_t>(routed) > UINTPTR_MAX - count * 4) ||
+      (shared && reinterpret_cast<uintptr_t>(shared) > UINTPTR_MAX - count * 2) ||
+      (routed && overlaps(routed, count * 4, out, count * element)) ||
+      (shared && overlaps(shared, count * 2, out, count * element)))
+    return cudaErrorInvalidValue;
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  auto shared_bf16 = reinterpret_cast<const __nv_bfloat16*>(shared);
+  if (dtype)
+    rtx_tp2_partial_live<float><<<rtx_tp2_blocks(count), 256, 0, cuda_stream>>>(routed, shared_bf16,
+        static_cast<float*>(out), rows, hidden, live_rows_ptr);
+  else
+    rtx_tp2_partial_live<__nv_bfloat16><<<rtx_tp2_blocks(count), 256, 0, cuda_stream>>>(routed, shared_bf16,
+        static_cast<__nv_bfloat16*>(out), rows, hidden, live_rows_ptr);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_rtx_tp2_sum_live_async(const void* rank0, const void* rank1, uint16_t* out,
+    uint32_t rows, uint32_t hidden, uint32_t dtype, const uint32_t* live_rows_ptr, void* stream) {
+  if (!rows || rows > 4096 || !hidden || hidden > 16384 || dtype > 1) return cudaErrorInvalidValue;
+  const uint64_t count = uint64_t(rows) * hidden;
+  if (!live_rows_ptr) return cuteafd_rtx_tp2_sum_async(rank0, rank1, out, count, dtype, stream);
+  const uint64_t element = dtype ? 4 : 2;
+  if (!rank0 || !rank1 || !out || reinterpret_cast<uintptr_t>(live_rows_ptr) % 4 ||
+      reinterpret_cast<uintptr_t>(rank0) % element || reinterpret_cast<uintptr_t>(rank1) % element ||
+      reinterpret_cast<uintptr_t>(out) % 2 ||
+      reinterpret_cast<uintptr_t>(out) > UINTPTR_MAX - count * 2 ||
+      reinterpret_cast<uintptr_t>(rank0) > UINTPTR_MAX - count * element ||
+      reinterpret_cast<uintptr_t>(rank1) > UINTPTR_MAX - count * element ||
+      overlaps(rank0, count * element, out, count * 2) || overlaps(rank1, count * element, out, count * 2))
+    return cudaErrorInvalidValue;
+  auto cuda_stream = static_cast<cudaStream_t>(stream);
+  auto output = reinterpret_cast<__nv_bfloat16*>(out);
+  if (dtype)
+    rtx_tp2_sum_live<float><<<rtx_tp2_blocks(count), 256, 0, cuda_stream>>>(static_cast<const float*>(rank0),
+        static_cast<const float*>(rank1), output, rows, hidden, live_rows_ptr);
+  else
+    rtx_tp2_sum_live<__nv_bfloat16><<<rtx_tp2_blocks(count), 256, 0, cuda_stream>>>(
+        static_cast<const __nv_bfloat16*>(rank0), static_cast<const __nv_bfloat16*>(rank1), output,
+        rows, hidden, live_rows_ptr);
   return cudaGetLastError();
 }

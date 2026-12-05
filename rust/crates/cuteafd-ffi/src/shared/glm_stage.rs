@@ -164,7 +164,10 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     } else {
         return Err(invalid("unknown stage table"));
     };
-    let (name, cap) = name
+    let (base_name, live_rows) = name
+        .strip_suffix("_live")
+        .map_or((name, false), |s| (s, true));
+    let (name, cap) = base_name
         .rsplit_once("_m")
         .ok_or_else(|| invalid("missing capacity"))?;
     let capacity: u32 = cap.parse().map_err(|_| invalid("malformed capacity"))?;
@@ -172,6 +175,9 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         || spec.capacity_rows != capacity
     {
         return Err(invalid("capacity disagrees with stage table"));
+    }
+    if live_rows && (!flash || capacity > 128) {
+        return Err(invalid("live_rows only applies to Flash decode attention stages"));
     }
     let name = if flash {
         name.strip_suffix("_fp8")
@@ -231,6 +237,10 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         Kind::Absorb => "absorb",
         Kind::Values => "values",
     };
+    let mut expected_pointers: Vec<&str> = layout.pointers().to_vec();
+    if live_rows {
+        expected_pointers.push("live_rows_ptr");
+    }
     if g["stage"].as_str() != Some(stage)
         || [
             ("max_rows", capacity),
@@ -247,6 +257,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         || g["norm_eps"].as_f64() != Some(1e-5)
         || g["index_norm_eps"].as_f64() != Some(1e-6)
         || g["fp8_weights"].as_bool() != Some(layout.fp8)
+        || g["live_rows"].as_bool().unwrap_or(false) != live_rows
         || (layout.fp8
             && g["mode"].as_str() != Some(if capacity <= 128 { "decode" } else { "prefill" }))
         || (!layout.fp8 && !g["mode"].is_null())
@@ -254,7 +265,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
             .pointers
             .iter()
             .map(String::as_str)
-            .eq(layout.pointers().iter().copied())
+            .eq(expected_pointers.iter().copied())
         || spec.scalar_kinds != b"i"
         || !spec.scratch.is_empty()
     {
@@ -277,9 +288,15 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<L
     let pointers = entry["pointers"]
         .as_array()
         .ok_or_else(|| invalid("missing pointer metadata"))?;
-    let contract = layout.pointer_contract();
+    let live_rows = spec.geometry["live_rows"].as_bool().unwrap_or(false);
+    let mut contract = layout.pointer_contract();
+    let mut names: Vec<&str> = layout.pointers().to_vec();
+    if live_rows {
+        contract.push(("int32", "[1]".into(), "in"));
+        names.push("live_rows_ptr");
+    }
     if pointers.len() != contract.len()
-        || pointers.iter().zip(contract).zip(layout.pointers()).any(
+        || pointers.iter().zip(contract).zip(&names).any(
             |((p, (dtype, shape, role)), name)| {
                 p["name"].as_str() != Some(*name)
                     || p["dtype"].as_str() != Some(dtype)
@@ -335,26 +352,55 @@ pub enum Buffers {
 pub struct GlmStage<'a> {
     program: Program<'a>,
     pub layout: Layout,
+    live_rows: bool,
 }
 
 impl<'a> GlmStage<'a> {
     pub fn bind(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let spec = programs.spec(name).map_err(|e| invalid(e.to_string()))?;
         let layout = layout(spec)?;
+        let live_rows = spec.geometry["live_rows"].as_bool().unwrap_or(false);
+        let mut expected: Vec<&str> = layout.pointers().to_vec();
+        if live_rows {
+            expected.push("live_rows_ptr");
+        }
         let program = programs
-            .program(name, layout.pointers())
+            .program(name, &expected)
             .map_err(|e| invalid(e.to_string()))?;
-        Ok(Self { program, layout })
+        Ok(Self { program, layout, live_rows })
     }
 
     /// # Safety
     /// The owner admits every buffer extent and retains its device pointers and
     /// stream through completion. Paged slots must address admitted cache pages.
     pub unsafe fn launch(&self, buffers: Buffers, rows: u32, stream: *mut c_void) -> Result<()> {
+        if self.live_rows {
+            return Err(invalid("live_rows attention stage requires launch_live"));
+        }
+        unsafe { self.launch_inner(buffers, rows, std::ptr::null(), stream) }
+    }
+
+    /// Zero-waste `*live_rows_ptr` launch for `*_live` attention stages.
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` points to a live 4-byte aligned `u32`.
+    pub unsafe fn launch_live(&self, buffers: Buffers, rows: u32, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        if !self.live_rows {
+            return unsafe { self.launch(buffers, rows, stream) };
+        }
+        if live_rows_ptr.is_null() || live_rows_ptr as usize % 4 != 0 {
+            return Err(invalid("invalid live_rows_ptr"));
+        }
+        unsafe { self.launch_inner(buffers, rows, live_rows_ptr, stream) }
+    }
+
+    unsafe fn launch_inner(&self, buffers: Buffers, rows: u32, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
         if rows == 0 || rows > self.layout.capacity {
             return Err(invalid("rows outside compiled capacity"));
         }
-        let pointers = match (self.layout.kind, buffers) {
+        let mut pointers = match (self.layout.kind, buffers) {
             (
                 Kind::RankPack,
                 Buffers::RankPack {
@@ -414,6 +460,9 @@ impl<'a> GlmStage<'a> {
             }
             _ => return Err(invalid("buffers do not match stage")),
         };
+        if self.live_rows {
+            pointers.push(live_rows_ptr.cast_mut().cast());
+        }
         if pointers.iter().any(|p| p.is_null()) {
             return Err(invalid("null stage operand"));
         }

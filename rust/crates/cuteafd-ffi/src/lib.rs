@@ -12,6 +12,7 @@ pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaErr
     KimiRouter, KimiRoutes, KimiExpertInput, MLA_PAGE_ROWS, MLA_RECORD_BYTES};
 pub use families::kimi_k3_split::{KimiSplitError, KimiMlaSplit, KimiMlaRankBatch,
     KimiKdaCore, KimiKdaCoreWeights, KimiKdaCoreBatch};
+pub use shared::decode_step::{DecodeStepHeader, DECODE_STEP_FLAG_SPEC};
 pub use shared::vocab_head::{VOCAB_HEAD_ROWS_MAX, VOCAB_HEAD_ROWS_PASS};
 pub use shared::packed_head::PackedHeadPlanes;
 pub use shared::device_ops::{Bf16Add, Bf16F32Add, DeviceRowCopy, F32Bf16Narrow, F32Add, V41PeerCopy};

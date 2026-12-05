@@ -4,11 +4,13 @@ use anyhow::{ensure, Context, Result};
 use std::ffi::c_void;
 
 type AddFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, usize, *mut c_void) -> i32;
-pub struct Bf16Add<'a> { _library: &'a NativeLibrary, launch: AddFn }
+type AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut u16, u32, u32, *const u32, *mut c_void) -> i32;
+pub struct Bf16Add<'a> { _library: &'a NativeLibrary, launch: AddFn, launch_live: Option<AddLiveFn> }
 impl NativeLibrary {
     pub fn bf16_add(&self) -> Result<Bf16Add<'_>> {
         Ok(Bf16Add { _library: self,
-            launch: unsafe { *self.lib.get(b"cuteafd_add_tp2_shared_async")? } })
+            launch: unsafe { *self.lib.get(b"cuteafd_add_tp2_shared_async")? },
+            launch_live: unsafe { self.lib.get::<AddLiveFn>(b"cuteafd_add_tp2_shared_live_async").ok().map(|s| *s) } })
     }
 }
 impl Bf16Add<'_> {
@@ -22,6 +24,25 @@ impl Bf16Add<'_> {
             (self.launch)(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), count, stream)
         };
         ensure!(status == 0, "shared TP2 addition failed with CUDA status {status}");
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` (when non-null) points to a live 4-byte aligned `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, a: CuteafdDeviceBuffer, b: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer, rows: usize, hidden: usize, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        let launch = self.launch_live.context("native library lacks cuteafd_add_tp2_shared_live_async")?;
+        let count = rows.checked_mul(hidden).context("live BF16 addition extent overflow")?;
+        validate_add_buffers(a, b, output, count)?;
+        let status = unsafe {
+            launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
+                u32::try_from(hidden)?, live_rows_ptr, stream)
+        };
+        ensure!(status == 0, "live shared TP2 addition failed with CUDA status {status}");
         Ok(())
     }
 }
@@ -49,12 +70,15 @@ impl F32Add<'_> {
     }
 }
 pub(crate) type Bf16F32AddFn = unsafe extern "C" fn(*const u16, *const u16, *mut f32, usize, i32, *mut c_void) -> i32;
+type Bf16F32AddLiveFn = unsafe extern "C" fn(*const u16, *const u16, *mut f32, u32, u32, i32, *const u32, *mut c_void) -> i32;
 pub(crate) type NarrowFn = unsafe extern "C" fn(*const c_void, *mut c_void, i64, i32, *mut c_void) -> i32;
+type NarrowLiveFn = unsafe extern "C" fn(*const c_void, *mut c_void, u32, u32, i32, *const u32, *mut c_void) -> i32;
 /// Per-device narrowing launch bound once before capture or hot-path execution.
-pub struct F32Bf16Narrow<'a> { _library: &'a NativeLibrary, launch: NarrowFn, sms: i32 }
+pub struct F32Bf16Narrow<'a> { _library: &'a NativeLibrary, launch: NarrowFn, launch_live: Option<NarrowLiveFn>, sms: i32 }
 impl NativeLibrary {
     pub fn f32_bf16_narrow(&self) -> Result<F32Bf16Narrow<'_>> {
         Ok(F32Bf16Narrow { _library: self, launch: self.cuteafd_load_narrow_f32_bf16()?,
+            launch_live: unsafe { self.lib.get::<NarrowLiveFn>(b"cuteafd_load_narrow_f32_bf16_live").ok().map(|s| *s) },
             sms: i32::try_from(self.sm_count()?)? })
     }
 }
@@ -69,12 +93,28 @@ impl F32Bf16Narrow<'_> {
         ensure!(status == 0, "F32 load narrowing failed with {status}");
         Ok(())
     }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` (when non-null) points to a live 4-byte aligned `u32`.
+    pub unsafe fn launch_live(&self, src: *const c_void, dst: *mut c_void, rows: usize, width: usize,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        let launch = self.launch_live.context("native library lacks cuteafd_load_narrow_f32_bf16_live")?;
+        ensure!(rows > 0 && width > 0, "invalid live F32 narrowing extent");
+        let status = unsafe {
+            launch(src, dst, u32::try_from(rows)?, u32::try_from(width)?, self.sms, live_rows_ptr, stream)
+        };
+        ensure!(status == 0, "live F32 load narrowing failed with {status}");
+        Ok(())
+    }
 }
 /// Exact BF16 widening and rank-ordered F32 addition before a single K6 egress.
-pub struct Bf16F32Add<'a> { _library: &'a NativeLibrary, launch: Bf16F32AddFn, sms: i32 }
+pub struct Bf16F32Add<'a> { _library: &'a NativeLibrary, launch: Bf16F32AddFn, launch_live: Option<Bf16F32AddLiveFn>, sms: i32 }
 impl NativeLibrary {
     pub fn bf16_f32_add(&self) -> Result<Bf16F32Add<'_>> {
         Ok(Bf16F32Add { _library: self, launch: self.cuteafd_bf16_f32_add_async()?,
+            launch_live: unsafe { self.lib.get::<Bf16F32AddLiveFn>(b"cuteafd_bf16_f32_add_live_async").ok().map(|s| *s) },
             sms: i32::try_from(self.sm_count()?)? })
     }
 }
@@ -88,6 +128,25 @@ impl Bf16F32Add<'_> {
         // SAFETY: validated typed extents and disjoint output; caller owns ordering.
         let status = unsafe { (self.launch)(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), count, self.sms, stream) };
         ensure!(status == 0, "shared BF16/F32 addition failed with CUDA status {status}");
+        Ok(())
+    }
+
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus `live_rows_ptr` (when non-null) points to a live 4-byte aligned `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_live(&self, a: CuteafdDeviceBuffer, b: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer, rows: usize, width: usize, live_rows_ptr: *const u32,
+        stream: *mut c_void) -> Result<()> {
+        let launch = self.launch_live.context("native library lacks cuteafd_bf16_f32_add_live_async")?;
+        let count = rows.checked_mul(width).context("live BF16/F32 addition extent overflow")?;
+        validate_bf16_f32_add_buffers(a, b, output, count)?;
+        let status = unsafe {
+            launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
+                u32::try_from(width)?, self.sms, live_rows_ptr, stream)
+        };
+        ensure!(status == 0, "live shared BF16/F32 addition failed with CUDA status {status}");
         Ok(())
     }
 }
