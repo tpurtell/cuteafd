@@ -460,7 +460,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
         if let Some(peer) = &self.peer {
             self.direct(peer, wave, "residual", rows * self.cfg.hidden * 4)?;
         }
-        let mut origins: Vec<_> = sequences
+        // Spark origins are the live rows only: graph-bucket padding stays on
+        // the coordinator and never reaches the wire or the expert workers.
+        let origins: Vec<_> = sequences
             .iter()
             .flat_map(|s| {
                 (s.start..s.start + s.rows).map(|p| Origin {
@@ -469,16 +471,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 })
             })
             .collect();
-        if rows > live_rows {
-            let fallback_req = sequences[0].slot as u64;
-            origins.resize(
-                rows,
-                Origin {
-                    request: fallback_req,
-                    position: 0,
-                },
-            );
-        }
+        ensure!(origins.len() == live_rows, "Ergo live origins differ from metadata rows");
         let mut seg_first = 0usize;
         let segments: Vec<_> = sequences
             .iter()
@@ -856,6 +849,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
 
     fn send(&mut self, layer: usize, wave: usize) -> Result<Sent> {
         let work = self.work(wave)?;
+        // Route and quantize the whole bucket inside the graph segment, but
+        // ship only the leading live rows (row-major planes, rows `0..live`).
         let (rows, kind, origins) = (work.rows, work.kind, work.origins.clone());
         let r = &self.ranks[0];
         let normed = r.p("normed", wave)?;
@@ -939,9 +934,9 @@ impl<'r, 'a> Mounted<'r, 'a> {
     }
 
     fn land(&mut self, layer: usize, wave: usize, sent: Sent) -> Result<()> {
-        let (rows, kind) = {
+        let (rows, live, kind) = {
             let w = self.work(wave)?;
-            (w.rows, w.kind)
+            (w.rows, w.live_rows, w.kind)
         };
         if self.ranks.len() == 1 {
             let r = &self.ranks[0];
@@ -1008,7 +1003,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             sent,
             r.raw(),
         )?;
-        ensure!(landed.rows == rows, "Ergo routed partial rows differ");
+        ensure!(landed.rows == live, "Ergo routed partial rows differ from live rows");
         let combine = if kind == ExpertV2SourceKind::Prefill {
             &self.prefill_combine
         } else {
@@ -1030,8 +1025,8 @@ impl<'r, 'a> Mounted<'r, 'a> {
             combine.launch(
                 &TpCombineBatch {
                     ranks: landed.ranks,
-                    region_rows: rows,
-                    rows,
+                    region_rows: live,
+                    rows: live,
                     rank_regions: landed.rank_regions,
                     row_map: landed.row_map,
                     ids: r.p("route_ids", wave)?,
@@ -1040,7 +1035,16 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     out: routed,
                 },
                 r.raw(),
-            )
+            )?;
+            if rows > live {
+                // Padded bucket rows got no Spark reply. Give them a fixed
+                // zero routed output so the bucket-shaped graph replay reads
+                // defined values; no live row reads a padded row.
+                let row_bytes = self.cfg.hidden * 2;
+                let tail = view(routed, live * row_bytes, (rows - live) * row_bytes)?;
+                self.library.cuda_zero_bytes_async(tail, tail.bytes, r.raw())?;
+            }
+            Ok(())
         })?;
         self.exchange.consumed(
             self.link
