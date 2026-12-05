@@ -501,8 +501,11 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let partial_replies = epilogue == Exl3Epilogue::PartialReplies;
     let programs = (|| -> Result<_> {
         // Qwen4 MoE ranks bind their programs from the linked role table.
-        if experts.catalog().is_none_or(|catalog| catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8)
-            || partial_replies || cuteafd_core::spark_reply::requested().can_compress() {
+        let required = match experts.catalog() {
+            Some(catalog) => super::modules::requires_programs(catalog)?,
+            None => true,
+        };
+        if required {
             let path = config.library.parent().context("native library directory")?
                 .join("../share/PROGRAMS.json");
             Ok(Some(library.programs()?.with_manifest(&path)?))

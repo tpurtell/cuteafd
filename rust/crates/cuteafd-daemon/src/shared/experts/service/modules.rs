@@ -93,6 +93,18 @@ impl Fp8Group {
     }
 }
 
+/// Whether `WarmModules::load` binds programs from the image's PROGRAMS.json for
+/// this catalog. The worker resolves the table from exactly this answer, so a
+/// backend that needs programs can never be handed `None`.
+pub(super) fn requires_programs(catalog: &OfficialV41Catalog) -> Result<bool> {
+    let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
+    Ok(catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8
+        || (ergo && catalog.exl3().is_some())
+        || super::ergo_mxfp4::is_checkpoint(catalog)?
+        || Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies
+        || cuteafd_core::spark_reply::requested().can_compress())
+}
+
 impl<'a> WarmModules<'a> {
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
@@ -233,6 +245,24 @@ impl<'a> WarmModules<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// r5 witness: every Spark worker refused "Ergo MXFP4 needs its source-locked
+    /// PROGRAMS.json" because the worker only resolved the table for EXL3 partial
+    /// replies, compressed replies or EXLR8, and Ergo MXFP4 replies BF16 by default.
+    #[test]
+    fn ergo_mxfp4_workers_resolve_the_program_table_with_default_replies() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_ergo_mxfp4_snapshot(root.path());
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        assert!(super::super::ergo_mxfp4::is_checkpoint(&catalog)?);
+        // The epilogue alone does not ask for programs: it is an EXL3 notion.
+        assert_ne!(super::Exl3Epilogue::for_catalog(&catalog), super::Exl3Epilogue::PartialReplies);
+        assert!(super::requires_programs(&catalog)?);
+        let source = include_str!("local.rs").rsplit_once("pub(super) fn run(").unwrap().1;
+        let gate = source.find("super::modules::requires_programs(catalog)?").expect("worker gate uses requires_programs");
+        assert!(gate < source.find("super::modules::WarmModules::load(").unwrap());
+        Ok(())
+    }
+
     /// Every execution slot builds its own EXL3 execution: the first takes the
     /// warmed modules, later slots load their own (a second take is not an error).
     #[test]
@@ -376,6 +406,9 @@ mod tests {
             .err()
             .context("Ergo MXFP4 WarmModules::load must fail closed without native program table")?;
         assert!(error.to_string().contains("source-locked PROGRAMS.json"), "{error:#}");
+        // The worker resolves the table from the same answer (local::run), so it
+        // can never reach this refusal with a packaged PROGRAMS.json.
+        assert!(super::requires_programs(&catalog)?);
 
         // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
         config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));
