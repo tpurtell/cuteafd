@@ -41,6 +41,22 @@ def test_existing_selector_definitions_are_unchanged():
         "14669d34f6d106950fe3f16036faee295e7f33b23c2ad49d138f888e2e1d3a74")
 
 
+def test_ergo_ordered_route_slots_are_a_separate_native_selector():
+    source = (ROOT / "native/shared/cuda/expert_router.cu").read_text()
+    # Ergo has a fixed 256-expert/top-8 ordered-slot ABI; its BF16 rounding
+    # must never affect V4/GLM/etc. Keep the unmodified selectors' SHA guard
+    # above, and ensure there is exactly one launch of this separate kernel.
+    ergo = source[source.index("void __launch_bounds__(512) select_ergo_kernel"):
+                  source.index("bool span(")]
+    assert "constexpr int experts=256,topk=8;" in ergo
+    assert "constexpr float scale=2.8284271247461903f;" in ergo
+    assert "routing[row*8+slot] = __bfloat162float(__float2bfloat16_rn(weight));" in ergo
+    wrapper = source[source.index('extern "C" int32_t cuteafd_ergo_router_select('):
+                     source.index('extern "C" int32_t cuteafd_router_select_softmax(')]
+    assert "select_ergo_kernel<<<rows,512,0," in wrapper
+    assert "select_fast_kernel" not in wrapper
+    assert source.count("select_ergo_kernel<<<") == 1
+
 def test_v41_projection_uses_aot_without_native_score_fallback():
     source = (ROOT / "native/shared/cuda/expert_router.cu").read_text()
     router = source[source.index('extern "C" int32_t cuteafd_v41_router('):
