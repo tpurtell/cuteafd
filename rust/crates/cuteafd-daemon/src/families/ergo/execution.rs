@@ -395,7 +395,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                     .zip(&tokens)
                     .map(|(p, t)| (p, t.as_slice()))
                     .collect();
-                drop(self.verify(&sequences, VerifyMode::Decode)?);
+                let _ = self.verify(&sequences, VerifyMode::Decode)?;
                 self.complete()?;
                 passes += 1;
                 if self.graphs.as_ref().map_or(0, JoinedGraphs::progress) == before {
