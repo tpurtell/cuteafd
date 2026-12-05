@@ -2806,7 +2806,7 @@ impl NativeLibrary {
     fn alloc_device_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
         let _diagnostic_guard = if memory_ledger::load_diagnostic::active() {
-            Some(memory_ledger::load_diagnostic::device_request(self.cuda_get_device()?, bytes, tag,
+            Some(memory_ledger::load_diagnostic::device_request(bytes, tag, || self.cuda_get_device(),
                 || Ok(self.cuda_memory_info()?.0 as u64))?)
         } else { None };
         let _budget_guard = self.admit_gpu_allocation(bytes)?;

@@ -41,22 +41,24 @@ pub struct OperationEvent {
 }
 
 /// Absence from the allocation ledger is not absence of a request: record
-/// every refused diagnostic guard request before returning its error.
+/// refused guard requests in the active capture, including unavailable probes.
+/// Unknown probe values stay absent; they are never substituted with zero.
 #[derive(Debug, serde::Serialize)]
 pub struct DeniedRequest {
     pub owner: Tag,
     pub space: &'static str,
-    pub device: i32,
+    pub device: Option<i32>,
     pub phase: &'static str,
     pub last_boundary: Option<&'static str>,
     pub requested_bytes: u64,
-    pub current_bytes: u64,
+    pub current_bytes: Option<u64>,
     pub initial_bytes: u64,
     pub used_bytes: Option<u64>,
     pub bound_bytes: u64,
-    pub live_free_bytes: u64,
+    pub live_free_bytes: Option<u64>,
     pub reserve_bytes: u64,
     pub reason: &'static str,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -64,6 +66,8 @@ pub struct Operations {
     /// Whole load succeeded and every operation guard joined before capture.
     pub complete: bool,
     pub load_succeeded: bool,
+    /// Poisoned state cannot qualify a capture even if the caller recovered.
+    pub state_poisoned: bool,
     pub started_count: u64,
     pub completed_count: usize,
     pub open_count: usize,
@@ -82,15 +86,36 @@ impl State {
         Operations {
             complete: load_succeeded && open_count == 0 && self.next_operation == completed_count as u64
                 && self.denied_requests.is_empty(),
-            load_succeeded, started_count: self.next_operation, completed_count, open_count,
+            load_succeeded, state_poisoned: false, started_count: self.next_operation, completed_count, open_count,
             open_operations: self.operations, peak: self.peak_operations,
             untracked_host_envelope_bytes: self.untracked_host_envelope, events: self.events,
             denied_requests: self.denied_requests,
         }
     }
 
-    fn check(&mut self, owner: Tag, space: Space, device: i32, current: u64, initial: u64,
-        bytes: u64, bound: u64, free: u64, reserve: u64) -> Result<()> {
+    fn deny(&mut self, owner: Tag, space: Space, device: Option<i32>,
+        bytes: u64, current: Option<u64>, free: Option<u64>,
+        reason: &'static str, detail: Option<String>) {
+        let (initial, bound, reserve) = if space == Space::Device {
+            (self.initial_device, self.bounds.device_bytes, self.bounds.device_reserve)
+        } else {
+            (self.initial_host, self.bounds.host_bytes, self.bounds.host_reserve)
+        };
+        self.denied_requests.push(DeniedRequest {
+            owner, space: space.label(), device, phase: "load", last_boundary: self.last_boundary,
+            requested_bytes: bytes, current_bytes: current, initial_bytes: initial,
+            used_bytes: current.and_then(|n| n.checked_sub(initial)), bound_bytes: bound,
+            live_free_bytes: free, reserve_bytes: reserve, reason, detail,
+        });
+    }
+
+    fn check(&mut self, owner: Tag, space: Space, device: i32, current: u64,
+        bytes: u64, free: u64) -> Result<()> {
+        let (initial, bound, reserve) = if space == Space::Device {
+            (self.initial_device, self.bounds.device_bytes, self.bounds.device_reserve)
+        } else {
+            (self.initial_host, self.bounds.host_bytes, self.bounds.host_reserve)
+        };
         let used = current.checked_sub(initial);
         let reason = if used.is_none() {
             Some("diagnostic baseline owner released")
@@ -100,16 +125,61 @@ impl State {
             Some("allocation would cross live load diagnostic reserve")
         } else { None };
         if let Some(reason) = reason {
-            self.denied_requests.push(DeniedRequest {
-                owner, space: space.label(), device, phase: "load", last_boundary: self.last_boundary,
-                requested_bytes: bytes, current_bytes: current, initial_bytes: initial, used_bytes: used,
-                bound_bytes: bound, live_free_bytes: free, reserve_bytes: reserve, reason,
-            });
+            self.deny(owner, space, Some(device), bytes, Some(current), Some(free), reason, None);
             anyhow::bail!("{reason}: {} {} device={device} request={bytes} used={used:?} bound={bound} free={free} reserve={reserve}",
                 owner.owner, space.label());
         }
         Ok(())
     }
+
+    fn probe_device(&mut self, owner: Tag, bytes: u64, device: impl FnOnce() -> Result<i32>,
+        current: impl FnOnce(i32) -> u64, free: impl FnOnce() -> Result<u64>) -> Result<()> {
+        let space = Space::Device;
+        let device = device().map_err(|e| {
+            self.deny(owner, space, None, bytes, None, None, "diagnostic device probe failed",
+                Some(format!("{e:#}")));
+            e
+        })?;
+        if device != self.bounds.device {
+            self.deny(owner, space, Some(device), bytes, None, None,
+                "load diagnostic allocation on unexpected device", None);
+            anyhow::bail!("load diagnostic allocation on unexpected device: {device}");
+        }
+        let current = current(device);
+        let free = free().map_err(|e| {
+            self.deny(owner, space, Some(device), bytes, Some(current), None,
+                "diagnostic device free probe failed", Some(format!("{e:#}")));
+            e
+        })?;
+        self.check(owner, space, device, current, bytes, free)
+    }
+
+    fn probe_host(&mut self, owner: Tag, space: Space, bytes: u64,
+        live: impl FnOnce() -> Result<u64>, free: impl FnOnce() -> Result<u64>) -> Result<()> {
+        let current = live().and_then(|n| n.checked_add(self.untracked_host_envelope)
+            .context("diagnostic host bound overflow")).map_err(|e| {
+            self.deny(owner, space, Some(-1), bytes, None, None,
+                "diagnostic host ledger probe failed", Some(format!("{e:#}")));
+            e
+        })?;
+        let free = free().map_err(|e| {
+            self.deny(owner, space, Some(-1), bytes, Some(current), None,
+                "diagnostic host free probe failed", Some(format!("{e:#}")));
+            e
+        })?;
+        self.check(owner, space, -1, current, bytes, free)
+    }
+
+    fn reserve_host_envelope(&mut self, owner: Tag, bytes: u64,
+        live: impl FnOnce() -> Result<u64>, free: impl FnOnce() -> Result<u64>) -> Result<()> {
+        self.probe_host(owner, Space::Host, bytes, live, free)?;
+        // The exact checked request above includes the existing envelope and
+        // live host ledger. This sum cannot overflow after that check.
+        self.untracked_host_envelope = self.untracked_host_envelope.checked_add(bytes)
+            .context("checked diagnostic envelope invariant")?;
+        Ok(())
+    }
+
 }
 
 fn host_live() -> Result<u64> {
@@ -147,11 +217,15 @@ impl Scope {
         ensure!(state.as_ref().is_some_and(|s| s.generation == self.generation),
             "load diagnostic capture is not active");
         let captured = state.take().context("load diagnostic not active")?;
+        let capture_unpoisoned = !STATE.is_poisoned();
         ACTIVE.store(false, Ordering::Release);
         self.finished = true;
         // Open operations and load failure are diagnostic evidence, not a
         // reason to discard the captured begin/end history.
-        Ok(captured.into_operations(load_succeeded))
+        let mut result = captured.into_operations(load_succeeded);
+        result.state_poisoned = !capture_unpoisoned;
+        result.complete &= capture_unpoisoned;
+        Ok(result)
     }
 }
 impl Drop for Scope {
@@ -172,13 +246,12 @@ pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 /// ledger registration. Outside the explicit diagnostic this is a no-op.
 pub struct RequestGuard { _guard: Option<MutexGuard<'static, Option<State>>> }
 
-pub(crate) fn device_request(device: i32, bytes: usize, owner: Tag, free: impl FnOnce() -> Result<u64>) -> Result<RequestGuard> {
+pub(crate) fn device_request(bytes: usize, owner: Tag, device: impl FnOnce() -> Result<i32>,
+    free: impl FnOnce() -> Result<u64>) -> Result<RequestGuard> {
     if !active() { return Ok(RequestGuard { _guard: None }); }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.as_mut().context("load diagnostic ended during allocation")?;
-    ensure!(device == s.bounds.device, "load diagnostic allocation on unexpected device");
-    s.check(owner, Space::Device, device, current_bytes(Space::Device, device) as u64, s.initial_device,
-        bytes as u64, s.bounds.device_bytes, free()?, s.bounds.device_reserve)?;
+    s.probe_device(owner, bytes as u64, device, |d| current_bytes(Space::Device, d) as u64, free)?;
     Ok(RequestGuard { _guard: Some(guard) })
 }
 
@@ -187,9 +260,7 @@ pub fn host_request(bytes: usize, owner: Tag, space: Space) -> Result<RequestGua
     if !active() { return Ok(RequestGuard { _guard: None }); }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.as_mut().context("load diagnostic ended during allocation")?;
-    let charged = host_live()?.checked_add(s.untracked_host_envelope).context("diagnostic host bound overflow")?;
-    s.check(owner, space, -1, charged, s.initial_host, bytes as u64, s.bounds.host_bytes,
-        crate::host_memory()?.1, s.bounds.host_reserve)?;
+    s.probe_host(owner, space, bytes as u64, host_live, || Ok(crate::host_memory()?.1))?;
     Ok(RequestGuard { _guard: Some(guard) })
 }
 
@@ -199,11 +270,7 @@ pub fn reserve_untracked_host_envelope(bytes: usize, owner: Tag) -> Result<()> {
     if !active() { return Ok(()); }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.as_mut().context("load diagnostic ended during host reservation")?;
-    let charged = host_live()?.checked_add(s.untracked_host_envelope).context("diagnostic host bound overflow")?;
-    s.check(owner, Space::Host, -1, charged, s.initial_host, bytes as u64, s.bounds.host_bytes,
-        crate::host_memory()?.1, s.bounds.host_reserve)?;
-    s.untracked_host_envelope = s.untracked_host_envelope.checked_add(bytes as u64).context("diagnostic host bound overflow")?;
-    Ok(())
+    s.reserve_host_envelope(owner, bytes as u64, host_live, || Ok(crate::host_memory()?.1))
 }
 
 /// Start a real whole source operation. No instrumentation is active during
@@ -285,10 +352,10 @@ mod tests {
             last_boundary: Some("ple-mapped"), denied_requests: Vec::new(),
         };
         let owner = Tag::workspace("qwen4moe/slot/scratch");
-        assert!(state.check(owner, Space::Device, 0, 12, 10, 4, 6, 9, 5).is_ok());
-        assert!(state.check(owner, Space::Device, 0, 12, 10, 5, 6, 10, 5).is_err());
-        assert!(state.check(owner, Space::Device, 0, 12, 10, 4, 6, 8, 5).is_err());
-        assert!(state.check(owner, Space::Device, 0, 9, 10, 1, 6, 9, 5).is_err());
+        assert!(state.check(owner, Space::Device, 0, 12, 4, 9).is_ok());
+        assert!(state.check(owner, Space::Device, 0, 12, 5, 10).is_err());
+        assert!(state.check(owner, Space::Device, 0, 12, 4, 8).is_err());
+        assert!(state.check(owner, Space::Device, 0, 9, 1, 9).is_err());
         // Even if a caller swallowed the allocation error, no typed complete
         // observation is possible. Refusals survive scope capture.
         let capture = state.into_operations(true);
@@ -297,11 +364,52 @@ mod tests {
         let denied = &capture.denied_requests[0];
         assert_eq!(denied.owner, owner);
         assert_eq!((denied.phase, denied.last_boundary, denied.space, denied.device),
-            ("load", Some("ple-mapped"), "device", 0));
+            ("load", Some("ple-mapped"), "device", Some(0)));
         assert_eq!((denied.requested_bytes, denied.used_bytes, denied.bound_bytes, denied.live_free_bytes,
-            denied.reserve_bytes), (5, Some(2), 6, 10, 5));
+            denied.reserve_bytes), (5, Some(2), 6, Some(10), 5));
         assert_eq!(denied.reason, "allocation exceeds exact load diagnostic owner budget");
         assert_eq!(capture.denied_requests[1].reason, "allocation would cross live load diagnostic reserve");
         assert_eq!(capture.denied_requests[2].used_bytes, None);
     }
+
+    #[test]
+    fn qwen4_full_loader_early_guard_errors_retain_unknown_probe_fields() {
+        let mut state = State {
+            generation: 1, bounds: Bounds { device: 0, device_bytes: 6,
+                host_bytes: 6, device_reserve: 5, host_reserve: 5 },
+            initial_device: 10, initial_host: 10, untracked_host_envelope: 2,
+            next_operation: 0, operations: BTreeMap::new(), peak_operations: 0, events: Vec::new(),
+            last_boundary: Some("dense-complete"), denied_requests: Vec::new(),
+        };
+        let device_owner = Tag::workspace("qwen4moe/slot/scratch");
+        let host_owner = Tag::staging("mapped-table/host-envelope");
+        // Actual failing probe cannot be mistaken for zero. Unexpected device
+        // is rejected before probing either its ledger or driver free bytes.
+        assert!(state.probe_device(device_owner, 1, || anyhow::bail!("device unavailable"),
+            |_| panic!("must not probe"), || panic!("must not probe")).is_err());
+        assert!(state.probe_device(device_owner, 1, || Ok(1),
+            |_| panic!("must not probe"), || panic!("must not probe")).is_err());
+        assert!(state.probe_device(device_owner, 1, || Ok(0), |_| 12,
+            || anyhow::bail!("device free unavailable")).is_err());
+        assert!(state.probe_host(host_owner, Space::Pinned, 1, || anyhow::bail!("ledger unavailable"),
+            || panic!("must not probe")).is_err());
+        assert!(state.reserve_host_envelope(host_owner, 1, || Ok(u64::MAX),
+            || panic!("must not probe")).is_err());
+        assert!(state.reserve_host_envelope(host_owner, 1, || Ok(10),
+            || anyhow::bail!("host free unavailable")).is_err());
+        assert_eq!(state.untracked_host_envelope, 2);
+        let result = state.into_operations(true);
+        assert!(!result.complete);
+        let d = &result.denied_requests;
+        assert_eq!(d.len(), 6);
+        assert_eq!((d[0].device,d[0].current_bytes,d[0].live_free_bytes),(None,None,None));
+        assert_eq!(d[0].detail.as_deref(),Some("device unavailable"));
+        assert_eq!((d[1].device,d[1].current_bytes,d[1].live_free_bytes),(Some(1),None,None));
+        assert_eq!((d[2].current_bytes,d[2].used_bytes,d[2].live_free_bytes),(Some(12),Some(2),None));
+        assert_eq!((d[3].owner,d[3].space,d[3].device),(host_owner,"pinned",Some(-1)));
+        assert_eq!(d[4].reason,"diagnostic host ledger probe failed");
+        assert_eq!((d[5].current_bytes,d[5].used_bytes,d[5].live_free_bytes),(Some(12),Some(2),None));
+        assert!(d.iter().all(|x| x.last_boundary == Some("dense-complete") && x.phase == "load"));
+    }
+
 }

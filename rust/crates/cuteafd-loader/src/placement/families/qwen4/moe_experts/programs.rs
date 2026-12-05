@@ -134,6 +134,11 @@ fn header_declares(header: &str, stem: &str, symbol: &str) -> bool {
 }
 
 impl OfflinePrograms {
+    #[cfg(test)]
+    pub(in crate::placement::families::qwen4) fn remove_capacity_for_test(&mut self, arch: u32, capacity: usize) {
+        self.0.retain(|&(sm, rows, _, _), _| sm != arch || rows != capacity);
+    }
+
     pub(in crate::placement::families::qwen4) fn programs_on(&self, arch: u32) -> impl Iterator<Item = &NativeProgram> {
         self.0.iter().filter_map(move |(&(sm, _, _, _), p)| (sm == arch).then_some(p))
     }

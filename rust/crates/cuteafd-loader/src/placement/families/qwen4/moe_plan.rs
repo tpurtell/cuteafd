@@ -822,7 +822,7 @@ impl<'a> QwenMoe<'a> {
     fn missing_programs(&self, prefix: usize) -> Result<BTreeSet<Unqualified>> {
         let mut missing = BTreeSet::new();
         for rank in self.rank_experts(prefix)? {
-            for (_, rows) in self.shape.slots() {
+            for (_, rows) in rank.slots(self.shape) {
                 match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
                     Ok(_) => {}
                     Err(e @ ProgramError::Missing { .. }) => {
@@ -2736,7 +2736,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
         let kit = ProgramKit::beside(&manifest).context("fixture kit")?;
-        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let (mut expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        // This real slot never binds a decode64 routed kernel. Simulate that
+        // declaration missing from the existing verified fixture, not runtime bytes.
+        expert.offline.remove_capacity_for_test(120,64);
         let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
         let s = Shape {
             rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
@@ -2747,6 +2750,7 @@ mod tests {
             ..shape()
         };
         let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core)?;
+        assert!(recipe.missing_programs(40)?.is_empty());
         let (study, _) = recipe.diagnostic_load_geometry()?;
         let plan = study.known();
         let ranks = recipe.rank_experts(40)?;
@@ -2772,6 +2776,13 @@ mod tests {
         assert!(s.separate_prefill_slot);
         assert_eq!(s.slots(), [("decode",64),("prefill",128)]);
         assert!(study.into_admission().is_err());
+        // In contrast, removing the actually retained max-capacity binding
+        // must fail program availability. No fallback to a smaller kernel.
+        expert.offline.remove_capacity_for_test(120,128);
+        let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core)?;
+        let missing = recipe.missing_programs(40)?;
+        assert_eq!(missing.len(), 1);
+        assert!(missing.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { capacity:128,.. })));
         Ok(())
     }
 
