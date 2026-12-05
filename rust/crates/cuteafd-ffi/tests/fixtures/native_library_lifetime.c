@@ -84,7 +84,7 @@ static size_t mapped_bytes;
 size_t fixture_mapped_bytes(void) { return mapped_bytes; }
 void fixture_extent_only(void) { extent_only = 1; immediate_copies = 1; }
 struct fixture_program_info {
-    char name[64]; uint32_t pointers, scalars; char scalar_kinds[16];
+    char name[128]; uint32_t pointers, scalars; char scalar_kinds[16];
 };
 enum { FIXTURE_PROGRAM_CAPACITY = 4096 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
@@ -101,7 +101,7 @@ int fixture_program_loaded(uint32_t index) { return index < draft_program_count 
 static void event(char value);
 int fixture_register_program(uint32_t index, const char *name, uint32_t pointers,
                              const char *scalar_kinds, uint32_t scalars) {
-    if (index >= FIXTURE_PROGRAM_CAPACITY || strlen(name) >= 64 || scalars > 16) return 1;
+    if (index >= FIXTURE_PROGRAM_CAPACITY || strlen(name) >= sizeof(draft_programs[0].name) || scalars > 16) return 1;
     struct fixture_program_info *info = &draft_programs[index];
     memset(info, 0, sizeof(*info));
     memset(&program_replies[index], 0, sizeof(program_replies[index]));

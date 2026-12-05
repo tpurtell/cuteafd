@@ -105,7 +105,7 @@ def main():
     indices = {}
     if not (args.screen or args.skinny_screen):
         class Info(ct.Structure):
-            _fields_ = [("name", ct.c_char * 64), ("pointers", ct.c_uint32),
+            _fields_ = [("name", ct.c_char * 128), ("pointers", ct.c_uint32),
                         ("scalars", ct.c_uint32), ("scalar_kinds", ct.c_char * 16)]
         library.cuteafd_dsv4_program_info.argtypes = [ct.c_uint32, ct.POINTER(Info)]
         library.cuteafd_dsv4_program_load.argtypes = [ct.c_uint32]

@@ -45,11 +45,16 @@ extern "C" uint32_t cuteafd_dsv4_program_count(void) { return kCount; }
 
 extern "C" int32_t cuteafd_dsv4_program_info(uint32_t index, cuteafd_dsv4_program_info_t* out) {
   auto* program = at(index);
-  if (!program || !out) return cudaErrorInvalidValue;
+  if (!program || !out || !program->name) return cudaErrorInvalidValue;
+  const size_t name_len = std::strlen(program->name);
+  if (name_len == 0 || name_len >= sizeof(out->name)) return cudaErrorInvalidValue;
+  const uint32_t scalars = program->public_scalars();
+  if (scalars > sizeof(out->scalar_kinds)) return cudaErrorInvalidValue;
   std::memset(out, 0, sizeof(*out));
-  std::strncpy(out->name, program->name, sizeof(out->name) - 1);
+  std::memcpy(out->name, program->name, name_len);
+  out->name[name_len] = '\0';
   out->pointers = program->pointers;
-  out->scalars = program->public_scalars();
+  out->scalars = scalars;
   std::memcpy(out->scalar_kinds, program->kinds, out->scalars);
   return cudaSuccess;
 }

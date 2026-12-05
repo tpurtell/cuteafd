@@ -137,10 +137,24 @@ def test_k8_is_shipped_and_names_do_not_collide(monkeypatch):
     assert {params["bits"] for _, op, params, _ in shipping if op == "trellis_linear"} == {4, 6, 8}
     assert all(params["bits"] == 6 for name, op, params, _ in shipping
                if op == "trellis_linear" and name.startswith("trellis_ml4_"))
-    # Every full program name must fit in cuteafd_dsv4_program_info_t.name[64] (<= 63 bytes + NUL).
-    assert all(len(f"dense_trellis_k6_{name}") < 64 for name, *_ in shipping), [
-        f"dense_trellis_k6_{name}" for name, *_ in shipping if len(f"dense_trellis_k6_{name}") >= 64
+    # Every full program name (including glmf fused K8 *_live exports) must fit in
+    # cuteafd_dsv4_program_info_t.name[128] (<= 127 UTF-8 bytes + NUL).
+    glmf_live = module["glmf_fused_k8_live_programs"](families=tuple(module["FAMILY_SHAPES"]))
+    assert glmf_live, "expected glmf fused K8 *_live programs"
+    glmf_live_full = [f"dense_trellis_k6_{name}" for name, *_ in glmf_live]
+    assert "dense_trellis_k6_trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live" in glmf_live_full
+    all_full_names = [f"dense_trellis_k6_{name}" for name, *_ in shipping] + glmf_live_full
+    assert all(len(full.encode("utf-8")) < 128 for full in all_full_names), [
+        full for full in all_full_names if len(full.encode("utf-8")) >= 128
     ]
+    dsv4 = runpy.run_path(str(EXPORTER.parent / "export_b12x_dsv4_aot.py"))
+    assert dsv4["NATIVE_PROGRAM_NAME_MAX"] == 128
+    assert dsv4["program_stem"]("dense_trellis_k6", "trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live", "trellis_linear_fused") == (
+        "dense_trellis_k6_trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live"
+    )
+    assert dsv4["validate_program_name"]("a" * 127) == "a" * 127
+    with pytest.raises(ValueError, match="128"):
+        dsv4["validate_program_name"]("b" * 128)
     # Hy4 LM heads (6144x120832 and TP2 6144x60416, F32) stay on the unfused 3-program path.
     fused_by_name = {name: params for name, op, params, _ in shipping if op == "trellis_linear_fused"}
     assert "trellis_hy4_lm_head_mul1_k8_fused" not in fused_by_name

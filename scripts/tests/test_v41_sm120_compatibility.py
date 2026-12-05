@@ -208,13 +208,18 @@ inline void runtime_launch(void** args, int count) {
  {"m16",counted_init,load,noop,1,"i",11}, \
  {"ordinary",counted_init,load,noop,1,"i",0}, \
  {"dual",counted_init,load,plan170,1,"i",0,counted_init,load,plan188}, \
- {"runtime",counted_init,load,runtime_launch,1,"is",0}
+ {"runtime",counted_init,load,runtime_launch,1,"is",0}, \
+ {"dense_trellis_k6_trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live",counted_init,load,noop,1,"i",0}, \
+ {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",counted_init,load,noop,1,"i",0}, \
+ {"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",counted_init,load,noop,1,"i",0}
 ''')
         (directory / "main.cc").write_text(r'''
 #include <cassert>
 #include <initializer_list>
 #include "SOURCE"
 int main() {
+ static_assert(CUTEAFD_DSV4_PROGRAM_NAME_MAX == 128);
+ static_assert(sizeof(cuteafd_dsv4_program_info_t::name) == 128);
  for (uint32_t i=0; i<4; ++i) {
   assert(cuteafd_dsv4_program_load(i)==CUTEAFD_DSV4_ERROR_INSUFFICIENT_RESIDENT_SMS);
   assert(initializes==0 && !programs[i].library && !programs[i].loaded[2]);
@@ -244,6 +249,11 @@ int main() {
  cuteafd_dsv4_program_info_t info{};
  assert(cuteafd_dsv4_program_info(7,&info)==0);
  assert(info.scalars==1 && std::strcmp(info.scalar_kinds,"i")==0);
+ assert(cuteafd_dsv4_program_info(8,&info)==0);
+ assert(std::strcmp(info.name,"dense_trellis_k6_trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live")==0);
+ assert(cuteafd_dsv4_program_info(9,&info)==0);
+ assert(std::strlen(info.name)==127 && info.name[0]=='a' && info.name[126]=='a');
+ assert(cuteafd_dsv4_program_info(10,&info)==cudaErrorInvalidValue);
  for (int dev : {2,5}) {
   device=dev; override_sms=dev==2 ? 170 : 188;
   assert(cuteafd_dsv4_program_load(7)==0);

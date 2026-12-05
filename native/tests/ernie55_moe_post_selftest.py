@@ -105,7 +105,7 @@ def prepare(snapshot: Path, tokens_from: Path, destination: Path) -> None:
 
 
 class ProgramInfo(ct.Structure):
-    _fields_ = [("name", ct.c_char * 64), ("pointers", ct.c_uint32),
+    _fields_ = [("name", ct.c_char * 128), ("pointers", ct.c_uint32),
                 ("scalars", ct.c_uint32), ("scalar_kinds", ct.c_char * 16)]
 
 

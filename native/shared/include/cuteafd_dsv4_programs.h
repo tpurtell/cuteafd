@@ -4,12 +4,15 @@
 extern "C" {
 #endif
 
+/* Maximum buffer size (including NUL terminator) for cuteafd_dsv4_program_info_t::name. */
+#define CUTEAFD_DSV4_PROGRAM_NAME_MAX 128
+
 /* DeepSeek V4 coordinator programs exported from b12x.integration.cuteafd
  * (python/tools/aot/export_b12x_dsv4_aot.py). Each program takes its documented
  * pointers, then its scalars, then a stream; dsv4_programs.json in the image
  * carries the pointer names, shapes and scratch sizes. */
 typedef struct {
-  char name[64];
+  char name[CUTEAFD_DSV4_PROGRAM_NAME_MAX];
   uint32_t pointers;
   uint32_t scalars;
   /* One character per scalar: 'i' int32, 'l' int64, 'f' float32. */

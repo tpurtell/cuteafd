@@ -68,8 +68,8 @@ class Vendor:
 
 
 class Info(ct.Structure):
-    _fields_ = [("name", ct.c_char*64), ("pointers", ct.c_uint32),
-                ("scalars", ct.c_uint32), ("kinds", ct.c_char*16)]
+    _fields_ = [("name", ct.c_char * 128), ("pointers", ct.c_uint32),
+                ("scalars", ct.c_uint32), ("kinds", ct.c_char * 16)]
 
 
 class Native:

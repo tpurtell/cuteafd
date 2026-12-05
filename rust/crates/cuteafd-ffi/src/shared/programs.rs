@@ -147,9 +147,12 @@ impl ProgramCapacities {
     }
 }
 
+/// Maximum buffer size (including NUL terminator) for `cuteafd_dsv4_program_info_t::name`.
+pub const PROGRAM_NAME_MAX: usize = 128;
+
 #[repr(C)]
 struct ProgramInfo {
-    name: [u8; 64],
+    name: [u8; PROGRAM_NAME_MAX],
     pointers: u32,
     scalars: u32,
     scalar_kinds: [u8; 16],
@@ -157,7 +160,7 @@ struct ProgramInfo {
 
 impl Default for ProgramInfo {
     fn default() -> Self {
-        Self { name: [0; 64], pointers: 0, scalars: 0, scalar_kinds: [0; 16] }
+        Self { name: [0; PROGRAM_NAME_MAX], pointers: 0, scalars: 0, scalar_kinds: [0; 16] }
     }
 }
 
@@ -260,7 +263,9 @@ impl NativeLibrary {
             let mut raw = ProgramInfo::default();
             let status = unsafe { info(index, &mut raw) };
             if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("DeepSeek V4 program {index} info failed with {status}"))); }
+            ensure!(raw.name.contains(&0), "DeepSeek V4 program {index} name is not NUL-terminated within {PROGRAM_NAME_MAX} bytes");
             let name = c_string(&raw.name);
+            ensure!(!name.is_empty(), "DeepSeek V4 program {index} has an empty name");
             ensure!(!programs.contains_key(&name), "native table lists repeated program {name}");
             let kinds = c_string(&raw.scalar_kinds).into_bytes();
             ensure!(kinds.len() == raw.scalars as usize, "program {name} scalar table is inconsistent");
@@ -1043,7 +1048,7 @@ mod tests {
         std::fs::write(&source, format!(r#"
 #include <stdint.h>
 #include <string.h>
-struct Info {{ char name[64]; uint32_t pointers, scalars; char kinds[16]; }};
+struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{names}}};
 static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
 int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
@@ -1107,7 +1112,10 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             let (source, shared) = (directory.path().join("mock.c"), directory.path().join("mock.so"));
             let manifest = directory.path().join("PROGRAMS.json");
             let names: Vec<String> = entries.iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect();
-            assert!(names.iter().all(|name| name.len() < 64));
+            for name in &names {
+                ensure!(name.len() < PROGRAM_NAME_MAX, "{name} is {} bytes; the native table holds {} bytes + NUL",
+                    name.len(), PROGRAM_NAME_MAX - 1);
+            }
             let list = names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
             let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
             let scalars = kinds.iter().map(|kinds| kinds.len().to_string()).collect::<Vec<_>>().join(",");
@@ -1115,7 +1123,7 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream)
             std::fs::write(&source, format!(r#"
 #include <stdint.h>
 #include <string.h>
-struct Info {{ char name[64]; uint32_t pointers, scalars; char kinds[16]; }};
+struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
 static const char *names[] = {{{list}}};
 static const char *kinds[] = {{{kinds}}};
 static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
@@ -1617,6 +1625,68 @@ void mock_sms(int count) {{ sms = count; }}
             Err(error) => error.to_string(),
         };
         assert_eq!(error, "\"many_scalars\" has 17 scalar kinds; the native table holds 16");
+    }
+
+    /// `ProgramInfo::name` holds 127 bytes + NUL (128 bytes total): 67-byte GLM 5.3 Flash fused live
+    /// program names and 127-byte boundary names round-trip intact without truncation, while >= 128
+    /// bytes and non-NUL-terminated buffers fail closed.
+    #[test]
+    fn program_info_round_trips_67_and_127_byte_names_and_rejects_128() {
+        use serde_json::json;
+        let glmf_67 = "dense_trellis_k6_trellis_glmf_shared_gate_up_tp2_mul1_k8_fused_live";
+        assert_eq!(glmf_67.len(), 67);
+        let max_127 = "p".repeat(PROGRAM_NAME_MAX - 1);
+        assert_eq!(max_127.len(), 127);
+        let over_128 = "q".repeat(PROGRAM_NAME_MAX);
+        let entry = |name: &str| json!({
+            "name": name,
+            "pointers": [{"name": "p"}],
+            "capacity_rows": 64,
+            "geometry": {},
+            "scratch_bytes_at_capacity": {},
+            "scalars": [{"name": "rows", "type": "int32"}],
+        });
+
+        let entries = [entry(glmf_67), entry(&max_127)];
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let programs = library.programs().unwrap()
+            .with_selected_manifest_value(json!({"programs": entries}), &[glmf_67.to_owned()]).unwrap();
+        assert_eq!(programs.spec(glmf_67).unwrap().name, glmf_67);
+
+        let all_programs = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
+        assert_eq!(all_programs.spec(glmf_67).unwrap().name, glmf_67);
+        assert_eq!(all_programs.spec(&max_127).unwrap().name, max_127);
+
+        let err = RecordMock::build(&[entry(&over_128)]).err().expect("128-byte name must fail closed");
+        assert!(err.to_string().contains("128 bytes"), "{err:#}");
+
+        // Also verify NativeLibrary::programs() fails closed if a native library returns a
+        // non-NUL-terminated 128-byte name buffer or an error status.
+        let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        let source = dir.path().join("bad_name.c");
+        let shared = dir.path().join("bad_name.so");
+        std::fs::write(&source, r#"
+#include <stdint.h>
+#include <string.h>
+struct Info { char name[128]; uint32_t pointers, scalars; char kinds[16]; };
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
+unsigned cuteafd_dsv4_program_count(void) { return 1; }
+int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {
+  (void)i; memset(p, 0, sizeof(*p)); memset(p->name, 'x', sizeof(p->name)); p->pointers = 1; return 0;
+}
+int cuteafd_dsv4_program_load(unsigned i) { (void)i; return 0; }
+int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
+"#).unwrap();
+        let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+            .arg(&source).arg("-o").arg(&shared).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        // SAFETY: self-contained CPU-only mock library above.
+        let bad_lib = unsafe { NativeLibrary::load(&shared).unwrap() };
+        let bad_err = bad_lib.programs().err().expect("unterminated 128-byte name must fail closed");
+        assert!(bad_err.to_string().contains("not NUL-terminated"), "{bad_err:#}");
     }
 
     /// Planning and launches, each against one list written by hand, on a set where some routes have
@@ -2668,7 +2738,7 @@ void mock_sms(int count) {{ sms = count; }}
         std::fs::write(&source, r#"
 #include <stdint.h>
 #include <string.h>
-struct Info { char name[64]; uint32_t pointers, scalars; char kinds[16]; };
+struct Info { char name[128]; uint32_t pointers, scalars; char kinds[16]; };
 int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
 int cuteafd_set_expert_hidden(unsigned hidden) { return 0; }
 int cuteafd_cuda_get_device(int *device) { *device = -1; return 77; }

@@ -150,8 +150,8 @@ def main():
     includes, entries = [], []
     for family, suffix, op, params, factory in work:
         label = f"{family}_{suffix}"
-        if len(label.encode("ascii")) >= 64:
-            raise ValueError(f"{label}: native program name exceeds the 63-byte ABI")
+        if len(label.encode("utf-8")) >= 128:
+            raise ValueError(f"{label}: native program name exceeds the 127-byte ABI")
         capacity = params["max_rows"]
         with exportable_compilation():
             program = factory()

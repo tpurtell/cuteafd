@@ -42,6 +42,8 @@ import contextlib
 _export_cache = _sys.modules.get("_export_cache")
 
 SCALAR_KINDS = {"int32": "i", "int64": "l", "float32": "f"}
+# Matches CUTEAFD_DSV4_PROGRAM_NAME_MAX in native/shared/include/cuteafd_dsv4_programs.h.
+NATIVE_PROGRAM_NAME_MAX = 128
 PAGE_ROWS = 64
 DEFAULT_MAX_CONTEXT = 1048576
 # max_position_embeddings from these checkpoints' config.json. Head splits
@@ -2746,11 +2748,22 @@ VALID_GEOMETRIES = frozenset((
 ))
 
 
+def validate_program_name(stem: str) -> str:
+    encoded = stem.encode("utf-8")
+    if not encoded or len(encoded) >= NATIVE_PROGRAM_NAME_MAX:
+        raise ValueError(
+            f"{stem}: native program name is {len(encoded)} UTF-8 bytes; "
+            f"must be 1..{NATIVE_PROGRAM_NAME_MAX - 1} bytes to fit "
+            f"cuteafd_dsv4_program_info_t.name[{NATIVE_PROGRAM_NAME_MAX}]"
+        )
+    return stem
+
+
 def program_stem(family: str, suffix: str, op: str) -> str:
     stem = (suffix if family == "kimi_split" else
             f"exlr8_dense_{suffix}" if family == "minimax" and op in ("dense_mxfp8", "dense_mxfp8_quant")
             else f"{family}_{suffix}")
-    return stem
+    return validate_program_name(stem)
 
 
 def program_identity(family: str, suffix: str, op: str, params: dict, label: str,

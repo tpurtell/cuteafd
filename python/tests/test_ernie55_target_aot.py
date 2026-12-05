@@ -37,7 +37,7 @@ def test_target_dense_inventory_is_native_mul1(monkeypatch):
     assert (4096, 8192, 1) not in expected  # not one widened group
     assert (4096, 4096, 2) in expected  # input-sharded HCA output
     assert (12288, 4096, 1) in expected  # three dSpark taps, projected on each RTX
-    assert all(len(f"dense_trellis_k6_{p[member]}") < 64 for p in rows
+    assert all(len(f"dense_trellis_k6_{p[member]}".encode("utf-8")) < 128 for p in rows
                for member in ("native_program", "native_input", "output_program", "fused_program") if member in p)
     combined = dense["row_policies"](("kimik3", "glm", "glmf", "step5", "muse", "ml4",
                                       "inkling2", "hy4f", "hy4", "ernie55f"))
@@ -111,7 +111,7 @@ def test_target_manifest_matches_qualified_components():
     assert len({p["name"] for p in manifest["programs"]}) == len(manifest["programs"])
     package = runpy.run_path(str(AOT / "package_exl3_aot.py"))
     for program in manifest["programs"]:
-        assert len(program["name"].encode("ascii")) < 64
+        assert len(program["name"].encode("utf-8")) < 128
         obj = manifest_path.parent / f"{program['name']}.o"
         assert hashlib.sha256(obj.read_bytes()).hexdigest() == program["object_sha256"]
         package["verify_object_target"](obj, manifest["capability"])

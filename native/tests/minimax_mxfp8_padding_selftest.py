@@ -25,7 +25,7 @@ def main():
     library = C.CDLL(str(args.library))
 
     class Info(C.Structure):
-        _fields_ = [('name', C.c_char * 64), ('pointers', C.c_uint32),
+        _fields_ = [('name', C.c_char * 128), ('pointers', C.c_uint32),
                     ('scalars', C.c_uint32), ('scalar_kinds', C.c_char * 16)]
 
     library.cuteafd_dsv4_program_count.restype = C.c_uint32
