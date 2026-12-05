@@ -2561,6 +2561,7 @@ mod tests {
 
     #[test]
     fn rtx_expert_spread_requires_a_layout_plan() {
+        use clap::Parser;
         // #834: a placement-only plan has no LayoutOptions to carry the spread, so it
         // must refuse the flag (or RTX_EXPERT_SPREAD=on from --config) instead of
         // silently reporting the prefix.
