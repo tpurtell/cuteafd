@@ -3035,7 +3035,7 @@ audio_encoder_hash=""
   # admission policy and endpoints come from the typed deployment above.
   deployment_json="$plan_json"
   release_deployment_spark_roles "$deployment_json" "$ranks"
-  if [[ "$family:$speculator" == qwen4:auto ]]; then
+  if [[ "$family:$speculator" == qwen4:auto || "$family:$speculator" == qwen4_moe:auto ]]; then
     speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$deployment_json")" ||
       release_die "Qwen deployment does not name a resolved speculator"
     echo "Qwen planner selected SPECULATOR=$speculator (admitted Spark expert world $spark_expert_world)"

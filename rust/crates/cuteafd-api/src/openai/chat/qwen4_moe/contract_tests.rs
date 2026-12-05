@@ -226,3 +226,76 @@ async fn valid_fallback_schemas_keep_strict_calls_validated() {
     assert_eq!(count(&chunks), 0);
     assert!(error.unwrap().contains("do not satisfy the schema"));
 }
+
+#[test]
+fn qwen4_moe_api_gates_media_by_loaded_vision_and_renders_image_placeholders() {
+    use base64::Engine;
+    use cuteafd_loader::media::{EncoderId, ImageFamily, ProcessorConfig};
+    let text_only = profile();
+    let png = include_bytes!("../../fixtures/black.png");
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    let img_body = json!({
+        "model": "fixture",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": url.clone()}},
+                {"type": "text", "text": "what is this?"}
+            ]
+        }],
+        "reasoning_effort": "off"
+    });
+    // Text-only profile (capabilities.vision == false) must reject image requests.
+    assert!(build(&text_only, NativeLimits::default(), &Default::default(), img_body.clone()).is_err());
+
+    // When a vision encoder is loaded, image_url renders the official placeholder as
+    // protocol tokens and forwards the extracted media source into MediaWork.
+    let preparer = Arc::new(
+        crate::openai::media::MediaPreparer::new(
+            ProcessorConfig::for_family(ImageFamily::Qwen),
+            EncoderId([7u8; 32]),
+            crate::openai::media::ImageUrlFetch::Off,
+            1,
+        )
+        .unwrap(),
+    );
+    let vision = profile().with_loaded_vision(preparer.clone());
+    let built = build(&vision, NativeLimits::default(), &Default::default(), img_body).unwrap();
+    assert!(built.has_media());
+    assert!(built.prompt().contains("<|vision_start|><|image_pad|><|vision_end|>"));
+    assert!(built.prompt().contains("what is this?"));
+
+    // Expanded media probe skips chat rendering when vision is loaded and fails when unloaded.
+    let image = preparer
+        .prepare(&[crate::openai::media::MediaSource { url: url.clone(), low: false }])
+        .unwrap()
+        .images
+        .remove(0);
+    let key: String = image.key.0.iter().map(|v| format!("{v:02x}")).collect();
+    let spec = crate::openai::probe::ProbeSpec {
+        prompt_ids: Some(vec![1; image.tokens + 2]),
+        media: vec![crate::openai::probe::ProbeMedia {
+            start: 1,
+            len: image.tokens,
+            kind: "image".into(),
+            key,
+            grid: [image.grid.t, image.grid.h, image.grid.w],
+            identity: None,
+            input_key: None,
+            fixture: None,
+            image_url: Some(crate::openai::probe::ProbeImageUrl { url, detail: None }),
+        }],
+        ..Default::default()
+    };
+    let probe_body = json!({"model": "fixture", "messages": [{"role": "user", "content": "probe"}], "reasoning_effort": "off"});
+    let (id_fail, _p1) = crate::openai::probe::registry().register(spec.clone());
+    let mut headers_fail = axum::http::HeaderMap::new();
+    headers_fail.insert(crate::openai::probe::HEADER, id_fail.parse().unwrap());
+    assert!(build(&text_only, NativeLimits::default(), &headers_fail, probe_body.clone()).is_err());
+
+    let (id_ok, _p2) = crate::openai::probe::registry().register(spec);
+    let mut headers_ok = axum::http::HeaderMap::new();
+    headers_ok.insert(crate::openai::probe::HEADER, id_ok.parse().unwrap());
+    let probe_built = build(&vision, NativeLimits::default(), &headers_ok, probe_body).unwrap();
+    assert!(probe_built.prompt().is_empty() && probe_built.has_media());
+}

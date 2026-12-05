@@ -72,25 +72,33 @@ fn as_text(value: &Value) -> String {
     value.as_str().map(str::to_owned).unwrap_or_else(|| python_json(value, false))
 }
 
-fn content(value: &Value) -> Result<Vec<String>> {
+const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+fn content(value: &Value) -> Result<Vec<Segment>> {
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Array(parts) => parts
             .iter()
             .map(|part| {
                 if let Some(s) = part.as_str() {
-                    return Ok(s.to_owned());
+                    return Ok(data(s));
                 }
-                ensure!(part["type"] == "text", "Qwen4 text reference requires a text content part");
-                Ok(part
-                    .get("text")
-                    .map(Value::as_str)
-                    .unwrap_or(Some(""))
-                    .context("text part requires a string")?
-                    .to_owned())
+                match part["type"].as_str() {
+                    Some("text") => Ok(data(
+                        part.get("text")
+                            .map(Value::as_str)
+                            .unwrap_or(Some(""))
+                            .context("text part requires a string")?,
+                    )),
+                    // Matches official `encoding_qwen4.py::_render_content` (lines 702-705).
+                    Some("image" | "image_url") => Ok(protocol(IMAGE_PLACEHOLDER)),
+                    other => bail!(
+                        "Qwen4 MoE supports text and image content parts; unsupported type {other:?}"
+                    ),
+                }
             })
             .collect(),
-        value => Ok(vec![as_text(value)]),
+        value => Ok(vec![data(&as_text(value))]),
     }
 }
 
@@ -143,20 +151,36 @@ fn render(messages: &[Value], options: &Options) -> Result<Vec<Segment>> {
                 result.push(data(reasoning.trim_matches(whitespace)));
             }
             result.push(protocol("</think>"));
-            for s in &mut parts {
-                *s = s.trim_start_matches(whitespace).to_owned();
-                if !s.is_empty() {
-                    break;
+            // Matches `encoding_qwen4.py` (lines 410-425): trim outer data-text
+            // boundaries and stop at the first non-empty media/protocol segment.
+            for seg in &mut parts {
+                match seg {
+                    Segment::Protocol(s) if !s.is_empty() => break,
+                    Segment::Protocol(_) => {}
+                    Segment::Data(s) if s.is_empty() => {}
+                    Segment::Data(s) => {
+                        *s = s.trim_start_matches(whitespace).to_owned();
+                        if !s.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
-            for s in parts.iter_mut().rev() {
-                s.truncate(s.trim_end_matches(whitespace).len());
-                if !s.is_empty() {
-                    break;
+            for seg in parts.iter_mut().rev() {
+                match seg {
+                    Segment::Protocol(s) if !s.is_empty() => break,
+                    Segment::Protocol(_) => {}
+                    Segment::Data(s) if s.is_empty() => {}
+                    Segment::Data(s) => {
+                        s.truncate(s.trim_end_matches(whitespace).len());
+                        if !s.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        result.extend(parts.into_iter().map(Segment::Data));
+        result.extend(parts);
         match role {
             "assistant" => {
                 calls(&message["tool_calls"], &mut result)?;

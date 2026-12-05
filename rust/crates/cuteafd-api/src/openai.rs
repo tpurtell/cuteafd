@@ -1143,15 +1143,22 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
-            if expanded_media_probe { return Err(Rejection::bad("Qwen4 MoE text profile does not support media")); }
             let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
             if tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None {
                 options.tools = raw["tools"].as_array().map(|list| list.iter()
                     .filter(|t| selection.name().is_none_or(|n| t["function"]["name"] == n)).cloned().collect());
             }
-            let (prompt, spans) = encoding.render_chat(raw["messages"].as_array().ok_or_else(|| Rejection::bad("messages must be an array"))?, &options)
-                .map_err(Rejection::bad)?;
-            direct_literals = Some(spans);
+            // Native probe ids already contain image rows, irrespective of chat template.
+            let prompt = if expanded_media_probe {
+                String::new()
+            } else {
+                let (prompt, spans) = encoding.render_chat(
+                    raw["messages"].as_array().ok_or_else(|| Rejection::bad("messages must be an array"))?,
+                    &options,
+                ).map_err(Rejection::bad)?;
+                direct_literals = Some(spans);
+                prompt
+            };
             let permitted = options.tools.iter().flatten().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
             let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, stop_sequences.clone())
                 .with_tools(permitted, parallel);

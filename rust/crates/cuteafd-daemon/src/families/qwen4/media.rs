@@ -97,8 +97,9 @@ impl ReadyVision {
     pub fn load_for_arch(args: &super::EngineArgs, library: &cuteafd_ffi::NativeLibrary,
         arch: cuteafd_loader::families::qwen4::config::Qwen4Architecture, mode: MediaMode, prefix: &super::serve::PrefixArgs,
         cache_bytes: Option<u64>, remote: Option<RemoteVision>) -> Result<(Option<Self>, super::serve::PrefixArgs)> {
-        if arch == cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe {
-            let _ = resolve_moe_vision_boundary(mode, remote.is_some())?;
+        if arch == cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe
+            && !resolve_moe_vision_boundary(mode, remote.is_some())?
+        {
             return Ok((None, prefix.clone()));
         }
         let Some(config) = vision_config(mode, &args.snapshot)? else { return Ok((None, prefix.clone())); };

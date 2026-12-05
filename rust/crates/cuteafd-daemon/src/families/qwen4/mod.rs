@@ -397,10 +397,7 @@ pub(super) fn validate_moe_startup_args(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
         "Qwen4 MoE core projections and shared lm_head are BF16-only; disable --fp8-decode / --mtp-fp8-head"
     );
-    ensure!(
-        !has_media && args.planner_media_weights.is_none() && args.planner_media_cache_bytes == 0,
-        "Qwen4 MoE bundled 2048-width vision tower is unqualified on device (#779; distinct from FlashNext 2560)"
-    );
+    let vision = has_media || args.planner_media_weights.is_some() || args.planner_media_cache_bytes > 0;
     let mut devices = vec![args.device];
     if let Some(peer) = args.split_device {
         ensure!(peer != args.device, "Qwen4 MoE dual devices must differ");
@@ -459,7 +456,7 @@ pub(super) fn validate_moe_startup_args(
         onboard,
         mtp,
         mtp_on_sparks: false,
-        vision: false,
+        vision,
         graphs: args.decode_graphs,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
         decode_rows,
@@ -471,7 +468,7 @@ pub(super) fn validate_moe_startup_args(
         resident_weight_limit: (limit.0 > 0).then_some(limit.0),
         host_cache_bytes,
         mount_mode,
-        media_cache_bytes: None,
+        media_cache_bytes: (args.planner_media_cache_bytes > 0).then_some(args.planner_media_cache_bytes),
         kv_format: args.kv_format,
     };
     Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
@@ -1035,8 +1032,15 @@ mod weight_representation_tests {
                 "expected refusal for {bad:?}"
             );
         }
-        // Negative: media records passed to MoE startup fail closed until 2048 vision is qualified (#779)
-        assert!(validate_moe_startup_args(&local1, &cfg, true, MountMode::DirectMount).is_err());
+        // Vision records wire `shape.vision = true` and `media_cache_bytes`, disabling
+        // `shared_local` so `QwenMoe::admit()` strictly fails closed on
+        // `Unqualified::BundledVisionTowerAndWorkspace` until device receipts qualify (#779).
+        let mut with_media_args = local1.clone();
+        with_media_args.planner_media_cache_bytes = 512 << 20;
+        let vision_plan = validate_moe_startup_args(&with_media_args, &cfg, true, MountMode::DirectMount)?;
+        assert!(vision_plan.shape.vision);
+        assert_eq!(vision_plan.shape.media_cache_bytes, Some(512 << 20));
+        assert!(!vision_plan.shape.shared_local());
 
         // Vision 2048 vs text-only boundary: Off / Auto (no remote) -> text-only Ok(false); explicit RTX/Spark/remote -> Err
         assert!(!media::resolve_moe_vision_boundary(MediaMode::Off, false)?);
@@ -1721,7 +1725,7 @@ impl Opened {
                 let recipe = QwenMoe::new(&model, &plan.shape, live_budgets, &expert_programs, &core_programs)?;
                 let (study, geometry) = recipe.diagnostic_load_geometry()?;
                 load_observation::observe_full_loader(devices[0], study.known(), plan.shape.mount_mode, |observe| {
-                    let loaded = self.load_moe_owners(args, &plan, push_policy, &devices, &programs,
+                    let loaded = self.load_moe_owners(args, &plan, push_policy, Default::default(), &devices, &programs,
                         &geometry.owners, &geometry.placement, &geometry.onboard_layers, |phase, ple|
                             observe(phase, ple.map(|ple| ple.mapped().diagnostic_host_backing())))?;
                     ensure!(loaded.hybrid.local_layers == geometry.onboard_layers
@@ -1806,7 +1810,7 @@ impl Opened {
         cuteafd_bench::context::set_rtx_expert_layers(exec.onboard_layers.len());
 
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
-            self.load_moe_owners(args, &plan, push_policy, &devices, &programs,
+            self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
                 &exec.owners, &exec.placement, &exec.onboard_layers, |_, _| Ok(()))?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
@@ -1881,6 +1885,7 @@ impl Opened {
     /// diagnostic calls it under isolated bounds and discards all owners.
     fn load_moe_owners<'a>(&'a self, args: &EngineArgs, plan: &MoeStartupPlan,
         push_policy: crate::shared::experts::rtx::push::PushPolicy,
+        media: crate::shared::experts::rtx::dense::Records,
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         owners: &[usize], placement: &cuteafd_loader::placement::Placement,
@@ -1925,6 +1930,7 @@ impl Opened {
                     )
                 })?;
                 records.extend(load.sink.as_ref().context("push sink")?.take_all());
+                records.extend(media);
                 let planned_dense =
                     crate::shared::experts::rtx::dense::plan_records(&args.snapshot, records, &devices, 0);
                 let push = CoordinatorPush::prepare_alone(&args.snapshot, None, devices.len(), None)

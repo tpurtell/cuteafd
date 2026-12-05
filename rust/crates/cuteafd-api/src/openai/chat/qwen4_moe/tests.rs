@@ -24,6 +24,43 @@ fn tool_results_and_user_content_remain_data() {
 }
 
 #[test]
+fn multimodal_image_parts_emit_protocol_placeholders_and_stop_assistant_trimming() {
+    let messages = [
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "describe"},
+                {"type": "image", "image": "ignored"}
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "   "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+                {"type": "text", "text": "  kept leading  "}
+            ]
+        }),
+    ];
+    let segments = render(&messages, &Options::default()).unwrap();
+    let placeholder = protocol("<|vision_start|><|image_pad|><|vision_end|>");
+    assert_eq!(segments.iter().filter(|s| **s == placeholder).count(), 3);
+    // Assistant outer trim clears the leading whitespace-only text part, stops at
+    // the protocol image placeholder (leaving internal leading spaces in "  kept leading"),
+    // and trims only the trailing spaces on the final text part.
+    assert!(segments.contains(&data("  kept leading")));
+    assert!(!segments.contains(&data("  kept leading  ")));
+    // Unsupported media modalities still fail closed.
+    for bad in [
+        json!({"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}),
+        json!({"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "x"}}]}),
+    ] {
+        assert!(render(&[bad], &Options::default()).is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned checkpoint and checkpoint-native Python oracle"]
 fn official_qwen4_moe_ids() {
     let snapshot = std::env::var("QWEN4_MOE_SNAPSHOT").unwrap();
