@@ -45,9 +45,9 @@ pub(crate) fn refuse_double_charge(contract: &Contract, budgets: &[Budget]) -> R
         let (ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner)) = &component.kind
             else { continue; };
         if !is_source(&owner.source) { continue; }
-        let sampled = budgets.iter().find(|budget| budget.locations.contains(&owner.location))
-            .filter(|budget| matches!(budget.baseline, Baseline::Sampled { free, .. }
-                if free < budget.physical_bytes));
+        // Every budget covering the owner, not only the first.
+        let sampled = budgets.iter().find(|budget| budget.locations.contains(&owner.location)
+            && matches!(budget.baseline, Baseline::Sampled { free, .. } if free < budget.physical_bytes));
         if let Some(budget) = sampled {
             return Err(Refusal::InvalidFact(format!(
                 "{} sampled baseline is charged twice: still Baseline::Sampled and owned by {:?}; \
@@ -126,5 +126,17 @@ mod tests {
         // A sample that saw nothing held is not a second charge.
         let empty = vec![sampled("rtx0", vec![Location::coordinator(0)], 1000, 1000)];
         refuse_double_charge(&contract, &empty).unwrap();
+    }
+
+    #[test]
+    fn double_charge_is_found_behind_an_earlier_converted_budget_at_the_same_location() {
+        let mut budgets = vec![sampled("rtx0", vec![Location::coordinator(0)], 1000, 700)];
+        let mut contract = Contract::fixed(64, 8, 1, no_facts());
+        charge_once(&mut budgets, &mut contract, "Fixture").unwrap();
+        let converted = budgets.remove(0);
+        assert!(matches!(converted.baseline, Baseline::Forecast { occupied: 0, .. }));
+        let shadowed = vec![converted, sampled("rtx0-shadow", vec![Location::coordinator(0)], 1000, 700)];
+        assert!(matches!(refuse_double_charge(&contract, &shadowed),
+            Err(Refusal::InvalidFact(detail)) if detail.contains("rtx0-shadow") && detail.contains("charged twice")));
     }
 }
