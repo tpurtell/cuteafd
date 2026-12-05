@@ -237,24 +237,6 @@ int cuteafd_cuda_memory_info(size_t *free_bytes, size_t *total) {
     return 0;
 }
 
-/* Counter-only vocabulary ABI fixture: never launches math or creates a handle. */
-static int vocabulary_create_calls;
-int fixture_vocabulary_create_calls(void) { return vocabulary_create_calls; }
-int cuteafd_vocabulary_head_create(void *workspace, uint64_t bytes, int width, int rows,
-        int mode, void **out) {
-    (void)workspace; (void)bytes; (void)width; (void)rows; (void)mode;
-    ++vocabulary_create_calls; *out = NULL; return -99;
-}
-int cuteafd_vocabulary_head_create_vocab(void *workspace, uint64_t bytes, int width, int rows,
-        int vocab, int mode, void **out) {
-    (void)vocab;
-    return cuteafd_vocabulary_head_create(workspace, bytes, width, rows, mode, out);
-}
-int cuteafd_vocabulary_head_launch_width(void *head, const uint16_t *input, const uint16_t *weights,
-        float *logits, int rows, void *stream) {
-    (void)head; (void)input; (void)weights; (void)logits; (void)rows; (void)stream; return -99;
-}
-
 static void event(char value) {
     if (quiet_events) return;
     FILE *file = fopen(event_path, "a");
@@ -314,16 +296,26 @@ uint64_t cuteafd_glmf_dspark_markov_workspace(int32_t sequences, int32_t block) 
 }
 
 /* Head fixture records the scratch selected by the real Rust handle binding. */
+/* Optional raw failure for diagnostic wrapper tests; default fixture unchanged. */
+static int vocabulary_create_calls, vocabulary_create_status;
+int fixture_vocabulary_create_calls(void) { return vocabulary_create_calls; }
+void fixture_configure_vocabulary_create_status(int status) { vocabulary_create_status = status; }
 struct fixture_head { void *workspace; int width, rows, vocab; };
 int cuteafd_vocabulary_head_create_vocab(void *workspace, uint64_t bytes,
         int width, int rows, int vocab, int mode, void **out) {
     (void)mode;
+    ++vocabulary_create_calls;
+    if (vocabulary_create_status) { *out = NULL; return vocabulary_create_status; }
     if (!workspace || bytes < (4u << 20) || width <= 0 || rows <= 0 || vocab <= 0) return 1;
     struct fixture_head *head = malloc(sizeof(*head));
     if (!head) return 1;
     *head = (struct fixture_head){workspace, width, rows, vocab};
     *out = head;
     return 0;
+}
+int cuteafd_vocabulary_head_create(void *workspace, uint64_t bytes,
+        int width, int rows, int mode, void **out) {
+    return cuteafd_vocabulary_head_create_vocab(workspace, bytes, width, rows, 4096, mode, out);
 }
 int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
         const uint16_t *weight, float *output, int rows, void *stream) {

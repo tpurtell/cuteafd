@@ -254,6 +254,11 @@ mod tests {
         assert_eq!(unsafe { calls() }, 0);
         // A real entered native call, on the other hand, is captured even
         // when it returns an error.
+        // SAFETY: test-only status control on the existing private CPU DSO.
+        let fail_create = unsafe {
+            library.lib.get::<unsafe extern "C" fn(i32)>(b"fixture_configure_vocabulary_create_status")?
+        };
+        unsafe { fail_create(-99); }
         assert!(unsafe { library.vocabulary_head_rows(workspace.ptr, 2048, 64, 4096, HeadMode::TensorLt) }.is_err());
         assert_eq!(unsafe { calls() }, 1);
         assert_eq!(scope.position()?, 1);
