@@ -156,3 +156,49 @@ fn local_wave_layers_follow_the_admitted_set() -> Result<()> {
     }
     Ok(())
 }
+
+/// #839 regression (#291): with a sparse resident set and a nonzero capacity
+/// state, both backends select the requested layer's weights. A launch's
+/// resident position indexes the Full weights and the EXL3 execution's bound
+/// layers; its capacity state indexes only `states`. The backends need CUDA
+/// kernels, so mock weight lists stand in for them, and the enqueue source is
+/// pinned to the same indices (d131e6b0 bound `weights[state]` and launched
+/// EXL3 layer `state`).
+#[test]
+fn sparse_resident_launch_binds_the_requested_layer_at_any_capacity_state() -> Result<()> {
+    let resident_set = cuteafd_loader::placement::families::deepseek_v41::admission::local_layers(9, true);
+    assert_eq!(resident_set, [2, 4, 6, 8, 11, 13, 15, 17, 19]);
+    // Mock Full weights and EXL3 bound layers, in resident (load) order.
+    let full_weights: Vec<usize> = resident_set.clone();
+    let exl3_bound: Vec<usize> = resident_set.clone();
+    let capacities = [1usize, 16, 64, 4096];
+    for (position, &layer) in resident_set.iter().enumerate() {
+        for rows in [1u32, 2, 17, 65, 4096] {
+            let resident = resident_position(&resident_set, layer, rows, 4096)?;
+            let launch = Launch { resident, state: first_capacity_state(capacities.iter().copied(), rows)? };
+            assert_eq!(launch.resident, position);
+            assert_eq!(capacities[launch.state] >= rows as usize, true);
+            assert_eq!(full_weights[launch.resident], layer, "Full binds layer {layer} at state {}", launch.state);
+            assert_eq!(exl3_bound[launch.resident], layer, "EXL3 launches layer {layer} at state {}", launch.state);
+        }
+    }
+    // The case the review named: a sparse layer whose position differs from a nonzero state.
+    let launch = Launch { resident: resident_position(&resident_set, 11, 17, 4096)?,
+        state: first_capacity_state(capacities.iter().copied(), 17)? };
+    assert_eq!(launch, Launch { resident: 4, state: 2 });
+    assert_ne!(full_weights[launch.state], 11, "the capacity state would bind another layer");
+    for absent in [0, 1, 3, 20, 39] { assert!(resident_position(&resident_set, absent, 1, 4096).is_err()); }
+    assert!(resident_position(&resident_set, 11, 0, 4096).is_err());
+    assert!(resident_position(&resident_set, 11, 4097, 4096).is_err());
+    // Both enqueue sites use the resident position for weights and the state only for `states`.
+    let source = include_str!("../../../../shared/experts/local.rs");
+    let enqueue = source.split_once("    unsafe fn enqueue_buffers(").unwrap().1
+        .split_once("\n    fn ").map_or(source, |(body, _)| body);
+    for site in ["states[launch.state]", "launch_layer(\n                            launch.resident,",
+        "weights[launch.resident].bind("] {
+        assert!(enqueue.contains(site), "enqueue_buffers lacks {site:?}");
+    }
+    assert_eq!(enqueue.matches("states[launch.state]").count(), 2);
+    assert!(!enqueue.contains("weights[index]") && !enqueue.contains("launch_layer(\n                            index,"));
+    Ok(())
+}

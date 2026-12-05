@@ -95,6 +95,34 @@ fn resident_layers(layers: impl Iterator<Item = Option<usize>>, geometry: Expert
     Ok(layers)
 }
 
+/// One local launch's two indices, which differ under `RTX_EXPERT_SPREAD`
+/// (#291): `resident` is the layer's position in the resident list, which
+/// indexes the Full weights and the EXL3 execution's bound layers; `state` is
+/// the capacity state chosen for the live rows and indexes only `states`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Launch {
+    resident: usize,
+    state: usize,
+}
+
+/// The resident position of backbone `layer` in the ascending `layers`, for
+/// `rows` live rows within `capacity`.
+fn resident_position(layers: &[usize], layer: usize, rows: u32, capacity: u32) -> Result<usize> {
+    let resident = layers.binary_search(&layer).ok();
+    ensure!(
+        rows > 0 && rows <= capacity,
+        "local expert rows exceed capacity"
+    );
+    resident.context("local expert layer is not resident")
+}
+
+/// The Full backend's capacity state without a reduction plan: the first
+/// state that holds the live rows.
+fn first_capacity_state(capacities: impl Iterator<Item = usize>, rows: u32) -> Result<usize> {
+    capacities.enumerate().find(|&(_, c)| c >= rows as usize).map(|(index, _)| index)
+        .context("local expert capacity state missing")
+}
+
 impl<'a> LocalExpertWave<'a> {
     fn require_geometry(geometry: ExpertGeometry) -> Result<()> {
         ensure!(
@@ -428,12 +456,7 @@ impl<'a> LocalExpertWave<'a> {
         inputs: [CuteafdDeviceBuffer; 3],
         shared: CuteafdDeviceBuffer,
     ) -> Result<()> {
-        let index = self.layers.binary_search(&layer).ok();
-        ensure!(
-            index.is_some() && rows > 0 && rows <= self.capacity,
-            "local expert layer/rows are not resident or exceed capacity"
-        );
-        let index = index.unwrap_or_default();
+        let resident = resident_position(&self.layers, layer, rows, self.capacity)?;
         for (buffer, bytes) in [
             (
                 inputs[0],
@@ -461,12 +484,12 @@ impl<'a> LocalExpertWave<'a> {
             }
             match &mut self.backend {
                 Backend::Exl3 { states, reduction_plan, .. } => {
-                    let index = reduction_plan.execution_index(rows as usize, rows as usize,
-                        states.iter().map(|s| s.capacity()))?;
-                    let state = &mut states[index];
+                    let launch = Launch { resident, state: reduction_plan.execution_index(rows as usize,
+                        rows as usize, states.iter().map(|s| s.capacity()))? };
+                    let state = &mut states[launch.state];
                     let values = unsafe {
                         state.launch_layer(
-                            index,
+                            launch.resident,
                             [inputs[0], inputs[1], inputs[2]],
                             rows as usize,
                             self.stream.raw,
@@ -495,17 +518,13 @@ impl<'a> LocalExpertWave<'a> {
                     let capacities = states
                         .iter()
                         .map(|s| s.kernel.info().capacity_rows as usize);
-                    let index = if let Some(plan) = reduction_plan {
+                    let launch = Launch { resident, state: if let Some(plan) = reduction_plan {
                         plan.execution_index(rows as usize, rows as usize, capacities)?
                     } else {
-                        capacities
-                            .enumerate()
-                            .find(|&(_, c)| c >= rows as usize)
-                            .map(|(index, _)| index)
-                            .context("local expert capacity state missing")?
-                    };
-                    let state = &mut states[index];
-                    weights[index].bind(&state.kernel, &mut state.slots)?;
+                        first_capacity_state(capacities, rows)?
+                    } };
+                    let state = &mut states[launch.state];
+                    weights[launch.resident].bind(&state.kernel, &mut state.slots)?;
                     state.slots[0] = inputs[0].ptr;
                     state.slots[1] = inputs[1].ptr;
                     state.slots[2] = inputs[2].ptr;
