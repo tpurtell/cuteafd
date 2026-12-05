@@ -479,7 +479,7 @@ mod tests {
             expert_usage: false,
             config, gpus: ranks, context, pool: crate::placement::prepare_pool(crate::plan::testing::pool_facts(&vec![total; ranks], context, pool, 512, &slopes)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency, retained_turns: turns,
-            replicated, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
+            replicated, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
             experts, workspace: 0, owners, weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
             draft, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
@@ -488,6 +488,76 @@ mod tests {
         let request = production_request(context, pool, onboard, PrefillShape { rows: 128, waves: 1 },
             Operation::Serving, u64::MAX, Default::default());
         input.prepare()?.admit(request)
+    }
+
+    /// #291 `RTX_EXPERT_SPREAD` with the CED rule: one RTX places each pinned
+    /// count's staged spread (within encoder layers 0..20 first, layer 0 on the
+    /// Sparks; past 20 every encoder layer plus a spread of 20..40), two RTX the
+    /// same set as TP2 halves, and each arena is priced from exactly those
+    /// layers' costs, which differ per layer as EXL3 MC layers do.
+    #[test]
+    fn spread_onboarding_places_and_prices_the_ced_staged_set() -> anyhow::Result<()> {
+        let config = config();
+        let context = 32768;
+        let heterogeneous = |layer: u64, ranks: usize| ExpertCost {
+            whole: Bytes2 { resident: (150 + 11 * (layer % 7)) << 20, staging: (8 + layer % 5) << 20 },
+            half: [Bytes2 { resident: (75 + 5 * (layer % 7)) << 20, staging: (4 + layer % 3) << 20 },
+                Bytes2 { resident: (76 + 5 * (layer % 7)) << 20, staging: (4 + layer % 2) << 20 }],
+            tp2: ranks == 2, whole_supported: true, spark_ok: true,
+        };
+        for ranks in [1, 2] {
+            let experts: Vec<ExpertCost> = (0..40).map(|layer| heterogeneous(layer, ranks)).collect();
+            for spread in [false, true] {
+                for count in [1, 9, 19, 20, 25, 39] {
+                    let geometry = crate::serving_capacity::deepseek_v41_cache_geometry(&config, ranks).unwrap();
+                    let slopes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
+                    let input = ProductionInput {
+                        blas: Vec::new(), expert_usage: false, config: &config, gpus: ranks, context,
+                        pool: crate::placement::prepare_pool(crate::plan::testing::pool_facts(&vec![96 << 30; ranks],
+                            context, Some(context), 512, &slopes)).unwrap(),
+                        prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
+                        replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
+                        rtx_expert_spread: spread, experts: experts.clone(), workspace: 1 << 20, owners: Vec::new(),
+                        weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(), draft: None,
+                        encoders: Vec::new(), media_cache_bytes: 0, resident_weight_limit: u64::MAX,
+                        spark_reply_formats: Default::default(), operation: Operation::Serving,
+                        budgets: admission::live_budgets(&vec![(96 << 30, 96 << 30, 96 << 30); ranks], &vec![64 << 30; 4])?,
+                    };
+                    let request = production_request(context, Some(context), Onboard::Layers(count),
+                        PrefillShape { rows: 128, waves: 1 }, Operation::Serving, u64::MAX, Default::default());
+                    let admitted = input.prepare()?.admit(request)?;
+                    let local = admission::local_layers(count, spread);
+                    let label = format!("{ranks} RTX count {count} spread {spread}");
+                    assert_eq!(admitted.placement.rtx_expert_layers(), local, "{label}");
+                    assert_eq!(admitted.spark.rtx_layers, local, "{label}");
+                    assert_eq!(admitted.spark.spark_layers, admitted.placement.spark_expert_layers(), "{label}");
+                    if spread {
+                        // CED: the encoder (prefill) layers fill first; layer 0 stays remote below 20.
+                        let encoder = local.iter().filter(|&&layer| layer < 20).count();
+                        assert_eq!(encoder, count.min(20), "{label}");
+                        assert_eq!(local.contains(&0), count >= 20, "{label}");
+                        assert_eq!(local.contains(&20), count == 40, "{label}");
+                    } else {
+                        assert_eq!(local, (0..count).collect::<Vec<_>>());
+                    }
+                    let (peak, _) = admission::arena_of(&local, ranks, &experts, 1 << 20)?;
+                    let span = (local[0], local[count - 1] + 1 - local[0]);
+                    if ranks == 1 {
+                        let range = admitted.placement.expert_ranges[0];
+                        assert_eq!((range.first, range.layers, range.peak_bytes), (span.0, span.1, peak[0]), "{label}");
+                    } else {
+                        let tp2 = admitted.placement.tp2.unwrap();
+                        assert_eq!((tp2.first, tp2.layers, tp2.peak_bytes), (span.0, span.1, peak), "{label}");
+                    }
+                    // The prefix and the spread price different layers of the same count.
+                    if spread && count < 20 {
+                        let (prefix, _) = admission::arena(count, ranks, &experts, 1 << 20)?;
+                        assert_ne!(prefix, peak, "{label}: heterogeneous layers price differently");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -501,7 +571,7 @@ mod tests {
                     expert_usage: enabled, config: &config, gpus: ranks, context: 512,
                     pool: crate::placement::prepare_pool(crate::placement::PoolFacts::new(512, Some(4096), 512)).unwrap(), prefill: PrefillShape { rows: 128, waves: 1 },
                     concurrency: 1, retained_turns: 0, replicated: false, spark_ranks: 4,
-                    onboard_minimum: 0, onboard_counts: None, experts: vec![cost(ranks); 40],
+                    onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false, experts: vec![cost(ranks); 40],
                     workspace: 0, owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
                     draft: None, encoders: Vec::new(), media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
@@ -562,7 +632,7 @@ mod tests {
             blas: Vec::new(),
             expert_usage: false, config: &config, gpus: 2, context: 32768, pool: crate::placement::prepare_pool(crate::placement::PoolFacts::new(32768, Some(32768), 512)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
-            replicated: false, spark_ranks: 1, onboard_minimum: 0, onboard_counts: None,
+            replicated: false, spark_ranks: 1, onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
             experts: vec![cost(2); 40], workspace: 0, owners: vec![], weight_arenas: Vec::new(), startup: vec![], allowances: vec![],
             draft: None, encoders: vec![EncoderPlacement { kind: EncoderKind::Spark { rank: 0 },
                 weights: 123456, scratch: 654321, replicas: vec![], reason: "tower only".into(), shortfall: 0 }],
@@ -610,7 +680,7 @@ mod tests {
                     blas: Vec::new(),
                     expert_usage: false, config: &config, gpus: ranks, context: 512, pool: crate::placement::prepare_pool(crate::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
                     prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
-                    replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
+                    replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
                     experts: vec![cost(ranks); 40], workspace: 0, owners: vec![], weight_arenas: vec![],
                     startup: vec![], allowances: vec![], draft: None, encoders, media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
@@ -776,7 +846,7 @@ mod tests {
                 &crate::serving_capacity::deepseek_v41_cache_geometry(&config, 2)?.ranks.iter()
                     .map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>())).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
-            replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
+            replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
             experts: vec![cost(2); 40], workspace: 0, owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(),
             allowances: Vec::new(), draft: None, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),

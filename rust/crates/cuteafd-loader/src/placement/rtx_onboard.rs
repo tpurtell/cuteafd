@@ -178,9 +178,66 @@ pub fn onboard_layers(routed: &[usize], count: usize, spread: bool) -> Vec<usize
     (0..total).filter(|&i| i * count / total != (i + 1) * count / total).map(|i| routed[i]).collect()
 }
 
+/// [`onboard_layers`] over a routed stack that runs in ordered stages, for a
+/// family whose prefill runs only the first stage (V4.1's CED encoder, layers
+/// 0..20, `v41_backbone_cache::ced`). Under `spread` the count fills the
+/// stages in order: every earlier stage is wholly local, and the stage the
+/// count ends in takes the spread of its remainder (its first layer on the
+/// Sparks while any of it stays remote); later stages stay remote. Without
+/// `spread` the layers are the prefix of the concatenated stages.
+pub fn onboard_layers_by_stage(stages: &[&[usize]], count: usize, spread: bool) -> Vec<usize> {
+    let routed: Vec<usize> = stages.concat();
+    if !spread {
+        return onboard_layers(&routed, count, false);
+    }
+    assert!(count <= routed.len(), "{count} RTX expert layers exceed {} routed layers", routed.len());
+    let mut left = count;
+    let mut local = Vec::with_capacity(count);
+    for stage in stages {
+        let take = left.min(stage.len());
+        local.extend(onboard_layers(stage, take, true));
+        left -= take;
+    }
+    local
+}
+
 #[cfg(test)]
 mod spread_tests {
-    use super::onboard_layers;
+    use super::{onboard_layers, onboard_layers_by_stage};
+
+    /// #291 V4.1 CED rule: prefill runs only encoder layers 0..20, so the
+    /// count fills and spreads within 0..20 first and spills its remainder
+    /// spread across 20..40 only past 20.
+    #[test]
+    fn staged_spread_fills_the_encoder_stage_before_the_decoder_stage() {
+        let encoder: Vec<usize> = (0..20).collect();
+        let decoder: Vec<usize> = (20..40).collect();
+        let stages = [&encoder[..], &decoder[..]];
+        for count in 0..=40 {
+            let prefix = onboard_layers_by_stage(&stages, count, false);
+            assert_eq!(prefix, (0..count).collect::<Vec<_>>());
+            let local = onboard_layers_by_stage(&stages, count, true);
+            assert_eq!(local.len(), count);
+            assert!(local.windows(2).all(|pair| pair[0] < pair[1]));
+            let (enc, dec): (Vec<usize>, Vec<usize>) = local.iter().partition(|&&layer| layer < 20);
+            if count <= 20 {
+                assert!(dec.is_empty(), "{count}: decoder layers {dec:?} before the encoder is full");
+                assert_eq!(enc, onboard_layers(&encoder, count, true));
+                assert!(count == 20 || !enc.contains(&0), "{count}: layer 0 must stay on the Sparks");
+            } else {
+                assert_eq!(enc, encoder, "{count}: the encoder stage is wholly local");
+                assert_eq!(dec, onboard_layers(&decoder, count - 20, true));
+                assert!(count == 40 || !dec.contains(&20), "{count}: layer 20 stays on the Sparks");
+            }
+        }
+        // V4.1 min: 9 RTX layers spread through the encoder.
+        assert_eq!(onboard_layers_by_stage(&stages, 9, true), [2, 4, 6, 8, 11, 13, 15, 17, 19]);
+        // One stage is the plain spread.
+        let routed: Vec<usize> = (0..43).collect();
+        for count in 0..=43 {
+            assert_eq!(onboard_layers_by_stage(&[&routed[..]], count, true), onboard_layers(&routed, count, true));
+        }
+    }
 
     fn runs(routed: &[usize], local: &[usize]) -> usize {
         let (mut longest, mut run) = (0, 0);

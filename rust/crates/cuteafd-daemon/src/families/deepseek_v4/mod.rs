@@ -82,6 +82,10 @@ pub(crate) struct EngineArgs {
     /// 0 sends every layer to the Sparks.
     #[arg(long, value_parser = parse_onboard)]
     pub rtx_expert_layers: Option<cuteafd_loader::placement::OnboardSetting>,
+    /// Spread the RTX expert layers through the routed stack, first routed
+    /// layer on the Sparks, instead of its prefix (`RTX_EXPERT_SPREAD`, #291).
+    #[arg(long)]
+    pub rtx_expert_spread: bool,
     /// Removed GPU1 whole-layer placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = crate::cli::reject_peer_expert_ranges)]
     pub deprecated_peer_expert_ranges: bool,
@@ -654,6 +658,9 @@ pub(crate) fn with_engine<T>(
         cuteafd_bench::context::set_rtx_expert_layers(placement.onboard_layers);
         cuteafd_bench::context::set_resolved("rtx-expert-ranges", &placement.expert_ranges.iter()
             .map(|r| format!("{}..{}", r.first, r.first + r.layers)).collect::<Vec<_>>().join(","));
+        if args.rtx_expert_spread {
+            cuteafd_bench::context::set_resolved("rtx-expert-spread", &format!("{:?}", placement.rtx_expert_layers()));
+        }
         cuteafd_bench::context::set_resolved("pool-tokens", &placement.pool_tokens.to_string());
         cuteafd_bench::context::set_resolved("attention-placement", &placement.attention_summary());
         cuteafd_bench::context::set_resolved("attention-by-kind", &serde_json::to_string(&placement.attention_by_kind)?);
@@ -714,9 +721,13 @@ pub(crate) fn with_engine<T>(
         let stages = if args.dspark { engine.weights.dspark.as_ref().map_or(0, |d| d.stages.len()) } else { 0 };
         let max_rows = engine.decode_rows.max(engine.prefill_rows);
         let range = &placement.expert_ranges[0];
-        ensure!(split_device.is_none() || range.layers == 0,
+        // The admitted homes, not the bounding range: an `RTX_EXPERT_SPREAD`
+        // set has gaps (#291).
+        let homed = |home: cuteafd_loader::placement::ExpertHome| placement.layers.iter().enumerate()
+            .filter_map(|(layer, assignment)| (assignment.experts == home).then_some(layer)).collect::<Vec<_>>();
+        let layers = homed(cuteafd_loader::placement::ExpertHome::RtxWhole { gpu: 0 });
+        ensure!(split_device.is_none() || layers.is_empty(),
             "TP1 backbone layers are forbidden under a head split");
-        let layers: Vec<_> = (range.first..range.first + range.layers).collect();
         let local = if skip { None } else { local::LocalExperts::load_pushed(
             crate::shared::memory::device::Device { library: &loaded.library, id: args.device },
             &loaded.snapshot, &args.native_lib, &loaded.catalog, if args.tp2_dspark_experts { 0 } else { stages }, &layers,
@@ -729,7 +740,11 @@ pub(crate) fn with_engine<T>(
             use crate::shared::memory::device::Device;
             let devices = [Device { library: &loaded.library, id: args.device },
                 Device { library: &loaded.library, id: split_device.context("TP2 needs a head split")? }];
-            let layers: Vec<_> = (tp2.first..tp2.first + tp2.layers)
+            let backbone = homed(cuteafd_loader::placement::ExpertHome::RtxTp2);
+            ensure!(backbone.first().is_none_or(|&first| first >= tp2.first)
+                && backbone.last().is_none_or(|&last| last < tp2.first + tp2.layers),
+                "V4 TP2 homes lie outside the admitted TP2 range");
+            let layers: Vec<_> = backbone.into_iter()
                 .chain(loaded.cfg.n_layers..loaded.cfg.n_layers + if args.tp2_dspark_experts { stages } else { 0 }).collect();
             let budgets = [usize::try_from(tp2.peak_bytes[0])?, usize::try_from(tp2.peak_bytes[1])?];
             use crate::shared::experts::rtx::{dense::DenseArena,
@@ -813,8 +828,10 @@ pub(crate) fn with_engine<T>(
             transport.warm_experts(&engine.session_shape(rows)?, layer, loaded.cfg.n_routed_experts, kind)?;
             let reports = transport.installed_grouping()?;
             for (rank, report) in reports.iter().enumerate() {
-                report.validate_for(identity.as_ref().context("Spark worker identity")?, rank,
-                    engine.decode_rows, engine.local_layers()..loaded.cfg.n_layers)?;
+                for layer in placement.spark_expert_layers() {
+                    report.validate_for(identity.as_ref().context("Spark worker identity")?, rank,
+                        engine.decode_rows, layer..layer + 1)?;
+                }
             }
             if let Some(previous) = &installed {
                 ensure!(previous == &reports, "Spark transports report different installed expert packages");

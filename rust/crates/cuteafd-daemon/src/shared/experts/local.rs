@@ -67,19 +67,34 @@ enum Backend<'a> {
     Exl3 {
         states: Vec<Exl3Execution<'a>>,
         reduction_plan: Exl3ReductionPlan,
-        layers: usize,
     },
 }
 pub(crate) struct LocalExpertWave<'a> {
     // Drain before scratch, weights or output can be released on any exit.
     stream: LoadStream<'a>,
     backend: Backend<'a>,
+    /// The resident backbone layers in weight order, strictly ascending: a
+    /// prefix, or an `RTX_EXPERT_SPREAD` set with gaps (#291). A layer's
+    /// weights (and EXL3 binding) sit at its position here.
+    layers: Vec<usize>,
     output: DeviceAllocation<'a>,
     reducer: V41LocalExpertReducer<'a>,
     capacity: u32,
     input_format: LocalInputFormat,
     geometry: ExpertGeometry,
 }
+/// The resident backbone layers of an ordered weight list: each entry is a
+/// backbone layer of this geometry (`None` refuses the list), strictly ascending.
+fn resident_layers(layers: impl Iterator<Item = Option<usize>>, geometry: ExpertGeometry) -> Result<Vec<usize>> {
+    let layers = layers.collect::<Option<Vec<_>>>().context("local layer ownership differs")?;
+    ensure!(
+        layers.windows(2).all(|pair| pair[0] < pair[1])
+            && layers.iter().all(|&layer| layer < geometry.layers as usize),
+        "local layer ownership differs: {layers:?}"
+    );
+    Ok(layers)
+}
+
 impl<'a> LocalExpertWave<'a> {
     fn require_geometry(geometry: ExpertGeometry) -> Result<()> {
         ensure!(
@@ -165,13 +180,10 @@ impl<'a> LocalExpertWave<'a> {
             !weights.is_empty() && weights.len() <= geometry.layers as usize,
             "local experts require complete resident layers"
         );
-        for (layer, weight) in weights.iter().enumerate() {
-            ensure!(
-                weight.layer == ExpertLayer::BackboneFull { layer }
-                    && std::ptr::eq(weight.buffers[0].library, library),
-                "local layer ownership differs"
-            );
-        }
+        let layers = resident_layers(weights.iter().map(|weight| match weight.layer {
+            ExpertLayer::BackboneFull { layer } if std::ptr::eq(weight.buffers[0].library, library) => Some(layer),
+            _ => None,
+        }), geometry)?;
         let nvfp4 = weights.first().is_some_and(|weight| weight.is_nvfp4());
         ensure!(
             weights.iter().all(|weight| weight.is_nvfp4() == nvfp4),
@@ -234,6 +246,7 @@ impl<'a> LocalExpertWave<'a> {
                 _scratch: scratch,
                 weights,
             },
+            layers,
             input_format: LocalInputFormat::for_nvfp4(nvfp4),
             output: DeviceAllocation::new(
                 library,
@@ -286,14 +299,11 @@ impl<'a> LocalExpertWave<'a> {
             !weights.is_empty() && weights.len() <= geometry.layers as usize,
             "local EXL3 requires resident layers"
         );
-        for (layer, weight) in weights.iter().enumerate() {
-            ensure!(
-                matches!(weight.layout.layer, cuteafd_loader::V41Exl3Layer::Backbone(index) if index == layer)
-                    && weight.layout.world == 1
-                    && weight.layout.rank == 0,
-                "local EXL3 layer ownership differs"
-            );
-        }
+        let layers = resident_layers(weights.iter().map(|weight| match weight.layout.layer {
+            cuteafd_loader::V41Exl3Layer::Backbone(layer) if weight.layout.world == 1 && weight.layout.rank == 0 =>
+                Some(layer),
+            _ => None,
+        }), geometry)?;
         ensure!(
             Self::exl3_device_bytes(directory, capacity, geometry, epilogue)? <= budget,
             "local EXL3 workspace exceeds budget"
@@ -344,8 +354,8 @@ impl<'a> LocalExpertWave<'a> {
             backend: Backend::Exl3 {
                 states,
                 reduction_plan,
-                layers: weights.len(),
             },
+            layers,
             input_format: LocalInputFormat::Fp8K32,
             output: DeviceAllocation::new(
                 library,
@@ -357,11 +367,7 @@ impl<'a> LocalExpertWave<'a> {
         })
     }
     pub fn contains(&self, layer: usize) -> bool {
-        layer
-            < match &self.backend {
-                Backend::Full { weights, .. } => weights.len(),
-                Backend::Exl3 { layers, .. } => *layers,
-            }
+        self.layers.binary_search(&layer).is_ok()
     }
 
     pub(crate) fn select_input(
@@ -422,10 +428,12 @@ impl<'a> LocalExpertWave<'a> {
         inputs: [CuteafdDeviceBuffer; 3],
         shared: CuteafdDeviceBuffer,
     ) -> Result<()> {
+        let index = self.layers.binary_search(&layer).ok();
         ensure!(
-            self.contains(layer) && rows > 0 && rows <= self.capacity,
+            index.is_some() && rows > 0 && rows <= self.capacity,
             "local expert layer/rows are not resident or exceed capacity"
         );
+        let index = index.unwrap_or_default();
         for (buffer, bytes) in [
             (
                 inputs[0],
@@ -458,7 +466,7 @@ impl<'a> LocalExpertWave<'a> {
                     let state = &mut states[index];
                     let values = unsafe {
                         state.launch_layer(
-                            layer,
+                            index,
                             [inputs[0], inputs[1], inputs[2]],
                             rows as usize,
                             self.stream.raw,
@@ -497,7 +505,7 @@ impl<'a> LocalExpertWave<'a> {
                             .context("local expert capacity state missing")?
                     };
                     let state = &mut states[index];
-                    weights[layer].bind(&state.kernel, &mut state.slots)?;
+                    weights[index].bind(&state.kernel, &mut state.slots)?;
                     state.slots[0] = inputs[0].ptr;
                     state.slots[1] = inputs[1].ptr;
                     state.slots[2] = inputs[2].ptr;

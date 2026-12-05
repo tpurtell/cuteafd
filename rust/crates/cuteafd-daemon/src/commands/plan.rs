@@ -1108,8 +1108,8 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     anyhow::ensure!(args.ernie_draft_qualification.is_none() || family == "ernie55_flash",
         "private dSpark qualification bundle is valid only for ERNIE");
-    anyhow::ensure!(!args.rtx_expert_spread || family == "ernie55_flash",
-        "RTX_EXPERT_SPREAD is implemented only for ERNIE (#291 phase 1)");
+    anyhow::ensure!(!args.rtx_expert_spread || matches!(family, "ernie55_flash" | "deepseek_v4" | "deepseek_v41"),
+        "RTX_EXPERT_SPREAD is implemented only for ERNIE, DeepSeek V4 and V4.1 (#291)");
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
         anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)

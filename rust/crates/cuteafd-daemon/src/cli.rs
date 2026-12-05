@@ -645,8 +645,8 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader::placement::OnboardSetting>,
-    /// ERNIE: spread the RTX expert layers through the routed stack, first
-    /// routed layer on the Sparks (`RTX_EXPERT_SPREAD=on`, #291).
+    /// ERNIE, V4 and V4.1: spread the RTX expert layers through the routed
+    /// stack, first routed layer on the Sparks (`RTX_EXPERT_SPREAD=on`, #291).
     #[arg(long)]
     pub(crate) rtx_expert_spread: bool,
     /// Removed whole-layer GPU1 placement flag.
@@ -1892,6 +1892,11 @@ pub(crate) struct NativeServeArgs {
     /// Complete bottom-up RTX routed layers: auto fills available memory, or 0..40.
     #[arg(long, default_value = "auto")]
     pub rtx_expert_layers: crate::shared::memory::budget::LocalLayers,
+
+    /// RTX expert layers spread through the routed stack instead of its prefix,
+    /// encoder layers 0..20 first (`RTX_EXPERT_SPREAD`, #291).
+    #[arg(long)]
+    pub rtx_expert_spread: bool,
 
 
     /// Maximum active requests, shared by both execution lanes.

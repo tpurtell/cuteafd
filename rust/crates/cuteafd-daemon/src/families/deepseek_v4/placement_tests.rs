@@ -38,6 +38,8 @@ struct Case<'a> {
     peer_budget: Option<u64>,
     /// `--attention-placement` on both sides (`None`: auto).
     attention: Option<cuteafd_loader::placement::AttentionPlacement>,
+    /// `RTX_EXPERT_SPREAD` on both sides (#291).
+    spread: bool,
 }
 
 /// One checkpoint opened and parsed once for every case of a test: the
@@ -85,7 +87,8 @@ fn plan_options(case: &Case<'_>, host: bool) -> PlanOptions {
         layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: (0..case.rtx).map(|g| if g == 1 { case.peer_budget.unwrap_or(case.budget) } else { case.budget }).collect(), context_tokens: case.context,
             // Retained measured fixtures and the direct EngineArgs default are C8.
             concurrency: 8, expert_usage: true, physical_sms: case.physical_sms, host_cache_bytes: if host { None } else { Some(0) }, workspace_manifest: Some(case.manifest.to_path_buf()), onboard: case.onboard, exchange_f32: case.exchange_f32,
-            native_mtp_layers: if case.dspark { 3 } else { 0 }, tp2_dspark_experts: case.tp2_draft, ..Default::default() }),
+            native_mtp_layers: if case.dspark { 3 } else { 0 }, tp2_dspark_experts: case.tp2_draft,
+            rtx_expert_spread: case.spread, ..Default::default() }),
         attention_placement: case.attention, ..Default::default() }
 }
 
@@ -132,6 +135,7 @@ fn runtime_with_host(shared: &Shared, case: &Case<'_>, layout: &MemoryLayout, tp
         "--prefill-rows".into(), report.prefill_unit_rows.unwrap().to_string(),
         "--prefill-waves".into(), report.prefill_waves.unwrap().to_string()];
     if let Some(onboard) = case.onboard { argv.extend(["--rtx-expert-layers".into(), onboard.to_string()]); }
+    if case.spread { argv.push("--rtx-expert-spread".into()); }
     if case.rtx == 2 { argv.extend(["--split-device".into(), "1".into()]); }
     if case.dspark { argv.push("--dspark".into()); }
     if case.tp2_draft { argv.push("--tp2-dspark-experts".into()); }
@@ -240,8 +244,12 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
         assert_eq!(budget - device.capacity_bytes, cuteafd_loader::placement::reserve::gpu("deepseek_v4"),
             "{label}: rtx{gpu} reserve");
     }
-    let notes = runtime.expert_ranges.iter().enumerate().map(|(gpu, r)|
-        format!("rtx{gpu}: {} local expert layers ({}..{})", r.layers, r.first, r.first + r.layers)).collect::<Vec<_>>();
+    let notes = runtime.expert_ranges.iter().enumerate().map(|(gpu, r)| {
+        let owned: Vec<usize> = runtime.rtx_expert_layers().into_iter().filter(|&layer| runtime.layers[layer].experts
+            == cuteafd_loader::placement::ExpertHome::RtxWhole { gpu: gpu as u8 }).collect();
+        if owned.len() == r.layers { format!("rtx{gpu}: {} local expert layers ({}..{})", r.layers, r.first, r.first + r.layers) }
+        else { format!("rtx{gpu}: {} local expert layers {owned:?} (spread)", owned.len()) }
+    }).collect::<Vec<_>>();
     for note in notes { assert!(layout.notes.contains(&note), "{label}: planner lacks {note}"); }
     // Per-layer ownership: today's V4 is all head split (2 RTX) or all GPU0,
     // intermediate residuals replicated under the split, terminal on rank0,
@@ -254,7 +262,10 @@ fn assert_equal(shared: &Shared, case: &Case<'_>, label: &str) -> Placement {
     assert!(super::check_modes(&runtime, case.rtx != 2, &cfg).is_err(), "{label}: the other engine shape is refused");
     if let Some(t) = runtime.tp2 {
         assert!(runtime.expert_ranges.iter().all(|r| r.layers == 0));
-        assert!(layout.notes.contains(&format!("rtx0/rtx1: {} TP2 expert layer halves ({}..{})", t.layers, t.first, t.first + t.layers)));
+        let local = runtime.rtx_expert_layers();
+        assert!(layout.notes.contains(&if local.len() == t.layers {
+            format!("rtx0/rtx1: {} TP2 expert layer halves ({}..{})", t.layers, t.first, t.first + t.layers)
+        } else { format!("rtx0/rtx1: {} TP2 expert layer halves {local:?} (spread)", local.len()) }), "{label}: TP2 note");
         for gpu in 0..2 {
             // The shared planner carries the owner group; `format` names a
             // resident weight format and stays empty for an arena.
@@ -297,7 +308,7 @@ fn planner_equals_runtime_topology_selected_live_units() {
     let manifest = synthetic_context(dir.path());
     let shared = Shared::open(dir.path()).unwrap();
     for rtx in [1, 2] {
-        let mut case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
+        let mut case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
             context: 1_048_576, budget: 24 << 30, onboard: Some(OnboardSetting::Layers(2)),
             dspark: false, tp2_draft: false, exchange_f32: false, peer_budget: None, physical_sms: None, attention: None };
         let columns = shared.input.spark_ranges(&plan_options(&case, false)).unwrap();
@@ -331,7 +342,7 @@ fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
         for rtx in [1, 2] {
             for attention in [AttentionPlacement::Heads, AttentionPlacement::Context] {
                 if rtx == 1 && attention == AttentionPlacement::Context { continue; }
-                let case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
+                let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
                     context: 1_048_576, budget: 24 << 30, onboard: None, dspark: false, tp2_draft: false,
                     exchange_f32: false, peer_budget: None, physical_sms: None, attention: Some(attention) };
                 let (layout, supported, hints) = planned_with_host(&shared, &case, host);
@@ -365,7 +376,7 @@ fn planner_equals_runtime_deepseek_v4_fixture_context() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = synthetic_context(dir.path());
         let shared = Shared::open(dir.path()).unwrap();
-        let case = |attention| Case { snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2, context: 1_048_576,
+        let case = |attention| Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2, context: 1_048_576,
             budget: 24 << 30, onboard: None, dspark: false, tp2_draft: false, exchange_f32: false, peer_budget: None, physical_sms: None, attention };
         let heads = assert_equal(&shared, &case(Some(AttentionPlacement::Heads)), "context fixture heads");
         let auto = assert_equal(&shared, &case(None), "context fixture auto");
@@ -416,7 +427,7 @@ fn preload_equals_frozen_measured_admission_after_native_uploads() {
             for attention in [AttentionPlacement::Heads, AttentionPlacement::Context] {
                 if rtx == 1 && attention == AttentionPlacement::Context { continue; }
                 for onboard in [OnboardSetting::Auto, OnboardSetting::Layers(2)] {
-                    let case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
+                    let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
                         context: 1_048_576, budget: 32 << 30, onboard: Some(onboard), dspark, tp2_draft: dspark && rtx == 2,
                         exchange_f32: true, peer_budget: Some(30 << 30), physical_sms: None, attention: Some(attention) };
                     let (layout, supported, hints) = planned(&shared, &case);
@@ -445,7 +456,7 @@ fn planner_equals_runtime_deepseek_v4_fixture() {
             for context in [131_072, 1_048_576] {
                 for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(2)),
                     Some(OnboardSetting::Layers(0)), Some(OnboardSetting::All)] {
-                    let case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2, context, budget,
+                    let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2, context, budget,
                         onboard, dspark: false, tp2_draft: false, exchange_f32: false, peer_budget: None, physical_sms: None, attention: None };
                     let placement = assert_equal(&shared, &case, &format!("fixture rtx{rtx} {context} {onboard:?}"));
                     // The default: pool first for Flash on one or two RTX (`default_onboard`).
@@ -468,12 +479,49 @@ fn planner_equals_runtime_deepseek_v4_fixture() {
     });
 }
 
+/// #291 `RTX_EXPERT_SPREAD`: `plan --layout` and serve-dsv4 admit the same
+/// spread placement (fixture: Flash geometry, 2 Sparks, one RTX whole layers and
+/// two RTX TP2 halves): identical per-layer homes, the first routed layer on the
+/// Sparks while any layer stays remote, and the same pool and arenas.
+#[test]
+fn planner_equals_runtime_deepseek_v4_fixture_spread() {
+    use cuteafd_loader::placement::rtx_onboard::onboard_layers;
+    let _guard = cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = synthetic_context(dir.path());
+        let shared = Shared::open(dir.path()).unwrap();
+        let catalog = *shared.catalog(false).unwrap().routed_experts();
+        let routed: Vec<usize> = (catalog.first_layer..catalog.layers).collect();
+        for rtx in [1, 2] {
+            for onboard in [Some(OnboardSetting::Layers(1)), Some(OnboardSetting::Layers(2)),
+                Some(OnboardSetting::Layers(3)), Some(OnboardSetting::Auto)] {
+                let label = format!("spread rtx{rtx} {onboard:?}");
+                let case = Case { spread: true, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
+                    context: 131_072, budget: 24 << 30, onboard, dspark: false, tp2_draft: false, exchange_f32: false,
+                    peer_budget: None, physical_sms: None, attention: None };
+                let runtime = assert_equal(&shared, &case, &label);
+                let planned = shared.input.plan(&plan_options(&case, false)).unwrap().solver_placement.unwrap();
+                assert_eq!(planned.layers, runtime.layers, "{label}: per-layer homes");
+                assert_eq!((planned.expert_ranges.clone(), planned.tp2), (runtime.expert_ranges.clone(), runtime.tp2), "{label}");
+                let local = runtime.rtx_expert_layers();
+                assert_eq!(local, onboard_layers(&routed, runtime.onboard_layers, true), "{label}");
+                if local.len() < routed.len() {
+                    assert!(!local.contains(&routed[0]), "{label}: the first routed layer stays on the Sparks");
+                }
+                if onboard == Some(OnboardSetting::Layers(2)) {
+                    assert_ne!(local, routed[..2], "{label}: two of four routed layers are not the prefix");
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn planner_all_local_auto_pool_matches_forwarded_runtime_admission() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = synthetic_context(dir.path());
     let shared = Shared::open(dir.path()).unwrap();
-    let case = Case { snapshot: dir.path(), manifest: &manifest, rtx: 1, sparks: 4,
+    let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx: 1, sparks: 4,
         context: 131_072, budget: 32 << 30, onboard: Some(OnboardSetting::All),
         dspark: false, tp2_draft: false, exchange_f32: false,
         peer_budget: None, physical_sms: None, attention: None };
@@ -497,7 +545,7 @@ fn planner_equals_runtime_deepseek_v4_fixture_tp2_asym_dspark_f32() {
     let shared = Shared::open(dir.path()).unwrap();
     for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(2)), Some(OnboardSetting::All)] {
         for exchange_f32 in [false, true] {
-            let case = Case { snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2,
+            let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2,
                 context: 1_048_576, budget: 32 << 30, peer_budget: Some(30 << 30),
                 onboard, dspark: true, tp2_draft: false, exchange_f32, physical_sms: None, attention: None };
             let p = assert_equal(&shared, &case, &format!("fixture TP2 dSpark {onboard:?} f32={exchange_f32}"));
@@ -516,7 +564,7 @@ fn planner_equals_runtime_v4_bundled_draft_off() {
     cuteafd_loader::plan::testing::write_v4_snapshot_with_dspark(dir.path(), 3);
     let shared = Shared::open(dir.path()).unwrap();
     for rtx in [1, 2] {
-        let case = Case { snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
+        let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx, sparks: 2,
             context: 1_048_576, budget: 32 << 30, peer_budget: None,
             onboard: Some(OnboardSetting::Layers(0)), dspark: false, tp2_draft: false, exchange_f32: false, physical_sms: None, attention: None };
         let p = assert_equal(&shared, &case, &format!("bundled draft off rtx{rtx}"));
@@ -534,7 +582,7 @@ fn tp2_backbone_admission_does_not_require_tp1_kernels() {
     let shared = Shared::open(dir.path()).unwrap();
     for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0)), Some(OnboardSetting::Layers(2)),
         Some(OnboardSetting::All)] {
-        let case = Case { snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2,
+        let case = Case { spread: false, snapshot: dir.path(), manifest: &manifest, rtx: 2, sparks: 2,
             context: 1_048_576, budget: 24 << 30, peer_budget: None, onboard, dspark: false, tp2_draft: false, exchange_f32: false,
             physical_sms: None, attention: None };
         let (layout, supported, _) = planned(&shared, &case);
@@ -654,7 +702,7 @@ fn planner_equals_runtime_deepseek_v4() {
                 for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0)),
                     Some(OnboardSetting::Layers(1)), Some(OnboardSetting::Layers(2))] {
                     for asymmetric in [false, true] {
-                        let case = Case { snapshot, manifest: &manifest, rtx, sparks, context, budget,
+                        let case = Case { spread: false, snapshot, manifest: &manifest, rtx, sparks, context, budget,
                             onboard, dspark: true, tp2_draft: rtx == 2, exchange_f32: asymmetric,
                             peer_budget: asymmetric.then_some(budget - (2 << 30)), physical_sms: Some(sms), attention: None };
                         eprintln!("live V4 equality: starting case {} after {:?}: sm{sms} {model} rtx{rtx} {context} {onboard:?} asym={asymmetric}",
@@ -710,7 +758,7 @@ fn planner_equals_runtime_deepseek_v4_missing_tp2_package() {
     std::os::unix::fs::symlink(source.join("exl3/exl3-dsv4p-k23/rtx-tp1"), package.join("rtx-tp1")).unwrap();
     let shared = Shared::open(&pro).unwrap();
     for onboard in [None, Some(OnboardSetting::Auto), Some(OnboardSetting::Layers(0))] {
-        let case = Case { snapshot: &pro, manifest: &manifest, rtx: 2, sparks: 6,
+        let case = Case { spread: false, snapshot: &pro, manifest: &manifest, rtx: 2, sparks: 6,
             context: 1_048_576, budget: (95.5 * (1u64 << 30) as f64) as u64,
             peer_budget: None, onboard, dspark: false, tp2_draft: false, exchange_f32: false, physical_sms: None, attention: None };
         let p = assert_equal(&shared, &case, &format!("missing TP2 package {onboard:?}"));
@@ -844,7 +892,7 @@ fn planner_equals_runtime_deepseek_v4_measured() {
             let budget = fixture.gpus[0].total_bytes;
             assert!(fixture.gpus.iter().all(|g| g.total_bytes.abs_diff(budget) < 8 * MIB), "{label}: unequal GPUs");
             let onboard = fixture.onboard.as_deref().map(|o| o.parse::<OnboardSetting>().unwrap());
-            let case = Case { snapshot: &snapshot, manifest: &manifest, rtx: fixture.rtx, sparks: fixture.sparks,
+            let case = Case { spread: false, snapshot: &snapshot, manifest: &manifest, rtx: fixture.rtx, sparks: fixture.sparks,
                 context: fixture.context, budget, onboard, dspark: true, tp2_draft: false, exchange_f32: false,
                 peer_budget: fixture.gpus.get(1).map(|g| g.total_bytes), physical_sms: None, attention: None };
             let (layout, supported, hints) = planned(&shared, &case);
@@ -951,6 +999,7 @@ fn runtime_measured(shared: &Shared, case: &Case<'_>, fixture: &Fixture) -> anyh
     let mut argv = vec!["serve".to_string(), "--snapshot".into(), case.snapshot.display().to_string(),
         "--native-lib".into(), "/nonexistent/libcuteafd.so".into(), "--peers".into(), peers, "--dspark".into()];
     if let Some(onboard) = case.onboard { argv.extend(["--rtx-expert-layers".into(), onboard.to_string()]); }
+    if case.spread { argv.push("--rtx-expert-spread".into()); }
     if case.rtx == 2 { argv.extend(["--split-device".into(), "1".into()]); }
     let mut cli = Cli::try_parse_from(argv)?;
     cli.engine.max_context = case.context as usize;

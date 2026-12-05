@@ -586,6 +586,36 @@ gateway="$(get GATEWAY "")"
 case "$gateway" in on|off) api_args+=(--gateway "$gateway") ;; "") ;; *) echo "GATEWAY must be on or off" >&2; exit 2 ;; esac
 }
 
+# RTX_EXPERT_SPREAD (#291; ERNIE, DeepSeek V4 and V4.1): the RTX expert layers are
+# spread through the routed stack; plan and serve take the same --rtx-expert-spread.
+# An image or WIP slot that predates the flag would only refuse it at the deployment
+# plan, after --restart stopped the service: probe plan and the serve command first
+# (clap rejects an unknown flag before it reaches --help; its complaint stays on
+# stderr). Sets rtx_spread_args.
+# Arguments: the coordinator image, the WIP cuteafd binary (empty: the image's own)
+# and the serve command.
+resolve_rtx_expert_spread() {
+  local image="$1" wip_binary="$2" serve_command="$3" spread_command
+  local -a probe
+  rtx_spread_args=()
+  case "$(get RTX_EXPERT_SPREAD off)" in
+    on) rtx_spread_args=(--rtx-expert-spread) ;;
+    off) return 0 ;;
+    *) release_die 'RTX_EXPERT_SPREAD must be on or off' ;;
+  esac
+  probe=(docker run --rm --network none)
+  if [[ -n "$wip_binary" ]]; then
+    probe+=(--mount "type=bind,src=$wip_binary,dst=/opt/cuteafd-spread-probe,readonly"
+      --entrypoint /opt/cuteafd-spread-probe "$image")
+  else
+    probe+=("$image" cuteafd)
+  fi
+  for spread_command in plan "$serve_command"; do
+    "${probe[@]}" "$spread_command" --rtx-expert-spread --help >/dev/null ||
+      release_die "RTX_EXPERT_SPREAD=on needs a coordinator whose '$spread_command' takes --rtx-expert-spread; nothing was stopped"
+  done
+}
+
 # ---------------------------------------------------------------------------
 # DeepSeek V4.1 (serve-native). Its launch differs from the other families in
 # the release loader it validates with (scripts/lib/release-common.sh), its
@@ -844,6 +874,9 @@ for ((rank = 0; rank < RELEASE_AVAILABLE_SPARKS; rank++)); do
   deployment_peers+=("${!lane_key}:$EXPERT_PORT")
 done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
+# Before --restart stops anything: CED-staged spread (encoder layers 0..20 first).
+resolve_rtx_expert_spread "$COORDINATOR_DOCKER_INFERENCE" "${wip_layout:+$wip_layout/bin/cuteafd}" serve-native
+count_args+=(${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
 spark_memory_samples=""
 restart_stopped=""
 if ((restart && !dry_run)); then
@@ -1208,6 +1241,7 @@ args+=("${memory_policy_args[@]}" --coordinator-weight-budget-gib "$v41_weight_b
 args+=("${api_args[@]}")
 args+=(--http-queue-depth "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" --http-queue-wait-ms "$HTTP_QUEUE_WAIT_MS")
 [[ "$RTX_EXPERT_LAYERS" == auto ]] || args+=(--rtx-expert-layers "$RTX_EXPERT_LAYERS")
+args+=(${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
 [[ "$HOST_CACHE_BYTES" == 0 ]] || args+=(--host-cache-bytes "$HOST_CACHE_BYTES")
 [[ -z "$KV_POOL_SIZE" ]] || args+=(--kv-pool-size "$KV_POOL_SIZE")
 if [[ -n "${POOL_TOKENS:-}" ]]; then
@@ -2283,30 +2317,9 @@ if [[ $family == ernie55_flash ]]; then
   release_kv_cache ernie_draft_kv DRAFT_KV_CACHE
   family_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
     --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
-  # #291: RTX expert layers spread through the routed stack; plan and serve take the same flag.
-  ernie_spread_args=()
-  case "$(get RTX_EXPERT_SPREAD off)" in
-    on) ernie_spread_args=(--rtx-expert-spread) ;;
-    off) ;;
-    *) release_die 'RTX_EXPERT_SPREAD must be on or off' ;;
-  esac
-  family_args+=(${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
-  # An image or WIP slot that predates the flag would only refuse it at the deployment
-  # plan, after --restart stopped the service: probe plan and serve here instead.
-  # Clap rejects an unknown flag before it reaches --help (its complaint stays on stderr).
-  if ((${#ernie_spread_args[@]})); then
-    spread_probe=(docker run --rm --network none)
-    if [[ -n "$wip_slot" ]]; then
-      spread_probe+=(--mount "type=bind,src=$wip_layout/bin/cuteafd,dst=/opt/cuteafd-spread-probe,readonly"
-        --entrypoint /opt/cuteafd-spread-probe "$coordinator_image")
-    else
-      spread_probe+=("$coordinator_image" cuteafd)
-    fi
-    for spread_command in plan "$serve"; do
-      "${spread_probe[@]}" "$spread_command" --rtx-expert-spread --help >/dev/null ||
-        release_die "RTX_EXPERT_SPREAD=on needs a coordinator whose '$spread_command' takes --rtx-expert-spread; nothing was stopped"
-    done
-  fi
+  # #291: RTX expert layers spread through the routed stack (probed before any restart).
+  resolve_rtx_expert_spread "$coordinator_image" "${wip_slot:+$wip_layout/bin/cuteafd}" "$serve"
+  family_args+=(${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == minimax_m3 ]]; then
@@ -2583,6 +2596,9 @@ if [[ "$family" == deepseek_v4 ]]; then
   SPECULATOR="$speculator"
   release_resolve_tp2_dspark_experts "$family" "$((1 + head_split))"
   [[ "$TP2_DSPARK_EXPERTS" != on ]] || dspark_args+=(--tp2-dspark-experts)
+  # #291: RTX expert layers spread through the routed stack (probed before any restart).
+  resolve_rtx_expert_spread "$coordinator_image" "${wip_slot:+$wip_layout/bin/cuteafd}" "$serve"
+  family_args+=(${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
 fi
 # GLM 5.3 Flash: BF16 target MLA/FFNs and KDA stay BF16 by default; native
 # FP8/NVFP4 checkpoint weights retain their format. Explicit row128/channel
@@ -2875,7 +2891,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == ernie55_flash ]]; then
     plan_draft_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
-      --prefix-cache-entries "$effective_prefix_entries" ${ernie_spread_args[@]+"${ernie_spread_args[@]}"})
+      --prefix-cache-entries "$effective_prefix_entries" ${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -2925,6 +2941,7 @@ audio_encoder_hash=""
   if [[ "$family" == deepseek_v4 ]]; then
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
+    plan_draft_args+=(${rtx_spread_args[@]+"${rtx_spread_args[@]}"})
   fi
   if [[ "$family" == step5 || "$family" == mimo_v2 ]]; then
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")

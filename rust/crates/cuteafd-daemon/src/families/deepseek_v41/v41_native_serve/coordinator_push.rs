@@ -24,19 +24,19 @@ pub(super) struct Planned<'a> {
 
 #[allow(clippy::type_complexity)]
 pub(super) fn plan<'a>(snapshot: &std::path::Path, catalog: &OfficialV41Catalog, devices: [Device<'a>; 2],
-    records: &Records, tp2_layers: usize, tp2_budgets: [usize; 2], draft_expert_bytes: usize, sparks: usize)
+    records: &Records, tp2_layers: &[usize], tp2_budgets: [usize; 2], draft_expert_bytes: usize, sparks: usize)
     -> Result<(Planned<'a>, Option<(Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks)>)> {
     let dense = dense::plan_records(snapshot, records.clone(), &devices, sparks)?;
     use crate::shared::experts::{layer::ExpertLayer, rtx::push::{CoordinatorExperts, WholeOwner}};
     let owners = (0..2).map(|rank| {
-        let mut selections = (0..tp2_layers).map(|layer| ExpertLayer::BackboneTp2 { layer, rank }).collect::<Vec<_>>();
+        let mut selections = tp2_layers.iter().map(|&layer| ExpertLayer::BackboneTp2 { layer, rank }).collect::<Vec<_>>();
         if draft_expert_bytes > 0 { selections.extend((0..3).map(|stage| ExpertLayer::DsparkTp2 { stage, rank })); }
         Ok(WholeOwner { rank, selections, budget: tp2_budgets[rank].checked_add(draft_expert_bytes)
             .context("V4.1 mixed expert admission overflow")? })
     }).collect::<Result<Vec<_>>>()?;
     let experts = if draft_expert_bytes > 0 { Some(CoordinatorExperts::Native { owners }) }
-        else if tp2_layers > 0 { Some(CoordinatorExperts::Tp2 {
-            layers: (0..tp2_layers).collect(), budgets: tp2_budgets.to_vec(),
+        else if !tp2_layers.is_empty() { Some(CoordinatorExperts::Tp2 {
+            layers: tp2_layers.to_vec(), budgets: tp2_budgets.to_vec(),
         }) } else { None };
     let (push, ranks) = if sparks == 0 {
         (CoordinatorPush::prepare_alone(snapshot, Some(catalog), 2, experts)?, None)

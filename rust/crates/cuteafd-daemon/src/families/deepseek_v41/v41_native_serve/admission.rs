@@ -26,15 +26,16 @@ fn spark_model(catalog: &cuteafd_loader::OfficialV41Catalog, capacity: u32, wave
 
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
-    catalog: &cuteafd_loader::OfficialV41Catalog, local_layers: usize,
+    catalog: &cuteafd_loader::OfficialV41Catalog, local_layers: &[usize],
     capacity: u32)
     -> Result<Option<crate::shared::placement::SparkAdmission>> {
     let geometry = catalog.routed_experts().geometry()?;
-    ensure!(local_layers <= geometry.layers as usize, "V4.1 local boundary exceeds checkpoint");
-    if local_layers == geometry.layers as usize { return Ok(None); }
+    ensure!(local_layers.windows(2).all(|pair| pair[0] < pair[1])
+        && local_layers.iter().all(|&layer| layer < geometry.layers as usize),
+        "V4.1 local layers exceed checkpoint");
+    if local_layers.len() == geometry.layers as usize { return Ok(None); }
     if args.peers.is_empty() {
-        ensure!(local_layers == geometry.layers as usize, "V4.1 remote layers require Spark peers");
-        return Ok(None);
+        anyhow::bail!("V4.1 remote layers require Spark peers");
     }
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
     spark_admission(&cuteafd_loader::plan::checkpoint::CheckpointView::select(
@@ -42,18 +43,25 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         args.resolved_decode_lanes(), args.resolved_decode_rows()).map(Some)
 }
 
-/// The Spark admission for `ranks` workers serving layers `local_layers..`,
+/// The Spark admission for `ranks` workers serving every routed layer outside
+/// the ascending `local_layers` (a prefix, or an `RTX_EXPERT_SPREAD` set),
 /// the `lanes` decode lanes' and prefill link's endpoints at `capacity` (the
 /// unit), `slots` prefill units buffered: what serve (and the GPU fixtures)
 /// start before any transport connects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spark_admission(view: &cuteafd_loader::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader::OfficialV41Catalog,
-    local_layers: usize, ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32) -> Result<crate::shared::placement::SparkAdmission> {
+    local_layers: &[usize], ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32) -> Result<crate::shared::placement::SparkAdmission> {
     let geometry = catalog.routed_experts().geometry()?;
-    let working = SparkWorkingSet { spark_layers: (local_layers..geometry.layers as usize).collect(),
-        rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
+    let working = spark_working_set(local_layers, geometry.layers as usize, ranks, slots);
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
         spark_model(catalog, capacity, u8::try_from(slots)?, lanes, decode_rows, catalog.nvfp4().is_some())?, None)
+}
+
+/// The Spark working set for the ascending `local_layers` of `layers` routed
+/// layers: the Sparks serve every other routed layer.
+fn spark_working_set(local_layers: &[usize], layers: usize, ranks: usize, slots: usize) -> SparkWorkingSet {
+    SparkWorkingSet { spark_layers: (0..layers).filter(|layer| local_layers.binary_search(layer).is_err()).collect(),
+        rtx_layers: local_layers.to_vec(), spark_ranks: ranks, prefill_lanes: slots as u64 }
 }
 
 #[cfg(test)]
@@ -696,6 +704,7 @@ pub(super) fn resolve_with_owners(
         spark_ranks: args.peers.len(),
         onboard_minimum: minimum,
         onboard_counts: None,
+        rtx_expert_spread: args.rtx_expert_spread,
         experts,
         workspace,
         owners: retained,
@@ -1358,6 +1367,51 @@ mod admission_tests {
                 assert_eq!(result?.placement.pool_tokens, tokens as u64);
             }
         }
+        Ok(())
+    }
+
+    /// #291 `RTX_EXPERT_SPREAD` at V4.1 min (1 RTX + 4 Sparks, 9 RTX layers):
+    /// `plan --layout` (the synthetic checkpoint's priced experts) and
+    /// serve-native's admission (`--rtx-expert-spread`) place the same
+    /// CED-staged set, within encoder layers 0..20 with layer 0 on the Sparks,
+    /// and the Spark admission serves exactly its complement.
+    #[test]
+    fn plan_and_runtime_place_the_same_ced_spread() -> Result<()> {
+        use cuteafd_loader::plan::{layout::LayoutOptions, testing, ExpertPlacement, MediaMode, PlanOptions};
+        let dir = tempfile::tempdir()?;
+        testing::write_v41_snapshot(dir.path());
+        let manifest = testing::write_v41_workspaces(dir.path());
+        let input = testing::BudgetedPlanInput::open(dir.path())?;
+        let expected = families::deepseek_v41::admission::local_layers(9, true);
+        assert_eq!(expected, [2, 4, 6, 8, 11, 13, 15, 17, 19]);
+        let options = PlanOptions { placement: ExpertPlacement::Sparks { ranks: 4 },
+            vision: MediaMode::Off, audio: MediaMode::Off,
+            layout: Some(LayoutOptions { rtx_bytes: vec![96 << 30], context_tokens: 262_144,
+                onboard: Some(OnboardSetting::Layers(9)), rtx_expert_spread: true, host_cache_bytes: Some(0),
+                prefix_slots: Some(0), mimo_prefix_entries: 0, workspace_manifest: Some(manifest),
+                host_memory: Some(testing::SimulatedHost::raptor().host_ram), ..Default::default() }),
+            ..Default::default() };
+        let report = input.plan(&options)?;
+        ensure!(report.fits, "{}", cuteafd_loader::plan::render(&report));
+        let planned = report.solver_placement.clone().context("V4.1 planned placement")?;
+        assert_eq!(planned.rtx_expert_layers(), expected);
+        let remote = planned.spark_expert_layers();
+        assert_eq!(report.spark_expert_layers(), remote.iter().map(|&layer| layer as u32).collect::<Vec<_>>());
+        let mut args = args(dir.path());
+        args.max_context_tokens = 262_144;
+        args.rtx_expert_layers = LocalLayers::Count(9);
+        args.rtx_expert_spread = true;
+        args.pool_tokens = None;
+        args.concurrency = 16;
+        args.prefix.prefix_cache_entries = 0;
+        let runtime = resolve(&args, &[(80usize << 30, 96usize << 30)], no_experts(), 0, &[0], 0, None)?;
+        assert_eq!(runtime.placement.layers, planned.layers, "plan and serve place the same homes");
+        args.rtx_expert_spread = false;
+        let prefix = resolve(&args, &[(80usize << 30, 96usize << 30)], no_experts(), 0, &[0], 0, None)?;
+        assert_eq!(prefix.placement.rtx_expert_layers(), (0..9).collect::<Vec<_>>());
+        // Serve's Spark admission working set: every routed layer outside the local set.
+        let working = super::spark_working_set(&runtime.placement.rtx_expert_layers(), 40, 4, 2);
+        assert_eq!((working.spark_layers, working.rtx_layers), (remote, expected));
         Ok(())
     }
 

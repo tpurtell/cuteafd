@@ -144,10 +144,11 @@ impl<'a> Engine<'a> {
             inventory.iter().map(|(name, role)| (name.as_str(), *role)), self.prefill_rows)?;
         // These older interfaces do not attest arithmetic routes. Unknown means singleton,
         // not a guessed cutoff derived from transport grouping or package capacity.
-        if !self.skip_routed && self.local_layers() > 0 { cap = 0; }
-        if !self.skip_routed && self.local_layers() < self.cfg.n_layers {
+        let local = self.local_expert_layers();
+        if !self.skip_routed && !local.is_empty() { cap = 0; }
+        if !self.skip_routed && local.len() < self.cfg.n_layers {
             let reports = links.get(1).context("prefill Spark link")?.installed_grouping()?;
-            for layer in self.local_layers()..self.cfg.n_layers {
+            for layer in (0..self.cfg.n_layers).filter(|layer| local.binary_search(layer).is_err()) {
                 let mut found = false;
                 for report in &reports {
                     if report.layers().iter().any(|r| (r.first as usize..r.end as usize).contains(&layer)) {

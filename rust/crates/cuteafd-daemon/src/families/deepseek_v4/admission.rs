@@ -289,6 +289,7 @@ pub(crate) fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inp
         experts_half, tp2_workspace, exchange_f32: inputs.exchange_f32,
         requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
         onboard: if args.skip_routed_experts { Onboard::Auto } else { onboard },
+        rtx_expert_spread: args.rtx_expert_spread && !args.skip_routed_experts,
         pending_code: inputs.pending_code.clone(),
         context, attention, extra: Vec::new(), physical_bytes: inputs.physical.clone(),
         host: Some(v4::V4Host { total: inputs.host_memory.0, available: inputs.host_memory.1,

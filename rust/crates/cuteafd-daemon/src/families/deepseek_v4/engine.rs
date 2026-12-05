@@ -1169,12 +1169,11 @@ impl<'a> Engine<'a> {
                     ensure!(exchange.waves() == 1, "V4 decode bakes one return slot's planes into its graphs");
                     Some(exchange.reduction(0)?)
                 }
-                None if self.skip_routed || self.local_layers() == self.weights.layers.len() =>
+                None if self.skip_routed || self.local_expert_layers().len() == self.weights.layers.len() =>
                     None,
                 None => anyhow::bail!("no transport"),
             };
             let mut unread = false;
-            let local_layers = self.local_layers();
             let mut ranks = 0usize;
             for (layer, weights) in self.weights.layers.iter().enumerate() {
                 let previous = ranks;
@@ -1232,7 +1231,7 @@ impl<'a> Engine<'a> {
                 }
                 let _ = runtime;
                 ranks = self.decode_experts(layer, t, w, lane, cap, decode_link.as_deref_mut())?;
-                unread = !warming && layer >= local_layers && !self.skip_routed;
+                unread = !warming && !self.is_local_layer(layer) && !self.skip_routed;
                 crate::shared::console::layer_mark(layer);
             }
             // The tail: the last post, its taps and the drafter's KV, then the head.
@@ -1906,13 +1905,28 @@ impl<'a> Engine<'a> {
         Ok(shape)
     }
 
-    pub(crate) fn local_layers(&self) -> usize {
-        self.tp2.as_ref().map_or_else(|| self.local.borrow().as_ref().map_or(0, |l| l.layers().len()), |t| t.layers.last().map_or(0, |id| id + 1))
+    /// The backbone layers whose routed experts run on the coordinator (TP1
+    /// whole layers or TP2 halves), ascending: the admitted set, a prefix or
+    /// an `RTX_EXPERT_SPREAD` spread with gaps (#291).
+    pub(crate) fn local_expert_layers(&self) -> Vec<usize> {
+        match &self.tp2 {
+            Some(tp2) => tp2.layers.clone(),
+            None => self.local.borrow().as_ref().map_or_else(Vec::new, |l| l.layers().to_vec()),
+        }
+    }
+
+    /// Whether `layer`'s routed experts run on the coordinator, not the Sparks.
+    pub(crate) fn is_local_layer(&self, layer: usize) -> bool {
+        match &self.tp2 {
+            Some(tp2) => tp2.layers.binary_search(&layer).is_ok(),
+            None => self.local.borrow().as_ref().is_some_and(|l| l.layers().binary_search(&layer).is_ok()),
+        }
     }
 
     pub fn install_local(&mut self, local: Option<super::local::LocalExperts<'a>>) -> Result<()> {
-        ensure!(local.as_ref().is_none_or(|local| local.layers().iter().copied().eq(0..local.layers().len())),
-            "V4 local experts currently require a prefix starting at layer 0");
+        ensure!(local.as_ref().is_none_or(|local| local.layers().windows(2).all(|pair| pair[0] < pair[1])
+            && local.layers().iter().all(|&layer| layer < self.cfg.n_layers)),
+            "V4 local experts require ascending backbone layers");
         *self.local.borrow_mut() = local;
         Ok(())
     }
@@ -2200,7 +2214,8 @@ impl<'a> Engine<'a> {
 
     pub fn warm_local_graphs(&self) -> Result<()> {
         self.prepare_workspaces()?;
-        if self.local_layers() == 0 { return Ok(()); }
+        let local = self.local_expert_layers();
+        if local.is_empty() { return Ok(()); }
         self.warm_tp2_routers()?;
         // `GRAPH_PREWARM=off` skips an all-local layout; segments capture on first
         // use. A spanning layout always prewarms (#2303).
@@ -2223,8 +2238,7 @@ impl<'a> Engine<'a> {
         }
         let started = Instant::now();
         // Lead-rank expert graphs plus the peer half each TP2 layer also captures.
-        let wanted = rows.len() * (self.local_layers()
-            + (0..self.local_layers()).filter(|&layer| self.tp2_layer(layer)).count());
+        let wanted = rows.len() * (local.len() + local.iter().filter(|&&layer| self.tp2_layer(layer)).count());
         let before_captures = self.graph_captures.get();
         let eager_before = self.graph_eager.get();
         self.cache_cycle(crate::shared::decode_graph::device::Cycle::Other);
@@ -2234,7 +2248,7 @@ impl<'a> Engine<'a> {
             let work = self.decode_workspace.borrow();
             let w = work.as_ref().context("decode workspace")?;
             for &t in &rows {
-                for layer in 0..self.local_layers() {
+                for &layer in &local {
                     self.local_experts(layer, t, w, &w.slots[0], self.decode_rows, 0)?;
                     if self.tp2_layer(layer) {
                         let work = self.peer()?.decode_workspace.borrow();
@@ -2338,7 +2352,7 @@ impl<'a> Engine<'a> {
             if self.skip_routed {
                 return Ok(SKIPPED_EXPERTS);
             }
-            if layer < self.local_layers() {
+            if self.is_local_layer(layer) {
                 self.local_experts(layer, t, w, lane, cap, 0)?;
                 return Ok(LOCAL_EXPERTS);
             }
@@ -2352,7 +2366,7 @@ impl<'a> Engine<'a> {
             self.shared_ffn(layer, w, lane, Scalar::I32(t as i32), cap, &self.weights.layers[layer])?;
             return Ok(SKIPPED_EXPERTS);
         }
-        if layer < self.local_layers() {
+        if self.is_local_layer(layer) {
             self.local_experts(layer, t, w, lane, cap, 0)?;
             return Ok(LOCAL_EXPERTS);
         }

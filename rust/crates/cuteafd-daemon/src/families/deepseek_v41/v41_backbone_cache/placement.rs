@@ -59,7 +59,7 @@ mod tests {
             expert_usage: false,
                 config: &config, gpus: ranks, context: 4096, pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(4096, Some(4096), 512)).unwrap(),
                 prefill, concurrency: 1, retained_turns: 0, replicated: false, spark_ranks: 4,
-                onboard_minimum: 0, onboard_counts: None,
+                onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
                 experts: vec![ExpertCost { whole: Bytes2::default(), half: [Bytes2::default(); 2],
                     tp2: ranks == 2, whole_supported: true, spark_ok: true }; 40],
                 workspace: 0, owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),

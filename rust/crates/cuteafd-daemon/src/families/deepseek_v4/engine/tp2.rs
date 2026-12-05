@@ -121,8 +121,9 @@ impl<'a> Engine<'a> {
         let draft = layers.iter().copied().filter(|&id| id >= self.cfg.n_layers).collect::<Vec<_>>();
         ensure!(draft.is_empty() || draft.iter().copied().eq(self.cfg.n_layers..self.cfg.n_layers + stages),
             "TP2 draft inventory must include every retained stage");
+        // The admitted backbone set: a prefix, or an `RTX_EXPERT_SPREAD` spread
+        // (#291); the inventory check above already made it ascending.
         let backbone = layers.iter().copied().take_while(|&id| id < self.cfg.n_layers).collect::<Vec<_>>();
-        ensure!(backbone.iter().copied().eq(0..backbone.len()), "V4 TP2 backbone requires a prefix starting at layer 0");
         for (rank, experts) in ranks.iter().enumerate() {
             ensure!(experts.shard() == RtxShard::Tp2 { rank: rank as u8 }
                 && experts.partial() == PartialDtype::F32

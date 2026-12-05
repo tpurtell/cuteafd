@@ -136,3 +136,23 @@ fn native_local_and_tp2_freeze_decode_recipe_selection() -> Result<()> {
     }
     Ok(())
 }
+
+/// #291: the local wave holds any ascending backbone set, a prefix or an
+/// `RTX_EXPERT_SPREAD` set, and `contains` (dispatch, prewarm `local` arrays)
+/// follows it; a weight list out of order, repeated, beyond the geometry or
+/// not a backbone layer is refused.
+#[test]
+fn local_wave_layers_follow_the_admitted_set() -> Result<()> {
+    let geometry = ExpertGeometry::DEEPSEEK_V41;
+    let spread = cuteafd_loader::placement::families::deepseek_v41::admission::local_layers(9, true);
+    for set in [(0..9).collect::<Vec<_>>(), spread.clone()] {
+        let layers = resident_layers(set.iter().map(|&layer| Some(layer)), geometry)?;
+        assert_eq!(layers, set);
+        assert!((0..40).filter(|layer| layers.binary_search(layer).is_ok()).eq(set.iter().copied()));
+    }
+    assert!(!spread.contains(&0) && spread.iter().all(|&layer| layer < 20), "{spread:?}");
+    for bad in [vec![Some(4), Some(2)], vec![Some(2), Some(2)], vec![Some(3), Some(40)], vec![Some(1), None]] {
+        assert!(resident_layers(bad.into_iter(), geometry).is_err());
+    }
+    Ok(())
+}

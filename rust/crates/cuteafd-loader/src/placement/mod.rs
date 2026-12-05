@@ -601,8 +601,11 @@ pub struct Placement {
     pub residual: Vec<ResidualHome>,
     /// Every residual move the layer modes imply, in execution order.
     pub hops: Vec<Hop>,
-    /// TP2 RTX expert halves (placement PR 4): one contiguous range of routed
-    /// layers whose halves live on both GPUs, with each GPU's arena peak.
+    /// TP2 RTX expert halves (placement PR 4): the bounding range of the routed
+    /// layers whose halves live on both GPUs, with each GPU's arena peak. The
+    /// layers are contiguous unless `RTX_EXPERT_SPREAD` spread them (#291);
+    /// per-layer `experts` homes ([`Placement::rtx_expert_layers`]) are
+    /// authoritative.
     pub tp2: Option<Tp2Range>,
     /// Every item the solver charged, per GPU (fixed demands, KV records,
     /// expert arenas); the baseline's loaded bytes are not repeated here.
@@ -644,6 +647,20 @@ pub struct Tp2Range {
 }
 
 impl Placement {
+    /// The routed layers whose experts live on the coordinator GPUs (whole or
+    /// TP2 halves), ascending: the authoritative local set, which need not be
+    /// contiguous (`RTX_EXPERT_SPREAD`, #291).
+    pub fn rtx_expert_layers(&self) -> Vec<usize> {
+        self.layers.iter().enumerate().filter_map(|(layer, assignment)| matches!(assignment.experts,
+            ExpertHome::RtxTp2 | ExpertHome::RtxWhole { .. }).then_some(layer)).collect()
+    }
+
+    /// The routed layers whose experts run on the Sparks, ascending.
+    pub fn spark_expert_layers(&self) -> Vec<usize> {
+        self.layers.iter().enumerate().filter_map(|(layer, assignment)|
+            (assignment.experts == ExpertHome::Spark).then_some(layer)).collect()
+    }
+
     /// The `cuteafd plan --layout` line runtimes log once at admission.
     pub fn attention_summary(&self) -> String {
         if self.attention_by_kind.iter().any(|(_, mode)| *mode != self.attention_placement) {
@@ -663,8 +680,11 @@ impl Placement {
             hops.push_str(&format!("; direct-input residual hops [{}] (no extra receive storage)", direct.join(", ")));
         }
         if let Some(t) = self.tp2 {
-            return format!("attention {attention}; pool {} tokens{counterfactual}; onboard {} RTX expert layers: rtx0/rtx1: {} TP2 expert layer halves ({}..{}); arenas [{}, {}] B; TP1 dSpark {} B{hops}",
-                self.pool_tokens, self.onboard_layers, t.layers, t.first, t.first + t.layers,
+            let layers = self.rtx_expert_layers();
+            let span = if layers.len() == t.layers { format!("{}..{}", t.first, t.first + t.layers) }
+                else { format!("{layers:?}") };
+            return format!("attention {attention}; pool {} tokens{counterfactual}; onboard {} RTX expert layers: rtx0/rtx1: {} TP2 expert layer halves ({span}); arenas [{}, {}] B; TP1 dSpark {} B{hops}",
+                self.pool_tokens, self.onboard_layers, layers.len(),
                 t.peak_bytes[0], t.peak_bytes[1], self.expert_ranges[0].peak_bytes);
         }
         let ranges = self.expert_ranges.iter().enumerate()

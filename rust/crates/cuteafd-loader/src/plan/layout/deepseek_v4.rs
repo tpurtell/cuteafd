@@ -237,9 +237,16 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
                 }));
                 if device.items.iter().any(|i| i.group == "records") { device.kv_tokens = placement.pool_tokens; }
             }
+            // A prefix keeps its range; an `RTX_EXPERT_SPREAD` set lists its layers.
+            let local = placement.rtx_expert_layers();
             for (gpu, range) in placement.expert_ranges.iter().enumerate() {
-                notes.push(format!("rtx{gpu}: {} local expert layers ({}..{})", range.layers,
-                    range.first, range.first + range.layers));
+                let owned: Vec<usize> = local.iter().copied().filter(|&layer| placement.layers[layer].experts
+                    == crate::placement::ExpertHome::RtxWhole { gpu: gpu as u8 }).collect();
+                notes.push(if owned.len() == range.layers {
+                    format!("rtx{gpu}: {} local expert layers ({}..{})", range.layers, range.first, range.first + range.layers)
+                } else {
+                    format!("rtx{gpu}: {} local expert layers {owned:?} (spread)", owned.len())
+                });
             }
             notes.push(format!("placement: {}", placement.summary()));
             // The solver resolved auto against this build's programs.
@@ -250,11 +257,13 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
             local_layers = placement.onboard_layers;
             spark_working.spark_layers = placement.layers.iter().enumerate().filter_map(|(layer, home)|
                 (home.experts == crate::placement::ExpertHome::Spark).then_some(layer)).collect();
-            spark_working.rtx_layers = placement.layers.iter().enumerate().filter_map(|(layer, home)|
-                matches!(home.experts, crate::placement::ExpertHome::RtxTp2
-                    | crate::placement::ExpertHome::RtxWhole { .. }).then_some(layer)).collect();
+            spark_working.rtx_layers = placement.rtx_expert_layers();
             if let Some(t) = placement.tp2 {
-                notes.push(format!("rtx0/rtx1: {} TP2 expert layer halves ({}..{})", t.layers, t.first, t.first + t.layers));
+                notes.push(if local.len() == t.layers {
+                    format!("rtx0/rtx1: {} TP2 expert layer halves ({}..{})", t.layers, t.first, t.first + t.layers)
+                } else {
+                    format!("rtx0/rtx1: {} TP2 expert layer halves {local:?} (spread)", local.len())
+                });
             }
             pool_tokens = placement.pool_tokens;
             if pool_tokens < context {
@@ -375,6 +384,7 @@ fn v4_inputs(report: &PlanReport, input: &super::super::PlanInput, options: &Lay
         tp2_workspace: tp2_workspace.map_or([0; 2], |bytes| [bytes; 2]),
         exchange_f32: options.exchange_f32,
         requested_pool: options.pool_tokens.filter(|&n| n > 0), onboard,
+        rtx_expert_spread: options.rtx_expert_spread,
         pending_code,
         context,
         attention: report.requested_attention, extra, physical_bytes: Vec::new(),

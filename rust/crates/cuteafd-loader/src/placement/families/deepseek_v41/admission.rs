@@ -348,6 +348,16 @@ fn opaque_components(opaques: &[Opaque], maximum: u64) -> Vec<Component> {
         .collect()
 }
 
+/// The routed layers `count` RTX expert layers occupy (#291): the prefix
+/// `0..count`, or under `RTX_EXPERT_SPREAD` the CED-staged spread. Multi-wave
+/// prefill runs only the encoder layers 0..20 (`v41_backbone_cache::ced`), so
+/// the count fills and spreads within 0..20 first and spreads its remainder
+/// across 20..40 only past 20.
+pub fn local_layers(count: usize, spread: bool) -> Vec<usize> {
+    let (encoder, decoder): (Vec<usize>, Vec<usize>) = ((0..20).collect(), (20..40).collect());
+    crate::placement::rtx_onboard::onboard_layers_by_stage(&[&encoder, &decoder], count, spread)
+}
+
 /// Expert arena residency for one ordered prefix: the prefill slots' shared
 /// workspace, each loaded layer's resident planes and the largest staging.
 /// TP2 names the same layers on both GPUs but counts each routed layer once.
@@ -357,18 +367,32 @@ pub fn arena(
     experts: &[ExpertCost],
     workspace: u64,
 ) -> Result<([u64; 2], [u64; 2]), Refusal> {
-    let mut peak = [0u64; 2];
-    let mut resident = [0u64; 2];
-    if count == 0 {
-        return Ok((peak, resident));
-    }
-    if count > experts.len() || !(1..=2).contains(&gpus) {
+    if count > experts.len() {
         return Err(invalid("expert prefix exceeds the routed inventory"));
     }
+    arena_of(&(0..count).collect::<Vec<_>>(), gpus, experts, workspace)
+}
+
+/// [`arena`] for an exact ascending layer set, loaded in that order.
+pub fn arena_of(
+    layers: &[usize],
+    gpus: usize,
+    experts: &[ExpertCost],
+    workspace: u64,
+) -> Result<([u64; 2], [u64; 2]), Refusal> {
+    let mut peak = [0u64; 2];
+    let mut resident = [0u64; 2];
+    if layers.is_empty() {
+        return Ok((peak, resident));
+    }
+    if layers.iter().any(|&layer| layer >= experts.len()) || !(1..=2).contains(&gpus) {
+        return Err(invalid("expert prefix exceeds the routed inventory"));
+    }
+    let chosen = || layers.iter().map(|&layer| &experts[layer]);
     if gpus == 1 {
         let mut used = workspace;
         let mut staging = 0;
-        for cost in &experts[..count] {
+        for cost in chosen() {
             used = used
                 .checked_add(cost.whole.resident)
                 .ok_or(Refusal::Overflow("V4.1 expert arena"))?;
@@ -383,7 +407,7 @@ pub fn arena(
         for gpu in 0..2 {
             let mut used = workspace;
             let mut staging = 0;
-            for cost in &experts[..count] {
+            for cost in chosen() {
                 used = used
                     .checked_add(cost.half[gpu].resident)
                     .ok_or(Refusal::Overflow("V4.1 TP2 expert arena"))?;
@@ -963,6 +987,9 @@ pub struct V41Recipe<'a> {
     pub counts: Vec<usize>,
     /// Routed layers 0..40 in canonical order (the exact executor prefix).
     pub layers: Vec<usize>,
+    /// `RTX_EXPERT_SPREAD`: each count's local set is [`local_layers`]'s
+    /// CED-staged spread, priced and placed as exactly that set (#291).
+    pub spread: bool,
     pub arena_peak: Vec<[u64; 2]>,
     pub arena_resident: Vec<[u64; 2]>,
     pub encoders: Vec<crate::plan::encoder::EncoderPlacement>,
@@ -983,6 +1010,11 @@ pub struct V41Recipe<'a> {
 impl V41Recipe<'_> {
     fn destination(&self) -> Vec<u8> {
         (0..self.gpus as u8).collect()
+    }
+
+    /// The routed layers this recipe's `count` places on the coordinator.
+    pub fn local_set(&self, count: usize) -> Vec<usize> {
+        local_layers(count, self.spread)
     }
 
     /// Mechanical executor output from the admitted decisions.
@@ -1063,16 +1095,23 @@ impl V41Recipe<'_> {
             .any(|&layer| layer >= modes.len())
             || local_by_rank != solved.decisions.onboard_layers
             || !self.counts.contains(&local.len())
+            || local != self.local_set(local.len())
         {
-            return Err(invalid("resolved onboarding is not the declared ordered prefix"));
+            return Err(invalid("resolved onboarding is not the declared layer set"));
         }
         let count = local.len();
         let peak = self.arena_peak[count];
         let whole = local
             .iter()
             .any(|&layer| matches!(assignments[layer].experts, ExpertHome::RtxWhole { .. }));
+        // The bounding span of the local set (the prefix itself unless spread);
+        // per-layer homes are authoritative.
+        let (first, span) = match (local.first(), local.last()) {
+            (Some(&first), Some(&last)) => (first, last + 1 - first),
+            _ => (0, 0),
+        };
         let tp2 = if count > 0 && !whole {
-            Some(Tp2Range { first: 0, layers: count, peak_bytes: peak })
+            Some(Tp2Range { first, layers: span, peak_bytes: peak })
         } else {
             None
         };
@@ -1081,7 +1120,7 @@ impl V41Recipe<'_> {
                 if tp2.is_some() || count == 0 {
                     ExpertRange { first: 0, layers: 0, peak_bytes: 0 }
                 } else {
-                    ExpertRange { first: 0, layers: count, peak_bytes: peak[rank] }
+                    ExpertRange { first, layers: span, peak_bytes: peak[rank] }
                 }
             })
             .collect();
@@ -1147,6 +1186,8 @@ pub struct ProductionInput<'a> {
     /// Automatic admission keeps at least this many routed layers local.
     pub onboard_minimum: usize,
     pub onboard_counts: Option<Vec<usize>>,
+    /// `RTX_EXPERT_SPREAD` (#291): see [`local_layers`].
+    pub rtx_expert_spread: bool,
     pub experts: Vec<ExpertCost>,
     pub workspace: u64,
     /// Every retained physical owner except KV and the routed-expert arena.
@@ -1274,9 +1315,11 @@ impl<'a> ProductionInput<'a> {
         {
             return Err(invalid("invalid local expert prefix profile"));
         }
+        // Each count's arena is priced from exactly the layers it places.
         let mut arenas = Vec::with_capacity(routed + 1);
         for count in 0..=routed {
-            arenas.push(arena(count, self.gpus, &self.experts, self.workspace)?);
+            arenas.push(arena_of(&local_layers(count, self.rtx_expert_spread), self.gpus, &self.experts,
+                self.workspace)?);
         }
         let expert_usage = self.expert_usage.then(|| expert_usage_geometry(self.config)).transpose()?;
         let mut recipe = V41Recipe {
@@ -1291,6 +1334,7 @@ impl<'a> ProductionInput<'a> {
             prefill: self.prefill,
             counts,
             layers: (0..routed).collect(),
+            spread: self.rtx_expert_spread,
             arena_peak: arenas.iter().map(|(peak, _)| *peak).collect(),
             arena_resident: arenas.iter().map(|(_, resident)| *resident).collect(),
             encoders: self.encoders,
@@ -1587,10 +1631,17 @@ impl Recipe for V41Recipe<'_> {
         let lanes = contract.variables.len();
         contract.variables.push(Variable::Lanes(vec![1]));
         let onboard = contract.variables.len();
-        contract.variables.push(Variable::Onboard {
-            layers: self.layers.clone(),
-            destination: (0..self.gpus as u8).collect(),
-            counts: self.counts.clone(),
+        contract.variables.push(if self.spread {
+            Variable::OnboardSets {
+                sets: self.counts.iter().map(|&count| self.local_set(count)).collect(),
+                destination: self.destination(),
+            }
+        } else {
+            Variable::Onboard {
+                layers: self.layers.clone(),
+                destination: self.destination(),
+                counts: self.counts.clone(),
+            }
         });
         if self.spark_ranks > 0 {
             contract.variables.push(Variable::ExpertHome {

@@ -8592,3 +8592,69 @@ def test_ernie_explicit_loopback_without_key(tmp_path, addr):
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--api-key-file" not in serve
     assert addr in serve
+
+
+V41_SPREAD_KEYS = ("MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nRTX_GPUS=1\nRTX_EXPERT_LAYERS=9\n"
+                   "SPARK_COUNT=2\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n")
+
+
+def _spread_launch(tmp_path, family, setting, **kwargs):
+    """#291 launches: (result, serve argv, plan argvs) for DeepSeek V4 (serve-dsv4) or V4.1 (serve-native)."""
+    extra = f"RTX_EXPERT_SPREAD={setting}\n" if setting else ""
+    if family == "deepseek_v4":
+        result = _family_launch_result(tmp_path, {"model_type": "deepseek_v4", "num_hidden_layers": 61},
+                                       "test/dsv4", "RTX_EXPERT_LAYERS=19\n" + extra, **kwargs)
+        serve = [line for line in result.stderr.splitlines() if "cuteafd serve-dsv4 --snapshot" in line]
+    else:
+        result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"},
+                                       "deepseek-ai/DeepSeek-V4.1-Flash", V41_SPREAD_KEYS + extra, **kwargs)
+        serve = [line for line in result.stderr.splitlines() if "serve-native" in line and "docker run -d" in line]
+    plans = [shlex.split(line) for line in result.stderr.splitlines()
+             if "cuteafd plan" in line and "--rtx-expert-spread --help" not in line]
+    return result, [shlex.split(line) for line in serve], plans
+
+
+@pytest.mark.parametrize("family", ["deepseek_v4", "deepseek_v41"])
+@pytest.mark.parametrize("setting,spread", [("", False), ("off", False), ("on", True)])
+def test_deepseek_rtx_expert_spread_reaches_plan_and_serve(tmp_path, family, setting, spread):
+    # #291 phase 2: every plan the launcher runs (V4.1's count plan, V4's deployment
+    # plan) and the serve command resolve the same spread placement, or none does.
+    result, serve, plans = _spread_launch(tmp_path, family, setting)
+    assert result.returncode == 0, result.stderr
+    assert len(serve) == 1 and plans, result.stderr
+    assert ("--rtx-expert-spread" in serve[0]) == spread
+    assert all(("--rtx-expert-spread" in plan) == spread for plan in plans), plans
+
+
+@pytest.mark.parametrize("family", ["deepseek_v4", "deepseek_v41"])
+def test_deepseek_rtx_expert_spread_refuses_a_coordinator_without_the_flag_before_restart(tmp_path, family):
+    # A coordinator that predates the flag is refused before --restart stops anything.
+    command = "serve-dsv4" if family == "deepseek_v4" else "serve-native"
+    probes = []
+    for fails in (False, True):
+        root = tmp_path / f"{int(fails)}"
+        root.mkdir()
+        result, serve, _ = _spread_launch(root, family, "on", restart=True,
+            extra_env={"STUB_SPREAD_PROBE_FAILS": "1"} if fails else None)
+        probes.append([shlex.split(line) for line in result.stderr.splitlines() if "--rtx-expert-spread --help" in line])
+        if not fails:
+            assert result.returncode == 0 and len(serve) == 1, result.stderr
+            continue
+        assert result.returncode == 2, result.stderr
+        assert "needs a coordinator whose 'plan' takes --rtx-expert-spread; nothing was stopped" in result.stderr
+        assert "docker rm -f" not in result.stderr and not serve
+        assert "docker run -d" not in result.stderr
+    assert [[probe[probe.index("--rtx-expert-spread") - 1] for probe in lines] for lines in probes] == [["plan", command], ["plan"]]
+
+
+@pytest.mark.parametrize("family", ["deepseek_v4", "deepseek_v41"])
+def test_deepseek_rtx_expert_spread_refuses_other_values(tmp_path, family):
+    result, serve, _ = _spread_launch(tmp_path, family, "yes")
+    assert result.returncode == 2 and "RTX_EXPERT_SPREAD must be on or off" in result.stderr, result.stderr
+    assert not serve
+
+
+@pytest.mark.parametrize("family", ["qwen4", "glm5_flash", "mimo_flash"])
+def test_rtx_expert_spread_is_refused_by_other_families(tmp_path, family):
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS[family], "test/model", "RTX_EXPERT_SPREAD=on\n")
+    assert result.returncode == 2 and "unused configuration key: RTX_EXPERT_SPREAD" in result.stderr, result.stderr

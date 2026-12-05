@@ -112,6 +112,9 @@ pub struct PreparedV4<'a> {
     /// Strictly increasing RTX layer counts. A Spark-free layout holds every
     /// routed layer locally and reports exactly that count.
     counts: Vec<usize>,
+    /// `RTX_EXPERT_SPREAD`: each count's layers are [`Self::local_set`]'s
+    /// spread, not the routed prefix, and are priced as exactly that set.
+    spread: bool,
     tp2: bool,
     /// The retained host prefix, resolved before admission.
     prefix: super::HostPrefix,
@@ -382,6 +385,7 @@ pub fn prepare(inputs: &V4Inputs) -> Result<PreparedV4<'_>, Refusal> {
         maximum_pages,
         routed,
         counts,
+        spread: inputs.rtx_expert_spread,
         tp2,
         prefix,
         graph_reserves,
@@ -592,6 +596,18 @@ impl<'a> PreparedV4<'a> {
         Ok(self)
     }
 
+    /// The routed layers `count` RTX expert layers occupy: the routed prefix,
+    /// or under `RTX_EXPERT_SPREAD` the spread with the first routed layer on
+    /// the Sparks (#291). Ascending, which is also the arena's load order.
+    pub fn local_set(&self, count: usize) -> Vec<usize> {
+        crate::placement::rtx_onboard::onboard_layers(&self.routed, count, self.spread)
+    }
+
+    /// The local set's positions in the routed order (`experts`/`experts_half`).
+    fn local_indices(&self, count: usize) -> Vec<usize> {
+        self.local_set(count).into_iter().map(|layer| layer - self.inputs.first_routed).collect()
+    }
+
     /// Whole-layer arena peak on GPU0 for `count` onboarded layers, including
     /// dSpark's stages ahead of them. Zero on every other GPU.
     fn whole_peak(&self, count: usize) -> Result<u64, Refusal> {
@@ -603,17 +619,18 @@ impl<'a> PreparedV4<'a> {
                 .iter()
                 .map(|cost| (cost.resident_bytes, cost.staging_bytes))
                 .chain(
-                    self.inputs.experts[..count]
-                        .iter()
+                    self.local_indices(count)
+                        .into_iter()
+                        .map(|index| &self.inputs.experts[index])
                         .map(|cost: &V4ExpertCost| (cost.resident_bytes, cost.staging_bytes)),
                 ),
         )
     }
 
     fn whole_expert_resident(&self, count: usize) -> Result<u64, Refusal> {
-        sum(self.inputs.experts[..count]
-            .iter()
-            .map(|cost| cost.resident_bytes))
+        sum(self.local_indices(count)
+            .into_iter()
+            .map(|index| self.inputs.experts[index].resident_bytes))
     }
 
     /// TP2 half-arena peak for `count` layers on `gpu`. The staged order is
@@ -632,7 +649,8 @@ impl<'a> PreparedV4<'a> {
             self.inputs.prefill_waves,
         )
         .map_err(|_| Refusal::Overflow("V4 TP2 payload"))?;
-        let halves = self.inputs.experts_half[..count].iter().chain(&self.inputs.draft_half);
+        let indices = self.local_indices(count);
+        let halves = indices.iter().map(|&index| &self.inputs.experts_half[index]).chain(&self.inputs.draft_half);
         let resident = sum(halves.clone().map(|half| half[gpu].resident_bytes))?;
         let staging = halves
             .map(|half| half[gpu].staging_bytes)
@@ -646,7 +664,8 @@ impl<'a> PreparedV4<'a> {
     }
 
     fn tp2_resident(&self, gpu: usize, count: usize) -> Result<u64, Refusal> {
-        sum(self.inputs.experts_half[..count].iter().chain(&self.inputs.draft_half)
+        let indices = self.local_indices(count);
+        sum(indices.iter().map(|&index| &self.inputs.experts_half[index]).chain(&self.inputs.draft_half)
             .map(|half| half[gpu].resident_bytes))
     }
 
@@ -665,10 +684,16 @@ impl<'a> PreparedV4<'a> {
             .copied()
             .collect();
         let count = onboarded.len();
-        let expected: Vec<usize> = self.routed[..count].to_vec();
-        if onboarded.iter().copied().collect::<Vec<_>>() != expected {
-            return Err(invalid("V4 onboarding is not the declared ordered prefix"));
+        let local = self.local_set(count);
+        if onboarded.iter().copied().collect::<Vec<_>>() != local {
+            return Err(invalid("V4 onboarding is not the declared layer set"));
         }
+        // The bounding routed span of the local set: the prefix itself, or the
+        // spread's first..last local layer. Per-layer homes are authoritative.
+        let (first, span) = match (local.first(), local.last()) {
+            (Some(&first), Some(&last)) => (first, last + 1 - first),
+            _ => (self.inputs.first_routed, 0),
+        };
         let routed: BTreeSet<usize> = self.routed.iter().copied().collect();
         if decisions
             .onboard_layers
@@ -730,8 +755,8 @@ impl<'a> PreparedV4<'a> {
             (count > 0 || !self.inputs.draft_half.is_empty())
                 .then(|| {
                     Ok::<_, Refusal>(Tp2Range {
-                        first: self.inputs.first_routed,
-                        layers: count,
+                        first,
+                        layers: span,
                         peak_bytes: [self.tp2_peak(0, count)?, self.tp2_peak(1, count)?],
                     })
                 })
@@ -739,8 +764,8 @@ impl<'a> PreparedV4<'a> {
         } else {
             if gpus > 0 {
                 expert_ranges[0] = ExpertRange {
-                    first: self.inputs.first_routed,
-                    layers: count,
+                    first,
+                    layers: span,
                     peak_bytes: self.whole_peak(count)?,
                 };
             }
@@ -1101,10 +1126,15 @@ impl Recipe for PreparedV4<'_> {
             None
         } else {
             let variable = variables.len();
-            variables.push(Variable::Onboard {
-                layers: self.routed.clone(),
-                destination: if self.tp2 { vec![0, 1] } else { vec![0] },
-                counts: self.counts.clone(),
+            let destination = if self.tp2 { vec![0, 1] } else { vec![0] };
+            variables.push(if self.spread {
+                // Each count prices exactly its own spread set below.
+                Variable::OnboardSets {
+                    sets: self.counts.iter().map(|&count| self.local_set(count)).collect(),
+                    destination,
+                }
+            } else {
+                Variable::Onboard { layers: self.routed.clone(), destination, counts: self.counts.clone() }
             });
             Some(variable)
         };

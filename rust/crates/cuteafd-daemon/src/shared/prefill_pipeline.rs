@@ -361,6 +361,25 @@ pub(crate) fn sequence_units(span: usize, unit_rows: usize, waves: usize, layers
         index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers, slot: index % waves, barrier: false }).collect())
 }
 
+/// For schedule tests (#291 `RTX_EXPERT_SPREAD`): the first Spark wave's
+/// step, the local unit-layers before it, all local unit-layers, and those
+/// that run while another unit's wave is outstanding.
+#[cfg(test)]
+pub(crate) fn wave_overlap(steps: &[Step]) -> (Step, usize, usize, usize) {
+    let first = steps.iter().position(|step| matches!(step, Step::Send { .. })).expect("a Spark wave");
+    let local = |step: &&Step| matches!(step, Step::Local { .. });
+    let (mut outstanding, mut behind) = (0usize, 0);
+    for step in steps {
+        match step {
+            Step::Send { .. } => outstanding += 1,
+            Step::Land { .. } => outstanding -= 1,
+            Step::Local { .. } if outstanding > 0 => behind += 1,
+            _ => {}
+        }
+    }
+    (steps[first], steps[..first].iter().filter(local).count(), steps.iter().filter(local).count(), behind)
+}
+
 /// The executor's exact order. Units enter free slots in order. Each turn
 /// serves one unit: land its pending wave, then run its layers until its next
 /// wave is sent, it ends, or it ran a local layer followed by another local

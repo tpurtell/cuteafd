@@ -72,8 +72,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let expert_world = if remote_experts { args.peers.len() } else { 0 };
     let spark_world = if remote_experts {
         let world = crate::shared::spark_topology::world(expert_world)?;
-        crate::shared::spark_topology::require_world(world, &catalog,
-            &(pool.placement.onboard_layers..catalog.routed_experts().layers).collect::<Vec<_>>())?;
+        crate::shared::spark_topology::require_world(world, &catalog, &pool.placement.spark_expert_layers())?;
         lib.v41_compact_reducer()?.require_rank_count(world.topology().world_size() as u32)?;
         Some(world)
     } else { None };
@@ -405,20 +404,23 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
     for slot in &mut slot_passes { slot.bind_execution_plan(&pool.placement)?; }
-    let expert_layers=pool.placement.onboard_layers;
+    // The admitted TP2 set: a prefix, or an `RTX_EXPERT_SPREAD` set (#291).
+    let expert_set = pool.placement.rtx_expert_layers();
+    let expert_layers = expert_set.len();
+    ensure!(expert_layers == pool.placement.onboard_layers, "V4.1 TP2 homes differ from the admitted count");
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     let admitted=pool.placement.tp2.context("dual RTX admission has no routed arena")?;
     let rank_budgets=std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize);
     tracing::info!(expert_layers,rank_peak_bytes=?rank_budgets,cache_bytes=?pool.cache_bytes,
         pool_tokens=pool.placement.pool_tokens,"shared dual RTX admission");
-    let spark_plan = admission::plan_sparks(&args, &catalog, expert_layers, capacity)?;
+    let spark_plan = admission::plan_sparks(&args, &catalog, &expert_set, capacity)?;
     // Coordinator ranks join only a pushing group, planned before membership:
     // a planning error leaves them out (the Sparks still push).
     let coordinator = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&args.snapshot)?.plan(|| {
         ensure!(spark_plan.as_ref().is_none_or(|spark| spark.coordinator_pushes()),
             "V4.1 Spark admission did not select required push");
         let records = records.as_ref().context("V4.1 required dense push records")?;
-        super::coordinator_push::plan(&args.snapshot, &catalog, devices, records, expert_layers, rank_budgets, draft_expert_bytes,
+        super::coordinator_push::plan(&args.snapshot, &catalog, devices, records, &expert_set, rank_budgets, draft_expert_bytes,
             expert_world)
     })?;
     let (coordinator, ranks) = match coordinator {
@@ -426,7 +428,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         None => (None, None),
     };
     let spark_admission = spark_plan.map(|plan| plan.start_with(&args.peers, ranks)).transpose()?;
-    eprintln!("loading bottom {expert_layers} expert layers as TP2");
+    eprintln!("loading {expert_layers} expert layers {expert_set:?} as TP2");
     let pushed = match coordinator {
         Some(planned) => planned.receive(devices, &catalog)?,
         None => None,
@@ -446,10 +448,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let routed = match pushed {
         Some(pushed) if expert_layers > 0 => {
             let [left, right] = pushed;
-            tp2_ffn::pushed_routed_weights(devices, &catalog, expert_layers, capacity, rank_budgets,
+            tp2_ffn::pushed_routed_weights(devices, &catalog, expert_set.clone(), capacity, rank_budgets,
                 [left.native()?, right.native()?])?
         }
-        _ => tp2_ffn::load_routed_weights(devices, &catalog, expert_layers, capacity,
+        _ => tp2_ffn::load_routed_weights(devices, &catalog, expert_set.clone(), capacity,
             rank_budgets)?,
     };
     drop(records);
@@ -486,7 +488,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let timing = crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing();
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
     // its planes at the reserve (WP7), every slot's wave on it.
-    let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
+    let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_set.clone(), prefill_reserve as u32,
         capacity, [None, None])?;
     // Decode lanes own a link each at decode width; prefill slot 0 holds the
     // one prefill link (endpoint after the lanes'), every slot's units send on it.
@@ -496,7 +498,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
                 timing, world, u32::try_from(lane)?)?, wave_bytes),
             None => NativeTp4Wave::unlinked(&lib, decode_rows),
         })?;
-        transport.install_tp2(tp2_ffn::Wave::new(routed.clone(), shared.clone(), expert_layers, decode_rows,
+        transport.install_tp2(tp2_ffn::Wave::new(routed.clone(), shared.clone(), expert_set.clone(), decode_rows,
             [None, None])?)?;
         Ok(transport)
     };

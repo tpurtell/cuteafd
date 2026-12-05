@@ -127,7 +127,7 @@ mod tests {
                 blas: Vec::new(),
                 expert_usage: false, config: &config, gpus: ranks, context: 512, pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
                 prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
-                replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
+                replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None, rtx_expert_spread: false,
                 experts: vec![ExpertCost { whole: Bytes2 { resident: 0, staging: 0 },
                     half: [Bytes2 { resident: 0, staging: 0 }; 2], tp2: ranks == 2,
                     whole_supported: true, spark_ok: true }; 40], workspace: 0,

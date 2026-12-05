@@ -147,7 +147,7 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
     type Ticket = crate::shared::spark_waves::WaveTicket;
 
     fn route(&self, layer: usize) -> FfnRoute {
-        if self.engine.skip_routed || layer < self.engine.local_layers() { FfnRoute::Local }
+        if self.engine.skip_routed || self.engine.is_local_layer(layer) { FfnRoute::Local }
         else { FfnRoute::Spark }
     }
 
@@ -299,6 +299,29 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #291 `RTX_EXPERT_SPREAD` at V4-Flash-0731 min (19 RTX of 43 routed
+    /// layers; 8192 rows as 3 units, 3 waves), routed per layer as this hook
+    /// does: the prefix runs 55 RTX unit-layers before unit 0's first wave
+    /// and overlaps 2 of 57 with an outstanding wave; the spread sends at layer
+    /// 0 before any RTX layer and overlaps 56 of 57 (the `schedule.py` port
+    /// of #291's model gives the same counts).
+    #[test]
+    fn spread_routes_overlap_rtx_layers_with_outstanding_waves() -> Result<()> {
+        use prefill_pipeline::{prefill_schedule, Step};
+        let routed: Vec<usize> = (0..43).collect();
+        let units = prefill_pipeline::sequence_units(8192, 2752, 3, 43)?;
+        assert_eq!(units.len(), 3);
+        for (spread, first, before, overlapped) in [(false, 19, 55, 2), (true, 0, 0, 56)] {
+            let local = cuteafd_loader::placement::rtx_onboard::onboard_layers(&routed, 19, spread);
+            let routes: Vec<_> = routed.iter().map(|layer|
+                if local.contains(layer) { FfnRoute::Local } else { FfnRoute::Spark }).collect();
+            let steps = prefill_schedule(&routes, &units, 3)?;
+            assert_eq!(prefill_pipeline::wave_overlap(&steps), (Step::Send { layer: first, unit: 0 }, before, 57, overlapped),
+                "spread {spread}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn scoring_consumes_bounded_heads_before_unit_commit() -> Result<()> {

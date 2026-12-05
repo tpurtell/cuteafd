@@ -12,12 +12,32 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, Bf16Add};
 use std::rc::Rc;
 
+/// The backbone layers whose routed experts run as TP2 halves, ascending: a
+/// prefix (`From<usize>`, the layer count) or an `RTX_EXPERT_SPREAD` set with
+/// gaps (`From<Vec<usize>>`, #291).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tp2Layers(Vec<usize>);
+impl From<usize> for Tp2Layers {
+    fn from(count: usize) -> Self { Self((0..count).collect()) }
+}
+impl From<Vec<usize>> for Tp2Layers {
+    fn from(layers: Vec<usize>) -> Self { Self(layers) }
+}
+impl Tp2Layers {
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.0.is_empty() && self.0.windows(2).all(|pair| pair[0] < pair[1])
+            && self.0.iter().all(|&layer| layer < 40), "invalid TP2 FFN layer set {:?}", self.0);
+        Ok(())
+    }
+    fn contains(&self, layer: usize) -> bool { self.0.binary_search(&layer).is_ok() }
+}
+
 /// Weight-only budgets have already been admitted separately from every lane's
 /// workspace by the family placement request. Shared loading rechecks peak usage.
 pub(crate) fn load_routed_weights<'a>(
     devices: [Device<'a>; 2],
     catalog: &cuteafd_loader::OfficialV41Catalog,
-    layers: usize,
+    layers: impl Into<Tp2Layers>,
     capacity: u32,
     budgets: [usize; 2],
 ) -> Result<[OwnerWeights<'a>; 2]> {
@@ -44,7 +64,7 @@ pub(crate) fn load_routed_weights<'a>(
     Ok(NativeTp2::load_pair_weights(
         devices,
         catalog,
-        (0..layers).collect(),
+        layers.into().0,
         capacity as usize,
         budgets,
         selection,
@@ -57,7 +77,7 @@ pub(crate) fn load_routed_weights<'a>(
 pub(crate) fn pushed_routed_weights<'a>(
     devices: [Device<'a>; 2],
     catalog: &cuteafd_loader::OfficialV41Catalog,
-    layers: usize,
+    layers: impl Into<Tp2Layers>,
     capacity: u32,
     budgets: [usize; 2],
     pushed: [Vec<crate::shared::experts::layer::ExpertWeights<'a>>; 2],
@@ -69,7 +89,7 @@ pub(crate) fn pushed_routed_weights<'a>(
     let workspace = NativeTp2::workspace_bytes_for_format(devices[0].library, capacity as usize, selection, output, nvfp4)?;
     let budgets = [budgets[0].checked_add(workspace).context("TP2 native budget overflow")?,
         budgets[1].checked_add(workspace).context("TP2 native budget overflow")?];
-    Ok(NativeTp2::pushed_pair_weights(devices, catalog, (0..layers).collect(), capacity as usize, budgets,
+    Ok(NativeTp2::pushed_pair_weights(devices, catalog, layers.into().0, capacity as usize, budgets,
         selection, output, pushed)?.map(OwnerWeights::Native))
 }
 
@@ -118,7 +138,7 @@ pub(crate) struct Storage<'a> {
     streams: Rc<[Stream<'a>; 2]>,
     rows: u32,
     unit: u32,
-    layers: usize,
+    layers: Tp2Layers,
     shared_layers: usize,
 }
 impl<'a> Storage<'a> {
@@ -131,12 +151,13 @@ impl<'a> Storage<'a> {
             + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
     }
     pub(crate) fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
-        layers: usize, rows: u32, unit: u32,
+        layers: impl Into<Tp2Layers>, rows: u32, unit: u32,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Rc<Self>> {
         ensure!(unit > 0 && unit <= rows && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid TP2 FFN reserve/unit");
+        let layers = layers.into();
         let shared_layers = shared[0].len().min(shared[1].len());
-        let execution = Execution::new(routed, shared, layers, unit, rows, modules)?;
+        let execution = Execution::new(routed, shared, layers.clone(), unit, rows, modules)?;
         let streams = execution.streams.clone();
         Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(execution), streams, rows, unit, layers, shared_layers }))
     }
@@ -153,7 +174,7 @@ impl<'a> Wave<'a> {
         Storage::storage_bytes(library, capacity, capacity, true)
     }
     pub(crate) fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
-        layers: usize, capacity: u32,
+        layers: impl Into<Tp2Layers>, capacity: u32,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Self> {
         Ok(Self::on_storage(Storage::new(routed, shared, layers, capacity, capacity, modules)?))
     }
@@ -167,7 +188,7 @@ impl<'a> Wave<'a> {
         }
         self.window = window; Ok(())
     }
-    pub(crate) fn contains(&self, layer: usize) -> bool { layer < self.storage.layers }
+    pub(crate) fn contains(&self, layer: usize) -> bool { self.storage.layers.contains(layer) }
     #[cfg(test)]
     pub(crate) fn window(&self) -> &crate::shared::memory::row_window::RowWindow { &self.window }
     pub(crate) fn contains_shared(&self, layer: usize) -> bool { layer < self.storage.shared_layers }
@@ -216,7 +237,7 @@ struct Execution<'a> {
     add: Bf16Add<'a>,
     /// SM peer copies per destination GPU for device-ordered passes.
     sm: [Option<cuteafd_ffi::V41PeerCopy<'a>>; 2],
-    layers: usize,
+    layers: Tp2Layers,
     capacity: u32,
     window: crate::shared::memory::row_window::RowWindow,
     released: crate::shared::memory::row_window::ScratchGuard<'a>,
@@ -253,7 +274,7 @@ impl<'a> Execution<'a> {
     pub fn new(
         routed: [OwnerWeights<'a>; 2],
         shared: [Rc<Vec<SharedWeights<'a>>>; 2],
-        layers: usize,
+        layers: impl Into<Tp2Layers>,
         capacity: u32,
         reserve: u32,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2],
@@ -265,14 +286,13 @@ impl<'a> Execution<'a> {
                 && std::ptr::eq(devices[0].library, devices[1].library),
             "invalid TP2 FFN devices"
         );
-        ensure!(
-            (1..=40).contains(&layers) && (1..=4096).contains(&capacity),
-            "invalid TP2 FFN layer count/capacity"
-        );
+        let layers = layers.into();
+        layers.validate()?;
+        ensure!((1..=4096).contains(&capacity), "invalid TP2 FFN capacity");
         for rank in 0..2 {
             ensure!(
-                routed[rank].layers().get(..layers).is_some_and(|ids| ids.iter().copied().eq(0..layers))
-                    && shared[rank].len() >= layers
+                routed[rank].layers().starts_with(&layers.0)
+                    && layers.0.last().is_some_and(|&last| last < shared[rank].len())
                     && shared[rank][0].device().id == devices[rank].id
                     && std::ptr::eq(shared[rank][0].device().library, devices[rank].library),
                 "TP2 FFN weights do not cover the requested devices/layers"
@@ -310,7 +330,7 @@ impl<'a> Execution<'a> {
         })
     }
     pub fn contains(&self, layer: usize) -> bool {
-        layer < self.layers
+        self.layers.contains(layer)
     }
     /// The lane's stream on GPU `device` (0 or 1).
     pub(crate) fn stream(&self, device: usize) -> &Stream<'a> {
@@ -1085,5 +1105,23 @@ mod shared_storage_tests {
     #[test]
     fn peer_input_storage_bytes_equal_planned_allocations() {
         assert_eq!(PeerInputs::allocation_sizes(8192).into_iter().sum::<usize>(),8192*15568);
+    }
+    /// #291: the TP2 FFN routes exactly its admitted layers, a prefix (a
+    /// count) or an `RTX_EXPERT_SPREAD` set, so `has_local_layer` (dispatch,
+    /// prewarm `local` arrays) follows the set; malformed sets are refused.
+    #[test]
+    fn tp2_layer_sets_route_exactly_their_layers() -> Result<()> {
+        let prefix = Tp2Layers::from(9);
+        prefix.validate()?;
+        assert_eq!((0..40).filter(|&layer| prefix.contains(layer)).collect::<Vec<_>>(), (0..9).collect::<Vec<_>>());
+        let local = cuteafd_loader::placement::families::deepseek_v41::admission::local_layers(25, true);
+        let spread = Tp2Layers::from(local.clone());
+        spread.validate()?;
+        assert_eq!((0..40).filter(|&layer| spread.contains(layer)).collect::<Vec<_>>(), local);
+        assert!(!spread.contains(20) && spread.contains(0), "{local:?}");
+        for bad in [vec![], vec![3, 2], vec![2, 2], vec![39, 40]] {
+            assert!(Tp2Layers::from(bad).validate().is_err());
+        }
+        Ok(())
     }
 }

@@ -583,6 +583,31 @@ mod tests {
     use super::*;
     use crate::shared::prefill_pipeline::{prefill_schedule, Step};
 
+    /// #291 CED: V4.1 min's 9 RTX layers (8192 rows as 3 encoder units, 3
+    /// waves, routed per layer as this hook does). The prefix runs 25 RTX
+    /// unit-layers before unit 0's first wave and overlaps 2 of 27 with an
+    /// outstanding wave; the spread within encoder layers 0..20 sends at layer
+    /// 0 and overlaps 26 of 27. A spread over all 40 layers would put only 4
+    /// of the 9 in the encoder that prefill runs.
+    #[test]
+    fn ced_spread_routes_overlap_encoder_rtx_layers_with_outstanding_waves() -> Result<()> {
+        let (chunk, tail) = (vec![0; 2752], vec![0; 2688]);
+        let mut units = encoder_units(&[&chunk, &chunk, &tail])?;
+        for unit in &mut units { unit.slot = unit.index % 3; }
+        for (spread, first, before, overlapped) in [(false, 9, 25, 2), (true, 0, 0, 26)] {
+            let local = cuteafd_loader::placement::families::deepseek_v41::admission::local_layers(9, spread);
+            assert!(local.iter().all(|&layer| layer < 20), "the CED rule keeps 9 layers in the encoder");
+            let routes: Vec<_> = (0..20).map(|layer|
+                if local.contains(&layer) { FfnRoute::Local } else { FfnRoute::Spark }).collect();
+            let steps = prefill_schedule(&routes, &units, 3)?;
+            assert_eq!(crate::shared::prefill_pipeline::wave_overlap(&steps),
+                (Step::Send { layer: first, unit: 0 }, before, 27, overlapped), "spread {spread}");
+        }
+        let unstaged = cuteafd_loader::placement::rtx_onboard::onboard_layers(&(0..40).collect::<Vec<_>>(), 9, true);
+        assert_eq!(unstaged.iter().filter(|&&layer| layer < 20).count(), 4);
+        Ok(())
+    }
+
     #[test]
     fn packed_encoder_one_wave_keeps_member_causality_and_engram_hashes() -> Result<()> {
         let lengths = [29, 40, 1, 129];

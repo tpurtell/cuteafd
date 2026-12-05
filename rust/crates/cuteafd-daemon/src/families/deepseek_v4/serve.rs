@@ -209,8 +209,8 @@ fn serve_loop(
         // V4's Markov dSpark proposes tokens only: no trained confidence head.
         let shared = (engine.draft_block() > 0 && !engine.skip_routed).then(||
             DraftPolicy::new(length, engine.draft_block(), cuteafd_core::HeadScore::None));
-        let local = engine.local_layers();
-        console::layer_classes((0..engine.weights.layers.len()).map(|l| console::layer_class(false, l >= local)).collect());
+        console::layer_classes((0..engine.weights.layers.len())
+            .map(|l| console::layer_class(false, !engine.is_local_layer(l))).collect());
         let mut selector = TokenSelector::new(&loaded.library, args.token_io.token_select, engine.cfg.vocab_size,
             engine.decode_rows)?;
         schedule(engine, &loaded, &tokenizer, eos, &mut receive, transports, runtime, &stats,

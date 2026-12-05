@@ -451,8 +451,7 @@ fn worker(
     let expert_world = if remote_experts { args.peers.len() } else { 0 };
     let spark_world = if remote_experts {
         let world = crate::shared::spark_topology::world(expert_world)?;
-        crate::shared::spark_topology::require_world(world, &catalog,
-            &(pool.placement.onboard_layers..catalog.routed_experts().layers).collect::<Vec<_>>())?;
+        crate::shared::spark_topology::require_world(world, &catalog, &pool.placement.spark_expert_layers())?;
         lib.v41_compact_reducer()?.require_rank_count(world.topology().world_size() as u32)?;
         Some(world)
     } else { None };
@@ -668,12 +667,15 @@ fn worker(
         pool_tokens=pool.placement.pool_tokens,local_layers=pool.placement.onboard_layers,
         reservation_bytes=?pool.reservation_bytes,
         "shared V4.1 cache and expert admission");
-    let local_layers = pool.placement.onboard_layers;
+    // The admitted local set: a prefix, or an `RTX_EXPERT_SPREAD` set (#291).
+    let local_set = pool.placement.rtx_expert_layers();
+    let local_layers = local_set.len();
+    ensure!(local_layers == pool.placement.onboard_layers, "V4.1 local homes differ from the admitted count");
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, local::LocalExpertWave};
-    let budgets = (0..local_layers).map(|layer| ExpertWeights::plan(&lib, &catalog,
+    let budgets = local_set.iter().map(|&layer| ExpertWeights::plan(&lib, &catalog,
         ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
-    let selected = budgets.iter().enumerate().map(|(layer, budget)|
+    let selected = local_set.iter().zip(&budgets).map(|(&layer, budget)|
         (ExpertLayer::BackboneFull { layer }, budget.resident_bytes)).collect::<Vec<_>>();
     let resident_bytes = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 local expert resident bytes overflow")?;
@@ -686,7 +688,7 @@ fn worker(
         per_slot * slots + per_decode * usize::from(lanes) + budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0)
     } else { 0 };
     ensure!(expected as u64 <= admitted_experts.peak_bytes, "runtime local owners exceed shared admission");
-    let spark_plan = admission::plan_sparks(&args, &catalog, local_layers, capacity)?;
+    let spark_plan = admission::plan_sparks(&args, &catalog, &local_set, capacity)?;
     let coordinator = push_policy.plan(|| {
         ensure!(spark_plan.as_ref().is_none_or(|spark| spark.coordinator_pushes()),
             "V4.1 Spark admission did not select required push");
@@ -761,7 +763,8 @@ fn worker(
     let occupied = total - free;
     admission::startup_phase(&lib, "v41/local-experts", device_total)?;
     crate::shared::memory_report::release_load_staging(&lib)?;
-    tracing::info!(rtx_layers=local_layers, first_remote_dispatch_layer=local_layers,
+    tracing::info!(rtx_layers=local_layers, local_set=?local_set,
+        first_remote_dispatch_layer=(0..40).find(|layer| !local_set.contains(layer)).unwrap_or(40),
         remote_dispatch_layers=40-local_layers, spark_world=expert_world,
         device_occupied_bytes=occupied, device_budget_bytes=?pool.reservation_bytes,
         "native serving residency ready");

@@ -77,6 +77,9 @@ pub struct V4Inputs {
     pub requested_pool: Option<u64>,
     /// `RTX_EXPERT_LAYERS` / `--rtx-expert-layers`.
     pub onboard: Onboard,
+    /// `RTX_EXPERT_SPREAD`: each count's RTX layers are spread through the
+    /// routed stack (`rtx_onboard::onboard_layers`) instead of its prefix (#291).
+    pub rtx_expert_spread: bool,
     /// Per GPU, selected-program code still to load by ready
     /// (`CodeAllowance::pending`): the planner's allowance offline, the measured
     /// remainder serve-dsv4 can still attribute. Charged as the named Runtime
@@ -355,7 +358,7 @@ mod default_tests {
                     decode_rows: 64, max_context: 262144, mark_slots: 0,
                     workspace: None, experts: Vec::new(), draft: Vec::new(), draft_half: Vec::new(), experts_half: Vec::new(),
                     tp2_workspace: [0; 2], exchange_f32: false, expert_workspace: 0,
-                    first_routed: 0, requested_pool: Some(262144), onboard: Onboard::Layers(0),
+                    first_routed: 0, requested_pool: Some(262144), onboard: Onboard::Layers(0), rtx_expert_spread: false,
                     pending_code: Vec::new(), context: None, attention: None,
                     extra: Vec::new(), physical_bytes: Vec::new(), host: None,
                 };
@@ -425,7 +428,7 @@ mod default_tests {
             decode_rows: 64, max_context: 262144, mark_slots: 0,
             workspace: None, experts: Vec::new(), draft: Vec::new(), draft_half: Vec::new(), experts_half: Vec::new(),
             tp2_workspace: [0; 2], exchange_f32: false, expert_workspace: 0, first_routed: 0,
-            requested_pool: Some(262144), onboard: Onboard::Layers(0),
+            requested_pool: Some(262144), onboard: Onboard::Layers(0), rtx_expert_spread: false,
             pending_code: Vec::new(), context: None, attention: None, extra: Vec::new(),
             physical_bytes: Vec::new(), host: None,
         }
@@ -791,6 +794,73 @@ mod default_tests {
         assert!(manifest_context(&manifest, "dsv4p", 128, 64).is_none());
         assert!(manifest_context(&manifest, "dsv4f", 64, 128).is_none());
         assert!(manifest_context(&manifest, "dsv4f", 0, 64).is_none());
+    }
+
+    /// #291 `RTX_EXPERT_SPREAD` at V4-Flash-0731 geometry (43 routed layers):
+    /// each pinned count places exactly its spread set (layer 0 on the Sparks)
+    /// or its prefix, the TP1 range bounds the set, and the arena is priced from
+    /// exactly those layers' costs, which differ per layer as EXL3 MC layers do.
+    /// Two RTX place the same set as TP2 halves. Automatic onboarding keeps the
+    /// set of the count it admits.
+    #[test]
+    fn spread_onboarding_places_and_prices_exactly_its_layer_set() {
+        use crate::placement::rtx_onboard::onboard_layers;
+        let mut input = plan_inputs(&context_cfg());
+        input.attention = Some(AttentionPlacement::Heads);
+        input.expert_workspace = 1 << 20;
+        let cost = |layer: usize| V4ExpertCost { resident_bytes: (40 + 7 * (layer as u64 % 9)) << 20,
+            staging_bytes: (1 + layer as u64 % 4) << 20 };
+        let half = |layer: usize, gpu: usize| V4ExpertCost { resident_bytes: cost(layer).resident_bytes / 2 + gpu as u64 * 4096,
+            staging_bytes: cost(layer).staging_bytes / 2 };
+        input.experts = (0..43).map(cost).collect();
+        let routed: Vec<usize> = (0..43).collect();
+        for gpus in [1, 2] {
+            input.gpus = vec![(96 << 30, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }); gpus];
+            input.weights = test_weights(gpus);
+            input.experts_half = if gpus == 2 { (0..43).map(|layer| [half(layer, 0), half(layer, 1)]).collect() } else { Vec::new() };
+            input.tp2_workspace = if gpus == 2 { [2 << 20; 2] } else { [0; 2] };
+            for spread in [false, true] {
+                input.rtx_expert_spread = spread;
+                for count in [1, 9, 19, 30, 42] {
+                    input.onboard = Onboard::Layers(count);
+                    let placement = admitted(&input).unwrap_or_else(|e| panic!("{gpus} RTX count {count} spread {spread}: {e:?}"));
+                    let local = onboard_layers(&routed, count, spread);
+                    assert_eq!(placement.onboard_layers, count);
+                    assert_eq!(placement.rtx_expert_layers(), local, "{gpus} RTX count {count} spread {spread}");
+                    let remote: Vec<usize> = routed.iter().copied().filter(|layer| !local.contains(layer)).collect();
+                    assert_eq!(placement.spark_expert_layers(), remote);
+                    assert_eq!(remote.contains(&0), spread, "layer 0 stays on the Sparks only under the spread");
+                    let (first, span) = (local[0], local[count - 1] + 1 - local[0]);
+                    if gpus == 1 {
+                        let mut resident = input.expert_workspace;
+                        let mut peak = resident;
+                        for &layer in &local {
+                            peak = peak.max(resident + cost(layer).resident_bytes + cost(layer).staging_bytes);
+                            resident += cost(layer).resident_bytes;
+                        }
+                        let range = placement.expert_ranges[0];
+                        assert_eq!((range.first, range.layers, range.peak_bytes), (first, span, peak));
+                        let charged: u64 = placement.items[0].iter().filter(|i| i.group == "local").map(|i| i.bytes).sum();
+                        assert_eq!(charged, peak, "count {count} spread {spread}: the arena prices exactly its set");
+                        assert!(placement.tp2.is_none());
+                    } else {
+                        let tp2 = placement.tp2.unwrap();
+                        assert_eq!((tp2.first, tp2.layers), (first, span));
+                        let payload = crate::serving_capacity::deepseek_v4_tp2_payload_bytes(input.cfg.dim as u64,
+                            input.prefill_rows, input.decode_rows, input.prefill_waves).unwrap();
+                        for gpu in 0..2 {
+                            let expected = (2 << 20) + payload + local.iter().map(|&l| half(l, gpu).resident_bytes).sum::<u64>()
+                                + local.iter().map(|&l| half(l, gpu).staging_bytes).max().unwrap();
+                            assert_eq!(tp2.peak_bytes[gpu], expected, "gpu{gpu} count {count} spread {spread}");
+                        }
+                        assert!(placement.expert_ranges.iter().all(|r| r.layers == 0));
+                    }
+                }
+                input.onboard = Onboard::Auto;
+                let placement = admitted(&input).unwrap();
+                assert_eq!(placement.rtx_expert_layers(), onboard_layers(&routed, placement.onboard_layers, spread));
+            }
+        }
     }
 }
 
