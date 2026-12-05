@@ -128,26 +128,7 @@ pub fn admit(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>)
 pub(super) fn admit_contract(request: Request, mut budgets: Vec<Budget>, mut contract: Contract,
     pool: &crate::placement::PoolPolicy)
     -> Result<ResolvedPlan, Refusal> {
-    for budget in &mut budgets {
-        let [location] = budget.locations.as_slice() else { continue; };
-        if !matches!(location.device, Device::Coordinator(_)) { continue; }
-        let location = *location;
-        let Baseline::Sampled { free, source, .. } = &budget.baseline else { continue; };
-        let occupied = budget.physical_bytes.checked_sub(*free)
-            .ok_or_else(|| Refusal::InvalidFact("dense Qwen sample exceeds physical capacity".into()))?;
-        if occupied > 0 {
-            contract.components.push(Component { activation: Activation::always(),
-                bytes: ByteCurve::fixed(occupied, contract.maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location,
-                    bytes: occupied, lifetime: Lifetime::RESIDENT, assumed: false,
-                    source: crate::placement::sampled_baseline::source(&format!(
-                        "Dense Qwen context and selected modules; {occupied} B occupied at the \
-                        {free} B free sample of {} B; {source}", budget.physical_bytes)) }) });
-        }
-        // Move the same sampled bytes into a named owner, never charge both.
-        budget.baseline = Baseline::Forecast { occupied: 0, assumed: false,
-            source: "physical capacity; pre-weight occupancy charged once in recipe".into() };
-    }
+    crate::placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "Dense Qwen")?;
     solve_prepared(request, budgets, &PreparedDense(contract), pool)
 }
 

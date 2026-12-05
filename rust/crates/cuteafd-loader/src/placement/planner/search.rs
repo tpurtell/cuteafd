@@ -903,6 +903,7 @@ pub fn solve_prepared(
     }
     contract.validate()?;
     contract.validate_home_budgets(&budgets)?;
+    crate::placement::sampled_baseline::refuse_double_charge(&contract, &budgets)?;
     // Validate physical budgets independently of conditional allocation choices.
     validate(
         &Facts { allocation_granularity: vec![], driver_page_tables: vec![], resident_weights: vec![],

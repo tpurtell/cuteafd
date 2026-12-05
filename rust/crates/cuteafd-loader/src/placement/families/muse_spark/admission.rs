@@ -1002,27 +1002,7 @@ pub const LOCAL_ONLY_REFUSAL: Refusal = Refusal::MissingExecutor {
 fn solve_sampled(request: Request, mut budgets: Vec<Budget>, recipe: &MuseRecipe<'_>, pool: &PoolPolicy)
     -> Result<ResolvedPlan, Refusal> {
     let mut contract = recipe.prepare(&request)?;
-    for budget in &mut budgets {
-        let [location] = budget.locations.as_slice() else { continue; };
-        if !matches!(location.device, Device::Coordinator(_)) || location.domain != Domain::Device {
-            continue;
-        }
-        let Baseline::Sampled { free, source, .. } = &budget.baseline else { continue; };
-        let occupied = budget.physical_bytes.checked_sub(*free)
-            .ok_or_else(|| invalid("sample exceeds physical capacity"))?;
-        if occupied > 0 {
-            contract.components.push(Component { activation: Activation::always(),
-                bytes: ByteCurve::fixed(occupied, contract.maximum_pages),
-                kind: ComponentKind::Allowance(Allowance { location: *location, bytes: occupied,
-                    lifetime: Lifetime::RESIDENT, assumed: false,
-                    source: crate::placement::sampled_baseline::source(&format!(
-                        "Muse context and selected modules; {occupied} B occupied at the \
-                        {free} B free sample of {} B; {source}", budget.physical_bytes)) }) });
-        }
-        // Transfer sampled occupancy to one named owner without changing capacity.
-        budget.baseline = Baseline::Forecast { occupied: 0, assumed: false,
-            source: "physical capacity; pre-weight occupancy charged once in recipe".into() };
-    }
+    crate::placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "Muse")?;
     struct Prepared(Contract);
     impl Recipe for Prepared {
         fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }

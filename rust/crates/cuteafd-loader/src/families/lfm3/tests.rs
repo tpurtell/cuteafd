@@ -279,6 +279,111 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
     Ok(())
 }
 
+/// The live daemon hands each rank a pre-weight `Baseline::Sampled` budget. The
+/// recipe must charge that sample once, as one named owner per rank: a budget
+/// that stays sampled beside an owner would subtract it twice, and a budget that
+/// stays sampled without one leaves `memory_report::reconcile` short by the sample.
+#[test]
+fn live_admission_charges_each_rank_sample_once_as_a_named_owner() -> Result<()> {
+    use crate::placement::{graph_reserve, planner as p, sampled_baseline};
+    use cuteafd_core::memory_policy::MemoryPolicy;
+    // Measured LFM3 TP1 pre-weight occupancy: CUDA context plus selected modules.
+    const SAMPLE: u64 = 680_787_968;
+    const PHYSICAL: u64 = 6 << 30;
+    let checkpoint = synthetic_checkpoint();
+    let host = p::Budget {
+        id: "host".into(),
+        locations: vec![p::Location::HOST, p::Location::PINNED],
+        physical_bytes: 128 << 30,
+        logical_bytes: 128 << 30,
+        headroom: 8 << 30,
+        baseline: p::Baseline::Sampled {
+            free: 96 << 30,
+            phase: p::Phase::Load,
+            source: "host fixture".into(),
+        },
+    };
+    let rtx = |rank: usize, physical: u64, baseline: p::Baseline| p::Budget {
+        id: format!("rtx{rank}"),
+        locations: vec![p::Location::coordinator(rank as u8)],
+        physical_bytes: physical,
+        logical_bytes: physical,
+        headroom: 1 << 30,
+        baseline,
+    };
+    let sampled = |physical: u64| p::Baseline::Sampled {
+        free: physical - SAMPLE,
+        phase: p::Phase::Load,
+        source: "CPU fixture".into(),
+    };
+    for world in [1usize, 2] {
+        let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+        let solve = |physical: u64, baseline: &dyn Fn(u64) -> p::Baseline| {
+            let mut budgets = (0..world)
+                .map(|rank| rtx(rank, physical, baseline(physical)))
+                .collect::<Vec<_>>();
+            budgets.push(host.clone());
+            MemoryPolicy::default().scoped(|| {
+                admission::solve(
+                    &checkpoint,
+                    admission::Settings {
+                        formats: cache::KvFormats::default(),
+                        context: p::Context::automatic(262144),
+                        pool: None,
+                        target: None,
+                        slots: 4,
+                        rows: 256,
+                        head_rows: 64,
+                        mark_slots: 4,
+                        device_sampling: true,
+                        peer_diagnostics: false,
+                        weight_limit: crate::placement::ResidentWeights(u64::MAX),
+                        host_prefix: None,
+                        graphs: &graphs,
+                    },
+                    budgets,
+                    64 << 20,
+                )
+            })
+        };
+        let live = solve(PHYSICAL, &sampled)?;
+        for rank in 0..world {
+            let location = p::Location::coordinator(rank as u8);
+            let owners = live
+                .facts
+                .allowances
+                .iter()
+                .filter(|owner| owner.location == location && sampled_baseline::is_source(&owner.source))
+                .collect::<Vec<_>>();
+            assert_eq!(owners.len(), 1, "world={world} rank={rank}");
+            assert_eq!(
+                (owners[0].bytes, owners[0].lifetime, owners[0].assumed),
+                (SAMPLE, p::Lifetime::RESIDENT, false)
+            );
+            assert!(
+                matches!(live.budgets[rank].baseline, p::Baseline::Forecast { occupied: 0, assumed: false, .. }),
+                "world={world} rank={rank}: the sample stays charged on the budget too"
+            );
+        }
+        assert_eq!(
+            live.budgets[world].baseline, host.baseline,
+            "host MemAvailable is other processes' occupancy and stays sampled"
+        );
+        // Charged once: the same bytes as a budget-side forecast, never twice.
+        let forecast = |_: u64| p::Baseline::Forecast {
+            occupied: SAMPLE,
+            source: "fixture forecast".into(),
+            assumed: false,
+        };
+        let budgeted = solve(PHYSICAL, &forecast)?;
+        assert!(!budgeted.facts.allowances.iter().any(|owner| sampled_baseline::is_source(&owner.source)));
+        assert_eq!(live.pool_tokens, budgeted.pool_tokens, "world={world}");
+        // The pool is memory-bound here, so a second charge would have shrunk it.
+        assert!(solve(PHYSICAL + (1 << 30), &sampled)?.pool_tokens > live.pool_tokens);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires the published LiquidAI checkpoint at LFM3_TEST_SNAPSHOT"]
 fn published_checkpoint_headers_roles_and_pages() -> Result<()> {

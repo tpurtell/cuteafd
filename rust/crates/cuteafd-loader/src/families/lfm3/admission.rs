@@ -45,7 +45,7 @@ impl p::Recipe for Prepared {
 pub fn solve(
     checkpoint: &Checkpoint,
     s: Settings<'_>,
-    budgets: Vec<p::Budget>,
+    mut budgets: Vec<p::Budget>,
     scratch: usize,
 ) -> Result<p::ResolvedPlan> {
     let world = s.graphs.len();
@@ -336,6 +336,9 @@ pub fn solve(
         maximum,
         &["weight arena", "paged KV"],
     )?;
+    // The pool ceiling above already excludes each live pre-weight sample; the
+    // solver charges those bytes once, as one named owner per rank.
+    placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "LFM3")?;
     let plan = p::solve_prepared(req, budgets, &Prepared(contract), &pool)?;
     Ok(plan)
 }
