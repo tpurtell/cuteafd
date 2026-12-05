@@ -400,8 +400,10 @@ impl<'w,'a> Wave<'w,'a> {
         let result=owner.storage.stream.device.run(||consume(output,owner.storage.stream.raw))?;
         owner.storage.stream.complete().await?;
         if !wave.window.is_windowed() && !crate::shared::memory::chain::deferred() {
-            for rank in &mut wave.ranks { rank.capture_ready(layer,key)?; }
-            wave.capture_gather_ready(key)?;
+            // Capture records the bucket the replay lookups above key by.
+            let rows=key;
+            for rank in &mut wave.ranks { rank.capture_ready(layer,rows)?; }
+            wave.capture_gather_ready(rows)?;
         }
         guard.complete=true;Ok(result)
     }

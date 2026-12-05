@@ -277,10 +277,17 @@ mod tests {
             assert!(code.contains("graph_policy::graph_rows("), "{name} does not bucket its keys");
             // Every replay lookup uses the bucket key, never the live count.
             for (at, _) in code.match_indices("cached_launch(") {
-                let call = &code[at..at + code[at..].find(')').unwrap()];
-                assert!(!call.ends_with(", rows") && !call.ends_with(",rows") && !call.ends_with("(rows")
-                    && !call.ends_with("gathered.rows") && !call.ends_with("&(prepared.rows, state.owner"),
-                    "{name} replays by live rows: {call}");
+                let open = at + "cached_launch".len();
+                let mut depth = 0usize;
+                let close = code[open..].char_indices().find_map(|(i, c)| {
+                    match c { '(' => depth += 1, ')' => { depth -= 1; if depth == 0 { return Some(open + i); } } _ => {} }
+                    None
+                }).unwrap();
+                let arguments = &code[open + 1..close];
+                let last = arguments.rsplit(',').next().unwrap().trim();
+                assert!(!matches!(last, "rows" | "gathered.rows"), "{name} replays by live rows: cached_launch({arguments})");
+                assert!(!arguments.contains("prepared.rows") && !arguments.contains("&(rows"),
+                    "{name} replays by live rows: cached_launch({arguments})");
             }
             // A replayed bucket checks the bucket, not the live count.
             assert!(!code.contains("ensure!(count == rows"), "{name} checks live rows against a bucket");
