@@ -1494,30 +1494,12 @@ impl Opened {
                 let known = study.known();
                 ensure!(Some(known.pool_tokens) == plan.shape.pool_pin,
                     "workspace diagnostic requires exactly the pinned pool extent");
-                let slot_bound = |slot: &str| -> Result<u64> {
-                    let prefix = format!("qwen4moe.rtx0.{slot}.");
-                    let mut bytes = 0u64;
-                    for name in ["record-page-map", "pool-page-map", "program-scratch", "index-topk-scratch",
-                        "router-topk-and-sampler", "activation-and-auxiliary-planes"] {
-                        let id = format!("{prefix}{name}");
-                        let mut matching = known.facts.allocations.iter().filter(|a| a.id == id
-                            && a.location == Location::coordinator(0) && a.view.is_none()
-                            && a.category == cuteafd_core::memory_layout::Category::Workspace);
-                        let allocation = matching.next().with_context(|| format!("missing diagnostic owner {id}"))?;
-                        ensure!(matching.next().is_none() && allocation.bytes > 0, "invalid diagnostic owner {id}");
-                        bytes = bytes.checked_add(allocation.bytes).context("workspace diagnostic budget overflow")?;
-                    }
-                    Ok(bytes)
-                };
                 engine::probe_local_moe_workspaces(devices[0], &programs[0], model.geometry(),
-                    usize::try_from(known.pool_tokens)?, engine::WorkspaceProbeBounds {
-                        prefill_device: slot_bound("prefill")?,
-                        decode_device: slot_bound("decode")?,
-                        device_reserve: budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
-                        host_reserve: budgets.iter().find(|b| b.id == "host").context("host budget")?.headroom,
-                    })
+                    usize::try_from(known.pool_tokens)?, engine::WorkspaceProbeBounds::from_plan(known,
+                        budgets.iter().find(|b| b.id == "rtx0").context("device budget")?.headroom,
+                        budgets.iter().find(|b| b.id == "host").context("host budget")?.headroom)?)
             });
-            moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &devices,
+            moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &model, &devices,
                 &inventory, &budgets, &expert_programs, &core_programs, probe)?;
             anyhow::bail!("pre-weight observation completed; owners not qualified, no model weights or Ready");
         }

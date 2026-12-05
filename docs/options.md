@@ -1837,8 +1837,13 @@ within the known workspace and live device/host budgets. It records actual
 buffer bytes for the router/sampler, activation and metadata planes, page maps
 and scratch, plus tracked allocation events and their peaks. It drains and
 releases both slots, verifies tracked cleanup, and resamples memory before
-writing the incomplete observation. This does not measure a driver-level
-transient physical peak or qualify any owner receipt. `--qwen4-moe-receipts` is a mutually exclusive reader,
+writing the incomplete observation. Only if every named actual device plane,
+the tracked peak, and raw/allocatable/effective sample deltas exactly reconcile
+and the device baseline is restored, it records a partial slot-schedule receipt
+and checks it in the same session against final sampled budgets. This does not
+measure a driver-level transient physical peak or certify operator execution;
+pending code, weight upload and mount concurrency remain unqualified.
+`--qwen4-moe-receipts` is a mutually exclusive reader,
 not a way to replay another process's pre-weight baseline. Normal deployment
 continues to fail closed until actual owner measurements can be obtained and
 consumed in the same session. Idle Spark memory samples remain forecasts, not

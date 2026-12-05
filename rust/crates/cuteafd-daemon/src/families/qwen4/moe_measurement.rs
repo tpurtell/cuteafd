@@ -1,10 +1,11 @@
-//! Qualification-only Qwen4 MoE pre-weight observation. This is not an owner
+//! Qualification-only Qwen4 MoE pre-weight observation. This is not whole-engine
 //! qualification or an admission path; it records actual inventory provenance
 //! and a deliberately incomplete receipt, before any model weight allocation.
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader::placement::{
     families::qwen4::moe_plan::{
-        CorePrograms, ExpertPrograms, MeasuredOwners, MeasurementProvenance, PhysicalReceipts, Shape,
+        CorePrograms, ExpertPrograms, MeasuredOwners, MeasurementProvenance, Model,
+        PhysicalReceipts, Shape, SlotScheduleReceipt, Unqualified,
     },
     planner::{Baseline, Budget, Phase},
 };
@@ -70,8 +71,42 @@ pub(super) fn validate_external_receipt(
     binding.provenance.validate_runtime(&actual_provenance(devices, snapshot, view)?)
 }
 
+/// Separate physical, allocatable and policy-effective observations. Only
+/// exact sample deltas permit a typed slot candidate; unexplained residual
+/// remains unqualified. These samples cannot see a driver's transient peak.
+#[derive(serde::Serialize)]
+pub(super) struct DeviceObservation {
+    device: i32,
+    pub raw_free_bytes: u64,
+    raw_total_bytes: u64,
+    allocatable_free_bytes: u64,
+    allocatable_total_bytes: u64,
+    effective_free_bytes: u64,
+    effective_total_bytes: u64,
+    tracked_device_bytes: u64,
+    tracked_pinned_bytes: u64,
+    host_raw_available_bytes: u64,
+    host_total_bytes: u64,
+}
+impl DeviceObservation {
+    pub(super) fn reconciles_retained(&self, sample: &Self, bytes: u64) -> bool {
+        self.device == sample.device
+            && self.raw_total_bytes == sample.raw_total_bytes
+            && self.allocatable_total_bytes == sample.allocatable_total_bytes
+            && self.effective_total_bytes == sample.effective_total_bytes
+            && self.raw_free_bytes.checked_sub(sample.raw_free_bytes) == Some(bytes)
+            && self.allocatable_free_bytes.checked_sub(sample.allocatable_free_bytes) == Some(bytes)
+            && self.effective_free_bytes.checked_sub(sample.effective_free_bytes) == Some(bytes)
+            && sample.tracked_device_bytes.checked_sub(self.tracked_device_bytes) == Some(bytes)
+    }
+    pub(super) fn cleanup_reconciles(&self, sample: &Self) -> bool {
+        self.reconciles_retained(sample, 0) && self.tracked_pinned_bytes == sample.tracked_pinned_bytes
+            && self.host_total_bytes == sample.host_total_bytes
+    }
+}
+
 /// Capture the three distinct memory views at an actual phase boundary.
-pub(super) fn sample_device(device: Device<'_>) -> Result<serde_json::Value> {
+pub(super) fn sample_device(device: Device<'_>) -> Result<DeviceObservation> {
     use cuteafd_ffi::memory_ledger::{self, Space};
     let (raw_free, raw_total) = device.run(|| device.library.cuda_physical_memory_info())?;
     let (available, total) = device.run(|| device.library.cuda_allocatable_memory_info())?;
@@ -80,14 +115,20 @@ pub(super) fn sample_device(device: Device<'_>) -> Result<serde_json::Value> {
         && effective_free <= effective_total && effective_total > 0, "invalid workspace memory sample");
     let ledger = memory_ledger::snapshot();
     let (host_total, host_free) = cuteafd_ffi::host_memory()?;
-    Ok(serde_json::json!({
-        "device": device.id, "raw_free_bytes": raw_free, "raw_total_bytes": raw_total,
-        "allocatable_free_bytes": available, "allocatable_total_bytes": total,
-        "effective_free_bytes": effective_free, "effective_total_bytes": effective_total,
-        "tracked_device_bytes": ledger.total(Space::Device, device.id),
-        "tracked_pinned_bytes": ledger.total(Space::Pinned, -1),
-        "host_raw_available_bytes": host_free, "host_total_bytes": host_total,
-    }))
+    Ok(DeviceObservation {
+        device: device.id, raw_free_bytes: raw_free as u64, raw_total_bytes: raw_total as u64,
+        allocatable_free_bytes: available as u64, allocatable_total_bytes: total as u64,
+        effective_free_bytes: effective_free as u64, effective_total_bytes: effective_total as u64,
+        tracked_device_bytes: ledger.total(Space::Device, device.id) as u64,
+        tracked_pinned_bytes: ledger.total(Space::Pinned, -1) as u64,
+        host_raw_available_bytes: host_free, host_total_bytes: host_total,
+    })
+}
+
+pub(super) struct WorkspaceHistory {
+    pub report: serde_json::Value,
+    pub device_peak: u64,
+    pub expected_spaces_only: bool,
 }
 
 /// Replay the actual scoped allocation stream, preserving exact lifetime and
@@ -100,7 +141,7 @@ pub(super) fn workspace_history(
     device: i32,
     prefill_planes: u64,
     decode_planes: u64,
-) -> Result<serde_json::Value> {
+) -> Result<WorkspaceHistory> {
     use cuteafd_ffi::memory_ledger::{AllocationRecord, AllocationEvent, Space};
     use std::collections::BTreeMap;
     type Totals = BTreeMap<(Space, i32), u64>;
@@ -177,12 +218,14 @@ pub(super) fn workspace_history(
         "both_retained_bytes": at_both.get(&(space, device)).copied().unwrap_or(0),
         "tracked_peak_above_both_retained_bytes": n.saturating_sub(at_both.get(&(space, device)).copied().unwrap_or(0)),
     })).collect();
-    Ok(serde_json::json!({
+    let report = serde_json::json!({
         "tracked_cleanup_verified": true, "prefill_device_bytes": prefill_device,
         "both_device_bytes": both_device, "decode_additional_device_bytes": both_device - prefill_device,
         "pool_peaks": peak_json, "prefill_event_count": prefill.0, "both_event_count": both.0,
         "events": event_json,
-    }))
+    });
+    let expected_spaces_only = peak.keys().all(|&pool| pool == key || pool == (Space::Pinned, -1));
+    Ok(WorkspaceHistory { report, device_peak: peak.get(&key).copied().unwrap_or(0), expected_spaces_only })
 }
 
 pub(super) fn write_preweight_observation(
@@ -190,40 +233,38 @@ pub(super) fn write_preweight_observation(
     snapshot: &std::path::Path,
     view: cuteafd_loader::plan::checkpoint::CoreView,
     shape: &Shape,
+    model: &Model,
     devices: &[Device<'_>],
     inventory: &RuntimeInventory,
     budgets: &[Budget],
     expert: &ExpertPrograms,
     core: &CorePrograms,
-    workspace_probe: Option<impl FnOnce() -> Result<serde_json::Value>>,
+    workspace_probe: Option<impl FnOnce() -> Result<super::engine::WorkspaceProbeObservation>>,
 ) -> Result<()> {
     ensure!(!path.exists(), "observation output already exists: {}", path.display());
     let provenance = actual_provenance(devices, snapshot, view)?;
     let workspace_observation = workspace_probe.map(|probe| probe()).transpose()?;
     let mut raw = Vec::new();
     let mut final_budgets = budgets.to_vec();
+    let mut slot_peak = None;
     for (rank, device) in devices.iter().enumerate() {
-        let (raw_free, raw_total) = device.run(|| device.library.cuda_physical_memory_info())?;
-        let (available, total) = device.run(|| device.library.cuda_allocatable_memory_info())?;
-        let (effective_free, effective_total) = device.run(|| device.library.cuda_memory_info())?;
-        ensure!(raw_free > 0 && raw_free <= raw_total && available > 0 && available <= total,
+        let sample = sample_device(*device)?;
+        ensure!(sample.raw_free_bytes > 0 && sample.allocatable_free_bytes > 0,
             "invalid physical pre-weight observation for CUDA rank {}", device.id);
-        // Bind the partial receipt to this final observation, not the older
+        // Bind the partial receipt to this final observation, not an older
         // inventory sample from before UUID/checkpoint identity resolution.
         let budget = final_budgets.iter_mut().find(|b| b.id == format!("rtx{rank}"))
             .context("missing pre-weight coordinator budget")?;
-        ensure!(budget.physical_bytes == total as u64, "physical rank total changed during observation");
+        ensure!(budget.physical_bytes == sample.allocatable_total_bytes, "physical rank total changed during observation");
         budget.baseline = Baseline::Sampled {
-            free: available as u64, phase: Phase::Load,
+            free: sample.allocatable_free_bytes, phase: Phase::Load,
             source: "final same-session allocatable pre-weight observation".into(),
         };
-        raw.push(serde_json::json!({
-            "device": device.id, "raw_free_bytes": raw_free, "raw_total_bytes": raw_total,
-            "allocatable_free_bytes": available, "allocatable_total_bytes": total,
-            "effective_free_bytes": effective_free, "effective_total_bytes": effective_total,
-            "tracked_device_bytes": cuteafd_ffi::memory_ledger::snapshot()
-                .total(cuteafd_ffi::memory_ledger::Space::Device, device.id),
-        }));
+        if rank == 0 {
+            // Do not bind a probe to an altered live pre-weight baseline.
+            slot_peak = workspace_observation.as_ref().and_then(|probe| probe.slot_peak_for(&sample));
+        }
+        raw.push(sample);
     }
     // Pinned owners have been released; resample the normalized host budget
     // as well. Keep raw host availability separate from process-RSS credit.
@@ -234,10 +275,44 @@ pub(super) fn write_preweight_observation(
         "host physical total changed during observation");
     host.baseline = Baseline::Sampled { free: host_free, phase: Phase::Load,
         source: "final same-session host sample with process RSS normalization".into() };
-    // A live memory sample is real, but it cannot establish pending code,
-    // upload staging, slot peaks or mount concurrency. Do not invent them.
+    // Only the actual measured, reconciled single-rank slot allocation is
+    // eligible. No assertion of router/sampler/activation numerical execution.
+    // Pending code, full weight upload, and mount concurrency remain absent.
+    let mut owners = MeasuredOwners::default();
+    if let Some(peak) = slot_peak {
+        check_observation_shape(shape, model.geometry().layers)?;
+        let role = expert.coordinator_identity();
+        owners.slot_schedule = Some(SlotScheduleReceipt {
+            rtx: shape.rtx, sparks: shape.sparks, prefill_rows: shape.prefill_rows,
+            decode_rows: shape.decode_rows, separate_prefill_slot: shape.separate_prefill_slot,
+            mtp: shape.mtp, kv_format: shape.kv_format,
+            measured_workspace_bytes: [(0, peak)].into_iter().collect(),
+            verified_router_sampler_ranks: Default::default(),
+            verified_activation_workspace_ranks: Default::default(),
+            mtp_verified: false,
+            manifest_sha256: role.manifest_sha256.clone(), library_sha256: role.library_sha256.clone(),
+            core_receipt_sha256: core.receipt_sha256().to_owned(),
+        });
+    }
     let partial = PhysicalReceipts::record_measured(provenance, shape.clone(), expert, core,
-        &final_budgets, MeasuredOwners::default())?;
+        &final_budgets, owners)?;
+    // Prove the actual partial receipt is consumed in this same session
+    // against the final sampled budgets and pinned pool; never reach startup
+    // allocation. The other physical owners must still remain unqualified.
+    let same_session_study = if partial.slot_schedule.is_some() {
+        let study = model.study_with_receipts(shape, final_budgets.clone(), expert, core, partial.clone())?;
+        let gaps = study.unqualified();
+        ensure!(Some(study.known().pool_tokens) == shape.pool_pin
+            && !gaps.contains(&Unqualified::PhysicalSlotSchedule)
+            && gaps.contains(&Unqualified::DirectMountConcurrency)
+            && gaps.contains(&Unqualified::DeviceContextAndSelectedModuleResidency(
+                cuteafd_loader::placement::planner::Location::coordinator(0)))
+            && gaps.contains(&Unqualified::CoreWeightUploadStaging(
+                cuteafd_loader::placement::planner::Location::coordinator(0))),
+            "same-session partial slot receipt did not preserve exact owner qualification");
+        Some(serde_json::json!({"pool_tokens": study.known().pool_tokens,
+            "slot_schedule_accepted": true, "remaining_unqualified": gaps}))
+    } else { None };
     let value = serde_json::json!({
         "schema": "qwen4moe.preweight-observation.v1",
         "admission_qualified": false,
@@ -246,7 +321,9 @@ pub(super) fn write_preweight_observation(
         "raw_samples": raw,
         "final_host_sample": {"raw_available_bytes": host_raw_free, "normalized_available_bytes": host_free,
             "total_bytes": host_total},
-        "workspace_observation": workspace_observation,
+        "workspace_observation": workspace_observation.as_ref().map(|probe| probe.report()),
+        "same_session_study": same_session_study,
+        "final_baseline_slot_peak_bytes": slot_peak,
         "partial_receipt": partial.to_document()?,
     });
     // Distinct observation wrapper, no clobbering an existing evidence file.
@@ -264,6 +341,27 @@ pub(super) fn write_preweight_observation(
 mod tests {
     use super::*;
     use cuteafd_ffi::memory_ledger::{AllocationEvent as Event, AllocationHistory, AllocationRecord, Key, Space, Tag};
+
+    #[test]
+    fn qwen4_workspace_boundary_reconciliation_rejects_residual_and_baseline_drift() {
+        // Pure integer comparison test, not measured samples or a receipt fixture.
+        let sample = |bytes: u64, residual: u64, device: i32| DeviceObservation {
+            device, raw_free_bytes: 1024 - bytes - residual, raw_total_bytes: 2048,
+            allocatable_free_bytes: 1024 - bytes - residual, allocatable_total_bytes: 2048,
+            effective_free_bytes: 768 - bytes - residual, effective_total_bytes: 1792,
+            tracked_device_bytes: bytes, tracked_pinned_bytes: 0,
+            host_raw_available_bytes: 2048, host_total_bytes: 4096,
+        };
+        let before = sample(0, 0, 0);
+        assert!(before.reconciles_retained(&sample(256, 0, 0), 256));
+        assert!(!before.reconciles_retained(&sample(256, 1, 0), 256));
+        assert!(!before.reconciles_retained(&sample(256, 0, 1), 256));
+        assert!(!before.reconciles_retained(&sample(0, 1, 0), 0));
+        assert!(before.cleanup_reconciles(&sample(0, 0, 0)));
+        let mut unretired = sample(0, 0, 0);
+        unretired.tracked_pinned_bytes = 1;
+        assert!(!before.cleanup_reconciles(&unretired));
+    }
 
     // Pure CPU lifetimes, not a physical measurement or a receipt fixture.
     // This exercises the same replay's exact retention and cleanup boundaries.
@@ -287,8 +385,10 @@ mod tests {
         let replay = |events| workspace_history(history(events), (1, &[prefill]), (4, &[prefill, decode]),
             0, prefill.bytes as u64, decode.bytes as u64);
         let valid = replay(events.clone())?;
-        assert_eq!(valid["tracked_cleanup_verified"], true);
-        let peak = &valid["pool_peaks"][0];
+        assert_eq!(valid.report["tracked_cleanup_verified"], true);
+        assert_eq!(valid.device_peak, (prefill.bytes + decode.bytes + temporary.bytes) as u64);
+        assert!(valid.expected_spaces_only);
+        let peak = &valid.report["pool_peaks"][0];
         assert_eq!(peak["tracked_total_peak_bytes"], prefill.bytes + decode.bytes + temporary.bytes);
         assert_eq!(peak["tracked_peak_above_both_retained_bytes"], temporary.bytes);
         let mut missing_release = events.clone();

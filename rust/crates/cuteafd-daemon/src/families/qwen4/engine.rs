@@ -893,7 +893,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
 }
 
 /// Byte census from the actual retained device buffers, not a planner formula.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct WorkspacePlanes {
     router_topk_and_sampler: u64,
     activation_and_auxiliary: u64,
@@ -904,11 +904,36 @@ pub(super) struct WorkspacePlanes {
 }
 
 impl WorkspacePlanes {
-    fn total(&self) -> u64 {
-        self.router_topk_and_sampler + self.activation_and_auxiliary
-            + self.program_scratch + self.index_topk_scratch
-            + self.record_page_map + self.pool_page_map
+    /// Names and bytes from the exact solved allocation ledger, not a formula
+    /// or a numeric witness. The probe compares each actual owner separately.
+    pub(super) fn from_plan(plan: &cuteafd_loader::placement::planner::ResolvedPlan, slot: &str) -> Result<Self> {
+        use cuteafd_loader::placement::planner::Location;
+        let owner = |name: &str| -> Result<u64> {
+            let id = format!("qwen4moe.rtx0.{slot}.{name}");
+            let mut matching = plan.facts.allocations.iter().filter(|a| a.id == id
+                && a.location == Location::coordinator(0) && a.view.is_none()
+                && a.category == cuteafd_core::memory_layout::Category::Workspace);
+            let allocation = matching.next().with_context(|| format!("missing diagnostic owner {id}"))?;
+            ensure!(matching.next().is_none() && allocation.bytes > 0, "invalid diagnostic owner {id}");
+            Ok(allocation.bytes)
+        };
+        let planes = Self {
+            router_topk_and_sampler: owner("router-topk-and-sampler")?,
+            activation_and_auxiliary: owner("activation-and-auxiliary-planes")?,
+            program_scratch: owner("program-scratch")?,
+            index_topk_scratch: owner("index-topk-scratch")?,
+            record_page_map: owner("record-page-map")?,
+            pool_page_map: owner("pool-page-map")?,
+        };
+        planes.checked_total()?;
+        Ok(planes)
     }
+    fn checked_total(&self) -> Result<u64> {
+        [self.router_topk_and_sampler, self.activation_and_auxiliary, self.program_scratch,
+            self.index_topk_scratch, self.record_page_map, self.pool_page_map].into_iter()
+            .try_fold(0u64, |sum, bytes| sum.checked_add(bytes).context("workspace plane overflow"))
+    }
+
 }
 
 impl Workspace<'_> {
@@ -935,10 +960,40 @@ impl Workspace<'_> {
 }
 
 pub(super) struct WorkspaceProbeBounds {
-    pub prefill_device: u64,
-    pub decode_device: u64,
-    pub device_reserve: u64,
-    pub host_reserve: u64,
+    prefill: WorkspacePlanes,
+    decode: WorkspacePlanes,
+    device_reserve: u64,
+    host_reserve: u64,
+}
+impl WorkspaceProbeBounds {
+    pub(super) fn from_plan(plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+        device_reserve: u64, host_reserve: u64) -> Result<Self> {
+        use cuteafd_loader::placement::planner::Location;
+        let prefill = WorkspacePlanes::from_plan(plan, "prefill")?;
+        let decode = WorkspacePlanes::from_plan(plan, "decode")?;
+        let planned = plan.facts.allocations.iter().filter(|a|
+            a.location == Location::coordinator(0) && a.view.is_none()
+            && a.category == cuteafd_core::memory_layout::Category::Workspace
+            && a.id.starts_with("qwen4moe.rtx0."))
+            .try_fold(0u64, |sum, a| sum.checked_add(a.bytes).context("workspace rank bound overflow"))?;
+        ensure!(prefill.checked_total()?.checked_add(decode.checked_total()?) == Some(planned),
+            "unprobed rank workspace owners remain in the diagnostic plan");
+        Ok(Self { prefill, decode, device_reserve, host_reserve })
+    }
+}
+
+/// A candidate can only originate from an actual isolated probe that reconciles
+/// all retained planes, observed memory boundaries and tracked cleanup.
+pub(super) struct WorkspaceProbeObservation {
+    report: serde_json::Value,
+    slot_peak: Option<u64>,
+    final_probe_sample: super::moe_measurement::DeviceObservation,
+}
+impl WorkspaceProbeObservation {
+    pub(super) fn report(&self) -> &serde_json::Value { &self.report }
+    pub(super) fn slot_peak_for(&self, sample: &super::moe_measurement::DeviceObservation) -> Option<u64> {
+        if self.final_probe_sample.cleanup_reconciles(sample) { self.slot_peak } else { None }
+    }
 }
 
 /// This diagnostic constructs precisely the first supported serving geometry,
@@ -947,7 +1002,7 @@ pub(super) struct WorkspaceProbeBounds {
 pub(super) fn probe_local_moe_workspaces<'a>(
     device: Device<'a>, programs: &Programs<'a>, cfg: &Qwen4Config,
     pool_tokens: usize, bounds: WorkspaceProbeBounds,
-) -> Result<serde_json::Value> {
+) -> Result<WorkspaceProbeObservation> {
     use cuteafd_ffi::memory_ledger::AllocationAudit;
     ensure!(cfg.architecture == Qwen4Architecture::Moe && pool_tokens > 0
         && pool_tokens % UNIT_ROWS == 0 && cfg.ple_layers.len() == 1
@@ -996,12 +1051,12 @@ pub(super) fn probe_local_moe_workspaces<'a>(
                 bf16_lead_head: true, limits: Some(&limits),
             }.create(rows, decode, if decode { rows } else { 1 }, rows, 0, 0)
         };
-        let prefill = create(false, bounds.prefill_device)?;
+        let prefill = create(false, bounds.prefill.checked_total()?)?;
         library.cuda_device_synchronize()?;
         let (prefill_event, prefill_live) = audit.checkpoint_allocations();
         let prefill_sample = super::moe_measurement::sample_device(device)?;
         let prefill_planes = prefill.measured_planes();
-        let decode = create(true, bounds.decode_device)?;
+        let decode = create(true, bounds.decode.checked_total()?)?;
         library.cuda_device_synchronize()?;
         let (both_event, both_live) = audit.checkpoint_allocations();
         let both_sample = super::moe_measurement::sample_device(device)?;
@@ -1017,23 +1072,36 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         let after = super::moe_measurement::sample_device(device)?;
         let ledger = super::moe_measurement::workspace_history(
             history, (prefill_event, &prefill_live), (both_event, &both_live),
-            device.id, prefill_planes.total(), decode_planes.total())?;
+            device.id, prefill_planes.checked_total()?, decode_planes.checked_total()?)?;
         let (free, _) = library.cuda_memory_info()?;
         ensure!(free as u64 >= bounds.device_reserve,
             "workspace diagnostic crossed the admitted device reserve");
-        Ok(serde_json::json!({
+        let per_plane_exact = prefill_planes == bounds.prefill && decode_planes == bounds.decode;
+        let retained_bytes = prefill_planes.checked_total()?.checked_add(decode_planes.checked_total()?)
+            .context("workspace combined owner overflow")?;
+        let sampled_exact = before.reconciles_retained(&prefill_sample, prefill_planes.checked_total()?)
+            && before.reconciles_retained(&both_sample, retained_bytes)
+            && before.cleanup_reconciles(&after);
+        // A driver residual at any sampled boundary is not attributable to
+        // these named buffers. A tracked temporary peak above the admitted
+        // planes also cannot be represented by the current slot contract.
+        let tracked_exact = ledger.device_peak == retained_bytes && retained_bytes > 0 && ledger.expected_spaces_only;
+        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact).then_some(ledger.device_peak);
+        let report = serde_json::json!({
             "namespace": "actual shared step workspace owner allocations only",
             "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,
             "before": before, "prefill_retained": prefill_sample,
             "prefill_planes": prefill_planes, "both_retained": both_sample,
             "decode_planes": decode_planes,
-            "planned_device_bounds": {"prefill": bounds.prefill_device, "decode": bounds.decode_device},
-            "raw_free_restored": before["raw_free_bytes"] == after["raw_free_bytes"],
-            "after": after, "tracked_ledger": ledger,
+            "planned_device_planes": {"prefill": bounds.prefill, "decode": bounds.decode},
+            "raw_free_restored": before.raw_free_bytes == after.raw_free_bytes,
+            "after": after, "tracked_ledger": ledger.report,
             "physical_transient_peak_bytes": null,
             "released_sync_staging_bytes": released_sync_staging_bytes,
-            "owners_qualified": false,
-        }))
+            "per_plane_exact": per_plane_exact, "sampled_device_boundaries_exact": sampled_exact,
+            "tracked_peak_exact": tracked_exact, "slot_schedule_candidate_peak_bytes": slot_peak,
+        });
+        Ok(WorkspaceProbeObservation { report, slot_peak, final_probe_sample: after })
     })
 }
 
