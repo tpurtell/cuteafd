@@ -230,7 +230,10 @@ pub(crate) fn resolve_live_program(
 }
 
 /// Family-neutral admission status for zero-waste `*d_live_rows` bucketed decode graphs.
-#[derive(Debug, Default, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Default` so an unprobed value cannot masquerade as
+/// a clean probe result; construct via [`Self::checked`] or [`Self::ineligible`].
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LiveDecodeRequirements {
     /// Checkpoint, topology, or layer features that have no zero-waste `*_live` runtime path.
     pub(crate) ineligible: Vec<String>,
@@ -239,6 +242,11 @@ pub(crate) struct LiveDecodeRequirements {
 }
 
 impl LiveDecodeRequirements {
+    /// Constructs a checked probe result from completed ineligibility and missing-symbol lists.
+    pub(crate) fn checked(ineligible: Vec<String>, missing: Vec<String>) -> Self {
+        Self { ineligible, missing }
+    }
+
     /// Constructs a single-reason checkpoint/mode ineligibility result.
     pub(crate) fn ineligible(reason: impl Into<String>) -> Self {
         Self { ineligible: vec![reason.into()], missing: Vec::new() }
@@ -619,7 +627,7 @@ mod tests {
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &[ProjectionThreshold { name: "fp8", skinny_rows: 64 }]);
         let straddling = |b: &[usize]| check_bucket_thresholds(b, &[ProjectionThreshold { name: "mid", skinny_rows: 24 }]);
         let malformed = |_b: &[usize]| -> anyhow::Result<()> { anyhow::bail!("malformed thresholds") };
-        let ok_req = LiveDecodeRequirements::default;
+        let ok_req = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
 
         // Off short-circuits before requirements or threshold checks regardless of use_graphs.
         for use_graphs in [true, false] {
@@ -718,7 +726,7 @@ mod tests {
         // Default ExactRowOutsideGraph needs no live-tail evidence.
         BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("lm_head", None).unwrap();
         // LiveInsideGraph requires checked live requirements AND a bitwise gate reference.
-        let ok_req = LiveDecodeRequirements::default();
+        let ok_req = LiveDecodeRequirements::checked(Vec::new(), Vec::new());
         let ok_ev = LiveTailEvidence { requirements: &ok_req, bitwise_gate_ref: "glmf-299-phase2b" };
         BucketedTailCapturePolicy::LiveInsideGraph.validate("lm_head", Some(&ok_ev)).unwrap();
 

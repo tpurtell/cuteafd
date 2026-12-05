@@ -26,7 +26,10 @@ pub fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
 /// Intentional fallback: workspaces with `max_rows > 128` clamp any `rows > 128` to
 /// `max_rows` until wider ladder rungs are qualified.
 pub fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
-    debug_assert!(rows > 0 && rows <= max_rows);
+    assert!(
+        rows > 0 && rows <= max_rows,
+        "zero_waste_row_bucket: rows={rows} out of bounds for max_rows={max_rows}"
+    );
     let candidate = zero_waste_row_buckets(max_rows)
         .iter()
         .copied()

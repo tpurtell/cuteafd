@@ -195,6 +195,10 @@ impl crate::NativeLibrary {
     }
 
     /// Returns the sorted C symbol names from `required` that the loaded native library lacks.
+    ///
+    /// Returns an empty `Vec` when `required` is empty; callers gating bucketed-graph
+    /// admission should also ensure their requirement set is non-empty (or use
+    /// [`Self::has_live_decode_abi`]).
     pub fn missing_live_decode_abi(
         &self,
         required: impl IntoIterator<Item = LiveDecodeAbiSymbol>,
@@ -211,12 +215,8 @@ impl crate::NativeLibrary {
         &self,
         required: impl IntoIterator<Item = LiveDecodeAbiSymbol>,
     ) -> bool {
-        let mut any = false;
-        let all_present = required
-            .into_iter()
-            .inspect(|_| any = true)
-            .all(|sym| self.has_live_decode_symbol(sym));
-        any && all_present
+        let required: Vec<_> = required.into_iter().collect();
+        !required.is_empty() && required.iter().all(|&sym| self.has_live_decode_symbol(sym))
     }
 }
 

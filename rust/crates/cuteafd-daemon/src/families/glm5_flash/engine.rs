@@ -6310,7 +6310,7 @@ mod decode_extent_tests {
         };
         let malformed = |_b: &[usize]| -> Result<()> { anyhow::bail!("malformed decode_route_thresholds") };
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
-        let empty_req = LiveDecodeRequirements::default;
+        let empty_req = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
 
         for use_graphs in [true, false] {
             assert!(!resolve_decode_graph_buckets(

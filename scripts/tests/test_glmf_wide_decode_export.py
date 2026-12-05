@@ -1484,7 +1484,7 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
         "mla_producer_kvi8_m64_live", "sparse_mla_decode_kvi8_m64_live",
     ):
         assert required in live_map, required
-    split_live = glmf_live.glmf_head_split_live_programs(GEOMETRY, 64, 131072)
+    split_live = glmf_live.glmf_head_split_live_programs(GEOMETRY, 64, 131072, page_rows=64)
     split_stems = {stem for stem, *_ in split_live}
     assert {"add_fp32_live", "join_heads_live", "kda_w8_m64_live", "kda_w8_norm_m64_live",
             "kda_w8_f32_m64_live", "mla_producer_m64_live", "o_m64_live",
@@ -1495,7 +1495,7 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
             "swiglu_i2048_m64_live", "kda_projected_m64_live", "absorb_fp8_m64_live",
             "values_fp8_m64_live", "index_projected_c_m64_live", "index_projected_keys_m64_live",
             "fp8_linear_k4096_n2048_m64_live"} <= stage_stems
-    ctx_live = glmf_live.glmf_context_split_live_programs(GEOMETRY, 64, 131072)
+    ctx_live = glmf_live.glmf_context_split_live_programs(GEOMETRY, 64, 131072, page_rows=64)
     assert len(ctx_live) == 1
     stem, op, params, thunk = ctx_live[0]
     assert stem == "scored_index_topk_decode_m64_live" and op == "scored_index_topk"

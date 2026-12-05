@@ -130,7 +130,7 @@ def glmf_live_decode_programs(
     return out
 
 
-def glmf_context_split_live_programs(g, decode_rows: int, max_context: int, *, page_rows: int = 64):
+def glmf_context_split_live_programs(g, decode_rows: int, max_context: int, *, page_rows: int):
     """Zero-waste ``*_live`` context-split decode programs for GLM 5.3 Flash (#299)."""
     from b12x.integration.cuteafd import context_split as split
 
@@ -150,7 +150,7 @@ def glmf_head_split_live_programs(
     max_context: int,
     kv_caches=("fp8",),
     *,
-    page_rows: int = 64,
+    page_rows: int,
 ):
     """Zero-waste ``*_live`` TP2 head-split GLM 5.3 Flash decode programs (#299)."""
     from b12x.integration.cuteafd import glmf
