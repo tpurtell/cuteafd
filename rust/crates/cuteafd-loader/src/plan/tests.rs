@@ -7600,8 +7600,8 @@ fn ernie_spread_onboarding_plans_the_exact_spread_set() {
             let remote: Vec<u32> = routed.iter().filter(|layer| !local.contains(layer)).map(|&l| l as u32).collect();
             assert_eq!(planned.spark_expert_layers(), remote, "spread {spread} count {count}");
             assert_eq!(remote.contains(&(routed[0] as u32)), spread || count == 0);
-            let deployment = crate::plan::deployment::DeploymentSpec::from_report(&planned,
-                &crate::plan::deployment::DeploymentOptions { rtx_gpus: 1, ..Default::default() }).unwrap();
+            let deploy = crate::plan::deployment::DeploymentOptions { rtx_gpus: 1, ..Default::default() };
+            let deployment = crate::plan::deployment::DeploymentSpec::from_report(&planned, &deploy).unwrap();
             assert!(deployment.spark_roles.iter().filter(|role| role.experts).all(|role| role.layers == remote));
             let expected = local.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
                 crate::V41Exl3Layer::Backbone(layer), 1, false).unwrap()[0]).sum::<u64>();
