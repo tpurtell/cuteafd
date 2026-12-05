@@ -9,15 +9,9 @@ use futures::StreamExt;
 use std::sync::Arc;
 
 fn profile() -> ModelProfile {
-    let temp = tempfile::tempdir().unwrap();
-    cuteafd_loader::plan::testing::write_kimi_tokenizer(temp.path());
-    let tokenizer = Arc::new(LoadedTokenizer::from_tiktoken_snapshot(temp.path()).unwrap());
     ModelProfile::new(
         "fixture",
-        ModelEncoding::Qwen4Moe(Arc::new(Qwen4MoeEncoding {
-            tokenizer,
-            stop_token_ids: vec![248046, 248044],
-        })),
+        ModelEncoding::Qwen4Moe(Arc::new(super::fixtures::encoding())),
     )
 }
 

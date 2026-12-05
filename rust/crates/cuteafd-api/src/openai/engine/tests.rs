@@ -58,6 +58,7 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
             snapshot, search: None, gate: None, origins: Default::default() }));
     }
+    let token_ids = profile.encoding.requires_generated_token_ids();
     let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
     let worker = Worker::default();
     let seen = worker.clone();
@@ -81,7 +82,19 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
                 seen.closed.lock().unwrap().push(job.events.is_closed());
                 continue;
             }
-            let _ = job.events.send(Ok(InferenceChunk::Text { content: reply.into(), content_tokens: 5 }));
+            if token_ids {
+                if !job.prompt.ends_with("</think>") {
+                    for &byte in b"plan" {
+                        let _ = job.events.send(Ok(InferenceChunk::Token { token_id: u32::from(byte) }));
+                    }
+                    let _ = job.events.send(Ok(InferenceChunk::Token { token_id: 248069 }));
+                }
+                for &byte in reply.as_bytes() {
+                    let _ = job.events.send(Ok(InferenceChunk::Token { token_id: u32::from(byte) }));
+                }
+            } else {
+                let _ = job.events.send(Ok(InferenceChunk::Text { content: reply.into(), content_tokens: 5 }));
+            }
             let _ = job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop }));
         }
     });
@@ -406,10 +419,11 @@ async fn dropping_the_gateway_stream_cancels_the_engine_request() {
 /// constraints irrespective of the gateway mapping. Existing repository
 /// fixtures carry the actual family template and token conventions.
 fn structured_profiles() -> Vec<ModelProfile> {
-    use crate::openai::chat::{hy4_flash, inkling2, kimi, minimax, mistral, muse, step5};
+    use crate::openai::chat::{hy4_flash, inkling2, kimi, minimax, mistral, muse, qwen4_moe, step5};
     let mut profiles: Vec<_> = families().into_iter().map(|f| f.profile).collect();
     profiles.extend([
         ModelProfile::new("test-ergo", ModelEncoding::Ergo(Arc::new(crate::openai::chat::ergo::fixtures::encoding()))),
+        ModelProfile::new("test-qwen4-moe", ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::fixtures::encoding()))),
         ModelProfile::new("test-step5", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding()))),
         ModelProfile::new("test-kimi", ModelEncoding::Kimi(Arc::new(kimi::fixture_encoding()))),
         ModelProfile::new("test-muse", ModelEncoding::Muse(Arc::new(muse::fixtures::encoding()))),
@@ -1491,4 +1505,344 @@ async fn models_declare_tool_support() {
     let models: Value = serde_json::from_slice(&bytes).unwrap();
     let record = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "test-qwen").unwrap();
     assert_eq!(record["supports_tools"], true);
+}
+
+#[test]
+fn qwen4_moe_effort_normalization_covers_all_gateway_levels_with_and_without_thinking() {
+    use crate::gateway::turn::{Part, Reasoning};
+    use crate::openai::chat::qwen4_moe;
+
+    let moe_profile = ModelProfile::new(
+        "test-qwen4-moe",
+        ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::fixtures::encoding())),
+    );
+    let turn_with = |enabled: Option<bool>, effort: Option<&str>| TurnRequest {
+        items: vec![Item::Message { role: Role::User, content: vec![Part::text("hi")] }],
+        reasoning: Reasoning {
+            enabled,
+            effort: effort.map(str::to_owned),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Thinking disabled suppresses every effort so Qwen4 MoE renders off without 400.
+    for effort in [None, Some("minimal"), Some("none"), Some("off"), Some("low"), Some("medium"), Some("high"), Some("max"), Some("xhigh")] {
+        let body = chat_body(&turn_with(Some(false), effort), &moe_profile).unwrap();
+        assert_eq!(body["thinking"], json!({"type": "disabled"}), "{effort:?}");
+        assert!(body.get("reasoning_effort").is_none(), "disabled must drop effort: {effort:?} -> {body}");
+        let built = crate::openai::build(&moe_profile, NativeLimits::default(), &HeaderMap::new(), body)
+            .unwrap_or_else(|e| panic!("disabled {effort:?}: {}", e.message));
+        assert!(built.prompt().contains("Reasoning effort is set to off."), "{effort:?}: {}", built.prompt());
+        assert!(built.prompt().ends_with("<think></think>"), "{effort:?}: {}", built.prompt());
+    }
+
+    // Thinking enabled maps medium->high, max->xhigh, minimal->low, suppresses none/off, keeps low/high/xhigh.
+    for (effort, wire_effort, prompt_effort) in [
+        (None, None, "high"),
+        (Some("minimal"), Some("low"), "low"),
+        (Some("none"), None, "high"),
+        (Some("off"), None, "high"),
+        (Some("low"), Some("low"), "low"),
+        (Some("medium"), Some("high"), "high"),
+        (Some("high"), Some("high"), "high"),
+        (Some("max"), Some("xhigh"), "xhigh"),
+        (Some("xhigh"), Some("xhigh"), "xhigh"),
+    ] {
+        let body = chat_body(&turn_with(Some(true), effort), &moe_profile).unwrap();
+        assert_eq!(body["thinking"], json!({"type": "enabled"}), "{effort:?}");
+        assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), wire_effort, "{effort:?}");
+        let built = crate::openai::build(&moe_profile, NativeLimits::default(), &HeaderMap::new(), body)
+            .unwrap_or_else(|e| panic!("enabled {effort:?}: {}", e.message));
+        assert!(built.prompt().contains(&format!("Reasoning effort is set to {prompt_effort}.")), "{effort:?}: {}", built.prompt());
+        assert!(built.prompt().ends_with("<think>"), "{effort:?}: {}", built.prompt());
+    }
+
+    // Unswitched turns (e.g. Realtime) map minimal/none/off->off, medium->high, max->xhigh.
+    for (effort, wire_effort, prompt_effort, thinking) in [
+        (None, None, "high", true),
+        (Some("minimal"), Some("off"), "off", false),
+        (Some("none"), Some("off"), "off", false),
+        (Some("off"), Some("off"), "off", false),
+        (Some("low"), Some("low"), "low", true),
+        (Some("medium"), Some("high"), "high", true),
+        (Some("high"), Some("high"), "high", true),
+        (Some("max"), Some("xhigh"), "xhigh", true),
+        (Some("xhigh"), Some("xhigh"), "xhigh", true),
+    ] {
+        let body = chat_body(&turn_with(None, effort), &moe_profile).unwrap();
+        assert!(body.get("thinking").is_none(), "{effort:?}");
+        assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), wire_effort, "{effort:?}");
+        let built = crate::openai::build(&moe_profile, NativeLimits::default(), &HeaderMap::new(), body)
+            .unwrap_or_else(|e| panic!("unswitched {effort:?}: {}", e.message));
+        assert!(built.prompt().contains(&format!("Reasoning effort is set to {prompt_effort}.")), "{effort:?}: {}", built.prompt());
+        if thinking {
+            assert!(built.prompt().ends_with("<think>"), "{effort:?}: {}", built.prompt());
+        } else {
+            assert!(built.prompt().ends_with("<think></think>"), "{effort:?}: {}", built.prompt());
+        }
+    }
+
+    // Unknown effort levels remain rejected when thinking is not disabled.
+    for enabled in [None, Some(true)] {
+        let body = chat_body(&turn_with(enabled, Some("bogus")), &moe_profile).unwrap();
+        let err = crate::openai::build(&moe_profile, NativeLimits::default(), &HeaderMap::new(), body)
+            .err()
+            .expect("invalid effort must fail closed");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Flash Next (`qwen4`) and sibling family effort normalization remains unchanged.
+    let qwen_profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    for (effort, expected_rendered) in [
+        ("minimal", Some("Reasoning effort is set to low.")),
+        ("low", Some("Reasoning effort is set to low.")),
+        ("medium", None),
+        ("high", Some("Reasoning effort is set to xhigh.")),
+        ("xhigh", Some("Reasoning effort is set to xhigh.")),
+        ("max", Some("Reasoning effort is set to xhigh.")),
+    ] {
+        let body = chat_body(&turn_with(Some(true), Some(effort)), &qwen_profile).unwrap();
+        assert_eq!(body["reasoning_effort"], json!(effort));
+        let built = crate::openai::build(&qwen_profile, NativeLimits::default(), &HeaderMap::new(), body).unwrap();
+        match expected_rendered {
+            Some(line) => assert!(built.prompt().contains(line), "qwen4 {effort}: {}", built.prompt()),
+            None => assert!(!built.prompt().contains("Reasoning effort is set to"), "qwen4 {effort}: {}", built.prompt()),
+        }
+        assert!(built.prompt().ends_with("<|im_start|>assistant\n<think>\n"), "qwen4 {effort}: {}", built.prompt());
+    }
+    let disabled_qwen = chat_body(&turn_with(Some(false), Some("medium")), &qwen_profile).unwrap();
+    assert_eq!(disabled_qwen["thinking"], json!({"type": "disabled"}));
+    assert!(disabled_qwen.get("reasoning_effort").is_none());
+    let built_qwen_off = crate::openai::build(&qwen_profile, NativeLimits::default(), &HeaderMap::new(), disabled_qwen).unwrap();
+    assert!(built_qwen_off.prompt().ends_with("<think>\n\n</think>\n\n"));
+
+    let ds_profile = ModelProfile::new("deepseek-ai/DeepSeek-V4.1-Flash", ModelEncoding::DeepseekV41);
+    assert_eq!(chat_body(&turn_with(Some(true), Some("medium")), &ds_profile).unwrap()["reasoning_effort"], "high");
+    let ernie_profile = ModelProfile::new("test-ernie",
+        ModelEncoding::Ernie55Flash(Arc::new(crate::openai::chat::ernie55_flash::fixtures::encoding())));
+    assert_eq!(chat_body(&turn_with(Some(true), Some("minimal")), &ernie_profile).unwrap()["reasoning_effort"], "low");
+    assert_eq!(chat_body(&turn_with(Some(true), Some("max")), &ernie_profile).unwrap()["reasoning_effort"], "high");
+    assert_eq!(chat_body(&turn_with(None, Some("none")), &ernie_profile).unwrap()["thinking"], json!({"type": "disabled"}));
+}
+
+#[tokio::test]
+async fn qwen4_moe_gateway_dispatch_handles_every_effort_and_thinking_mode() {
+    use crate::openai::chat::qwen4_moe;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let profile = ModelProfile::new(
+        "test-qwen4-moe",
+        ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::fixtures::encoding())),
+    );
+    let all_efforts = ["minimal", "none", "off", "low", "medium", "high", "max", "xhigh"];
+
+    // 1. Anthropic /v1/messages: omitted thinking, explicit disabled, and explicit enabled/adaptive.
+    {
+        let (app, worker) = serve(profile.clone(), None, vec!["ok"; 32], false);
+        for effort in all_efforts {
+            // No `thinking` field -> gateway sets enabled=false; effort must be suppressed.
+            let (status, text) = post(&app, "/v1/messages", json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": effort},
+            })).await;
+            assert_eq!(status, StatusCode::OK, "messages omitted thinking + {effort}: {text}");
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["content"][0]["text"], "ok");
+            let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(prompt.contains("Reasoning effort is set to off."), "{effort}: {prompt}");
+            assert!(prompt.ends_with("<think></think>"), "{effort}: {prompt}");
+
+            // Explicit `thinking: disabled` + top-level `effort`.
+            let (status, text) = post(&app, "/v1/messages", json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 32,
+                "thinking": {"type": "disabled"},
+                "effort": effort,
+                "messages": [{"role": "user", "content": "hi"}],
+            })).await;
+            assert_eq!(status, StatusCode::OK, "messages disabled thinking + {effort}: {text}");
+            let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(prompt.contains("Reasoning effort is set to off."), "{effort}: {prompt}");
+            assert!(prompt.ends_with("<think></think>"), "{effort}: {prompt}");
+        }
+
+        for (effort, expected) in [
+            ("minimal", "low"),
+            ("none", "high"),
+            ("off", "high"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("max", "xhigh"),
+            ("xhigh", "xhigh"),
+        ] {
+            let (status, text) = post(&app, "/v1/messages", json!({
+                "model": "claude-sonnet-5",
+                "max_tokens": 32,
+                "thinking": {"type": "enabled", "budget_tokens": 256},
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": "hi"}],
+            })).await;
+            assert_eq!(status, StatusCode::OK, "messages enabled thinking + {effort}: {text}");
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["content"][0]["thinking"], "plan");
+            assert_eq!(body["content"][1]["text"], "ok");
+            let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(prompt.contains(&format!("Reasoning effort is set to {expected}.")), "{effort}: {prompt}");
+            assert!(prompt.ends_with("<think>"), "{effort}: {prompt}");
+        }
+
+        // `thinking: adaptive` enables thinking and normalizes `max` -> `xhigh`.
+        let (status, text) = post(&app, "/v1/messages", json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 32,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"},
+            "messages": [{"role": "user", "content": "hi"}],
+        })).await;
+        assert_eq!(status, StatusCode::OK, "messages adaptive + max: {text}");
+        let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+        assert!(prompt.contains("Reasoning effort is set to xhigh.") && prompt.ends_with("<think>"), "{prompt}");
+    }
+
+    // 2. OpenAI /v1/responses: every valid Responses effort including `none`, `minimal`, `medium`, `max`, plus streaming.
+    {
+        let (app, worker) = serve(profile.clone(), None, vec!["ok"; 16], false);
+        for (effort, expected, thinking, stream) in [
+            ("none", "off", false, false),
+            ("minimal", "low", true, false),
+            ("low", "low", true, false),
+            ("medium", "high", true, false),
+            ("high", "high", true, true),
+            ("xhigh", "xhigh", true, false),
+            ("max", "xhigh", true, true),
+        ] {
+            let (status, text) = post(&app, "/v1/responses", json!({
+                "model": "gpt-6.1-sol",
+                "input": "hi",
+                "store": false,
+                "stream": stream,
+                "reasoning": {"effort": effort},
+            })).await;
+            assert_eq!(status, StatusCode::OK, "responses {effort}: {text}");
+            if stream {
+                let done = sse_events(&text).into_iter().find(|e| e["type"] == "response.completed").expect("completed");
+                assert_eq!(done["response"]["status"], "completed");
+            } else {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                let msg = body["output"].as_array().unwrap().iter().find(|o| o["type"] == "message").unwrap();
+                assert_eq!(msg["content"][0]["text"], "ok");
+            }
+            let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(prompt.contains(&format!("Reasoning effort is set to {expected}.")), "{effort}: {prompt}");
+            assert_eq!(!prompt.ends_with("</think>"), thinking, "{effort}: {prompt}");
+        }
+        // configuration_update override from `none` -> `medium` resolves to `high` with thinking on.
+        let (status, text) = post(&app, "/v1/responses", json!({
+            "model": "gpt-6.1-sol",
+            "store": false,
+            "reasoning": {"effort": "none"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+                {"role": "user", "content": "hi"},
+            ],
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+        assert!(prompt.contains("Reasoning effort is set to high.") && prompt.ends_with("<think>"), "{prompt}");
+    }
+
+    // 3. Protocol prompt parity: /v1/chat/completions vs /v1/messages vs /v1/responses.
+    for (thinking, chat_effort, gw_effort) in [
+        (false, "off", "none"),
+        (true, "low", "low"),
+        (true, "high", "medium"),
+        (true, "xhigh", "max"),
+    ] {
+        let (app, worker) = serve(profile.clone(), None, vec!["ok"; 3], false);
+        let chat = json!({
+            "model": "test-qwen4-moe",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": chat_effort,
+        });
+        let mut messages = json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 32,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        if thinking {
+            messages["thinking"] = json!({"type": "enabled"});
+            messages["output_config"] = json!({"effort": gw_effort});
+        }
+        let responses = json!({
+            "model": "gpt-6.1-sol",
+            "input": "hi",
+            "stream": false,
+            "store": false,
+            "reasoning": {"effort": gw_effort},
+        });
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::OK, "{path} {gw_effort}: {text}");
+        }
+        let prompts = worker.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[0], prompts[1], "Messages parity ({gw_effort})");
+        assert_eq!(prompts[0], prompts[2], "Responses parity ({gw_effort})");
+    }
+
+    // 4. OpenAI /v1/realtime WebSocket: every effort level dispatches through Engine without error.
+    {
+        let (app, worker) = serve(profile, None, vec!["ok"; all_efforts.len()], false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/realtime?model=test-qwen4-moe")).await.unwrap();
+        socket.send(Message::Text(json!({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        }).to_string())).await.unwrap();
+        for (effort, expected_effort, thinking) in [
+            ("minimal", "off", false),
+            ("none", "off", false),
+            ("off", "off", false),
+            ("low", "low", true),
+            ("medium", "high", true),
+            ("high", "high", true),
+            ("max", "xhigh", true),
+            ("xhigh", "xhigh", true),
+        ] {
+            socket.send(Message::Text(json!({
+                "type": "session.update",
+                "session": {
+                    "instructions": "be brief",
+                    "output_modalities": ["text"],
+                    "reasoning": {"effort": effort},
+                    "audio": {"input": {"turn_detection": null}}
+                }
+            }).to_string())).await.unwrap();
+            socket.send(Message::Text(json!({"type": "response.create"}).to_string())).await.unwrap();
+            let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while let Some(Ok(message)) = socket.next().await {
+                    if let Message::Text(text) = message {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(value["type"], "error", "realtime {effort}: {value}");
+                        if value["type"] == "response.done" { return value; }
+                    }
+                }
+                panic!("realtime socket closed before response.done for {effort}");
+            }).await.unwrap();
+            assert_eq!(done["response"]["status"], "completed", "realtime {effort}: {done}");
+            let prompt = worker.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(prompt.contains(&format!("Reasoning effort is set to {expected_effort}.")), "{effort}: {prompt}");
+            assert_eq!(!prompt.ends_with("</think>"), thinking, "{effort}: {prompt}");
+        }
+        server.abort();
+    }
 }

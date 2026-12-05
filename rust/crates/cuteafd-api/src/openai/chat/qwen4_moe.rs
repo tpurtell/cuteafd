@@ -313,6 +313,23 @@ impl Qwen4MoeEncoding {
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Byte-tokenizer Qwen4 MoE fixture matching the contract tests.
+    pub fn encoding() -> Qwen4MoeEncoding {
+        let temp = tempfile::tempdir().unwrap();
+        cuteafd_loader::plan::testing::write_kimi_tokenizer(temp.path());
+        let tokenizer = Arc::new(LoadedTokenizer::from_tiktoken_snapshot(temp.path()).unwrap());
+        Qwen4MoeEncoding {
+            tokenizer,
+            stop_token_ids: vec![248046, 248044],
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod api_tests;

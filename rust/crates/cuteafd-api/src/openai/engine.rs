@@ -413,6 +413,13 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
         // The Mistral template and ERNIE renderer know low/medium/high only.
         ("xhigh" | "max", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "high",
         ("minimal", ModelEncoding::Mistral(_) | ModelEncoding::Ernie55Flash(_)) => "low",
+        // Qwen4 MoE knows off/low/high/xhigh only. With thinking explicitly
+        // enabled (e.g. Responses `minimal`), minimal maps to `low`; otherwise
+        // minimal and none map to `off`.
+        ("medium", ModelEncoding::Qwen4Moe(_)) => "high",
+        ("max", ModelEncoding::Qwen4Moe(_)) => "xhigh",
+        ("minimal", ModelEncoding::Qwen4Moe(_)) if turn.reasoning.enabled == Some(true) => "low",
+        ("minimal" | "none", ModelEncoding::Qwen4Moe(_)) => "off",
         (e, _) => e,
     });
     // ERNIE's effort vocabulary has no "none": it is the explicit thinking switch.
@@ -421,9 +428,14 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     match enabled {
         Some(enabled) => {
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
-            if matches!(profile.encoding, ModelEncoding::Qwen4Moe(_)) {
-                if let Some(e) = effort { body["reasoning_effort"] = json!(e); }
-            } else if enabled { if let Some(e) = effort.filter(|e| !matches!(*e, "none")) { body["reasoning_effort"] = json!(e); } }
+            if enabled {
+                if let Some(e) = effort.filter(|e| {
+                    !matches!(*e, "none")
+                        && !(matches!(profile.encoding, ModelEncoding::Qwen4Moe(_)) && *e == "off")
+                }) {
+                    body["reasoning_effort"] = json!(e);
+                }
+            }
         }
         None => if let Some(e) = effort { body["reasoning_effort"] = json!(e); },
     }
