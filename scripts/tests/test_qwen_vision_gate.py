@@ -244,8 +244,23 @@ def test_qwen_serving_prepares_every_blas_workspace_and_freezes_creation_before_
     # All target/MTP/owner request paths reach this guard before allocating even
     # a scratch byte or constructing a private Lt plan; missing preparation fails.
     allocate = engine.split("fn workspace_rows(", 1)[1].split("fn put<T", 1)[0]
-    assert allocate.index("self.allow_workspace_creation()?") < allocate.index("self.alloc(")
-    assert allocate.index("self.alloc(") < allocate.index("self.library.vocabulary_head_rows(")
+    assert allocate.index("self.allow_workspace_creation()?") < allocate.index("WorkspaceFactory {")
+    assert allocate.index("WorkspaceFactory {") < allocate.index("}.create(")
+    assert "Allocation::new" not in allocate and "HostAllocation::new" not in allocate
+    factory = engine.split("impl<'a> WorkspaceFactory", 1)[1].split("/// Byte census", 1)[0]
+    alloc_tagged = factory.split("fn alloc_tagged(", 1)[1].split("fn create(", 1)[0]
+    assert "Allocation::new(" in alloc_tagged
+    assert "self.alloc_tagged(bytes, Tag::workspace(" in factory
+    create = factory.split("fn create(", 1)[1]
+    assert create.index("self.alloc(VOCABULARY_HEAD_WORKSPACE)?") < create.index("self.library.vocabulary_head_rows(")
+    assert create.index("self.alloc(") < create.index("HostAllocation::new(")
+    # The only other construction site is the pre-admission diagnostic.
+    assert engine.count("WorkspaceFactory {") == 2
+    probe = engine.split("fn probe_local_moe_workspaces", 1)[1].split("/// Address pair", 1)[0]
+    assert "WorkspaceFactory {" in probe and "limits: Some(&limits)" in probe
+    startup = (root / "mod.rs").read_text().split("fn with_moe_engine_media<T>", 1)[1]
+    assert startup.index("probe_local_moe_workspaces(") < startup.index("no model weights or Ready")
+    assert startup.index("no model weights or Ready") < startup.index("into_admission()")
     admission = (ROOT / "rust/crates/cuteafd-loader/src/serving_capacity/qwen_graphs.rs").read_text()
     assert "let separate_mtp = inputs.prefill_shape.is_some() && inputs.mtp;" in admission
     assert '(Category::Workspace, "prefill MTP step", mtp_workspace)' in admission
@@ -278,11 +293,22 @@ def test_packed_qwen_metadata_is_uploaded_once_and_only_viewed_inside_layers():
 def test_qwen_joint_host_admission_precedes_lazy_allocations_on_every_layout():
     root = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
     engine = (root / "engine.rs").read_text()
-    for filename in ["mod.rs", "dual.rs"]:
-        startup = (root / filename).read_text()
-        assert startup.count("engine.admit_host_memory(args)?;") == 1
-        assert startup.index("engine.admit_host_memory(args)?;") < startup.index("crate::shared::memory_report::release_load_staging(&self.library)?;")
-        assert startup.index("engine.admit_host_memory(args)?;") < startup.index("let result = body(&engine);")
+    family = (root / "mod.rs").read_text()
+    single, moe = family.split("fn with_engine_media<T>", 1)[1].split("fn with_moe_engine_media<T>", 1)
+    moe = moe.split("fn local_mtp_experts", 1)[0]
+    dual = (root / "dual.rs").read_text().split("fn with_dual_engine<T>", 1)[1]
+    # Flash Next single/dual and the MoE shared startup are separate layout
+    # paths. A file-wide count can hide a missing gate in one path.
+    assert "return self.with_moe_engine_media(args, media, body)" in single
+    assert "return self.with_dual_engine(" in single
+    for layout, startup in [("single", single), ("dual", dual), ("moe", moe)]:
+        assert startup.count("engine.admit_host_memory(args)?;") == 1, layout
+        admit_at = startup.index("engine.admit_host_memory(args)?;")
+        assert startup.index("engine.admitted_host = Some(") < admit_at, layout
+        assert admit_at < startup.index("crate::shared::memory_report::release_load_staging(&self.library)?;"), layout
+        assert admit_at < startup.index("let result = body(&engine);"), layout
+        if layout in ("single", "moe"):
+            assert admit_at < startup.index("engine.prepare_prefill_units()?"), layout
 
     admit = engine[engine.index("    pub(super) fn admit_host_memory("):engine.index("    fn future_host_workspaces(")]
     assert "!self.host_memory_admitted" in admit

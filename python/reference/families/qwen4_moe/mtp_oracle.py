@@ -146,12 +146,18 @@ def write_capture(directory, captured, prompt, continuation):
 
 
 def inspect_pilot(directory, expected_digest=None):
-    import torch
-    from safetensors import safe_open
-    pilot_path = directory / "pilot.json"
-    if expected_digest is not None:
-        require(digest(pilot_path) == expected_digest, "pilot differs from its separately sealed receipt")
-    pilot = json.loads(pilot_path.read_bytes())
+    """Consume only a pilot authenticated by an independently sealed receipt."""
+    require(bool(expected_digest), "pilot inspection requires a separately sealed receipt")
+    payload = (directory / "pilot.json").read_bytes()
+    require(hashlib.sha256(payload).hexdigest() == expected_digest,
+            "pilot differs from its separately sealed receipt")
+    # Parse the exact bytes authenticated above; never reopen pilot.json here.
+    return _inspect_pilot_payload(directory, payload)
+
+
+def _inspect_pilot_payload(directory, payload):
+    """Validate authenticated or freshly produced payload; not an attestation."""
+    pilot = json.loads(payload)
     ident, source = pilot["snapshot_identity"], pilot["source_pin"]
     require(pilot["mode"] == "local-greedy-diagnostic" and pilot["generation_source"] == LOCK["checkpoint"]
             and pilot["mtp"] is False and pilot["score_geometry"] == "official-full", "wrong pilot source")
@@ -177,6 +183,10 @@ def inspect_pilot(directory, expected_digest=None):
             and info["first_generated_pair"] == len(prompt)-1, "wrong target row ordering")
     capture = directory / CAPTURE
     require(digest(capture) == info["sha256"], "target capture checksum mismatch")
+    # All metadata and the capture hash are checked before requiring vendor
+    # runtime dependencies. Invalid or unsealed inputs never reach Torch.
+    import torch
+    from safetensors import safe_open
     with safe_open(str(capture), framework="pt", device="cpu") as f:
         expected = {"target_pre_mixer": ("BF16", [n,8192]), "target_mrope": ("I64", [3,n]),
                     "target_token_ids": ("I64", [n]), "next_token_ids": ("I64", [n]),
@@ -190,7 +200,7 @@ def inspect_pilot(directory, expected_digest=None):
                 and f.get_tensor("generated_argmax_ids").tolist() == continuation, "wrong hidden-to-next-token alignment")
         require(torch.equal(f.get_tensor("target_mrope"), torch.arange(n).expand(3,-1)), "wrong absolute target positions")
     return {"scope": "target-inputs-only", "rows": n, "generated_pairs": len(continuation),
-            "pilot_sha256": digest(pilot_path), "capture_sha256": info["sha256"],
+            "pilot_sha256": hashlib.sha256(payload).hexdigest(), "capture_sha256": info["sha256"],
             "independent_mtp_forward": False, "strict_state_verified": False}
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference/families/qwen4_moe"))
@@ -40,8 +41,13 @@ class StateContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             (path/"pilot.json").write_bytes(b"{}")
-            with self.assertRaisesRegex(ValueError, "sealed receipt"):
-                mtp.inspect_pilot(path, hashlib.sha256(b"changed").hexdigest())
+            # Invalid pilot metadata is not a reference fixture. Even when
+            # vendor dependencies are unavailable, seal checks must win.
+            with patch.dict(sys.modules, {"torch": None, "safetensors": None}):
+                with self.assertRaisesRegex(ValueError, "sealed receipt"):
+                    mtp.inspect_pilot(path)
+                with self.assertRaisesRegex(ValueError, "sealed receipt"):
+                    mtp.inspect_pilot(path, hashlib.sha256(b"changed").hexdigest())
 
 
 @unittest.skipUnless(os.environ.get("QWEN4_REFERENCE_SNAPSHOT"), "requires actual official checkpoint/source")

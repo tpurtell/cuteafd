@@ -218,9 +218,15 @@ def run(args):
                      "generated_text": tokenizer.decode(continuation, skip_special_tokens=False)}
             if captured is not None:
                 pilot["mtp_target_inputs"] = mtp_oracle.write_capture(stage, captured, prompt, continuation)
-            (stage / "pilot.json").write_bytes(canonical(pilot) + b"\n")
+            payload = canonical(pilot) + b"\n"
+            (stage / "pilot.json").write_bytes(payload)
             if captured is not None:
-                mtp_oracle.inspect_pilot(stage)
+                # Producer-only validation of its own fresh private stage,
+                # before publication. This is not an independent pilot seal.
+                written = (stage / "pilot.json").read_bytes()
+                if written != payload:
+                    raise ValueError("fresh pilot payload changed before validation")
+                mtp_oracle._inspect_pilot_payload(stage, written)
         else:
             score_windows(model, manifest, stage, identity, source)
         stage.rename(args.out)
