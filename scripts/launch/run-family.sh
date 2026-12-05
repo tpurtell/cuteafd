@@ -1522,7 +1522,6 @@ if [[ "$family" == ergo ]]; then
     *) release_die "Ergo has no media execution owner" ;;
   esac
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Ergo requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "Ergo requires unrestricted prefill packing"
   [[ "$(get PREFILL_WAVES 1)" =~ ^[1-3]$ ]] || release_die "Ergo PREFILL_WAVES must be 1 to 3"
 fi
 if [[ "$family" == qwen3_5 ]]; then
