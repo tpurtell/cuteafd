@@ -160,7 +160,6 @@ impl ServeArgs {
             self.prefix.prefix_partial == Toggle::Off && !self.prefix.mimo_prefix_draft,
             "Ergo requires exact prefix without neural draft state"
         );
-        self.prefill_packing.require_unrestricted("Ergo")?;
         ensure!(
             self.draft_length.draft_context_window == 0,
             "Ergo has no speculator draft context window"
@@ -288,6 +287,7 @@ pub(super) struct RuntimeRequest<'a> {
     pub max_sequences: usize,
     pub decode_rows: DecodeRowsSetting,
     pub prefill: PrefillPlan,
+    pub packing: crate::shared::prefill_packing::PackingMode,
     pub kv: ErgoKvFormats,
     pub decode_graphs: bool,
     pub prefix: &'a PrefixArgs,
@@ -332,6 +332,7 @@ fn start(
         max_sequences: args.max_sequences,
         decode_rows: args.decode_rows,
         prefill,
+        packing: args.prefill_packing,
         kv,
         decode_graphs: graphs,
         prefix: &prefix,
@@ -872,7 +873,7 @@ pub(super) fn with_runtime<T>(
     )?;
     executor.prewarm_graphs()?;
     library.seal_sync_h2d_staging()?;
-    let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape)?;
+    let adapter = scheduler::Adapter::new(&cfg, &caches, readers, executor, shape, req.packing)?;
     let _ = req.snapshot;
     body(
         &cfg,
@@ -1096,9 +1097,15 @@ mod tests {
         invalid.extend(["--peers", "127.0.0.1:10000,127.0.0.1:10000"]);
         assert!(Cmd::try_parse_from(invalid)?.args.validate().is_err());
 
+        use crate::shared::prefill_packing::PackingMode;
+        assert_eq!(automatic.prefill_packing, PackingMode::Unrestricted);
         let mut exact_packing = base.to_vec();
         exact_packing.extend(["--prefill-packing", "exact"]);
-        assert!(Cmd::try_parse_from(exact_packing)?.args.validate().is_err());
+        let exact = Cmd::try_parse_from(exact_packing)?.args;
+        assert_eq!(exact.prefill_packing, PackingMode::Exact);
+        exact.validate()?;
+        // Exact packing keeps the default multi-wave prefill units.
+        assert_eq!(exact.prefill()?, automatic.prefill()?);
         Ok(())
     }
 
