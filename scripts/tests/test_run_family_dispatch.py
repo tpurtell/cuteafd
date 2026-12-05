@@ -8714,6 +8714,13 @@ def test_ergo_draft_configs_dispatch_through_run_family(tmp_path, variant, core_
         [],
     ),
     (
+        # Strict C1 == C4: exact packing keeps the multi-wave depth-three units.
+        "PREFILL_PACKING=exact\nPREFILL_WAVES=3\n",
+        ["--prefill-packing exact", "--prefill-waves 3"],
+        ["--prefill-waves 3"],
+        [],
+    ),
+    (
         "EMBEDDING=host\nGPU_GRAPH_RESERVE=512MiB\nGPU_GRAPH_RESERVE_EXTRA=64MiB\nDECODE_GRAPHS=off\n",
         ["--embedding-placement host", "--decode-graphs false"],
         ["--embedding-placement host", "--decode-graphs off"],
@@ -8750,7 +8757,6 @@ def test_ergo_launch_overrides_forward_to_plan_and_serve(tmp_path, extra, serve_
     ("SWA_KV_CACHE=i4\n", "is not a ergo KV cache format"),
     ("MLA_KV_CACHE=fp8\n", "MLA_KV_CACHE does not apply to ergo"),
     ("DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to ergo"),
-    ("PREFILL_PACKING=exact\n", "Ergo requires unrestricted prefill packing"),
     ("PREFILL_WAVES=4\n", "Ergo PREFILL_WAVES must be 1 to 3"),
     ("DECODE_LANES=2\n", "Ergo supports one decode lane"),
     ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ergo"),

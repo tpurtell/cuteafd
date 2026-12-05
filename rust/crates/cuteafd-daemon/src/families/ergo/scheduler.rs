@@ -4,7 +4,7 @@
 pub(crate) use super::prefix::Placement;
 use super::prefix::{ErgoPrefix, RankCache};
 use crate::shared::{
-    prefill_packing::{self, Limits, MemberOutcome},
+    prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
     prefix::{CudaCopyEngine, PrefixArgs, Reader},
     probe,
@@ -287,12 +287,22 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     }
 }
 
+/// Ergo attests no coordinator or Spark expert packed-route cap, so `exact`
+/// takes the shared fail-closed cap of zero rows: the common scheduler forms
+/// singleton groups and each request prefills alone through `prefill_device`
+/// and its own depth-three units, the path it takes at C1. `unrestricted`
+/// keeps the admitted unit as the pack cap.
+fn exact_packed_cap(mode: PackingMode) -> Option<usize> {
+    (mode == PackingMode::Exact).then_some(0)
+}
+
 pub(crate) struct Adapter<'r, 'a, E: Execution<'a>> {
     cfg: &'r ErgoConfig,
     caches: &'r [RankCache<'a>],
     readers: Vec<Vec<Reader>>,
     execution: RefCell<E>,
     shape: Shape,
+    packing: PackingMode,
     profile: RefCell<[f64; 2]>,
 }
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
@@ -302,11 +312,16 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         readers: Vec<Vec<Reader>>,
         execution: E,
         shape: Shape,
+        packing: PackingMode,
     ) -> Result<Self> {
         shape.validate()?;
         ensure!(
             (1..=2).contains(&caches.len()) && readers.len() == caches.len(),
             "Ergo adapter rank/stream owner geometry"
+        );
+        prefill_packing::log_mode(
+            packing,
+            exact_packed_cap(packing).unwrap_or(shape.unit_rows),
         );
         Ok(Self {
             cfg,
@@ -314,6 +329,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             readers,
             execution: RefCell::new(execution),
             shape,
+            packing,
             profile: RefCell::new([0.; 2]),
         })
     }
@@ -612,13 +628,19 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn packed_limits(&self) -> Option<Limits> {
         Some(self.execution.borrow().packed_limits())
     }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(exact_packed_cap(self.packing))
+    }
     fn prefill_packed(
         &self,
         sequences: &mut [common::PrefillSeq<'_, Self::Placement, Self::Draft>],
         pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
-        let limits = self.packed_limits().context("Ergo packed limits missing")?;
+        // The capped limits: under `exact` every pack refuses here (fail closed).
+        let limits = self
+            .checked_packed_limits()?
+            .context("Ergo packed limits missing")?;
         validate_packed_sequences(sequences, pool, self.shape.slots, &limits)?;
         self.submit(|e| e.prefill_packed(sequences, on_logits))
     }
@@ -887,6 +909,119 @@ mod tests {
         let huge = vec![3u32; 90];
         seqs[1].tokens = &huge;
         assert!(validate_packed_sequences(&seqs, &pool, 4, &limits).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_packing_runs_each_request_alone_through_its_depth_three_units() -> Result<()> {
+        let shape = Shape {
+            unit_rows: 2752,
+            waves: 3,
+            context: 1 << 20,
+            slots: 16,
+            decode_rows: 64,
+            host_prefix_bytes: 0,
+        };
+        // The execution's admitted pack limits, capped as the shared
+        // `checked_packed_limits` caps them by `coordinator_packed_cap`.
+        let admitted = Limits {
+            rows: shape.unit_rows,
+            chunk_rows: shape.unit_rows,
+            max_context: shape.context,
+            taps: None,
+        };
+        let capped = |mode| {
+            let mut limits = admitted;
+            if let Some(cap) = exact_packed_cap(mode) {
+                limits.rows = limits.rows.min(cap);
+            }
+            limits
+        };
+        assert_eq!(exact_packed_cap(PackingMode::Unrestricted), None);
+        assert_eq!(exact_packed_cap(PackingMode::Exact), Some(0));
+        assert_eq!(capped(PackingMode::Unrestricted), admitted);
+        // Four C4 prompts: short ones that unrestricted packs together, and
+        // one longer than a unit that only ever runs alone.
+        let chunks = [(0, 40), (0, 700), (128, 1), (0, 2752)];
+        let groups = |mode| {
+            prefill_packing::groups(chunks.len(), |range| {
+                prefill_packing::plan(&chunks[range], &capped(mode)).is_ok()
+            })
+        };
+        assert_eq!(groups(PackingMode::Unrestricted), [0..3, 3..4]);
+        assert_eq!(groups(PackingMode::Exact), [0..1, 1..2, 2..3, 3..4]);
+        // Exact admits no pack at all, even of one member: the scheduler
+        // sends singletons to `prefill_device`, never to `prefill_packed`.
+        for chunk in chunks {
+            assert!(prefill_packing::plan(&[chunk], &capped(PackingMode::Exact)).is_err());
+        }
+        // A lone request keeps the default multi-wave depth-three units, the
+        // same units at C1 and C4.
+        let units = shape.units(8257, 64)?;
+        assert_eq!(
+            units
+                .iter()
+                .map(|u| (u.rows.clone(), u.slot))
+                .collect::<Vec<_>>(),
+            [
+                (0..2752, 0),
+                (2752..5504, 1),
+                (5504..8256, 2),
+                (8256..8257, 0)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_packed_submission_refuses_every_pack() -> Result<()> {
+        let mut pool = RefPagePool::new(32, 64);
+        let mut p_a = Placement {
+            slot: 0,
+            pages: pool.alloc(2)?,
+            len: 0,
+        };
+        let mut p_b = Placement {
+            slot: 1,
+            pages: pool.alloc(2)?,
+            len: 0,
+        };
+        let (mut d0, mut d1) = (NoDraft, NoDraft);
+        let (t_a, t_b) = (vec![1u32; 40], vec![2u32; 50]);
+        let seqs = [
+            common::PrefillSeq {
+                placement: &mut p_a,
+                tokens: &t_a,
+                start: 0,
+                next: None,
+                draft: &mut d0,
+                neural: false,
+            },
+            common::PrefillSeq {
+                placement: &mut p_b,
+                tokens: &t_b,
+                start: 0,
+                next: None,
+                draft: &mut d1,
+                neural: false,
+            },
+        ];
+        let admitted = Limits {
+            rows: 2752,
+            chunk_rows: 2752,
+            max_context: 1024,
+            taps: None,
+        };
+        assert_eq!(
+            validate_packed_sequences(&seqs, &pool, 4, &admitted)?.len(),
+            2
+        );
+        let exact = Limits {
+            rows: exact_packed_cap(PackingMode::Exact).unwrap(),
+            ..admitted
+        };
+        assert!(validate_packed_sequences(&seqs, &pool, 4, &exact).is_err());
+        assert!(validate_packed_sequences(&seqs[..1], &pool, 4, &exact).is_err());
         Ok(())
     }
 }

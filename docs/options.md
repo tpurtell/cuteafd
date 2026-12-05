@@ -701,7 +701,11 @@ independently accept `bf16` or `i8` (`i4` is refused). `ATTENTION_PLACEMENT`
 accepts `auto` or `heads` (`context` and `layers` are refused). `EMBEDDING`
 defaults to automatic GPU/host admission when unset and accepts explicit `gpu`
 or `host`. `DECODE_ROWS` accepts `auto` or an integer up to 64; `PREFILL_WAVES`
-accepts `1` to `3`; `PREFILL_PACKING` requires `unrestricted`; `GRAPH_PREWARM`
+accepts `1` to `3`; `PREFILL_PACKING=unrestricted|exact` defaults to
+`unrestricted`. Ergo attests no coordinator or Spark expert packed-route cap,
+so `exact` packs nothing: each request prefills alone through its own
+multi-wave depth-three units, the path it takes at C1, as strict `C1 == C4`
+checks need. `GRAPH_PREWARM`
 defaults to `on`: startup runs scratch decode steps for every reachable decode row bucket
 until no new graph is captured (`off` skips this rank-local prewarm; every Ergo
 graph segment is rank-local). Decode graphs are charged the provisional,

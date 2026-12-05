@@ -601,6 +601,18 @@ def test_ergo_kv_caches_and_attention_placement_are_documented():
     assert ATTENTION["layers"]["Ergo"] == "✗"
 
 
+def test_ergo_documents_exact_prefill_packing_as_singletons():
+    section = DOC.read_text().split("### Amazon Ergo", 1)[1].split("\n### ", 1)[0]
+    prose = " ".join(section.split())
+    assert "`PREFILL_PACKING=unrestricted|exact` defaults to `unrestricted`" in prose
+    assert "each request prefills alone" in prose and "multi-wave depth-three units" in prose
+    assert "strict `C1 == C4`" in prose
+    assert "`PREFILL_PACKING` requires `unrestricted`" not in prose
+    assert MATRIX["PREFILL_PACKING"]["Ergo"]
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert "Ergo requires unrestricted prefill packing" not in launcher
+
+
 def test_ernie_api_surface_documents_tools_gateway_and_constrained_limits():
     section = DOC.read_text().split("Serving listens on `ADDR=0.0.0.0:8000`", 1)[1].split("KV caches.", 1)[0]
     for phrase in ["API_KEY_FILE", "ADDR=127.0.0.1:8000", "tool calling", "structured", "/v1/realtime", "image and audio input are not",
