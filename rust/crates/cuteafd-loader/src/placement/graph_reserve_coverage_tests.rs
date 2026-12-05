@@ -21,8 +21,18 @@ fn family_of(name: &str) -> Option<GraphFamily> {
     })
 }
 
-fn model_family(model: &str) -> GraphFamily {
+/// Example config classification: calibrated `GraphFamily`, or a private
+/// planned family whose decode graphs remain receipt-gated until measured.
+enum ExampleGraphFamily {
+    Calibrated(GraphFamily),
+    ReceiptGated(&'static str),
+}
+
+fn model_family(model: &str) -> ExampleGraphFamily {
     let name = model.rsplit('/').next().unwrap().to_ascii_lowercase();
+    if name.starts_with("qwen4-35b-a3b") {
+        return ExampleGraphFamily::ReceiptGated("qwen4_moe");
+    }
     let family = [("muse-spark", "muse_spark"), ("kimi-k3", "kimi_k3"), ("mimo-v2", "mimo_v2"),
         ("step-5", "step5"), ("deepseek-v4.1", "deepseek_v41"), ("deepseek-v4-", "deepseek_v4"),
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
@@ -31,7 +41,7 @@ fn model_family(model: &str) -> GraphFamily {
         ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))
         .unwrap_or_else(|| panic!("example config MODEL_ID {model} has no graph family; add it here"));
-    family_of(family).unwrap()
+    ExampleGraphFamily::Calibrated(family_of(family).unwrap())
 }
 
 /// (family, coordinator ranks, Sparks attached) the launcher admits: every
@@ -66,7 +76,9 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
         let model = get("MODEL_ID").unwrap_or_else(|| panic!("{relative}: MODEL_ID"));
         let ranks = get("RTX_GPUS").and_then(|v| v.parse().ok()).unwrap_or(1);
         let sparks = get("SPARK_COUNT").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0;
-        let family = model_family(&model);
+        let ExampleGraphFamily::Calibrated(family) = model_family(&model) else {
+            continue;
+        };
         let name = family_of_name(family);
         out.insert((name.to_string(), ranks, sparks));
     }
@@ -77,6 +89,29 @@ fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
         "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
+}
+
+#[test]
+fn qwen4_moe_draft_configs_are_not_aliased_to_flashnext_graph_family() {
+    assert!(matches!(
+        model_family("Qwen/Qwen4-35B-A3B-FP8"),
+        ExampleGraphFamily::ReceiptGated("qwen4_moe")
+    ));
+    assert!(matches!(
+        model_family("Qwen/Qwen3.8-Flash-Next"),
+        ExampleGraphFamily::Calibrated(GraphFamily::Qwen4)
+    ));
+    for key in [
+        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::Single0Spark,
+        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::SingleSparks,
+        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::Dual0Spark,
+        crate::serving_capacity::qwen_graphs::QwenGraphShapeKey::DualSparks,
+    ] {
+        for rank in 0..key.owners() {
+            assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_working_set(key, rank).is_none());
+            assert!(crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve(key, rank).is_err());
+        }
+    }
 }
 
 #[test]

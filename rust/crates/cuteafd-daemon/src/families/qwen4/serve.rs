@@ -268,7 +268,11 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
 fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: usize)
     -> Result<(Qwen4Prefix<'e, 'a>, PrefixCache<CudaCopyEngine<'a>, super::prefix::Frontier>)> {
     let entries = args.prefix_cache_entries;
-    anyhow::ensure!(args.prefix_partial == Toggle::Off, "Qwen 3.8 Flash Next restores exact snapshots only (GDN state)");
+    let label = match engine.cfg.architecture {
+        cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
+        cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
+    };
+    anyhow::ensure!(args.prefix_partial == Toggle::Off, "{label} restores exact snapshots only (GDN state)");
     let family = Qwen4Prefix::new(engine, |mark| args.mark_rule(lanes).slots(mark))?;
     let host = engine.host_prefix_config.clone().map(|config|
         CudaCopyEngine::registered_owned(engine.library, family.snapshot_owners()).map(|copy| (config, copy)))
@@ -278,9 +282,9 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
     let cache = PrefixCache::new(layout, config, host)?;
-    tracing::info!(entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,
+    tracing::info!(family = engine.cfg.family_id(), entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,
         pages = layout.pages, page_rows = layout.page_rows, kv_format = %engine.kv_format, host_bytes, points = ?args.points(),
-        "Qwen 3.8 Flash Next prefix cache");
+        "{label} prefix cache");
     cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64, Some((layout.pages * layout.page_rows) as u64), layout.pages as u64,
         &cuteafd_engine::prefix::PrefixFamily::record_format(&family).to_string(), host_bytes);
     Ok((family, cache))

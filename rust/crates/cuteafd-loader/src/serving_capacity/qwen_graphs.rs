@@ -18,6 +18,10 @@ pub const QWEN_UNIT_PAGES: usize = 4;
 /// executables for 5,102,370,816 B on SM120 PRO (152,683.31 B each). The device
 /// cache replaces this initial bootstrap estimate with observed topology growth.
 pub const QWEN_GRAPH_BYTES_PER_GRAPH: u64 = 152_684;
+/// Initial per-executable bootstrap estimate for `qwen4_moe` before the first
+/// observed topology capture replaces it on device. Kept separate from
+/// FlashNext's `QWEN_GRAPH_BYTES_PER_GRAPH` so calibrated values do not alias.
+pub const QWEN4_MOE_GRAPH_BYTES_PER_GRAPH: u64 = 152_684;
 
 /// The resolved capture shape: how many devices own layers, and whether Sparks
 /// are attached. Routed experts run outside `qwen4.segment` replay, so 0-Spark
@@ -98,6 +102,27 @@ pub fn qwen_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
     -> Result<crate::placement::graph_reserve::Resolved, String> {
     let measured = qwen_working_set(key, rank)
         .ok_or_else(|| format!("Qwen {key:?} graph reserve has no rank {rank}"))?;
+    crate::placement::graph_reserve::current_working_set(rank, measured)
+        .map_err(|error| error.to_string())
+}
+
+/// Measured exact-row C1 working-set census inputs for `qwen4_moe` (40 layers /
+/// 41 segments, BF16 core + W8A8 experts). Returns `None` until SM120 `GRAPH_TRACE`
+/// calibration closes; never silently aliases FlashNext's 48-layer/49-segment EXL3
+/// working sets (`SINGLE_WORKING_SET` / `DUAL_WORKING_SET`).
+pub fn qwen4_moe_working_set(_key: QwenGraphShapeKey, _rank: usize)
+    -> Option<crate::placement::graph_reserve::WorkingSet> {
+    None
+}
+
+/// Fail-closed working-set resolver for `qwen4_moe`. Live `qwen4_moe` decode graphs
+/// must supply admitted `GraphWorkingSetReceipt` reserves from `QwenMoe` until
+/// calibrated working sets are checked into `qwen4_moe_working_set`.
+pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
+    -> Result<crate::placement::graph_reserve::Resolved, String> {
+    let measured = qwen4_moe_working_set(key, rank).ok_or_else(|| {
+        format!("Qwen4 MoE {key:?} rank {rank} graph working set is uncalibrated; requires admitted QwenMoe GraphWorkingSetReceipt")
+    })?;
     crate::placement::graph_reserve::current_working_set(rank, measured)
         .map_err(|error| error.to_string())
 }
@@ -200,6 +225,31 @@ mod owner_graph_tests {
     fn qwen_owner_segments_refuse_unsupported_topologies() {
         for owners in [vec![], vec![1], vec![0, 2], vec![0, 1, 0], vec![0, 1, 0, 1]] {
             assert!(qwen_graph_segments(&owners).is_none());
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_graph_calibration_is_distinct_from_flashnext_and_fails_closed() {
+        // 40-layer Qwen4 MoE produces 41 segments (distinct from FlashNext's 48 -> 49).
+        assert_eq!(qwen_graph_segments(&[0; 40]), Some(vec![41]));
+        for cut in [1, 20, 39] {
+            let owners: Vec<_> = (0..40).map(|layer| usize::from(layer >= cut)).collect();
+            let segments = qwen_graph_segments(&owners).unwrap();
+            assert_eq!(segments, vec![cut as u64 + 1, (40 - cut) as u64]);
+            assert_eq!(segments.iter().sum::<u64>(), 41);
+        }
+        // Uncalibrated Qwen4 MoE must never silently borrow FlashNext working sets.
+        for key in [
+            QwenGraphShapeKey::Single0Spark,
+            QwenGraphShapeKey::SingleSparks,
+            QwenGraphShapeKey::Dual0Spark,
+            QwenGraphShapeKey::DualSparks,
+        ] {
+            for rank in 0..key.owners() {
+                assert_eq!(qwen4_moe_working_set(key, rank), None);
+                let err = qwen4_moe_resolve_reserve(key, rank).unwrap_err();
+                assert!(err.contains("Qwen4 MoE") && err.contains("uncalibrated"), "{err}");
+            }
         }
     }
 }

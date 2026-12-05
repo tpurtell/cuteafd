@@ -1704,6 +1704,9 @@ impl Opened {
             "Qwen4 MoE admitted phase ledger"
         );
         cuteafd_loader::placement::reserve::log_plan(&solved, "qwen4_moe");
+        if plan.mtp {
+            crate::shared::draft::report::publish(admission::moe_mtp_report(&plan.devices, &solved)?);
+        }
         admission::publish_reconciliation_for_family("qwen4_moe", args, &inventory.gpus, &solved, plan.shape.sparks)?;
         inventory.record("qwen4_moe", &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>());
         cuteafd_bench::context::ResolvedSettings::placement(&exec.placement).publish();

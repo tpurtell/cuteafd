@@ -9,14 +9,15 @@ FAMILY = ROOT / "rust/crates/cuteafd-daemon/src/families/qwen4"
 def test_qwen4_site_flags_match_checked_in_classification():
     classification = (FAMILY / "graph_spanning.rs").read_text()
     classes = dict(re.findall(r'\("([^"]+)", Scope::(Local|Declared|Spanning),', classification))
-    assert classes == {"qwen4.segment": "Local"}
+    assert classes == {"qwen4.segment": "Local", "qwen4_moe.segment": "Local"}
     engine = (FAMILY / "engine.rs").read_text()
     configure = engine.split("pub fn configure_graph_cache(", 1)[1].split("fn visit_graphs(", 1)[0]
     observer = engine.split("fn visit_graphs(", 1)[1].split("fn graph_completed(", 1)[0]
-    assert 'spans_devices: super::graph_spanning::spans("qwen4.segment"),' in configure
-    assert 'super::graph_spanning::spans("qwen4.segment"), bank)?' in observer
+    for site in ("qwen4.segment", "qwen4_moe.segment"):
+        assert f'spans_devices: super::graph_spanning::spans("{site}"),' in configure
+        assert f'super::graph_spanning::spans("{site}"), bank)?' in observer
+        assert f'("{site}", Scope::Local,' in classification
     assert "self.gdn_banks.len() > 1" not in configure + observer
-    assert '("qwen4.segment", Scope::Local,' in classification
     assert 'assert!(super::spans("new-unreviewed-site"))' in classification
 
 

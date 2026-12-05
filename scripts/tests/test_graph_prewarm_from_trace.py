@@ -966,6 +966,35 @@ def test_qwen_family_requires_shape_argument():
         MODULE.generate([qwen_trace()], "qwen4")
 
 
+def test_qwen4_moe_prewarm_filters_its_own_site_prefix_and_cli(tmp_path):
+    import subprocess
+    import sys
+    moe_trace = qwen_trace()
+    for graph in moe_trace["graphs"]:
+        graph["site"] = "qwen4_moe.segment"
+    # FlashNext sites must not contaminate qwen4_moe traces and vice versa.
+    with pytest.raises(ValueError):
+        MODULE.generate_qwen([qwen_trace()], "single_0spark", family="qwen4_moe")
+    with pytest.raises(ValueError):
+        MODULE.generate_qwen([moe_trace], "single_0spark", family="qwen4")
+
+    generated = MODULE.generate_qwen([moe_trace], "single_0spark", family="qwen4_moe")
+    assert generated["shape"] == "single_0spark"
+    assert len(generated["reserve_base_bytes"]) == 1 and generated["reserve_base_bytes"][0] > 0
+
+    trace_path = tmp_path / "qwen4_moe_trace.json"
+    out_path = tmp_path / "qwen4_moe_out.json"
+    trace_path.write_text(json.dumps(moe_trace))
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--family", "qwen4_moe", "--shape", "single_0spark",
+         "--trace", str(trace_path), "--output", str(out_path)],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    written = json.loads(out_path.read_text())
+    assert written == generated
+
+
 def v4_shape(rows, width, attention="c4"):
     return (f'GraphKey {{ layer: 3, rows: {rows}, chunked: false, attention: "{attention}", '
             f'table_width: {width}, table_stride: {width}, previous: 0, '

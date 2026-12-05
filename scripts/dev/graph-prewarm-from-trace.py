@@ -1490,8 +1490,8 @@ def qwen_replay(graph):
     return int(replay)
 
 
-def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None):
-    """One `QwenShapePrewarm` object for a resolved capture shape.
+def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None, family="qwen4"):
+    """One `QwenShapePrewarm` object for a resolved capture shape (`qwen4` or `qwen4_moe`).
 
     Only identities with at least one replay can be selected: a capture is an
     event, not demand, so a shape captured once and never replayed stays lazy
@@ -1533,11 +1533,12 @@ def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None):
     devices = sorted(devices)
     if len(devices) != owners:
         raise ValueError(f"{shape} needs {owners} device traces, found {devices}")
+    site_prefix = f"{family}."
     styles = {QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"]) is not None
               for _, trace in latest.values() for graph in trace["graphs"]
-              if graph["site"].startswith("qwen4.")}
+              if graph["site"].startswith(site_prefix)}
     if len(styles) != 1:
-        raise ValueError("Qwen traces must use one graph-key format")
+        raise ValueError(f"{family} traces must use one graph-key format")
     normalized = True in styles
 
     def compatible(key, graph, step):
@@ -1554,7 +1555,7 @@ def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None):
     # selected (#1652).
     for device, (_, trace) in latest.items():
         for graph in trace["graphs"]:
-            if not graph["site"].startswith("qwen4."):
+            if not graph["site"].startswith(site_prefix):
                 continue
             geometry = qwen_geometry(graph)
             identity = (device, graph["site"], graph.get("bank", 0),
@@ -2229,21 +2230,21 @@ def generate_step5(traces, layout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True,
-                        choices=sorted((*SITE_PREFIX, "glm5_flash", "qwen4", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash")))
+                        choices=sorted((*SITE_PREFIX, "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash")))
     parser.add_argument("--layout",
                         help="coordinator layout the trace was recorded on (glm5, mistral_large4, deepseek_v41), "
                              "or the deepseek_v4 layout key to replace in --list")
     parser.add_argument("--list", type=Path,
                         help="deepseek_v4 only: checked-in prewarm list the layout is replaced in")
     parser.add_argument("--shape", choices=QWEN_SHAPES,
-                        help="qwen4 resolved capture shape (owner count, Sparks attached)")
+                        help="qwen4 / qwen4_moe resolved capture shape (owner count, Sparks attached)")
     parser.add_argument("--prefill-rows", type=int, help="V4.1 exact current full prefill chunk width")
     parser.add_argument("--trace", action="append", required=True,
                         help="PATH, LAYOUT=PATH for GLM Flash, or BAND:CYCLES=RANK0.json[,RANK1.json] for Inkling (repeatable)")
     parser.add_argument("--output", type=Path,
-                        help="write the generated object here (one shape for qwen4, the list otherwise)")
+                        help="write the generated object here (one shape for qwen4 / qwen4_moe, the list otherwise)")
     parser.add_argument("--merge", type=Path,
-                        help="qwen4 only: install the generated shape into this prewarm list in place")
+                        help="qwen4 / qwen4_moe only: install the generated shape into this prewarm list in place")
     parser.add_argument("--coverage", type=float, default=0.999)
     parser.add_argument("--pin-frequency", type=float, default=0.9, help="schema 1 legacy frequency threshold")
     parser.add_argument("--ranks", type=int, help="MiMo/Kimi/Inkling physical coordinator ranks")
@@ -2255,12 +2256,12 @@ def main():
     heat_rows = []
     summary = {}
     arenas = []
-    if args.family == "qwen4" and args.shape is None:
-        parser.error("--shape is required for qwen4")
-    if args.family != "qwen4" and args.shape is not None:
-        parser.error("--shape applies only to qwen4")
-    if args.family != "qwen4" and args.merge is not None:
-        parser.error("--merge applies only to qwen4")
+    if args.family in ("qwen4", "qwen4_moe") and args.shape is None:
+        parser.error(f"--shape is required for {args.family}")
+    if args.family not in ("qwen4", "qwen4_moe") and args.shape is not None:
+        parser.error("--shape applies only to qwen4 and qwen4_moe")
+    if args.family not in ("qwen4", "qwen4_moe") and args.merge is not None:
+        parser.error("--merge applies only to qwen4 and qwen4_moe")
     if (args.family == "deepseek_v4") != (args.list is not None):
         parser.error("--list applies only to deepseek_v4")
     if args.family == "deepseek_v4" and args.layout is None:
@@ -2313,9 +2314,9 @@ def main():
                 raise ValueError("kimi_k3 needs --ranks and --layout")
             result = generate_kimi([json.loads(Path(path).read_text()) for path in args.trace],
                                    args.ranks, args.layout, args.coverage, report, core=args.variant)
-        elif args.family == "qwen4":
+        elif args.family in ("qwen4", "qwen4_moe"):
             traces = [json.loads(Path(spec).read_text()) for spec in args.trace]
-            result = generate_qwen(traces, args.shape, args.coverage, report, summary)
+            result = generate_qwen(traces, args.shape, args.coverage, report, summary, family=args.family)
         elif args.family == "deepseek_v4":
             result = generate_deepseek_v4([json.loads(Path(spec).read_text()) for spec in args.trace],
                                           layout, json.loads(args.list.read_text()),
@@ -2352,7 +2353,7 @@ def main():
         for pin in report:
             print("pin " + json.dumps(pin, sort_keys=True))
         return
-    if args.family == "qwen4":
+    if args.family in ("qwen4", "qwen4_moe"):
         print(f"{result['shape']}: {len(result['trace']['entries'])} shapes; "
               f"base={result['reserve_base_bytes']} extra={result['reserve_extra_bytes']} bytes; "
               f"pinned={sum(entry['pin'] for entry in result['trace']['entries'])}; "

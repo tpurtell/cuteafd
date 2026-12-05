@@ -53,6 +53,9 @@ impl Family for Qwen4Moe {
     fn id(&self) -> &'static str {
         "qwen4_moe"
     }
+    fn media_cache_headroom(&self) -> bool {
+        true
+    }
     fn runtime(&self) -> RuntimeStatus {
         RuntimeStatus::Planned
     }
@@ -158,6 +161,37 @@ impl FamilyModel for Model {
         options: &mut crate::plan::layout::LayoutOptions, requested: crate::plan::ExpertPlacement)
         -> Option<anyhow::Result<cuteafd_core::memory_layout::MemoryLayout>> {
         Some(Ok(placement::layout(&self.cfg, input, report, options, requested)))
+    }
+
+    fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
+        -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
+        use crate::serving_capacity::{
+            qwen_cache_geometry_rows, qwen_graphs::qwen_cache_geometry_placed_rows, CacheGeometryError,
+        };
+        if !(1..=2).contains(&options.coordinator_ranks) || options.native_mtp_layers > 1 {
+            return Err(CacheGeometryError::Unsupported {
+                family: "qwen4_moe",
+                what: "supports 1 or 2 coordinator ranks and at most one native MTP layer",
+            });
+        }
+        let mtp = options.native_mtp_layers == 1;
+        if options.coordinator_ranks == 1 {
+            qwen_cache_geometry_rows(&self.cfg, self.cfg.layers, mtp, options.qwen_kv, 64)
+                .map_err(|error| CacheGeometryError::Unsupported {
+                    family: "qwen4_moe",
+                    what: if error.to_string().contains("kv") { "unsupported Qwen4 MoE KV format" } else { "invalid Qwen4 MoE cache geometry" },
+                })
+                .map(Some)
+        } else {
+            let cut = self.cfg.layers / 2;
+            let owners: Vec<_> = (0..self.cfg.layers).map(|layer| usize::from(layer >= cut)).collect();
+            qwen_cache_geometry_placed_rows(&self.cfg, &owners, mtp, options.qwen_kv, 64)
+                .map_err(|_| CacheGeometryError::Unsupported {
+                    family: "qwen4_moe",
+                    what: "invalid Qwen4 MoE dual-rank cache geometry",
+                })
+                .map(Some)
+        }
     }
 
     fn accepts(&self, role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {

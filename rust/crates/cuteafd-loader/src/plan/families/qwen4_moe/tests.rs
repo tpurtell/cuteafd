@@ -43,6 +43,44 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     assert_eq!((limits.max_waves, limits.max_unit_rows, limits.capacities), (1, 4096, &CAPACITIES[..]));
     assert!(family.optional(Component::Speculator) && family.optional(Component::Vision));
     assert!(!family.optional(Component::RoutedExpert));
+    assert!(family.media_cache_headroom());
+}
+
+#[test]
+fn cache_geometry_covers_1rtx_2rtx_mtp_and_all_five_kv_formats() {
+    use crate::serving_capacity::{CacheOptions, KvPlacement};
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+    let model = QWEN4_MOE.open(&checkpoint(official())).unwrap();
+    for &kv in GqaRowServingLayout::ALL {
+        for mtp in [0usize, 1] {
+            let mut opts = CacheOptions::default();
+            opts.coordinator_ranks = 1;
+            opts.native_mtp_layers = mtp;
+            opts.qwen_kv = kv;
+            let single = model.cache_geometry(opts).unwrap().expect("1-RTX cache geometry");
+            assert_eq!(single.ranks.len(), 1);
+            assert!(single.ranks[0].persistent_unit_bytes > 0);
+
+            opts.coordinator_ranks = 2;
+            let dual = model.cache_geometry(opts).unwrap().expect("2-RTX cache geometry");
+            assert_eq!(dual.ranks.len(), 2);
+            assert_eq!(dual.placement, KvPlacement::PartitionedLayers);
+            assert_eq!(
+                dual.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(),
+                single.ranks[0].persistent_unit_bytes
+            );
+            assert_eq!(
+                dual.ranks.iter().map(|r| r.active_state_per_sequence_bytes).sum::<u64>(),
+                single.ranks[0].active_state_per_sequence_bytes
+            );
+        }
+    }
+    let mut bad_ranks = CacheOptions::default();
+    bad_ranks.coordinator_ranks = 3;
+    assert!(model.cache_geometry(bad_ranks).is_err());
+    let mut bad_mtp = CacheOptions::default();
+    bad_mtp.native_mtp_layers = 2;
+    assert!(model.cache_geometry(bad_mtp).is_err());
 }
 
 #[test]

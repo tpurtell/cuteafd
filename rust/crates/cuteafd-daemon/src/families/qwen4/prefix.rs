@@ -56,13 +56,21 @@ pub(crate) struct Qwen4Prefix<'e, 'a> {
 type Copies = Vec<(usize, CuteafdDeviceBuffer, CuteafdDeviceBuffer)>;
 
 impl<'e, 'a> Qwen4Prefix<'e, 'a> {
+    fn label(engine: &Qwen4Engine<'_>) -> &'static str {
+        match engine.cfg.architecture {
+            cuteafd_loader::families::qwen4::config::Qwen4Architecture::Moe => "Qwen4 MoE",
+            cuteafd_loader::families::qwen4::config::Qwen4Architecture::FlashNext => "Qwen 3.8 Flash Next",
+        }
+    }
+
     /// Resolve the real owner geometry without allocating the mark arenas.
     pub(super) fn geometry(engine: &Qwen4Engine<'_>) -> Result<FamilyLayout> {
+        let label = Self::label(engine);
         let paged = engine.paged_buffers();
-        ensure!(!paged.is_empty(), "Qwen 3.8 Flash Next without a full-attention layer");
+        ensure!(!paged.is_empty(), "{label} without a full-attention layer");
         let regions = engine.snapshot_regions(0);
         let mark = MarkLayout::new(&regions.iter().map(|r| (r.device_id, r.bytes)).collect::<Vec<_>>())?;
-        ensure!(mark.bytes > 0, "Qwen 3.8 Flash Next without GDN state");
+        ensure!(mark.bytes > 0, "{label} without GDN state");
         Ok(FamilyLayout { page_rows: UNIT_ROWS, pages: engine.pool_pages,
             page_bytes: paged.len() * (UNIT_ROWS * (engine.kv_record_bytes + KEY_BYTES) + POOL_PAGE_BYTES),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
@@ -72,8 +80,9 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     /// The family over `engine`'s buffers with a device arena of `slots(mark_bytes)` marks.
     pub fn new(engine: &'e Qwen4Engine<'a>, slots: impl FnOnce(usize) -> usize) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("prefix");
+        let label = Self::label(engine);
         let paged = engine.paged_buffers();
-        ensure!(!paged.is_empty(), "Qwen 3.8 Flash Next without a full-attention layer");
+        ensure!(!paged.is_empty(), "{label} without a full-attention layer");
         let state_regions = engine.snapshot_regions(0);
         for buffer in paged.iter().flatten().chain(&state_regions) {
             engine.state_stream(buffer.device_id)?;
@@ -85,7 +94,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }
         let mark_layout = MarkLayout::new(&state_regions.iter().map(|r| (r.device_id, r.bytes)).collect::<Vec<_>>())?;
         let mark_bytes = mark_layout.bytes;
-        ensure!(mark_bytes > 0, "Qwen 3.8 Flash Next without GDN state");
+        ensure!(mark_bytes > 0, "{label} without GDN state");
         let slots = slots(mark_bytes);
         let arenas = if slots == 0 { Vec::new() } else {
             mark_layout.owners.iter().map(|&(id, bytes)| {
@@ -266,7 +275,8 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Qwen4Placement, len: usize) -> Result<(), BoxError> {
         let Some(slot) = mark else {
-            return Err("Qwen 3.8 Flash Next restores exact snapshots with their GDN state".into());
+            let label = Self::label(self.engine);
+            return Err(format!("{label} restores exact snapshots with their GDN state").into());
         };
         if len == 0 || len.div_ceil(UNIT_ROWS) > placement.units.len() {
             return Err(format!("restore of {len} rows into {} units", placement.units.len()).into());
@@ -821,7 +831,7 @@ mod rollback_tests {
     fn a_failed_restore_cannot_leave_a_bound_partial_placement() {
         let source = production();
         let restore = body(source, "fn restore(&self, mark: Option<MarkSlot>");
-        let missing = restore.find("Qwen 3.8 Flash Next restores exact snapshots with their GDN state")
+        let missing = restore.find("restores exact snapshots with their GDN state")
             .expect("restore requires the exact mark");
         let units = restore.find("len.div_ceil(UNIT_ROWS) > placement.units.len()")
             .expect("restore validates the destination extent");

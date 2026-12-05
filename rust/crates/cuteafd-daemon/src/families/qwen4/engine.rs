@@ -1584,17 +1584,31 @@ impl<'a> Qwen4Engine<'a> {
                 cuteafd_loader::serving_capacity::qwen_graphs::qwen_resolve_reserve(shape, owner)
                     .map_err(anyhow::Error::msg)?
             };
-            bank.attach_device(self.library, self.gdn_banks[owner].device.id, resolved.bytes, Site {
-                name: "qwen4.segment", cycle: Cycle::Decode, preference: Preference::Adaptive,
-                bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN_GRAPH_BYTES_PER_GRAPH,
-                basis: Basis::Bytes,
-                spans_devices: super::graph_spanning::spans("qwen4.segment"),
-            })?;
+            let site = if self.cfg.architecture == Qwen4Architecture::Moe {
+                Site {
+                    name: "qwen4_moe.segment",
+                    cycle: Cycle::Decode,
+                    preference: Preference::Adaptive,
+                    bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_PER_GRAPH,
+                    basis: Basis::Bytes,
+                    spans_devices: super::graph_spanning::spans("qwen4_moe.segment"),
+                }
+            } else {
+                Site {
+                    name: "qwen4.segment",
+                    cycle: Cycle::Decode,
+                    preference: Preference::Adaptive,
+                    bootstrap: cuteafd_loader::serving_capacity::qwen_graphs::QWEN_GRAPH_BYTES_PER_GRAPH,
+                    basis: Basis::Bytes,
+                    spans_devices: super::graph_spanning::spans("qwen4.segment"),
+                }
+            };
+            let bootstrap = site.bootstrap;
+            bank.attach_device(self.library, self.gdn_banks[owner].device.id, resolved.bytes, site)?;
             crate::shared::decode_graph::device::set_reserve_policy(self.gdn_banks[owner].device.id, resolved)?;
-            tracing::info!(rank = owner, reserve = resolved.bytes, source = resolved.source,
+            tracing::info!(family = self.cfg.family_id(), rank = owner, reserve = resolved.bytes, source = resolved.source,
                 soft_cap = resolved.base_bytes, growth_headroom = ?resolved.growth_headroom,
-                bootstrap = cuteafd_loader::serving_capacity::qwen_graphs::QWEN_GRAPH_BYTES_PER_GRAPH,
-                shape = ?shape, "Qwen exact-row graph reserve");
+                bootstrap, shape = ?shape, "Qwen exact-row graph reserve");
             reserves.push(resolved.bytes);
         }
         if self.use_graphs && reserves.iter().any(|&bytes| bytes > 0) {
@@ -1607,9 +1621,15 @@ impl<'a> Qwen4Engine<'a> {
     /// Visit every owner's bank (the shared observer's pass interface).
     fn visit_graphs(&self, visit: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()> {
         let mut graphs = self.graphs.borrow_mut();
+        let moe = self.cfg.architecture == Qwen4Architecture::Moe;
         for (owner, bank) in graphs.iter_mut().enumerate() {
-            visit(self.gdn_banks[owner].device.id, "qwen4.segment",
-                super::graph_spanning::spans("qwen4.segment"), bank)?;
+            if moe {
+                visit(self.gdn_banks[owner].device.id, "qwen4_moe.segment",
+                    super::graph_spanning::spans("qwen4_moe.segment"), bank)?;
+            } else {
+                visit(self.gdn_banks[owner].device.id, "qwen4.segment",
+                    super::graph_spanning::spans("qwen4.segment"), bank)?;
+            }
         }
         Ok(())
     }
@@ -1822,7 +1842,7 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(!self.graph_warmed.get(), "Qwen decode graphs already initialized");
         if !self.use_graphs { return Ok(0); }
         ensure!(self.graph_capture.get(), "Qwen graphs must be configured before initialization");
-        cuteafd_core::concurrency::validate("qwen4", sequences as u64)?;
+        cuteafd_core::concurrency::validate(self.cfg.family_id(), sequences as u64)?;
         self.drain_state()?;
         for bank in &self.gdn_banks {
             crate::shared::decode_graph::device::observe_device(self.library, bank.device.id)?;
@@ -3710,10 +3730,11 @@ impl<'a> Qwen4Engine<'a> {
         };
         if let Some(error) = inspection_error {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!(site = "qwen4.segment", %error,
+            let site = if self.cfg.architecture == Qwen4Architecture::Moe { "qwen4_moe.segment" } else { "qwen4.segment" };
+            WARNED.call_once(|| tracing::warn!(site, %error,
                 "graph topology unknown; retaining executable without chain reuse"));
         }
-        crate::shared::decode_graph::census::capture_key("qwen4", "decode",
+        crate::shared::decode_graph::census::capture_key(self.cfg.family_id(), "decode",
             self.graphs.as_ptr() as usize, owner as i32, Some(0), &key, raw);
         let graph = GraphExec(raw, Device { library: self.library, id: self.library.cuda_get_device()? });
         self.graphs.borrow_mut()[owner].cache_commit(key, graph, ticket, nodes as u64, width, spans_devices);
@@ -3744,7 +3765,7 @@ impl<'a> Qwen4Engine<'a> {
     fn miss_graph(&self, key: GraphKey) {
         let variant = format!("rows={} spec={} head={} long={} page_width={} page_stride={} pool_stride={}",
             key.rows, key.spec, key.head, key.long, key.page_width, key.page_stride, key.pool_stride);
-        crate::shared::decode_graph::note_eager("qwen4", &variant, || format!(
+        crate::shared::decode_graph::note_eager(self.cfg.family_id(), &variant, || format!(
             "segment={} max_context={} slots={} pages={}",
             key.segment, self.max_context, self.slots, self.pages));
     }

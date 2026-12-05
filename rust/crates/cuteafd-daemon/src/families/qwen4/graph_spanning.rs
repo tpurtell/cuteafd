@@ -11,6 +11,7 @@ use crate::shared::decode_graph::sites::{Scope, Table};
 // (visitor site, scope, capture/dependency evidence).
 pub(super) const SITES: &Table = &[
     ("qwen4.segment", Scope::Local, "engine.rs:2917 local embedding/enter/attention/post_pre; :2961 local head; :3118 TP1 local segment; hops and experts outside replay at :2905,:2942,:2953"),
+    ("qwen4_moe.segment", Scope::Local, "engine.rs:1589 Qwen4 MoE local segment; TP2 hops and routed experts execute outside replay"),
 ];
 
 /// An unclassified site is spanning: it stays prewarmed and sealed (#2303).
@@ -31,5 +32,6 @@ mod tests {
         let off = |name, declared| crate::shared::decode_graph::sites::testing::assert_off_transitions(super::SITES, name, declared);
         // Rank-local on one and two GPUs: TP2 hops and experts run outside replay.
         assert!(!off("qwen4.segment", false));
+        assert!(!off("qwen4_moe.segment", false));
     }
 }

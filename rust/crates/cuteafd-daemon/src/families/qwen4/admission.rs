@@ -228,6 +228,24 @@ pub(super) fn mtp_report(devices: &[i32], plan: &cuteafd_loader::placement::plan
             || expert_arenas.iter().any(|arena| arena.id() == owner.id))
 }
 
+/// Qwen4 MoE native MTP drafter projection over `QwenMoe` solved owners:
+/// `Placement::Whole` on 1-RTX and `Placement::Split` on 2-RTX (matching
+/// `MtpExperts::Whole` / `MtpExperts::Tp2` in `hybrid.rs`).
+pub(super) fn moe_mtp_report(
+    devices: &[i32],
+    plan: &cuteafd_loader::placement::planner::ResolvedPlan,
+) -> Result<crate::shared::draft::report::DrafterLayout> {
+    use crate::shared::draft::report::{self, Kind, Placement};
+    let placement = if devices.len() == 2 { Placement::Split } else { Placement::Whole };
+    report::from_plan(Kind::Mtp, placement, 0, devices, plan, |owner| {
+        owner.id == "qwen4/mtp/rank0"
+            || (owner.id.starts_with("qwen4moe.rtx") && owner.id.contains(".mtp."))
+            || (owner.id.starts_with("qwen4moe:fp8.")
+                && (owner.id.contains(".mtp.") || owner.id.ends_with(".mtp")))
+            || owner.group.starts_with("MTP ")
+    })
+}
+
 /// Publish the admission identity the shared Ready and first-request memory
 /// reconciliation reads (`shared::memory_report::reconcile`).
 pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample],
@@ -1297,6 +1315,49 @@ mod tests {
         assert!(validate_admitted_host(&host, &peer, 0, units).is_err());
         let ple = [("mapped-table/row-cache".to_string(), 1)];
         assert!(validate_admitted_host(&host, &ple, 0, units).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn moe_mtp_report_projects_qwen4_moe_owner_ids_for_whole_and_tp2_placements() -> anyhow::Result<()> {
+        use crate::shared::draft::report::{self, Kind, Placement, Rank};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader::placement::planner::{Allocation, Lifetime, Location, Phase};
+        let draft_life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        let alloc = |id: &str, rank: u8, bytes: u64, cat: Category| {
+            Allocation::buffer(id, Location::coordinator(rank), bytes, draft_life, cat, "qwen4_moe mtp")
+        };
+        let target_alloc = Allocation::buffer(
+            "qwen4moe:fp8.rtx.rank0.serial.scratch",
+            Location::coordinator(0),
+            999 << 20,
+            Lifetime::RESIDENT,
+            Category::Workspace,
+            "target slot",
+        );
+        let plan = report::tests::plan(vec![
+            target_alloc,
+            alloc("qwen4/mtp/rank0", 0, 100 << 20, Category::Weights),
+            alloc("qwen4moe.rtx0.mtp.qsa-kv-and-index", 0, 16 << 20, Category::Kv),
+            alloc("qwen4moe.rtx0.mtp.sequence-state", 0, 2 << 20, Category::Kv),
+            alloc("qwen4moe.rtx0.mtp.prefill-step-workspace", 0, 8 << 20, Category::Workspace),
+            alloc("qwen4moe:fp8.rtx.rank0.mtp", 0, 400 << 20, Category::Experts),
+            alloc("qwen4moe:fp8.rtx.rank0.mtp.serial.scratch", 0, 12 << 20, Category::Workspace),
+            alloc("qwen4moe:fp8.rtx.rank1.mtp", 1, 400 << 20, Category::Experts),
+            alloc("qwen4moe:fp8.rtx.rank1.mtp.serial.scratch", 1, 12 << 20, Category::Workspace),
+        ]);
+
+        let whole = super::moe_mtp_report(&[0], &plan)?;
+        assert_eq!(whole.kind, Kind::Mtp);
+        assert_eq!(whole.placement, Some(Placement::Whole));
+        assert_eq!(whole.ranks, vec![Rank::CudaRank(0)]);
+        assert_eq!(whole.arena_bytes, vec![(100 + 16 + 2 + 8 + 400 + 12) << 20]);
+
+        let split = super::moe_mtp_report(&[0, 1], &plan)?;
+        assert_eq!(split.kind, Kind::Mtp);
+        assert_eq!(split.placement, Some(Placement::Split));
+        assert_eq!(split.ranks, vec![Rank::CudaRank(0), Rank::CudaRank(1)]);
+        assert_eq!(split.arena_bytes, vec![(100 + 16 + 2 + 8 + 400 + 12) << 20, (400 + 12) << 20]);
         Ok(())
     }
 
