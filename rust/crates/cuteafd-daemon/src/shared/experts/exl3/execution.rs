@@ -326,8 +326,8 @@ impl Manifest {
     }
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
-        self.validate_native_contract()?;
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
+        self.validate_native_contract()?;
         if geometry.fp32_combined_reply() {
             ensure!(self.output_dtype == "fp32" && !self.wire_input()? && !self.row_addresses,
                 "ERNIE EXL3 requires ordinary BF16 input and native FP32 output");
@@ -1809,19 +1809,22 @@ mod tests {
 
     #[test]
     fn ungated_relu2_exl3_residency_and_execution_bind_without_gate_suh() -> Result<()> {
-        use cuteafd_loader::{
-            plan::testing::write_ergo_mc_snapshot, Exl3Codebook, V41Exl3Layer, V41Exl3Residency,
-            V41Exl3ResidentBuffer,
-        };
+        use cuteafd_loader::{plan::testing::write_ergo_mc_snapshot, V41Exl3Layer};
         let dir = tempfile::tempdir()?;
         write_ergo_mc_snapshot(dir.path());
         let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
         let ergo = cuteafd_core::ExpertGeometry::ERGO;
         let residency = catalog.exl3().unwrap().balanced_residency(V41Exl3Layer::Backbone(1), 6, 0)?;
+        assert!(residency.ergo_unit_major);
+        assert_eq!(residency.tiers, [4]);
+        assert!(residency.unit_map.is_some());
         assert!(residency.buffers.iter().all(|b| b.name != "gate_suh"));
         assert!(residency.projection_counts.iter().all(|c| c[0] == 0));
         assert_eq!(residency.loads.len(), residency.experts * 6);
 
+        // Exact single-tier TP6/7-row layout belongs to the new Ergo rank
+        // program, not a legacy compact manifest (which requires two tiers).
+        // The dedicated binder's positive and negative tests live in ergo.rs.
         let manifest_json = |pointer_slots: &[&str]| serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1",
             "output_dtype": "bf16",
@@ -1831,15 +1834,15 @@ mod tests {
             "experts": ergo.experts,
             "capacity": 16,
             "top_k": ergo.topk,
-            "bits": residency.tiers,
-            "codebook": if residency.codebook == Exl3Codebook::Mul1 { serde_json::json!("mul1") } else { serde_json::Value::Null },
+            "bits": [3, 4],
+            "codebook": "mul1",
             "swiglu_limit": serde_json::Value::Null,
             "activation": "relu2",
             "direct": false,
             "sms": 48,
             "blocks_per_sm": 1,
-            "descriptor_rows": if residency.unit_map.is_some() { 7 } else { 3 },
-            "native_info_version": if residency.unit_map.is_some() { 3 } else { 2 },
+            "descriptor_rows": 7,
+            "native_info_version": 3,
             "buffers": {},
             "objects": [{
                 "label": "v41_exl3_core",
@@ -1850,8 +1853,16 @@ mod tests {
         });
 
         let clean_meta: Manifest = serde_json::from_value(manifest_json(&["up_suh_ptr", "svh_ptr"]))?;
-        clean_meta.validate_residency(&residency, ergo)?;
+        clean_meta.validate_native_contract()?;
+        assert!(clean_meta.validate_residency(&residency, ergo).unwrap_err().to_string()
+            .contains("require the Ergo rank program"));
+        let mut wrong_meta = manifest_json(&["up_suh_ptr", "svh_ptr"]);
+        wrong_meta["bits"] = serde_json::json!(residency.tiers);
+        let wrong_meta: Manifest = serde_json::from_value(wrong_meta)?;
+        assert!(wrong_meta.validate_native_contract().is_err());
 
+        // Retain the generic ungated pointer table contract independently
+        // of the new Ergo-specific residency ABI.
         let up = CuteafdDeviceBuffer { ptr: 0x2000usize as *mut c_void, bytes: 128, ..Default::default() };
         let gate = CuteafdDeviceBuffer { ptr: 0x1000usize as *mut c_void, bytes: 128, ..Default::default() };
         let svh = CuteafdDeviceBuffer { ptr: 0x3000usize as *mut c_void, bytes: 128, ..Default::default() };
@@ -1873,32 +1884,6 @@ mod tests {
         // Reject an unexpected `gate_suh` buffer on ungated residency, and reject missing `gate_suh` on gated.
         assert!(bind_suh_pointers(false, &clean_meta.objects, &mut BTreeMap::new(), up, Some(gate)).is_err());
         assert!(bind_suh_pointers(true, &clean_meta.objects, &mut BTreeMap::new(), up, None).is_err());
-        let bad_residency = V41Exl3Residency {
-            buffers: vec![
-                residency.buffers[0].name.clone(),
-            ]
-            .into_iter()
-            .zip(residency.buffers.iter().take(1))
-            .map(|(name, b)| V41Exl3ResidentBuffer { name, bytes: b.bytes, initial_words: b.initial_words.clone() })
-            .chain([V41Exl3ResidentBuffer { name: "gate_suh".into(), bytes: 64, initial_words: vec![] }])
-            .chain(residency.buffers.iter().skip(1).map(|b| V41Exl3ResidentBuffer {
-                name: b.name.clone(), bytes: b.bytes, initial_words: b.initial_words.clone(),
-            }))
-            .collect(),
-            projection_counts: vec![[1, 0, 0]],
-            loads: vec![],
-            unit_map: residency.unit_map.clone(),
-            layer: residency.layer,
-            world: residency.world,
-            rank: residency.rank,
-            codebook: residency.codebook,
-            intermediate_start: residency.intermediate_start,
-            experts: residency.experts,
-            intermediate: residency.intermediate,
-            tiers: residency.tiers.clone(),
-            ergo_unit_major: false,
-        };
-        assert!(clean_meta.validate_residency(&bad_residency, ergo).is_err());
         Ok(())
     }
 
