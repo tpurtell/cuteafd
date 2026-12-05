@@ -162,7 +162,7 @@ pub(crate) struct Mounted<'r, 'a> {
     selector_owners: Vec<cuteafd_loader::placement::planner::Allocation>,
     head: Allocation<'a>,
     works: Vec<Option<Work>>,
-    stopped: bool,
+    terminal: Terminal,
     // Pair channels alternate by operation ordinal, not by wave or row count.
     attention_ordinal: u64,
     ffn_ordinal: u64,
@@ -337,7 +337,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
             selector_owners,
             head,
             works: (0..shape.waves).map(|_| None).collect(),
-            stopped: false,
+            terminal: Terminal::Live,
             attention_ordinal: 0,
             ffn_ordinal: 0,
             routed_ordinal: 0,
@@ -408,6 +408,36 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }
         self.drain_ranks()?;
         tracing::info!(buckets = ?warmed, elapsed = ?started.elapsed(), "Ergo decode graph prewarm completed on scratch state");
+        Ok(())
+    }
+    /// Terminal teardown: release peer and Spark wait words, then drain
+    /// every bound stream before graph storage is cleared.
+    fn terminal_teardown(&mut self) -> Result<()> {
+        if let Some(graphs) = &mut self.graphs {
+            graphs.abandon();
+        }
+        self.graph_active = false;
+        // Release peer and Spark wait words before draining bound streams.
+        if let Some(peer) = &self.peer {
+            peer.publish_abort()?;
+        }
+        if let Some(link) = &mut self.link {
+            link.terminal_quiesce()?;
+        }
+        self.drain_ranks()?;
+        if let Some(link) = &mut self.link {
+            link.terminal_drain_copies()?;
+            link.terminal_release()?;
+        }
+        if let Some(graphs) = &mut self.graphs {
+            // SAFETY: rank streams and Spark consumers drained above.
+            unsafe {
+                graphs.clear_drained()?;
+            }
+        }
+        if let Some(peer) = &self.peer {
+            peer.finish_terminal(true);
+        }
         Ok(())
     }
     fn drain_ranks(&self) -> Result<()> {
@@ -1433,7 +1463,7 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         self.library
     }
     fn require_live(&self) -> Result<()> {
-        ensure!(!self.stopped, "Ergo engine retired");
+        ensure!(self.terminal == Terminal::Live, "Ergo engine retired");
         if let Some(peer) = &self.peer {
             peer.require_live()?
         }
@@ -1443,36 +1473,11 @@ impl<'a> Execution<'a> for Mounted<'_, 'a> {
         Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
-        if self.stopped {
-            return Ok(());
+        if let Some(done) = self.terminal.retire() {
+            return done;
         }
-        self.stopped = true;
-        if let Some(graphs) = &mut self.graphs {
-            graphs.abandon();
-        }
-        self.graph_active = false;
-        // Release peer and Spark wait words before draining bound streams.
-        if let Some(peer) = &self.peer {
-            peer.publish_abort()?;
-        }
-        if let Some(link) = &mut self.link {
-            link.terminal_quiesce()?;
-        }
-        self.drain_ranks()?;
-        if let Some(link) = &mut self.link {
-            link.terminal_drain_copies()?;
-            link.terminal_release()?;
-        }
-        if let Some(graphs) = &mut self.graphs {
-            // SAFETY: rank streams and Spark consumers drained above.
-            unsafe {
-                graphs.clear_drained()?;
-            }
-        }
-        if let Some(peer) = &self.peer {
-            peer.finish_terminal(true);
-        }
-        Ok(())
+        let result = self.terminal_teardown();
+        self.terminal.finish(result)
     }
     fn cancel(&mut self, _: &Placement) -> Result<()> {
         if self.graph_active {
@@ -1806,6 +1811,40 @@ fn scratch_layout(rows: usize, per_slot: usize, page_rows: usize) -> Vec<(usize,
         .collect()
 }
 
+/// Terminal lifecycle. Retirement (shutdown begun) is separate from a
+/// completed drain: a failed teardown stays failed, so a later `shutdown` or
+/// the owner's `Drop` reports it and takes the fatal fail-safe path instead
+/// of a false `Ok` that would release storage still in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Terminal {
+    Live,
+    Retiring,
+    Drained,
+    Failed(String),
+}
+impl Terminal {
+    /// Begin retirement. `Some` carries the outcome of an earlier teardown.
+    fn retire(&mut self) -> Option<Result<()>> {
+        match self {
+            Self::Live => {
+                *self = Self::Retiring;
+                None
+            }
+            Self::Drained => Some(Ok(())),
+            // Interrupted (unwound) or failed teardown: never report success.
+            Self::Retiring => Some(Err(anyhow::anyhow!("Ergo terminal teardown did not complete"))),
+            Self::Failed(error) => Some(Err(anyhow::anyhow!("Ergo terminal teardown failed: {error}"))),
+        }
+    }
+    fn finish(&mut self, result: Result<()>) -> Result<()> {
+        *self = match &result {
+            Ok(()) => Self::Drained,
+            Err(error) => Self::Failed(format!("{error:#}")),
+        };
+        result
+    }
+}
+
 /// Scratch sequences that pad to `bucket`: live rows fill up to `slots`
 /// sequences of at most `per_slot` rows each and the step pads the rest.
 /// `None` when no admitted live row count reaches this bucket.
@@ -1847,6 +1886,39 @@ mod tests {
         assert_eq!(complete.matches("self.drain_ranks()").count(), 1);
         assert!(!complete.contains("r.stream.drain()"));
         assert!(!source.contains("const PARTIAL: usize = 4"));
+    }
+
+    #[test]
+    fn failed_terminal_teardown_never_reports_ok_and_drop_takes_the_fail_safe_path() {
+        use super::Terminal;
+        let mut terminal = Terminal::Live;
+        assert!(terminal.retire().is_none(), "first shutdown runs the teardown");
+        let failed = terminal.finish(Err(anyhow::anyhow!("Spark terminal quiesce timed out")));
+        assert!(failed.is_err());
+        // A later shutdown (scheduler `submit` cleanup, then the owners'
+        // `Drop`) must keep the failure so `fatal_drain` aborts before any
+        // captured storage drops, rather than skip it on a false Ok.
+        for _ in 0..2 {
+            let again = terminal.retire().expect("teardown already ran");
+            assert!(again.unwrap_err().to_string().contains("Spark terminal quiesce timed out"));
+        }
+        assert_ne!(terminal, Terminal::Live);
+        // A teardown that unwound before finishing is not drained either.
+        let mut interrupted = Terminal::Live;
+        assert!(interrupted.retire().is_none());
+        assert!(interrupted.retire().unwrap().is_err());
+        // Only a completed teardown is idempotently Ok.
+        let mut drained = Terminal::Live;
+        assert!(drained.retire().is_none());
+        drained.finish(Ok(())).unwrap();
+        assert!(drained.retire().unwrap().is_ok());
+
+        let source = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let shutdown = source.split("    fn shutdown(&mut self)").nth(1).unwrap().split("\n    fn ").next().unwrap();
+        assert!(shutdown.contains("self.terminal.retire()") && shutdown.contains("self.terminal.finish(result)"));
+        assert!(source.contains("ensure!(self.terminal == Terminal::Live, \"Ergo engine retired\")"));
+        assert!(source.contains("fatal_drain(self.shutdown(), \"Ergo mounted owner drop\")"));
+        assert!(include_str!("scheduler.rs").contains("self.execution.get_mut().shutdown(),"));
     }
 
     #[test]
@@ -1906,7 +1978,7 @@ mod tests {
         for name in ["prefill_packed", "verify"] {
             assert!(!body(name).contains("drain_ranks"), "{name} drains on its error path");
         }
-        let shutdown = body("shutdown");
+        let shutdown = body("terminal_teardown");
         let drain = shutdown.find("self.drain_ranks()").unwrap();
         for release in ["peer.publish_abort()", "link.terminal_quiesce()"] {
             assert!(shutdown.find(release).unwrap() < drain, "{release} must precede the drain");
