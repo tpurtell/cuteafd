@@ -40,7 +40,7 @@ use cuteafd_loader::{
         self, OnboardSetting, PoolFacts, PoolMemory,
         families::ergo as fit,
         planner::{
-            Context as PoolContext, EmbeddingHome, Operation, PrefillShape,
+            EmbeddingHome, Operation, PrefillShape,
         },
     },
     plan::{
@@ -607,7 +607,7 @@ pub(super) fn with_runtime<T>(
             .map(|(rank, &bytes)| fit::spark_budget(rank as u8, bytes)),
     );
     let cache = ErgoCacheLayout::with_formats(&cfg, gpus, kv.full, kv.sliding)?;
-    let ctx = PoolContext::resolve(cfg.max_position as u64, req.max_context.map(|n| n as u64));
+    let ctx = fit::serving_context(cfg.max_position as u64, req.max_context.map(|n| n as u64));
     let mut facts = PoolFacts::new(ctx, req.pool_tokens, fit::PAGE_ROWS);
     facts.memory = cache
         .geometry

@@ -104,6 +104,15 @@ pub fn spark_budget(rank: u8, bytes: u64) -> Budget {
     }
 }
 
+/// The admitted context domain for a served `--max-context-tokens` request:
+/// its maximum is the served context (the recipe's `context`), not the
+/// checkpoint's position limit. Planner and serve-ergo share this so a
+/// requested context below `max_position` admits identically in both.
+pub fn serving_context(max_position: u64, requested: Option<u64>) -> crate::placement::planner::Context {
+    let requested = requested.filter(|&tokens| tokens > 0);
+    crate::placement::planner::Context::resolve(requested.unwrap_or(max_position), requested)
+}
+
 pub fn production_request(
     context: impl Into<crate::placement::planner::Context>,
     pool: Option<u64>,
@@ -1971,7 +1980,7 @@ mod tests {
             (cache, prepared)
         };
         let admit = |prepared: PreparedErgo<'_>, unit_rows: u64| prepared.admit(production_request(
-            Context::resolve(context, Some(context)), None, Onboard::Layers(12),
+            serving_context(cfg.max_position as u64, Some(context)), None, Onboard::Layers(12),
             PrefillShape { rows: unit_rows, waves: 1 }, Operation::Serving,
             Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).unwrap();
         let (cache, prepared) = prepare_with(2, 1024);
@@ -2085,6 +2094,17 @@ mod tests {
         assert!(owner("ergo.head_logits").is_some());
         assert!(!all.iter().any(|c| matches!(&c.kind, ComponentKind::Allocation { template, .. }
             if template.group.contains("Ergo target head"))));
+        // A requested context below the checkpoint limit admits only through
+        // the served-context domain (witness #6222 passed max_position here).
+        assert!(cfg.max_position as u64 > context);
+        assert_eq!(serving_context(cfg.max_position as u64, Some(context)), Context::resolve(context, Some(context)));
+        assert_eq!(serving_context(cfg.max_position as u64, None), Context::automatic(cfg.max_position as u64));
+        let (_, mismatched) = prepare_with(2, 1024);
+        let refused = mismatched.admit(production_request(
+            Context::resolve(cfg.max_position as u64, Some(context)), None, Onboard::Layers(12),
+            PrefillShape { rows: 1024, waves: 1 }, Operation::Serving,
+            Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).err().expect("checkpoint-limit domain");
+        assert_eq!(refused, invalid("invalid extent or empty domain"));
         // The planned tails validate and admit.
         let admitted = admit(prepared, 1024);
         assert_eq!(admitted.placement.onboard_layers, 12);

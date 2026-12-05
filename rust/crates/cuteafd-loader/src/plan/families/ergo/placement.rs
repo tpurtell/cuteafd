@@ -278,8 +278,8 @@ pub(super) fn layout(
         }
     };
 
-    let ctx = crate::placement::planner::Context::resolve(
-        context,
+    let ctx = shared::serving_context(
+        cfg.max_position as u64,
         (opts.context_tokens > 0).then_some(opts.context_tokens),
     );
     let mut pool_facts =
