@@ -369,7 +369,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
         let started = std::time::Instant::now();
         let mut warmed = Vec::with_capacity(buckets.len());
         for &rows in &buckets {
-            let Some(layout) = prewarm_scratch(rows, &buckets, per_slot, self.shape.slots, page_rows) else {
+            let Some(layout) = prewarm_scratch(rows, &buckets, per_slot, self.shape.slots.min(self.physical_pages), page_rows) else {
                 tracing::debug!(rows, per_slot, slots = self.shape.slots, "Ergo graph bucket unreachable; not prewarmed");
                 continue;
             };
