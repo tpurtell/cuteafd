@@ -126,9 +126,12 @@ impl UnitHooks<'_, '_, '_, '_, '_> {
             unsafe { self.transport.as_mut().context("Spark link")?.reduce(slot, lane.shared.buffer.ptr.cast(),
                 self.w.delta.buffer.ptr.cast(), unit.rows.len(), e.stream)?; }
         }
-        e.post_layer(self.w, &self.w.slots[unit.slot], unit.slot, ranks, None, rows, layer)?;
+        // Every close but the unit's last fuses the next layer's attention mHC pre into the
+        // lane; that layer's attention (on both ranks) then skips its own.
+        let close = chained_close(layer, &unit.layers, e.prefill_rows);
+        e.post_layer(self.w, &self.w.slots[unit.slot], unit.slot, ranks, None, rows, layer, close)?;
         if let Some(w1) = self.w1 {
-            e.peer_post(layer, &w1.slots[unit.slot], unit.slot, w1, rows)?;
+            e.peer_post(layer, &w1.slots[unit.slot], unit.slot, w1, rows, close)?;
         }
         if let Some(members) = self.packed {
             for member in members { e.tap(self.w, &member.views[0], layer, member.segment.rows)?; }
@@ -190,8 +193,9 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
 
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         let e = self.engine;
+        let pre = chained_pre(layer, &unit.layers);
         if let Some(members) = self.packed {
-            return e.packed_attention(layer, members, self.w, self.w1);
+            return e.packed_attention(layer, pre, members, self.w, self.w1);
         }
         let tables = &self.tables[unit.index];
         let rows = Scalar::I32(unit.rows.len() as i32);
@@ -204,11 +208,11 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
         }
         if let Some(w1) = self.w1 {
             e.attention_split(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot],
-                unit.slot, self.w, rows, e.prefill_rows)?;
+                unit.slot, self.w, rows, e.prefill_rows, pre)?;
             // Never pre-run the next layer on rank 1: its same-layer predecessor must publish first.
-            e.peer_front(layer, tables, &w1.slots[unit.slot], unit.slot, w1, rows, e.prefill_rows)
+            e.peer_front(layer, tables, &w1.slots[unit.slot], unit.slot, w1, rows, e.prefill_rows, pre)
         } else {
-            e.attention(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot], self.w, rows, e.prefill_rows)
+            e.attention(layer, &e.weights.layers[layer], tables, &self.w.slots[unit.slot], self.w, rows, e.prefill_rows, pre)
         }
     }
 

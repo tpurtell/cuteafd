@@ -221,7 +221,7 @@ impl<'a> Engine<'a> {
             self.shared_ffn(layer, w, lane, scalar, cap, weights)?;
             if self.tp2.as_ref().is_some_and(|tp2| tp2.has_stages(self.cfg.n_layers, dspark.stages.len())) {
                 self.draft_tp2_experts(layer, rows, w, lane)?;
-                self.post(w, lane, 1, scalar, layer)?;
+                self.post(w, lane, 1, scalar, layer, Close::Post)?;
             } else {
                 let mut owner = self.local.borrow_mut();
                 let local = owner.as_mut().context("local experts")?;
@@ -231,7 +231,7 @@ impl<'a> Engine<'a> {
                         w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?;
                 }
                 drop(owner);
-                self.post(w, lane, LOCAL_EXPERTS, scalar, layer)?;
+                self.post(w, lane, LOCAL_EXPERTS, scalar, layer, Close::Post)?;
             }
         }
         self.run("mhc_head", &[

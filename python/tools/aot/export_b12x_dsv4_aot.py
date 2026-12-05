@@ -1028,10 +1028,13 @@ def programs(g, decode_rows: int, prefill_rows: int, max_context: int):
          lambda: weights.compile_dsv4_block_fp8_scale_prep_aot()),
         ("i64_to_i32", "i64_to_i32", {}, lambda: weights.compile_dsv4_i64_to_i32_aot()),
     ]
-    for rows in (decode_rows, prefill_rows):
+    for mode, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
+        # Prefill mHC mixes run on TF32 tensor cores (split FP32 fn) from 384 rows, as GLM 5.3
+        # Flash's; decode keeps the capacity's prepared route.
+        mhc_route = {} if mode == "decode" else {"route": "tf32"}
         out += [
-            (f"mhc_post_pre_m{rows}", "mhc_post_pre", {"max_rows": rows},
-             lambda r=rows: mhc.compile_dsv4_mhc_post_pre_aot(g, max_rows=r)),
+            (f"mhc_post_pre_m{rows}", "mhc_post_pre", {"max_rows": rows, **mhc_route},
+             lambda r=rows, rt=mhc_route: mhc.compile_dsv4_mhc_post_pre_aot(g, max_rows=r, **rt)),
             (f"producer_m{rows}", "producer", {"max_rows": rows},
              lambda r=rows: prod.compile_dsv4_producer_aot(g, max_rows=r)),
             (f"index_producer_m{rows}", "index_producer", {"max_rows": rows},

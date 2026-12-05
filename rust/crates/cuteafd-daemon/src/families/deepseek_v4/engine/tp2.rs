@@ -377,8 +377,9 @@ impl<'a> Engine<'a> {
         })
     }
 
-    pub(super) fn tp2_post(&self, rank: usize, layer: usize, index: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, rows: usize)
-        -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tp2_post(&self, rank: usize, layer: usize, index: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, rows: usize,
+        close: Close) -> Result<()> {
         let exchange = self.exchange()?;
         let at = slot(layer, true, index);
         self.record_peer(rank, "ffn", at, false, layer, index);
@@ -390,10 +391,7 @@ impl<'a> Engine<'a> {
             // SAFETY: both payloads are complete, same dtype, summed rank0 first on both GPUs.
             unsafe { self.combine(rows)?.sum(rank0, rank1, w.sum.buffer.ptr.cast(), rows, self.cfg.dim, self.stream_of(rank)) }
         })?;
-        self.run_on(rank, false, "mhc_post", &[
-            ("x", w.sum.buffer.ptr), ("residual", lane.stream_b.buffer.ptr), ("prev_post", lane.post.buffer.ptr),
-            ("prev_comb", lane.comb.buffer.ptr), ("out", lane.stream_a.buffer.ptr),
-        ], &[Scalar::I32(rows as i32)])
+        self.close_on(rank, w, lane, w.sum.buffer.ptr, layer, Scalar::I32(rows as i32), close)
     }
 
     pub(super) fn prepare_route_checks(&self, rows: &[usize]) -> Result<()> {

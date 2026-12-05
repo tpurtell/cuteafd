@@ -264,12 +264,14 @@ fn step(
         .checked_add(2)
         .ok_or(CacheGeometryError::Overflow("V4 metadata rows"))?;
     let mut requests = Vec::new();
-    // The five peer/staging planes are one allocation each, `lanes` wide.
+    // The six peer/staging planes are one allocation each, `lanes` wide: the residual
+    // streams, mHC post and comb, the shared-expert output and the attention input.
     for bytes in [
         mul(&[rows, 4, h, 2])?,
         mul(&[rows, 4, h, 2])?,
         mul(&[rows, 4, 4])?,
         mul(&[rows, 16, 4])?,
+        mul(&[rows, h, 2])?,
         mul(&[rows, h, 2])?,
     ] {
         requests.push(product("V4 stream plane", &[lanes, bytes])?.max(256));
@@ -397,8 +399,8 @@ mod tests {
                         for waves in [1, 2, 4] {
                             let (requests, _) = step(&cfg, rows, waves, 1024, rank, ranks,
                                 V4WorkspaceScratch::default(), true).unwrap();
-                            // Five shared planes, 28 table/tap planes per wave, then fixed plane 15.
-                            let logits = requests[5 + waves as usize * 28 + 15];
+                            // Six shared planes, 28 table/tap planes per wave, then fixed plane 15.
+                            let logits = requests[6 + waves as usize * 28 + 15];
                             assert_eq!(logits, if rank == 0 { rows.min(64) * 129280 * 4 } else { 256 });
                         }
                     }
@@ -418,10 +420,12 @@ mod tests {
             decode_index_topk_bytes: 558_007_296,
         };
         let packed_tables = 2 * (96 * (16 + 512 + 16 + 1024 * 4 + 18 * 4) + 15 * 1032 * 4 + 16 * 3 * 4);
+        // Each lane's BF16 attention input (prefill: two lanes; decode: one).
+        let attn_in = |h: u64| (2 * 4096 + 64) * h * 2;
         let flash =
             deepseek_v4_workspace_geometry(&config(false), 4096, 64, 131072, 2, 2, scratch).unwrap();
-        assert_eq!(flash[0].device_bytes(1032).unwrap(), 3_677_619_184 - (2 * 4096 + 64) * 4096 * 4 + packed_tables);
-        assert_eq!(flash[1].device_bytes(1032).unwrap(), 3_330_410_480 - (2 * 4096 + 64) * 4096 * 4 + packed_tables);
+        assert_eq!(flash[0].device_bytes(1032).unwrap(), 3_677_619_184 - (2 * 4096 + 64) * 4096 * 4 + packed_tables + attn_in(4096));
+        assert_eq!(flash[1].device_bytes(1032).unwrap(), 3_330_410_480 - (2 * 4096 + 64) * 4096 * 4 + packed_tables + attn_in(4096));
         assert_eq!(flash[0].pool_unit_device_bytes, (2 * V4_PACKED_MEMBERS as u64 + 64) * 4);
         let pro = deepseek_v4_workspace_geometry(
             &config(true),
@@ -437,8 +441,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(pro[0].device_bytes(1032).unwrap(), 4_906_392_560 - (2 * 4096 + 64) * 7168 * 4 + packed_tables);
-        assert_eq!(pro[1].device_bytes(1032).unwrap(), 4_286_554_096 - (2 * 4096 + 64) * 7168 * 4 + packed_tables);
+        assert_eq!(pro[0].device_bytes(1032).unwrap(), 4_906_392_560 - (2 * 4096 + 64) * 7168 * 4 + packed_tables + attn_in(7168));
+        assert_eq!(pro[1].device_bytes(1032).unwrap(), 4_286_554_096 - (2 * 4096 + 64) * 7168 * 4 + packed_tables + attn_in(7168));
         assert_eq!(
             pro[0].device_bytes(1033).unwrap() - pro[0].device_bytes(1032).unwrap(),
             pro[0].pool_unit_device_bytes
