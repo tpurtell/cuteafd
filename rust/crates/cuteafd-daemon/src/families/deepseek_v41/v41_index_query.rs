@@ -600,6 +600,68 @@ mod reuse_tests {
         library.copy_d2h_quiescent(&mut bytes, buffer)?;
         Ok(bytes)
     }
+    /// Bucketed decode graphs (FP8 plan, cuBLASLt projection, prepare): a rung's
+    /// graph replayed for a smaller live count is bit-identical on the live rows
+    /// to an exact-row eager run, with poisoned padded input rows.
+    #[test]
+    fn bucketed_index_query_graphs_match_exact_rows_bitwise() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_INDEX_REUSE_LIBRARY") else {
+            eprintln!("skip bucketed index query GPU test: CUTEAFD_INDEX_REUSE_LIBRARY unset");
+            return Ok(());
+        };
+        let model = std::env::var_os("CUTEAFD_INDEX_REUSE_MODEL").context("CUTEAFD_INDEX_REUSE_MODEL required")?;
+        let library = unsafe { NativeLibrary::load(path)? };
+        let catalog = cuteafd_loader::read_official_v41_catalog(std::path::Path::new(&model))?;
+        let capacity = crate::families::deepseek_v41::graph_policy::max_decode_rows();
+        let mut compared = 0;
+        for layer in [2, 24] {
+            let weight = IndexQueryWeights::load(&library, &catalog, layer, 5_739_520, 1024 * 1024)?;
+            crate::families::deepseek_v41::graph_policy::set_buckets_for_test(true);
+            let mut bucketed = weight.wave(capacity, IndexQueryWave::device_bytes(&library, capacity)?)?;
+            bucketed.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
+                crate::shared::decode_graph::device::Site { name,
+                    cycle: crate::shared::decode_graph::device::Cycle::Other,
+                    preference: crate::shared::decode_graph::device::Preference::Capture,
+                    bootstrap: 2 << 20, basis: crate::shared::decode_graph::device::Basis::Bytes,
+                    spans_devices: spans }))?;
+            for pass in 0..2usize {
+                for rows in [1u32, 2, 5, 15, 16, 17, 40, 48, 49, capacity] {
+                    let bucket = crate::families::deepseek_v41::graph_policy::graph_rows(rows, capacity);
+                    let mut fresh = weight.wave(rows, IndexQueryWave::device_bytes(&library, rows)?)?;
+                    for (a, b, width) in [(fresh.query_rank(), bucketed.query_rank(), 1280),
+                        (fresh.hidden(), bucketed.hidden(), 5120)] {
+                        library.copy_h2d(b, &vec![0x7fu8; capacity as usize * width * 2])?;
+                        let bytes: Vec<u8> = (0..rows as usize * width).flat_map(|i| {
+                            let x = (((i * 13 + layer + pass * 7) % 211) as f32 - 105.0) / 256.0;
+                            ((x.to_bits() >> 16) as u16).to_ne_bytes()
+                        }).collect();
+                        library.copy_h2d(a, &bytes)?;
+                        library.copy_h2d(b, &bytes)?;
+                    }
+                    let positions: Vec<u8> = (0..rows as u64).flat_map(|i| (i + 4096 * pass as u64).to_ne_bytes()).collect();
+                    library.copy_h2d(fresh.positions(), &positions)?;
+                    library.copy_h2d(bucketed.positions(), &positions)?;
+                    if bucketed.graphs.get_shape(weight.layer, &weight, bucket).is_none() {
+                        unsafe { bucketed.capture(rows)?; }
+                    }
+                    assert!(bucket == rows || bucketed.graphs.get_shape(weight.layer, &weight, rows).is_none());
+                    let expected = unsafe { fresh.execute(rows)? };
+                    let actual = unsafe { bucketed.replay(rows)? };
+                    assert_eq!(actual.packed.bytes, rows as usize * 2048);
+                    for (a, b) in [(expected.packed, actual.packed), (expected.scales, actual.scales),
+                        (expected.head_weights, actual.head_weights)] {
+                        assert_eq!(download(&library, a)?, download(&library, b)?,
+                            "layer={layer} rows={rows} bucket={bucket} pass={pass}");
+                    }
+                    compared += 1;
+                }
+            }
+            crate::families::deepseek_v41::graph_policy::set_buckets_for_test(false);
+        }
+        eprintln!("PASS {compared} bucketed index-query replays bit-identical to exact-row eager output");
+        Ok(())
+    }
+
     #[test]
     fn real_index_queries_rebind_like_fresh_owners() -> Result<()> {
         let Some(path) = std::env::var_os("CUTEAFD_INDEX_REUSE_LIBRARY") else {
