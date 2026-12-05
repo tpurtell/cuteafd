@@ -9029,3 +9029,60 @@ def test_glm_flash_decode_graph_buckets_dispatch_and_fail_closed(tmp_path, graph
         assert "--decode-graph-buckets" not in serve
     else:
         assert _kv_flag(serve, "--decode-graph-buckets") == expected_flag
+
+
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
+    ("off", "auto", None),
+    ("off", "off", None),
+    ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for deepseek_v41"),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_v41_decode_graph_buckets_generalized_fail_closed_until_qualified(tmp_path, graphs, buckets, expect_err):
+    keys = (
+        "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nRTX_GPUS=1\nRTX_EXPERT_LAYERS=0\n"
+        f"DECODE_GRAPHS={graphs}\n"
+        "SPARK_COUNT=2\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    )
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(
+        tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash", keys
+    )
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert "docker run -d" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-native" in line and "docker run -d" in line)
+    assert "--decode-graph-buckets" not in serve
+
+
+@pytest.mark.parametrize("graphs,buckets,expect_err", [
+    ("on", None, None),
+    ("on", "auto", None),
+    ("on", "off", None),
+    ("off", "auto", None),
+    ("off", "off", None),
+    ("on", "on", "DECODE_GRAPH_BUCKETS=on is not yet qualified for mimo_v2"),
+    ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_unqualified_family_decode_graph_buckets_generalized_fail_closed(tmp_path, graphs, buckets, expect_err):
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
+    keys = f"SPARK_COUNT=1\nRTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(tmp_path, config, "test/mimo-buckets", keys)
+    if expect_err is not None:
+        assert result.returncode == 2, result.stderr
+        assert expect_err in result.stderr, result.stderr
+        assert "serve-mimo --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-mimo --snapshot" in line)
+    assert "--decode-graph-buckets" not in serve

@@ -1450,7 +1450,21 @@ def test_expanded_channel_siblings_keep_explicit_contract_and_row128_fallback(ex
 
 
 def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
-    live = exporter.glmf_live_decode_programs(GEOMETRY, 64, 128, 131072, kv_caches=("fp8", "bf16", "i8", "i4"))
+    import live_programs
+    import live_programs.glmf as glmf_live
+
+    assert "glmf" in live_programs.available_namespaces()
+    assert live_programs.parse_live_rows_namespaces("") == ()
+    assert live_programs.parse_live_rows_namespaces("off") == ()
+    assert live_programs.parse_live_rows_namespaces("none") == ()
+    assert live_programs.parse_live_rows_namespaces("glmf") == ("glmf",)
+    assert live_programs.parse_live_rows_namespaces("glmf,glmf") == ("glmf",)
+    assert live_programs.parse_live_rows_namespaces("all") == live_programs.available_namespaces()
+    for bogus in ("unknown_family", "glmf,", "glmf,bogus"):
+        with pytest.raises(ValueError):
+            live_programs.parse_live_rows_namespaces(bogus)
+
+    live = glmf_live.glmf_live_decode_programs(GEOMETRY, 64, 128, 131072, kv_caches=("fp8", "bf16", "i8", "i4"))
     live_map = {stem: (op, params, thunk) for stem, op, params, thunk in live}
     assert len(live_map) == len(live)
     for stem, (_, params, thunk) in live_map.items():
@@ -1468,24 +1482,33 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
         "mla_producer_kvi8_m64_live", "sparse_mla_decode_kvi8_m64_live",
     ):
         assert required in live_map, required
-    split_live = exporter.glmf_head_split_live_programs(GEOMETRY, 64, 131072)
+    split_live = glmf_live.glmf_head_split_live_programs(GEOMETRY, 64, 131072)
     split_stems = {stem for stem, *_ in split_live}
     assert {"add_fp32_live", "join_heads_live", "kda_w8_m64_live", "kda_w8_norm_m64_live",
             "kda_w8_f32_m64_live", "mla_producer_m64_live", "o_m64_live",
             "sparse_mla_decode_m64_live"} <= split_stems
-    stage_live = exporter.glmf_stage_live_programs(GEOMETRY, 64)
+    stage_live = glmf_live.glmf_stage_live_programs(GEOMETRY, 64)
     stage_stems = {stem for stem, *_ in stage_live}
     assert {"kda_core_m64_live", "rank_norm_m64_live", "absorb_m64_live", "values_m64_live",
             "swiglu_i2048_m64_live", "kda_projected_m64_live", "absorb_fp8_m64_live",
             "values_fp8_m64_live", "index_projected_c_m64_live", "index_projected_keys_m64_live",
             "fp8_linear_k4096_n2048_m64_live"} <= stage_stems
-    ctx_live = exporter.glmf_context_split_live_programs(GEOMETRY, 64, 131072)
+    ctx_live = glmf_live.glmf_context_split_live_programs(GEOMETRY, 64, 131072)
     assert len(ctx_live) == 1
     stem, op, params, thunk = ctx_live[0]
     assert stem == "scored_index_topk_decode_m64_live" and op == "scored_index_topk"
     assert params == {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True}
     assert thunk() == ("context_split", "compile_scored_index_topk_aot", (GEOMETRY,),
                        {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True})
+
+    # Verify the top-level exporter uses the generalized --live-rows switch and delegates to live_programs.
+    parsed_default = exporter.parse_args(["--output-dir", "/tmp/out"])
+    assert parsed_default.live_rows == ""
+    parsed_glmf = exporter.parse_args(["--output-dir", "/tmp/out", "--live-rows", "glmf"])
+    assert parsed_glmf.live_rows == "glmf"
+    exporter_src = EXPORTER.read_text()
+    assert "--glmf-live-rows" not in exporter_src
+    assert "live_programs.append_live_programs(work, live_namespaces, live_ctx)" in exporter_src
 
 
 @pytest.mark.parametrize("families", [
@@ -1528,5 +1551,58 @@ def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monk
         assert "trellis_ernie55f_hca_o_mul1_k8_fused_live" in actual
         assert "trellis_ernie55f_hca_o_mcg_k8_fused_live" not in actual
         assert "trellis_glmf_dense_gate_up_mcg_k8_fused_live" not in actual
-    # Verify the top-level exporter passes dense_families into glmf_fused_k8_live_programs.
-    assert "glmf_fused_k8_live_programs(families=dense_families)" in EXPORTER.read_text()
+    # Verify the split glmf live module passes ctx.dense_families into glmf_fused_k8_live_programs.
+    glmf_live_src = (ROOT / "python/tools/aot/live_programs/glmf.py").read_text()
+    assert "glmf_fused_k8_live_programs(families=ctx.dense_families)" in glmf_live_src
+
+
+def test_cmake_live_row_families_scoping_and_default_glmf(tmp_path):
+    """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
+    top = (ROOT / "native/CMakeLists.txt").read_text()
+    assert "CUTEAFD_GLMF_LIVE_ROWS" not in top
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf" CACHE STRING' in top
+
+    module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
+    cases = [
+        # (enable_flags, live_families, context_split, expected_live_rows)
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf", "OFF", "glmf"),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf;mimo", "OFF", "glmf"),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)\nset(CUTEAFD_ENABLE_MIMO_AOT ON)", "glmf;mimo", "OFF", "glmf,mimo"),
+        ("set(CUTEAFD_ENABLE_GLM_AOT ON)", "glmf", "OFF", None),
+        ("set(CUTEAFD_ENABLE_MUSE_AOT ON)", "glmf", "OFF", None),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "", "OFF", None),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "OFF", "OFF", None),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "all", "OFF", "all"),
+        ("set(CUTEAFD_ENABLE_GLMF_AOT ON)", "glmf", "ONLY", None),
+    ]
+    for idx, (enables, live_families, ctx_split, expected) in enumerate(cases):
+        source = tmp_path / f"src_{idx}"
+        build = tmp_path / f"bld_{idx}"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(live_rows_scope NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_GLM_GEOMETRIES "glm;glm2")
+set(CUTEAFD_MIMO_GEOMETRIES "mimo")
+{enables}
+set(CUTEAFD_LIVE_ROW_FAMILIES "{live_families}")
+set(CUTEAFD_CONTEXT_SPLIT_AOT "{ctx_split}")
+set(CUTEAFD_DSV4_DECODE_ROWS 64)
+set(CUTEAFD_DSV4_PREFILL_ROWS 4096)
+set(CUTEAFD_GLMF_WIDE_DECODE_ROWS 128)
+set(CUTEAFD_DSV4_MAX_CONTEXT 1048576)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{module}")
+""")
+        result = subprocess.run(
+            ["cmake", "-S", str(source), "-B", str(build)],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, (idx, result.stdout, result.stderr)
+        stamp = (build / "dsv4_programs.stamp").read_text().strip()
+        argv = stamp.split("|", 1)[1].split(";")
+        assert "--glmf-live-rows" not in argv
+        if expected is None:
+            assert "--live-rows" not in argv, (idx, argv)
+        else:
+            assert argv[argv.index("--live-rows") + 1] == expected, (idx, argv)

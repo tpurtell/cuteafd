@@ -517,12 +517,31 @@ def test_glmf_documents_lazy_exact_rows_and_working_set_reserve():
     assert "twice the largest measured single-capture growth" in text
 
 
-def test_glmf_decode_graph_buckets_defaults_to_auto():
+def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     assert all("DECODE_GRAPH_BUCKETS" not in lever["keys"] for lever in LEVERS)
     assert DEFAULTS["DECODE_GRAPH_BUCKETS"] == "auto"
-    assert MATRIX["DECODE_GRAPH_BUCKETS"] == {column: column == "GLM Flash" for column in COLUMNS}
-    assert "DECODE_GRAPH_BUCKETS" in family_keys("glm5_flash")
+    assert MATRIX["DECODE_GRAPH_BUCKETS"] == {column: True for column in COLUMNS}
+    for family in FAMILIES.values():
+        assert "DECODE_GRAPH_BUCKETS" in family_keys(family), family
     assert "`DECODE_GRAPH_BUCKETS=off`" in DOC.read_text()
+
+    qualified = run_bash("family_supports_decode_graph_buckets glm5_flash")
+    assert qualified.returncode == 0, qualified.stderr
+    for family in ("deepseek_v41", "mimo_v2", "glm5", "kimi_k3", "qwen4"):
+        unqualified = run_bash(f"family_supports_decode_graph_buckets {family}")
+        assert unqualified.returncode != 0, family
+        for ok_value in ("", "auto", "off"):
+            ok = run_bash(f'release_check_decode_graph_buckets {family} on "{ok_value}"')
+            assert ok.returncode == 0, (family, ok_value, ok.stderr)
+        fail_unqual = run_bash(f'release_check_decode_graph_buckets {family} on on')
+        assert fail_unqual.returncode == 2
+        assert f"DECODE_GRAPH_BUCKETS=on is not yet qualified for {family}" in fail_unqual.stderr
+        fail_graphs = run_bash(f'release_check_decode_graph_buckets {family} off on')
+        assert fail_graphs.returncode == 2
+        assert "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on" in fail_graphs.stderr
+        fail_bad = run_bash(f'release_check_decode_graph_buckets {family} on bogus')
+        assert fail_bad.returncode == 2
+        assert "DECODE_GRAPH_BUCKETS must be auto, on, or off" in fail_bad.stderr
 
 
 def test_minimax_bundled_dspark_is_a_family_default_not_an_optional_lever():

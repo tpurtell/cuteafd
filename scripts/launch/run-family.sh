@@ -808,6 +808,8 @@ case "$v41_decode_graphs" in
   *) release_die "DECODE_GRAPHS must be on or off" ;;
 esac
 count_args+=(--decode-graphs "$v41_decode_graphs")
+v41_decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
+release_check_decode_graph_buckets deepseek_v41 "$v41_decode_graphs" "$v41_decode_graph_buckets"
 v41_decode_lanes="$(get DECODE_LANES)"
 [[ -z "$v41_decode_lanes" || "$v41_decode_lanes" =~ ^[12]$ ]] || release_die "DECODE_LANES must be 1 or 2"
 [[ -z "$v41_decode_lanes" ]] || count_args+=(--decode-lanes "$v41_decode_lanes")
@@ -1197,6 +1199,9 @@ done
 [[ -z "${PREFILL_PACKING:-}" ]] || args+=(--prefill-packing "$PREFILL_PACKING")
 [[ -z "$v41_decode_lanes" ]] || args+=(--decode-lanes "$resolved_decode_lanes")
 if [[ ${v41_decode_graphs:-on} == on ]]; then args+=(--decode-graphs true); else args+=(--decode-graphs false); fi
+if [[ -n "$v41_decode_graph_buckets" ]] && family_supports_decode_graph_buckets deepseek_v41; then
+  args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
+fi
 [[ ( -z "$v41_decode_rows" || "$v41_decode_rows" == auto ) && "$resolved_decode_rows" == 64 ]] || args+=(--decode-rows "$resolved_decode_rows")
 [[ -z "${V41_PREFILL_WAVES:-}" ]] || args+=(--prefill-waves "$V41_PREFILL_WAVES")
 # DECODE_SHARE: as for every family (the engine's default 0.2; 0 prefills whole prompts).
@@ -2157,18 +2162,10 @@ case $family in
   glm5|glm5_flash|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|ergo)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
-if [[ $family == glm5_flash ]]; then
-  decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
-  if [[ -n "$decode_graph_buckets" ]]; then
-    case "$decode_graph_buckets" in
-      on)
-        [[ $decode_graphs == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
-        family_args+=(--decode-graph-buckets on)
-        ;;
-      auto|off) family_args+=(--decode-graph-buckets "$decode_graph_buckets") ;;
-      *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
-    esac
-  fi
+decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
+release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buckets"
+if [[ -n "$decode_graph_buckets" ]] && family_supports_decode_graph_buckets "$family"; then
+  family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
 if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
   # Text-only frozen daemons can predate the optional media-cache flag.

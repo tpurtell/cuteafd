@@ -185,12 +185,14 @@ impl<'a> GlmfEngine<'a> {
     /// When `bucketed` is true, every captured segment keys on `graph_rows = bucket_rows`
     /// (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]` for wide decode) and binds the rank's
     /// `DecodeStepHeader` (`*d_live_rows`) so padded rows perform zero wasted compute, while
-    /// every peer/context/Spark transfer, drafter tap, and head projection runs at exact `actual_rows`.
+    /// every peer/context/Spark transfer, drafter tap, LM head, and greedy selection follows
+    /// [`BucketedTailCapturePolicy::ExactRowOutsideGraph`] at exact `actual_rows`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_graphed_local(&self, w: &Workspace<'_>, w1: Option<&Workspace<'_>>,
         tables: &StepTables, tables1: &StepTables, actual_rows: usize, bucket_rows: usize,
         bucketed: bool, logit_rows: usize)
         -> Result<Option<DeviceLogits>> {
+        debug_assert!(!BucketedTailCapturePolicy::ExactRowOutsideGraph.captures_in_bucketed_graph());
         let layers = &self.weights.layers;
         let t = actual_rows;
         let graph_rows = if bucketed { bucket_rows } else { t };

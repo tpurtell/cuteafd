@@ -1805,6 +1805,34 @@ mod tests {
         }
         for rows in ["0","16699"] {assert!(Cli::try_parse_from(encoder.into_iter().chain([rows])).is_err());}
     }
+
+    #[test]
+    fn serve_native_parses_shared_decode_graph_buckets_option() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
+        let Commands::ServeNative(default_args) = Cli::try_parse_from(base).unwrap().command else {
+            panic!("expected serve-native");
+        };
+        assert_eq!(default_args.decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (value, expected) in [
+            ("auto", DecodeGraphBuckets::Auto),
+            ("on", DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off),
+        ] {
+            let Commands::ServeNative(args) = Cli::try_parse_from(
+                base.into_iter().chain(["--decode-graph-buckets", value]),
+            ).unwrap().command else {
+                panic!("expected serve-native");
+            };
+            assert_eq!(args.decode_graph_buckets, expected);
+        }
+        for bogus in ["true", "false", "bogus"] {
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(["--decode-graph-buckets", bogus])).is_err(),
+                "{bogus}"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1815,6 +1843,11 @@ pub(crate) struct NativeServeArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`):
+    /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
+    #[allow(dead_code)] // Consumed by V4.1 bucketed decode graphs (#311).
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed backbone expert routes by phase (disable with =false).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1,
         default_missing_value = "true", require_equals = true)]

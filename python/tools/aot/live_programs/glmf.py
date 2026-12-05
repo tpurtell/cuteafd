@@ -1,0 +1,286 @@
+"""Zero-waste ``*_live`` decode/verify AOT program definitions for GLM 5.3 Flash (#299/#300)."""
+
+from __future__ import annotations
+
+import dataclasses
+from functools import partial
+
+from live_programs import LiveExportContext
+
+
+def glmf_live_decode_programs(
+    g,
+    decode_rows: int,
+    wide_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_live`` GLM 5.3 Flash decode/verify programs (#299).
+
+    Every decode program reads ``*live_rows_ptr`` on device so padded rows
+    ``live_rows..bucket_rows`` perform zero wasted compute or state writes
+    inside bucketed CUDA graphs. Appended after all existing programs so
+    legacy program indices remain unchanged.
+    """
+    from b12x.integration.cuteafd import dsv4_mhc as mhc
+    from b12x.integration.cuteafd import glm_sparse_mla as mla
+    from b12x.integration.cuteafd import glmf
+
+    mg = glmf.mhc_geometry(g)
+    pool_pages = -(-max_context // (g.index_kpool * page_rows))
+    out = [
+        ("mhc_pre_live", "mhc_pre", {"live_rows": True},
+         lambda: mhc.compile_dsv4_mhc_pre_aot(mg, live_rows=True)),
+        ("mhc_post_live", "mhc_post", {"live_rows": True},
+         lambda: mhc.compile_dsv4_mhc_post_aot(mg, live_rows=True)),
+        ("head_live", "head", {"live_rows": True},
+         lambda: glmf.compile_glmf_head_aot(g, live_rows=True)),
+        ("head_fp8_live", "head_fp8", {"live_rows": True},
+         lambda: glmf.compile_glmf_head_fp8_aot(g, live_rows=True)),
+        ("add_live", "add", {"live_rows": True},
+         lambda: glmf.compile_glmf_add_aot(g, live_rows=True)),
+        ("router_scores_live", "router_scores", {"live_rows": True},
+         lambda: glmf.compile_glmf_router_scores_aot(g, live_rows=True)),
+        ("expert_input_quant_live", "expert_input_quant", {"live_rows": True},
+         lambda: glmf.compile_glmf_expert_input_quant_aot(g, live_rows=True)),
+        ("index_expand_live", "index_expand", {"live_rows": True},
+         lambda: glmf.compile_glmf_index_expand_aot(g, live_rows=True)),
+        ("index_expand_owned_live", "index_expand", {"live_rows": True, "owned": True},
+         lambda: glmf.compile_glmf_index_expand_owned_aot(g, live_rows=True)),
+    ]
+    caps = [int(decode_rows)]
+    if int(wide_rows) > int(decode_rows):
+        caps.append(int(wide_rows))
+    for r in caps:
+        wide = r > int(decode_rows)
+        mhc_route = "decode" if wide else None
+        mhc_groups = ({"wide_partials_per_cta": 25, "wide_min_rows": 64}
+                      if wide or mhc.mhc_post_pre_route(r) == "decode" else {})
+        c_extra = {"verify_rows": r} if wide else {}
+        c_params = {"replay_rows": r} if wide else {}
+        plan_extra = {"plan_capacity_rows": 64} if wide else {}
+        out += [
+            (f"index_producer_m{r}_live", "index_producer", {"max_rows": r, "live_rows": True},
+             lambda r=r: glmf.compile_glmf_index_producer_aot(g, max_rows=r, live_rows=True)),
+            (f"index_producer_c_m{r}_live", "index_producer",
+             {"max_rows": r, "index_cache": "compact", "live_rows": True, **c_params},
+             lambda r=r, ce=c_extra: glmf.compile_glmf_index_producer_c_aot(g, max_rows=r, live_rows=True, **ce)),
+            (f"index_topk_decode_m{r}_live", "index_topk",
+             {"mode": "decode", "max_rows": r, "max_pages": pool_pages, "live_rows": True},
+             lambda r=r: glmf.compile_glmf_index_topk_aot(g, max_rows=r, max_pages=pool_pages, mode="decode",
+                                                          live_rows=True)),
+            (f"mhc_post_pre_m{r}_live", "mhc_post_pre",
+             {"max_rows": r, "route": mhc_route, "live_rows": True, **mhc_groups},
+             lambda r=r, rt=mhc_route, gr=mhc_groups: mhc.compile_dsv4_mhc_post_pre_aot(
+                 mg, max_rows=r, route=rt, live_rows=True, **gr)),
+            (f"kda_m{r}_live", "kda",
+             {"max_rows": r, "fp8": True, "seq_ctas": 8, "decode_tiles": True, "live_rows": True},
+             lambda r=r: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8=True, seq_ctas=8, decode_tiles=True,
+                                                   live_rows=True)),
+            (f"kda_w8_m{r}_live", "kda", {"max_rows": r, "fp8_only": "decode", "live_rows": True},
+             lambda r=r: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", live_rows=True)),
+            (f"kda_s16_m{r}_live", "kda",
+             {"max_rows": r, "fp8": True, "state_dtype": "bfloat16", "state_rounding": "window",
+              "seq_ctas": 8, "decode_tiles": True, "live_rows": True},
+             lambda r=r: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8=True, state_dtype="bfloat16",
+                                                   state_rounding="window", seq_ctas=8, decode_tiles=True,
+                                                   live_rows=True)),
+            (f"kda_w8_s16_m{r}_live", "kda",
+             {"max_rows": r, "fp8_only": "decode", "state_dtype": "bfloat16", "state_rounding": "window",
+              "live_rows": True},
+             lambda r=r: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", state_dtype="bfloat16",
+                                                   state_rounding="window", live_rows=True)),
+            (f"mla_producer_m{r}_live", "mla_producer", {"max_rows": r, "fp8_only": "decode", "live_rows": True},
+             lambda r=r: glmf.compile_glmf_mla_producer_aot(g, max_rows=r, fp8_only="decode", live_rows=True)),
+            (f"o_m{r}_live", "o", {"max_rows": r, "fp8_only": "decode", "live_rows": True},
+             lambda r=r: glmf.compile_glmf_o_aot(g, max_rows=r, fp8_only="decode", live_rows=True)),
+            (f"sparse_mla_decode_m{r}_live", "sparse_mla",
+             {"route": "decode", "max_rows": r, "live_rows": True, **plan_extra},
+             lambda r=r, pe=plan_extra, sm_count=None: mla.compile_glm_sparse_mla_aot(
+                 g, route="decode", max_rows=r, name="glmf_sparse_mla", fp32_partials=True,
+                 sm_count=sm_count, live_rows=True, **pe)),
+            (f"sparse_mla_decode_m{r}_bf16_live", "sparse_mla",
+             {"route": "decode", "max_rows": r, "attention_precision": "bf16", "live_rows": True, **plan_extra},
+             lambda r=r, pe=plan_extra, sm_count=None: mla.compile_glm_sparse_mla_aot(
+                 g, route="decode", max_rows=r, name="glmf_sparse_mla", fp32_partials=True,
+                 sm_count=sm_count, precision="bf16", live_rows=True, **pe)),
+        ]
+        for inter in (g.moe_inter, g.dense_inter):
+            out.append((f"ffn_i{inter}_m{r}_live", "ffn",
+                        {"max_rows": r, "inter": inter, "fp8_only": "decode", "live_rows": True},
+                        lambda r=r, i=inter: glmf.compile_glmf_ffn_aot(
+                            g, inter=i, max_rows=r, fp8_only="decode", live_rows=True)))
+    for record in kv_caches:
+        if record == "fp8":
+            continue
+        tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4"}[record]
+        for r in caps:
+            plan_extra = {"plan_capacity_rows": 64} if r > int(decode_rows) else {}
+            out.append((f"mla_producer_{tag}_m{r}_live", "mla_producer",
+                        {"max_rows": r, "fp8_only": "decode", "kv_cache": record, "live_rows": True},
+                        lambda r=r, kv=record: glmf.compile_glmf_mla_producer_aot(
+                            g, max_rows=r, fp8_only="decode", kv_cache=kv, live_rows=True)))
+            out.append((f"sparse_mla_decode_{tag}_m{r}_live", "sparse_mla",
+                        {"route": "decode", "max_rows": r, "kv_cache": record, "live_rows": True, **plan_extra},
+                        lambda r=r, kv=record, pe=plan_extra, sm_count=None: mla.compile_glm_sparse_mla_aot(
+                            g, route="decode", max_rows=r, name="glmf_sparse_mla", fp32_partials=True,
+                            kv_cache=kv, sm_count=sm_count, live_rows=True, **pe)))
+    return out
+
+
+def glmf_context_split_live_programs(g, decode_rows: int, max_context: int, *, page_rows: int = 64):
+    """Zero-waste ``*_live`` context-split decode programs for GLM 5.3 Flash (#299)."""
+    from b12x.integration.cuteafd import context_split as split
+
+    pool_pages = -(-max_context // (g.index_kpool * page_rows))
+    r = int(decode_rows)
+    return [(
+        f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
+        {"max_rows": r, "max_pages": pool_pages, "mode": "decode", "live_rows": True},
+        lambda: split.compile_scored_index_topk_aot(
+            g, max_rows=r, max_pages=pool_pages, mode="decode", live_rows=True),
+    )]
+
+
+def glmf_head_split_live_programs(
+    g,
+    decode_rows: int,
+    max_context: int,
+    kv_caches=("fp8",),
+    *,
+    page_rows: int = 64,
+):
+    """Zero-waste ``*_live`` TP2 head-split GLM 5.3 Flash decode programs (#299)."""
+    from b12x.integration.cuteafd import glmf
+
+    keep = ("kda_m", "kda_w8_m", "mla_producer_m", "mla_producer_kv", "o_m", "sparse_mla_", "ffn_i")
+    programs = [
+        item for item in glmf_live_decode_programs(
+            g, decode_rows, 0, max_context, kv_caches, page_rows=page_rows
+        )
+        if item[0].startswith(keep) and "_s16" not in item[0]
+    ]
+    programs.append(("add_fp32_live", "add_fp32", {"live_rows": True},
+                     lambda: glmf.compile_glmf_add_fp32_aot(g, live_rows=True)))
+    programs.append(("join_heads_live", "join", {"half_width": g.kda_width, "live_rows": True},
+                     lambda: glmf.compile_glmf_join_aot(g.kda_width, live_rows=True)))
+    r = int(decode_rows)
+    programs.append((f"kda_w8_norm_m{r}_live", "kda",
+                     {"max_rows": r, "fp8_only": "decode", "output_kind": "norm", "live_rows": True},
+                     lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", output_kind="norm",
+                                                       live_rows=True)))
+    programs.append((f"kda_w8_f32_m{r}_live", "kda",
+                     {"max_rows": r, "fp8_only": "decode", "output_dtype": "float32", "live_rows": True},
+                     lambda: glmf.compile_glmf_kda_aot(g, max_rows=r, fp8_only="decode", output_dtype="float32",
+                                                       live_rows=True)))
+    return programs
+
+
+def glmf_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
+    """Zero-waste ``*_live`` decode stage programs for native/trellis GLM 5.3 Flash cores (#299)."""
+    from b12x.integration.cuteafd.glmf_split import (
+        compile_glmf_fp8_linear_aot,
+        compile_glmf_fp8_stage_aot,
+        compile_glmf_kda_core_aot,
+        compile_glmf_projected_index_c_aot,
+        compile_glmf_projected_index_keys_aot,
+        compile_glmf_projected_kda_aot,
+        compile_glmf_stage_aot,
+    )
+
+    out = []
+    decode_caps = sorted({int(decode_rows)} | ({64} if int(decode_rows) == 128 else set()))
+    for rows in decode_caps:
+        out.append((f"kda_core_m{rows}_live", "kda_core", {"max_rows": rows, "decode": True, "live_rows": True},
+                    partial(compile_glmf_kda_core_aot, g, max_rows=rows, decode=True, live_rows=True)))
+        for stage in ("rank_norm", "absorb", "values"):
+            out.append((f"{stage}_m{rows}_live", "attention_stage",
+                        {"stage": stage, "max_rows": rows, "live_rows": True},
+                        partial(compile_glmf_stage_aot, g, stage=stage, max_rows=rows, live_rows=True)))
+        for inter in sorted({g.dense_inter, g.moe_inter}):
+            out.append((f"swiglu_i{inter}_m{rows}_live", "swiglu_split",
+                        {"stage": "swiglu", "max_rows": rows, "inter": inter, "live_rows": True},
+                        partial(compile_glmf_stage_aot, g, stage="swiglu", max_rows=rows, inter=inter,
+                                live_rows=True)))
+        out.append((f"kda_projected_m{rows}_live", "kda_core",
+                    {"max_rows": rows, "decode": True, "live_rows": True},
+                    partial(compile_glmf_projected_kda_aot, g, max_rows=rows, decode=True, live_rows=True)))
+        for stage in ("absorb", "values"):
+            out.append((f"{stage}_fp8_m{rows}_live", "attention_stage",
+                        {"stage": stage, "max_rows": rows, "mode": "decode", "live_rows": True},
+                        partial(compile_glmf_fp8_stage_aot, g, stage=stage, max_rows=rows, mode="decode",
+                                live_rows=True)))
+        out.append((f"index_projected_c_m{rows}_live", "index_producer",
+                    {"max_rows": rows, "verify_rows": rows, "live_rows": True},
+                    partial(compile_glmf_projected_index_c_aot, g, max_rows=rows, verify_rows=rows, live_rows=True)))
+        out.append((f"index_projected_keys_m{rows}_live", "index_producer",
+                    {"max_rows": rows, "live_rows": True},
+                    partial(compile_glmf_projected_index_keys_aot, g, max_rows=rows, live_rows=True)))
+        shapes = {(g.hidden, g.dense_inter), (g.dense_inter, g.hidden),
+                  (g.hidden, g.moe_inter), (g.moe_inter, g.hidden),
+                  (g.q_lora_rank, g.heads * g.qk_nope_dim), (g.heads * g.v_head_dim, g.hidden),
+                  (g.hidden, g.kda_width), (g.kda_width, g.hidden),
+                  (g.hidden, g.q_lora_rank), (g.hidden, g.kv_lora_rank)}
+        for k, n in sorted(shapes):
+            params = dict(input_features=k, output_features=n, max_rows=rows, decode=True, live_rows=True)
+            out.append((f"fp8_linear_k{k}_n{n}_m{rows}_live", "attention_projection", params,
+                        partial(compile_glmf_fp8_linear_aot, **params)))
+        for record in kv_caches:
+            if record == "fp8":
+                continue
+            tag = {"bf16": "kvbf16", "i8": "kvi8", "i4": "kvi4"}[record]
+            out.append((f"rank_norm_{tag}_m{rows}_live", "attention_stage",
+                        {"stage": "rank_norm", "max_rows": rows, "kv_cache": record, "live_rows": True},
+                        partial(compile_glmf_stage_aot, g, stage="rank_norm", max_rows=rows, kv_cache=record,
+                                live_rows=True)))
+    return out
+
+
+def append_live_work(work: list, ctx: LiveExportContext) -> None:
+    """Append GLM 5.3 Flash ``*_live`` decode programs for the active geometries."""
+    geometries = ctx.geometries
+    wants_glmf_body = any(g in geometries for g in ("glmf", "glmf2", "glmf_stage", "glmf2_stage"))
+    wants_dense = "dense_trellis_k6" in geometries and "glmf" in ctx.dense_families
+    if not wants_glmf_body and not wants_dense:
+        return
+    if wants_glmf_body:
+        from b12x.integration.cuteafd import GLM53_FLASH
+
+        glmf2 = dataclasses.replace(
+            GLM53_FLASH,
+            name="glm53_flash_tp2",
+            heads=GLM53_FLASH.heads // 2,
+            kda_heads=GLM53_FLASH.kda_heads // 2,
+            dense_inter=GLM53_FLASH.dense_inter // 2,
+            moe_inter=GLM53_FLASH.moe_inter // 2,
+        )
+        if "glmf" in geometries:
+            work += [("glmf", *item) for item in glmf_live_decode_programs(
+                GLM53_FLASH, ctx.decode_rows, ctx.glmf_wide_decode_rows,
+                ctx.geometry_context("glmf", ctx.max_context), ctx.kv_caches["glmf"],
+                page_rows=ctx.page_rows)]
+        if "glmf2" in geometries:
+            work += [("glmf2", *item) for item in glmf_head_split_live_programs(
+                glmf2, ctx.decode_rows, ctx.geometry_context("glmf2", ctx.max_context),
+                ctx.kv_caches["glmf2"], page_rows=ctx.page_rows)]
+        stage_decode_rows = max(ctx.decode_rows, ctx.glmf_wide_decode_rows)
+        if "glmf_stage" in geometries:
+            work += [("glmf_stage", *item) for item in glmf_stage_live_programs(
+                GLM53_FLASH, stage_decode_rows, ctx.kv_caches["glmf_stage"])]
+        if "glmf2_stage" in geometries:
+            work += [("glmf2_stage", *item) for item in glmf_stage_live_programs(
+                glmf2, stage_decode_rows, ctx.kv_caches["glmf2_stage"])
+                if not item[0].startswith("rank_norm_")]
+            if "glmf_stage" not in geometries:
+                work += [("glmf_stage", *item) for item in glmf_stage_live_programs(
+                    GLM53_FLASH, stage_decode_rows, ctx.kv_caches["glmf2_stage"])
+                    if item[0].startswith("rank_norm_")]
+        if ctx.context_split == "on" and "glmf" in geometries:
+            work += [("glmf", *item) for item in glmf_context_split_live_programs(
+                GLM53_FLASH, ctx.decode_rows, ctx.geometry_context("glmf", ctx.max_context),
+                page_rows=ctx.page_rows)]
+    if wants_dense:
+        from export_b12x_dense_trellis_k6_aot import glmf_fused_k8_live_programs
+        work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=ctx.dense_families)]

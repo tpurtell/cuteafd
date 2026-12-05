@@ -1,14 +1,8 @@
 //! GLM Flash decode graph geometry and admission (exact-row and zero-waste `*d_live_rows` buckets).
 pub const DECODE_ROWS: usize = 64;
 
-/// Zero-waste `*d_live_rows` bucket ladder for `DECODE_ROWS = 64` (#299),
-/// shared as the single source of truth by loader admission and daemon graph
-/// bucketing. Aligned with every GLM 5.3 Flash projection and trellis decode
-/// arithmetic/tiling threshold (`8, 16, 32, 48, 64`).
-pub const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
-
-/// Extended zero-waste bucket ladder for `--decode-rows 128`.
-pub const WIDE_ZERO_WASTE_ROW_BUCKETS: [usize; 9] = [1, 4, 8, 16, 32, 48, 64, 96, 128];
+/// Shared zero-waste `*d_live_rows` bucket ladders re-exported for GLM Flash admission.
+pub use super::decode_graph_buckets::{WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS};
 
 pub fn verify_budget(decode_rows: usize, sms: usize) -> usize {
     if decode_rows <= DECODE_ROWS { decode_rows } else { (3 * sms / 4).clamp(DECODE_ROWS, decode_rows) }

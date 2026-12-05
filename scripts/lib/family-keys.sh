@@ -170,6 +170,7 @@ EMBEDDING
 COORDINATOR_GPUS
 CONCURRENCY
 DECODE_GRAPHS
+DECODE_GRAPH_BUCKETS
 DECODE_LANES
 DECODE_ROWS
 DECODE_SHARE
@@ -428,7 +429,6 @@ PREFIX_CACHE_MARK_MIB
 GLM5_FLASH_KDA_FP8
 GLM5_FLASH_KDA_SPLIT
 GLM5_FLASH_INDEX_CACHE
-DECODE_GRAPH_BUCKETS
 PREFILL_WAVES
 PREFILL_ROWS
 PREFILL_SPAN_ROWS
@@ -519,6 +519,31 @@ family_prefill_mode() {
     step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3) echo units ;;
     glm5|glm5_flash|mimo_v2|ernie55_flash|ergo) echo units-span ;;
     *) echo legacy ;;
+  esac
+}
+# Families that have cleared bitwise spec==decode + ABBA qualification for
+# zero-waste `*d_live_rows` bucketed decode/verify graphs (#300). Qualified
+# families forward explicit DECODE_GRAPH_BUCKETS values to their serve CLI
+# (unset/auto defaults to ON when *_live programs/ABI and thresholds align).
+# Unqualified families accept unset/auto/off (staying on exact-row graphs) and
+# fail closed on `on`.
+family_supports_decode_graph_buckets() {
+  case "$1" in
+    glm5_flash) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+release_check_decode_graph_buckets() {
+  local family="$1" decode_graphs="$2" value="$3"
+  [[ -n "$value" ]] || return 0
+  case "$value" in
+    on)
+      [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
+      family_supports_decode_graph_buckets "$family" ||
+        release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: glm5_flash); use auto or off"
+      ;;
+    auto|off) ;;
+    *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
   esac
 }
 release_prefill_shape() {
@@ -620,6 +645,7 @@ MEDIA_FEATURES_DIR
 AUDIO_FEATURES_DIR
 CONCURRENCY
 DECODE_GRAPHS
+DECODE_GRAPH_BUCKETS
 DECODE_LANES
 DECODE_ROWS
 DECODE_SHARE

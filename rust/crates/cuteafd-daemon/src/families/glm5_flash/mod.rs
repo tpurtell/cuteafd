@@ -68,8 +68,8 @@ pub(crate) struct EngineArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto` default, `on`, `off`):
     /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
-    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Auto)]
-    pub decode_graph_buckets: engine::DecodeGraphBuckets,
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Packed prefill arithmetic policy. Unset: unrestricted serving, exact --packed-check.
     #[arg(long, value_enum)]
     pub prefill_packing: Option<crate::shared::prefill_packing::PackingMode>,
@@ -750,11 +750,12 @@ mod draft_cli_tests {
 
     #[test]
     fn decode_graph_buckets_defaults_to_auto_and_rejects_on_without_graphs() {
-        assert_eq!(parse(&[]).decode_graph_buckets, engine::DecodeGraphBuckets::Auto);
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert_eq!(parse(&[]).decode_graph_buckets, DecodeGraphBuckets::Auto);
         for (value, expected) in [
-            ("off", engine::DecodeGraphBuckets::Off),
-            ("auto", engine::DecodeGraphBuckets::Auto),
-            ("on", engine::DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off),
+            ("auto", DecodeGraphBuckets::Auto),
+            ("on", DecodeGraphBuckets::On),
         ] {
             let args = parse(&["--decode-graph-buckets", value]);
             assert_eq!(args.decode_graph_buckets, expected);
@@ -1755,7 +1756,7 @@ fn check_options(args: &EngineArgs) -> Result<()> {
     ensure!(args.head_format != head::GlmfHeadFormat::Packed || args.split_device.is_none(),
         "--fp8-head packed keeps one exact 12-bit head on one GPU; the two-GPU head split (--split-device) \
          is not supported yet: use --fp8-head true or false");
-    ensure!(args.decode_graph_buckets != engine::DecodeGraphBuckets::On || args.decode_graphs,
+    ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On || args.decode_graphs,
         "--decode-graph-buckets on requires --decode-graphs true");
     Ok(())
 }

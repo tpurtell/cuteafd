@@ -311,9 +311,50 @@ set(CUTEAFD_DSV4_EXPORT_ARGS --capability "${CUTEAFD_DSV4_CAPABILITY}" --geometr
 if(NOT context_split_aot STREQUAL "only" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|mimo|step5|muse)")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --p3c-k3-kv)
 endif()
-if(CUTEAFD_GLMF_LIVE_ROWS AND NOT context_split_aot STREQUAL "only"
-   AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(all|glmf|glmf2|glmf_stage|glmf2_stage|dense_trellis_k6)")
-  list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --glmf-live-rows on)
+if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
+  string(STRIP "${CUTEAFD_LIVE_ROW_FAMILIES}" _live_row_raw)
+  string(TOLOWER "${_live_row_raw}" _live_row_lower)
+  if(_live_row_lower STREQUAL "all")
+    list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --live-rows all)
+  elseif(NOT _live_row_lower MATCHES "^(|off|none|false|0)$")
+    string(REPLACE "," ";" _live_row_candidates "${_live_row_raw}")
+    set(_active_live_row_families)
+    foreach(_ns IN LISTS _live_row_candidates)
+      string(STRIP "${_ns}" _ns)
+      if(_ns STREQUAL "")
+        continue()
+      endif()
+      set(_ns_active OFF)
+      if(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)all(,|$)")
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "dsv4" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(flash|flash2|pro|pro2)(,|$)")
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "mimo" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(mimo|mimo2|mimop|mimop2|mimof|mimof2)(,|$)")
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "qwen35" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen35|qwen38)(,|$)")
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "kimik3" AND (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(kimik3|kimik31|kimi_split)(,|$)"
+             OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "kimik3" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)))
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "ergo" AND (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)ergo_"
+             OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "ergo" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)))
+        set(_ns_active ON)
+      elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe_fp8)(,|$)")
+        set(_ns_active ON)
+      elseif(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"
+             OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "${_ns}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES))
+        set(_ns_active ON)
+      endif()
+      if(_ns_active)
+        list(APPEND _active_live_row_families "${_ns}")
+      endif()
+    endforeach()
+    if(_active_live_row_families)
+      list(REMOVE_DUPLICATES _active_live_row_families)
+      string(REPLACE ";" "," _live_rows_csv "${_active_live_row_families}")
+      list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --live-rows "${_live_rows_csv}")
+    endif()
+  endif()
 endif()
 if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
@@ -337,6 +378,8 @@ set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
 file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}\n")
 # The program list lives in the exporter; objects are collected into one
 # archive so CMake need not know each stem.
+file(GLOB CUTEAFD_LIVE_PROGRAM_MODULES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/live_programs/*.py")
 set(CUTEAFD_DSV4_ARCHIVE "${CUTEAFD_DSV4_DIR}/libcuteafd_dsv4_programs.a")
 add_custom_command(
   OUTPUT "${CUTEAFD_DSV4_DIR}/dsv4_programs.h" "${CUTEAFD_DSV4_DIR}/dsv4_programs.json"
@@ -357,6 +400,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_kimi_split_aot.py"
+    ${CUTEAFD_LIVE_PROGRAM_MODULES}
     ${CUTEAFD_SPARKINFER_PROVENANCE_INPUTS} ${CUTEAFD_SPARKINFER_EXPORT_INPUTS}
   COMMENT "Exporting coordinator programs (${CUTEAFD_PROGRAM_GEOMETRY})"
   VERBATIM)

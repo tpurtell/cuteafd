@@ -42,10 +42,11 @@
 //! Explicit per-layer placement keeps KDA/FFNs split and assigns each MLA layer
 //! (complete operands, KV and index state) to one owner with BF16 residual handoff.
 use crate::shared::decode_graph::{
-    GraphBank, GraphOwner, ProjectionThreshold, check_bucket_thresholds, masked_row,
-    zero_waste_row_bucket, zero_waste_row_buckets,
+    BucketedTailCapturePolicy, DecodeGraphBuckets, GraphBank, GraphOwner, LiveDecodeRequirements,
+    ProjectionThreshold, check_bucket_thresholds, padded_to, resolve_decode_graph_buckets,
+    resolve_live_program, zero_waste_row_bucket, zero_waste_row_buckets,
 };
-use cuteafd_ffi::DecodeStepHeader;
+use cuteafd_ffi::{DecodeStepHeader, LiveDecodeAbiRequirements};
 use super::packing;
 use super::weights::{GlmfLayer, GlmfWeights};
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
@@ -206,134 +207,9 @@ pub(crate) const KEY_BYTES: usize = 512;
 /// past the count.
 pub(crate) const TAIL_BYTES: usize = 16 + 3 * KEY_BYTES;
 
-/// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum DecodeGraphBuckets {
-    /// Disable bucketing and keep exact-row decode graphs (explicit escape hatch / A/B baseline).
-    Off,
-    /// Default: enable zero-waste buckets automatically when the build provides all required
-    /// `*_live` programs and native ABI symbols and thresholds align; otherwise stay on
-    /// exact-row graphs.
-    #[default]
-    Auto,
-    /// Require zero-waste bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]`
-    /// for wide decode); fail closed at startup if `--decode-graphs false`, any `*_live` program
-    /// or ABI symbol is missing, or any projection threshold is straddled.
-    On,
-}
-
-/// Programs explicitly audited to be row-agnostic/zero-work on masked padding rows when no
-/// `{name}_live` variant is exported. Kept empty unless a program is proven zero-work on padded
-/// rows without `*d_live_rows`; every other program launched inside a bucketed capture MUST
-/// resolve its `{name}_live` variant or fail closed.
-const LIVE_ROW_AGNOSTIC_PROGRAMS: &[&str] = &[];
-
-/// Resolves the coordinator program to launch for `base_name` given `live_ptr`.
-///
-/// When `live_ptr` is null (exact-row decode or prefill), returns `(base_name, false)`.
-/// When `live_ptr` is non-null (inside a zero-waste bucketed decode graph capture), resolves
-/// `{base_name}_live` and never silently falls back to `base_name` unless `base_name` is
-/// explicitly listed in [`LIVE_ROW_AGNOSTIC_PROGRAMS`].
-pub(super) fn resolve_live_program(
-    programs: &cuteafd_ffi::programs::Programs<'_>,
-    base_name: &str,
-    live_ptr: *const u32,
-) -> Result<(String, bool)> {
-    if live_ptr.is_null() {
-        return Ok((base_name.to_owned(), false));
-    }
-    let live_name = format!("{base_name}_live");
-    if programs.spec_optional(&live_name)?.is_some() {
-        return Ok((live_name, true));
-    }
-    if LIVE_ROW_AGNOSTIC_PROGRAMS.contains(&base_name) {
-        return Ok((base_name.to_owned(), false));
-    }
-    anyhow::bail!(
-        "bucketed decode capture requires missing zero-waste program {live_name} \
-         (refusing silent fallback to exact-row {base_name})"
-    )
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BucketEligibility {
-    use_graphs: bool,
-    layer_execution: bool,
-    native: bool,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct LiveDecodeRequirements {
-    /// Checkpoint / layer features that have no zero-waste `*_live` runtime dispatcher.
-    pub(super) ineligible: Vec<String>,
-    /// Required `*_live` programs / ABI entries absent from the loaded package.
-    pub(super) missing: Vec<String>,
-}
-
-fn resolve_decode_graph_buckets(
-    mode: DecodeGraphBuckets,
-    eligibility: BucketEligibility,
-    buckets: &[usize],
-    requirements: impl FnOnce() -> LiveDecodeRequirements,
-    check_thresholds: impl FnOnce(&[usize]) -> Result<()>,
-) -> Result<bool> {
-    if mode == DecodeGraphBuckets::Off {
-        tracing::info!(?mode, active = false, use_graphs = eligibility.use_graphs,
-            "GLM 5.3 Flash decode graph buckets");
-        return Ok(false);
-    }
-    if !eligibility.use_graphs {
-        ensure!(mode != DecodeGraphBuckets::On,
-            "--decode-graph-buckets on requires --decode-graphs true");
-        tracing::info!(?mode, active = false, use_graphs = false,
-            "GLM 5.3 Flash decode graph buckets");
-        return Ok(false);
-    }
-    if eligibility.layer_execution {
-        ensure!(mode != DecodeGraphBuckets::On,
-            "--decode-graph-buckets on requires rank-local decode graphs (not per-layer execution)");
-        tracing::info!(?mode, active = false, reason = "per-layer execution",
-            "GLM 5.3 Flash decode graph buckets");
-        return Ok(false);
-    }
-    if eligibility.native {
-        ensure!(mode != DecodeGraphBuckets::On,
-            "--decode-graph-buckets on is not yet enabled for EXLR8 native checkpoints");
-        tracing::info!(?mode, active = false, reason = "native EXLR8 checkpoint",
-            "GLM 5.3 Flash decode graph buckets");
-        return Ok(false);
-    }
-    let req = requirements();
-    if !req.ineligible.is_empty() {
-        ensure!(mode != DecodeGraphBuckets::On,
-            "--decode-graph-buckets on is unsupported for this checkpoint: {}",
-            req.ineligible.join("; "));
-        tracing::info!(?mode, active = false, ineligible = ?req.ineligible,
-            "GLM 5.3 Flash decode graph buckets unsupported for this checkpoint; keeping exact-row graphs");
-        return Ok(false);
-    }
-    if !req.missing.is_empty() {
-        ensure!(mode != DecodeGraphBuckets::On,
-            "--decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
-            req.missing.join(", "));
-        tracing::info!(?mode, active = false, missing = ?req.missing,
-            "GLM 5.3 Flash decode graph buckets unavailable in this build; keeping exact-row graphs");
-        return Ok(false);
-    }
-    if let Err(error) = check_thresholds(buckets) {
-        ensure!(mode != DecodeGraphBuckets::On, "--decode-graph-buckets on: {error:#}");
-        tracing::info!(?mode, active = false, %error,
-            "GLM 5.3 Flash decode graph buckets: threshold mismatch");
-        return Ok(false);
-    }
-    tracing::info!(?mode, active = true, ?buckets,
-        "GLM 5.3 Flash zero-waste *d_live_rows decode graph buckets active");
-    Ok(true)
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LiveDecodeCaps {
-    has_live_decode_abi: bool,
+    missing_live_decode_abi: Vec<&'static str>,
     decode_rows: usize,
     ranks: usize,
     dense_intermediate: usize,
@@ -343,6 +219,26 @@ struct LiveDecodeCaps {
     kda_fp32_partials: bool,
     index_cache: IndexCache,
     context_split: bool,
+}
+
+/// Native `libcuteafd_native.so` `*_live` ABI symbols required by a GLM 5.3 Flash launch.
+fn glmf_live_decode_abi_requirements(
+    has_moe: bool,
+    ranks: usize,
+    has_core: bool,
+    has_tp2: bool,
+    device_live_embed_gather: bool,
+) -> LiveDecodeAbiRequirements {
+    LiveDecodeAbiRequirements {
+        router_select: has_moe,
+        embed_gather_bf16: ranks == 1 && device_live_embed_gather,
+        add_tp2_shared: ranks > 1 && has_core,
+        rtx_tp2_partial: has_tp2,
+        peer_add_bf16: ranks > 1,
+        load_narrow_f32_bf16: ranks > 1 && has_core,
+        bf16_f32_add: ranks > 1 && has_core,
+        ..Default::default()
+    }
 }
 
 fn collect_layer_live_decode_requirements(
@@ -455,8 +351,8 @@ where
 {
     let mut missing_set = std::collections::BTreeSet::new();
     let mut ineligible = std::collections::BTreeSet::new();
-    if !caps.has_live_decode_abi {
-        missing_set.insert("libcuteafd_native.so:*_live_abi".to_string());
+    for sym in &caps.missing_live_decode_abi {
+        missing_set.insert(format!("libcuteafd_native.so:{sym}"));
     }
     let mut required = std::collections::BTreeSet::new();
     let row_caps: &[&str] = if caps.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
@@ -892,37 +788,35 @@ impl StepTables {
         }
     }
 
-    /// Returns a copy padded from `self.positions.len()` up to `bucket` rows using
-    /// [`masked_row`] sentinels so padded rows touch no KV/index/KDA state even if inspected.
+    /// Returns a copy padded from `self.positions.len()` up to `bucket` rows using the shared
+    /// [`padded_to`] sentinel helper so padded rows touch no KV/index/KDA state even if inspected.
     fn padded_to(&self, bucket: usize) -> Result<Self> {
-        let live = self.positions.len();
-        ensure!(self.decode && self.segments.is_empty(), "bucket padding applies only to unpacked decode steps");
-        ensure!(bucket >= live, "bucket {bucket} is narrower than {live} live rows");
-        let mut out = self.clone();
-        if bucket == live {
-            return Ok(out);
-        }
-        let extra = bucket - live;
-        out.positions.reserve(extra);
-        out.kv_slots.reserve(extra);
-        out.kda_slots.reserve(extra);
-        out.seq_first.reserve(extra);
-        out.pool_slots.reserve(extra);
-        out.cache_lengths.reserve(extra);
-        out.page_table.reserve(extra * out.page_stride);
-        out.pool_table.reserve(extra * out.pool_stride);
-        for row in live..bucket {
-            let mask = masked_row(row);
-            out.positions.push(mask.position);
-            out.kv_slots.push(mask.kv_slot);
-            out.kda_slots.push(mask.state_slot);
-            out.seq_first.push(mask.seq_first);
-            out.pool_slots.push(mask.pool_slot);
-            out.cache_lengths.push(mask.cache_length);
-            out.page_table.extend(std::iter::repeat_n(0, out.page_stride));
-            out.pool_table.extend(std::iter::repeat_n(0, out.pool_stride));
-        }
-        Ok(out)
+        padded_to(
+            self,
+            self.positions.len(),
+            bucket,
+            self.decode && self.segments.is_empty(),
+            |out, extra| {
+                out.positions.reserve(extra);
+                out.kv_slots.reserve(extra);
+                out.kda_slots.reserve(extra);
+                out.seq_first.reserve(extra);
+                out.pool_slots.reserve(extra);
+                out.cache_lengths.reserve(extra);
+                out.page_table.reserve(extra * out.page_stride);
+                out.pool_table.reserve(extra * out.pool_stride);
+            },
+            |out, _row, mask| {
+                out.positions.push(mask.position);
+                out.kv_slots.push(mask.kv_slot);
+                out.kda_slots.push(mask.state_slot);
+                out.seq_first.push(mask.seq_first);
+                out.pool_slots.push(mask.pool_slot);
+                out.cache_lengths.push(mask.cache_length);
+                out.page_table.extend(std::iter::repeat_n(0, out.page_stride));
+                out.pool_table.extend(std::iter::repeat_n(0, out.pool_stride));
+            },
+        )
     }
 }
 
@@ -2115,12 +2009,9 @@ impl<'a> GlmfEngine<'a> {
         self.decode_graph_buckets = mode;
         let buckets = zero_waste_row_buckets(self.decode_rows);
         let active = resolve_decode_graph_buckets(
+            "glm5_flash",
             mode,
-            BucketEligibility {
-                use_graphs: self.use_graphs,
-                layer_execution: self.layer_execution.is_some(),
-                native: !self.native.is_empty(),
-            },
+            self.use_graphs,
             buckets,
             || self.live_decode_requirements(),
             |buckets| {
@@ -2151,8 +2042,30 @@ impl<'a> GlmfEngine<'a> {
     }
 
     fn live_decode_requirements(&self) -> LiveDecodeRequirements {
+        if self.layer_execution.is_some() {
+            return LiveDecodeRequirements::ineligible(
+                "requires rank-local decode graphs (not per-layer execution)",
+            );
+        }
+        if !self.native.is_empty() {
+            return LiveDecodeRequirements::ineligible(
+                "not yet enabled for EXLR8 native checkpoints",
+            );
+        }
+        let all_layers = shard_layers(
+            &self.weights.layers,
+            self.peer.as_ref().map(|p| p.layers.as_slice()),
+        );
+        let has_moe = all_layers.clone().any(|l| !l.dense);
+        let abi_reqs = glmf_live_decode_abi_requirements(
+            has_moe,
+            self.ranks(),
+            !self.core.is_empty(),
+            self.tp2.is_some(),
+            self.embedding.device_gather() && self.embedding.supports_live_gather(),
+        );
         let caps = LiveDecodeCaps {
-            has_live_decode_abi: self.library.has_live_decode_abi(),
+            missing_live_decode_abi: self.library.missing_live_decode_abi(abi_reqs),
             decode_rows: self.decode_rows,
             ranks: self.ranks(),
             dense_intermediate: self.cfg.dense_intermediate,
@@ -2163,10 +2076,6 @@ impl<'a> GlmfEngine<'a> {
             index_cache: self.index_cache,
             context_split: self.context.is_some(),
         };
-        let all_layers = shard_layers(
-            &self.weights.layers,
-            self.peer.as_ref().map(|p| p.layers.as_slice()),
-        );
         evaluate_live_decode_requirements(
             &caps,
             all_layers,
@@ -6384,54 +6293,9 @@ mod decode_extent_tests {
     }
 
     #[test]
-    fn resolve_live_program_fails_closed_on_missing_non_allowlisted_program() -> Result<()> {
-        use serde_json::json;
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        let entries = vec![
-            json!({
-                "name": "glmf_add", "capacity_rows": 64,
-                "pointers": [{"name": "a"}, {"name": "b"}, {"name": "out"}],
-                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}, "geometry": {},
-            }),
-            json!({
-                "name": "glmf_add_live", "capacity_rows": 64,
-                "pointers": [{"name": "a"}, {"name": "b"}, {"name": "out"}, {"name": "live_rows_ptr"}],
-                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}, "geometry": {"live_rows": true},
-            }),
-            json!({
-                "name": "glmf_scored_index_topk_decode_m64", "capacity_rows": 64,
-                "pointers": [{"name": "q"}], "scalars": [{"type": "int32"}],
-                "scratch_bytes_at_capacity": {}, "geometry": {},
-            }),
-        ];
-        fixture.register_programs(&library, &entries)?;
-        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
-        let live_word = 4u32;
-        let live_ptr: *const u32 = &live_word;
-
-        // Exact-row (null live_ptr) always uses base program.
-        assert_eq!(resolve_live_program(&programs, "glmf_add", std::ptr::null())?, ("glmf_add".into(), false));
-        assert_eq!(
-            resolve_live_program(&programs, "glmf_scored_index_topk_decode_m64", std::ptr::null())?,
-            ("glmf_scored_index_topk_decode_m64".into(), false)
-        );
-        // Bucketed capture (non-null live_ptr) dispatches to *_live when present.
-        assert_eq!(resolve_live_program(&programs, "glmf_add", live_ptr)?, ("glmf_add_live".into(), true));
-        // Missing *_live for any non-allowlisted program must fail closed (never silently fall back).
-        let err = resolve_live_program(&programs, "glmf_scored_index_topk_decode_m64", live_ptr).unwrap_err();
-        assert!(err.to_string().contains("glmf_scored_index_topk_decode_m64_live"), "{err:#}");
-        let err = resolve_live_program(&programs, "glmf_unknown_non_allowlisted", live_ptr).unwrap_err();
-        assert!(err.to_string().contains("glmf_unknown_non_allowlisted_live"), "{err:#}");
-        Ok(())
-    }
-
-    #[test]
-    fn decode_graph_buckets_gates_threshold_checks_and_use_graphs_contract() -> Result<()> {
+    fn glmf_decode_graph_buckets_gates_threshold_checks_and_use_graphs_contract() -> Result<()> {
         assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
         let buckets = zero_waste_row_buckets(64);
-        let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
-        let no_graphs = BucketEligibility { use_graphs: false, layer_execution: false, native: false };
         let straddling = |b: &[usize]| -> Result<()> {
             let mut thresholds = glmf_projection_thresholds();
             thresholds.push(ProjectionThreshold { name: "dense_trellis", skinny_rows: 24 });
@@ -6439,80 +6303,49 @@ mod decode_extent_tests {
         };
         let malformed = |_b: &[usize]| -> Result<()> { anyhow::bail!("malformed decode_route_thresholds") };
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
-
         let empty_req = LiveDecodeRequirements::default;
 
-        // Off succeeds even with !use_graphs or straddling/malformed thresholds (never runs threshold check).
-        for elig in [ok_elig, no_graphs] {
+        for use_graphs in [true, false] {
             assert!(!resolve_decode_graph_buckets(
-                DecodeGraphBuckets::Off, elig, buckets,
+                "glm5_flash", DecodeGraphBuckets::Off, use_graphs, buckets,
                 || panic!("Off must not check missing programs"),
                 |_| panic!("Off must not run threshold checks"),
             )?);
         }
-
-        // !use_graphs: Auto returns Ok(false) before threshold check; On fails closed.
         assert!(!resolve_decode_graph_buckets(
-            DecodeGraphBuckets::Auto, no_graphs, buckets,
+            "glm5_flash", DecodeGraphBuckets::Auto, false, buckets,
             || panic!("!use_graphs must short-circuit before missing check"),
             |_| panic!("!use_graphs must short-circuit before threshold check"),
         )?);
         let err = resolve_decode_graph_buckets(
-            DecodeGraphBuckets::On, no_graphs, buckets, empty_req, aligned,
+            "glm5_flash", DecodeGraphBuckets::On, false, buckets, empty_req, aligned,
         ).unwrap_err();
         assert!(err.to_string().contains("--decode-graphs true"), "{err:#}");
 
-        // Straddling threshold (24 between 16..32) and malformed manifest: Auto -> Ok(false), On -> Err.
         for bad in [straddling as fn(&[usize]) -> Result<()>, malformed] {
-            assert!(!resolve_decode_graph_buckets(
-                DecodeGraphBuckets::Auto, ok_elig, buckets, empty_req, bad,
-            )?);
-            let err = resolve_decode_graph_buckets(
-                DecodeGraphBuckets::On, ok_elig, buckets, empty_req, bad,
-            ).unwrap_err();
+            assert!(!resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, empty_req, bad)?);
+            let err = resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, empty_req, bad).unwrap_err();
             assert!(err.to_string().contains("--decode-graph-buckets on:"), "{err:#}");
         }
 
-        // Ineligible checkpoint features disable Auto and fail On with the honest reason.
-        assert!(!resolve_decode_graph_buckets(
-            DecodeGraphBuckets::Auto, ok_elig, buckets,
-            || LiveDecodeRequirements {
-                ineligible: vec!["BF16 attention projection has no *_live dispatcher".into()],
-                missing: Vec::new(),
-            },
-            |_| panic!("ineligible checkpoint must short-circuit before threshold check"),
-        )?);
-        let err = resolve_decode_graph_buckets(
-            DecodeGraphBuckets::On, ok_elig, buckets,
-            || LiveDecodeRequirements {
-                ineligible: vec!["BF16 attention projection has no *_live dispatcher".into()],
-                missing: Vec::new(),
-            },
-            aligned,
-        ).unwrap_err();
-        assert!(err.to_string().contains("BF16 attention projection has no *_live dispatcher"), "{err:#}");
+        // Verify per-topology GLMF native ABI symbol requirements stay minimal and exact.
+        let tp1_moe = glmf_live_decode_abi_requirements(true, 1, false, false, true);
+        assert_eq!(tp1_moe.symbols(), vec![
+            cuteafd_ffi::LiveDecodeAbiSymbol::RouterSelect,
+            cuteafd_ffi::LiveDecodeAbiSymbol::EmbedGatherBf16,
+        ]);
+        let tp2_core_tp2_experts = glmf_live_decode_abi_requirements(true, 2, true, true, true);
+        assert_eq!(tp2_core_tp2_experts.symbols(), vec![
+            cuteafd_ffi::LiveDecodeAbiSymbol::RouterSelect,
+            cuteafd_ffi::LiveDecodeAbiSymbol::AddTp2Shared,
+            cuteafd_ffi::LiveDecodeAbiSymbol::RtxTp2Partial,
+            cuteafd_ffi::LiveDecodeAbiSymbol::PeerAddBf16,
+            cuteafd_ffi::LiveDecodeAbiSymbol::LoadNarrowF32Bf16,
+            cuteafd_ffi::LiveDecodeAbiSymbol::Bf16F32Add,
+        ]);
 
-        // Missing requirements still fail On and disable Auto before threshold check.
-        assert!(!resolve_decode_graph_buckets(
-            DecodeGraphBuckets::Auto, ok_elig, buckets,
-            || LiveDecodeRequirements {
-                ineligible: Vec::new(),
-                missing: vec!["glmf_scored_index_topk_decode_m64_live".into()],
-            },
-            |_| panic!("missing requirements must short-circuit before threshold check"),
-        )?);
-        assert!(resolve_decode_graph_buckets(
-            DecodeGraphBuckets::On, ok_elig, buckets,
-            || LiveDecodeRequirements {
-                ineligible: Vec::new(),
-                missing: vec!["glmf_scored_index_topk_decode_m64_live".into()],
-            },
-            aligned,
-        ).is_err());
-
-        // Eligible + aligned thresholds activate both Auto and On.
-        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, empty_req, aligned)?);
-        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, empty_req, aligned)?);
+        assert!(resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, empty_req, aligned)?);
+        assert!(resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, empty_req, aligned)?);
         Ok(())
     }
 
@@ -6556,7 +6389,7 @@ mod decode_extent_tests {
         let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
 
         let base_caps = LiveDecodeCaps {
-            has_live_decode_abi: true,
+            missing_live_decode_abi: Vec::new(),
             decode_rows: 64,
             ranks: 1,
             dense_intermediate: 12288,
@@ -6571,7 +6404,6 @@ mod decode_extent_tests {
             evaluate_live_decode_requirements(&base_caps, std::iter::once(layer), &programs, [])
         };
 
-        let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
         let buckets = zero_waste_row_buckets(64);
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
 
@@ -6597,8 +6429,8 @@ mod decode_extent_tests {
         let req = eval(&bf16_layer);
         assert_eq!(req.ineligible, vec!["BF16 attention projection has no *_live dispatcher"]);
         assert!(req.missing.is_empty(), "must not ask for draft_bf16_*_live: {:?}", req.missing);
-        assert!(!resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, || eval(&bf16_layer), aligned)?);
-        let err = resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&bf16_layer), aligned).unwrap_err();
+        assert!(!resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, || eval(&bf16_layer), aligned)?);
+        let err = resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, || eval(&bf16_layer), aligned).unwrap_err();
         assert!(err.to_string().contains("BF16 attention projection has no *_live dispatcher"), "{err:#}");
         assert!(!err.to_string().contains("draft_bf16_"), "{err:#}");
 
@@ -6612,8 +6444,8 @@ mod decode_extent_tests {
         let req = eval(&nvfp4_layer);
         assert_eq!(req.ineligible, vec!["NVFP4 dense FFN has no *_live dispatcher"]);
         assert!(req.missing.is_empty(), "must not ask for glmf_nvfp4_dense_live: {:?}", req.missing);
-        assert!(!resolve_decode_graph_buckets(DecodeGraphBuckets::Auto, ok_elig, buckets, || eval(&nvfp4_layer), aligned)?);
-        let err = resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&nvfp4_layer), aligned).unwrap_err();
+        assert!(!resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, || eval(&nvfp4_layer), aligned)?);
+        let err = resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, || eval(&nvfp4_layer), aligned).unwrap_err();
         assert!(err.to_string().contains("NVFP4 dense FFN has no *_live dispatcher"), "{err:#}");
         assert!(!err.to_string().contains("glmf_nvfp4_dense_live"), "{err:#}");
 
@@ -6638,11 +6470,14 @@ mod decode_extent_tests {
         let req = eval(&fp8_layer);
         assert!(req.ineligible.is_empty(), "{:?}", req.ineligible);
         assert!(req.missing.is_empty(), "{:?}", req.missing);
-        assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&fp8_layer), aligned)?);
+        assert!(resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, || eval(&fp8_layer), aligned)?);
 
         // 4. Production merge path: missing native ABI + core-rank requirements merge and
         //    deduplicate cleanly into the named `ineligible` / `missing` buckets without swapping.
-        let no_abi_caps = LiveDecodeCaps { has_live_decode_abi: false, ..base_caps };
+        let no_abi_caps = LiveDecodeCaps {
+            missing_live_decode_abi: vec!["cuteafd_router_select_live"],
+            ..base_caps
+        };
         let merged = evaluate_live_decode_requirements(
             &no_abi_caps,
             std::iter::once(&bf16_layer),
@@ -6667,7 +6502,7 @@ mod decode_extent_tests {
         ]);
         assert_eq!(merged.missing, vec![
             "dense_trellis_k6_fused_k8_missing_live",
-            "libcuteafd_native.so:*_live_abi",
+            "libcuteafd_native.so:cuteafd_router_select_live",
         ]);
         Ok(())
     }
@@ -6702,7 +6537,7 @@ mod decode_extent_tests {
         let dense_programs = library.programs()?.with_manifest_value(json!({"programs": dense_entries}))?;
 
         let caps = LiveDecodeCaps {
-            has_live_decode_abi: true,
+            missing_live_decode_abi: Vec::new(),
             decode_rows: 64,
             ranks: 2,
             dense_intermediate: 12288,
@@ -6720,7 +6555,6 @@ mod decode_extent_tests {
             GlmNextAttention::Kda, false, true, AttentionShare::Split, HashMap::new(), BTreeMap::new(),
         )];
 
-        let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
         let buckets = zero_waste_row_buckets(64);
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
 
@@ -6742,8 +6576,9 @@ mod decode_extent_tests {
             "glmf_router_scores_live",
         ]);
         assert!(!resolve_decode_graph_buckets(
+            "glm5_flash",
             DecodeGraphBuckets::Auto,
-            ok_elig,
+            true,
             buckets,
             || evaluate_live_decode_requirements(
                 &caps, shard_layers(&local_layers, Some(&peer_layers)), &dense_programs, [],
@@ -6751,8 +6586,9 @@ mod decode_extent_tests {
             aligned,
         )?);
         let err = resolve_decode_graph_buckets(
+            "glm5_flash",
             DecodeGraphBuckets::On,
-            ok_elig,
+            true,
             buckets,
             || evaluate_live_decode_requirements(
                 &caps, shard_layers(&local_layers, Some(&peer_layers)), &dense_programs, [],
@@ -6774,7 +6610,7 @@ mod decode_extent_tests {
         assert!(ready.ineligible.is_empty(), "{:?}", ready.ineligible);
         assert!(ready.missing.is_empty(), "{:?}", ready.missing);
         assert!(resolve_decode_graph_buckets(
-            DecodeGraphBuckets::Auto, ok_elig, buckets,
+            "glm5_flash", DecodeGraphBuckets::Auto, true, buckets,
             || evaluate_live_decode_requirements(
                 &caps, shard_layers(&local_layers, Some(&peer_layers)), &full_programs, [],
             ),

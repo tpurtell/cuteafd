@@ -173,27 +173,205 @@ pub(crate) fn row_bucket(rows: usize) -> usize {
     ROW_BUCKETS.into_iter().find(|&bucket| bucket >= rows).unwrap_or(rows)
 }
 
-/// Zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299),
+/// Zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299 / #300),
 /// imported directly from `cuteafd-loader` so loader admission and daemon
 /// capture share a single source of truth.
-pub(crate) use cuteafd_loader::serving_capacity::glmf_graphs::{
-    WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS,
+#[allow(unused_imports)]
+pub(crate) use cuteafd_loader::serving_capacity::decode_graph_buckets::{
+    WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS, zero_waste_row_bucket,
+    zero_waste_row_buckets,
 };
 
-/// Active zero-waste bucket slice for a workspace admitted to `max_rows`.
-pub(crate) fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
-    if max_rows > 64 { &WIDE_ZERO_WASTE_ROW_BUCKETS } else { &ZERO_WASTE_ROW_BUCKETS }
+/// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum DecodeGraphBuckets {
+    /// Disable bucketing and keep exact-row decode graphs (explicit escape hatch / A/B baseline).
+    Off,
+    /// Default on qualified families: enable zero-waste buckets automatically when the build
+    /// provides all required `*_live` programs and native ABI symbols and thresholds align;
+    /// otherwise stay on exact-row graphs.
+    #[default]
+    Auto,
+    /// Require zero-waste bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]`
+    /// for wide decode); fail closed at startup if `--decode-graphs false`, any `*_live` program
+    /// or ABI symbol is missing, or any projection threshold is straddled.
+    On,
 }
 
-/// Smallest zero-waste bucket `>= rows` within `max_rows` (clamped at `max_rows`).
-pub(crate) fn zero_waste_row_bucket(rows: usize, max_rows: usize) -> usize {
-    debug_assert!(rows > 0 && rows <= max_rows);
-    let candidate = zero_waste_row_buckets(max_rows)
-        .iter()
-        .copied()
-        .find(|&bucket| bucket >= rows)
-        .unwrap_or(max_rows);
-    candidate.min(max_rows)
+/// Programs explicitly audited to be row-agnostic/zero-work on masked padding rows when no
+/// `{name}_live` variant is exported. Kept empty unless a program is proven zero-work on padded
+/// rows without `*d_live_rows`; every other program launched inside a bucketed capture MUST
+/// resolve its `{name}_live` variant or fail closed.
+pub(crate) const LIVE_ROW_AGNOSTIC_PROGRAMS: &[&str] = &[];
+
+/// Resolves the coordinator program to launch for `base_name` given `live_ptr`.
+///
+/// When `live_ptr` is null (exact-row decode or prefill), returns `(base_name, false)`.
+/// When `live_ptr` is non-null (inside a zero-waste bucketed decode graph capture), resolves
+/// `{base_name}_live` and never silently falls back to `base_name` unless `base_name` is
+/// explicitly listed in [`LIVE_ROW_AGNOSTIC_PROGRAMS`].
+pub(crate) fn resolve_live_program(
+    programs: &cuteafd_ffi::programs::Programs<'_>,
+    base_name: &str,
+    live_ptr: *const u32,
+) -> anyhow::Result<(String, bool)> {
+    if live_ptr.is_null() {
+        return Ok((base_name.to_owned(), false));
+    }
+    let live_name = format!("{base_name}_live");
+    if programs.spec_optional(&live_name)?.is_some() {
+        return Ok((live_name, true));
+    }
+    if LIVE_ROW_AGNOSTIC_PROGRAMS.contains(&base_name) {
+        return Ok((base_name.to_owned(), false));
+    }
+    anyhow::bail!(
+        "bucketed decode capture requires missing zero-waste program {live_name} \
+         (refusing silent fallback to exact-row {base_name})"
+    )
+}
+
+/// Family-neutral admission status for zero-waste `*d_live_rows` bucketed decode graphs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveDecodeRequirements {
+    /// Checkpoint, topology, or layer features that have no zero-waste `*_live` runtime path.
+    pub(crate) ineligible: Vec<String>,
+    /// Required `*_live` programs or native ABI symbols absent from the loaded build.
+    pub(crate) missing: Vec<String>,
+}
+
+impl LiveDecodeRequirements {
+    /// Constructs a single-reason checkpoint/mode ineligibility result.
+    pub(crate) fn ineligible(reason: impl Into<String>) -> Self {
+        Self { ineligible: vec![reason.into()], missing: Vec::new() }
+    }
+}
+
+/// Resolves whether zero-waste `*d_live_rows` bucketed decode graphs activate for `family`.
+///
+/// Evaluation order (fail-closed for [`DecodeGraphBuckets::On`], fall back to exact-row for
+/// [`DecodeGraphBuckets::Auto`]):
+/// 1. [`DecodeGraphBuckets::Off`] returns `Ok(false)` without evaluating requirements or thresholds.
+/// 2. `!use_graphs` fails closed for `On` and returns `Ok(false)` for `Auto`.
+/// 3. Non-empty `requirements().ineligible` fails closed for `On` and returns `Ok(false)` for `Auto`.
+/// 4. Non-empty `requirements().missing` fails closed for `On` and returns `Ok(false)` for `Auto`.
+/// 5. A failing `check_thresholds(buckets)` fails closed for `On` and returns `Ok(false)` for `Auto`.
+/// 6. Otherwise returns `Ok(true)`.
+pub(crate) fn resolve_decode_graph_buckets(
+    family: &str,
+    mode: DecodeGraphBuckets,
+    use_graphs: bool,
+    buckets: &[usize],
+    requirements: impl FnOnce() -> LiveDecodeRequirements,
+    check_thresholds: impl FnOnce(&[usize]) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    if mode == DecodeGraphBuckets::Off {
+        tracing::info!(family, ?mode, active = false, use_graphs, "decode graph buckets");
+        return Ok(false);
+    }
+    if !use_graphs {
+        anyhow::ensure!(
+            mode != DecodeGraphBuckets::On,
+            "{family}: --decode-graph-buckets on requires --decode-graphs true"
+        );
+        tracing::info!(family, ?mode, active = false, use_graphs = false, "decode graph buckets");
+        return Ok(false);
+    }
+    let req = requirements();
+    if !req.ineligible.is_empty() {
+        anyhow::ensure!(
+            mode != DecodeGraphBuckets::On,
+            "{family}: --decode-graph-buckets on is unsupported for this launch: {}",
+            req.ineligible.join("; ")
+        );
+        tracing::info!(
+            family,
+            ?mode,
+            active = false,
+            ineligible = ?req.ineligible,
+            "decode graph buckets unsupported for this launch; keeping exact-row graphs"
+        );
+        return Ok(false);
+    }
+    if !req.missing.is_empty() {
+        anyhow::ensure!(
+            mode != DecodeGraphBuckets::On,
+            "{family}: --decode-graph-buckets on requires zero-waste *_live decode programs/ABI; missing: {}",
+            req.missing.join(", ")
+        );
+        tracing::info!(
+            family,
+            ?mode,
+            active = false,
+            missing = ?req.missing,
+            "decode graph buckets unavailable in this build; keeping exact-row graphs"
+        );
+        return Ok(false);
+    }
+    if let Err(error) = check_thresholds(buckets) {
+        anyhow::ensure!(mode != DecodeGraphBuckets::On, "{family}: --decode-graph-buckets on: {error:#}");
+        tracing::info!(family, ?mode, active = false, %error, "decode graph buckets: threshold mismatch");
+        return Ok(false);
+    }
+    tracing::info!(family, ?mode, active = true, ?buckets, "zero-waste *d_live_rows decode graph buckets active");
+    Ok(true)
+}
+
+/// Canonical cross-family capture policy for drafters, hidden-state taps, LM head, and
+/// greedy token selection under zero-waste `*d_live_rows` bucketed decode graphs (#300 / #308).
+///
+/// Default rule across every family (matching the GLM 5.3 Flash `#299` pilot):
+/// keep drafter forwards, hidden-state taps, LM head projections, and greedy selection
+/// **outside** the bucketed CUDA graph at exact `live_rows` ([`Self::ExactRowOutsideGraph`]).
+///
+/// Capturing any of those tail/drafter operations **inside** a bucketed graph
+/// ([`Self::LiveInsideGraph`]) is allowed only when **every** in-graph op in that segment
+/// supports `*d_live_rows` (zero wasted compute or writes on `live_rows..bucket_rows`) AND
+/// the segment passes bitwise `spec == decode` invariance across bucket widths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by W1/W2 family bucket rollouts (#300).
+pub(crate) enum BucketedTailCapturePolicy {
+    /// Default canonical policy: keep drafters, taps, LM head, and greedy selection outside
+    /// the bucketed graph at exact `live_rows`.
+    #[default]
+    ExactRowOutsideGraph,
+    /// Opt-in exception: capture inside the bucketed graph only when every op in that
+    /// tail/drafter segment supports `*d_live_rows` and passes bitwise `spec == decode`.
+    LiveInsideGraph,
+}
+
+#[allow(dead_code)] // Consumed by W1/W2 family bucket rollouts (#300).
+impl BucketedTailCapturePolicy {
+    /// Validates whether `self` is permitted for `segment` given whether all in-graph ops
+    /// support `*d_live_rows` and bitwise `spec == decode` invariance is verified.
+    pub(crate) fn validate(
+        self,
+        segment: &str,
+        all_ops_live_capable: bool,
+        bitwise_spec_decode_verified: bool,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::ExactRowOutsideGraph => Ok(()),
+            Self::LiveInsideGraph => {
+                anyhow::ensure!(
+                    all_ops_live_capable,
+                    "bucketed tail/drafter segment `{segment}` cannot capture live-inside: \
+                     not all in-graph ops support *d_live_rows (keep ExactRowOutsideGraph)"
+                );
+                anyhow::ensure!(
+                    bitwise_spec_decode_verified,
+                    "bucketed tail/drafter segment `{segment}` cannot capture live-inside: \
+                     bitwise spec == decode invariance is not verified (keep ExactRowOutsideGraph)"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns whether this tail/drafter segment runs inside the bucketed CUDA graph.
+    pub(crate) const fn captures_in_bucketed_graph(self) -> bool {
+        matches!(self, Self::LiveInsideGraph)
+    }
 }
 
 /// A projection's inclusive skinny-row crossover from the pinned kernel source.
@@ -234,6 +412,33 @@ pub(crate) struct MaskedRow {
 pub(crate) fn masked_row(row: usize) -> MaskedRow {
     MaskedRow { position: -1, kv_slot: -1, pool_slot: -1, state_slot: -1,
         seq_first: row as i32, cache_length: 0 }
+}
+
+/// Clones an unpacked decode step's host tables and pads rows `live..bucket` with
+/// [`masked_row`] sentinels so padded rows touch no KV, index, or recurrent state.
+///
+/// Families supply `reserve` (to pre-size vectors for `bucket - live` rows) and
+/// `push_masked` (to append sentinel fields and zero/scratch page-table rows for each
+/// padded row index). Short-circuits with an unchanged clone when `bucket == live`.
+pub(crate) fn padded_to<T: Clone>(
+    tables: &T,
+    live: usize,
+    bucket: usize,
+    unpacked_decode: bool,
+    reserve: impl FnOnce(&mut T, usize),
+    mut push_masked: impl FnMut(&mut T, usize, MaskedRow),
+) -> anyhow::Result<T> {
+    anyhow::ensure!(unpacked_decode, "bucket padding applies only to unpacked decode steps");
+    anyhow::ensure!(bucket >= live, "bucket {bucket} is narrower than {live} live rows");
+    let mut out = tables.clone();
+    if bucket == live {
+        return Ok(out);
+    }
+    reserve(&mut out, bucket - live);
+    for row in live..bucket {
+        push_masked(&mut out, row, masked_row(row));
+    }
+    Ok(out)
 }
 
 /// Real-row expert work must finish before clearing the padding tail: quantizers
@@ -344,5 +549,158 @@ mod tests {
         ];
         check_bucket_thresholds(&ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
         check_bucket_thresholds(&WIDE_ZERO_WASTE_ROW_BUCKETS, &glmf_projections).unwrap();
+    }
+
+    #[test]
+    fn resolve_live_program_fails_closed_on_missing_non_allowlisted_program() -> anyhow::Result<()> {
+        use super::*;
+        use serde_json::json;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let entries = vec![
+            json!({
+                "name": "fam_add", "capacity_rows": 64,
+                "pointers": [{"name": "a"}, {"name": "b"}, {"name": "out"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}, "geometry": {},
+            }),
+            json!({
+                "name": "fam_add_live", "capacity_rows": 64,
+                "pointers": [{"name": "a"}, {"name": "b"}, {"name": "out"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}, "geometry": {"live_rows": true},
+            }),
+            json!({
+                "name": "fam_topk_m64", "capacity_rows": 64,
+                "pointers": [{"name": "q"}], "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {}, "geometry": {},
+            }),
+        ];
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        let live_word = 4u32;
+        let live_ptr: *const u32 = &live_word;
+
+        assert!(LIVE_ROW_AGNOSTIC_PROGRAMS.is_empty());
+        assert_eq!(resolve_live_program(&programs, "fam_add", std::ptr::null())?, ("fam_add".into(), false));
+        assert_eq!(resolve_live_program(&programs, "fam_topk_m64", std::ptr::null())?, ("fam_topk_m64".into(), false));
+        assert_eq!(resolve_live_program(&programs, "fam_add", live_ptr)?, ("fam_add_live".into(), true));
+        let err = resolve_live_program(&programs, "fam_topk_m64", live_ptr).unwrap_err();
+        assert!(err.to_string().contains("fam_topk_m64_live"), "{err:#}");
+        let err = resolve_live_program(&programs, "fam_unknown", live_ptr).unwrap_err();
+        assert!(err.to_string().contains("fam_unknown_live"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_decode_graph_buckets_enforces_family_neutral_contract() -> anyhow::Result<()> {
+        use super::*;
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
+        let buckets = zero_waste_row_buckets(64);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &[ProjectionThreshold { name: "fp8", skinny_rows: 64 }]);
+        let straddling = |b: &[usize]| check_bucket_thresholds(b, &[ProjectionThreshold { name: "mid", skinny_rows: 24 }]);
+        let malformed = |_b: &[usize]| -> anyhow::Result<()> { anyhow::bail!("malformed thresholds") };
+        let ok_req = LiveDecodeRequirements::default;
+
+        // Off short-circuits before requirements or threshold checks regardless of use_graphs.
+        for use_graphs in [true, false] {
+            assert!(!resolve_decode_graph_buckets(
+                "test_family", DecodeGraphBuckets::Off, use_graphs, buckets,
+                || panic!("Off must not inspect requirements"),
+                |_| panic!("Off must not check thresholds"),
+            )?);
+        }
+
+        // !use_graphs: Auto -> false before requirements; On -> fail closed.
+        assert!(!resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::Auto, false, buckets,
+            || panic!("!use_graphs must short-circuit before requirements"),
+            |_| panic!("!use_graphs must short-circuit before thresholds"),
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::On, false, buckets, ok_req, aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("test_family") && err.to_string().contains("--decode-graphs true"), "{err:#}");
+
+        // Ineligible launch: Auto -> false, On -> fail closed with reason.
+        assert!(!resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::Auto, true, buckets,
+            || LiveDecodeRequirements::ineligible("no live dispatcher"),
+            |_| panic!("ineligible must short-circuit before thresholds"),
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::On, true, buckets,
+            || LiveDecodeRequirements::ineligible("no live dispatcher"),
+            aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("no live dispatcher"), "{err:#}");
+
+        // Missing programs/ABI: Auto -> false, On -> fail closed naming missing entries.
+        let missing_req = || LiveDecodeRequirements {
+            ineligible: Vec::new(),
+            missing: vec!["fam_op_live".into()],
+        };
+        assert!(!resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::Auto, true, buckets, missing_req,
+            |_| panic!("missing must short-circuit before thresholds"),
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "test_family", DecodeGraphBuckets::On, true, buckets, missing_req, aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("fam_op_live"), "{err:#}");
+
+        // Straddling or malformed thresholds: Auto -> false, On -> fail closed.
+        for bad in [straddling as fn(&[usize]) -> anyhow::Result<()>, malformed] {
+            assert!(!resolve_decode_graph_buckets("test_family", DecodeGraphBuckets::Auto, true, buckets, ok_req, bad)?);
+            let err = resolve_decode_graph_buckets("test_family", DecodeGraphBuckets::On, true, buckets, ok_req, bad).unwrap_err();
+            assert!(err.to_string().contains("--decode-graph-buckets on:"), "{err:#}");
+        }
+
+        // Eligible + complete + aligned activates both Auto and On.
+        assert!(resolve_decode_graph_buckets("test_family", DecodeGraphBuckets::Auto, true, buckets, ok_req, aligned)?);
+        assert!(resolve_decode_graph_buckets("test_family", DecodeGraphBuckets::On, true, buckets, ok_req, aligned)?);
+        Ok(())
+    }
+
+    #[test]
+    fn padded_to_appends_masked_rows_and_validates_bounds() -> anyhow::Result<()> {
+        use super::*;
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct MiniTables {
+            positions: Vec<i64>,
+            seq_first: Vec<i32>,
+        }
+        let base = MiniTables { positions: vec![10, 20], seq_first: vec![0, 1] };
+        let same = padded_to(&base, 2, 2, true, |_, _| panic!("no reserve"), |_, _, _| panic!("no push"))?;
+        assert_eq!(same, base);
+
+        let mut reserved = 0usize;
+        let padded = padded_to(
+            &base, 2, 4, true,
+            |out, extra| { reserved = extra; out.positions.reserve(extra); out.seq_first.reserve(extra); },
+            |out, row, mask| { assert_eq!(mask.seq_first, row as i32); out.positions.push(mask.position); out.seq_first.push(mask.seq_first); },
+        )?;
+        assert_eq!(reserved, 2);
+        assert_eq!(padded.positions, vec![10, 20, -1, -1]);
+        assert_eq!(padded.seq_first, vec![0, 1, 2, 3]);
+
+        assert!(padded_to(&base, 2, 1, true, |_, _| {}, |_, _, _| {}).is_err());
+        assert!(padded_to(&base, 2, 4, false, |_, _| {}, |_, _, _| {}).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_tail_capture_policy_defaults_outside_and_gates_live_inside() {
+        use super::BucketedTailCapturePolicy;
+        assert_eq!(BucketedTailCapturePolicy::default(), BucketedTailCapturePolicy::ExactRowOutsideGraph);
+        assert!(!BucketedTailCapturePolicy::ExactRowOutsideGraph.captures_in_bucketed_graph());
+        assert!(BucketedTailCapturePolicy::LiveInsideGraph.captures_in_bucketed_graph());
+
+        // Default ExactRowOutsideGraph is always valid.
+        BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("lm_head", false, false).unwrap();
+        // LiveInsideGraph requires both all-live ops AND verified bitwise spec == decode invariance.
+        BucketedTailCapturePolicy::LiveInsideGraph.validate("lm_head", true, true).unwrap();
+        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("drafter", false, true).unwrap_err();
+        assert!(err.to_string().contains("*d_live_rows"), "{err:#}");
+        let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("taps", true, false).unwrap_err();
+        assert!(err.to_string().contains("spec == decode"), "{err:#}");
     }
 }

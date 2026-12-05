@@ -75,6 +75,7 @@ mod exl3_workspace;
 pub(crate) use exl3_workspace::exl3_workspace_bytes_from_refs;
 pub use exl3_workspace::{exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, Exl3WorkspaceBinding, Exl3WorkspaceLayout, Exl3WorkspaceOwner};
 pub mod glm_graphs;
+pub mod decode_graph_buckets;
 pub mod decode_graph_key;
 pub mod v41_graphs;
 pub mod v41_workspace;

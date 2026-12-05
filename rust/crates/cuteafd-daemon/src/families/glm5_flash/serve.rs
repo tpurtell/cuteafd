@@ -2048,10 +2048,11 @@ mod serve_cli_tests {
 
     #[test]
     fn decode_graph_buckets_defaults_to_auto_and_accepts_off_escape_hatch() {
-        assert_eq!(parse(&[]).unwrap().engine.decode_graph_buckets, super::super::engine::DecodeGraphBuckets::Auto);
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert_eq!(parse(&[]).unwrap().engine.decode_graph_buckets, DecodeGraphBuckets::Auto);
         assert_eq!(
             parse(&["--decode-graph-buckets", "off"]).unwrap().engine.decode_graph_buckets,
-            super::super::engine::DecodeGraphBuckets::Off,
+            DecodeGraphBuckets::Off,
         );
     }
 

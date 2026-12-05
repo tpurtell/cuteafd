@@ -78,6 +78,8 @@ def closure():
         if path in modules:
             continue
         modules.add(path)
+        if path == ROOT / 'python/tools/aot/live_programs/__init__.py':
+            pending.extend(sorted(p for p in path.parent.glob('*.py') if p != path))
         tree = ast.parse(path.read_text(), filename=str(path))
         named |= literal_paths(tree)
         for node in ast.walk(tree):
