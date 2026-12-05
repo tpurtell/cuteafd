@@ -262,11 +262,11 @@ struct BucketEligibility {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct LiveDecodeRequirements {
+pub(super) struct LiveDecodeRequirements {
     /// Checkpoint / layer features that have no zero-waste `*_live` runtime dispatcher.
-    ineligible: Vec<String>,
+    pub(super) ineligible: Vec<String>,
     /// Required `*_live` programs / ABI entries absent from the loaded package.
-    missing: Vec<String>,
+    pub(super) missing: Vec<String>,
 }
 
 fn resolve_decode_graph_buckets(
@@ -330,10 +330,11 @@ fn resolve_decode_graph_buckets(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_layer_live_decode_requirements(
-    layer: &GlmfLayer<'_>,
-    cap: &str,
+#[derive(Debug, Clone, Copy)]
+struct LiveDecodeCaps {
+    has_live_decode_abi: bool,
+    decode_rows: usize,
+    ranks: usize,
     dense_intermediate: usize,
     moe_intermediate: usize,
     kda_state: KdaState,
@@ -341,6 +342,12 @@ fn collect_layer_live_decode_requirements(
     kda_fp32_partials: bool,
     index_cache: IndexCache,
     context_split: bool,
+}
+
+fn collect_layer_live_decode_requirements(
+    layer: &GlmfLayer<'_>,
+    cap: &str,
+    caps: &LiveDecodeCaps,
     ineligible: &mut std::collections::BTreeSet<String>,
     required: &mut std::collections::BTreeSet<String>,
 ) {
@@ -352,16 +359,16 @@ fn collect_layer_live_decode_requirements(
             if core::stage_attention(layer) {
                 required.insert(format!("{attn_stage}_kda_core_{cap}_live"));
             } else if layer.has("w_in_fp8") {
-                let stem = if split_attn && kda_output_shard {
+                let stem = if split_attn && caps.kda_output_shard {
                     format!("kda_w8_norm_{cap}")
-                } else if split_attn && kda_fp32_partials {
+                } else if split_attn && caps.kda_fp32_partials {
                     format!("kda_w8_f32_{cap}")
                 } else {
-                    kda_state.w8_program(cap)
+                    caps.kda_state.w8_program(cap)
                 };
                 required.insert(format!("{attn_prefix}_{stem}_live"));
             } else {
-                required.insert(format!("{attn_prefix}_{}_live", kda_state.program(cap)));
+                required.insert(format!("{attn_prefix}_{}_live", caps.kda_state.program(cap)));
             }
         }
         GlmNextAttention::Mla if layer.attention_share.present() => {
@@ -374,8 +381,8 @@ fn collect_layer_live_decode_requirements(
                 required.insert(format!("{attn_prefix}_o_{cap}_live"));
             }
             required.insert(format!("glmf_index_producer_{}{cap}_live",
-                if index_cache == IndexCache::Compact { "c_" } else { "" }));
-            if context_split {
+                if caps.index_cache == IndexCache::Compact { "c_" } else { "" }));
+            if caps.context_split {
                 required.insert("glmf_index_expand_owned_live".to_string());
                 required.insert(format!("glmf_scored_index_topk_decode_m{DECODE_ROWS}_live"));
             } else {
@@ -388,7 +395,7 @@ fn collect_layer_live_decode_requirements(
     }
     if core::native_ffn(layer) {
         let ffn_stage = if layer.split { "glmf2_stage" } else { "glmf_stage" };
-        let inter = if layer.dense { dense_intermediate } else { moe_intermediate }
+        let inter = if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate }
             / if layer.split { 2 } else { 1 };
         required.insert(format!("{ffn_stage}_swiglu_i{inter}_{cap}_live"));
     } else if layer.has("nvfp4_w1") {
@@ -398,7 +405,7 @@ fn collect_layer_live_decode_requirements(
         ineligible.insert("NVFP4 dense FFN has no *_live dispatcher".to_string());
     } else {
         let ffn_prefix = if layer.split { "glmf2" } else { "glmf" };
-        let inter = if layer.dense { dense_intermediate } else { moe_intermediate }
+        let inter = if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate }
             / if layer.split { 2 } else { 1 };
         required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
     }
@@ -415,6 +422,54 @@ fn collect_layer_live_decode_requirements(
         } else {
             ineligible.insert("BF16 attention projection has no *_live dispatcher".to_string());
         }
+    }
+}
+
+fn evaluate_live_decode_requirements<'a, 'b>(
+    caps: &LiveDecodeCaps,
+    layers: impl IntoIterator<Item = &'b GlmfLayer<'a>> + Clone,
+    programs: &Programs<'_>,
+    core_requirements: impl IntoIterator<Item = LiveDecodeRequirements>,
+) -> LiveDecodeRequirements
+where
+    'a: 'b,
+{
+    let mut missing_set = std::collections::BTreeSet::new();
+    let mut ineligible = std::collections::BTreeSet::new();
+    if !caps.has_live_decode_abi {
+        missing_set.insert("libcuteafd_native.so:*_live_abi".to_string());
+    }
+    let mut required = std::collections::BTreeSet::new();
+    let row_caps: &[&str] = if caps.decode_rows > DECODE_ROWS { &["m64", "m128"] } else { &["m64"] };
+    for common in ["glmf_mhc_pre_live", "glmf_mhc_post_live", "glmf_head_live", "glmf_add_live"] {
+        required.insert(common.to_string());
+    }
+    if layers.clone().into_iter().any(|l| !l.dense) {
+        required.insert("glmf_router_scores_live".to_string());
+        required.insert("glmf_expert_input_quant_live".to_string());
+    }
+    if caps.ranks > 1 {
+        if caps.kda_fp32_partials { required.insert("glmf2_add_fp32_live".to_string()); }
+        if caps.kda_output_shard { required.insert("glmf2_join_heads_live".to_string()); }
+    }
+    for cap in row_caps {
+        required.insert(format!("glmf_mhc_post_pre_{cap}_live"));
+        for layer in layers.clone() {
+            collect_layer_live_decode_requirements(layer, cap, caps, &mut ineligible, &mut required);
+        }
+    }
+    for name in required {
+        if programs.spec(&name).is_err() {
+            missing_set.insert(name);
+        }
+    }
+    for core_req in core_requirements {
+        ineligible.extend(core_req.ineligible);
+        missing_set.extend(core_req.missing);
+    }
+    LiveDecodeRequirements {
+        ineligible: ineligible.into_iter().collect(),
+        missing: missing_set.into_iter().collect(),
     }
 }
 
@@ -2077,59 +2132,26 @@ impl<'a> GlmfEngine<'a> {
     }
 
     fn live_decode_requirements(&self) -> LiveDecodeRequirements {
-        let mut missing_set = std::collections::BTreeSet::new();
-        let mut ineligible = std::collections::BTreeSet::new();
-        if !self.library.has_live_decode_abi() {
-            missing_set.insert("libcuteafd_native.so:*_live_abi".to_string());
-        }
-        let mut required = std::collections::BTreeSet::new();
-        let caps: Vec<&str> = if self.decode_rows > DECODE_ROWS { vec!["m64", "m128"] } else { vec!["m64"] };
-        for common in ["glmf_mhc_pre_live", "glmf_mhc_post_live", "glmf_head_live", "glmf_add_live"] {
-            required.insert(common.to_string());
-        }
-        let has_moe = self.weights.layers.iter().any(|l| !l.dense);
-        if has_moe {
-            required.insert("glmf_router_scores_live".to_string());
-            required.insert("glmf_expert_input_quant_live".to_string());
-        }
-        if self.ranks() > 1 {
-            if self.kda_fp32_partials { required.insert("glmf2_add_fp32_live".to_string()); }
-            if self.kda_output_shard { required.insert("glmf2_join_heads_live".to_string()); }
-        }
+        let caps = LiveDecodeCaps {
+            has_live_decode_abi: self.library.has_live_decode_abi(),
+            decode_rows: self.decode_rows,
+            ranks: self.ranks(),
+            dense_intermediate: self.cfg.dense_intermediate,
+            moe_intermediate: self.cfg.moe_intermediate,
+            kda_state: self.kda_state,
+            kda_output_shard: self.kda_output_shard,
+            kda_fp32_partials: self.kda_fp32_partials,
+            index_cache: self.index_cache,
+            context_split: self.context.is_some(),
+        };
         let all_layers = self.weights.layers.iter()
             .chain(self.peer.iter().flat_map(|p| p.layers.iter()));
-        for cap in &caps {
-            required.insert(format!("glmf_mhc_post_pre_{cap}_live"));
-            for layer in all_layers.clone() {
-                collect_layer_live_decode_requirements(
-                    layer,
-                    cap,
-                    self.cfg.dense_intermediate,
-                    self.cfg.moe_intermediate,
-                    self.kda_state,
-                    self.kda_output_shard,
-                    self.kda_fp32_partials,
-                    self.index_cache,
-                    self.context.is_some(),
-                    &mut ineligible,
-                    &mut required,
-                );
-            }
-        }
-        for name in required {
-            if self.programs.spec(&name).is_err() {
-                missing_set.insert(name);
-            }
-        }
-        for core_rank in self.core.iter().flatten() {
-            let (core_ineligible, core_missing) = core_rank.live_decode_requirements();
-            ineligible.extend(core_ineligible);
-            missing_set.extend(core_missing);
-        }
-        LiveDecodeRequirements {
-            ineligible: ineligible.into_iter().collect(),
-            missing: missing_set.into_iter().collect(),
-        }
+        evaluate_live_decode_requirements(
+            &caps,
+            all_layers,
+            self.programs,
+            self.core.iter().flatten().map(core::Rank::live_decode_requirements),
+        )
     }
 
     /// Attach the admitted rank-local sites before any first-use capture. No
@@ -6475,7 +6497,7 @@ mod decode_extent_tests {
         use crate::shared::placement::layers::AttentionShare;
         use cuteafd_loader::formats::{native_attention::NativeLayout, trellis_core::CoreSplit};
         use serde_json::json;
-        use std::collections::{BTreeMap, BTreeSet, HashMap};
+        use std::collections::{BTreeMap, HashMap};
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -6483,7 +6505,7 @@ mod decode_extent_tests {
         let device = Device { library: &library, id: 0 };
 
         // Register a program table that explicitly contains BOTH `draft_bf16_k4096_n4096_live`
-        // AND `glmf_nvfp4_dense_live` (plus every real *_live stage program needed by the layers).
+        // AND `glmf_nvfp4_dense_live` (plus every real *_live stage/common program needed).
         let dummy_entry = |name: &str| json!({
             "name": name, "capacity_rows": 64,
             "pointers": [{"name": "x"}, {"name": "live_rows_ptr"}],
@@ -6494,6 +6516,11 @@ mod decode_extent_tests {
         let entries = vec![
             dummy_entry("draft_bf16_k4096_n4096_live"),
             dummy_entry("glmf_nvfp4_dense_live"),
+            dummy_entry("glmf_mhc_pre_live"),
+            dummy_entry("glmf_mhc_post_live"),
+            dummy_entry("glmf_mhc_post_pre_m64_live"),
+            dummy_entry("glmf_head_live"),
+            dummy_entry("glmf_add_live"),
             dummy_entry("glmf_stage_kda_core_m64_live"),
             dummy_entry("glmf_kda_m64_live"),
             dummy_entry("glmf_ffn_i12288_m64_live"),
@@ -6502,20 +6529,20 @@ mod decode_extent_tests {
         fixture.register_programs(&library, &entries)?;
         let programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
 
+        let base_caps = LiveDecodeCaps {
+            has_live_decode_abi: true,
+            decode_rows: 64,
+            ranks: 1,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            kda_state: KdaState::F32,
+            kda_output_shard: false,
+            kda_fp32_partials: false,
+            index_cache: IndexCache::Keys,
+            context_split: false,
+        };
         let eval = |layer: &GlmfLayer<'_>| -> LiveDecodeRequirements {
-            let mut ineligible = BTreeSet::new();
-            let mut required = BTreeSet::new();
-            collect_layer_live_decode_requirements(
-                layer, "m64", 12288, 2048, KdaState::F32, false, false,
-                IndexCache::Keys, false, &mut ineligible, &mut required,
-            );
-            let missing = required.into_iter()
-                .filter(|name| programs.spec(name).is_err())
-                .collect();
-            LiveDecodeRequirements {
-                ineligible: ineligible.into_iter().collect(),
-                missing,
-            }
+            evaluate_live_decode_requirements(&base_caps, std::iter::once(layer), &programs, [])
         };
 
         let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
@@ -6586,6 +6613,36 @@ mod decode_extent_tests {
         assert!(req.ineligible.is_empty(), "{:?}", req.ineligible);
         assert!(req.missing.is_empty(), "{:?}", req.missing);
         assert!(resolve_decode_graph_buckets(DecodeGraphBuckets::On, ok_elig, buckets, || eval(&fp8_layer), aligned)?);
+
+        // 4. Production merge path: missing native ABI + core-rank requirements merge and
+        //    deduplicate cleanly into the named `ineligible` / `missing` buckets without swapping.
+        let no_abi_caps = LiveDecodeCaps { has_live_decode_abi: false, ..base_caps };
+        let merged = evaluate_live_decode_requirements(
+            &no_abi_caps,
+            std::iter::once(&bf16_layer),
+            &programs,
+            [
+                LiveDecodeRequirements {
+                    ineligible: vec![
+                        "glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into(),
+                        "BF16 attention projection has no *_live dispatcher".into(),
+                    ],
+                    missing: vec!["dense_trellis_k6_fused_k8_missing_live".into()],
+                },
+                LiveDecodeRequirements {
+                    ineligible: vec!["glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into()],
+                    missing: vec!["dense_trellis_k6_fused_k8_missing_live".into()],
+                },
+            ],
+        );
+        assert_eq!(merged.ineligible, vec![
+            "BF16 attention projection has no *_live dispatcher",
+            "glmf_live_k6: no fused K8 *_live trellis (K6 projection)",
+        ]);
+        assert_eq!(merged.missing, vec![
+            "dense_trellis_k6_fused_k8_missing_live",
+            "libcuteafd_native.so:*_live_abi",
+        ]);
         Ok(())
     }
 }

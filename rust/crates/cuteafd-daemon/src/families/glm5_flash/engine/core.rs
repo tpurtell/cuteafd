@@ -142,43 +142,48 @@ impl<'a> Rank<'a> {
         Ok(out)
     }
 
-    pub(super) fn live_decode_requirements(&self) -> (Vec<String>, Vec<String>) {
+    pub(super) fn live_decode_requirements(&self) -> LiveDecodeRequirements {
         let mut ineligible = Vec::new();
         let mut missing = Vec::new();
         for projection in self.projections.values() {
-            if let Some((is_missing, reason)) = classify_trellis_live_requirement(
+            match classify_trellis_live_requirement(
                 projection.program.has_fused_live(),
                 projection.program.policy(),
             ) {
-                if is_missing {
-                    missing.push(reason);
-                } else {
-                    ineligible.push(reason);
-                }
+                Some(LiveRequirement::Missing(program)) => missing.push(program),
+                Some(LiveRequirement::Ineligible(reason)) => ineligible.push(reason),
+                None => {}
             }
         }
-        (ineligible, missing)
+        LiveDecodeRequirements { ineligible, missing }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LiveRequirement {
+    Missing(String),
+    Ineligible(String),
+}
+
 /// Classifies a bound dense-trellis projection for zero-waste `*d_live_rows` bucket admission.
-/// Returns `None` when a fused `*_live` program is loaded, `Some((true, program_name))` when a
-/// fused K8 `*_live` program is declared by policy but absent from the package, and
-/// `Some((false, reason))` when the projection is not fused K8 (for example K6 or non-fused K8).
+/// Returns `None` when a fused `*_live` program is loaded, `Some(LiveRequirement::Missing(name))`
+/// when a fused K8 `*_live` program is declared by policy but absent from the package, and
+/// `Some(LiveRequirement::Ineligible(reason))` when the projection is not fused K8 (for example
+/// K6 or non-fused K8).
 pub(super) fn classify_trellis_live_requirement(
     has_fused_live: bool,
     policy: &cuteafd_ffi::dense_trellis::DenseTrellisPolicy,
-) -> Option<(bool, String)> {
+) -> Option<LiveRequirement> {
     if has_fused_live {
         return None;
     }
     if let Some(name) = policy.fused_program_for(TrellisDType::Bf16) {
-        Some((true, format!("{name}_live")))
+        Some(LiveRequirement::Missing(format!("{name}_live")))
     } else {
-        Some((
-            false,
-            format!("{}: no fused K8 *_live trellis (K{} projection)", policy.shape, policy.bits),
-        ))
+        Some(LiveRequirement::Ineligible(format!(
+            "{}: no fused K8 *_live trellis (K{} projection)",
+            policy.shape, policy.bits
+        )))
     }
 }
 
@@ -835,22 +840,32 @@ mod tests {
 
         // K6 projection: reports honest ineligibility reason, NOT made-up dense_trellis_k6_*_live.
         let k6 = Projection::load_geometry_bits(&programs, k, n, side, 6, "mcg", rows, TrellisDType::Bf16)?;
-        let k6_req = classify_trellis_live_requirement(k6.program.has_fused_live(), k6.program.policy());
-        assert_eq!(k6_req, Some((false, "glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into())));
-        assert!(!k6_req.unwrap().1.contains("dense_trellis_k6_"));
+        let Some(LiveRequirement::Ineligible(k6_reason)) = classify_trellis_live_requirement(
+            k6.program.has_fused_live(), k6.program.policy(),
+        ) else {
+            panic!("expected K6 projection to be ineligible");
+        };
+        assert_eq!(k6_reason, "glmf_live_k6: no fused K8 *_live trellis (K6 projection)");
+        assert!(!k6_reason.contains("dense_trellis_k6_"));
 
         // Non-fused K8 projection: reports honest ineligibility reason, NOT made-up program name.
         let k8_unfused = Projection::load_geometry_bits(&programs, k, n + 128, side, 8, "mcg", rows, TrellisDType::Bf16)?;
-        let k8_unfused_req = classify_trellis_live_requirement(
-            k8_unfused.program.has_fused_live(), k8_unfused.program.policy());
-        assert_eq!(k8_unfused_req, Some((false, "glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)".into())));
-        assert!(!k8_unfused_req.unwrap().1.contains("dense_trellis_k6_"));
+        let Some(LiveRequirement::Ineligible(k8_unfused_reason)) = classify_trellis_live_requirement(
+            k8_unfused.program.has_fused_live(), k8_unfused.program.policy(),
+        ) else {
+            panic!("expected non-fused K8 projection to be ineligible");
+        };
+        assert_eq!(k8_unfused_reason, "glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)");
+        assert!(!k8_unfused_reason.contains("dense_trellis_k6_"));
 
         // Fused K8 projection missing *_live: reports exact missing fused *_live program name.
         let k8_missing = Projection::load_geometry_bits(&programs, k, n + 256, side, 8, "mul1", rows, TrellisDType::Bf16)?;
         let k8_missing_req = classify_trellis_live_requirement(
             k8_missing.program.has_fused_live(), k8_missing.program.policy());
-        assert_eq!(k8_missing_req, Some((true, "dense_trellis_k6_fused_k8_missing_live".into())));
+        assert_eq!(
+            k8_missing_req,
+            Some(LiveRequirement::Missing("dense_trellis_k6_fused_k8_missing_live".into()))
+        );
 
         // Fused K8 projection with *_live present: eligible (None).
         let k8_present = Projection::load_geometry_bits(&programs, k, n + 384, side, 8, "mul1", rows, TrellisDType::Bf16)?;
