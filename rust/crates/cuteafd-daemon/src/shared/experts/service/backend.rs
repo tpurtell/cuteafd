@@ -220,7 +220,7 @@ impl<'a> Weights<'a> {
         epilogue: Exl3Epilogue,
     ) -> Result<Execution<'_, 'a>> {
         let staged = match self { Self::Full(weights) => weights.first().is_some_and(|weight| !weight.is_nvfp4()),
-            Self::Exlr8(_) => true, _ => false };
+            Self::Exlr8(_) | Self::Qwen4Moe(_) => true, _ => false };
         let remaining = if staged {
             let geometry = cuteafd_core::expert_geometry();
             let waves = match self {
@@ -229,6 +229,7 @@ impl<'a> Weights<'a> {
                     cuteafd_loader::serving_capacity::spark_waves::staging_for_input(extent, geometry,
                         info.input_row_bytes()?.try_into()?)?
                 }
+                Self::Qwen4Moe(_) => super::qwen4_moe::wave_layout(extent)?,
                 _ => cuteafd_loader::serving_capacity::spark_waves::staging(extent, geometry)?,
             };
             // `remaining` is device_budget minus resident weight arena (and
@@ -250,6 +251,7 @@ impl<'a> Weights<'a> {
                     cuteafd_loader::serving_capacity::spark_waves::exlr8_scratch(&manifest, extent, geometry, units,
                         config.exlr8_prefill_activations)?
                 }
+                Self::Qwen4Moe(_) => u64::try_from(super::qwen4_moe::merged_io_bytes(extent)?)?,
                 _ => 0,
             };
             remaining.checked_sub(usize::try_from(waves.plane_bytes + waves.table_bytes + segments)?)
@@ -426,13 +428,14 @@ pub(super) enum Execution<'w, 'a> {
 }
 impl<'w, 'a> Execution<'w, 'a> {
     /// Allocate a prefill owner's merged-wave staging after `defer` (FP8
-    /// prepares its own at construction; other backends do not merge yet).
+    /// prepares its own at construction).
     pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         match self {
             Self::Exl3(execution) => execution.prepare_waves(extent),
             Self::Full(execution) => execution.prepare_waves(extent),
             Self::Exlr8(execution) => execution.prepare_waves(extent),
-            Self::Fp8(_) | Self::Qwen4Moe(_) => Ok(()),
+            Self::Qwen4Moe(execution) => execution.prepare_waves(extent),
+            Self::Fp8(_) => Ok(()),
         }
     }
 
@@ -446,7 +449,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.flush_staged(),
             Self::Full(execution) => execution.flush_staged(),
             Self::Exlr8(execution) => execution.flush_staged(),
-            Self::Qwen4Moe(_) => Ok(()),
+            Self::Qwen4Moe(execution) => execution.flush_staged(),
         }
     }
     pub(super) fn has_staged(&self) -> bool {
@@ -455,7 +458,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.has_staged(),
             Self::Full(execution) => execution.has_staged(),
             Self::Exlr8(execution) => execution.has_staged(),
-            Self::Qwen4Moe(_) => false,
+            Self::Qwen4Moe(execution) => execution.has_staged(),
         }
     }
     pub(super) fn cancel_staged(&mut self, input_address: usize) -> Result<bool> {
@@ -474,7 +477,7 @@ impl<'w, 'a> Execution<'w, 'a> {
             Self::Exl3(execution) => execution.cancel_staged(input_address),
             Self::Full(execution) => execution.cancel_staged(input_address),
             Self::Exlr8(execution) => execution.cancel_staged(input_address),
-            Self::Qwen4Moe(_) => Ok(false),
+            Self::Qwen4Moe(execution) => execution.cancel_staged(input_address),
         }
     }
 

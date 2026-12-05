@@ -565,6 +565,40 @@ impl<'a> ExpertSlot<'a> {
             rows > 0 && request.hidden().len() == rows * 2048 * 2,
             "wire hidden geometry differs from H2048"
         );
+        // SAFETY: forwarded from caller contract; extents checked inside `launch_received_rows`.
+        unsafe {
+            self.launch_received_rows(
+                resident,
+                request.layer() as usize,
+                rows,
+                x_bf16,
+                ids_i32,
+                wire_weights_f32,
+                output,
+                stream,
+            )
+        }
+    }
+
+    /// Launch pre-validated staged or merged BF16 rows over `resident`, splitting across
+    /// `self.capacity` launches when `rows > self.capacity`.
+    ///
+    /// # Safety
+    /// All device buffers must live on `self.device`, be disjoint from the slot's internal
+    /// scratch and route destination, and remain valid until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_received_rows(
+        &mut self,
+        resident: &ResidentExperts<'a, '_>,
+        layer: usize,
+        rows: usize,
+        x_bf16: CuteafdDeviceBuffer,
+        ids_i32: CuteafdDeviceBuffer,
+        wire_weights_f32: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<CuteafdDeviceBuffer> {
+        ensure!(rows > 0, "Qwen4 MoE received launch requires nonzero rows");
         for (buffer, bytes) in [(x_bf16, rows * 2048 * 2), (ids_i32, rows * 8 * 4),
             (wire_weights_f32, rows * 8 * 4), (output, rows * 2048 * 2)] {
             check(buffer, self.device.id, bytes, 4)?;
@@ -574,7 +608,6 @@ impl<'a> ExpertSlot<'a> {
             bytes: count * row,
             ..buffer
         };
-        let layer = request.layer() as usize;
         for (first, count) in crate::shared::spark_waves::row_launches(rows, self.capacity) {
             let inputs = RoutedRows {
                 x_bf16: part(x_bf16, first, count, 2048 * 2),

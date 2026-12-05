@@ -34,6 +34,16 @@ pub fn staging_for_input(extent: OwnerExtent, geometry: ExpertGeometry, row_byte
         cuteafd_core::spark_executions::MAX_MERGED_UNITS).context("Spark wave staging extent overflow")
 }
 
+/// BF16 Spark wave staging (used by `qwen4_moe` combined BF16 ingress).
+/// `max_units == 1` stages a single-unit prefill owner off the mapped RDMA
+/// ring onto a copy stream; `MAX_MERGED_UNITS` enables `#844` wave merging.
+pub fn staging_bf16(extent: OwnerExtent, geometry: ExpertGeometry, max_units: u32)
+    -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
+    let row_bytes = geometry.hidden.checked_mul(2).context("BF16 Spark row bytes overflow")?;
+    cuteafd_core::spark_executions::wave_staging_layout(extent, row_bytes, geometry.topk, max_units)
+        .context("BF16 Spark wave staging extent overflow")
+}
+
 pub fn native_scratch(programs: &serde_json::Value, extent: OwnerExtent, geometry: ExpertGeometry,
     widths: impl IntoIterator<Item = usize>) -> Result<u64> {
     if extent.segment_rows().is_none() { return Ok(0); }
@@ -70,6 +80,40 @@ mod tests {
         assert!(staging_for_input(extent, geometry, geometry.hidden * 2).unwrap_err().to_string().contains("FP8 K32 ingress"));
         extent.buffered_units = 1;
         assert_eq!(staging_for_input(extent, geometry, geometry.hidden * 2).unwrap(), Default::default());
+    }
+
+    #[test]
+    fn staging_bf16_covers_singleton_and_merged_prefill_and_skips_decode() {
+        let geometry = ExpertGeometry::QWEN4_MOE;
+        let decode = OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Decode(0),
+            capacity: 64,
+            compiled: 64,
+            staging_rows: 64,
+            buffered_units: 1,
+        };
+        assert_eq!(staging_bf16(decode, geometry, 1).unwrap(), Default::default());
+        assert_eq!(
+            staging_bf16(decode, geometry, cuteafd_core::spark_executions::MAX_MERGED_UNITS).unwrap(),
+            Default::default()
+        );
+        let wave1 = OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 4096,
+            compiled: 4096,
+            staging_rows: 4096,
+            buffered_units: 1,
+        };
+        let s1 = staging_bf16(wave1, geometry, 1).unwrap();
+        assert_eq!(s1.rows, 4096);
+        assert_eq!(s1.plane_bytes, 4096 * 2048 * 2);
+        assert_eq!(s1.pinned_per_unit, 4096 * 16);
+        assert_eq!(s1.table_bytes, 4096 * (16 + 8 * 8));
+        let wave2 = OwnerExtent { buffered_units: 2, staging_rows: 2048, ..wave1 };
+        let s2 = staging_bf16(wave2, geometry, cuteafd_core::spark_executions::MAX_MERGED_UNITS).unwrap();
+        assert_eq!(s2.rows, 4096);
+        assert_eq!(s2.plane_bytes, 2 * 2048 * 2048 * 2);
+        assert_eq!(s2.pinned_per_unit, 2048 * 16);
     }
 
     #[test]

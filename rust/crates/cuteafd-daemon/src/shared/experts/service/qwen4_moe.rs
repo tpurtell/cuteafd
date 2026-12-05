@@ -3,8 +3,9 @@
 //! combined exchange. The routed inventory replaces the expert catalog.
 use super::*;
 use crate::shared::experts::execution::timing::{PaceClock, PendingUnits, UnitPace};
+use crate::shared::experts::execution::waves::{Arrival, Bypass, Wave, WaveStaging};
 use crate::shared::experts::qwen4_moe::{ExpertSlot, Registry, ResidentExperts};
-use crate::shared::memory::{device::{Allocation, Device}, receipts::Inventory, LoadStream, Tag};
+use crate::shared::memory::{device::{Allocation, Device, Event}, receipts::Inventory, LoadStream, Tag};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer};
 use cuteafd_loader::placement::families::qwen4::moe_experts::{
     mount::{ExpertSources, SOURCE_STAGING_BYTES, UNIT_STAGING_BYTES},
@@ -15,6 +16,38 @@ use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2Respo
 
 /// Rows one linked Qwen4 MoE program launch accepts at most.
 pub(super) const LAUNCH_ROWS: usize = 4096;
+/// Byte width of one BF16 H2048 hidden row on the Spark exchange.
+pub(super) const ROW_BYTES: usize = 2048 * 2;
+
+/// Maximum units one staged Qwen4 MoE prefill wave merges: singleton copy-stream
+/// staging when `buffered_units == 1`, `#844` merged waves when `buffered_units > 1`.
+pub(super) fn wave_max_units(extent: cuteafd_core::OwnerExtent) -> u32 {
+    match extent.owner {
+        cuteafd_core::ExecutionOwner::Prefill if extent.buffered_units > 1 => {
+            cuteafd_core::spark_executions::MAX_MERGED_UNITS
+        }
+        _ => 1,
+    }
+}
+
+/// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
+pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent)
+    -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
+    cuteafd_loader::serving_capacity::spark_waves::staging_bf16(
+        extent,
+        cuteafd_core::ExpertGeometry::QWEN4_MOE,
+        wave_max_units(extent),
+    )
+}
+
+/// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`).
+pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent) -> Result<usize> {
+    let Some(rows) = extent.segment_rows() else { return Ok(0); };
+    usize::try_from(rows)?
+        .checked_mul(ROW_BYTES)
+        .and_then(|plane| plane.checked_mul(2))
+        .context("Qwen4 MoE merged wave I/O overflow")
+}
 
 /// The program capacity every owner of this worker binds: one static capacity, so no live
 /// row count enters program selection (decode and verify rows stay bitwise invariant).
@@ -44,15 +77,42 @@ fn rank_plan(sources: &ExpertSources, config: &NativeExpertServiceConfig) -> Res
     plans.pop().context("Qwen4 MoE Spark target set missing")
 }
 
-/// Device scratch, stream-ordered device I/O and pinned route staging of one owner.
+/// Device scratch, stream-ordered device I/O and pinned route staging of one owner
+/// without optional prefill wave-staging planes.
 fn owner_bytes(capacity: usize, staging_rows: usize, scratch: usize, program_rows: usize)
     -> Result<(usize, usize, usize)> {
     let slot = ExpertSlot::received_bytes(scratch, program_rows)?;
-    let hidden = capacity.checked_mul(2048 * 2).context("Qwen4 MoE input plane overflow")?;
+    let hidden = capacity.checked_mul(ROW_BYTES).context("Qwen4 MoE input plane overflow")?;
     let routes = capacity.checked_mul(8 * 4 * 2).context("Qwen4 MoE route planes overflow")?;
     let io = hidden.checked_mul(2).and_then(|planes| planes.checked_add(routes))
         .context("Qwen4 MoE owner I/O overflow")?;
     let pinned = staging_rows.checked_mul(8 * 8).context("Qwen4 MoE route staging overflow")?;
+    Ok((slot, io, pinned))
+}
+
+/// Complete owner accounting including `#844` copy-stream wave staging and merged I/O.
+fn owner_bytes_for_extent(
+    capacity: usize,
+    staging_rows: usize,
+    extent: cuteafd_core::OwnerExtent,
+    scratch: usize,
+    program_rows: usize,
+) -> Result<(usize, usize, usize)> {
+    let (slot, base_io, base_pinned) = owner_bytes(capacity, staging_rows, scratch, program_rows)?;
+    let waves = wave_layout(extent)?;
+    let merged = merged_io_bytes(extent)?;
+    let wave_io = usize::try_from(
+        waves.plane_bytes
+            .checked_add(waves.table_bytes)
+            .context("Qwen4 MoE wave staging I/O overflow")?,
+    )?;
+    let io = base_io
+        .checked_add(wave_io)
+        .and_then(|bytes| bytes.checked_add(merged))
+        .context("Qwen4 MoE owner I/O overflow")?;
+    let pinned = base_pinned
+        .checked_add(usize::try_from(waves.pinned_per_unit)?)
+        .context("Qwen4 MoE owner pinned staging overflow")?;
     Ok((slot, io, pinned))
 }
 
@@ -69,8 +129,8 @@ pub(super) fn load<'a>(
     let device = Device { library, id: library.cuda_get_device()? };
     let rows = program_rows(config)?;
     let scratch = ResidentExperts::scratch_bytes(device, &plan, Registry::Linked, linked, rows)?;
-    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, _| {
-        owner_bytes(capacity as usize, staging_rows as usize, scratch, rows)
+    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+        owner_bytes_for_extent(capacity as usize, staging_rows as usize, extent, scratch, rows)
     })?;
     let workspace = usize::try_from(workspace.total().context("Qwen4 MoE owner workspace overflow")?)?;
     let resident = plan.layout.bytes();
@@ -218,16 +278,27 @@ impl<'a> Qwen4MoeWeights<'a> {
     }
 }
 
-/// One execution owner: its own stream, unit fences, route staging, input and fallback
-/// planes, and a receiving slot over the shared resident set. The stream is the first
-/// field so queued work drains before any plane or the slot retires.
+/// One execution owner: its own compute and copy streams, unit fences, route staging,
+/// `#844` prefill wave staging, device input/output planes, and a receiving slot over
+/// the shared resident set. Streams are first so queued work drains before any plane
+/// or the slot retires.
 pub(in crate::shared::experts) struct Worker<'w, 'a> {
     stream: LoadStream<'a>,
+    /// Dedicated copy stream so non-staged / decode mapped RDMA frames copy off the
+    /// mapped ring into device memory rather than reading mapped host memory in FC1.
+    copy_stream: LoadStream<'a>,
+    hidden_copied: Event<'a>,
+    hidden_consumed: Event<'a>,
+    hidden_in_use: bool,
     pending: PendingUnits<'a>,
     clock: PaceClock<'a>,
     routes: super::routes::RouteStaging<'a>,
+    waves: Option<WaveStaging<'a>>,
+    staged_plane: Option<Allocation<'a>>,
+    merged_hidden: Option<Allocation<'a>>,
+    merged_output: Option<Allocation<'a>>,
     slot: ExpertSlot<'a>,
-    /// BF16 rows of a request whose mapped view cannot be read in place.
+    /// Device-resident BF16 rows staged off mapped RDMA frames or host fallback.
     hidden: Allocation<'a>,
     ids: Allocation<'a>,
     weights: Allocation<'a>,
@@ -238,6 +309,7 @@ pub(in crate::shared::experts) struct Worker<'w, 'a> {
     layers: Vec<usize>,
     library: &'a NativeLibrary,
     capacity: usize,
+    layer_index: usize,
     layer: usize,
     executor_id: u64,
     deferred: bool,
@@ -262,18 +334,27 @@ impl<'w, 'a> Worker<'w, 'a> {
         let executor_id = config.spark_world()?.topology().executor_id(config.rank)?;
         Ok(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            copy_stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            hidden_copied: Event::new(device)?,
+            hidden_consumed: Event::new(device)?,
+            hidden_in_use: false,
             pending: PendingUnits::new(library, 1)?,
             clock: Default::default(),
             routes: super::routes::RouteStaging::new(library, 1, capacity)?,
+            waves: None,
+            staged_plane: None,
+            merged_hidden: None,
+            merged_output: None,
             slot,
-            hidden: plane(capacity * 2048 * 2, "qwen4moe/spark/hidden")?,
+            hidden: plane(capacity * ROW_BYTES, "qwen4moe/spark/hidden")?,
             ids: plane(capacity * 8 * 4, "qwen4moe/spark/ids")?,
             weights: plane(capacity * 8 * 4, "qwen4moe/spark/weights_f32")?,
-            output: plane(capacity * 2048 * 2, "qwen4moe/spark/output")?,
+            output: plane(capacity * ROW_BYTES, "qwen4moe/spark/output")?,
             resident,
             layers: resident.layers(),
             library,
             capacity,
+            layer_index: 0,
             layer: 0,
             executor_id,
             deferred: false,
@@ -295,6 +376,159 @@ impl<'w, 'a> Worker<'w, 'a> {
         Ok(())
     }
 
+    /// Allocate per-slot copy-stream staging (and contiguous gather/scatter planes for
+    /// `#844` multi-unit merging when `buffered_units > 1`) after `defer`.
+    pub(super) fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
+        let layout = wave_layout(extent)?;
+        if layout.rows == 0 {
+            return Ok(());
+        }
+        let device = self.resident.device();
+        let plane = Allocation::new(
+            device,
+            usize::try_from(layout.plane_bytes)?,
+            Tag::workspace("qwen4moe/spark/staged_units"),
+        )?;
+        let staging = WaveStaging::with_max_units(
+            self.library,
+            extent,
+            plane.buffer,
+            ROW_BYTES,
+            1,
+            wave_max_units(extent),
+        )?;
+        if extent.segment_rows().is_some() {
+            let bytes = usize::try_from(layout.rows)?
+                .checked_mul(ROW_BYTES)
+                .context("Qwen4 MoE merged wave plane overflow")?;
+            self.merged_hidden = Some(Allocation::new(device, bytes, Tag::workspace("qwen4moe/spark/merged_hidden"))?);
+            self.merged_output = Some(Allocation::new(device, bytes, Tag::workspace("qwen4moe/spark/merged_output"))?);
+        }
+        self.waves = staging;
+        self.staged_plane = Some(plane);
+        Ok(())
+    }
+
+    pub(super) fn has_staged(&self) -> bool {
+        self.waves.as_ref().is_some_and(WaveStaging::has_staged)
+    }
+
+    pub(super) fn cancel_staged(&mut self, input_address: usize) -> Result<bool> {
+        match &mut self.waves {
+            Some(waves) => waves.cancel(&mut self.pending, input_address),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn flush_staged(&mut self) -> Result<()> {
+        self.dispatch_waves(None)?;
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        request: &BackboneRequest<'_>,
+        input: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        executor_id: u64,
+    ) -> Result<bool> {
+        if self.waves.is_none() {
+            return Ok(false);
+        }
+        let bypass = if request.partial_plan()?.is_some() {
+            Some(Bypass::PartialReply)
+        } else if request.output_dtype() != ExpertV2Dtype::Bf16 {
+            Some(Bypass::CompressedReply)
+        } else {
+            None
+        };
+        if let Some(reason) = bypass {
+            self.flush_staged()?;
+            self.waves.as_mut().unwrap().bypass(request.rows(), reason);
+            return Ok(false);
+        }
+        self.dispatch_waves(Some(Arrival {
+            request,
+            input,
+            output,
+            layer: self.layer_index,
+            executor_id,
+        }))
+    }
+
+    fn dispatch_waves(&mut self, arrival: Option<Arrival<'_, '_>>) -> Result<bool> {
+        let Some(waves) = &mut self.waves else { return Ok(false); };
+        let (library, resident, layers, slot, stream) = (
+            self.library,
+            self.resident,
+            &self.layers,
+            &mut self.slot,
+            self.stream.raw,
+        );
+        let (merged_hidden, merged_output) = (
+            self.merged_hidden.as_ref().map(|a| a.buffer),
+            self.merged_output.as_ref().map(|a| a.buffer),
+        );
+        let can_merge = merged_hidden.is_some() && merged_output.is_some();
+        let mut launch = |wave: &Wave<'_>| -> Result<()> {
+            let layer_id = *layers.get(wave.layer).context("staged Qwen4 MoE layer missing")?;
+            let routes_bytes = wave.rows.checked_mul(8 * 4).context("Qwen4 MoE wave route bytes overflow")?;
+            let ids = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.ids };
+            let weights = CuteafdDeviceBuffer { bytes: routes_bytes, ..wave.weights };
+            if wave.segmented {
+                let hidden_buf = merged_hidden.context("Qwen4 MoE merged input plane missing")?;
+                let output_buf = merged_output.context("Qwen4 MoE merged output plane missing")?;
+                let total_bytes = wave.rows.checked_mul(ROW_BYTES).context("Qwen4 MoE merged rows overflow")?;
+                ensure!(hidden_buf.bytes >= total_bytes && output_buf.bytes >= total_bytes,
+                    "Qwen4 MoE merged wave exceeds admitted plane");
+                let mut offset = 0usize;
+                for unit in wave.members {
+                    let bytes = (unit.identity.2 as usize) * ROW_BYTES;
+                    let dst = CuteafdDeviceBuffer {
+                        ptr: hidden_buf.ptr.cast::<u8>().wrapping_add(offset).cast(),
+                        bytes,
+                        ..hidden_buf
+                    };
+                    // SAFETY: each member's staged device slice was copied off the mapped
+                    // ring and synchronized by `WaveStaging::flush` before `launch`.
+                    unsafe { library.copy_d2d_async(dst, unit.input, bytes, stream)?; }
+                    offset += bytes;
+                }
+                let merged_x = CuteafdDeviceBuffer { bytes: total_bytes, ..hidden_buf };
+                let merged_y = CuteafdDeviceBuffer { bytes: total_bytes, ..output_buf };
+                // SAFETY: merged device planes, routes and resident weights outlive all member fences.
+                unsafe {
+                    slot.launch_received_rows(resident, layer_id, wave.rows, merged_x, ids, weights, merged_y, stream)?;
+                }
+                let mut offset = 0usize;
+                for unit in wave.members {
+                    let bytes = (unit.identity.2 as usize) * ROW_BYTES;
+                    let src = CuteafdDeviceBuffer {
+                        ptr: output_buf.ptr.cast::<u8>().wrapping_add(offset).cast(),
+                        bytes,
+                        ..output_buf
+                    };
+                    // SAFETY: each member retains its mapped reply slot until its completion fence.
+                    unsafe { library.copy_d2d_async(unit.output, src, bytes, stream)?; }
+                    offset += bytes;
+                }
+            } else {
+                // SAFETY: `wave.input` is the singleton's device-staged slice (never the
+                // mapped RDMA ring), awaited by `WaveStaging::flush` via `cuda_stream_wait_event`.
+                unsafe {
+                    slot.launch_received_rows(resident, layer_id, wave.rows, wave.input, ids, weights, wave.output, stream)?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(arrival) = arrival {
+            waves.stage_with_merge(arrival, &mut self.pending, &mut self.routes, stream, &mut launch, can_merge)
+        } else {
+            waves.flush(&mut self.pending, &self.routes, stream, &mut launch)?;
+            Ok(false)
+        }
+    }
+
     pub(super) fn complete(&mut self) -> Result<Option<UnitPace>> {
         Ok(self.pending.pop()?.map(|(_, pace)| pace))
     }
@@ -304,8 +538,14 @@ impl<'w, 'a> Worker<'w, 'a> {
     }
 
     pub(super) fn synchronize(&self) -> Result<()> {
-        // SAFETY: this owner retains its stream and every queued buffer.
-        unsafe { self.library.cuda_stream_synchronize(self.stream.raw) }
+        // SAFETY: this owner retains its streams and every queued buffer.
+        unsafe {
+            self.library.cuda_stream_synchronize(self.copy_stream.raw)?;
+            if let Some(waves) = &self.waves {
+                self.library.cuda_stream_synchronize(waves.copy_stream())?;
+            }
+            self.library.cuda_stream_synchronize(self.stream.raw)
+        }
     }
 
     pub(super) fn stream_idle(&self) -> Result<bool> {
@@ -315,7 +555,12 @@ impl<'w, 'a> Worker<'w, 'a> {
 
     /// `index` is the position in the worker's ordered resident layers.
     pub(super) fn bind_layer(&mut self, index: usize) -> Result<()> {
-        self.layer = *self.layers.get(index).context("requested Qwen4 MoE layer is not resident")?;
+        let layer = *self.layers.get(index).context("requested Qwen4 MoE layer is not resident")?;
+        if self.layer_index != index || self.layer != layer {
+            self.flush_staged()?;
+        }
+        self.layer_index = index;
+        self.layer = layer;
         Ok(())
     }
 
@@ -328,22 +573,39 @@ impl<'w, 'a> Worker<'w, 'a> {
         request.require_input_dtype(ExpertV2Dtype::Bf16 as u32)?;
         let hidden_bytes = request.hidden().len();
         let bytes = request.plane_bytes()?;
-        ensure!(hidden_bytes == rows * 2048 * 2 && bytes == hidden_bytes, "Qwen4 MoE request planes differ from H2048 BF16");
+        ensure!(hidden_bytes == rows * ROW_BYTES && bytes == hidden_bytes, "Qwen4 MoE request planes differ from H2048 BF16");
+        if self.deferred {
+            if let (Some(view), Some(output)) = (hidden_view.filter(|view| view.bytes >= hidden_bytes), destination) {
+                if self.stage(request, CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, output, executor_id)? {
+                    return Ok(output);
+                }
+            }
+        }
         let stage = self.pending.next_slot()?;
         self.routes.pack(stage, request)?;
         let stream = self.stream.raw;
         // SAFETY: the owner stream outlives every queued unit.
         unsafe { self.pending.arrive(stream)?; }
-        let device = self.hidden.buffer.device_id;
+        let mut staged_on_copy_stream = false;
         let x = match hidden_view.filter(|view| view.bytes >= hidden_bytes) {
-            // The transport retains the mapped frame until this unit's fence, so an aligned
-            // same-device view is read where it landed.
-            Some(view) if (view.ptr as usize).is_multiple_of(16) && view.device_id == device =>
-                CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
-            // SAFETY: device-visible request storage retained by the transport through this unit.
+            // GB10 lacks GPUDirect RDMA: reading mapped RDMA frames in place makes FC1
+            // 4.9x slower (docs/architecture/shared-engine.md). Always copy mapped
+            // hidden rows into device memory on the dedicated copy stream first.
+            // SAFETY: transport retains the mapped frame through this unit's fence;
+            // `hidden_consumed` orders reuse of `self.hidden` after prior compute.
             Some(view) => unsafe {
-                self.library.copy_d2d_async(self.hidden.buffer, CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
-                    hidden_bytes, stream)?;
+                if self.hidden_in_use {
+                    self.library.cuda_stream_wait_event(self.copy_stream.raw, self.hidden_consumed.raw)?;
+                }
+                self.library.copy_d2d_async(
+                    self.hidden.buffer,
+                    CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
+                    hidden_bytes,
+                    self.copy_stream.raw,
+                )?;
+                self.library.cuda_event_record(self.hidden_copied.raw, self.copy_stream.raw)?;
+                self.library.cuda_stream_wait_event(stream, self.hidden_copied.raw)?;
+                staged_on_copy_stream = true;
                 CuteafdDeviceBuffer { bytes: hidden_bytes, ..self.hidden.buffer }
             },
             None => {
@@ -360,6 +622,10 @@ impl<'w, 'a> Worker<'w, 'a> {
             self.slot.launch_received(self.resident, request,
                 x, CuteafdDeviceBuffer { bytes: routes * 4, ..self.ids.buffer },
                 CuteafdDeviceBuffer { bytes: routes * 4, ..self.weights.buffer }, output, stream)?;
+            if staged_on_copy_stream {
+                self.library.cuda_event_record(self.hidden_consumed.raw, stream)?;
+                self.hidden_in_use = true;
+            }
             if self.deferred && destination.is_some() {
                 self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), stream)?;
                 return Ok(output);
@@ -439,5 +705,94 @@ mod tests {
         assert!(owner_bytes(64, 64, 0, 8193).is_err());
         assert!(owner_bytes(usize::MAX, 1, 0, 64).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn wave_staging_and_merged_io_accounting_cover_decode_wave1_and_multiwave() -> Result<()> {
+        use cuteafd_core::{ExecutionOwner, OwnerExtent};
+        let decode = OwnerExtent {
+            owner: ExecutionOwner::Decode(0),
+            capacity: 64,
+            compiled: 64,
+            staging_rows: 64,
+            buffered_units: 1,
+        };
+        assert_eq!(wave_max_units(decode), 1);
+        assert_eq!(wave_layout(decode)?, Default::default());
+        assert_eq!(merged_io_bytes(decode)?, 0);
+        assert_eq!(
+            owner_bytes_for_extent(64, 64, decode, 1 << 20, 64)?,
+            owner_bytes(64, 64, 1 << 20, 64)?
+        );
+
+        let wave1 = OwnerExtent {
+            owner: ExecutionOwner::Prefill,
+            capacity: 4096,
+            compiled: 4096,
+            staging_rows: 4096,
+            buffered_units: 1,
+        };
+        assert_eq!(wave_max_units(wave1), 1);
+        let l1 = wave_layout(wave1)?;
+        assert_eq!(l1.rows, 4096);
+        assert_eq!(l1.plane_bytes, (4096 * ROW_BYTES) as u64);
+        assert_eq!(merged_io_bytes(wave1)?, 0);
+        let (_, base_io1, base_pin1) = owner_bytes(4096, 4096, 1 << 20, LAUNCH_ROWS)?;
+        let (_, full_io1, full_pin1) = owner_bytes_for_extent(4096, 4096, wave1, 1 << 20, LAUNCH_ROWS)?;
+        assert_eq!(full_io1 - base_io1, (l1.plane_bytes + l1.table_bytes) as usize);
+        assert_eq!(full_pin1 - base_pin1, l1.pinned_per_unit as usize);
+
+        let wave2 = OwnerExtent {
+            owner: ExecutionOwner::Prefill,
+            capacity: 4096,
+            compiled: 4096,
+            staging_rows: 2048,
+            buffered_units: 2,
+        };
+        assert_eq!(wave_max_units(wave2), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
+        let l2 = wave_layout(wave2)?;
+        assert_eq!(l2.rows, 4096);
+        assert_eq!(l2.plane_bytes, (2 * 2048 * ROW_BYTES) as u64);
+        assert_eq!(merged_io_bytes(wave2)?, 2 * 4096 * ROW_BYTES);
+        let (_, base_io2, base_pin2) = owner_bytes(4096, 2048, 1 << 20, LAUNCH_ROWS)?;
+        let (_, full_io2, full_pin2) = owner_bytes_for_extent(4096, 2048, wave2, 1 << 20, LAUNCH_ROWS)?;
+        assert_eq!(
+            full_io2 - base_io2,
+            (l2.plane_bytes + l2.table_bytes) as usize + 2 * 4096 * ROW_BYTES
+        );
+        assert_eq!(full_pin2 - base_pin2, l2.pinned_per_unit as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_mapped_ring_never_reads_in_place_and_backend_wires_wave_staging() {
+        let source = include_str!("qwen4_moe.rs");
+        let execute = source.split("    fn execute(").nth(1).unwrap().split("    /// # Safety").next().unwrap();
+        // Never bypass copy-stream staging for aligned same-device mapped views (4.9x GB10 FC1 trap).
+        assert!(!execute.contains("is_multiple_of(16)"), "in-place mapped-ring read must be removed");
+        let stage_call = execute.find("self.stage(").expect("deferred prefill staging call");
+        let wait_consumed = execute.find("cuda_stream_wait_event(self.copy_stream.raw, self.hidden_consumed.raw)")
+            .expect("copy_stream must wait for prior compute consumption before overwriting self.hidden");
+        let copy = execute.find("self.library.copy_d2d_async(\n                    self.hidden.buffer")
+            .expect("mapped hidden_view must copy into device memory on copy_stream");
+        let copied = execute.find("cuda_event_record(self.hidden_copied.raw, self.copy_stream.raw)")
+            .expect("copy_stream must record hidden_copied");
+        let wait_copied = execute.find("cuda_stream_wait_event(stream, self.hidden_copied.raw)")
+            .expect("compute stream must wait on hidden_copied");
+        let launch = execute.find("self.slot.launch_received(").expect("launch_received");
+        let consumed = execute.find("cuda_event_record(self.hidden_consumed.raw, stream)")
+            .expect("compute stream must record hidden_consumed after launch");
+        assert!(stage_call < wait_consumed && wait_consumed < copy && copy < copied
+            && copied < wait_copied && wait_copied < launch && launch < consumed);
+
+        let bind = source.split("    pub(super) fn bind_layer(").nth(1).unwrap().split("    fn execute(").next().unwrap();
+        assert!(bind.contains("self.flush_staged()?"), "layer change must flush staged waves");
+
+        let backend = include_str!("backend.rs");
+        assert!(backend.contains("Self::Exlr8(_) | Self::Qwen4Moe(_) => true"));
+        assert!(backend.contains("Self::Qwen4Moe(execution) => execution.prepare_waves(extent)"));
+        assert!(backend.contains("Self::Qwen4Moe(execution) => execution.flush_staged()"));
+        assert!(backend.contains("Self::Qwen4Moe(execution) => execution.has_staged()"));
+        assert!(backend.contains("Self::Qwen4Moe(execution) => execution.cancel_staged(input_address)"));
     }
 }
