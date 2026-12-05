@@ -544,7 +544,7 @@ fn require_installed_snapshot(scope: &str, model_id: &str, revision: Option<&str
 /// Program families that only a Planned family's opt-in AOT scope exports
 /// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles).
 const OPT_IN_PLANNED_PROGRAMS: &[(&str, &[&str])] =
-    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"])];
+    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"]), ("lfm3", &["lfm3"])];
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;

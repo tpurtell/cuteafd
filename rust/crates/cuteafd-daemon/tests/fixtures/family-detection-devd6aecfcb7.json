@@ -197,6 +197,11 @@
       "family": "hy4"
     },
     {
+      "model": "LiquidAI/LFM3-1.7B-NVFP4",
+      "revision": "cfe4b5eabe33e828256f760f72c0af600ceff0ad",
+      "family": "lfm3"
+    },
+    {
       "model": "thinkingmachines/Inkling-2-Mini",
       "revision": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
       "family": "inkling2_mini"
