@@ -215,14 +215,79 @@ impl<'a> RouteStaging<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct ExpertPlanes {
+struct ExpertPlanes<T = Buffer> {
     width: usize,
-    up_trellis: Buffer,
-    up_suh: Buffer,
-    up_svh: Buffer,
-    down_trellis: Buffer,
-    down_suh: Buffer,
-    down_svh: Buffer,
+    up_trellis: T,
+    up_suh: T,
+    up_svh: T,
+    down_trellis: T,
+    down_suh: T,
+    down_svh: T,
+}
+
+/// Bind the exact two-projection geometry before exposing resident pointers.
+/// The caller supplies views backed by its arena; CPU tests exercise this same
+/// path with logical byte ranges, never a fabricated device allocation.
+fn bind_plane_geometry<T>(
+    layout: &cuteafd_loader::V41Exl3Residency,
+    mut view: impl FnMut(usize, usize, usize) -> Result<T>,
+) -> Result<Vec<ExpertPlanes<T>>> {
+    ensure!(
+        layout.ergo_unit_major
+            && layout.experts == EXPERTS
+            && layout.tiers == [4]
+            && layout.projection_counts == [[0, EXPERTS, EXPERTS]]
+            && layout.buffers.iter().all(|b| b.name != "gate_suh"),
+        "Ergo needs a single-tier native two-projection packed layer"
+    );
+    ensure!(
+        layout.unit_map.as_ref().is_none_or(|map| map.experts.len() == EXPERTS),
+        "Ergo rank unit map differs from the expert inventory"
+    );
+    layout.packing_jobs()?;
+    let mut plane = |load: &cuteafd_loader::V41Exl3Load, owner: &str, suffix: &str, bytes: usize| {
+        // The balanced loader retains fixed maximum-width intermediate
+        // rotation slots (zero-filled tail); the rank kernel sees only the
+        // actual H128-unit width. Trellis and hidden rotations are exact.
+        let stored_bytes = if owner == "intermediate_rotations" {
+            layout.intermediate * 2
+        } else { bytes };
+        ensure!(
+            load.tensor.ends_with(suffix) && load.destinations.len() == 1
+                && load.bytes == stored_bytes && bytes <= stored_bytes,
+            "Ergo projection has unexpected storage tier copies, order or extent"
+        );
+        let (idx, at) = load.destinations[0];
+        ensure!(
+            layout.buffers.get(idx).is_some_and(|b|
+                b.name == owner && at.checked_add(stored_bytes).is_some_and(|end| end <= b.bytes)),
+            "Ergo projection differs from its resident owner"
+        );
+        view(idx, at, bytes)
+    };
+    let widths = widths(layout.world)?;
+    let mut planes = Vec::with_capacity(EXPERTS);
+    for (expert, loads) in layout.loads.chunks_exact(6).enumerate() {
+        let width = layout
+            .unit_map
+            .as_ref()
+            .map_or(layout.intermediate, |map| map.experts[expert].len() * 128);
+        ensure!(
+            widths.contains(&width),
+            "Ergo expert rank width does not match ownership/world"
+        );
+        let packed = HIDDEN * width / 2;
+        planes.push(ExpertPlanes {
+            width,
+            up_trellis: plane(&loads[0], "tier0_w13", ".trellis", packed)?,
+            up_suh: plane(&loads[1], "up_suh", ".suh", HIDDEN * 2)?,
+            up_svh: plane(&loads[2], "intermediate_rotations", ".svh", width * 2)?,
+            down_trellis: plane(&loads[3], "tier0_w2", ".trellis", packed)?,
+            down_suh: plane(&loads[4], "intermediate_rotations", ".suh", width * 2)?,
+            down_svh: plane(&loads[5], "down_svh", ".svh", HIDDEN * 2)?,
+        });
+    }
+    Ok(planes)
 }
 
 /// One immutable checkpoint-derived resident layer, with exact projection
@@ -237,50 +302,9 @@ pub(crate) struct PackedLayer<'w, 'a> {
 impl<'w, 'a> PackedLayer<'w, 'a> {
     pub(crate) fn bind(weights: &'w Exl3Weights<'a>) -> Result<Self> {
         let layout = &weights.layout;
-        ensure!(
-            layout.ergo_unit_major
-                && layout.experts == EXPERTS
-                && layout.tiers == [4]
-                && layout.projection_counts == [[0, EXPERTS, EXPERTS]],
-            "Ergo needs a single-tier native two-projection packed layer"
-        );
-        layout.packing_jobs()?;
-        let view = |load: &cuteafd_loader::V41Exl3Load, bytes: usize| -> Result<Buffer> {
-            ensure!(
-                load.destinations.len() == 1 && bytes <= load.bytes,
-                "Ergo projection has unexpected storage tier copies or extent"
-            );
-            let (idx, at) = load.destinations[0];
+        let planes = bind_plane_geometry(layout, |idx, at, bytes| {
             sub(weights.buffer(&layout.buffers[idx].name)?, at, bytes)
-        };
-        let mut planes = Vec::with_capacity(EXPERTS);
-        for (expert, loads) in layout.loads.chunks_exact(6).enumerate() {
-            let width = layout
-                .unit_map
-                .as_ref()
-                .map_or(layout.intermediate, |map| map.experts[expert].len() * 128);
-            ensure!(
-                widths(layout.world)?.contains(&width),
-                "Ergo expert rank width does not match ownership/world"
-            );
-            let packed = HIDDEN * width / 2;
-            ensure!(
-                loads
-                    .iter()
-                    .zip([".trellis", ".suh", ".svh", ".trellis", ".suh", ".svh"])
-                    .all(|(load, suffix)| load.tensor.ends_with(suffix)),
-                "Ergo projection load order differs"
-            );
-            planes.push(ExpertPlanes {
-                width,
-                up_trellis: view(&loads[0], packed)?,
-                up_suh: view(&loads[1], HIDDEN * 2)?,
-                up_svh: view(&loads[2], width * 2)?,
-                down_trellis: view(&loads[3], packed)?,
-                down_suh: view(&loads[4], width * 2)?,
-                down_svh: view(&loads[5], HIDDEN * 2)?,
-            });
-        }
+        })?;
         Ok(Self {
             weights,
             planes,
@@ -875,6 +899,90 @@ impl<'w, 'a> SparkWorker<'w, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_tier_ergo_exl3_binds_exact_ungated_planes_and_rejects_mismatches() -> Result<()> {
+        use cuteafd_loader::{
+            plan::testing::write_ergo_mc_snapshot, Exl3Codebook, V41Exl3Layer,
+            V41Exl3ResidentBuffer,
+        };
+        let dir = tempfile::tempdir()?;
+        write_ergo_mc_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+        let manifest = catalog.exl3().context("Ergo EXL3 fixture lacks manifest")?;
+        let layer = V41Exl3Layer::Backbone(1);
+        for world in [1, 2, 4, 6, 8] {
+            for rank in 0..world {
+                let layout = manifest.balanced_residency(layer, world, rank)?;
+                assert_eq!(layout.codebook, Exl3Codebook::Mul1);
+                assert_eq!(layout.tiers, [4]);
+                assert_eq!(layout.projection_counts, [[0, EXPERTS, EXPERTS]]);
+                let descriptor = layout.buffers.iter().find(|b| b.name == "descriptor_map").unwrap();
+                let rows = if world == 6 { 7 } else { 3 };
+                assert_eq!(descriptor.bytes, rows * EXPERTS * 4);
+                assert_eq!(descriptor.initial_words.len(), rows * EXPERTS);
+                assert!(descriptor.initial_words[..EXPERTS].iter().all(|&word| word == -1));
+                let bound = bind_plane_geometry(&layout, |owner, offset, bytes| Ok((owner, offset, bytes)))?;
+                assert_eq!(bound.len(), EXPERTS);
+                let mut counts = std::collections::BTreeMap::new();
+                for (expert, p) in bound.iter().enumerate() {
+                    *counts.entry(p.width).or_insert(0) += 1;
+                    for (i, (owner, offset, bytes)) in [p.up_trellis, p.up_suh, p.up_svh,
+                        p.down_trellis, p.down_suh, p.down_svh].into_iter().enumerate()
+                    {
+                        let load = &layout.loads[expert * 6 + i];
+                        assert_eq!(load.destinations, [(owner, offset)]);
+                        let stored_bytes = if i == 2 || i == 4 { layout.intermediate * 2 } else { bytes };
+                        assert_eq!(load.bytes, stored_bytes);
+                        assert!(bytes <= stored_bytes && offset + stored_bytes <= layout.buffers[owner].bytes);
+                    }
+                    assert_eq!(p.up_trellis.2, HIDDEN * p.width / 2);
+                    assert_eq!(p.down_trellis.2, HIDDEN * p.width / 2);
+                    assert_eq!(p.up_suh.2, HIDDEN * 2);
+                    assert_eq!(p.down_svh.2, HIDDEN * 2);
+                    assert_eq!(p.up_svh.2, p.width * 2);
+                    assert_eq!(p.down_suh.2, p.width * 2);
+                }
+                assert_eq!(counts.keys().copied().collect::<Vec<_>>(), widths(world)?);
+            }
+        }
+
+        let mut layout = manifest.balanced_residency(layer, 6, 0)?;
+        let rejected = |layout: &cuteafd_loader::V41Exl3Residency| {
+            bind_plane_geometry(layout, |_, _, _| Ok(())).is_err()
+        };
+        layout.ergo_unit_major = false;
+        assert!(rejected(&layout));
+        layout.ergo_unit_major = true;
+        layout.tiers.push(3);
+        assert!(rejected(&layout));
+        layout.tiers.pop();
+        layout.projection_counts[0][0] = 1;
+        assert!(rejected(&layout));
+        layout.projection_counts[0][0] = 0;
+        layout.buffers.push(V41Exl3ResidentBuffer {
+            name: "gate_suh".into(), bytes: HIDDEN * 2, initial_words: vec![],
+        });
+        assert!(rejected(&layout));
+        layout.buffers.pop();
+        // Up-scale extent and owner are validated before actual device views.
+        layout.loads[1].bytes += 2;
+        assert!(rejected(&layout));
+        layout.loads[1].bytes -= 2;
+        let (owner, offset) = layout.loads[1].destinations[0];
+        layout.loads[1].destinations[0] = (owner, layout.buffers[owner].bytes);
+        assert!(rejected(&layout));
+        layout.loads[1].destinations[0] = layout.loads[5].destinations[0];
+        assert!(rejected(&layout));
+        layout.loads[1].destinations[0] = (owner, offset);
+        layout.loads[2].bytes += 2;
+        assert!(rejected(&layout));
+        layout.loads[2].bytes -= 4;
+        assert!(rejected(&layout));
+        layout.loads[2].bytes += 2;
+        assert!(!rejected(&layout));
+        Ok(())
+    }
+
     #[test]
     fn tp6_widths_are_actual_owned_h128_blocks_not_max_width_padding() -> Result<()> {
         use cuteafd_core::tp_units::{RankUnits, UnitRule};
