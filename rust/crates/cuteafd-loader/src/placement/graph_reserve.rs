@@ -64,7 +64,7 @@ pub enum GraphFamily {
 }
 
 impl GraphFamily {
-    pub const ALL: [Self; 18] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
+    pub const ALL: [Self; 19] = [Self::Muse, Self::Kimi, Self::Mimo, Self::Qwen35, Self::Step5, Self::V4,
         Self::V41, Self::MiniMax, Self::Glm5, Self::Ml4, Self::GlmFlash, Self::Qwen4, Self::Hy4Flash, Self::Hy4,
         Self::Inkling2, Self::Inkling2Mini, Self::Ernie55Flash, Self::Lfm3, Self::Ergo];
 }

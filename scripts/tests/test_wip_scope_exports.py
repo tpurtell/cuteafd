@@ -373,6 +373,9 @@ def test_lfm3_scope_is_rtx_only_and_validates_50_fused_programs(tmp_path, monkey
                       ('b12x.integration.cuteafd.rope', stub_rope),
                       ('b12x.integration.cuteafd.fp8_moe', stub_fp8_moe)):
         monkeypatch.setitem(sys.modules, name, mod)
+    # The b12x stubs cannot pass the pinned-tree check; skip it whether or not an
+    # earlier test in this worker already imported the real module.
+    monkeypatch.setitem(sys.modules, '_pinned_sparkinfer', types.SimpleNamespace())
     spec = importlib.util.spec_from_file_location('lfm3_programs_check', ROOT / 'python/tools/aot/lfm3_programs.py')
     lfm3_prog = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lfm3_prog)
