@@ -7673,7 +7673,7 @@ fn ernie_auto_spread_onboarding_prices_each_count_by_its_own_layers() {
     let sparks = arena(DeviceKind::Spark);
     assert_eq!(sparks.len(), 2);
     for (rank, bytes) in sparks.into_iter().enumerate() {
-        let regions = remote.iter().map(|&layer| spark_cost[layer - 1][rank] as usize).collect();
+        let regions: Vec<usize> = remote.iter().map(|&layer| spark_cost[layer - 1][rank] as usize).collect();
         let packed = crate::serving_capacity::PackedWeightRegions::new(regions).unwrap().bytes as u64;
         assert_eq!(bytes, packed, "spark {rank}");
     }
