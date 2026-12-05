@@ -308,6 +308,67 @@ mod reuse_tests {
         Ok(())
     }
 
+    /// Bucketed decode graphs: one graph per rung serves every live count up to
+    /// it, bit-identical to an exact-row eager run on the live rows, and no
+    /// exact-row graph is captured for a non-rung count.
+    #[test]
+    fn bucketed_router_graphs_match_exact_rows_bitwise() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_ROUTER_REUSE_LIBRARY") else {
+            eprintln!("skip bucketed router GPU test: CUTEAFD_ROUTER_REUSE_LIBRARY unset");
+            return Ok(());
+        };
+        let model = std::env::var_os("CUTEAFD_ROUTER_REUSE_MODEL").context("CUTEAFD_ROUTER_REUSE_MODEL required")?;
+        let library = unsafe { NativeLibrary::load(path)? };
+        let catalog = read_official_v41_catalog(std::path::Path::new(&model))?;
+        let weights = BackboneRouterWeights::load(&library, &catalog, 3, 1 << 30, 16 << 20)?;
+        let capacity = super::super::graph_policy::max_decode_rows();
+        super::super::graph_policy::set_buckets_for_test(true);
+        let mut lane = weights.wave(capacity, BackboneRouterWave::device_bytes(capacity)?)?;
+        lane.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&library, device, 8 << 30,
+            crate::shared::decode_graph::device::Site { name,
+                cycle: crate::shared::decode_graph::device::Cycle::Other,
+                preference: crate::shared::decode_graph::device::Preference::Capture,
+                bootstrap: 2 << 20, basis: crate::shared::decode_graph::device::Basis::Bytes,
+                spans_devices: spans }))?;
+        let (mut compared, mut replayed) = (0, 0);
+        // Twice through: the first pass captures each rung, the second replays.
+        for pass in 0..2 {
+            for rows in [1u32, 2, 3, 4, 5, 13, 16, 17, 31, 33, 47, 49, 63, capacity] {
+                let bucket = super::super::graph_policy::graph_rows(rows, capacity);
+                let hidden: Vec<u8> = (0..rows as usize * 5120).flat_map(|i| {
+                    let x = ((i * 7 + rows as usize + pass) % 29) as f32 / 64. - 0.2;
+                    ((x.to_bits() >> 16) as u16).to_ne_bytes()
+                }).collect();
+                let mask: Vec<u8> = (0..rows).map(|i| (i % 3 == 0) as u8).collect();
+                // Poison the padded rows: they must not reach any live output.
+                let [input, modality] = lane.inputs();
+                library.copy_h2d(input, &vec![0x7fu8; capacity as usize * 10240])?;
+                library.copy_h2d(input, &hidden)?;
+                library.copy_h2d(modality, &mask)?;
+                let mut fresh = weights.wave(rows, BackboneRouterWave::device_bytes(rows)?)?;
+                let [fresh_input, fresh_mask] = fresh.inputs();
+                library.copy_h2d(fresh_input, &hidden)?;
+                library.copy_h2d(fresh_mask, &mask)?;
+                let actual = unsafe { lane.execute_captured(rows)? };
+                assert_eq!(actual.ids.bytes, rows as usize * 24);
+                let reference = unsafe { fresh.execute(rows)? };
+                for (a, b) in [(actual.ids, reference.ids), (actual.routing, reference.routing),
+                               (actual.expert_input, reference.expert_input)] {
+                    assert_eq!(bytes(&library, a)?, bytes(&library, b)?, "rows={rows} bucket={bucket} pass={pass}");
+                }
+                compared += 1;
+                if pass == 1 && lane.graphs.get_shape(3, &weights, bucket).is_some() { replayed += 1; }
+                if bucket != rows {
+                    assert!(lane.graphs.get_shape(3, &weights, rows).is_none(), "exact graph for {rows}");
+                }
+            }
+        }
+        super::super::graph_policy::set_buckets_for_test(false);
+        assert!(replayed > 0, "no bucketed router graph was retained (tiny-graph policy kept every rung eager)");
+        eprintln!("PASS {compared} router runs ({replayed} bucketed replays) bit-identical to exact-row eager output");
+        Ok(())
+    }
+
     #[test]
     fn real_router_rebinding_matches_fresh_owners() -> Result<()> {
         let Some(path) = std::env::var_os("CUTEAFD_ROUTER_REUSE_LIBRARY") else {
