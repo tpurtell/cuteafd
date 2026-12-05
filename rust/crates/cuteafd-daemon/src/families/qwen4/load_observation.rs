@@ -271,6 +271,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
             let sample=sample_device(device)?;
             let reserve_ok=sample.effective_free()>=bounds.native.device_reserve && sample.host_free()>=bounds.native.host_reserve;
             checkpoints.push(Boundary {name,position,allocations,sample});
+            scope.boundary(name)?;
             ensure!(reserve_ok, "full-loader diagnostic crossed an actual reserve at {name}");
             Ok(())
         });
@@ -353,7 +354,7 @@ mod tests {
         let event=|id,owner,begin,active| load_diagnostic::OperationEvent{id,owner,begin,active};
         let operations=load_diagnostic::Operations{complete:true,load_succeeded:true,started_count:3,
             completed_count:3,open_count:0,open_operations:Default::default(),
-            peak:2,untracked_host_envelope_bytes:0,events:vec![
+            peak:2,untracked_host_envelope_bytes:0,denied_requests:Vec::new(),events:vec![
             event(1,"core-direct-mount",true,1),event(2,"embedding-direct-mount",true,2),
             event(2,"embedding-direct-mount",false,1),event(1,"core-direct-mount",false,0),
             event(3,"expert-direct-mount",true,1),event(3,"expert-direct-mount",false,0),
@@ -363,7 +364,7 @@ mod tests {
         let incomplete=load_diagnostic::Operations { complete:false,load_succeeded:false,
             started_count:1,completed_count:0,open_count:1,
             open_operations:[(3,"expert-direct-mount")].into_iter().collect(),
-            peak:1,untracked_host_envelope_bytes:0,events:vec![event(3,"expert-direct-mount",true,1)] };
+            peak:1,untracked_host_envelope_bytes:0,denied_requests:Vec::new(),events:vec![event(3,"expert-direct-mount",true,1)] };
         assert_eq!(expert_operation_peak(&incomplete,MountMode::DirectMount),1);
         assert!(!incomplete.complete);
     }

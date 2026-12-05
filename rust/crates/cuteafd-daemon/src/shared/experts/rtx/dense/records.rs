@@ -99,7 +99,7 @@ impl MountSource {
     pub(crate) fn len(&self) -> usize { self.bytes.len() }
     fn new(bytes: usize) -> Result<Self> {
         use cuteafd_ffi::memory_ledger::{self, Space, load_diagnostic};
-        let _guard = load_diagnostic::host_request(bytes)?;
+        let _guard = load_diagnostic::host_request(bytes, Tag::staging("staging/coordinator-dense-source"), Space::Host)?;
         let data = vec![0; bytes];
         let recorded = load_diagnostic::active();
         if recorded {

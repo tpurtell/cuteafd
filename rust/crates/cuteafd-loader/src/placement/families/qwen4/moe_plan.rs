@@ -655,8 +655,26 @@ impl RankExperts {
         format!("{}.rank{}.{label}", if self.remote { "spark" } else { "rtx" }, self.rank)
     }
 
-    fn lifetime(&self) -> Lifetime {
-        if self.has_target {
+    // The all-local single coordinator constructs one serialized ExpertSlot
+    // in Qwen4MoeRank::new, inside load_hybrid, before the target KV/step
+    // workspace exists. Its capacity is max(prefill, decode). This is distinct
+    // from the two independently retained *core* step workspaces.
+    fn local_serial_target(&self, shape: &Shape) -> bool {
+        !self.remote && self.has_target && shape.rtx == 1 && shape.sparks == 0 && !shape.mtp
+    }
+
+    fn slots(&self, shape: &Shape) -> Vec<(&'static str, usize)> {
+        if self.local_serial_target(shape) {
+            vec![("serial", shape.prefill_rows.max(shape.decode_rows))]
+        } else {
+            shape.slots()
+        }
+    }
+
+    fn lifetime(&self, shape: &Shape) -> Lifetime {
+        if self.local_serial_target(shape) {
+            Lifetime::RESIDENT
+        } else if self.has_target {
             Lifetime::TARGET
         } else {
             DRAFT
@@ -1231,8 +1249,8 @@ impl<'a> QwenMoe<'a> {
                     }
                 }
 
-                let life = rank.lifetime();
-                for (label, rows) in s.slots() {
+                let life = rank.lifetime(s);
+                for (label, rows) in rank.slots(s) {
                     let slot_id = rank.slot_id(label);
                     rank.arenas[0].add_wire_route_owner(&mut c, &slot_id, rows, life, act.clone())?;
                     match SlotWorkspace::for_arenas(&self.expert.offline, &rank.arenas, rank.arch, rows) {
@@ -2710,6 +2728,50 @@ mod tests {
             format!("qwen4moe_fp8_{}", URL_SAFE_NO_PAD.encode(vec![0x22; 32]))
         );
         assert_eq!(fake_sha.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn all_local_expert_slot_is_single_load_resident_owner() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let kit = ProgramKit::beside(&manifest).context("fixture kit")?;
+        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let s = Shape {
+            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
+            vision: false, graphs: false, prefill_rows: 128, decode_rows: 64,
+            separate_prefill_slot: true, context_pin: Some(8192),
+            sequences: 1, retained_marks: 18, pool_pin: Some(32768),
+            host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
+            ..shape()
+        };
+        let recipe = QwenMoe::new(&model, &s, sampled_budgets(&s), &expert, &core)?;
+        let (study, _) = recipe.diagnostic_load_geometry()?;
+        let plan = study.known();
+        let ranks = recipe.rank_experts(40)?;
+        assert_eq!(ranks.len(), 1);
+        let rank = &ranks[0];
+        let slot = SlotWorkspace::for_arenas(&expert.offline, &rank.arenas, rank.arch, 128)?;
+        let owners = plan.facts.allocations.iter()
+            .filter(|a| a.id.starts_with("qwen4moe:fp8.rtx.rank0."))
+            .collect::<Vec<_>>();
+        // Shared ExpertSlot::allocate: one scratch, one BF16 output, one
+        // F32->BF16 narrow route plane. Created before core KV and retained.
+        assert_eq!(owners.len(), 3);
+        for (suffix, bytes) in [
+            ("scratch", slot.scratch_bytes), ("out", slot.output_bytes),
+            ("wire_routes_bf16", 128 * 8 * 2),
+        ] {
+            let id = format!("qwen4moe:fp8.rtx.rank0.serial.{suffix}");
+            let owner = owners.iter().find(|a| a.id == id).context("missing actual slot owner")?;
+            assert_eq!(owner.bytes, bytes);
+            assert_eq!(owner.lifetime, Lifetime::RESIDENT);
+            assert!(owner.lifetime.contains(Phase::Load, plan.facts.phase_order));
+        }
+        assert!(s.separate_prefill_slot);
+        assert_eq!(s.slots(), [("decode",64),("prefill",128)]);
+        assert!(study.into_admission().is_err());
         Ok(())
     }
 

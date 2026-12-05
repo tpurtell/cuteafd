@@ -2528,7 +2528,7 @@ impl NativeLibrary {
     #[track_caller]
     fn alloc_host_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdHostBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
-        let _diagnostic_guard = memory_ledger::load_diagnostic::host_request(bytes)?;
+        let _diagnostic_guard = memory_ledger::load_diagnostic::host_request(bytes, tag, memory_ledger::Space::Pinned)?;
         let alloc_fn: AllocHostBufferFn = self.cuteafd_alloc_host_buffer()?;
         let (kind, owner) = native_tag(tag)?;
         let mut buffer = CuteafdHostBuffer::default();
@@ -2806,7 +2806,7 @@ impl NativeLibrary {
     fn alloc_device_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
         let _diagnostic_guard = if memory_ledger::load_diagnostic::active() {
-            Some(memory_ledger::load_diagnostic::device_request(self.cuda_get_device()?, bytes,
+            Some(memory_ledger::load_diagnostic::device_request(self.cuda_get_device()?, bytes, tag,
                 || Ok(self.cuda_memory_info()?.0 as u64))?)
         } else { None };
         let _budget_guard = self.admit_gpu_allocation(bytes)?;

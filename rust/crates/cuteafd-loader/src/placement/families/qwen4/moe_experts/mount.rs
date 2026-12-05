@@ -331,7 +331,7 @@ impl Drop for ReadBank {
 impl ReadBank {
     fn new() -> Result<Self> {
         use cuteafd_ffi::memory_ledger::{self, Space, Tag, load_diagnostic};
-        let _bound = load_diagnostic::host_request(SOURCE_STAGING_BYTES)?;
+        let _bound = load_diagnostic::host_request(SOURCE_STAGING_BYTES, Tag::staging("qwen4moe/mount/source"), Space::Host)?;
         let source = Vec::with_capacity(SOURCE_STAGING_BYTES);
         let diagnostic_recorded = load_diagnostic::active();
         if diagnostic_recorded {

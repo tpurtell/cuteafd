@@ -92,7 +92,8 @@ impl<'a> MappedTableDevice<'a> {
         // Do not hold the check across nested pinned allocation calls.
         if cuteafd_ffi::memory_ledger::load_diagnostic::active() {
             let bytes = staging.workspace_bytes.checked_add(cache_bytes).context("mapped table diagnostic bound overflow")?;
-            cuteafd_ffi::memory_ledger::load_diagnostic::reserve_untracked_host_envelope(bytes)?;
+            cuteafd_ffi::memory_ledger::load_diagnostic::reserve_untracked_host_envelope(bytes,
+                cuteafd_ffi::memory_ledger::Tag::staging("mapped-table/host-envelope"))?;
         }
         super::memory::budget::admit_host_memory(0, &[("staging/mapped-table", staging.total_bytes as u64),
             ("mapped-table/row-cache", cache_bytes as u64)], 0, 0)?;
