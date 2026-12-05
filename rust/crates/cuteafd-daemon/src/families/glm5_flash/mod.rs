@@ -591,8 +591,13 @@ mod draft_cli_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("PROGRAMS.json");
         let (route, alternate) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16");
-        let raw = serde_json::json!({"programs": [{"name": route, "geometry": {"record_bytes": 528}},
-            {"name": alternate, "geometry": {"attention_precision": "bf16"}}]});
+        let (live, live_alternate) = ("glmf_sparse_mla_decode_m64_live", "glmf_sparse_mla_decode_m64_bf16_live");
+        let raw = serde_json::json!({"programs": [
+            {"name": route, "geometry": {"record_bytes": 528}},
+            {"name": alternate, "geometry": {"attention_precision": "bf16"}},
+            {"name": live, "geometry": {"record_bytes": 528, "live_rows": true}},
+            {"name": live_alternate, "geometry": {"attention_precision": "bf16", "live_rows": true}},
+        ]});
         std::fs::write(&path, raw.to_string()).unwrap();
         let manifest = path.to_str().unwrap();
         let check = || for (value, precision) in [("bf16", AttentionPrecision::Bf16), ("fp8", AttentionPrecision::Fp8)] {
@@ -601,8 +606,11 @@ mod draft_cli_tests {
             assert_eq!((launch.launch().family, launch.launch().record, launch.launch().precision),
                 ("glm5_flash", MlaKvLayout::Fp8, precision));
             let programs = launch.manifest()["programs"].as_array().unwrap();
-            assert_eq!((programs.len(), &programs[0]["name"]), (1, &serde_json::json!(route)), "{value}");
-            assert_eq!(programs[0]["geometry"]["attention_precision"] == "bf16", value == "bf16");
+            assert_eq!(programs.len(), 2, "{value}");
+            for expected in [route, live] {
+                let entry = programs.iter().find(|p| p["name"] == expected).expect(expected);
+                assert_eq!(entry["geometry"]["attention_precision"] == "bf16", value == "bf16", "{value} {expected}");
+            }
             assert_eq!(launch.raw(), &raw, "{value}");
         };
         check();
@@ -1084,9 +1092,15 @@ mod draft_cli_tests {
             assert!(glmf_startup_program(&live, false, true) && !glmf_startup_program(&live, false, false), "{live}");
         }
         assert!(glmf_startup_program("glmf_kda_m64_live", false, false));
+        assert!(glmf_startup_program("glmf_sparse_mla_decode_m64_bf16_live", false, false));
+        assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16", false, false));
+        assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16_live", false, false));
+        assert!(glmf_startup_program("glmf_sparse_mla_decode_m128_bf16_live", false, true));
         assert!(glmf_startup_program("glmf2_kda_m64_live", true, false));
         assert!(!glmf_startup_program("glmf2_kda_m64_live", false, false));
         assert!(!glmf_startup_program("glmf_mla_producer_kvi8_m64_live", false, false));
+        assert!(!glmf_startup_program("glmf_stage_rank_norm_kvbf16_m64_live", false, false));
+        assert!(!glmf_startup_program("glmf_sparse_mla_decode_kvi4_m128_live", false, true));
     }
 
     /// The selector and sampler `--decode-rows 128` adds where the serving loop makes them after the pool:
@@ -1789,9 +1803,10 @@ fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::
 /// other family's program.
 pub(crate) fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
     let base = name.strip_suffix("_live").unwrap_or(name);
-    cuteafd_core::coordinator_programs::fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
-        && ((base.starts_with("glmf_") && (wide || !base.ends_with("_m128")))
-            || (split && base.starts_with("glmf2_")))
+    let stem = base.strip_suffix("_bf16").unwrap_or(base);
+    cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8
+        && ((stem.starts_with("glmf_") && (wide || !stem.ends_with("_m128")))
+            || (split && stem.starts_with("glmf2_")))
 }
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
@@ -2443,12 +2458,29 @@ impl Opened {
         let (loaded, skipped) = programs.load_matching(|name| glmf_startup_program(name, args.split_device.is_some(),
             args.resolved_decode_rows() > engine::DECODE_ROWS))?;
         tracing::info!(loaded, skipped, "GLM 5.3 Flash programs loaded on the coordinator GPU");
-        // The exports behind this record's writers and readers.
+        // The exports behind this record's writers and readers (including `*_live` decode companions).
+        let decode_cap = args.program_decode_rows();
+        let decode_key = format!("glmf_sparse_mla_decode_m{decode_cap}");
+        let decode_live_key = format!("{decode_key}_live");
+        let producer_key = format!("glmf_mla_producer_m{decode_cap}");
+        let producer_live_key = format!("{producer_key}_live");
+        let rank_norm_key = format!("glmf_stage_rank_norm_m{decode_cap}");
+        let rank_norm_live_key = format!("{rank_norm_key}_live");
+        let precision_of = |key: &str| programs.spec(key).ok().and_then(|spec| {
+            spec.geometry["attention_precision"].as_str()
+                .or_else(|| (self.cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8).then_some("fp8"))
+        });
         tracing::info!(record = %self.cfg.kv_cache, record_bytes = self.cfg.record_bytes(),
-            producer = programs.export_name("glmf_mla_producer_m64"),
-            decode = programs.export_name("glmf_sparse_mla_decode_m64"),
+            attention_precision = %launch.launch().precision,
+            producer = programs.export_name(&producer_key),
+            producer_live = programs.export_name(&producer_live_key),
+            decode = programs.export_name(&decode_key),
+            decode_precision = precision_of(&decode_key),
+            decode_live = programs.export_name(&decode_live_key),
+            decode_live_precision = precision_of(&decode_live_key),
             prefill = programs.export_name("glmf_sparse_mla_prefill_m4096"),
-            rank_norm = programs.export_name("glmf_stage_rank_norm_m64"), "GLM 5.3 Flash MLA KV records");
+            rank_norm = programs.export_name(&rank_norm_key),
+            rank_norm_live = programs.export_name(&rank_norm_live_key), "GLM 5.3 Flash MLA KV records");
         probe("lead-programs")?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: args.device })?);

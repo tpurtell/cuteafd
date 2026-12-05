@@ -195,11 +195,18 @@ fn stored_record(record: MlaKvLayout, rope: bool) -> MlaKvLayout {
 
 /// Classifies one export name, without its BF16-arithmetic `_bf16` ending if it has one.
 fn listed(lane: Lane, name: &str) -> Listed {
-    let (stem, cap) = match name.rsplit_once("_m") {
-        Some((stem, rows)) if digits(rows) => (stem, Some(rows)),
-        _ => (name, None),
+    let (core, live) = match name.strip_suffix("_live") {
+        Some(core) => (core, "_live"),
+        None => (name, ""),
     };
-    let base = |stem: &str| cap.map_or_else(|| stem.to_owned(), |rows| format!("{stem}_m{rows}"));
+    let (stem, cap) = match core.rsplit_once("_m") {
+        Some((stem, rows)) if digits(rows) => (stem, Some(rows)),
+        _ => (core, None),
+    };
+    let base = |stem: &str| match cap {
+        Some(rows) => format!("{stem}_m{rows}{live}"),
+        None => format!("{stem}{live}"),
+    };
     if lane.listed_base(stem, cap.is_some()) { return Listed::Program { base: base(stem), record: MlaKvLayout::Fp8 }; }
     for record in ROPE_RECORDS {
         for rope in [true, false] {
@@ -210,9 +217,10 @@ fn listed(lane: Lane, name: &str) -> Listed {
             }
         }
     }
-    // Any other `_kv…` after a listed name, with or without its capacity or `_bf16`, is a record or
-    // form this code does not know.
+    // Any other `_kv…` after a listed name, with or without its capacity, `_bf16`, or `_live`,
+    // is a record or form this code does not know.
     let known = |name: &str| {
+        let name = name.strip_suffix("_live").unwrap_or(name);
         let name = name.strip_suffix("_bf16").unwrap_or(name);
         let stem = name.rsplit_once("_m").filter(|(_, rows)| digits(rows)).map_or(name, |(stem, _)| stem);
         lane.listed_base(stem, true) || lane.listed_base(stem, false)
@@ -239,9 +247,9 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
         if !seen.insert(name) { return Err(MlaRecordError::Duplicate(name.into())); }
         let (stem, alternate) = match sparse_mla_precision_stem(name) {
             Some((stem, AttentionPrecision::Bf16)) => (stem, true),
-            _ => (name, false),
+            _ => (std::borrow::Cow::Borrowed(name), false),
         };
-        match listed(lane, stem) {
+        match listed(lane, stem.as_ref()) {
             Listed::UnknownTag => return Err(MlaRecordError::UnknownTag(name.into())),
             Listed::Program { base, record: own } => {
                 if alternate || own != stored_record(record, has_rope(&base)) {
@@ -267,12 +275,17 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
     Ok(Some(selection))
 }
 
-/// The export name of normal program `base` for `record`: the tag goes before `_m{rows}`, else last.
+/// The export name of normal program `base` for `record`: the tag goes before `_m{rows}` (and any
+/// trailing `_live`), else before `_live` / last.
 fn export_name(base: &str, record: MlaKvLayout) -> String {
     let tag = record.fp8_base_program_suffix(has_rope(base));
-    match base.rsplit_once("_m") {
-        Some((stem, rows)) if digits(rows) => format!("{stem}{tag}_m{rows}"),
-        _ => format!("{base}{tag}"),
+    let (core, live) = match base.strip_suffix("_live") {
+        Some(core) => (core, "_live"),
+        None => (base, ""),
+    };
+    match core.rsplit_once("_m") {
+        Some((stem, rows)) if digits(rows) => format!("{stem}{tag}_m{rows}{live}"),
+        _ => format!("{core}{tag}{live}"),
     }
 }
 
@@ -797,7 +810,7 @@ mod tests {
         let published: Value = serde_json::from_slice(&text).unwrap();
         let programs = published["programs"].as_array().unwrap();
         let logical = |name: &str| match sparse_mla_precision_stem(name) {
-            Some((stem, AttentionPrecision::Bf16)) => stem.to_owned(),
+            Some((stem, AttentionPrecision::Bf16)) => stem.into_owned(),
             _ => name.to_owned(),
         };
         let names: BTreeSet<String> = programs.iter().map(|p| logical(p["name"].as_str().unwrap())).collect();
@@ -956,6 +969,68 @@ mod tests {
         }
         for (family, export) in [("glm5", "glm_sparse_mla_decode_kvi8_m64"), ("mistral_large4", "ml4_sparse_mla_decode_kvi8_m64")] {
             assert_eq!(refused(&manifest(Vec::new()), family, I8), MlaRecordError::Missing { record: I8, export: export.into() });
+        }
+    }
+
+    #[test]
+    fn live_decode_programs_select_and_validate_every_glmf_mla_record() {
+        use MlaKvLayout::{Bf16, Fp8, I4, I8};
+        let live_bases = [
+            "glmf_mla_producer_m64_live",
+            "glmf_mla_producer_m128_live",
+            "glmf2_mla_producer_m64_live",
+            "glmf_sparse_mla_decode_m64_live",
+            "glmf_sparse_mla_decode_m128_live",
+            "glmf2_sparse_mla_decode_m64_live",
+            "glmf_stage_rank_norm_m64_live",
+            "glmf_stage_rank_norm_m128_live",
+        ];
+        let mut names: Vec<String> = Vec::new();
+        for base in live_bases {
+            for record in [Fp8, Bf16, I8, I4] {
+                let export = export_name(base, record);
+                assert!(export.ends_with("_live"), "{base} {record} -> {export}");
+                assert!(matches!(listed(&export), Listed::Program { base: b, record: own } if b == base && own == record),
+                    "{export} -> expected {base} {record}");
+                names.push(export);
+            }
+            if sparse_mla_precision_stem(base).is_some() {
+                names.push(crate::attention::sparse_mla_bf16_export(base));
+            }
+        }
+        names.push("glmf_kda_m64_live".into());
+        names.push("dense_trellis_k6_trellis_glmf_kv_a_mcg_k8_fused_live".into());
+
+        for record in [Bf16, I8, I4] {
+            let selection = select_mla_record("glm5_flash", record, names.iter().map(String::as_str))
+                .unwrap().unwrap();
+            for base in live_bases {
+                let export = export_name(base, record);
+                assert_eq!(selection.rename().get(&export).map(String::as_str), Some(base), "{record} {export}");
+                assert!(selection.remove().contains(base), "FP8 {base} removed for {record}");
+                if sparse_mla_precision_stem(base).is_some() {
+                    let alt = crate::attention::sparse_mla_bf16_export(base);
+                    assert!(selection.remove().contains(&alt), "BF16 alternate {alt} removed for {record}");
+                }
+            }
+            assert!(!selection.remove().contains("glmf_kda_m64_live"));
+            assert!(!selection.remove().contains("dense_trellis_k6_trellis_glmf_kv_a_mcg_k8_fused_live"));
+            // Missing any single `*_kv{tag}_*_live` export fails closed by exact missing export name.
+            let missing_export = export_name("glmf_stage_rank_norm_m64_live", record);
+            let reduced: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != missing_export).collect();
+            assert_eq!(select_mla_record("glm5_flash", record, reduced),
+                Err(MlaRecordError::Missing { record, export: missing_export }));
+        }
+        // Unknown or malformed KV tags on `*_live` fail closed as UnknownTag.
+        for bad in [
+            "glmf_mla_producer_kvi2_m64_live",
+            "glmf_sparse_mla_decode_kvi8_i8_m64_live",
+            "glmf_sparse_mla_decode_kvi8_m64_bf16_live",
+            "glmf_stage_rank_norm_m64_live_kvi8",
+        ] {
+            assert!(matches!(listed(bad), Listed::UnknownTag), "{bad}");
+            assert_eq!(select_mla_record("glm5_flash", I8, names.iter().map(String::as_str).chain([bad])),
+                Err(MlaRecordError::UnknownTag(bad.into())));
         }
     }
 }

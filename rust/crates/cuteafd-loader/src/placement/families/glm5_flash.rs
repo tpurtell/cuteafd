@@ -72,9 +72,11 @@ pub fn manifest_context(manifest: &serde_json::Value) -> Option<GlmfAttention> {
 /// with wide decode (`wide`) and the `glmf2_` shares with a second GPU (`split`). Another MLA
 /// record's recipe is never read, so it cannot fail or change an FP8 launch.
 pub(crate) fn recipe_program(name: &str, wide: bool, split: bool) -> bool {
-    cuteafd_core::coordinator_programs::fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
-        && ((name.starts_with("glmf_") && (wide || !name.ends_with("_m128")))
-            || (split && name.starts_with("glmf2_")))
+    let base = name.strip_suffix("_live").unwrap_or(name);
+    let stem = base.strip_suffix("_bf16").unwrap_or(base);
+    cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8
+        && ((stem.starts_with("glmf_") && (wide || !stem.ends_with("_m128")))
+            || (split && stem.starts_with("glmf2_")))
 }
 
 /// Context admission selects the same partial program as runtime, not the largest exported variant.
@@ -629,7 +631,14 @@ pub(crate) mod tests {
         for (name, wide, split, taken) in [("glmf_kda_m64", false, false, true), ("glmf_kda_m128", false, true, false),
             ("glmf_kda_m128", true, false, true), ("glmf2_kda_m64", false, true, true),
             ("glmf2_kda_m64", true, false, false), ("glmf_sparse_mla_decode_kvi4_m128", true, true, false),
-            ("glmf2_mla_producer_kvi8_m64", true, true, false), ("glm_producer_m64", true, true, false)] {
+            ("glmf2_mla_producer_kvi8_m64", true, true, false), ("glm_producer_m64", true, true, false),
+            ("glmf_sparse_mla_decode_m64_live", false, false, true),
+            ("glmf_sparse_mla_decode_m64_bf16_live", false, false, true),
+            ("glmf_sparse_mla_decode_m128_live", false, true, false),
+            ("glmf_sparse_mla_decode_m128_bf16_live", false, true, false),
+            ("glmf_sparse_mla_decode_m128_bf16_live", true, false, true),
+            ("glmf_mla_producer_kvi8_m64_live", true, true, false),
+            ("glmf_stage_rank_norm_kvbf16_m64_live", true, true, false)] {
             assert_eq!(recipe_program(name, wide, split), taken, "{name} wide={wide} split={split}");
         }
     }

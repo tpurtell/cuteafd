@@ -353,9 +353,11 @@ impl CoordinatorPrograms<'_> {
     /// Unshaped helpers are shared; shaped exports belong only to the arena
     /// with their compiled row capacity and prefill/decode dispatch mode.
     pub fn workspace_program(self, name: &str, rows: u64, prefill: bool) -> bool {
+        let base = name.strip_suffix("_live").unwrap_or(name);
+        let base = base.strip_suffix("_bf16").unwrap_or(base);
         self.contains(name)
-            && !name.contains(if prefill { "_decode_" } else { "_prefill_" })
-            && name.rsplit_once("_m").and_then(|(_, suffix)| suffix.parse::<u64>().ok())
+            && !base.contains(if prefill { "_decode_" } else { "_prefill_" })
+            && base.rsplit_once("_m").and_then(|(_, suffix)| suffix.parse::<u64>().ok())
                 .is_none_or(|capacity| capacity == rows)
     }
 
@@ -705,6 +707,13 @@ mod tests {
             assert_eq!(fp8_base_record(name), MlaKvLayout::Fp8, "{name}");
         }
         assert!(CoordinatorPrograms { family: "glm", split_family: None }.contains("glm_paged_staging_gather_kv"));
+        let glmf = CoordinatorPrograms { family: "glmf", split_family: Some("glmf2") };
+        assert!(glmf.workspace_program("glmf_sparse_mla_decode_m64_live", 64, false));
+        assert!(glmf.workspace_program("glmf_sparse_mla_decode_m64_bf16_live", 64, false));
+        assert!(!glmf.workspace_program("glmf_sparse_mla_decode_m128_live", 64, false));
+        assert!(!glmf.workspace_program("glmf_sparse_mla_decode_m128_bf16_live", 64, false));
+        assert!(glmf.workspace_program("glmf_sparse_mla_decode_m128_bf16_live", 128, false));
+        assert!(!glmf.workspace_program("glmf_mla_producer_kvi8_m64_live", 64, false));
     }
 
     #[test]

@@ -1077,8 +1077,12 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                     },
                     |placement, chunk| {
                         offer()?;
-                        engine.verify_media_device(&mut [(placement, chunk.len())], chunk, &request_media)?
-                            .context("scoring needs every layer")
+                        if request_media.spans().is_empty() {
+                            engine.verify_device(&mut [(placement, chunk.len())], chunk, false)?
+                        } else {
+                            engine.verify_media_device(&mut [(placement, chunk.len())], chunk, &request_media)?
+                        }
+                        .context("scoring needs every layer")
                     });
                 if let Err(stall) = turn.check() {
                     let error = anyhow::Error::from(stall);
@@ -1955,6 +1959,21 @@ mod lane_tests {
         assert!(failed.contains("shared.release(request.ticket.id())"));
         assert_eq!(source.matches(concat!("memory_report::log", "(")).count(), 1);
         assert!(!source.contains(concat!("system_fingerprint: ", "None")));
+    }
+
+    #[test]
+    fn text_decode_scoring_uses_production_verify_device_not_forced_eager() {
+        let serve = include_str!("serve.rs");
+        let scoring = serve.split_once("let scored = probe::score(").unwrap().1
+            .split_once("if let Err(stall) = turn.check()").unwrap().0;
+        assert!(scoring.contains("if request_media.spans().is_empty() {\n                            engine.verify_device("),
+            "text scoring must route through production verify_device so bucketed *_live graphs are exercised");
+        let engine = include_str!("engine.rs");
+        let vmd = engine.split_once("pub fn verify_media_device(").unwrap().1
+            .split_once("pub(crate) fn verify_timing_device(").unwrap().0;
+        assert!(vmd.contains("let has_media = !media.spans().is_empty();")
+            && vmd.contains("has_media.then_some(media), has_media"),
+            "verify_media_device must only force eager when media spans are present");
     }
 }
 

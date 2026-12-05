@@ -570,23 +570,26 @@ impl<'a> Programs<'a> {
     /// Only the keys change: each spec keeps its export name.
     pub fn with_sparse_mla_precision(mut self, precision: cuteafd_core::attention::AttentionPrecision,
         keep: impl Fn(&str) -> bool) -> Result<Self> {
-        use cuteafd_core::attention::{AttentionPrecision, sparse_mla_precision_stem};
+        use cuteafd_core::attention::{AttentionPrecision, sparse_mla_bf16_export, sparse_mla_precision_stem};
         self.can_change()?;
         if let Some(record) = self.mla_record.filter(|record| *record != cuteafd_core::MlaKvLayout::Fp8) {
             bail!("{record} MLA records have one reader per route: precision selection does not apply to them");
         }
         self.precision_selected = true;
         self.fresh = false;
+        let kept = |stem: &str| keep(stem) || stem.strip_suffix("_live").is_some_and(&keep);
         let logical = self.programs.keys().filter_map(|name| {
             let (stem, mode) = sparse_mla_precision_stem(name)?;
             // Visit each kept route once: its base if present, or its lone BF16 export
             // when BF16 arithmetic is requested (as in planning).
-            (keep(stem) && (mode == AttentionPrecision::Fp8
-                || (precision == AttentionPrecision::Bf16 && !self.programs.contains_key(stem))))
-                .then(|| stem.to_owned())
+            // Keeping a base route also covers its attached `*_live` companion so a
+            // `*_live` variant can never be silently left on FP8 when its base moves to BF16.
+            (kept(stem.as_ref()) && (mode == AttentionPrecision::Fp8
+                || (precision == AttentionPrecision::Bf16 && !self.programs.contains_key(stem.as_ref()))))
+                .then(|| stem.into_owned())
         }).collect::<Vec<_>>();
         for stem in logical {
-            let alternate = format!("{stem}_bf16");
+            let alternate = sparse_mla_bf16_export(&stem);
             let program = self.programs.remove(&alternate);
             let card_specs = self.card_specs.remove(&alternate);
             if precision == AttentionPrecision::Bf16 {
@@ -1785,6 +1788,120 @@ int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (
         for result in [direct, launched] {
             let error = result.err().unwrap();
             assert_eq!(error.to_string(), "glmf_sparse_mla_partial_h0_s4_m64_bf16: missing BF16 arithmetic metadata");
+        }
+    }
+
+    #[test]
+    fn live_sparse_mla_precision_and_mla_records_select_and_fail_closed() {
+        use cuteafd_core::attention::{sparse_mla_bf16_export, AttentionPrecision};
+        use cuteafd_core::coordinator_programs::launch::LaunchPrograms;
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
+        use serde_json::json;
+
+        let mut entries = record_entries();
+        let mut push_live = |name: String, geometry: serde_json::Value| {
+            let id = (entries.len() + 1) as u64 * 100;
+            let mut entry = json!({
+                "name": name,
+                "pointers": [{"name": "p"}],
+                "scalars": [],
+                "scratch_bytes_at_capacity": {"scratch": id},
+                "capacity_rows": if name.contains("_m128") { 128 } else { 64 },
+                "geometry": geometry,
+            });
+            if name.contains("sparse_mla_decode") {
+                entry["card_plans"] = [170u64, 188].iter().enumerate().map(|(k, sms)| {
+                    json!({"sm_count": sms, "geometry": entry["geometry"].clone(),
+                        "scratch_bytes_at_capacity": {"scratch": id + k as u64 + 1}})
+                }).collect();
+            }
+            entries.push(entry);
+        };
+        let live_bases = [
+            "glmf_mla_producer_m64_live",
+            "glmf_mla_producer_m128_live",
+            "glmf2_mla_producer_m64_live",
+            "glmf_sparse_mla_decode_m64_live",
+            "glmf_sparse_mla_decode_m128_live",
+            "glmf2_sparse_mla_decode_m64_live",
+            "glmf_stage_rank_norm_m64_live",
+            "glmf_stage_rank_norm_m128_live",
+        ];
+        let live_record_export = |base: &str, record: cuteafd_core::MlaKvLayout| -> String {
+            use cuteafd_core::PhysicalKvLayout;
+            let tag = record.fp8_base_program_suffix(false);
+            let core = base.strip_suffix("_live").unwrap();
+            let (stem, rows) = core.rsplit_once("_m").unwrap();
+            format!("{stem}{tag}_m{rows}_live")
+        };
+        for base in live_bases {
+            for record in [Fp8, Bf16, I8, I4] {
+                let bytes = record.nope_record_bytes();
+                let geom = if record == Fp8 {
+                    json!({"record_bytes": bytes, "live_rows": true})
+                } else {
+                    json!({"kv_cache": record.program_tag(), "record_bytes": bytes, "live_rows": true})
+                };
+                push_live(live_record_export(base, record), geom);
+            }
+            if base.contains("sparse_mla_decode") {
+                push_live(sparse_mla_bf16_export(base), json!({"attention_precision": "bf16", "live_rows": true}));
+            }
+        }
+
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        let keep_all = |name: &str| name.starts_with("glmf");
+
+        // 1. FP8 KV + BF16 attention precision rewrites BOTH non-live and `*_live` sparse MLA decode exports.
+        let bf16_launch = selected(&mock.manifest, LaunchPrograms {
+            family: "glm5_flash", record: Fp8, precision: AttentionPrecision::Bf16,
+        });
+        let bf16_progs = library.programs().unwrap().for_launch(&bf16_launch, None, keep_all).unwrap();
+        for base in ["glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m128", "glmf2_sparse_mla_decode_m64"] {
+            let live = format!("{base}_live");
+            let bf16_live = format!("{base}_bf16_live");
+            assert_eq!(bf16_progs.export_name(base), Some(format!("{base}_bf16").as_str()));
+            assert_eq!(bf16_progs.export_name(&live), Some(bf16_live.as_str()));
+            assert_eq!(bf16_progs.spec(&live).unwrap().geometry["attention_precision"], "bf16");
+            assert!(!bf16_progs.contains(&bf16_live));
+        }
+
+        // 2. FP8 KV + FP8 attention precision keeps FP8 exports and drops `_bf16_live`.
+        let fp8_launch = selected(&mock.manifest, LaunchPrograms {
+            family: "glm5_flash", record: Fp8, precision: AttentionPrecision::Fp8,
+        });
+        let fp8_progs = library.programs().unwrap().for_launch(&fp8_launch, None, keep_all).unwrap();
+        assert_eq!(fp8_progs.export_name("glmf_sparse_mla_decode_m64_live"), Some("glmf_sparse_mla_decode_m64_live"));
+        assert!(!fp8_progs.contains("glmf_sparse_mla_decode_m64_bf16_live"));
+
+        // 3. Fail closed if `_bf16_live` is missing while base `_m64` moves to BF16 — even if `keep`
+        //    only matched the non-live base name!
+        let missing_live_bf16: Vec<_> = entries.iter()
+            .filter(|e| e["name"] != "glmf_sparse_mla_decode_m64_bf16_live").cloned().collect();
+        let mock_missing = RecordMock::new(&missing_live_bf16);
+        let lib_missing = mock_missing.library();
+        for keep_only_base in [false, true] {
+            let err = lib_missing.programs().unwrap().with_manifest(&mock_missing.manifest).unwrap()
+                .with_sparse_mla_precision(AttentionPrecision::Bf16, |name| {
+                    if keep_only_base { name == "glmf_sparse_mla_decode_m64" } else { name.starts_with("glmf") }
+                }).err().expect("missing _bf16_live must fail closed");
+            assert!(err.to_string().contains("glmf_sparse_mla_decode_m64_bf16_live"), "{err:#}");
+        }
+
+        // 4. Non-FP8 MLA KV records (`bf16`/`i8`/`i4`) rename `*_kv{tag}_m{r}_live` -> `*_m{r}_live`
+        //    and remove FP8 and `_bf16_live` alternates cleanly.
+        for record in [Bf16, I8, I4] {
+            let rec_launch = selected(&mock.manifest, LaunchPrograms {
+                family: "glm5_flash", record, precision: AttentionPrecision::Bf16,
+            });
+            let rec_progs = library.programs().unwrap().for_launch(&rec_launch, None, keep_all).unwrap();
+            for base in live_bases {
+                let expected = live_record_export(base, record);
+                assert_eq!(rec_progs.export_name(base), Some(expected.as_str()), "{record} {base}");
+                assert!(!rec_progs.contains(&expected), "{record} {expected} should be renamed to {base}");
+            }
+            assert!(!rec_progs.contains("glmf_sparse_mla_decode_m64_bf16_live"));
         }
     }
 

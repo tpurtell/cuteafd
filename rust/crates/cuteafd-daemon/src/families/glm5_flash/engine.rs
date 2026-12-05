@@ -4034,10 +4034,14 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Teacher-forced scoring may append image rows with decode geometry.
+    /// Pure-text steps (`media.spans().is_empty()`) use the production decode path
+    /// (including captured and bucketed `*_live` graphs when active); image-bearing
+    /// steps stay eager so `inject_media` can overwrite image rows before layer 0.
     pub fn verify_media_device(&self, sequences: &mut [(&mut GlmfPlacement, usize)], tokens: &[u32],
         media: &cuteafd_engine::media::RequestMedia) -> Result<Option<DeviceLogits>> {
         ensure!(sequences.len() == 1, "media scoring needs one sequence");
-        self.decode_step(sequences, tokens, None, false, None, Some(media), true)
+        let has_media = !media.spans().is_empty();
+        self.decode_step(sequences, tokens, None, false, None, has_media.then_some(media), has_media)
     }
 
     /// Time the production verify step at its exact live row count.
