@@ -260,6 +260,43 @@ fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
         assert_eq!(deployment.prefill_waves, 1);
     }
 
+    // Pins go through the shared prefill shape: a page multiple below the
+    // compiled capacity fits; a second wave or a wider unit is a typed refusal.
+    let pinned = |rows: u64, waves: u64| {
+        input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![32 << 30],
+                host_memory: Some((128 << 30, 96 << 30)),
+                concurrency: 16,
+                prefill_rows: rows,
+                prefill_waves: waves,
+                workspace_manifest: Some(manifest_path.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let report = pinned(2048, 1)?;
+    assert!(report.fits, "{:?}", report.hints);
+    assert_eq!(
+        (report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows),
+        (Some(2048), Some(1), Some(2048))
+    );
+    for (rows, waves, refusal) in [
+        (0, 2, "executor supports at most 1 waves x 4096 rows"),
+        (8192, 1, "units must be page-aligned"),
+        (96, 1, "units must be page-aligned"),
+    ] {
+        let report = pinned(rows, waves)?;
+        assert!(!report.fits && !report.wip_launchable(), "{rows}x{waves}");
+        assert!(
+            report.hints.iter().any(|hint| hint.what.contains(refusal)),
+            "{rows}x{waves}: {:?}",
+            report.hints
+        );
+    }
+
     for unsupported in [AttentionPlacement::Layers, AttentionPlacement::Context] {
         let refused = input.plan(&PlanOptions {
             placement: ExpertPlacement::Local,

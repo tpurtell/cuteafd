@@ -8,7 +8,7 @@ use super::{
 use crate::shared::{
     decode_graph::device::Cycle,
     memory::device::Allocation,
-    prefill_packing::{Limits, MemberOutcome},
+    prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
     prefix::{view, CudaCopyEngine, PrefixArgs, Toggle},
     probe,
@@ -50,6 +50,7 @@ pub struct Runtime<'a> {
     profile: RefCell<[f64; 2]>,
     backups: Vec<RecurrentBackup<'a>>,
     pending: RefCell<Vec<Placement>>,
+    packing: PackingMode,
 }
 impl<'a> Runtime<'a> {
     /// History proposals use only target tokens. Prior conv bytes are saved;
@@ -60,6 +61,7 @@ impl<'a> Runtime<'a> {
         served_context: usize,
         host: Option<cuteafd_hostcache::config::Config>,
         history: bool,
+        packing: PackingMode,
     ) -> Result<Self> {
         ensure!(
             decode_rows > 0
@@ -107,6 +109,7 @@ impl<'a> Runtime<'a> {
             profile: RefCell::new([0.0; 2]),
             backups,
             pending: RefCell::default(),
+            packing,
         })
     }
 
@@ -471,6 +474,10 @@ impl<'a> Backend<'a> for Runtime<'a> {
         Ok(Some(probe::ScoreLogits::Recorded))
     }
 
+    /// LFM3 attests no packed-route cap: `exact` prefills each request alone.
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(self.packing.unattested_route_cap())
+    }
     fn packed_limits(&self) -> Option<Limits> {
         let s = self.geometry();
         Some(Limits {

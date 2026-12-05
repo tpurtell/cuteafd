@@ -7,6 +7,17 @@ mod placement;
 pub struct Lfm3;
 pub static LFM3: Lfm3 = Lfm3;
 
+/// Every 64-row page multiple up to the compiled 4096-row program capacity.
+const UNIT_ROWS: [u32; 64] = {
+    let mut rows = [0; 64];
+    let mut page = 0;
+    while page < rows.len() {
+        rows[page] = 64 * (page as u32 + 1);
+        page += 1;
+    }
+    rows
+};
+
 struct Model {
     spec: ModelSpec,
     weights: ModelWeights,
@@ -28,8 +39,14 @@ impl Family for Lfm3 {
         RuntimeStatus::Planned
     }
     fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+        // One resident unit per rank: one workspace and one packed table set,
+        // so one wave. The AOT programs take any page multiple up to the
+        // compiled 4096-row capacity.
         crate::serving_capacity::prefill_waves::PrefillLimits {
             max_unit_rows: 4096,
+            max_span_rows: 4096,
+            max_waves: 1,
+            capacities: &UNIT_ROWS,
             ..Default::default()
         }
     }

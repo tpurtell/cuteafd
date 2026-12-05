@@ -1537,8 +1537,9 @@ if [[ "$family" == lfm3 ]]; then
     *) release_die "LFM3 has no bundled media execution owner" ;;
   esac
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "LFM3 requires exact prefix frontiers (PREFIX_PARTIAL=off)"
-  [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "LFM3 requires unrestricted prefill packing"
-  [[ "$(get PREFILL_WAVES 1)" == 1 ]] || release_die "LFM3 supports one prefill wave (PREFILL_WAVES=1)"
+  # Its native full and sliding attention programs have a BF16 tier only.
+  [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
+    release_die "LFM3 has no FP8 attention tier (ATTENTION_PRECISION=bf16)"
 fi
 if [[ "$family" == qwen4_moe ]]; then
   case "$vision:$audio" in
