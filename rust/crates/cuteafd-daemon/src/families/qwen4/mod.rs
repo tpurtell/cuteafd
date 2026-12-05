@@ -309,7 +309,11 @@ impl EngineArgs {
     pub(super) fn prefill_shape_for(&self, arch: Qwen4Architecture)
         -> Result<Option<cuteafd_loader::serving_capacity::PrefillShape>> {
         let shape = self.resolved_prefill_for(arch)?;
-        Ok((self.prefill_units.is_some() || shape.waves > 1).then_some(shape.units()))
+        // Qwen4 MoE is a `units`-mode family (`family-keys.sh`): keep `run_prefill_units`
+        // active even at `waves == 1` when `--prefill-units` is omitted, while keeping
+        // FlashNext's single-wave monolithic path unchanged.
+        Ok((matches!(arch, Qwen4Architecture::Moe) || self.prefill_units.is_some() || shape.waves > 1)
+            .then_some(shape.units()))
     }
 
     /// Per-wave tables, PLE gathers and Spark workers never hold the whole span.
@@ -686,6 +690,96 @@ mod weight_representation_tests {
             let parsed = args(&explicit)?;
             assert_eq!(parsed.prefill_shape()?, None);
             assert_eq!(parsed.prefill_wave_rows(), 4096);
+        }
+        // Qwen4 MoE is a `units`-mode family: `--prefill-rows` + `--prefill-waves 1`
+        // (passed by run-family.sh without `--prefill-units`) must keep `prefill_shape`
+        // active so `prefill_device` routes through `run_prefill_units` instead of
+        // silently falling back to monolithic `self.step()`, while FlashNext stays None.
+        for (argv, expected_rows) in [
+            (vec!["--local-experts", "--prefill-rows", "4096", "--prefill-waves", "1"], 4096u64),
+            (vec!["--local-experts", "--split-device", "1", "--prefill-rows", "4096", "--prefill-waves", "1"], 4096u64),
+            (vec!["--local-experts", "--prefill-rows", "128", "--prefill-waves", "1"], 128u64),
+            (vec!["--peers", "127.0.0.1:9870", "--prefill-rows", "4096", "--prefill-waves", "1"], 4096u64),
+            (vec!["--local-experts"], 4096u64),
+        ] {
+            let parsed = args(&argv)?;
+            let moe_shape = parsed.prefill_shape_for(Qwen4Architecture::Moe)?
+                .context("Qwen4 MoE must activate prefill_shape even at waves == 1")?;
+            assert_eq!((moe_shape.unit_rows, moe_shape.waves), (expected_rows, 1), "{argv:?}");
+            assert!(moe_shape.validate().is_ok(), "{argv:?}");
+            if !argv.contains(&"--peers") {
+                assert_eq!(parsed.prefill_shape_for(Qwen4Architecture::FlashNext)?, None, "{argv:?}");
+            }
+        }
+        // Admitted host uploads must reconcile with runtime `future_host_workspaces`
+        // at waves == 1 for both 1-RTX and 2-RTX (with and without MTP / Sparks).
+        {
+            use cuteafd_loader::placement::families::qwen4::{
+                host::{HostMemory, UploadInputs, QwenHost},
+                moe_plan::{host_owners, MountMode, Shape},
+            };
+            let hf: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+            ))?;
+            let cfg = Qwen4Config::from_moe_hf(&hf)?;
+            let memory = HostMemory { total: 256 << 30, available: 220 << 30 };
+            for (rtx, sparks, mtp, prefill_rows) in [
+                (1usize, 0usize, false, 128usize),
+                (1, 0, false, 4096),
+                (2, 0, false, 4096),
+                (2, 0, true, 4096),
+                (1, 4, true, 4096),
+                (2, 4, true, 4096),
+            ] {
+                let shape = Shape {
+                    rtx,
+                    sparks,
+                    onboard: Some(if sparks == 0 { cfg.layers } else { 0 }),
+                    mtp,
+                    mtp_on_sparks: false,
+                    vision: false,
+                    graphs: false,
+                    prefill_rows,
+                    decode_rows: engine::DECODE_ROWS,
+                    separate_prefill_slot: true,
+                    context_pin: Some(32_768),
+                    sequences: 4,
+                    retained_marks: 4,
+                    pool_pin: Some(32_768),
+                    resident_weight_limit: None,
+                    host_cache_bytes: Some(0),
+                    mount_mode: MountMode::PushGroup,
+                    media_cache_bytes: None,
+                    kv_format: cuteafd_core::GqaRowServingLayout::Fp8,
+                };
+                let host: QwenHost = host_owners(&cfg, &shape, 1 << 30, memory, 32_768, sparks > 0)?;
+                let pool_pages = 32_768usize / engine::UNIT_ROWS;
+                let pages = pool_pages * engine::UNIT_PAGES;
+                let mut tables = Vec::new();
+                for owner in 0..rtx {
+                    for decode in [false, true] {
+                        let rows = if decode { engine::DECODE_ROWS } else { prefill_rows };
+                        let logits = if decode { engine::DECODE_ROWS } else { 1 };
+                        let ws = admission::HostWorkspaceBytes::new(
+                            &cfg, rows, decode, pages, pool_pages,
+                            if decode { 0 } else { 1 }, sparks > 0, mtp, false, logits, rtx == 1,
+                        )?;
+                        let kind = if decode { "decode" } else { "prefill" };
+                        tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
+                        tables.push((format!("qwen4/owner-{owner}/{kind}/pinned-logits"), ws.logits));
+                    }
+                }
+                if mtp {
+                    let mtp_ws = admission::HostWorkspaceBytes::mtp(&cfg, prefill_rows, pages, pool_pages, 1)?;
+                    tables.push(("qwen4/owner-0/mtp-prefill/staging".into(), mtp_ws.staging));
+                    tables.push(("qwen4/owner-0/mtp-prefill/pinned-logits".into(), mtp_ws.logits));
+                }
+                engine::validate_admitted_host(&host, &tables, 0, pool_pages as u64)
+                    .with_context(|| format!("rtx={rtx} sparks={sparks} mtp={mtp} prefill={prefill_rows}"))?;
+                // Sanity-check FlashNext UploadInputs::bounds_with_decode_rows stays waves-gated.
+                let flash = UploadInputs { prefill_rows, waves: 1, spark: sparks > 0, mtp, ple_ids: false, packed_decode_tables: rtx == 1 };
+                assert!(flash.bounds_with_decode_rows(&cfg, engine::DECODE_ROWS)?.1.is_none());
+            }
         }
         for (rows, waves) in [(512, 1), (1024, 2), (2048, 2), (2752, 2), (4096, 2), (2048, 3), (2048, 4), (2752, 3)] {
             let rows_arg = rows.to_string();
@@ -1376,7 +1470,7 @@ impl Opened {
                 && args.experts_snapshot.is_none(), "pre-weight observation requires the official original checkpoint and no separate expert source");
             moe_measurement::check_observation_shape(&plan.shape, self.cfg.layers)?;
             if args.qwen4_moe_probe_workspaces {
-                ensure!(args.prefill_shape_for(Qwen4Architecture::Moe)?.is_none(),
+                ensure!(args.prefill_units.is_none() && plan.prefill.waves == 1,
                     "workspace observation requires ordinary single-wave prefill (no explicit unit prefill)");
             }
         }
@@ -1569,7 +1663,8 @@ impl Opened {
             None => PhysicalReceipts::unmeasured(),
         };
         let shared_local = plan.shape.shared_local()
-            && args.prefill_shape_for(Qwen4Architecture::Moe)?.is_none();
+            && args.prefill_units.is_none()
+            && plan.prefill.waves == 1;
         let (solved, exec) = if shared_local {
             let info = self.library.cuda_device_info(devices[0].id)?;
             ensure!(info.compute_capability_major == 12 && info.compute_capability_minor == 0,
@@ -1671,9 +1766,7 @@ impl Opened {
         engine.configure_packing(args.prefill_packing)?;
         engine.admitted_host = Some(exec.host);
         engine.admit_host_memory(args)?;
-        if devices.len() == 1 {
-            engine.prepare_prefill_units()?;
-        }
+        engine.prepare_prefill_units()?;
         crate::shared::memory_report::release_load_staging(&self.library)?;
         let result = body(&engine);
         if devices.len() == 2 {

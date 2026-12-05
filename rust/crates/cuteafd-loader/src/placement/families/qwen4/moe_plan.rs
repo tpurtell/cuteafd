@@ -618,7 +618,7 @@ impl Model {
 /// the preloaded PLE table with its mapped-row owners, every attention owner's retained
 /// step uploads, pinned and scoring logits, host prefix tier, Spark transport rings/egress/intake
 /// when remote routing is active, and the host media embedding cache when vision is active.
-fn host_owners(
+pub fn host_owners(
     cfg: &Qwen4Config,
     s: &Shape,
     table: u64,
@@ -644,7 +644,7 @@ fn host_owners(
         ple_ids: false,
         packed_decode_tables: s.rtx == 1,
     };
-    let (bounds, mtp_upload) = uploads.bounds_with_decode_rows(cfg, s.decode_rows)?;
+    let (bounds, mtp_upload) = uploads.bounds_for_unit_prefill(cfg, s.decode_rows, true)?;
     let (prefix_quota, prefix_chunk) = if s.host_cache_bytes == Some(0) {
         (0, 0)
     } else {
@@ -673,7 +673,7 @@ fn host_owners(
         uploads: vec![bounds; s.rtx],
         mtp_upload,
         pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, s.decode_rows)?,
-        mtp_pinned_logits: mtp_pinned_logits_bytes(s.separate_prefill_slot, uploads.mtp, vocab)?,
+        mtp_pinned_logits: mtp_pinned_logits_bytes(true, uploads.mtp, vocab)?,
         scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, s.decode_rows)?,
         prefix_quota,
         prefix_chunk,
@@ -2911,7 +2911,10 @@ mod tests {
         let uploads = |components: &[Component]| {
             components.iter().filter(|c| matches!(c.kind, ComponentKind::Allowance(_))).count()
         };
-        assert_eq!(uploads(&auto), 2);
+        // Qwen4 MoE runs unit prefill even at waves == 1, so MTP adds its own
+        // owner-0 prefill upload allowance and pinned logits alongside target uploads.
+        assert_eq!(uploads(&auto), 3);
+        assert!(allocation(&auto, "qwen4/owner-0/mtp-prefill/pinned-logits").is_some());
         let prefix = |components: &[Component]| {
             components
                 .iter()
@@ -2927,7 +2930,11 @@ mod tests {
         s.host_cache_bytes = Some(0);
         assert_eq!(prefix(&owners(&s, true)?), 0);
         s.rtx = 2;
+        assert_eq!(uploads(&owners(&s, true)?), 5);
+        s.mtp = false;
         assert_eq!(uploads(&owners(&s, true)?), 4);
+        s.rtx = 1;
+        assert_eq!(uploads(&owners(&s, true)?), 2);
         Ok(())
     }
 

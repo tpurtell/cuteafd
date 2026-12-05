@@ -363,6 +363,35 @@ fn ngram_history(eos: u32, ngram_size: usize, tokens: &[u32]) -> NgramHistory {
     NgramHistory(history.split_off(history.len() - context))
 }
 
+/// Single-owner packed prefill limits. Two-RTX whole-layer attention keeps
+/// `packed_decode_tables = false` and runs prompts through `UnitHooks` /
+/// `run_prefill_units` (matching `glm5_flash::packs_prefill` until 2-RTX peer
+/// packed hooks and per-owner decode page tables are qualified).
+pub(super) fn packed_limits_for(
+    owners: usize,
+    has_hops: bool,
+    prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+    prefill_rows: usize,
+    packed_row_cap: Option<usize>,
+    has_mtp: bool,
+    max_context: usize,
+) -> Option<crate::shared::prefill_packing::Limits> {
+    if owners != 1 || has_hops {
+        return None;
+    }
+    let rows = prefill_shape.map_or(prefill_rows, |s| s.unit_rows as usize);
+    Some(crate::shared::prefill_packing::Limits {
+        rows: packed_row_cap.unwrap_or(rows),
+        chunk_rows: if has_mtp && prefill_shape.is_none() {
+            MTP_PENDING_ROWS.min(rows)
+        } else {
+            rows
+        },
+        max_context,
+        taps: None,
+    })
+}
+
 /// Actual future host owners against the admitted recipe owners (see
 /// `Qwen4Engine::admit_host_memory`); `units` is the engine's pool pages.
 pub(super) fn validate_admitted_host(host: &cuteafd_loader::placement::families::qwen4::QwenHost,
@@ -424,6 +453,24 @@ mod tests {
         assert!(hybrid_state_map(&cfg, &[Gdn], Some(Gdn), &[0], 1).is_err());
         assert!(hybrid_state_map(&cfg, &[Gdn], None, &[0, 0], 1).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn packed_limits_for_enables_1rtx_unit_prefill_and_defers_2rtx_to_unit_hooks() {
+        use super::{packed_limits_for, MTP_PENDING_ROWS};
+        use cuteafd_loader::serving_capacity::PrefillShape;
+        let wave1 = Some(PrefillShape { unit_rows: 4096, waves: 1 });
+        // 1-RTX with waves == 1 unit prefill keeps full unit_rows chunking even with MTP
+        // (separate mtp_prefill_workspace handles MTP prefill).
+        let limits = packed_limits_for(1, false, wave1, 4096, None, true, 131_072).unwrap();
+        assert_eq!((limits.rows, limits.chunk_rows, limits.max_context), (4096, 4096, 131_072));
+        // Without unit prefill, MTP caps packed chunk_rows to MTP_PENDING_ROWS.
+        let monolithic = packed_limits_for(1, false, None, 4096, Some(2048), true, 131_072).unwrap();
+        assert_eq!((monolithic.rows, monolithic.chunk_rows), (2048, MTP_PENDING_ROWS));
+        // 2-RTX whole-layer attention returns None so scheduler routes through UnitHooks.
+        assert!(packed_limits_for(2, true, wave1, 4096, None, false, 131_072).is_none());
+        assert!(packed_limits_for(2, false, wave1, 4096, None, false, 131_072).is_none());
+        assert!(packed_limits_for(1, true, wave1, 4096, None, false, 131_072).is_none());
     }
 
     #[test]
@@ -2574,15 +2621,15 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(crate) fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
-        if self.gdn_banks.len() != 1 || self.hops.is_some() { return None; }
-        let rows = self.prefill_shape.map_or(self.prefill_rows, |s| s.unit_rows as usize);
-        Some(crate::shared::prefill_packing::Limits {
-            rows: self.packed_row_cap.get().unwrap_or(rows),
-            chunk_rows: if self.weights.mtp.is_some() && self.prefill_shape.is_none() {
-                MTP_PENDING_ROWS.min(rows)
-            } else { rows },
-            max_context: self.max_context, taps: None,
-        })
+        packed_limits_for(
+            self.gdn_banks.len(),
+            self.hops.is_some(),
+            self.prefill_shape,
+            self.prefill_rows,
+            self.packed_row_cap.get(),
+            self.weights.mtp.is_some(),
+            self.max_context,
+        )
     }
 
     pub(super) fn packed_table_budget(&self) -> crate::shared::prefill_packing::TableBudget {

@@ -172,8 +172,16 @@ impl UploadInputs {
 
     pub fn bounds_with_decode_rows(self, cfg: &Qwen4Config, decode_rows: usize)
         -> Result<([UploadBound; 2], Option<UploadBound>), Refusal> {
+        self.bounds_for_unit_prefill(cfg, decode_rows, self.spark && self.waves > 1)
+    }
+
+    /// Upload bounds with an explicit unit-prefill switch so `units`-mode
+    /// families (such as `qwen4_moe`) charge per-hook unit tables even at
+    /// `waves == 1` without changing FlashNext's monolithic wave-1 path.
+    pub fn bounds_for_unit_prefill(self, cfg: &Qwen4Config, decode_rows: usize, unit_prefill: bool)
+        -> Result<([UploadBound; 2], Option<UploadBound>), Refusal> {
         let decode_rows = crate::families::qwen4::decode_capacity(decode_rows);
-        let units = if self.spark && self.waves > 1 { self.waves } else { 0 };
+        let units = if unit_prefill { self.waves.max(1) } else { 0 };
         let prefill = UploadBound::of(|pages, pools| upload_shape(self.prefill_rows, false, pages, pools,
             cfg.ple_rows(), cfg.layers, units, self.spark, self.mtp, self.ple_ids, false))?;
         let decode = UploadBound::of(|pages, pools| upload_shape(decode_rows, true, pages, pools,
