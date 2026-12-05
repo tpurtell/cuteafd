@@ -788,4 +788,32 @@ mod tests {
         let _ = BTreeSet::<String>::new();
         Ok(())
     }
+
+    #[test]
+    fn mount_receipt_covers_device_embedding_and_bf16_head_reads() -> Result<()> {
+        use crate::shared::dense_read::{MountLoad, ReadBatch, STEP_BYTES};
+        // A SparkNest snapshot admits only the Device(0) embedding, a full-row
+        // F32 mount land validated against this rank's native receipt.
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = crate::plan::PlanInput::open(dir.path())?;
+        let cfg = crate::families::ergo::ErgoConfig::from_hf(&input.checkpoint().config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, input.checkpoint())?;
+        let global = GlobalLayout::new(&cfg, &core)?;
+        let row = |dtype_bytes: usize| MountLoad::read(ReadBatch::new(cfg.vocab_size,
+            cfg.hidden * dtype_bytes, cfg.hidden * dtype_bytes, STEP_BYTES).unwrap());
+        for gpus in [1usize, 2] {
+            for rank in 0..gpus {
+                let layouts = (0..cfg.layers).map(|layer| LayerLayout::ranks(&cfg, layer, gpus, &core)
+                    .map(|ranks| ranks[rank].clone())).collect::<Result<Vec<_>>>()?;
+                let receipt = native_mount_load(layouts.iter().flat_map(|l| l.native.values())
+                    .chain((rank + 1 == gpus).then_some(global.head_native.as_ref()).flatten()))?;
+                if rank == 0 { receipt.validate(row(4))?; }
+                if rank + 1 == gpus && global.head.is_none() && global.head_native.is_none() {
+                    receipt.validate(row(2))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
