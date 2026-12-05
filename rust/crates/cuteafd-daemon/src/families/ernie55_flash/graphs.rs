@@ -60,7 +60,7 @@ pub(crate) enum Section {
     MlaPost,
     /// Post-FFN completion (`[w2 egress] + latent_finish + moe_post`).
     FfnLand,
-    /// Terminal head (`prev_ffn? + copy + head_features [+ head_project + head_finish]`).
+    /// Terminal head preparation (`prev_ffn? + copy + head_features`); live-row projection/finish are eager.
     Tail,
     /// TP1 bundled dSpark complete wave (`embed + 3 stages + 7-step proposal`).
     DraftOne,

@@ -574,7 +574,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             }
             let final_residual = rank.rank_view(0, false)?.residual;
             unsafe {
-                rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows)?;
+                rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows, actual_rows)?;
             }
             if !deferred {
                 if let Some(lane) = rank.draft.as_ref() {
@@ -770,7 +770,7 @@ unsafe fn finish_local_routed(
     stream: &Stream<'_>,
 ) -> Result<()> {
     unsafe {
-        let route = ffn.route_after_pre(layer, rows)?;
+        let route = ffn.route_after_pre_bucket(layer, rows)?;
         super::super::experts::enqueue_resident(local, layer, rows, route, stream)?;
         ffn.land_local(layer, rows)
     }

@@ -319,7 +319,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         prev_ffn: Option<(usize, bool)>,
         residual: Buffer,
         bucket_rows: usize,
+        actual_rows: usize,
     ) -> Result<()> {
+        ensure!((1..=bucket_rows).contains(&actual_rows), "ERNIE TP1 tail live extent");
         let key = super::graphs::Key::new(0, bucket_rows, super::graphs::Section::Tail, prev_ffn.is_some());
         let ffn = self.rank_view(0, true)?;
         unsafe {
@@ -327,12 +329,14 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                 if let Some((prev, dense)) = prev_ffn {
                     ffn.finish_deferred_ffn(prev, dense, bucket_rows)?;
                 }
-                self.prepare_head_rows(residual, bucket_rows)?;
-                let b = |name| self.head_unit.buffer(name);
-                let stream = &self.stream;
-                self.forward.head_project(&self.head, bucket_rows, b("features")?, b("logits")?, stream)?;
-                self.forward.head_finish(bucket_rows, b("logits")?, b("transformed")?, stream)
-            })
+                self.prepare_head_rows(residual, bucket_rows)
+            })?;
+            // Like TP2's eager head_pair, project only the contiguous live
+            // features. Never capture a live-row scalar in a bucket graph.
+            let b = |name| self.head_unit.buffer(name);
+            let stream = &self.stream;
+            self.forward.head_project(&self.head, actual_rows, b("features")?, b("logits")?, stream)?;
+            self.forward.head_finish(actual_rows, b("logits")?, b("transformed")?, stream)
         }
     }
 
@@ -724,7 +728,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         if dense {
                             ffn.dense_ffn_after_pre(layer, bucket_rows)
                         } else {
-                            let route = ffn.route_after_pre(layer, bucket_rows)?;
+                            let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
                             super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
                             ffn.land_local(layer, bucket_rows)
                         }
@@ -747,7 +751,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                         if dense {
                             ffn.dense_ffn_after_pre(layer, bucket_rows)
                         } else {
-                            let route = ffn.route_after_pre(layer, bucket_rows)?;
+                            let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
                             super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
                             ffn.land_local(layer, bucket_rows)
                         }
@@ -759,7 +763,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             }
         }
         let final_residual = self.rank_view(0, false)?.residual;
-        unsafe { self.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows)?; }
+        unsafe { self.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows, actual_rows)?; }
         self.stream.drain()?;
         let logits = transformed_view(
             view(self.head_unit.buffer("transformed")?, 0, actual_rows * self.cfg.vocab * 4)?,
@@ -1484,7 +1488,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
                                 || {
                                     attn.post_pre(layer, true, bucket_rows, delta)?;
-                                    let route = ffn.route_after_pre(layer, bucket_rows)?;
+                                    let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
                                     super::experts::enqueue_resident_half(
                                         &mut experts[r],
                                         r,
@@ -1519,8 +1523,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0], bucket_rows * 4096, partial, sum)?;
-                    self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
+                    self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[0], actual_rows, bucket_rows, 4096, partial, sum)?;
+                    self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1], actual_rows, bucket_rows, 2048, lat_partial, lat_sum)?;
                 }
                 prev_ffn = Some((layer, false));
             } else {
@@ -1577,7 +1581,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("vha_sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0], bucket_rows * 16 * 512, vha_partial, vha_sum)?;
+                    self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[0], actual_rows, bucket_rows, 16 * 512, vha_partial, vha_sum)?;
                 }
                 for r in 0..2 {
                     let attn = self.ranks[r].rank_view(unit_slot, false)?;
@@ -1597,7 +1601,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     self.ranks[1].rank_view(unit_slot, false)?.b("sum")?,
                 ];
                 unsafe {
-                    self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[1], bucket_rows * 4096, partial, sum)?;
+                    self.meet.sum_live(&self.exchange, receive::ATTENTION_SLOTS[1], actual_rows, bucket_rows, 4096, partial, sum)?;
                 }
                 // The FFN section: every attention read above is queued; its first
                 // push follows the captured egress/post/route launch below.
@@ -1620,7 +1624,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                     if dense {
                                         ffn.dense_ffn_after_pre(layer, bucket_rows)
                                     } else {
-                                        let route = ffn.route_after_pre(layer, bucket_rows)?;
+                                        let route = ffn.route_after_pre_bucket(layer, bucket_rows)?;
                                         super::experts::enqueue_resident_half(
                                             &mut experts[r],
                                             r,
@@ -1646,7 +1650,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 ];
                 unsafe {
                     let shared = if dense { receive::DENSE_SLOT } else { receive::ROUTED_SLOTS[0] };
-                    self.meet.sum(&self.exchange, shared, bucket_rows * 4096, partial, sum)?;
+                    self.meet.sum_live(&self.exchange, shared, actual_rows, bucket_rows, 4096, partial, sum)?;
                     if !dense {
                         let lat_partial = [
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_partial")?,
@@ -1656,7 +1660,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[0].rank_view(unit_slot, true)?.b("latent_sum")?,
                             self.ranks[1].rank_view(unit_slot, true)?.b("latent_sum")?,
                         ];
-                        self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1], bucket_rows * 2048, lat_partial, lat_sum)?;
+                        self.meet.sum_live(&self.exchange, receive::ROUTED_SLOTS[1], actual_rows, bucket_rows, 2048, lat_partial, lat_sum)?;
                     }
                 }
                 prev_ffn = Some((layer, dense));
