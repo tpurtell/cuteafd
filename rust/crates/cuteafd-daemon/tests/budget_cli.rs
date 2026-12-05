@@ -541,6 +541,46 @@ fn require_installed_snapshot(scope: &str, model_id: &str, revision: Option<&str
         hf_home.display(), revision.unwrap_or("main")))
 }
 
+/// Program families that only a Planned family's opt-in AOT scope exports
+/// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles).
+const OPT_IN_PLANNED_PROGRAMS: &[(&str, &[&str])] =
+    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"])];
+
+/// Why the installed sweeps cannot exercise an example config yet, if they cannot:
+/// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
+/// - its installed checkpoint's family is Planned and `programs` (when the sweep
+///   plans against one) lacks that family's opt-in program families.
+/// A pinned config whose checkpoint is missing is never exempt, and an installed
+/// checkpoint is always tested unless its family is Planned without its programs.
+fn draft_config_exemption(config: &std::collections::BTreeMap<&str, &str>, hf_home: &std::path::Path,
+    programs: Option<&std::path::Path>) -> Option<String> {
+    let (model, revision) = (config["MODEL_ID"], config.get("MODEL_REVISION").copied());
+    let Some(snapshot) = installed_example_snapshot(model, revision, hf_home) else {
+        return revision.is_none().then(|| format!("{model}: unpinned draft checkpoint is not installed"));
+    };
+    let family = installed_checkpoint_detect(&snapshot);
+    if family.runtime() != cuteafd_loader::plan::family::RuntimeStatus::Planned { return None; }
+    let (_, required) = OPT_IN_PLANNED_PROGRAMS.iter().find(|(id, _)| *id == family.id())?;
+    let programs = programs?;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(programs).unwrap()).unwrap();
+    let present = manifest["programs"].as_array().into_iter().flatten()
+        .filter_map(|program| program["family"].as_str()).collect::<std::collections::BTreeSet<_>>();
+    let missing = required.iter().filter(|name| !present.contains(*name)).collect::<Vec<_>>();
+    (!missing.is_empty()).then(|| format!("{model}@{}: Planned {} needs opt-in programs {missing:?} absent from {}",
+        revision.unwrap_or("main"), family.id(), programs.display()))
+}
+
+#[test]
+fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_programs() {
+    let home = tempfile::tempdir().unwrap();
+    let config = |pairs: &[(&'static str, &'static str)]| pairs.iter().copied()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert!(draft_config_exemption(&config(&[("MODEL_ID", "test/draft")]), home.path(), None).is_some());
+    // A pinned checkpoint that is missing stays a failure, never an exemption.
+    assert!(draft_config_exemption(&config(&[("MODEL_ID", "test/live"), ("MODEL_REVISION", "abc")]),
+        home.path(), None).is_none());
+}
+
 fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
     programs_override: Option<std::path::PathBuf>, home: &std::path::Path,
     root: &std::path::Path) {
@@ -1041,6 +1081,10 @@ fn installed_launcher_and_direct_config_resolver_parity() {
     for example in examples {
         let raw = std::fs::read_to_string(&example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
+        if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(programs.as_path())) {
+            eprintln!("resolver parity: exempt {}: {reason}", example.display());
+            continue;
+        }
         let snapshot = require_installed_snapshot(example.to_str().unwrap(), config["MODEL_ID"], config.get("MODEL_REVISION").copied(), &hf_home);
         eprintln!("resolver parity: {}", example.display());
         installed_real_planner_launch(&root, "capture_resolver_config_parity", &snapshot, &example, &programs, &hf_home);
@@ -1066,12 +1110,18 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     assert!(!examples.is_empty(), "no example configs found");
     let total = examples.len();
     let mut tested = 0;
+    let mut exempt = Vec::new();
     let mut families = std::collections::BTreeSet::new();
     for example in examples {
         let raw = std::fs::read_to_string(&example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
         let name = example.file_name().unwrap().to_str().unwrap();
+        if let Some(reason) = draft_config_exemption(&config, &hf_home, Some(programs.as_path())) {
+            eprintln!("{name}: exempt: {reason}");
+            exempt.push(name.to_owned());
+            continue;
+        }
         let revision = config.get("MODEL_REVISION").copied();
         let snapshot = require_installed_snapshot(name, config["MODEL_ID"], revision, &hf_home);
         let capture = [
@@ -1189,8 +1239,8 @@ if args[1].name == "qwen38-exl3-min.config":
             deployment["prefill_unit_rows"], deployment["prefill_waves"], deployment["prefill_slots"],
             deployment["prefill_span_rows"]);
     }
-    assert_eq!(tested, total);
-    eprintln!("installed example deployments: {tested} tested, {total} configs, families={families:?}");
+    assert_eq!(tested + exempt.len(), total);
+    eprintln!("installed example deployments: {tested} tested, {total} configs, exempt={exempt:?}, families={families:?}");
 }
 
 #[test]
@@ -1205,6 +1255,10 @@ fn installed_example_deployments_publish_executable_prefill_shapes() {
 }
 
 fn installed_checkpoint_family(snapshot: &std::path::Path) -> &'static str {
+    installed_checkpoint_detect(snapshot).id()
+}
+
+fn installed_checkpoint_detect(snapshot: &std::path::Path) -> &'static dyn cuteafd_loader::plan::family::Family {
     use cuteafd_loader::plan::{family, Checkpoint};
 
     // Family detection is configuration-only; never read model payloads here.
@@ -1212,7 +1266,7 @@ fn installed_checkpoint_family(snapshot: &std::path::Path) -> &'static str {
         &std::fs::read(snapshot.join("config.json")).unwrap()).unwrap(), snapshot: snapshot.to_owned(),
         quantize_config: None, weight_map: Default::default(), tensors: Vec::new(),
         missing_shards: Vec::new(), shard_bytes: 0 };
-    family::detect(&checkpoint).expect("installed checkpoint family").id()
+    family::detect(&checkpoint).expect("installed checkpoint family")
 }
 
 #[test]
@@ -1244,6 +1298,12 @@ fn installed_release_and_example_families_match_dev_d6aecfcb7() {
         let raw = std::fs::read_to_string(&path).unwrap();
         let values = raw.lines().filter(|line| !line.trim_start().starts_with('#'))
             .filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
+        // Detection is configuration-only, so installed Planned checkpoints are
+        // still detected; only an unpinned, uninstalled draft is exempt.
+        if let Some(reason) = draft_config_exemption(&values, &hf_home, None) {
+            eprintln!("{}: exempt: {reason}", path.display());
+            continue;
+        }
         let key = (values["MODEL_ID"].to_owned(), values.get("MODEL_REVISION").copied().unwrap_or("main").to_owned());
         let required = !retired.contains(path.strip_prefix(&root).unwrap().to_str().unwrap());
         selected.entry(key).and_modify(|live| *live |= required).or_insert(required);
@@ -1286,7 +1346,7 @@ fn installed_release_and_example_families_match_dev_d6aecfcb7() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(installed, expected_installed);
     assert_eq!(tested, expected_installed.len(), "installed checkpoint revision set changed");
-    eprintln!("family detection baseline d6aecfcb7 plus deliberate MiniMax (#2081), Muse MC, Kimi K3.1 MC, repaired MC, three live Inkling entries, Hy4-flash MC, Hy4 MC, Inkling 2 Mini and ERNIE MC: {tested} installed checkpoint revisions verified");
+    eprintln!("family detection baseline d6aecfcb7 plus deliberate MiniMax (#2081), Muse MC, Kimi K3.1 MC, repaired MC, three live Inkling entries, Hy4-flash MC, Hy4 MC, Inkling 2 Mini, ERNIE MC and Ergo: {tested} installed checkpoint revisions verified");
 }
 
 fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<String> {
