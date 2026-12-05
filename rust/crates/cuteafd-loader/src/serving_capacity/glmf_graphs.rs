@@ -1,7 +1,10 @@
 //! GLM Flash decode graph geometry and admission (exact-row and zero-waste `*d_live_rows` buckets).
 pub const DECODE_ROWS: usize = 64;
 
-/// Zero-waste `*d_live_rows` bucket ladder for `DECODE_ROWS = 64` (#299).
+/// Zero-waste `*d_live_rows` bucket ladder for `DECODE_ROWS = 64` (#299),
+/// shared as the single source of truth by loader admission and daemon graph
+/// bucketing. Aligned with every GLM 5.3 Flash projection and trellis decode
+/// arithmetic/tiling threshold (`8, 16, 32, 48, 64`).
 pub const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
 
 /// Extended zero-waste bucket ladder for `--decode-rows 128`.
@@ -14,6 +17,8 @@ pub fn verify_budget(decode_rows: usize, sms: usize) -> usize {
 /// Lag-8 exact-row C1 census, short and 32K, on GLM Flash K4-MC K8 compact.
 /// TP2 also matches the K4-MC original max W1 from #2645. No shape met the
 /// one-half-of-band-cycles pin bar, so all captures are lazy.
+/// Kept on exact-row census while `--decode-graph-buckets` defaults to `off`;
+/// Phase 2 bucketed VRAM census will update the reserve before switching the default.
 pub fn working_set(gpus: usize, split_draft: bool, rank: usize) -> crate::placement::graph_reserve::WorkingSet {
     use crate::placement::graph_reserve::WorkingSet;
     let (w1_mib, step_growth) = match (gpus, split_draft, rank) {

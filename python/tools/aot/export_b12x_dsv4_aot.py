@@ -1675,6 +1675,20 @@ def glmf_live_decode_programs(g, decode_rows: int, wide_rows: int, max_context: 
     return out
 
 
+def glmf_context_split_live_programs(g, decode_rows: int, max_context: int):
+    """Zero-waste ``*_live`` context-split decode programs for GLM 5.3 Flash (#299)."""
+    from b12x.integration.cuteafd import context_split as split
+
+    pool_pages = -(-max_context // (g.index_kpool * PAGE_ROWS))
+    r = int(decode_rows)
+    return [(
+        f"scored_index_topk_decode_m{r}_live", "scored_index_topk",
+        {"max_rows": r, "max_pages": pool_pages, "mode": "decode", "live_rows": True},
+        lambda: split.compile_scored_index_topk_aot(
+            g, max_rows=r, max_pages=pool_pages, mode="decode", live_rows=True),
+    )]
+
+
 def glmf_head_split_live_programs(g, decode_rows: int, max_context: int, kv_caches=("fp8",)):
     """Zero-waste ``*_live`` TP2 head-split GLM 5.3 Flash decode programs (#299)."""
     from b12x.integration.cuteafd import glmf
@@ -3338,9 +3352,12 @@ def build_worklist(args, props):
                 work += [("glmf_stage", *item) for item in glmf_stage_live_programs(
                     GLM53_FLASH, stage_decode_rows, kv_caches["glmf2_stage"])
                     if item[0].startswith("rank_norm_")]
+        if args.context_split == "on" and "glmf" in geometries:
+            work += [("glmf", *item) for item in glmf_context_split_live_programs(
+                GLM53_FLASH, args.decode_rows, geometry_context("glmf", args.max_context))]
         if "dense_trellis_k6" in geometries and "glmf" in dense_families:
             from export_b12x_dense_trellis_k6_aot import glmf_fused_k8_live_programs
-            work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs()]
+            work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=dense_families)]
     return manifest, work
 
 

@@ -8651,3 +8651,34 @@ def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message
     )
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-lfm3 --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("graphs,buckets,expected_flag,expect_err", [
+    ("on", None, None, None),
+    ("on", "off", "off", None),
+    ("on", "auto", "auto", None),
+    ("on", "on", "on", None),
+    ("off", "off", "off", None),
+    ("off", "auto", "auto", None),
+    ("off", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("on", "bogus", None, "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
+])
+def test_glm_flash_decode_graph_buckets_dispatch_and_fail_closed(tmp_path, graphs, buckets, expected_flag, expect_err):
+    config = {"model_type": "glm5_next", "num_hidden_layers": 2,
+              "mlp_layer_types": ["sparse"] * 2,
+              "layer_types": ["linear_attention", "deepseek_sparse_attention"]}
+    keys = f"SPARK_COUNT=1\nRTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if buckets is not None:
+        keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"
+    result = _family_launch_result(tmp_path, config, "test/glmf-buckets", keys)
+    if expect_err is not None:
+        assert result.returncode != 0
+        assert expect_err in result.stderr, result.stderr
+        assert "serve-glmf --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
+    if expected_flag is None:
+        assert "--decode-graph-buckets" not in serve
+    else:
+        assert _kv_flag(serve, "--decode-graph-buckets") == expected_flag

@@ -145,9 +145,11 @@ impl<'a> Rank<'a> {
     pub(super) fn missing_fused_live_programs(&self) -> Vec<String> {
         let mut missing = Vec::new();
         for projection in self.projections.values() {
-            if projection.program.has_fused() && !projection.program.has_fused_live() {
+            if !projection.program.has_fused_live() {
                 if let Some(name) = projection.program.policy().fused_program_for(TrellisDType::Bf16) {
                     missing.push(format!("{name}_live"));
+                } else {
+                    missing.push(format!("{}_live", projection.program.policy().native));
                 }
             }
         }
@@ -258,26 +260,30 @@ impl<'a> GlmfEngine<'a> {
                     let live_ptr = self.active_live_rows(rank);
                     let scratch = w.core.as_ref().context("Flash FP8 slot")?.stage("scratch")?;
                     let scales = weights.scales.as_ref().context("Flash FP8 scales")?.buffer;
-                    if !live_ptr.is_null() && is_decode(cap) {
-                        let live_name = format!("{name}_live");
-                        if self.programs.spec(&live_name).is_ok() {
-                            let program = self.programs.program(&live_name,
-                                &["x", "weight", "scales", "out", "scratch", "live_rows_ptr"])?;
-                            // SAFETY: admitted native rank slices, output, stage workspace and
-                            // live_rows_ptr remain live on this stream throughout graph replay.
-                            return unsafe { program.launch(&[input.ptr, weights.values.buffer.ptr, scales.ptr,
-                                output.ptr, scratch.ptr, live_ptr.cast_mut().cast()],
-                                &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?), true, true),
-                                self.stream_of(rank)) };
-                        }
+                    if !live_ptr.is_null() {
+                        ensure!(is_decode(cap),
+                            "bucketed decode capture requires a decode FP8 projection (got cap={cap} for {name})");
                     }
-                    let program = self.programs.program(&name, &["x", "weight", "scales", "out", "scratch"])?;
+                    let (resolved, use_live) = resolve_live_program(self.programs, &name, live_ptr)?;
+                    if use_live {
+                        let program = self.programs.program(&resolved,
+                            &["x", "weight", "scales", "out", "scratch", "live_rows_ptr"])?;
+                        // SAFETY: admitted native rank slices, output, stage workspace and
+                        // live_rows_ptr remain live on this stream throughout graph replay.
+                        return unsafe { program.launch(&[input.ptr, weights.values.buffer.ptr, scales.ptr,
+                            output.ptr, scratch.ptr, live_ptr.cast_mut().cast()],
+                            &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?), true, true),
+                            self.stream_of(rank)) };
+                    }
+                    let program = self.programs.program(&resolved, &["x", "weight", "scales", "out", "scratch"])?;
                     // SAFETY: admitted native rank slices, output and stage workspace
                     // remain live on this stream throughout graph replay.
                     return unsafe { program.launch(&[input.ptr, weights.values.buffer.ptr, scales.ptr,
                         output.ptr, scratch.ptr], &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?),
                             is_decode(cap), is_decode(cap) || a8), self.stream_of(rank)) };
                 }
+                ensure!(self.active_live_rows(rank).is_null(),
+                    "bucketed decode capture requires a *_live BF16 projection for {name}");
                 // SAFETY: selected rank slice and retained stage buffers cover the
                 // checked BF16 geometry and remain live throughout graph replay.
                 unsafe { self.core_rank(rank)?.bf16.launch(input.ptr, weights.values.buffer.ptr, output.ptr,
@@ -290,6 +296,10 @@ impl<'a> GlmfEngine<'a> {
         let projection = core.projections.get(&key(weights)).context("Flash K6 unbound geometry")?;
         let slot = w.core.as_ref().context("Flash K6 row slot not admitted")?;
         let live_ptr = self.active_live_rows(rank);
+        if !live_ptr.is_null() {
+            ensure!(projection.program.has_fused_live(),
+                "bucketed decode capture requires a fused *_live trellis program for {name}");
+        }
         self.on(rank, || {
             if weights.side == cuteafd_loader::formats::dense_trellis::TrellisSide::Input {
                 ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
@@ -319,14 +329,11 @@ impl<'a> GlmfEngine<'a> {
             let full = format!("{prefix}_{name}");
             let mut ptr_names: Vec<&str> = pointers.iter().map(|p| p.0).collect();
             let mut ptr_vals: Vec<*mut c_void> = pointers.iter().map(|p| p.1).collect();
-            let resolved = if !live_ptr.is_null() {
-                let live_name = format!("{full}_live");
-                if self.programs.spec(&live_name).is_ok() {
-                    ptr_names.push("live_rows_ptr");
-                    ptr_vals.push(live_ptr.cast_mut().cast());
-                    live_name
-                } else { full }
-            } else { full };
+            let (resolved, use_live) = resolve_live_program(self.programs, &full, live_ptr)?;
+            if use_live {
+                ptr_names.push("live_rows_ptr");
+                ptr_vals.push(live_ptr.cast_mut().cast());
+            }
             let program = self.programs.program(&resolved, &ptr_names)?;
             // SAFETY: each caller binds preserved operands and admitted buffers on the program's current rank.
             unsafe { program.launch(&ptr_vals, scalars, self.stream_of(rank)) }

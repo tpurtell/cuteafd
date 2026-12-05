@@ -66,9 +66,9 @@ pub(crate) struct EngineArgs {
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
-    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto`, `on`, `off`):
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`off`, `auto`, `on`):
     /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
-    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Auto)]
+    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Off)]
     pub decode_graph_buckets: engine::DecodeGraphBuckets,
     /// Packed prefill arithmetic policy. Unset: unrestricted serving, exact --packed-check.
     #[arg(long, value_enum)]
@@ -738,6 +738,27 @@ mod draft_cli_tests {
         assert_eq!(parse(&["--draft-head", "tensor"]).draft_head, DraftHead::Tensor);
         assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
             "--draft-head", "fp8"]).is_err());
+    }
+
+    #[test]
+    fn decode_graph_buckets_defaults_to_off_and_rejects_on_without_graphs() {
+        assert_eq!(parse(&[]).decode_graph_buckets, engine::DecodeGraphBuckets::Off);
+        for (value, expected) in [
+            ("off", engine::DecodeGraphBuckets::Off),
+            ("auto", engine::DecodeGraphBuckets::Auto),
+            ("on", engine::DecodeGraphBuckets::On),
+        ] {
+            let args = parse(&["--decode-graph-buckets", value]);
+            assert_eq!(args.decode_graph_buckets, expected);
+            check_options(&args).unwrap();
+        }
+        let on_without_graphs = parse(&["--decode-graphs", "false", "--decode-graph-buckets", "on"]);
+        let err = check_options(&on_without_graphs).unwrap_err();
+        assert!(err.to_string().contains("--decode-graphs true"), "{err:#}");
+        for mode in ["off", "auto"] {
+            let args = parse(&["--decode-graphs", "false", "--decode-graph-buckets", mode]);
+            check_options(&args).unwrap();
+        }
     }
 
     #[test]
@@ -1720,6 +1741,8 @@ fn check_options(args: &EngineArgs) -> Result<()> {
     ensure!(args.head_format != head::GlmfHeadFormat::Packed || args.split_device.is_none(),
         "--fp8-head packed keeps one exact 12-bit head on one GPU; the two-GPU head split (--split-device) \
          is not supported yet: use --fp8-head true or false");
+    ensure!(args.decode_graph_buckets != engine::DecodeGraphBuckets::On || args.decode_graphs,
+        "--decode-graph-buckets on requires --decode-graphs true");
     Ok(())
 }
 

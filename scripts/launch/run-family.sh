@@ -2133,7 +2133,11 @@ if [[ $family == glm5_flash ]]; then
   decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
   if [[ -n "$decode_graph_buckets" ]]; then
     case "$decode_graph_buckets" in
-      auto|on|off) family_args+=(--decode-graph-buckets "$decode_graph_buckets") ;;
+      on)
+        [[ $decode_graphs == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
+        family_args+=(--decode-graph-buckets on)
+        ;;
+      auto|off) family_args+=(--decode-graph-buckets "$decode_graph_buckets") ;;
       *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
     esac
   fi

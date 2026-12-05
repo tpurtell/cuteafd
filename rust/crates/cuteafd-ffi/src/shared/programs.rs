@@ -677,6 +677,21 @@ impl<'a> Programs<'a> {
         Ok(&self.programs.get(name).with_context(|| format!("no DeepSeek V4 program {name}"))?.1)
     }
 
+    /// Like [`Self::spec`], returning `Ok(None)` only when `name` is absent from the
+    /// program table while propagating ABI, SM-count, or other lookup errors.
+    pub fn spec_optional(&self, name: &str) -> Result<Option<&ProgramSpec>> {
+        self.require_record_abi(name)?;
+        if !self.programs.contains_key(name) {
+            return Ok(None);
+        }
+        self.spec(name).map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_record_abi_error_for_test(&mut self, name: &str, message: &str) {
+        self.record_abi_errors.insert(name.to_owned(), message.to_owned());
+    }
+
     /// [`Self::spec`] for an explicit runtime SM count (no device query).
     pub fn spec_for_sms(&self, name: &str, sms: usize) -> Result<&ProgramSpec> {
         self.require_record_abi(name)?;
@@ -858,6 +873,29 @@ fn c_string(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_optional_returns_none_only_when_absent_and_propagates_errors() -> Result<()> {
+        use serde_json::json;
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let entries = vec![json!({
+            "name": "glmf_add",
+            "capacity_rows": 64,
+            "pointers": [{"name": "a"}, {"name": "b"}, {"name": "out"}],
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": {},
+        })];
+        fixture.register_programs(&library, &entries)?;
+        let mut programs = library.programs()?.with_manifest_value(json!({"programs": entries}))?;
+        assert!(programs.spec_optional("glmf_add")?.is_some());
+        assert!(programs.spec_optional("glmf_add_live")?.is_none());
+        programs.insert_record_abi_error_for_test("glmf_add_live", "corrupt record ABI");
+        let err = programs.spec_optional("glmf_add_live").unwrap_err();
+        assert!(err.to_string().contains("corrupt record ABI"), "{err:#}");
+        Ok(())
+    }
 
     #[test]
     fn development_admits_bf16_but_refuses_either_explicit_compressed_phase() {

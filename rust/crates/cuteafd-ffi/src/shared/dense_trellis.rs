@@ -139,9 +139,9 @@ impl<'a> DenseTrellis<'a> {
                 )?);
                 let base = FusedProgram { program: programs.program(name, pointers)?, max_rows, raw_f32 };
                 let live_name = format!("{name}_live");
-                let live = match programs.spec(&live_name) {
-                    Ok(live_spec) => {
-                        let live_max_rows = validate_fused_manifest(live_spec, geometry, codebook)?;
+                let live = match programs.spec_optional(&live_name)? {
+                    Some(live_spec) => {
+                        let live_max_rows = validate_fused_live_manifest(live_spec, spec, geometry, codebook, max_rows)?;
                         let mut live_ptrs: Vec<&str> = pointers.to_vec();
                         live_ptrs.push("live_rows_ptr");
                         Some(FusedProgram {
@@ -150,7 +150,7 @@ impl<'a> DenseTrellis<'a> {
                             raw_f32,
                         })
                     }
-                    Err(_) => None,
+                    None => None,
                 };
                 (Some(base), live)
             }
@@ -502,6 +502,21 @@ fn validate_fused_manifest(spec: &ProgramSpec, g: DenseTrellisGeometry, codebook
     Ok(compiled_rows)
 }
 
+fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec,
+    g: DenseTrellisGeometry, codebook: &str, base_max_rows: usize) -> Result<usize> {
+    if live_spec.geometry["live_rows"].as_bool() != Some(true) {
+        return Err(DenseTrellisError::Invalid("fused K8 _live manifest missing live_rows"));
+    }
+    let live_max_rows = validate_fused_manifest(live_spec, g, codebook)?;
+    if live_max_rows != base_max_rows {
+        return Err(DenseTrellisError::Invalid("fused K8 _live capacity differs from base"));
+    }
+    if parse_decode_route_thresholds(live_spec)? != parse_decode_route_thresholds(base_spec)? {
+        return Err(DenseTrellisError::Invalid("fused K8 _live decode_route_thresholds differs from base"));
+    }
+    Ok(live_max_rows)
+}
+
 fn parse_manifest_spec(entries: &[serde_json::Value], name: &str) -> Result<ProgramSpec> {
     let mut matches = entries.iter().filter(|p| p["name"].as_str() == Some(name));
     let entry = matches.next().ok_or(DenseTrellisError::Invalid("missing native program"))?;
@@ -731,6 +746,102 @@ mod tests {
         let mut bad_k6 = entry.clone();
         bad_k6["bits"] = json!(6);
         assert!(DenseTrellisPolicy::parse(&bad_k6).is_err());
+    }
+
+    #[test]
+    fn fused_k8_live_requires_matching_capacity_and_propagates_lookup_errors() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let (k, n, side, cap) = (128usize, 256usize, 1usize, 64usize);
+        let g = DenseTrellisGeometry {
+            input: k, output: n, bits: 8, side, rows: 64,
+            input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::Bf16,
+        };
+        let mk_fused = |name: &str, rows: usize, live: bool, thresholds: serde_json::Value| {
+            let mut ptrs = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({
+                "abi_version": 1, "fused_transform": true,
+                "input_features": k, "output_features": n, "bits": 8,
+                "codebook": "mul1", "sharded_side": side, "max_rows": rows,
+                "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                "output_dtype": "bf16", "ctas_per_sm": 4, "exact_row_cap": rows,
+                "decode_route_thresholds": thresholds,
+            });
+            if live { geom["live_rows"] = json!(true); }
+            json!({
+                "name": name, "capacity_rows": rows,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": fused_scratch_bytes(rows, k, n).unwrap()},
+                "geometry": geom,
+            })
+        };
+        let base_entries = || vec![
+            json!({"name": "in", "capacity_rows": 4096,
+                "pointers": INPUT.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}}),
+            json!({"name": "core", "capacity_rows": 4096,
+                "pointers": CORE.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": 4096 * n * 4},
+                "geometry": {"abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                    "codebook": "mul1", "sharded_side": side, "rotation_count": 1, "max_rows": 4096,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}}),
+            json!({"name": "out", "capacity_rows": 4096,
+                "pointers": OUTPUT.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": {"features": n, "output_dtype": "bf16", "max_rows": 4096}}),
+            mk_fused("fused", cap, false, json!([])),
+        ];
+
+        // 1. Absent _live -> Ok with has_fused_live() == false.
+        let entries = base_entries();
+        fixture.register_programs(&library, &entries).unwrap();
+        let mut programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let loaded = DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1").unwrap();
+        assert!(loaded.has_fused() && !loaded.has_fused_live());
+
+        // 2. Non-missing lookup error on _live must propagate instead of returning None.
+        programs.insert_record_abi_error_for_test("fused_live", "corrupt live record");
+        let err = match DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1") {
+            Ok(_) => panic!("expected lookup error to propagate"),
+            Err(err) => err,
+        };
+        assert!(matches!(&err, DenseTrellisError::Program(e) if e.to_string().contains("corrupt live record")), "{err}");
+
+        // 3. Matching _live capacity -> Ok with has_fused_live() == true.
+        let mut entries = base_entries();
+        entries.push(mk_fused("fused_live", cap, true, json!([])));
+        fixture.register_programs(&library, &entries).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let loaded = DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1").unwrap();
+        assert!(loaded.has_fused() && loaded.has_fused_live());
+
+        // 4. Larger or smaller _live capacity -> fail closed with Invalid capacity error.
+        for bad_cap in [32usize, 128usize] {
+            let mut entries = base_entries();
+            entries.push(mk_fused("fused_live", bad_cap, true, json!([])));
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+            let err = match DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1") {
+                Ok(_) => panic!("expected capacity mismatch for bad_cap={bad_cap}"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, DenseTrellisError::Invalid("fused K8 _live capacity differs from base")), "{bad_cap}: {err}");
+        }
+
+        // 5. Mismatched decode_route_thresholds on _live -> fail closed.
+        let mut entries = base_entries();
+        entries.push(mk_fused("fused_live", cap, true, json!([16])));
+        fixture.register_programs(&library, &entries).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+        let err = match DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], Some("fused"), g, "mul1") {
+            Ok(_) => panic!("expected threshold mismatch"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, DenseTrellisError::Invalid("fused K8 _live decode_route_thresholds differs from base")), "{err}");
     }
     #[test]
     fn prefill_workspace_bounds_narrow_split_k_storage() {

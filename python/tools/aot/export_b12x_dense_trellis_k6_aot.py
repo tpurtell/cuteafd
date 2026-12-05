@@ -420,14 +420,23 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     return list(unique.values())
 
 
-def glmf_fused_k8_live_programs(*, max_rows=4096, f32_outputs=F32_OUTPUTS):
-    """Zero-waste ``*_live`` fused K8 decode programs for GLM 5.3 Flash bucketed graphs (#299)."""
+def glmf_fused_k8_live_programs(*, families=("glmf",), max_rows=4096, f32_outputs=F32_OUTPUTS):
+    """Zero-waste ``*_live`` fused K8 decode programs for GLM 5.3 Flash bucketed graphs (#299).
+
+    Deduplicates against ``shapes_for(families)`` matched by ``_key(item)`` so shared
+    geometries (e.g. ``step5_q`` = ``glmf_dense_gate_up``, ``step5_o_tp2`` =
+    ``glmf_dense_down_tp2``, ``ernie55f_hca_o`` = ``glmf_kda_o``) emit the exact
+    legacy ``fused_program`` stem plus ``_live`` with matching codebooks.
+    """
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_fused_aot
 
+    glmf_keys = {_key(item) for item in shapes_for(("glmf",)) if _bits(item) == 8}
     result = []
     seen = set()
     fused_rows = min(max_rows, FUSED_K8_MAX_ROWS)
-    for item in shapes_for(("glmf",)):
+    for item in shapes_for(families):
+        if _key(item) not in glmf_keys:
+            continue
         name, k, n, side = item[:4]
         if _bits(item) != 8 or (k, n, side) in FUSED_K8_EXCLUDED:
             continue

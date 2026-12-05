@@ -1445,3 +1445,54 @@ def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
             "swiglu_i2048_m64_live", "kda_projected_m64_live", "absorb_fp8_m64_live",
             "values_fp8_m64_live", "index_projected_c_m64_live", "index_projected_keys_m64_live",
             "fp8_linear_k4096_n2048_m64_live"} <= stage_stems
+    ctx_live = exporter.glmf_context_split_live_programs(GEOMETRY, 64, 131072)
+    assert len(ctx_live) == 1
+    stem, op, params, thunk = ctx_live[0]
+    assert stem == "scored_index_topk_decode_m64_live" and op == "scored_index_topk"
+    assert params == {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True}
+    assert thunk() == ("context_split", "compile_scored_index_topk_aot", (GEOMETRY,),
+                       {"max_rows": 64, "max_pages": 512, "mode": "decode", "live_rows": True})
+
+
+@pytest.mark.parametrize("families", [
+    ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f"),
+    ("step5", "ernie55f", "glmf", "kimik3", "glm", "muse", "ml4", "inkling2", "hy4f", "hy4"),
+])
+def test_glmf_fused_k8_live_stems_match_multi_family_row_policies(exporter, monkeypatch, families):
+    """Multi-family deduplication must emit {fused_program}_live matching row_policies(families)."""
+    trellis_mod = _Compilers("b12x.integration.cuteafd.trellis_linear")
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "trellis_linear", trellis_mod, raising=False)
+    monkeypatch.setitem(sys.modules, trellis_mod.__name__, trellis_mod)
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+
+    glmf_keys = {dense_aot._key(item) for item in dense_aot.shapes_for(("glmf",)) if dense_aot._bits(item) == 8}
+    policies = dense_aot.row_policies(families)
+    expected = {}
+    for policy in policies:
+        if policy.get("bits") != 8:
+            continue
+        key = (policy["input_features"], policy["output_features"], policy["sharded_side"], 8)
+        if key not in glmf_keys:
+            continue
+        expected[f"{policy['fused_program']}_live"] = (
+            policy["input_features"], policy["output_features"], policy["sharded_side"], policy["codebook"]
+        )
+    live = dense_aot.glmf_fused_k8_live_programs(families=families)
+    actual = {}
+    for stem, op, params, thunk in live:
+        assert op == "trellis_linear_fused"
+        assert params["live_rows"] is True
+        assert thunk()[3]["live_rows"] is True
+        actual[stem] = (params["input_features"], params["output_features"], params["sharded_side"], params["codebook"])
+    assert actual == expected
+    # When step5 and ernie55f precede glmf, shared geometries take their canonical stems and codebooks.
+    if families[0] == "step5":
+        assert "trellis_step5_q_mcg_k8_fused_live" in actual
+        assert "trellis_step5_q_mul1_k8_fused_live" in actual
+        assert "trellis_step5_o_tp2_mcg_k8_fused_live" in actual
+        assert "trellis_ernie55f_hca_o_mul1_k8_fused_live" in actual
+        assert "trellis_ernie55f_hca_o_mcg_k8_fused_live" not in actual
+        assert "trellis_glmf_dense_gate_up_mcg_k8_fused_live" not in actual
+    # Verify the top-level exporter passes dense_families into glmf_fused_k8_live_programs.
+    assert "glmf_fused_k8_live_programs(families=dense_families)" in EXPORTER.read_text()

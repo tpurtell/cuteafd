@@ -173,13 +173,12 @@ pub(crate) fn row_bucket(rows: usize) -> usize {
     ROW_BUCKETS.into_iter().find(|&bucket| bucket >= rows).unwrap_or(rows)
 }
 
-/// Zero-waste `*d_live_rows` decode/verify graph bucket ladder (#299):
-/// dense at low concurrency and aligned with every GLM 5.3 Flash projection
-/// and trellis decode arithmetic/tiling threshold (`8, 16, 32, 48, 64`).
-pub(crate) const ZERO_WASTE_ROW_BUCKETS: [usize; 7] = [1, 4, 8, 16, 32, 48, 64];
-
-/// Extended zero-waste bucket ladder for wide decode budgets (`--decode-rows 128`).
-pub(crate) const WIDE_ZERO_WASTE_ROW_BUCKETS: [usize; 9] = [1, 4, 8, 16, 32, 48, 64, 96, 128];
+/// Zero-waste `*d_live_rows` decode/verify graph bucket ladders (#299),
+/// imported directly from `cuteafd-loader` so loader admission and daemon
+/// capture share a single source of truth.
+pub(crate) use cuteafd_loader::serving_capacity::glmf_graphs::{
+    WIDE_ZERO_WASTE_ROW_BUCKETS, ZERO_WASTE_ROW_BUCKETS,
+};
 
 /// Active zero-waste bucket slice for a workspace admitted to `max_rows`.
 pub(crate) fn zero_waste_row_buckets(max_rows: usize) -> &'static [usize] {
