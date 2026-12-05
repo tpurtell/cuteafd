@@ -256,6 +256,12 @@ pub(super) fn refresh_diagnostic_budgets(devices: &[Device<'_>], budgets: &[Budg
     Ok(refreshed)
 }
 
+/// Deliberate terminal error after publishing an explicit diagnostic. The
+/// caller returns it instead of falling through into normal admission.
+pub(super) fn diagnostic_completed() -> anyhow::Error {
+    anyhow::anyhow!("pre-weight observation completed; no admitted engine or Ready")
+}
+
 pub(super) fn write_preweight_observation(
     path: &std::path::Path,
     snapshot: &std::path::Path,

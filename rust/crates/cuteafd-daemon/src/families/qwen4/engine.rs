@@ -5101,9 +5101,15 @@ mod owner_state_tests {
         // a preweight worker sample. Never promote it to measured residency.
         assert!(!moe_start.contains("spark_memory::live_bytes("));
         let admit = moe_start.find(".admit()?.into_admission()").expect("normal MoE startup must enforce complete physical admission");
-        let diagnostic_exit = moe_start.find("no admitted engine or Ready").expect("explicit diagnostic must exit before normal startup");
-        assert!(moe_start.find("write_preweight_observation(").expect("missing diagnostic observation producer") < diagnostic_exit);
-        assert!(diagnostic_exit < admit, "diagnostic can never fall through to normal allocation");
+        let diagnostic = moe_start.split_once("if let Some(path) = args.qwen4_moe_preweight_observation.as_deref()")
+            .expect("explicit observation path must guard diagnostic startup").1
+            .split_once("let receipts = match").expect("normal receipt admission must follow diagnostic").0;
+        let exit = "return Err(moe_measurement::diagnostic_completed());";
+        let diagnostic_exit = diagnostic.find(exit).expect("explicit diagnostic must exit before normal startup");
+        assert!(diagnostic.find("write_preweight_observation(").expect("missing diagnostic observation producer") < diagnostic_exit);
+        let terminal = format!("{exit}\n        }}");
+        assert!(diagnostic.trim_end().ends_with(terminal.as_str()),
+            "diagnostic's last statement must return, never fall through to normal allocation");
         assert!(moe_start.find("validate_external_receipt(").expect("external receipt must validate session") < admit);
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")

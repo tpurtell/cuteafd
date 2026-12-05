@@ -219,7 +219,9 @@ fn expert_operation_peak(operations: &load_diagnostic::Operations, mode: MountMo
     for event in operations.events.iter().filter(|e| e.owner==expected) {
         if event.begin { active+=1; peak=peak.max(active); } else { active=active.saturating_sub(1); }
     }
-    if active==0 { peak } else { 0 }
+    // Even an unmatched begin is evidence of the observed peak. Completeness
+    // is checked separately before forming any typed receipt.
+    peak
 }
 
 /// The actual selected linked expert program loader has no weight backing.
@@ -275,7 +277,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
         // The caller discarded loader owners on both success and failure.
         library.cuda_device_synchronize()?;
         let released_sync=library.release_sync_h2d_staging()?;
-        let operations=scope.finish()?;
+        let operations=scope.finish(loaded.is_ok())?;
         let history=audit.finish();
         let after=sample_device(device)?;
         let replayed=replay(&history,&checkpoints,&before,&after,device.id,&bounds);
@@ -293,7 +295,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
                 // Only fully reconciled operations can produce typed owner
                 // candidates. Unknown native residual or host-cache drift
                 // leaves them absent, with all raw observations retained.
-                let exact=loaded.is_ok() && r.boundary_reconciled && r.persistent_exact
+                let exact=operations.complete && loaded.is_ok() && r.boundary_reconciled && r.persistent_exact
                     && operations.untracked_host_envelope_bytes==0;
                 let upload=(exact && r.core.host==0 && r.core.pinned>0 && r.core.pinned<=bounds.core_pinned
                     && r.core.device<=bounds.core_device).then_some(r.core);
@@ -309,7 +311,8 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
             Err(e)=>(None,None,serde_json::json!({"error":format!("{e:#}"),"tracked_cleanup_verified":false})),
         };
         let samples:Vec<_>=checkpoints.iter().map(|c|serde_json::json!({"phase":c.name,"sample":c.sample,"event_position":c.position})).collect();
-        let report=serde_json::json!({"completed_full_loader":loaded.is_ok(),
+        let report=serde_json::json!({"completed_full_loader":operations.complete && loaded.is_ok(),
+            "operation_history_incomplete":!operations.complete,
             "load_error":loaded.err().map(|e|format!("{e:#}")),"before":before,"samples":samples,"after":after,
             "observed_untracked_device_delta_after_cleanup_bytes":before.raw_residual(&after,0),
             "pending_code_bytes":null,"physical_transient_peak_bytes":null,
@@ -348,12 +351,20 @@ mod tests {
     #[test]
     fn qwen4_full_loader_whole_operation_peak_is_measured_not_ring_capacity() {
         let event=|id,owner,begin,active| load_diagnostic::OperationEvent{id,owner,begin,active};
-        let operations=load_diagnostic::Operations{peak:2,untracked_host_envelope_bytes:0,events:vec![
+        let operations=load_diagnostic::Operations{complete:true,load_succeeded:true,started_count:3,
+            completed_count:3,open_count:0,open_operations:Default::default(),
+            peak:2,untracked_host_envelope_bytes:0,events:vec![
             event(1,"core-direct-mount",true,1),event(2,"embedding-direct-mount",true,2),
             event(2,"embedding-direct-mount",false,1),event(1,"core-direct-mount",false,0),
             event(3,"expert-direct-mount",true,1),event(3,"expert-direct-mount",false,0),
         ]};
         assert_eq!(expert_operation_peak(&operations,MountMode::DirectMount),1);
         assert_eq!(expert_operation_peak(&operations,MountMode::PushGroup),0);
+        let incomplete=load_diagnostic::Operations { complete:false,load_succeeded:false,
+            started_count:1,completed_count:0,open_count:1,
+            open_operations:[(3,"expert-direct-mount")].into_iter().collect(),
+            peak:1,untracked_host_envelope_bytes:0,events:vec![event(3,"expert-direct-mount",true,1)] };
+        assert_eq!(expert_operation_peak(&incomplete,MountMode::DirectMount),1);
+        assert!(!incomplete.complete);
     }
 }

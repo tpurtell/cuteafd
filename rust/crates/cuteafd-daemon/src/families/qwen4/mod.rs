@@ -1557,7 +1557,7 @@ impl Opened {
             });
             moe_measurement::write_preweight_observation(path, &args.snapshot, args.core_view, &plan.shape, &model, &devices,
                 &inventory, &budgets, &expert_programs, &core_programs, routed_code, probe, full_loader)?;
-            anyhow::bail!("pre-weight observation completed; no admitted engine or Ready");
+            return Err(moe_measurement::diagnostic_completed());
         }
         let receipts = match args.qwen4_moe_receipts.as_deref() {
             Some(path) => {
