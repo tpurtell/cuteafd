@@ -1932,6 +1932,7 @@ impl<'a> QwenMoe<'a> {
             }),
             items,
         };
+        crate::placement::families::QWEN4_MOE.check(&placement)?;
         Ok(MoeLoadGeometry { placement, owners, onboard_layers: local })
     }
 
@@ -3334,6 +3335,10 @@ mod tests {
         wrong.graphs = true;
         assert!(check(&wrong, budgets.clone()));
         wrong = s.clone();
+        wrong.rtx = 2;
+        assert!(!wrong.shared_local());
+        assert!(check(&wrong, budgets.clone()));
+        wrong = s.clone();
         wrong.separate_prefill_slot = false;
         assert!(check(&wrong, budgets.clone()));
         wrong = s.clone();
@@ -3466,6 +3471,19 @@ mod tests {
             let exec = recipe.execution(&solved)?;
             assert_eq!(exec.owners.len(), 40);
             assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
+            crate::placement::families::QWEN4_MOE.check(&exec.placement)?;
+            if s.rtx == 2 {
+                assert!(exec.placement.layers.iter().any(|l| l.mode == LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }));
+                assert!(exec.placement.layers.iter().any(|l| l.mode == LayerMode::Whole { gpu: 1, ffn: FfnMode::Owner }));
+                assert_eq!(exec.placement.hops.len(), 2);
+                assert!(matches!(exec.placement.hops[0].at, crate::placement::HopPoint::BeforeLayer(_)));
+                assert_eq!(exec.placement.hops[1].at, crate::placement::HopPoint::Exit);
+                if s.onboard.unwrap_or(0) > 0 {
+                    assert!(exec.placement.tp2.is_some());
+                }
+            } else {
+                assert!(exec.placement.hops.is_empty());
+            }
 
             // C. Negative fail-closed checks: dropping or corrupting ANY single receipt refuses admission!
             // 1) Forecast budget -> PhysicalBudget gap

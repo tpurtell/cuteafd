@@ -714,14 +714,7 @@ fn attention_selectors_follow_declared_executor_capabilities() {
         // Auto is the recorded default on two peer GPUs (GLM 5.3: context, K3; GLM Flash: context,
         // #57; V4: context, #58), heads on one.
         let recorded = executor.attention_default();
-        if executor == families::QWEN4_MOE {
-            // The family records layers, but only has a local GPU0 executor:
-            // auto on an explicit peer pair must refuse, never promote it.
-            assert!(matches!(executor.check_attention(None, 2, true),
-                Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
-        } else {
-            assert_eq!(executor.check_attention(None, 2, true).unwrap(), recorded);
-        }
+        assert_eq!(executor.check_attention(None, 2, true).unwrap(), recorded);
         assert_eq!(executor.check_attention(None, 1, false).unwrap(), AttentionPlacement::Heads);
         for mode in [AttentionPlacement::Context, AttentionPlacement::Layers] {
             let supported = match mode {
@@ -1074,14 +1067,25 @@ fn context_pool_rounding_never_crosses_floor_and_explicit_units_are_even() {
 
 
 #[test]
-fn qwen4_moe_executor_is_local_only_and_planned() {
+fn qwen4_moe_executor_registers_2rtx_layers_and_hops_while_staying_planned() {
     let executor = families::executor("qwen4_moe").unwrap();
-    assert_eq!(executor.modes, &[W0]);
+    assert_eq!(executor.modes, &[W0, W1]);
     assert_eq!(executor.attention_default(), AttentionPlacement::Layers);
-    assert!(!executor.hops);
-    for mode in [W1, S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+    assert!(executor.hops);
+    assert!(executor.runs(W0) && executor.runs(W1));
+    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
         assert!(!executor.runs(mode), "{mode:?}");
     }
+    assert_eq!(executor.check_attention(None, 2, true).unwrap(), AttentionPlacement::Layers);
+    assert_eq!(executor.check_attention(Some(AttentionPlacement::Layers), 2, true).unwrap(), AttentionPlacement::Layers);
+    assert_eq!(executor.check_attention(None, 1, false).unwrap(), AttentionPlacement::Heads);
+    assert!(matches!(executor.check_attention(Some(AttentionPlacement::Context), 2, true),
+        Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Context, .. })));
+    assert!(matches!(executor.check_attention(Some(AttentionPlacement::Layers), 1, false),
+        Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
+    assert!(matches!(executor.check_attention(Some(AttentionPlacement::Layers), 2, false),
+        Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
+
     let family = crate::plan::family::registry().iter().copied()
         .find(|entry| entry.id() == executor.family).unwrap();
     assert_eq!(family.runtime(), crate::plan::RuntimeStatus::Planned);
@@ -1092,11 +1096,64 @@ fn qwen4_moe_executor_is_local_only_and_planned() {
     assert!(local.layers.iter().all(|layer| layer.mode == W0));
     assert!(local.hops.is_empty());
     executor.check(&local).unwrap();
-    for mode in [W1, S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
         let mut unsupported = local.clone();
         unsupported.layers[0].mode = mode;
         assert!(matches!(executor.check(&unsupported),
             Err(PlacementError::UnsupportedMode { family: "qwen4_moe", layer: 0, mode: refused }) if refused == mode));
+    }
+}
+
+#[test]
+fn qwen4_moe_2rtx_layer_placement_and_tp2_pass_executor_check() {
+    let executor = families::executor("qwen4_moe").unwrap();
+    let mut req = request(2, 96 * GIB, 4, 0, Onboard::Auto);
+    req.executor = executor;
+    req.attention_placement = None;
+    req.policy.ownership = LayerOwnership::NonemptyRanges;
+    req.pool_overhead = vec![0; 2];
+    req.hops = HopSpec { terminal: TerminalHome::AttentionOwner, ..MHC };
+    for (i, layer) in req.layers.iter_mut().enumerate() {
+        layer.kv_unit = ModeBytes::replicated(UNIT / 4).into();
+        layer.kind = if i % 4 == 3 { AttentionClass::Gqa } else { AttentionClass::Gdn };
+        layer.modes = vec![W0, W1];
+        layer.experts = None;
+    }
+    let dual = solve(&req).unwrap();
+    assert_eq!(dual.attention_placement, AttentionPlacement::Layers);
+    assert_eq!(dual.layers.iter().map(|l| l.mode).collect::<Vec<_>>(), [W0, W0, W1, W1]);
+    assert_eq!(dual.hops.len(), 2);
+    assert_eq!((dual.hops[0].at, dual.hops[0].from, dual.hops[0].to, dual.hops[0].kind),
+        (HopPoint::BeforeLayer(2), 0, 1, HopKind::Boundary));
+    assert_eq!((dual.hops[1].at, dual.hops[1].from, dual.hops[1].to, dual.hops[1].kind),
+        (HopPoint::Exit, 1, 0, HopKind::Boundary));
+    executor.check(&dual).unwrap();
+
+    // 2-RTX with TP2 routed experts keeps whole-layer owner modes + hops and ExpertHome::RtxTp2.
+    let mut tp2_req = tp2_request([44 * GIB; 2], Onboard::Auto);
+    tp2_req.executor = executor;
+    tp2_req.attention_placement = Some(AttentionPlacement::Layers);
+    tp2_req.policy.ownership = LayerOwnership::NonemptyRanges;
+    tp2_req.hops = HopSpec { terminal: TerminalHome::AttentionOwner, ..MHC };
+    for layer in &mut tp2_req.layers {
+        layer.modes = vec![W0, W1];
+    }
+    let dual_tp2 = solve(&tp2_req).unwrap();
+    assert_eq!(dual_tp2.attention_placement, AttentionPlacement::Layers);
+    assert!(dual_tp2.tp2.is_some());
+    assert!(dual_tp2.layers.iter().any(|l| l.mode == W0));
+    assert!(dual_tp2.layers.iter().any(|l| l.mode == W1));
+    assert!(dual_tp2.layers[..dual_tp2.onboard_layers].iter().all(|l| l.experts == ExpertHome::RtxTp2));
+    assert_eq!(dual_tp2.hops.len(), 2);
+    assert!(matches!(dual_tp2.hops[0].at, HopPoint::BeforeLayer(_)));
+    assert_eq!(dual_tp2.hops[1].at, HopPoint::Exit);
+    executor.check(&dual_tp2).unwrap();
+
+    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+        let mut unsupported = dual.clone();
+        unsupported.layers[2].mode = mode;
+        assert!(matches!(executor.check(&unsupported),
+            Err(PlacementError::UnsupportedMode { family: "qwen4_moe", layer: 2, mode: refused }) if refused == mode));
     }
 }
 
@@ -1116,11 +1173,6 @@ fn auto_cannot_flip_to_an_unqualified_executor_mode() {
             layer.kv_unit = KvDemand { unit_bytes_whole: UNIT, unit_bytes_split: [UNIT; 2], unit_bytes_context: Some([UNIT / 2; 2]) };
         }
         req.pool_overhead = vec![0; 2];
-        if executor == families::QWEN4_MOE {
-            assert!(matches!(solve(&req),
-                Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
-            continue;
-        }
         let auto = solve(&req).unwrap();
         req.attention_placement = Some(AttentionPlacement::Heads);
         req.hops.terminal = terminal(AttentionPlacement::Heads);

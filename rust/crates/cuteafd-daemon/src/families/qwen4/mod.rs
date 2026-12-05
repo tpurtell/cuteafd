@@ -404,6 +404,7 @@ pub(super) fn validate_moe_startup_args(
         devices.push(peer);
     }
     let rtx = devices.len();
+    cuteafd_loader::placement::families::QWEN4_MOE.check_attention(requested, rtx, rtx == 2)?;
     let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
     ensure!(
         sparks > 0 || args.local_experts,
@@ -1105,12 +1106,21 @@ mod weight_representation_tests {
         assert_eq!(plan2.shape.mount_mode, MountMode::PushGroup);
         assert_eq!(plan2.devices, vec![0, 1]);
 
-        // Negative: BF16-only core/head flags, host embedding, non-layer attention, shared-only, partial layers, media, no experts
+        // Positive 3: 2-RTX local with explicit ATTENTION_PLACEMENT=layers passes startup validation
+        // while staying outside shared_local() so receipt admission remains fail-closed.
+        let dual_local = args(&["--split-device", "1", "--local-experts", "--attention-placement", "layers", "--prefill-rows", "128"])?;
+        let dual_plan = validate_moe_startup_args(&dual_local, &cfg, false, MountMode::DirectMount)?;
+        assert_eq!((dual_plan.shape.rtx, dual_plan.shape.sparks), (2, 0));
+        assert!(!dual_plan.shape.shared_local());
+
+        // Negative: BF16-only core/head flags, host embedding, non-layer attention, 1-GPU layers, shared-only, partial layers, media, no experts
         for bad in [
             &["--local-experts", "--fp8-decode", "true"][..],
             &["--local-experts", "--mtp", "1", "--mtp-fp8-head", "true"][..],
             &["--local-experts", "--embedding-placement", "host"][..],
             &["--local-experts", "--attention-placement", "heads"][..],
+            &["--local-experts", "--attention-placement", "layers"][..],
+            &["--split-device", "1", "--local-experts", "--attention-placement", "context"][..],
             &["--shared-only"][..],
             &["--local-experts", "--layers", "20"][..],
             &["--local-experts", "--prefill-rows", "2048"][..],

@@ -71,11 +71,12 @@ pub const MIMO_V2: ExecutorModes = ExecutorModes { family: "mimo_v2", modes: &[L
 pub const QWEN4: ExecutorModes = ExecutorModes { family: "qwen4", modes: &[WHOLE0, WHOLE1],
     hops: true, attention: AttentionPlacement::Layers };
 
-/// Qwen4 MoE's presently verified placement is local GPU0 whole-layer ownership.
-/// Keep the recorded layers policy, but no second-rank, split, or hop modes:
-/// its family-specific recipe independently refuses unsupported live shapes.
-pub const QWEN4_MOE: ExecutorModes = ExecutorModes { family: "qwen4_moe", modes: &[WHOLE0],
-    hops: false, attention: AttentionPlacement::Layers };
+/// Qwen4 MoE: whole-width contiguous layer ranges on GPU0/GPU1 with boundary
+/// and exit residual hops (`WHOLE0`, `WHOLE1`, `hops: true`; 2-RTX routed
+/// experts use `ExpertHome::RtxTp2`). Serving admission stays fail-closed via
+/// `RuntimeStatus::Planned` and `QwenMoe` receipt checks outside qualified local shapes.
+pub const QWEN4_MOE: ExecutorModes = ExecutorModes { family: "qwen4_moe", modes: &[WHOLE0, WHOLE1],
+    hops: true, attention: AttentionPlacement::Layers };
 
 /// Kimi: TP2 KDA, whole-owned or context-split MLA and split dense/shared FFNs.
 pub const KIMI_K3: ExecutorModes = ExecutorModes { family: "kimi_k3",
