@@ -590,6 +590,66 @@ pub struct WorkerSelectionRejected {
     pub reason: String,
 }
 
+/// Sentinel returned by [`receive_worker_selection_with_preweight`] after answering
+/// a coordinator pre-weight memory probe so the worker remains in its bootstrap
+/// accept loop until `worker_selection_start` arrives.
+#[derive(Debug, thiserror::Error)]
+#[error("pre-weight memory probe handled")]
+pub struct PreweightProbeOnly;
+
+/// Live pre-weight memory sample reported by a Spark worker on its bootstrap
+/// listener after primary CUDA context bind + optional media encoder start and
+/// before any expert weights or worker selection load (`Phase::Load`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreweightMemorySample {
+    pub rank: usize,
+    pub world: usize,
+    pub physical_bytes: u64,
+    pub free_bytes: u64,
+    pub sm_major: u32,
+    pub sm_minor: u32,
+    pub source: String,
+}
+
+impl PreweightMemorySample {
+    pub fn validate(&self, expected_rank: usize, expected_world: usize) -> Result<()> {
+        ensure!(
+            self.rank == expected_rank && self.world == expected_world,
+            "Spark pre-weight sample rank/world mismatch: got {}/{}, expected {expected_rank}/{expected_world}",
+            self.rank,
+            self.world
+        );
+        ensure!(
+            self.physical_bytes > 0
+                && self.free_bytes > 0
+                && self.free_bytes < self.physical_bytes,
+            "Spark rank {} pre-weight memory sample invalid (free {} / physical {})",
+            self.rank,
+            self.free_bytes,
+            self.physical_bytes
+        );
+        ensure!(self.sm_major > 0, "Spark rank {} pre-weight sample missing compute capability", self.rank);
+        ensure!(!self.source.trim().is_empty(), "Spark rank {} pre-weight sample missing provenance source", self.rank);
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreweightRequest {
+    message: String,
+    rank: usize,
+    world: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreweightResponse {
+    message: String,
+    sample: PreweightMemorySample,
+}
+
 /// Read one bounded control message without consuming the following bootstrap.
 fn read<T: serde::de::DeserializeOwned>(stream: &TcpStream) -> Result<T> {
     let mut reader = BufReader::with_capacity(1, stream.try_clone()?);
@@ -608,6 +668,27 @@ fn read<T: serde::de::DeserializeOwned>(stream: &TcpStream) -> Result<T> {
 }
 
 pub fn receive_worker_selection(stream: &TcpStream, rank: usize, timeout: Duration) -> Result<WorkerSelection> {
+    receive_worker_selection_with_preweight(
+        stream,
+        rank,
+        0,
+        timeout,
+        None::<fn() -> Result<PreweightMemorySample>>,
+    )
+}
+
+/// Receive one worker bootstrap control frame, servicing non-destructive fabric
+/// traffic and pre-weight memory probes without leaving the worker's accept loop.
+pub fn receive_worker_selection_with_preweight<F>(
+    stream: &TcpStream,
+    rank: usize,
+    world: usize,
+    timeout: Duration,
+    mut sample_preweight: Option<F>,
+) -> Result<WorkerSelection>
+where
+    F: FnMut() -> Result<PreweightMemorySample>,
+{
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let value: serde_json::Value = match read(stream) {
@@ -621,6 +702,33 @@ pub fn receive_worker_selection(stream: &TcpStream, rank: usize, timeout: Durati
             crate::traffic::control_phase(&value);
         write(&mut stream.try_clone()?, &serde_json::json!({"message": "fabric_traffic", "sample": crate::traffic::local()}))?;
         return Err(crate::traffic::TrafficProbeOnly.into());
+    }
+    if value["message"] == "spark_preweight_sample" {
+        let reply = (|| -> Result<PreweightResponse> {
+            let request: PreweightRequest = serde_json::from_value(value)?;
+            ensure!(request.message == "spark_preweight_sample", "invalid Spark pre-weight sample message");
+            ensure!(
+                world > 0 && request.rank == rank && request.world == world,
+                "Spark pre-weight probe rank/world mismatch: got {}/{}, expected {rank}/{world}",
+                request.rank,
+                request.world
+            );
+            let sampler = sample_preweight
+                .as_mut()
+                .context("Spark worker does not support pre-weight memory rendezvous")?;
+            let sample = sampler()?;
+            sample.validate(rank, world)?;
+            Ok(PreweightResponse { message: "spark_preweight_sample".into(), sample })
+        })();
+        match reply {
+            Ok(response) => {
+                write(&mut stream.try_clone()?, &response)?;
+            }
+            Err(error) => {
+                let _ = reject_worker_selection(&mut stream.try_clone()?, &error);
+            }
+        }
+        return Err(PreweightProbeOnly.into());
     }
     let start: Start = serde_json::from_value(value)?;
     ensure!(start.message == "worker_selection_start", "worker requires coordinator placement handshake");
@@ -669,6 +777,73 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
 
 pub fn reject_worker_selection(stream: &mut TcpStream, error: &anyhow::Error) -> Result<()> {
     write(stream, &serde_json::json!({"message": "protocol_v2_bootstrap_error", "error": format!("{error:#}")}))
+}
+
+/// Probe every Spark worker's bootstrap listener concurrently for a live pre-weight
+/// (`Phase::Load`) allocatable memory sample before coordinator admission. Fails
+/// closed if any rank is unreachable, rejects, or reports an invalid/mismatched sample.
+pub fn probe_preweight_memory(peers: &[SocketAddr], timeout: Duration) -> Result<Vec<PreweightMemorySample>> {
+    ensure!(!peers.is_empty(), "pre-weight Spark rendezvous requires at least one peer");
+    ensure!(!timeout.is_zero(), "pre-weight Spark rendezvous timeout must be positive");
+    ensure!(
+        peers.iter().collect::<std::collections::BTreeSet<_>>().len() == peers.len(),
+        "duplicate Spark worker peer in pre-weight rendezvous"
+    );
+    let world = peers.len();
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .context("pre-weight Spark rendezvous timeout overflow")?;
+    std::thread::scope(|scope| -> Result<Vec<PreweightMemorySample>> {
+        let jobs = peers.iter().enumerate().map(|(rank, &peer)| {
+            scope.spawn(move || -> Result<PreweightMemorySample> {
+                let mut stream = loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    ensure!(!remaining.is_zero(), "Spark rank {rank} ({peer}) pre-weight rendezvous timed out");
+                    match TcpStream::connect_timeout(&peer, remaining.min(Duration::from_secs(5))) {
+                        Ok(stream) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            let sleep = Duration::from_millis(50).min(deadline.saturating_duration_since(std::time::Instant::now()));
+                            if sleep.is_zero() {
+                                return Err(anyhow::Error::from(error))
+                                    .with_context(|| format!("Spark rank {rank} ({peer}) pre-weight rendezvous refused"));
+                            }
+                            std::thread::sleep(sleep);
+                        }
+                        Err(error) => {
+                            return Err(anyhow::Error::from(error))
+                                .with_context(|| format!("Spark rank {rank} ({peer}) pre-weight rendezvous connect failed"));
+                        }
+                    }
+                };
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                ensure!(!remaining.is_zero(), "Spark rank {rank} ({peer}) pre-weight rendezvous timed out");
+                stream.set_read_timeout(Some(remaining))?;
+                stream.set_write_timeout(Some(remaining))?;
+                write(&mut stream, &PreweightRequest {
+                    message: "spark_preweight_sample".into(),
+                    rank,
+                    world,
+                })?;
+                let reply: PreweightResponse = read(&stream)
+                    .with_context(|| format!("Spark rank {rank} ({peer}) pre-weight rendezvous reply failed"))?;
+                ensure!(
+                    reply.message == "spark_preweight_sample",
+                    "Spark rank {rank} ({peer}) unexpected pre-weight reply message {:?}",
+                    reply.message
+                );
+                reply.sample.validate(rank, world)?;
+                Ok(reply.sample)
+            })
+        }).collect::<Vec<_>>();
+        let mut samples = Vec::with_capacity(world);
+        for (rank, job) in jobs.into_iter().enumerate() {
+            let sample = job
+                .join()
+                .map_err(|_| anyhow::anyhow!("Spark rank {rank} pre-weight rendezvous thread panicked"))??;
+            samples.push(sample);
+        }
+        Ok(samples)
+    })
 }
 
 // Immutable peer seals are consulted only while opening a connection, never on
@@ -2217,5 +2392,118 @@ mod tests {
         let reply: serde_json::Value = read(&client).unwrap();
         assert_eq!(reply["message"], "fabric_traffic");
         assert!(reply["sample"].is_object());
+    }
+
+    #[test]
+    fn preweight_memory_rendezvous_returns_rank_ordered_samples_and_keeps_bootstrap_alive() -> Result<()> {
+        let listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+        ];
+        let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let handles: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+            std::thread::spawn(move || -> Result<()> {
+                // Service first pre-weight probe, then a second probe on the same listener
+                // to prove the worker accept loop remains intact for worker_selection_start.
+                for _ in 0..2 {
+                    let (server, _) = listener.accept()?;
+                    let err = receive_worker_selection_with_preweight(
+                        &server,
+                        rank,
+                        2,
+                        Duration::from_secs(3),
+                        Some(|| Ok(PreweightMemorySample {
+                            rank,
+                            world: 2,
+                            physical_bytes: 121 << 30,
+                            free_bytes: (118 - rank as u64) << 30,
+                            sm_major: 12,
+                            sm_minor: 1,
+                            source: format!("test spark{rank} sm_121"),
+                        })),
+                    ).unwrap_err();
+                    assert!(err.is::<PreweightProbeOnly>(), "unexpected error: {err:#}");
+                }
+                Ok(())
+            })
+        }).collect();
+
+        for _ in 0..2 {
+            let samples = probe_preweight_memory(&peers, Duration::from_secs(3))?;
+            assert_eq!(samples.len(), 2);
+            assert_eq!((samples[0].rank, samples[0].free_bytes), (0, 118 << 30));
+            assert_eq!((samples[1].rank, samples[1].free_bytes), (1, 117 << 30));
+        }
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preweight_memory_rendezvous_fails_closed_on_mismatch_invalid_sample_or_duplicate_peer() -> Result<()> {
+        // 1. Duplicate peers fail before connecting.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        assert!(probe_preweight_memory(&[addr, addr], Duration::from_secs(1)).is_err());
+
+        // 2. Rank/world mismatch on worker rejects cleanly and returns PreweightProbeOnly on worker.
+        let worker_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let worker_addr = worker_listener.local_addr()?;
+        let server_thread = std::thread::spawn(move || -> Result<()> {
+            let (server, _) = worker_listener.accept()?;
+            let err = receive_worker_selection_with_preweight(
+                &server,
+                1, // worker thinks it is rank 1, coordinator asks for rank 0
+                1,
+                Duration::from_secs(3),
+                Some(|| Ok(PreweightMemorySample {
+                    rank: 1,
+                    world: 1,
+                    physical_bytes: 121 << 30,
+                    free_bytes: 118 << 30,
+                    sm_major: 12,
+                    sm_minor: 1,
+                    source: "test".into(),
+                })),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+            Ok(())
+        });
+        assert!(probe_preweight_memory(&[worker_addr], Duration::from_secs(3)).is_err());
+        server_thread.join().unwrap()?;
+
+        // 3. Invalid sample (free >= physical) fails closed on both worker and coordinator.
+        let bad_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let bad_addr = bad_listener.local_addr()?;
+        let bad_thread = std::thread::spawn(move || -> Result<()> {
+            let (server, _) = bad_listener.accept()?;
+            let err = receive_worker_selection_with_preweight(
+                &server,
+                0,
+                1,
+                Duration::from_secs(3),
+                Some(|| Ok(PreweightMemorySample {
+                    rank: 0,
+                    world: 1,
+                    physical_bytes: 121 << 30,
+                    free_bytes: 121 << 30, // invalid: free == physical
+                    sm_major: 12,
+                    sm_minor: 1,
+                    source: "bad".into(),
+                })),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+            Ok(())
+        });
+        assert!(probe_preweight_memory(&[bad_addr], Duration::from_secs(3)).is_err());
+        bad_thread.join().unwrap()?;
+
+        // 4. Unreachable peer fails closed within timeout.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let closed_addr = closed.local_addr()?;
+        drop(closed);
+        assert!(probe_preweight_memory(&[closed_addr], Duration::from_millis(200)).is_err());
+        Ok(())
     }
 }

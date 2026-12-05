@@ -485,6 +485,33 @@ pub(super) struct SparkPreweightSample {
     pub source: String,
 }
 
+/// Probe live Spark workers over their bootstrap listeners for `Phase::Load`
+/// pre-weight allocatable memory samples. Fails closed on malformed addresses,
+/// unreachable peers, rank/world mismatch, or invalid memory readings.
+pub(super) fn probe_moe_spark_preweight_samples(
+    peers: &[String],
+    timeout: std::time::Duration,
+) -> Result<Vec<SparkPreweightSample>> {
+    ensure!(!peers.is_empty(), "Qwen4 MoE Spark pre-weight rendezvous requires at least one peer");
+    let addrs: Vec<std::net::SocketAddr> = peers
+        .iter()
+        .enumerate()
+        .map(|(rank, peer)| {
+            peer.parse::<std::net::SocketAddr>()
+                .with_context(|| format!("Qwen4 MoE spark{rank} peer {peer:?} must be IP:port"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let samples = cuteafd_transport::worker_selection::probe_preweight_memory(&addrs, timeout)?;
+    Ok(samples
+        .into_iter()
+        .map(|sample| SparkPreweightSample {
+            physical_bytes: sample.physical_bytes,
+            free_bytes: sample.free_bytes,
+            source: sample.source,
+        })
+        .collect())
+}
+
 /// Build per-rank Spark budgets for `QwenMoe` live startup.
 ///
 /// When live per-rank samples (`--spark-memory-samples` or a live pre-weight Spark probe)
@@ -1174,6 +1201,64 @@ mod weight_representation_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn moe_spark_preweight_rendezvous_feeds_sampled_phase_load_budgets_and_fails_closed() -> Result<()> {
+        use cuteafd_loader::placement::planner::{Baseline as PlanBaseline, Phase as PlanPhase};
+        use cuteafd_transport::worker_selection::{
+            receive_worker_selection_with_preweight, PreweightMemorySample, PreweightProbeOnly,
+        };
+        let listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+        ];
+        let peers: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
+        let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+            std::thread::spawn(move || -> Result<()> {
+                let (stream, _) = listener.accept()?;
+                let err = receive_worker_selection_with_preweight(
+                    &stream,
+                    rank,
+                    2,
+                    std::time::Duration::from_secs(3),
+                    Some(|| Ok(PreweightMemorySample {
+                        rank,
+                        world: 2,
+                        physical_bytes: 121 << 30,
+                        free_bytes: (119 - rank as u64) << 30,
+                        sm_major: 12,
+                        sm_minor: 1,
+                        source: format!("live spark{rank} pre-weight rendezvous (sm_121)"),
+                    })),
+                ).unwrap_err();
+                assert!(err.is::<PreweightProbeOnly>(), "unexpected worker error: {err:#}");
+                Ok(())
+            })
+        }).collect();
+
+        let sampled = probe_moe_spark_preweight_samples(&peers, std::time::Duration::from_secs(3))?;
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+        let budgets = moe_spark_budgets(2, &peers, Some(&sampled), Some(115 << 30), 64 << 20)?;
+        assert_eq!(budgets.len(), 2);
+        assert_eq!(budgets[0].baseline, PlanBaseline::Sampled {
+            free: 119 << 30,
+            phase: PlanPhase::Load,
+            source: "live spark0 pre-weight rendezvous (sm_121)".into(),
+        });
+        assert_eq!(budgets[1].baseline, PlanBaseline::Sampled {
+            free: 118 << 30,
+            phase: PlanPhase::Load,
+            source: "live spark1 pre-weight rendezvous (sm_121)".into(),
+        });
+        assert_eq!(budgets[0].logical_bytes, 115 << 30);
+
+        // Malformed peer address or empty peer list fails closed.
+        assert!(probe_moe_spark_preweight_samples(&[], std::time::Duration::from_secs(1)).is_err());
+        assert!(probe_moe_spark_preweight_samples(&["not-an-addr".into()], std::time::Duration::from_secs(1)).is_err());
+        Ok(())
+    }
 }
 
 fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV41Catalog>> {
@@ -1591,14 +1676,22 @@ impl Opened {
             .as_deref()
             .map(|peers| peers.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
-        // --spark-memory-samples is a boot-keyed idle MemAvailable forecast
-        // (possibly plus expert-only attic), not a Phase::Load worker sample.
-        // No worker pre-weight rendezvous exists yet. Never turn it into
-        // physical_bytes == free_bytes or use it to qualify a remote rank.
+        // Live pre-weight Spark rendezvous (`Phase::Load` allocatable samples on
+        // each worker's bootstrap listener before weights load). Never substitutes
+        // idle boot forecasts (`--spark-memory-samples`) as live worker samples;
+        // fails closed if any Spark rank is unreachable, mismatched, or invalid.
+        let spark_samples = if plan.shape.sparks > 0 {
+            Some(probe_moe_spark_preweight_samples(
+                &peer_list,
+                std::time::Duration::from_secs(30),
+            )?)
+        } else {
+            None
+        };
         budgets.extend(moe_spark_budgets(
             plan.shape.sparks,
             &peer_list,
-            None,
+            spark_samples.as_deref(),
             policy.spark_cap,
             cuteafd_loader::placement::reserve::spark(),
         )?);

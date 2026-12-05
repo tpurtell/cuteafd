@@ -338,10 +338,37 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let (mut stream, selection) = loop {
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
             match listener.accept() {
-                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection(
-                    &stream, config.rank, deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))) {
+                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
+                    &stream,
+                    config.rank,
+                    config.world,
+                    deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30)),
+                    Some(|| {
+                        let (free, total) = library.cuda_allocatable_memory_info()
+                            .context("query Spark allocatable pre-weight memory")?;
+                        let device_id = library.cuda_get_device()?;
+                        let info = library.cuda_device_info(device_id)?;
+                        Ok(cuteafd_transport::worker_selection::PreweightMemorySample {
+                            rank: config.rank,
+                            world: config.world,
+                            physical_bytes: total as u64,
+                            free_bytes: free as u64,
+                            sm_major: u32::try_from(info.compute_capability_major)?,
+                            sm_minor: u32::try_from(info.compute_capability_minor)?,
+                            source: format!(
+                                "live spark{} pre-weight rendezvous (sm_{}{}, allocatable {free}/{total})",
+                                config.rank, info.compute_capability_major, info.compute_capability_minor
+                            ),
+                        })
+                    }),
+                ) {
                     Ok(selection) => break (stream, selection),
-                    Err(error) if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() => continue,
+                    Err(error)
+                        if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>()
+                            || error.is::<cuteafd_transport::worker_selection::PreweightProbeOnly>() =>
+                    {
+                        continue
+                    }
                     Err(error) => return Err(error),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
