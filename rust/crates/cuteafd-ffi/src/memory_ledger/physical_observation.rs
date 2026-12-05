@@ -3,7 +3,7 @@
 //! can retain backing and unrelated/asynchronous work can affect the counter.
 //! Enabled only by an explicit preweight diagnostic scope.
 use super::Tag;
-use crate::NativeLibrary;
+use crate::{CUTEAFD_STATUS_OK, NativeLibrary};
 use anyhow::{Context, Result, ensure};
 use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,16 +19,39 @@ pub struct Sample {
     raw_total_bytes: Option<u64>,
     error: Option<String>,
 }
+// Direct raw query status: both native APIs are read-only and do not invoke
+// the memory-failure callback. Never route sample errors through
+// status_to_result, last_error, failure boundaries or capture_failure: those
+// can consume an unrelated pending native failure token under the trace lock.
+fn raw_device(library: &NativeLibrary) -> Result<i32> {
+    let get = library.cuteafd_cuda_get_device()?;
+    let mut device = -1;
+    // SAFETY: native symbol remains pinned by library; output is writable.
+    let status = unsafe { get(&mut device) };
+    ensure!(status == CUTEAFD_STATUS_OK, "raw device query status {status}");
+    ensure!(device >= 0, "raw device query returned invalid ordinal");
+    Ok(device)
+}
+fn raw_memory(library: &NativeLibrary) -> Result<(usize, usize)> {
+    let get = library.cuteafd_cuda_memory_info()?;
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: native symbol is pinned; outputs are distinct writable locals.
+    let status = unsafe { get(&mut free, &mut total) };
+    ensure!(status == CUTEAFD_STATUS_OK, "raw memory query status {status}");
+    ensure!(free <= total && total > 0, "invalid raw memory information");
+    Ok((free, total))
+}
+
 impl Sample {
-    fn read(library: &NativeLibrary) -> Self {
+    pub(super) fn read(library: &NativeLibrary) -> Self {
         // Only the raw query: the logical/allocatable helpers can initialize
         // observer context. Phase boundaries separately record those views.
-        let device = match library.cuda_get_device() {
+        let device = match raw_device(library) {
             Ok(device) => device,
             Err(e) => return Self { device: None, raw_free_bytes: None, raw_total_bytes: None,
                 error: Some(format!("{e:#}")) },
         };
-        match library.cuda_physical_memory_info() {
+        match raw_memory(library) {
             Ok((free,total)) => Self { device: Some(device), raw_free_bytes: Some(free as u64),
                 raw_total_bytes: Some(total as u64), error: None },
             Err(e) => Self { device: Some(device), raw_free_bytes: None, raw_total_bytes: None,
@@ -62,7 +85,7 @@ pub struct Capture {
     // Even a fully sampled trace is not an isolation or ownership proof.
     physical_owner_attribution: bool,
     physical_transient_peak_bytes: Option<u64>,
-    pub complete_samples: bool,
+    complete_samples: bool,
     skipped_intervals: usize,
     state_poisoned: bool,
     intervals: Vec<Interval>,
@@ -72,6 +95,7 @@ impl Capture {
         Self { scope, physical_owner_attribution: false, physical_transient_peak_bytes: None,
             complete_samples: true, skipped_intervals: 0, state_poisoned: false, intervals: Vec::new() }
     }
+    pub fn complete_samples(&self) -> bool { self.complete_samples }
     fn push(&mut self, interval: Interval) {
         self.complete_samples &= interval.sampled();
         self.intervals.push(interval);
@@ -94,7 +118,9 @@ impl Scope {
     /// Number of recorded intervals before a separate drained phase sample.
     /// Not an allocation count, and truncation remains explicit in Capture.
     pub fn position(&self) -> Result<usize> {
-        let state = STATE.lock().map_err(|_| anyhow::anyhow!("physical observation state poisoned"))?;
+        // An active poisoned capture is recovered only for raw evidence.
+        // finish marks it incomplete; a fresh scope refuses a poisoned lock.
+        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.as_ref().context("physical observation ended")?.intervals.len())
     }
 
@@ -192,4 +218,64 @@ mod tests {
         assert_eq!(capture.intervals[1].operation,"device-free");
         assert!(!capture.physical_owner_attribution && capture.physical_transient_peak_bytes.is_none());
     }
+
+    #[test]
+    fn qwen4_vocabulary_invalid_arguments_never_open_native_intervals() -> Result<()> {
+        // Scope and poison are process-global; isolate real wrapper behavior
+        // in an exact child test rather than affecting unrelated CPU fixtures.
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_PHYSICAL_SPAN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "memory_ledger::physical_observation::tests::qwen4_vocabulary_invalid_arguments_never_open_native_intervals", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            assert!(output.status.success(), "{:?}\n{}\n{}", output.status,
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return Ok(());
+        }
+        use crate::programs::{HeadMode, VOCABULARY_HEAD_WORKSPACE};
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 16 << 20)?;
+        let mut workspace = library.alloc_device_buffer(VOCABULARY_HEAD_WORKSPACE,
+            Tag::workspace("fixture/vocabulary-workspace"))?;
+        let scope = Scope::begin("test-vocabulary")?;
+        // SAFETY: the actual CPU DSO owns the requested workspace; the fixture
+        // head never dereferences it, merely counts create calls and fails.
+        unsafe {
+            assert!(library.vocabulary_head(workspace.ptr, u32::MAX, 64, HeadMode::TensorLt).is_err());
+            assert!(library.vocabulary_head(workspace.ptr, 2048, u32::MAX, HeadMode::TensorLt).is_err());
+            assert!(library.vocabulary_head_rows(workspace.ptr, 2048, 64, u32::MAX, HeadMode::TensorLt).is_err());
+        }
+        assert_eq!(scope.position()?, 0, "validation failures must not open a native span");
+        let calls = unsafe {
+            library.lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_vocabulary_create_calls")?
+        };
+        assert_eq!(unsafe { calls() }, 0);
+        // A real entered native call, on the other hand, is captured even
+        // when it returns an error.
+        assert!(unsafe { library.vocabulary_head_rows(workspace.ptr, 2048, 64, 4096, HeadMode::TensorLt) }.is_err());
+        assert_eq!(unsafe { calls() }, 1);
+        assert_eq!(scope.position()?, 1);
+        let capture = scope.finish()?;
+        assert!(!capture.complete_samples());
+        assert_eq!(capture.intervals.len(), 1);
+        assert!(!capture.intervals[0].returned_success);
+        library.free_device_buffer(&mut workspace)?;
+
+        // An already active poisoned trace is still captured as incomplete,
+        // never certified. Starting a fresh capture then refuses the poison.
+        let scope = Scope::begin("test-poison")?;
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = STATE.lock().unwrap();
+            panic!("intentional isolated trace poison");
+        });
+        assert_eq!(scope.position()?, 0);
+        let capture = scope.finish()?;
+        assert!(capture.state_poisoned);
+        assert!(!capture.complete_samples());
+        assert!(Scope::begin("must-refuse").is_err());
+        Ok(())
+    }
+
 }

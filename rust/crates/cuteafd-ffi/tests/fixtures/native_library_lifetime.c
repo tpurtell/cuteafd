@@ -219,12 +219,40 @@ int cuteafd_cuda_device_info(int device, struct device_info *info) {
     return 0;
 }
 
-int cuteafd_cuda_get_device(int *device) { *device = current_device; return 0; }
+/* Diagnostic-only CPU fixture failures: exercise the ABI status path, not GPU data. */
+static int raw_device_status, raw_memory_status;
+void fixture_configure_raw_query_status(int device, int memory) {
+    raw_device_status = device; raw_memory_status = memory;
+}
+int cuteafd_cuda_get_device(int *device) {
+    if (raw_device_status) return raw_device_status;
+    *device = current_device;
+    return 0;
+}
 int cuteafd_cuda_memory_info(size_t *free_bytes, size_t *total) {
     ++memory_queries;
+    if (raw_memory_status) return raw_memory_status;
     *total = memory_total[current_device];
     *free_bytes = *total - memory_used[current_device];
     return 0;
+}
+
+/* Counter-only vocabulary ABI fixture: never launches math or creates a handle. */
+static int vocabulary_create_calls;
+int fixture_vocabulary_create_calls(void) { return vocabulary_create_calls; }
+int cuteafd_vocabulary_head_create(void *workspace, uint64_t bytes, int width, int rows,
+        int mode, void **out) {
+    (void)workspace; (void)bytes; (void)width; (void)rows; (void)mode;
+    ++vocabulary_create_calls; *out = NULL; return -99;
+}
+int cuteafd_vocabulary_head_create_vocab(void *workspace, uint64_t bytes, int width, int rows,
+        int vocab, int mode, void **out) {
+    (void)vocab;
+    return cuteafd_vocabulary_head_create(workspace, bytes, width, rows, mode, out);
+}
+int cuteafd_vocabulary_head_launch_width(void *head, const uint16_t *input, const uint16_t *weights,
+        float *logits, int rows, void *stream) {
+    (void)head; (void)input; (void)weights; (void)logits; (void)rows; (void)stream; return -99;
 }
 
 static void event(char value) {

@@ -1090,7 +1090,7 @@ pub(super) fn probe_local_moe_workspaces<'a>(
         // these named buffers. A tracked temporary peak above the admitted
         // planes also cannot be represented by the current slot contract.
         let tracked_exact = ledger.device_peak == retained_bytes && retained_bytes > 0 && ledger.expected_spaces_only;
-        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact && physical_trace.complete_samples).then_some(ledger.device_peak);
+        let slot_peak = (per_plane_exact && sampled_exact && tracked_exact && physical_trace.complete_samples()).then_some(ledger.device_peak);
         let report = serde_json::json!({
             "namespace": "actual shared step workspace owner allocations only",
             "pool_tokens": pool_tokens, "pages": pages, "pool_pages": pages / UNIT_PAGES,

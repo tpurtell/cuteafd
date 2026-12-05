@@ -2776,12 +2776,13 @@ impl NativeLibrary {
         // SAFETY: this optional symbol has the same ABI as the other head launches.
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
+        let (width, max_rows) = (i32::try_from(width)?, i32::try_from(max_rows)?);
         let mut handle = std::ptr::null_mut();
         let trace = crate::memory_ledger::physical_observation::Span::begin(self,
             match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
             Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
-            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?, mode as i32, &mut handle)
+            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, width, max_rows, mode as i32, &mut handle)
         };
         if status != 0 {
             return Err(crate::memory_ledger::capture_failure(
@@ -3215,13 +3216,13 @@ impl NativeLibrary {
         // SAFETY: this optional symbol has the same ABI as the other head launches.
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
+        let (width, max_rows, vocab) = (i32::try_from(width)?, i32::try_from(max_rows)?, i32::try_from(vocab)?);
         let mut handle = std::ptr::null_mut();
         let trace = crate::memory_ledger::physical_observation::Span::begin(self,
             match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
             Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
-            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?,
-                i32::try_from(vocab)?, mode as i32, &mut handle)
+            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, width, max_rows, vocab, mode as i32, &mut handle)
         };
         if status != 0 {
             return Err(crate::memory_ledger::capture_failure(
@@ -3286,7 +3287,6 @@ impl Drop for VocabularyHead<'_> {
                 None, Some(self.handle as usize));
             let status = unsafe { destroy(self.handle) };
             if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
-
         }
     }
 }

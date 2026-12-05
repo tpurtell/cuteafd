@@ -304,7 +304,7 @@ pub(super) fn observe_full_loader(device: Device<'_>, plan: &ResolvedPlan, mode:
                 // candidates. Unknown native residual or host-cache drift
                 // leaves them absent, with all raw observations retained.
                 let exact=operations.complete && loaded.is_ok() && r.boundary_reconciled && r.persistent_exact
-                    && physical_trace.complete_samples
+                    && physical_trace.complete_samples()
                     && operations.untracked_host_envelope_bytes==0;
                 let upload=(exact && r.core.host==0 && r.core.pinned>0 && r.core.pinned<=bounds.core_pinned
                     && r.core.device<=bounds.core_device).then_some(r.core);

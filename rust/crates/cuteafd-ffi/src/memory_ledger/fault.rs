@@ -762,6 +762,45 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_physical_sample_preserves_pending_native_failure_token() -> anyhow::Result<()> {
+        let _guard = super::super::test_guard();
+        setup();
+        clear_failure();
+        let fixture_dso = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture_dso.load()?;
+        fixture_dso.configure_memory(&library, 0, 4096)?;
+        // SAFETY: this existing CPU-only DSO is extended with a pair of raw
+        // status controls, no real device operations or fabricated witnesses.
+        let configure = unsafe {
+            library.lib.get::<unsafe extern "C" fn(i32, i32)>(b"fixture_configure_raw_query_status")?
+        };
+        for (device_status, memory_status, expected) in [
+            (-77, 0, "raw device query status -77"),
+            (0, -78, "raw memory query status -78"),
+        ] {
+            unsafe { configure(0, 0); }
+            callback(&fixture(c"cudaMalloc", c"cuda", 2, Some(8192), 0));
+            let sequence = PENDING.with(|pending| pending.borrow().as_ref().unwrap().sequence);
+            unsafe { configure(device_status, memory_status); }
+            let sample = super::super::physical_observation::Sample::read(&library);
+            let sample = serde_json::to_value(sample)?;
+            assert_eq!(sample["error"], expected);
+            assert!(sample["raw_free_bytes"].is_null());
+            assert!(sample["raw_total_bytes"].is_null());
+            let report = take_failure().expect("sampling must not consume the native failure token");
+            assert_eq!(report.sequence, sequence);
+            assert_eq!(report.raw_code, 2);
+            let _ = std::fs::remove_file(&report.path);
+            // Sampling without a pending failure must not fabricate one.
+            let sample = super::super::physical_observation::Sample::read(&library);
+            assert_eq!(serde_json::to_value(sample)?["error"], expected);
+            assert!(take_failure().is_none());
+        }
+        unsafe { configure(0, 0); }
+        Ok(())
+    }
+
+    #[test]
     fn native_failures_preserve_live_backings_raw_status_and_timestamp() {
         let _guard = super::super::test_guard();
         setup();
