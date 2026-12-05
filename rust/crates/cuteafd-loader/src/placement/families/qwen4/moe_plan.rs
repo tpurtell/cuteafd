@@ -1,5 +1,5 @@
 //! Qwen4-MoE FP8 on the shared planner: typed physical owner accounting and fail-closed
-//! admission over verified union or standalone `ProgramKit` artifacts and measured device receipts.
+//! admission over verified union-role `ProgramKit` artifacts and measured device receipts.
 //! Unmeasured physical owners are reported in `Study::unqualified()` and strictly refuse
 //! `Study::into_admission()`, so forecasts can never be mistaken for serving admission.
 mod core;
@@ -236,11 +236,9 @@ pub struct MoeExecution {
 }
 
 /// The sealed qualification inputs of one native qwen4moe build, installed together
-/// beside its `PROGRAMS.json`:
-/// - Production union-role sidecar (`kit.json` + `roles/{coordinator,spark}/role-receipt.json` + `core/core-receipt.json`)
-///   bound fail-closed to the assembled union `PROGRAMS.json` and `libcuteafd_native.so`, OR
-/// - Historical standalone kit (`roles/native/inventory.json`, `roles/{coordinator,spark}/link-receipt.json`,
-///   `core/{abi.json,census.json,sm120/}`).
+/// beside its `PROGRAMS.json`: the union-role sidecar (`kit.json` +
+/// `roles/{coordinator,spark}/role-receipt.json` + `core/core-receipt.json`) bound fail-closed
+/// to the assembled union `PROGRAMS.json` and `libcuteafd_native.so`.
 #[derive(Debug, Clone)]
 pub struct ProgramKit {
     root: PathBuf,
@@ -265,58 +263,47 @@ impl ProgramKit {
         self.open_with_native_lib(spark, None)
     }
 
-    /// Open both program sets, explicitly binding the coordinator `libcuteafd_native.so` ELF
-    /// when a production union-role `kit.json` sidecar is present.
+    /// Open both program sets, explicitly binding the coordinator `libcuteafd_native.so` ELF.
     pub fn open_with_native_lib(
         &self,
         spark: bool,
         native_lib: Option<&Path>,
     ) -> Result<(ExpertPrograms, CorePrograms)> {
         let kit_json_path = self.root.join("kit.json");
-        if kit_json_path.is_file() {
-            let kit_bytes = fs::read(&kit_json_path)
-                .with_context(|| format!("read {}", kit_json_path.display()))?;
-            let kit: serde_json::Value = serde_json::from_slice(&kit_bytes)
-                .with_context(|| format!("parse {}", kit_json_path.display()))?;
-            let manifest_path = self
-                .manifest
-                .clone()
-                .or_else(|| self.root.parent().map(|dir| dir.join("PROGRAMS.json")))
-                .context("union ProgramKit has no sibling PROGRAMS.json path")?;
-            let manifest_bytes = fs::read(&manifest_path)
-                .with_context(|| format!("read sibling manifest {}", manifest_path.display()))?;
-            let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
-            let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-                .with_context(|| format!("parse {}", manifest_path.display()))?;
-            let discovered_lib = native_lib.map(Path::to_path_buf).or_else(|| {
-                let parent = manifest_path.parent()?;
-                let same_dir = parent.join("libcuteafd_native.so");
-                if same_dir.is_file() {
-                    return Some(same_dir);
-                }
-                let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
-                share_lib.is_file().then_some(share_lib)
-            });
-            let expert = ExpertPrograms::open_union(
-                &self.root,
-                &manifest_value,
-                &manifest_sha,
-                discovered_lib.as_deref(),
-                &kit,
-                spark,
-            )
-            .with_context(|| format!("{}: union expert programs", self.root.display()))?;
-            let core = CorePrograms::open_union(&self.root, &manifest_value, &manifest_sha, &kit)
-                .with_context(|| format!("{}: union core programs", self.root.display()))?;
-            return Ok((expert, core));
-        }
-        let roles = self.root.join("roles");
-        let native = roles.join("native");
-        let expert = ExpertPrograms::open(&native.join("inventory.json"), &native, &roles, spark)
-            .with_context(|| format!("{}: expert programs", self.root.display()))?;
-        let core = self.root.join("core");
-        let core = CorePrograms::open(&core.join("abi.json"), &core.join("census.json"), &core.join("sm120"))
-            .with_context(|| format!("{}: core programs", self.root.display()))?;
+        let kit_bytes = fs::read(&kit_json_path)
+            .with_context(|| format!("read {}", kit_json_path.display()))?;
+        let kit: serde_json::Value = serde_json::from_slice(&kit_bytes)
+            .with_context(|| format!("parse {}", kit_json_path.display()))?;
+        let manifest_path = self
+            .manifest
+            .clone()
+            .or_else(|| self.root.parent().map(|dir| dir.join("PROGRAMS.json")))
+            .context("union ProgramKit has no sibling PROGRAMS.json path")?;
+        let manifest_bytes = fs::read(&manifest_path)
+            .with_context(|| format!("read sibling manifest {}", manifest_path.display()))?;
+        let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+        let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+            .with_context(|| format!("parse {}", manifest_path.display()))?;
+        let discovered_lib = native_lib.map(Path::to_path_buf).or_else(|| {
+            let parent = manifest_path.parent()?;
+            let same_dir = parent.join("libcuteafd_native.so");
+            if same_dir.is_file() {
+                return Some(same_dir);
+            }
+            let share_lib = parent.parent()?.join("lib/libcuteafd_native.so");
+            share_lib.is_file().then_some(share_lib)
+        });
+        let expert = ExpertPrograms::open_union(
+            &self.root,
+            &manifest_value,
+            &manifest_sha,
+            discovered_lib.as_deref(),
+            &kit,
+            spark,
+        )
+        .with_context(|| format!("{}: union expert programs", self.root.display()))?;
+        let core = CorePrograms::open_union(&self.root, &manifest_value, &manifest_sha, &kit)
+            .with_context(|| format!("{}: union core programs", self.root.display()))?;
         Ok((expert, core))
     }
 }
@@ -4071,36 +4058,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed official headers and sealed native expert/nonexpert programs"]
+    #[ignore = "requires actual paired production ProgramKit and installed official headers"]
     fn verified_owners_and_missing_working_sets_remain_distinct() -> Result<()> {
         let env = |key| -> Result<PathBuf> { Ok(std::env::var(key)?.into()) };
         let model = Model::open(&env("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?)?;
-        let roles = env("CUTEAFD_QWEN4_MOE_ROLE_ROOT")?;
-        let native = roles.join("native");
-        let expert = ExpertPrograms::open(&native.join("inventory.json"), &native, &roles, true)?;
-        let altered = tempfile::tempdir()?;
-        let coordinator = altered.path().join("coordinator");
-        std::fs::create_dir(&coordinator)?;
-        let mut original = std::fs::read(roles.join("coordinator/link-receipt.json"))?;
-        original.push(b' ');
-        std::fs::write(coordinator.join("link-receipt.json"), original)?;
-        let error = ExpertPrograms::open(&native.join("inventory.json"), &native, altered.path(), false)
-            .err()
-            .context("altered role link receipt must refuse")?;
-        ensure!(error.to_string().contains("unqualified role link receipt"), "{error}");
-        if let Ok(old_roles) = env("CUTEAFD_QWEN4_MOE_OLD_ROLE_ROOT") {
-            let old_native = old_roles.join("native");
-            let error = ExpertPrograms::open(&old_native.join("inventory.json"), &old_native, &old_roles, true)
-                .err()
-                .context("legacy 13-program role link receipt must refuse")?;
-            ensure!(error.to_string().contains("unqualified role link receipt"), "{error}");
-        }
-        let core_art = env("CUTEAFD_QWEN4_MOE_CORE_RECEIPTS")?;
-        let core = CorePrograms::open(
-            &core_art.join("abi.json"),
-            &core_art.join("census.json"),
-            &env("CUTEAFD_QWEN4_MOE_CORE_SM120")?,
-        )?;
+        let root = env("CUTEAFD_QWEN4_MOE_UNION_ROOT")?;
+        let kit = ProgramKit::beside(&root.join("PROGRAMS.json")).context("installed union ProgramKit")?;
+        let (expert, core) = kit.open_with_native_lib(true, Some(&root.join("libcuteafd_native.so")))?;
         let budget = |id: String, locations, gib| Budget {
             id,
             locations,

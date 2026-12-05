@@ -697,10 +697,14 @@ def _fresh_union_qwen4_moe_programs(sm):
         receipt_sha = hashlib.sha256(f'fresh-v9-union-receipt:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
         object_sha = hashlib.sha256(f'fresh-v9-union-object:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
         table_name = 'qwen4moe_fp8_' + base64.urlsafe_b64encode(bytes.fromhex(receipt_sha)).decode('ascii').rstrip('=')
+        label = f'qwen4moe_fp8_r{rows}_u{units}_n{owned}'
         programs.append({
             'name': table_name,
             'family': 'qwen4moe',
             'op': 'routed_w8a8',
+            'object_file': label + '.o',
+            'rank_receipt_file': label + '.rank-receipt.json',
+            'object_sha256': object_sha,
             'capacity_rows': rows,
             'scratch_bytes_at_capacity': {'scratch': scratch},
             'pointers': kit_mod.expected_routed_pointers(owned),
@@ -733,17 +737,14 @@ def _fresh_union_qwen4_moe_programs(sm):
 def test_qwen4_moe_fresh_union_object_requires_actual_rank_artifacts(tmp_path):
     kit, routed = _fresh_union_qwen4_moe_programs(121)
     program = dict(routed[0])
-    rank = program["geometry"]["rank_geometry"]
-    label = f'qwen4moe_fp8_r{rank["max_rows"]}_u{rank["units_per_expert"]}_n{rank["owned_units"]}'
-    program.update(object_file=label + ".o", rank_receipt_file=label + ".rank-receipt.json",
-                   object_sha256=program["geometry"]["object_sha256"])
     row = kit.validate_routed_program(program, 121)
     # Schema validation does not mean actual object validation. With
     # --objects-dir present fresh union artifacts cannot be silently absent.
     with pytest.raises(ValueError, match="missing union object"):
         kit.verify_objects_dir(tmp_path, [row], 183)
-    with pytest.raises(ValueError, match="incomplete union object/receipt"):
-        kit.validate_routed_program({k: v for k, v in program.items() if k != "rank_receipt_file"}, 121)
+    for field in ("object_file", "rank_receipt_file"):
+        with pytest.raises(ValueError, match="incomplete union object/receipt"):
+            kit.validate_routed_program({k: v for k, v in program.items() if k != field}, 121)
     bad = dict(program, object_file="qwen4moe_fp8_r1_u1_n1.o",
                rank_receipt_file="qwen4moe_fp8_r1_u1_n1.rank-receipt.json")
     with pytest.raises(ValueError, match="filename disagrees"):

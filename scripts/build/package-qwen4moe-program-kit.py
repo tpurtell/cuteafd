@@ -198,19 +198,17 @@ def validate_routed_program(program: dict, expected_sm: int) -> dict:
     object_sha = validate_sha256(geom.get("object_sha256"), f"{name}: object_sha256")
     want_name = expected_table_name(receipt_sha)
     require(name == want_name, f"{name}: table name does not match receipt_sha256 ({want_name})")
-    # Fresh union exporter uses a stable compile label independent of the
-    # actual object/receipt digest-derived public table name. Legacy standalone
-    # manifests have neither field and keep their existing receipt contract.
+    # The union exporter uses a stable compile label independent of the
+    # actual object/receipt digest-derived public table name.
     object_file = program.get("object_file")
     rank_receipt_file = program.get("rank_receipt_file")
-    require((object_file is None) == (rank_receipt_file is None),
+    require(object_file is not None and rank_receipt_file is not None,
             f"{name}: incomplete union object/receipt filenames")
-    if object_file is not None:
-        require(isinstance(object_file, str) and isinstance(rank_receipt_file, str)
-                and re.fullmatch(r"qwen4moe_fp8_r[0-9]+_u[0-9]+_n[0-9]+\.o", object_file)
-                and rank_receipt_file == object_file.removesuffix(".o") + ".rank-receipt.json"
-                and program.get("object_sha256") == object_sha,
-                f"{name}: invalid union object/receipt filenames or object hash")
+    require(isinstance(object_file, str) and isinstance(rank_receipt_file, str)
+            and re.fullmatch(r"qwen4moe_fp8_r[0-9]+_u[0-9]+_n[0-9]+\.o", object_file)
+            and rank_receipt_file == object_file.removesuffix(".o") + ".rank-receipt.json"
+            and program.get("object_sha256") == object_sha,
+            f"{name}: invalid union object/receipt filenames or object hash")
 
     rank = geom.get("rank_geometry")
     require(isinstance(rank, dict), f"{name}: missing rank_geometry")
@@ -238,9 +236,8 @@ def validate_routed_program(program: dict, expected_sm: int) -> dict:
         f"{name}: invalid Qwen4 MoE rank_geometry contract",
     )
     require(program.get("capacity_rows") == max_rows, f"{name}: capacity_rows differs from max_rows")
-    if object_file is not None:
-        require(object_file == f"qwen4moe_fp8_r{max_rows}_u{units}_n{owned}.o",
-                f"{name}: union object filename disagrees with rank geometry")
+    require(object_file == f"qwen4moe_fp8_r{max_rows}_u{units}_n{owned}.o",
+            f"{name}: union object filename disagrees with rank geometry")
 
     scratch_map = program.get("scratch_bytes_at_capacity")
     require(
@@ -298,8 +295,8 @@ def validate_routed_program(program: dict, expected_sm: int) -> dict:
         "object_sha256": object_sha,
         "rank_geometry": rank,
         "record_sha256": sha256_bytes(canonical_json_bytes(program)),
-        **({"object_file": object_file, "rank_receipt_file": rank_receipt_file}
-           if object_file is not None else {}),
+        "object_file": object_file,
+        "rank_receipt_file": rank_receipt_file,
     }
 
 
@@ -394,38 +391,35 @@ def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], li
 def verify_objects_dir(objects_dir: Path, routed: list[dict], expected_machine: int) -> None:
     require(objects_dir.is_dir(), f"missing objects directory {objects_dir}")
     for row in routed:
-        obj = objects_dir / row.get("object_file", f"{row['table_name']}.o")
-        if "object_file" not in row and not obj.is_file():
-            continue  # legacy qualified symbols used a different filename
+        obj = objects_dir / row["object_file"]
         require(obj.is_file(), f"{row['table_name']}: missing union object {obj.name}")
         data = obj.read_bytes()
         verify_elf(data, expected_type=1, expected_machine=expected_machine, label=str(obj))
         actual_sha = sha256_bytes(data)
         require(actual_sha == row["object_sha256"],
                 f"{obj.name}: object_sha256 mismatch ({actual_sha} != {row['object_sha256']})")
-        if "rank_receipt_file" in row:
-            receipt = objects_dir / row["rank_receipt_file"]
-            require(receipt.is_file(), f"{row['table_name']}: missing union rank receipt")
-            raw = receipt.read_bytes()
-            require(sha256_bytes(raw) == row["receipt_sha256"],
-                    f"{receipt.name}: receipt_sha256 mismatch")
-            doc = json.loads(raw)
-            header_path = obj.with_suffix(".h")
-            require(header_path.is_file()
-                    and sha256_bytes(header_path.read_bytes()) == doc.get("header_sha256")
-                    and doc.get("schema") == "qwen4moe.union-rank-program.v1"
-                    and doc.get("label") == obj.stem
-                    and doc.get("arch") == row["arch"]
-                    and doc.get("geometry") == row["rank_geometry"]
-                    and doc.get("scratch_bytes") == {"scratch": row["scratch_bytes"]}
-                    and doc.get("object_sha256") == actual_sha
-                    and doc.get("abi") == {
-                        "pointers": [[p[k] for k in ("name", "dtype", "shape", "role")]
-                                     for p in expected_routed_pointers(row["owned_units"])],
-                        "scalars": [["rows", "int32"]], "stream": "stream",
-                    }
-                    and bool(doc.get("rank_bindings")),
-                    f"{receipt.name}: union rank receipt differs from manifest or header")
+        receipt = objects_dir / row["rank_receipt_file"]
+        require(receipt.is_file(), f"{row['table_name']}: missing union rank receipt")
+        raw = receipt.read_bytes()
+        require(sha256_bytes(raw) == row["receipt_sha256"],
+                f"{receipt.name}: receipt_sha256 mismatch")
+        doc = json.loads(raw)
+        header_path = obj.with_suffix(".h")
+        require(header_path.is_file()
+                and sha256_bytes(header_path.read_bytes()) == doc.get("header_sha256")
+                and doc.get("schema") == "qwen4moe.union-rank-program.v1"
+                and doc.get("label") == obj.stem
+                and doc.get("arch") == row["arch"]
+                and doc.get("geometry") == row["rank_geometry"]
+                and doc.get("scratch_bytes") == {"scratch": row["scratch_bytes"]}
+                and doc.get("object_sha256") == actual_sha
+                and doc.get("abi") == {
+                    "pointers": [[p[k] for k in ("name", "dtype", "shape", "role")]
+                                 for p in expected_routed_pointers(row["owned_units"])],
+                    "scalars": [["rows", "int32"]], "stream": "stream",
+                }
+                and bool(doc.get("rank_bindings")),
+                f"{receipt.name}: union rank receipt differs from manifest or header")
 
 
 def validate_role_receipt_doc(

@@ -1,6 +1,6 @@
-//! Source-bound BF16 coordinator scratch for Qwen4 MoE, supporting both the production
-//! union-role `ProgramKit` sidecar (`core/core-receipt.json` bound to `PROGRAMS.json`)
-//! and the historical 6f07ec20 standalone export. Physical module residency is measured separately.
+//! Source-bound BF16 coordinator scratch for Qwen4 MoE from the union-role `ProgramKit`
+//! sidecar (`core/core-receipt.json` bound to `PROGRAMS.json`). Physical module residency is
+//! measured separately.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -168,56 +168,6 @@ impl CorePrograms {
         }
         ensure!(programs.len() == EXPECTED_CORE_PROGRAMS, "incomplete union core inventory");
         Ok(Self { programs, receipt_sha256: receipt_sha })
-    }
-
-    /// These two CPU qualification manifests freeze ABI, object bytes and resources for this private recipe.
-    pub fn open(abi: &Path, census: &Path, root: &Path) -> Result<Self> {
-        fn pinned(path: &Path, digest: &str) -> Result<Value> {
-            let bytes = fs::read(path)?;
-            ensure!(
-                format!("{:x}", Sha256::digest(&bytes)) == digest,
-                "unqualified nonexpert manifest {}",
-                path.display()
-            );
-            Ok(serde_json::from_slice(&bytes)?)
-        }
-        const ABI_DIGEST: &str = "7029bde56aa7ebf94c120aa1cfab8b9cc4b1f529caa5b29a23fa2b8b5778068b";
-        const CENSUS_DIGEST: &str = "7985ee35740f40c0dab09aebb190b2081cb6439f407a593ac679b33de9e29c9c";
-        let abi = pinned(abi, ABI_DIGEST)?;
-        let census = pinned(census, CENSUS_DIGEST)?;
-        let mut programs = BTreeMap::new();
-        for entry in census["120"].as_array().context("missing SM120 core exports")? {
-            let name = entry["name"].as_str().context("missing program name")?;
-            let record: Value = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
-            for (ext, key) in [("o", "object_sha256"), ("h", "header_sha256")] {
-                let bytes = fs::read(root.join(format!("{name}.{ext}")))?;
-                ensure!(entry[key] == format!("{:x}", Sha256::digest(&bytes)), "incorrect SM120 {name}.{ext}");
-                if ext == "o" {
-                    ensure!(
-                        bytes.get(..6) == Some(b"\x7fELF\x02\x01") && bytes.get(18..20) == Some(&62u16.to_le_bytes()),
-                        "{name}: incorrect coordinator ELF"
-                    );
-                }
-            }
-            ensure!(
-                record["name"] == name
-                    && record["arch"] == 120
-                    && record["object_sha256"] == entry["object_sha256"]
-                    && ["capacity_rows", "abi", "geometry", "scratch_bytes"]
-                        .iter()
-                        .all(|key| record[*key] == abi[name][*key]),
-                "{name}: receipt differs from qualified core ABI"
-            );
-            let scratch = record["scratch_bytes"].as_object().context("missing scratch map")?;
-            ensure!(
-                scratch.is_empty() || scratch.len() == 1 && scratch.contains_key("scratch"),
-                "{name}: unknown scratch owner"
-            );
-            let bytes = scratch.get("scratch").map(|v| v.as_u64().context("scratch bytes")).transpose()?.unwrap_or(0);
-            programs.insert(name.to_owned(), (record["capacity_rows"].as_u64().context("capacity")?, bytes));
-        }
-        let receipt_sha256 = format!("{:x}", Sha256::digest(format!("{ABI_DIGEST}:{CENSUS_DIGEST}")));
-        Ok(Self { programs, receipt_sha256 })
     }
 
     /// The existing executor owns one general scratch and one independent index-top-k scratch per workspace.
