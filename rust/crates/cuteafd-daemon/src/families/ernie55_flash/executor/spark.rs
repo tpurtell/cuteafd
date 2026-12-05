@@ -280,6 +280,39 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         work
     }
 
+    /// The graph keys `unit_graphed` runs for one bucket, in order: the
+    /// section per layer from [`unit_ffns`], each dSpark-tap landing, and the
+    /// tail. Shared with the graph census tests.
+    pub(crate) fn unit_graph_keys(
+        cfg: &Ernie55FlashConfig,
+        local: impl Fn(usize) -> bool,
+        has_draft: bool,
+        deferred: bool,
+        bucket_rows: usize,
+    ) -> Vec<super::super::graphs::Key> {
+        use super::super::graphs::{Key, Section};
+        let (ffns, tail) = unit_ffns(cfg.layers, cfg.first_dense, local, has_draft);
+        let mut keys = Vec::new();
+        for (layer, ffn) in ffns.into_iter().enumerate() {
+            let key = |section, prev: bool| Key::new(layer, bucket_rows, section, prev);
+            let prev = ffn.prev.is_some();
+            if cfg.mla_owner(layer, 1).is_some() {
+                keys.push(key(Section::MlaPre, prev));
+                keys.push(key(if ffn.local { Section::MlaPostLocal } else { Section::MlaPostSpark }, false));
+            } else if deferred {
+                keys.push(key(if ffn.local { Section::HcaLocal } else { Section::HcaSpark }, prev));
+            } else {
+                keys.push(key(Section::HcaPre, prev));
+                keys.push(key(if ffn.local { Section::HcaPostLocal } else { Section::HcaPostSpark }, false));
+            }
+            if let Some((p_layer, _)) = ffn.land {
+                keys.push(Key::new(p_layer, bucket_rows, Section::FfnLand, false));
+            }
+        }
+        keys.push(Key::new(0, bucket_rows, Section::Tail, tail.is_some()));
+        keys
+    }
+
     unsafe fn unit_graphed(
         &mut self,
         input: &UnitInput,
@@ -329,17 +362,17 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             cancellation,
             complete: false,
         };
+        let (ffns, tail_ffn) = unit_ffns(cfg.layers, cfg.first_dense,
+            |layer| local.as_ref().is_some_and(|lane| lane.layers().contains(&layer)), has_draft);
         let work = (|| -> Result<()> {
-            let mut prev_ffn: Option<(usize, bool)> = None;
             let mut mla_ordinal = 0usize;
             let mut hca_ordinal = 0usize;
             for layer in 0..cfg.layers {
                 let dense = layer < cfg.first_dense;
-                let is_local = dense || local.as_ref().is_some_and(|lane| lane.layers().contains(&layer));
+                let UnitFfn { local: is_local, prev, land } = ffns[layer];
                 if cfg.mla_owner(layer, 1).is_some() {
                     let owned_layer = mla_ordinal;
                     mla_ordinal += 1;
-                    let prev = prev_ffn.take();
                     {
                         let attn = rank.rank_view(0, false)?;
                         let ffn = rank.rank_view(0, true)?;
@@ -367,7 +400,6 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                 },
                             )?;
                         }
-                        prev_ffn = if dense { Some((layer, true)) } else { None };
                     } else {
                         let attn = rank.rank_view(0, false)?;
                         let ffn = rank.rank_view(0, true)?;
@@ -398,12 +430,10 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                 eligible,
                             )?;
                         }
-                        prev_ffn = Some((layer, false));
                     }
                 } else {
                     let hca_index = hca_ordinal;
                     hca_ordinal += 1;
-                    let prev = prev_ffn.take();
                     if deferred {
                         let compress = {
                             let deferred = rank.deferred.as_ref().context("ERNIE Spark deferred rank missing")?;
@@ -429,7 +459,6 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     },
                                 )?;
                             }
-                            prev_ffn = if dense { Some((layer, true)) } else { None };
                         } else {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
@@ -462,7 +491,6 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     eligible,
                                 )?;
                             }
-                            prev_ffn = Some((layer, false));
                         }
                     } else {
                         let compress = {
@@ -496,7 +524,6 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     },
                                 )?;
                             }
-                            prev_ffn = if dense { Some((layer, true)) } else { None };
                         } else {
                             let attn = rank.rank_view(0, false)?;
                             let ffn = rank.rank_view(0, true)?;
@@ -527,12 +554,11 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                                     eligible,
                                 )?;
                             }
-                            prev_ffn = Some((layer, false));
                         }
                     }
                 }
                 if has_draft && (40..=42).contains(&layer) {
-                    if let Some((p_layer, p_dense)) = prev_ffn.take() {
+                    if let Some((p_layer, p_dense)) = land {
                         let ffn = rank.rank_view(0, true)?;
                         unsafe {
                             rank.graphs.run(
@@ -548,7 +574,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             }
             let final_residual = rank.rank_view(0, false)?.residual;
             unsafe {
-                rank.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows)?;
+                rank.finish_tail_tp1(tail_ffn, final_residual, bucket_rows)?;
             }
             if !deferred {
                 if let Some(lane) = rank.draft.as_ref() {
@@ -1002,6 +1028,39 @@ impl Drop for SparkExecutor<'_, '_> {
             }
         }
     }
+}
+
+/// One layer of `unit_graphed`'s deferred-FFN walk: whether its expert FFN
+/// runs on the coordinator, the deferred FFN its attention section finishes
+/// first, and the one a dSpark tap lands after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnitFfn {
+    pub(crate) local: bool,
+    pub(crate) prev: Option<(usize, bool)>,
+    pub(crate) land: Option<(usize, bool)>,
+}
+
+/// The walk `unit_graphed` takes, and the deferred FFN the tail finishes. A
+/// dense or Spark layer leaves its FFN for the next section; an RTX expert
+/// layer finishes its own; dSpark taps (layers 40-42) land any pending FFN.
+pub(crate) fn unit_ffns(
+    layers: usize,
+    first_dense: usize,
+    local: impl Fn(usize) -> bool,
+    has_draft: bool,
+) -> (Vec<UnitFfn>, Option<(usize, bool)>) {
+    let mut pending = None;
+    let walk = (0..layers)
+        .map(|layer| {
+            let dense = layer < first_dense;
+            let local = dense || local(layer);
+            let prev = pending.take();
+            pending = if !local { Some((layer, false)) } else if dense { Some((layer, true)) } else { None };
+            let land = if has_draft && (40..=42).contains(&layer) { pending.take() } else { None };
+            UnitFfn { local, prev, land }
+        })
+        .collect();
+    (walk, pending)
 }
 
 #[cfg(test)]

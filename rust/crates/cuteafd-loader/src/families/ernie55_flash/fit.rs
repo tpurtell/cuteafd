@@ -680,7 +680,9 @@ impl FitRequest {
             || self.formats.draft != DsparkRingKvLayout::Fp8
             || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
             || self.state_slots != SLOT_CAPACITY as usize
-            || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
+            || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7
+            // The census ran on the prefix: a spread runs other sections and tap landings.
+            || self.rtx_expert_spread {
             return None;
         }
         crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(
@@ -1863,6 +1865,12 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         // verify graphs capture no host offload. Pool and layers stay automatic.
         let host_graph_opts = EagerServing { host_cache_enabled: true, ..graph_opts };
         assert_eq!(FitRequest { host_cache_enabled: true, ..measured.clone() }.graph_layout(&cfg, CoreView::K8Compact), layout);
+        // #291: an RTX_EXPERT_SPREAD layout is unmeasured and takes the family envelope.
+        let spread = FitRequest { rtx_expert_spread: true, graph_reserve: Vec::new(), ..measured.clone() };
+        assert!(layout.is_some() && spread.graph_layout(&cfg, CoreView::K8Compact).is_none());
+        let spread = spread.resolve_eager(&cfg, CoreView::K8Compact, graph_opts, true)?;
+        assert!(spread.graph_reserve.iter().enumerate().all(|(rank, policy)| *policy
+            == crate::serving_capacity::ernie55_graphs::reserve_policy(None, spread.gpu_bytes.len(), rank, true).unwrap()));
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, host_graph_opts)?;
         assert!(admitted.host_cache_enabled && admitted.graph_reserve == measured.graph_reserve);
         assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
