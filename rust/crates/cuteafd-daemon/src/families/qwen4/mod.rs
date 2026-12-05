@@ -159,8 +159,8 @@ pub(crate) struct EngineArgs {
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
     /// Path to a verified `qwen4moe.physical-receipts.v1` JSON witness for Qwen4 MoE
-    /// admission. Unset (default) keeps `PhysicalReceipts::unmeasured()` so unmeasured
-    /// startup strictly fails closed.
+    /// diagnostic audit. Shared all-local FP8 text admission does not require
+    /// exact physical receipts; other topologies retain the strict receipt gate.
     #[arg(long = "qwen4-moe-receipts")]
     pub qwen4_moe_receipts: Option<PathBuf>,
     /// Write an actual all-local MoE pre-weight observation and intentionally
@@ -1349,8 +1349,8 @@ impl Opened {
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
-    /// `ProgramKit`, runs the fail-closed `QwenMoe` physical-receipt admission gate BEFORE
-    /// allocating any weights, arenas, KV pool, PLE table, or Spark links, and once admitted
+    /// `ProgramKit`, runs the shared local placement solve (or strict receipt
+    /// gate outside its scope) before allocating weights, arenas, KV, PLE or Spark links, and once admitted
     /// builds the 1- or 2-RTX engine with local Whole/TP2 experts, `MtpExperts::{Whole,Tp2}`,
     /// and Spark push-group workers.
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
@@ -1568,22 +1568,38 @@ impl Opened {
             },
             None => PhysicalReceipts::unmeasured(),
         };
-        let recipe = QwenMoe::with_receipts(
-            &model,
-            &plan.shape,
-            budgets,
-            &expert_programs,
-            &core_programs,
-            receipts,
-        )?;
-        let solved = recipe.admit()?.into_admission().map_err(|incomplete| {
-            anyhow::anyhow!(
-                "Qwen4 MoE whole-engine admission refused (fail-closed on unmeasured device owners): {incomplete}"
-            )
-        })?;
-        let exec = recipe.execution(&solved)?;
+        let shared_local = plan.shape.shared_local()
+            && args.prefill_shape_for(Qwen4Architecture::Moe)?.is_none();
+        let (solved, exec) = if shared_local {
+            let info = self.library.cuda_device_info(devices[0].id)?;
+            ensure!(info.compute_capability_major == 12 && info.compute_capability_minor == 0,
+                "Qwen4 MoE shared local backing forecast requires SM120");
+            if args.qwen4_moe_receipts.is_some() {
+                receipts.validate_binding(&plan.shape, &budgets, &expert_programs, &core_programs)?;
+            }
+            let selected_programs = cuteafd_loader::placement::ProgramSet::from_names(
+                &["qwen4", "qwen4moe"], programs[0].names());
+            let pending_code = crate::shared::inventory::pending_code(
+                &self.library, devices[0].id, 0, false, "qwen4", "fp8", &selected_programs)?;
+            let (solved, exec, physical_diagnostic_gaps) = QwenMoe::shared_local_admission(
+                &model, &plan.shape, budgets, &expert_programs, &core_programs, pending_code)?;
+            tracing::info!(?physical_diagnostic_gaps,
+                "Qwen4 MoE shared local solve admitted; exact physical receipt remains unqualified");
+            (solved, exec)
+        } else {
+            let recipe = QwenMoe::with_receipts(
+                &model, &plan.shape, budgets, &expert_programs, &core_programs, receipts,
+            )?;
+            let solved = recipe.admit()?.into_admission().map_err(|incomplete| {
+                anyhow::anyhow!(
+                    "Qwen4 MoE whole-engine admission refused (fail-closed on unmeasured device owners): {incomplete}"
+                )
+            })?;
+            let exec = recipe.execution(&solved)?;
+            (solved, exec)
+        };
 
-        // 4. Post-admission allocation & shared-engine wiring (reached ONLY with complete verified receipts).
+        // 4. Post-admission allocation & shared-engine wiring.
         tracing::info!(
             ledger = %serde_json::to_string(&cuteafd_loader::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen4 MoE admitted phase ledger"

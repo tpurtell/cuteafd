@@ -5090,8 +5090,8 @@ mod owner_state_tests {
             .split_once("    pub(crate) fn has_sparks(").unwrap().0;
         assert!(install.contains("matches!(mtp, MtpExperts::Tp2(_))"));
         assert!(install.contains("layers == [self.cfg.layers]"));
-        // Serving admission dispatches Qwen4 MoE through its own fail-closed QwenMoe startup gate
-        // (never falling back to dense FlashNext admission or allocating before measured receipts).
+        // Serving dispatches through QwenMoe before allocation: shared local
+        // sampled-budget solve or strict full receipt gate outside that scope.
         let mod_src = include_str!("mod.rs");
         let media = mod_src.split_once("    pub(super) fn with_engine_media<T>").unwrap().1
             .split_once("let requested =").unwrap().0;
@@ -5106,7 +5106,10 @@ mod owner_state_tests {
         // Idle MemAvailable plus an expert-only attic is a forecast, not
         // a preweight worker sample. Never promote it to measured residency.
         assert!(!moe_start.contains("spark_memory::live_bytes("));
-        let admit = moe_start.find(".admit()?.into_admission()").expect("normal MoE startup must enforce complete physical admission");
+        let admit = moe_start.find(".admit()?.into_admission()").expect("nonlocal/optional MoE startup must enforce complete physical admission");
+        let shared = moe_start.find("QwenMoe::shared_local_admission(").expect("local MoE must use shared sampled-budget solve");
+        assert!(moe_start.find("if shared_local {").unwrap() < shared && shared < admit);
+        assert!(moe_start.find("validate_binding(&plan.shape").unwrap() < shared);
         let diagnostic = moe_start.split_once("if let Some(path) = args.qwen4_moe_preweight_observation.as_deref()")
             .expect("explicit observation path must guard diagnostic startup").1
             .split_once("let receipts = match").expect("normal receipt admission must follow diagnostic").0;
@@ -5116,7 +5119,7 @@ mod owner_state_tests {
         let terminal = format!("{exit}\n        }}");
         assert!(diagnostic.trim_end().ends_with(terminal.as_str()),
             "diagnostic's last statement must return, never fall through to normal allocation");
-        assert!(moe_start.find("validate_external_receipt(").expect("external receipt must validate session") < admit);
+        assert!(moe_start.find("validate_external_receipt(").expect("external receipt must validate session") < shared);
         let normal = &moe_start[admit..];
         assert!(normal.find("self.load_moe_owners(").expect("normal startup must use shared loader")
             < normal.find("new_placed_with_decode_rows(").expect("normal engine follows the shared loader"));

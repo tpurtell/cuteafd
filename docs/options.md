@@ -1855,8 +1855,10 @@ driver/host residuals keep owners absent; pending serving code remains unknown
 until its exact invocation closure is verified. This is diagnostic work, not
 normal service admission.
 `--qwen4-moe-receipts` is a mutually exclusive reader,
-not a way to replay another process's pre-weight baseline. Normal deployment
-continues to fail closed until actual owner measurements can be obtained and
-consumed in the same session. Idle Spark memory samples remain forecasts, not
+not a way to replay another process's pre-weight baseline. All-local 1RTX FP8
+text-only, graph-off, draft-off ordinary single-wave serving uses the common
+named owner solve and signed memory reconciliation; exact raw physical receipts
+are optional diagnostic evidence, not a readiness requirement. Other layouts
+retain the strict receipt gate. Idle Spark memory samples remain forecasts, not
 pre-weight worker attestations. No new `run.sh` launch key is enabled for this
 diagnostic.

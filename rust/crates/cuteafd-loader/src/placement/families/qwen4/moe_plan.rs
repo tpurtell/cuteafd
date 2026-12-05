@@ -44,7 +44,7 @@ use crate::{
     serving_capacity::{
         peer_wait_diagnostics,
         prefill_return_bytes_with_format,
-        qwen_graphs::{qwen_cache_geometry_placed_rows, qwen_workspace_bytes, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS},
+        qwen_graphs::{qwen_cache_geometry_placed_rows, qwen_workspace_bytes, qwen_workspace_requests, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS},
         spark_host_transport,
         OwnerTp2Rows,
     },
@@ -132,6 +132,14 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// First shared serving scope: all-local text-only FP8, independently
+    /// retained decode/prefill workspaces, no unqualified graph/draft/tower owner.
+    pub fn shared_local(&self) -> bool {
+        self.rtx == 1 && self.sparks == 0 && !self.mtp && !self.mtp_on_sparks
+            && !self.vision && !self.graphs && self.separate_prefill_slot
+            && self.decode_rows == DECODE_ROWS && self.kv_format == GqaRowServingLayout::Fp8
+    }
+
     fn slots(&self) -> Vec<(&'static str, usize)> {
         if self.prefill_rows == self.decode_rows && !self.separate_prefill_slot {
             vec![("serial", self.decode_rows)]
@@ -693,6 +701,7 @@ pub struct QwenMoe<'a> {
     core: &'a CorePrograms,
     budgets: Vec<Budget>,
     receipts: PhysicalReceipts,
+    shared_pending_code: Option<u64>,
     context: Context,
     pool: PoolPolicy,
     /// Legal onboarded prefixes in `Variable::Onboard` choice order.
@@ -767,7 +776,36 @@ impl<'a> QwenMoe<'a> {
             .push(PoolMemory { available_bytes: capacity, bytes_per_unit: cache.ranks[0].persistent_unit_bytes });
         let pool = prepare_pool(facts)?;
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
-        Ok(Self { model, shape, expert, core, budgets, receipts, context, pool, counts, profiles })
+        Ok(Self { model, shape, expert, core, budgets, receipts, shared_pending_code: None, context, pool, counts, profiles })
+    }
+
+    /// A live pre-weight solve using the shared named backing and code forecasts.
+    /// The typed physical receipt study remains independent and diagnostic.
+    pub fn shared_local_admission(
+        model: &'a Model, shape: &'a Shape, budgets: Vec<Budget>,
+        expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64,
+    ) -> Result<(ResolvedPlan, MoeExecution, BTreeSet<Unqualified>)> {
+        ensure!(shape.shared_local(), "Qwen4 MoE shared local admission is limited to all-local FP8 text without graphs");
+        ensure!(budgets.len() == 2 && budgets.iter().all(|b| matches!(b.baseline,
+            Baseline::Sampled { phase: Phase::Load, .. })) &&
+            budgets.iter().any(|b| b.locations == [Location::HOST, Location::PINNED]) &&
+            budgets.iter().any(|b| b.locations == [Location::coordinator(0)]),
+            "Qwen4 MoE shared local admission requires sampled host and device pre-weight budgets");
+        let mut recipe = Self::new(model, shape, budgets, expert, core)?;
+        recipe.shared_pending_code = Some(pending_code);
+        let study = recipe.admit()?;
+        // These gaps describe *physical diagnostic evidence*, not missing
+        // named payloads. Every other gap (including missing native programs,
+        // budgets and previously unqualified features) remains a refusal.
+        ensure!(study.unqualified.iter().all(|gap| match gap {
+            Unqualified::PhysicalSlotSchedule | Unqualified::DirectMountConcurrency => true,
+            Unqualified::DeviceContextAndSelectedModuleResidency(loc) |
+                Unqualified::CoreWeightUploadStaging(loc) => *loc == Location::coordinator(0),
+            Unqualified::ReceiptBinding(reason) => reason.starts_with("unmeasured physical receipts"),
+            _ => false,
+        }), "Qwen4 MoE shared local admission has unresolved required owners: {:?}", study.unqualified);
+        let exec = recipe.execution_geometry(&study.known)?;
+        Ok((study.known, exec, study.unqualified))
     }
 
     fn maximum_pages(&self) -> u64 {
@@ -972,6 +1010,27 @@ impl<'a> QwenMoe<'a> {
             }
         }
 
+        if let Some(bytes) = self.shared_pending_code {
+            add_grouped(&mut c, "qwen4moe.rtx0.pending-code".into(), "loaded code".into(),
+                Location::coordinator(0), Category::Runtime, Lifetime::RESIDENT,
+                ByteCurve::fixed(bytes, max), &Activation::always())?;
+            // One coordinator stream, one dense push/transform receiver,
+            // four push ring copy streams. The later expert push overlaps the
+            // retained coordinator and PLE streams instead. The pool retains
+            // its high-water slabs; sequential creates are not additive.
+            let peak = 6;
+            let bytes = cuda_stream_slab_bytes(peak)?;
+            c.components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(bytes, max),
+                kind: ComponentKind::Allowance(Allowance {
+                    location: Location::coordinator(0), bytes, lifetime: Lifetime::RESIDENT,
+                    source: format!("qwen4moe/driver-stream-slabs/gpu0 ({peak} peak live streams, SM120 forecast)"),
+                    assumed: false,
+                }),
+            });
+        }
+
         // Measured graph working-set reserves (charged ONLY from valid bound physical receipts via shared rule).
         if s.graphs && receipts_bound {
             let coord_id = self.expert.coordinator_identity();
@@ -1098,7 +1157,7 @@ impl<'a> QwenMoe<'a> {
         let hop_spec = self.hop_spec();
         for (choice, owners) in self.profiles.iter().enumerate() {
             let act = Activation::choice(0, choice);
-            self.model.core_profile(&mut c, s, owners, self.core, &act)?;
+            self.model.core_profile(&mut c, s, owners, self.core, &act, self.shared_pending_code.is_some())?;
             if s.rtx == 2 {
                 let modes: Vec<_> =
                     owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
@@ -1290,6 +1349,22 @@ impl<'a> QwenMoe<'a> {
                     }
                 }
             }
+        }
+        if self.shared_pending_code.is_some() {
+            let mut tails = Vec::new();
+            for component in &c.components {
+                let ComponentKind::Allocation { template, .. } = &component.kind else { continue };
+                if !template.id.starts_with("qwen4moe:fp8.") || template.category != Category::Workspace
+                    || template.location != Location::coordinator(0) { continue; }
+                // Each routed scratch/out/wire plane is one physical request.
+                if let Some(mut tail) = exact_owner_tail(format!("{}.tail", template.id),
+                    template.id.clone(), template.location, template.lifetime,
+                    vec![component.bytes.at(1)?], max)? {
+                    tail.activation = component.activation.clone();
+                    tails.push(tail);
+                }
+            }
+            c.components.extend(tails);
         }
         Ok(c)
     }
@@ -1649,6 +1724,11 @@ impl<'a> QwenMoe<'a> {
         self.receipts
             .validate_binding(s, &self.budgets, self.expert, self.core)
             .context("Qwen4 MoE execution requires verified physical receipts")?;
+        self.execution_geometry(solved)
+    }
+
+    fn execution_geometry(&self, solved: &ResolvedPlan) -> Result<MoeExecution> {
+        let s = self.shape;
         let MoeLoadGeometry { placement, owners, onboard_layers: local } = self.load_geometry(solved)?;
         let cfg = &self.model.model.geometry;
         let table = (self.model.model.ple_table_rows as u64) * (cfg.ple_dim / cfg.ple_rows()) as u64;
@@ -1702,6 +1782,7 @@ impl Model {
         owners: &[usize],
         core: &CorePrograms,
         act: &Activation,
+        shared_local: bool,
     ) -> Result<()> {
         let cfg = &self.model.geometry;
         let max = c.maximum_pages;
@@ -1834,6 +1915,30 @@ impl Model {
                         ByteCurve::fixed(bytes, max),
                         act,
                     )?;
+                }
+                if shared_local {
+                    // Preserve payload owner identity; split the shared
+                    // WorkspaceFactory request inventory into its existing
+                    // typed groups (maps and scratch have independent owners).
+                    let requests = qwen_workspace_requests(cfg, rows as u64, decode,
+                        if decode { rows as u64 } else { 1 }, 0, mapped, general, index);
+                    let planes = [
+                        ("program-scratch", vec![requests[25]]),
+                        ("index-topk-scratch", vec![requests[26]]),
+                        ("router-topk-and-sampler", requests[27..37].to_vec()),
+                        ("activation-and-auxiliary-planes", requests[..15].iter()
+                            .chain(&requests[17..25]).chain(&requests[37..]).copied().collect()),
+                    ];
+                    let backings = planes.into_iter().map(|(name, requests)| GranularityBacking {
+                        backing: format!("qwen4moe.rtx{rank}.{slot}.{name}"), requests,
+                    }).collect();
+                    let mut tail = allocation_granularity_component(AllocationGranularity {
+                        id: format!("qwen4moe.rtx{rank}.{slot}.workspace-backing"),
+                        location: loc, lifetime: Lifetime::TARGET, backings,
+                        evidence: GranularityEvidence::Forecast,
+                    }, max)?;
+                    tail.activation = act.clone();
+                    c.components.push(tail);
                 }
             }
             // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active.
@@ -2783,6 +2888,57 @@ mod tests {
         let missing = recipe.missing_programs(40)?;
         assert_eq!(missing.len(), 1);
         assert!(missing.iter().any(|gap| matches!(gap, Unqualified::ExpertProgram { capacity:128,.. })));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_local_solve_does_not_promote_physical_diagnostics_or_unqualified_shapes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let (mut expert, core) = ProgramKit::beside(&manifest).unwrap()
+            .open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let s = Shape {
+            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
+            vision: false, graphs: false, prefill_rows: 128, decode_rows: DECODE_ROWS,
+            separate_prefill_slot: true, context_pin: Some(32768), sequences: 1,
+            retained_marks: 1, pool_pin: Some(32768), resident_weight_limit: None,
+            host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
+            media_cache_bytes: None, kv_format: GqaRowServingLayout::Fp8,
+        };
+        let budgets = sampled_budgets(&s);
+        let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &s, budgets.clone(),
+            &expert, &core, 1 << 20)?;
+        assert_eq!(exec.onboard_layers.len(), model.geometry().layers);
+        assert_eq!(exec.placement.pool_tokens, 32768);
+        assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule));
+        assert!(model.study(&s, budgets.clone(), &expert, &core)?.into_admission().is_err());
+        assert!(solved.facts.allocation_granularity.iter().any(|owner|
+            owner.id.contains("prefill.workspace-backing")));
+        assert!(solved.facts.allocations.iter().any(|owner|
+            owner.id == "qwen4moe.rtx0.pending-code" && owner.bytes == 1 << 20));
+        let check = |shape: &Shape, budgets| {
+            QwenMoe::shared_local_admission(&model, shape, budgets, &expert, &core, 0).is_err()
+        };
+        let mut wrong = s.clone();
+        wrong.graphs = true;
+        assert!(check(&wrong, budgets.clone()));
+        wrong = s.clone();
+        wrong.separate_prefill_slot = false;
+        assert!(check(&wrong, budgets.clone()));
+        wrong = s.clone();
+        wrong.onboard = Some(1);
+        assert!(check(&wrong, budgets.clone()));
+        let mut too_small = budgets.clone();
+        too_small[1].baseline = Baseline::Sampled { free: 1 << 30, phase: Phase::Load,
+            source: "insufficient fixed test budget".into() };
+        assert!(check(&s, too_small));
+        let mut postweight = budgets.clone();
+        postweight[1].baseline = Baseline::Sampled { free: 95 << 30, phase: Phase::Growth,
+            source: "wrong phase".into() };
+        assert!(check(&s, postweight));
+        expert.offline.remove_capacity_for_test(120, 128);
+        assert!(QwenMoe::shared_local_admission(&model, &s, budgets, &expert, &core, 0).is_err());
         Ok(())
     }
 
