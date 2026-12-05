@@ -108,6 +108,9 @@ pub(super) struct ExpertAdmission {
     pub candidate: Option<qwen4::ExpertCandidate>,
     /// Contiguous onboarded target layer prefix for Qwen4 MoE (which has no dense `ExpertCandidate`).
     pub moe_layers: Option<Vec<usize>>,
+    /// Probed Spark worker session IDs (`0..sparks`) bound into `WorkerSelection`
+    /// so a restarted or swapped Spark worker between pre-weight probe and weight load fails closed.
+    pub spark_sessions: Option<Vec<u64>>,
     pub draft_budget: usize,
 }
 impl ExpertAdmission {
@@ -210,7 +213,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         "Qwen shared solver admission before allocation");
     let selected = inputs.experts.as_ref().map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned()).transpose()?;
     Ok((usize::try_from(placement.pool_tokens)?, inputs.host,
-        ExpertAdmission { placement, candidate: selected, moe_layers: None, draft_budget }))
+        ExpertAdmission { placement, candidate: selected, moe_layers: None, spark_sessions: None, draft_budget }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.

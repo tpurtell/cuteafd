@@ -171,7 +171,7 @@ impl Opened {
         weights::arena::probe(&self.library, &[devices[0].id, devices[1].id], &model, &embedding)?;
         let admitted = admission::ExpertAdmission { placement: placement.clone(),
             candidate: Some(experts.selected(&solved.decisions.onboard_layers[0])?.clone()),
-            moe_layers: None, draft_budget };
+            moe_layers: None, spark_sessions: None, draft_budget };
         let hybrid = self.load_hybrid(args, &devices, &streams.each_ref().map(|stream| stream.raw),
             &[&programs[0], &programs[1]], &admitted)?;
         let pool = usize::try_from(placement.pool_tokens)?;

@@ -171,6 +171,11 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    pub(crate) fn with_expected_worker_sessions(mut self, sessions: Vec<u64>) -> Result<Self> {
+        self.selection = self.selection.with_expected_worker_sessions(sessions)?;
+        Ok(self)
+    }
+
     fn reconcile(&self, reports: &[ModelAdmissionResponse]) -> Result<()> {
         ensure!(reports.len() == self.assignments.len(), "Spark admission response count differs from launched peers");
         for (assignment, report) in self.assignments.iter().zip(reports) {

@@ -475,16 +475,27 @@ pub(super) fn validate_moe_startup_args(
 }
 
 /// Live pre-weight memory sample for one Spark rank in peer order.
+/// Preserves worker process session identity, device identity, SM architecture,
+/// and exact pre/post-media sample phase until validated and bound into the
+/// subsequent `WorkerSelection`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SparkPreweightSample {
+    pub session_id: u64,
+    pub device_id: i32,
+    pub device_name: String,
+    pub arch: String,
+    pub phase: cuteafd_transport::worker_selection::PreweightSamplePhase,
     pub physical_bytes: u64,
     pub free_bytes: u64,
+    pub pre_media_free_bytes: Option<u64>,
+    pub media_reserved_bytes: u64,
     pub source: String,
 }
 
-/// Probe live Spark workers over their bootstrap listeners for `Phase::Load`
-/// pre-weight allocatable memory samples. Fails closed on malformed addresses,
-/// unreachable peers, rank/world mismatch, or invalid memory readings.
+/// Probe live Spark workers over their bootstrap listeners for pre-weight
+/// allocatable memory samples. Validates `sm_121` architecture and retains
+/// worker session/device/phase identity; fails closed on malformed addresses,
+/// unreachable peers, non-SM121 workers, rank/world mismatch, or invalid memory readings.
 pub(super) fn probe_moe_spark_preweight_samples(
     peers: &[String],
     timeout: std::time::Duration,
@@ -499,26 +510,51 @@ pub(super) fn probe_moe_spark_preweight_samples(
         })
         .collect::<Result<Vec<_>>>()?;
     let samples = cuteafd_transport::worker_selection::probe_preweight_memory(&addrs, timeout)?;
-    Ok(samples
+    samples
         .into_iter()
-        .map(|sample| SparkPreweightSample {
-            physical_bytes: sample.physical_bytes,
-            free_bytes: sample.free_bytes,
-            source: sample.source,
+        .enumerate()
+        .map(|(rank, sample)| {
+            ensure!(
+                sample.arch == "sm_121" && sample.sm_major == 12 && sample.sm_minor == 1,
+                "Qwen4 MoE spark{rank} requires SM121 (sm_121), got {:?} (sm_{}{})",
+                sample.arch,
+                sample.sm_major,
+                sample.sm_minor
+            );
+            Ok(SparkPreweightSample {
+                session_id: sample.session_id,
+                device_id: sample.device_id,
+                device_name: sample.device_name,
+                arch: sample.arch,
+                phase: sample.phase,
+                physical_bytes: sample.physical_bytes,
+                free_bytes: sample.free_bytes,
+                pre_media_free_bytes: sample.pre_media_free_bytes,
+                media_reserved_bytes: sample.media_reserved_bytes,
+                source: sample.source,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Build per-rank Spark budgets for `QwenMoe` live startup.
 ///
-/// When live per-rank samples (`--spark-memory-samples` or a live pre-weight Spark probe)
-/// are supplied, emits `Baseline::Sampled { phase: Phase::Load, .. }` budgets honoring
-/// `SPARK_MEMORY_CAP` and `SPARK_RESERVE`. When absent, emits clearly marked
-/// `Baseline::Forecast` budgets so `QwenMoe::admit()?.into_admission()` strictly fails closed.
+/// When live per-rank samples (from `probe_moe_spark_preweight_samples`) are supplied,
+/// validates `sm_121` architecture, distinct nonzero session IDs, device metadata, and
+/// exact pre/post-media sample phase before emitting `Baseline::Sampled { phase: Phase::Load, .. }`
+/// budgets honoring `SPARK_MEMORY_CAP` and `SPARK_RESERVE`:
+/// - `PreMediaPreweight` samples use live `free_bytes` directly.
+/// - `PostMediaPreweight` samples are admitted ONLY on Spark 0 when `vision_on_spark0` is true,
+///   reconciling genuine `pre_media_free_bytes` against live post-media `free_bytes` and exact
+///   `QwenMoe` `RESIDENT` vision owners (`weights + scratch + SM121 BLAS`) so already-resident
+///   vision bytes are never double-charged and live headroom is never over-admitted.
+/// When absent, emits clearly marked `Baseline::Forecast` budgets so `QwenMoe::admit()?.into_admission()`
+/// strictly fails closed.
 pub(super) fn moe_spark_budgets(
     sparks: usize,
     peers: &[String],
     sampled: Option<&[SparkPreweightSample]>,
+    vision_on_spark0: bool,
     spark_cap: Option<u64>,
     spark_reserve: u64,
 ) -> Result<Vec<cuteafd_loader::placement::planner::Budget>> {
@@ -526,6 +562,7 @@ pub(super) fn moe_spark_budgets(
         Baseline as PlanBaseline, Budget as PlanBudget, Device as PlanDevice, Domain as PlanDomain,
         Location, Phase as PlanPhase,
     };
+    use cuteafd_transport::worker_selection::PreweightSamplePhase;
     if sparks == 0 {
         return Ok(Vec::new());
     }
@@ -536,7 +573,24 @@ pub(super) fn moe_spark_budgets(
             "Qwen4 MoE sampled Spark rank count ({}) differs from peer count ({sparks})",
             samples.len()
         );
+        let mut seen_sessions = std::collections::BTreeSet::new();
         for (rank, sample) in samples.iter().enumerate() {
+            ensure!(
+                sample.session_id > 0 && seen_sessions.insert(sample.session_id),
+                "Qwen4 MoE spark{rank} missing or duplicate worker session_id ({:#018x})",
+                sample.session_id
+            );
+            ensure!(
+                sample.device_id >= 0 && !sample.device_name.trim().is_empty(),
+                "Qwen4 MoE spark{rank} missing valid device identity (device_id={}, name={:?})",
+                sample.device_id,
+                sample.device_name
+            );
+            ensure!(
+                sample.arch == "sm_121",
+                "Qwen4 MoE spark{rank} requires SM121 (sm_121), got {:?}",
+                sample.arch
+            );
             ensure!(
                 sample.physical_bytes > 0
                     && sample.free_bytes > 0
@@ -546,6 +600,42 @@ pub(super) fn moe_spark_budgets(
                 sample.free_bytes,
                 sample.physical_bytes
             );
+            let (baseline_free, baseline_source) = match sample.phase {
+                PreweightSamplePhase::PreMediaPreweight => {
+                    ensure!(
+                        sample.media_reserved_bytes == 0
+                            && sample.pre_media_free_bytes.is_none_or(|pre| pre == sample.free_bytes),
+                        "Qwen4 MoE spark{rank} PreMediaPreweight sample carries inconsistent media fields"
+                    );
+                    (sample.free_bytes, sample.source.clone())
+                }
+                PreweightSamplePhase::PostMediaPreweight => {
+                    ensure!(
+                        vision_on_spark0 && rank == 0,
+                        "Qwen4 MoE spark{rank} reported PostMediaPreweight sample (media_reserved={}) \
+                         when no Spark vision owner is planned on this rank; refusing mislabeled Phase::Load budget",
+                        sample.media_reserved_bytes
+                    );
+                    let pre_media_free = sample.pre_media_free_bytes.with_context(|| {
+                        format!(
+                            "Qwen4 MoE spark{rank} PostMediaPreweight sample missing genuine pre_media_free_bytes"
+                        )
+                    })?;
+                    let reconciled = cuteafd_loader::placement::families::qwen4::moe_plan::reconcile_spark_post_media_preweight_free(
+                        sample.physical_bytes,
+                        pre_media_free,
+                        sample.free_bytes,
+                        sample.media_reserved_bytes,
+                    )?;
+                    (
+                        reconciled,
+                        format!(
+                            "{} [reconciled pre-media={pre_media_free}, post-media={}, media_reserved={}, phase=post_media_preweight]",
+                            sample.source, sample.free_bytes, sample.media_reserved_bytes
+                        ),
+                    )
+                }
+            };
             if let Some(cap) = spark_cap {
                 ensure!(
                     cap > 0 && cap <= sample.physical_bytes,
@@ -563,9 +653,9 @@ pub(super) fn moe_spark_budgets(
                 logical_bytes: spark_cap.unwrap_or(sample.physical_bytes),
                 headroom: spark_reserve,
                 baseline: PlanBaseline::Sampled {
-                    free: sample.free_bytes,
+                    free: baseline_free,
                     phase: PlanPhase::Load,
-                    source: sample.source.clone(),
+                    source: baseline_source,
                 },
             });
         }
@@ -1069,6 +1159,7 @@ mod weight_representation_tests {
             },
             candidate: None,
             moe_layers: Some((0..10).collect()),
+            spark_sessions: None,
             draft_budget: 1,
         };
         admitted.validate_layers(&(0..10).collect::<Vec<_>>())?;
@@ -1137,26 +1228,37 @@ mod weight_representation_tests {
         Ok(())
     }
 
+    fn sample_spark_preweight(rank: usize, free_bytes: u64, physical_bytes: u64) -> SparkPreweightSample {
+        SparkPreweightSample {
+            session_id: 0x1000 + rank as u64,
+            device_id: 0,
+            device_name: "NVIDIA GB10".into(),
+            arch: "sm_121".into(),
+            phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PreMediaPreweight,
+            physical_bytes,
+            free_bytes,
+            pre_media_free_bytes: None,
+            media_reserved_bytes: 0,
+            source: format!("measured spark{rank} pre-weight sample"),
+        }
+    }
+
     #[test]
     fn moe_spark_budgets_use_sampled_baseline_when_measured_and_forecast_when_absent() -> Result<()> {
-        use cuteafd_loader::placement::planner::{Baseline as PlanBaseline, Device as PlanDevice, Domain as PlanDomain, Location, Phase as PlanPhase};
+        use cuteafd_loader::placement::{
+            families::qwen4::moe_plan,
+            planner::{Baseline as PlanBaseline, Device as PlanDevice, Domain as PlanDomain, Location, Phase as PlanPhase},
+        };
+        use cuteafd_transport::worker_selection::PreweightSamplePhase;
         // Zero Sparks -> empty budgets.
-        assert!(moe_spark_budgets(0, &[], None, None, 0)?.is_empty());
+        assert!(moe_spark_budgets(0, &[], None, false, None, 0)?.is_empty());
 
         let peers = vec!["ostrich:19441".to_owned(), "dodo:19441".to_owned()];
         let samples = vec![
-            SparkPreweightSample {
-                physical_bytes: 123 << 30,
-                free_bytes: 121 << 30,
-                source: "measured spark0 pre-weight sample".into(),
-            },
-            SparkPreweightSample {
-                physical_bytes: 122 << 30,
-                free_bytes: 120 << 30,
-                source: "measured spark1 pre-weight sample".into(),
-            },
+            sample_spark_preweight(0, 121 << 30, 123 << 30),
+            sample_spark_preweight(1, 120 << 30, 122 << 30),
         ];
-        let sampled = moe_spark_budgets(2, &peers, Some(&samples), Some(118 << 30), 64 << 20)?;
+        let sampled = moe_spark_budgets(2, &peers, Some(&samples), false, Some(118 << 30), 64 << 20)?;
         assert_eq!(sampled.len(), 2);
         for (rank, budget) in sampled.iter().enumerate() {
             assert_eq!(budget.id, format!("spark{rank}"));
@@ -1176,24 +1278,57 @@ mod weight_representation_tests {
                 }
             );
         }
-        // Cap exceeding sampled capacity, wrong sample count, or free > physical must fail closed.
-        assert!(moe_spark_budgets(2, &peers, Some(&samples), Some(125 << 30), 0).is_err());
-        assert!(moe_spark_budgets(2, &peers, Some(&samples[..1]), None, 0).is_err());
-        let invalid_free = vec![SparkPreweightSample {
-            physical_bytes: 100 << 30,
-            free_bytes: 101 << 30,
-            source: "bad".into(),
-        }];
-        assert!(moe_spark_budgets(1, &peers[..1], Some(&invalid_free), None, 0).is_err());
-        let idle_as_total = vec![SparkPreweightSample {
-            physical_bytes: 121 << 30,
-            free_bytes: 121 << 30,
-            source: "idle MemAvailable".into(),
-        }];
-        assert!(moe_spark_budgets(1, &peers[..1], Some(&idle_as_total), None, 0).is_err());
+
+        // Spark 0 PostMediaPreweight reconciles cleanly when `vision_on_spark0 == true`
+        // without double-charging already-resident vision owners.
+        let planned_vision = moe_plan::qwen_spark_vision_resident_bytes()?;
+        let min_reserved = moe_plan::qwen_vision_weight_bytes(moe_plan::QWEN4_MOE_VISION_OUTPUT_WIDTH)
+            + moe_plan::qwen_vision_scratch_bytes(
+                cuteafd_loader::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                moe_plan::QWEN4_MOE_VISION_OUTPUT_WIDTH,
+            );
+        let pre_media_free = 119u64 << 30;
+        let post_media_free = pre_media_free - planned_vision;
+        let mut vision_samples = samples.clone();
+        vision_samples[0].physical_bytes = 121 << 30;
+        vision_samples[0].phase = PreweightSamplePhase::PostMediaPreweight;
+        vision_samples[0].free_bytes = post_media_free;
+        vision_samples[0].pre_media_free_bytes = Some(pre_media_free);
+        vision_samples[0].media_reserved_bytes = min_reserved;
+        let vision_budgets = moe_spark_budgets(2, &peers, Some(&vision_samples), true, None, 64 << 20)?;
+        assert!(matches!(
+            vision_budgets[0].baseline,
+            PlanBaseline::Sampled { free, phase: PlanPhase::Load, .. } if free == pre_media_free
+        ));
+
+        // PostMediaPreweight fails closed when text-only (`vision_on_spark0 == false`) or on rank > 0.
+        assert!(moe_spark_budgets(2, &peers, Some(&vision_samples), false, None, 0).is_err());
+        let mut rank1_media = samples.clone();
+        rank1_media[1].phase = PreweightSamplePhase::PostMediaPreweight;
+        rank1_media[1].pre_media_free_bytes = Some(121 << 30);
+        rank1_media[1].media_reserved_bytes = min_reserved;
+        assert!(moe_spark_budgets(2, &peers, Some(&rank1_media), true, None, 0).is_err());
+
+        // Non-SM121 arch, duplicate/zero session_id, cap exceeding capacity, wrong sample count,
+        // or free >= physical must fail closed.
+        let mut wrong_arch = samples.clone();
+        wrong_arch[0].arch = "sm_120".into();
+        assert!(moe_spark_budgets(2, &peers, Some(&wrong_arch), false, None, 0).is_err());
+        let mut dup_session = samples.clone();
+        dup_session[1].session_id = dup_session[0].session_id;
+        assert!(moe_spark_budgets(2, &peers, Some(&dup_session), false, None, 0).is_err());
+        let mut zero_session = samples.clone();
+        zero_session[0].session_id = 0;
+        assert!(moe_spark_budgets(2, &peers, Some(&zero_session), false, None, 0).is_err());
+        assert!(moe_spark_budgets(2, &peers, Some(&samples), false, Some(125 << 30), 0).is_err());
+        assert!(moe_spark_budgets(2, &peers, Some(&samples[..1]), false, None, 0).is_err());
+        let invalid_free = vec![sample_spark_preweight(0, 101 << 30, 100 << 30)];
+        assert!(moe_spark_budgets(1, &peers[..1], Some(&invalid_free), false, None, 0).is_err());
+        let idle_as_total = vec![sample_spark_preweight(0, 121 << 30, 121 << 30)];
+        assert!(moe_spark_budgets(1, &peers[..1], Some(&idle_as_total), false, None, 0).is_err());
 
         // Missing live samples stay explicitly Baseline::Forecast (never fabricated Sampled).
-        let forecast = moe_spark_budgets(2, &peers, None, None, 0)?;
+        let forecast = moe_spark_budgets(2, &peers, None, false, None, 0)?;
         assert_eq!(forecast.len(), 2);
         for (rank, budget) in forecast.iter().enumerate() {
             assert_eq!(budget.id, format!("spark{rank}"));
@@ -1210,41 +1345,108 @@ mod weight_representation_tests {
     fn moe_spark_preweight_rendezvous_feeds_sampled_phase_load_budgets_and_fails_closed() -> Result<()> {
         use cuteafd_loader::placement::planner::{Baseline as PlanBaseline, Phase as PlanPhase};
         use cuteafd_transport::worker_selection::{
-            receive_worker_selection_with_preweight, PreweightMemorySample, PreweightProbeOnly,
+            generate_worker_session_id, receive_worker_selection_with_preweight,
+            select_model_admission, InstalledModelAdmission, PreweightMemorySample,
+            PreweightProbeOnly, PreweightSamplePhase, WorkerIdentity, WorkerSelection,
         };
+        let snapshot = tempfile::tempdir()?;
+        std::fs::write(snapshot.path().join("config.json"), "{}")?;
+        std::fs::write(snapshot.path().join("model.safetensors.index.json"), r#"{"weight_map":{}}"#)?;
+        let identity = WorkerIdentity::from_snapshot(
+            snapshot.path(),
+            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+            cuteafd_transport::expert::SparkWorld::canonical(2)?,
+        )?;
+        let base_selection = WorkerSelection::new(identity, &[])?
+            .with_model(admission::moe_spark_model(4096, 1, 64)?)?;
+        let dummy_report = |rank: usize| cuteafd_core::ModelAdmissionResponse {
+            rank: rank as u32,
+            resident_bytes: 0,
+            slices: vec![],
+            runtime: cuteafd_core::SparkRuntimeInventory {
+                detail: Default::default(),
+                sample: cuteafd_loader::placement::RuntimeSample {
+                    device: 0,
+                    total_bytes: 121 << 30,
+                    free_bytes: 118 << 30,
+                    context_bytes: 1 << 30,
+                    module_bytes: 0,
+                    sms: 48,
+                    arch: "sm_121".into(),
+                    driver: "580".into(),
+                },
+                workspace_bytes: 0,
+                pinned_workspace_bytes: 0,
+            },
+            mapped_ring_bytes: 0,
+            host_exchange_bytes: 0,
+            row_indices_bytes: 0,
+        };
+
+        // 1. Valid sm_121 probe -> matching session_id WorkerSelection succeeds end-to-end.
         let listeners = [
             std::net::TcpListener::bind("127.0.0.1:0")?,
             std::net::TcpListener::bind("127.0.0.1:0")?,
         ];
-        let peers: Vec<String> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
+        // Hold listener clones across subsequent subtests so the OS cannot recycle
+        // sealed ephemeral loopback ports while process-global PeerSeals stay live.
+        let _keep_sealed_addrs_bound = [listeners[0].try_clone()?, listeners[1].try_clone()?];
+        let addrs: Vec<std::net::SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let peers: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+        let sessions = [generate_worker_session_id(), generate_worker_session_id()];
         let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+            let session_id = sessions[rank];
+            let report = dummy_report(rank);
             std::thread::spawn(move || -> Result<()> {
+                // Connection 1: pre-weight memory probe.
                 let (stream, _) = listener.accept()?;
                 let err = receive_worker_selection_with_preweight(
                     &stream,
                     rank,
                     2,
+                    Some(session_id),
                     std::time::Duration::from_secs(3),
                     Some(|| Ok(PreweightMemorySample {
                         rank,
                         world: 2,
-                        physical_bytes: 121 << 30,
-                        free_bytes: (119 - rank as u64) << 30,
+                        session_id,
+                        device_id: 0,
+                        device_name: "NVIDIA GB10".into(),
+                        arch: "sm_121".into(),
                         sm_major: 12,
                         sm_minor: 1,
+                        phase: PreweightSamplePhase::PreMediaPreweight,
+                        physical_bytes: 121 << 30,
+                        free_bytes: (119 - rank as u64) << 30,
+                        pre_media_free_bytes: None,
+                        media_reserved_bytes: 0,
                         source: format!("live spark{rank} pre-weight rendezvous (sm_121)"),
                     })),
                 ).unwrap_err();
                 assert!(err.is::<PreweightProbeOnly>(), "unexpected worker error: {err:#}");
+
+                // Connection 2: session-bound WorkerSelection on the same live worker.
+                let (mut sel_stream, _) = listener.accept()?;
+                let received = receive_worker_selection_with_preweight(
+                    &sel_stream,
+                    rank,
+                    2,
+                    Some(session_id),
+                    std::time::Duration::from_secs(3),
+                    None::<fn() -> Result<PreweightMemorySample>>,
+                )?;
+                let installed = InstalledModelAdmission::new(rank, received, Some(report))?
+                    .with_session_id(session_id)?;
+                installed.acknowledge(&mut sel_stream)?;
                 Ok(())
             })
         }).collect();
 
         let sampled = probe_moe_spark_preweight_samples(&peers, std::time::Duration::from_secs(3))?;
-        for worker in workers {
-            worker.join().unwrap()?;
-        }
-        let budgets = moe_spark_budgets(2, &peers, Some(&sampled), Some(115 << 30), 64 << 20)?;
+        assert_eq!(sampled[0].session_id, sessions[0]);
+        assert_eq!(sampled[1].session_id, sessions[1]);
+        assert_eq!(sampled[0].arch, "sm_121");
+        let budgets = moe_spark_budgets(2, &peers, Some(&sampled), false, Some(115 << 30), 64 << 20)?;
         assert_eq!(budgets.len(), 2);
         assert_eq!(budgets[0].baseline, PlanBaseline::Sampled {
             free: 119 << 30,
@@ -1257,6 +1459,157 @@ mod weight_representation_tests {
             source: "live spark1 pre-weight rendezvous (sm_121)".into(),
         });
         assert_eq!(budgets[0].logical_bytes, 115 << 30);
+
+        let bound_selection = base_selection
+            .clone()
+            .with_expected_worker_sessions(sampled.iter().map(|s| s.session_id).collect())?;
+        let reports = select_model_admission(&addrs, &bound_selection, std::time::Duration::from_secs(3))?;
+        assert_eq!(reports.len(), 2);
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+
+        // 2. Restarted/stale worker (different session_id on selection vs probe) fails closed!
+        let stale_listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+        ];
+        let stale_addrs: Vec<std::net::SocketAddr> = stale_listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let stale_peers: Vec<String> = stale_addrs.iter().map(ToString::to_string).collect();
+        let probed_sessions = [generate_worker_session_id(), generate_worker_session_id()];
+        let restarted_rank1 = generate_worker_session_id();
+        assert_ne!(restarted_rank1, probed_sessions[1]);
+        let stale_workers: Vec<_> = stale_listeners.into_iter().enumerate().map(|(rank, listener)| {
+            let probed = probed_sessions[rank];
+            let live_at_load = if rank == 1 { restarted_rank1 } else { probed };
+            let report = dummy_report(rank);
+            std::thread::spawn(move || -> Result<()> {
+                let (stream, _) = listener.accept()?;
+                let err = receive_worker_selection_with_preweight(
+                    &stream,
+                    rank,
+                    2,
+                    Some(probed),
+                    std::time::Duration::from_secs(3),
+                    Some(|| Ok(PreweightMemorySample {
+                        rank,
+                        world: 2,
+                        session_id: probed,
+                        device_id: 0,
+                        device_name: "NVIDIA GB10".into(),
+                        arch: "sm_121".into(),
+                        sm_major: 12,
+                        sm_minor: 1,
+                        phase: PreweightSamplePhase::PreMediaPreweight,
+                        physical_bytes: 121 << 30,
+                        free_bytes: 118 << 30,
+                        pre_media_free_bytes: None,
+                        media_reserved_bytes: 0,
+                        source: format!("live spark{rank} sm_121"),
+                    })),
+                ).unwrap_err();
+                assert!(err.is::<PreweightProbeOnly>());
+
+                let (mut sel_stream, _) = listener.accept()?;
+                let res = receive_worker_selection_with_preweight(
+                    &sel_stream,
+                    rank,
+                    2,
+                    Some(live_at_load),
+                    std::time::Duration::from_secs(3),
+                    None::<fn() -> Result<PreweightMemorySample>>,
+                );
+                if rank == 1 {
+                    assert!(res.unwrap_err().to_string().contains("worker session_id mismatch"));
+                } else {
+                    let received = res?;
+                    let installed = InstalledModelAdmission::new(rank, received, Some(report))?
+                        .with_session_id(live_at_load)?;
+                    let _ = installed.acknowledge(&mut sel_stream);
+                }
+                Ok(())
+            })
+        }).collect();
+        let stale_sampled = probe_moe_spark_preweight_samples(&stale_peers, std::time::Duration::from_secs(3))?;
+        let stale_bound = base_selection
+            .with_expected_worker_sessions(stale_sampled.iter().map(|s| s.session_id).collect())?;
+        let err = select_model_admission(&stale_addrs, &stale_bound, std::time::Duration::from_secs(3)).unwrap_err();
+        assert!(err.to_string().contains("worker session_id mismatch"), "unexpected err: {err:#}");
+        for worker in stale_workers {
+            worker.join().unwrap()?;
+        }
+
+        // 3. Non-SM121 worker arch fails closed at probe_moe_spark_preweight_samples!
+        let sm120_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let sm120_peer = vec![sm120_listener.local_addr()?.to_string()];
+        let sm120_worker = std::thread::spawn(move || -> Result<()> {
+            let (stream, _) = sm120_listener.accept()?;
+            let session_id = generate_worker_session_id();
+            let err = receive_worker_selection_with_preweight(
+                &stream,
+                0,
+                1,
+                Some(session_id),
+                std::time::Duration::from_secs(3),
+                Some(|| Ok(PreweightMemorySample {
+                    rank: 0,
+                    world: 1,
+                    session_id,
+                    device_id: 0,
+                    device_name: "NVIDIA RTX PRO 6000".into(),
+                    arch: "sm_120".into(),
+                    sm_major: 12,
+                    sm_minor: 0,
+                    phase: PreweightSamplePhase::PreMediaPreweight,
+                    physical_bytes: 96 << 30,
+                    free_bytes: 94 << 30,
+                    pre_media_free_bytes: None,
+                    media_reserved_bytes: 0,
+                    source: "wrong arch sm_120".into(),
+                })),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+            Ok(())
+        });
+        let arch_err = probe_moe_spark_preweight_samples(&sm120_peer, std::time::Duration::from_secs(3)).unwrap_err();
+        assert!(arch_err.to_string().contains("requires SM121"), "unexpected err: {arch_err:#}");
+        sm120_worker.join().unwrap()?;
+
+        // 4. Wrong/missing phase (PostMediaPreweight without pre_media_free_bytes, or
+        //    PostMediaPreweight returned to a text-only coordinator) fails closed!
+        let bad_phase_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let bad_phase_peer = vec![bad_phase_listener.local_addr()?.to_string()];
+        let bad_phase_worker = std::thread::spawn(move || -> Result<()> {
+            let (stream, _) = bad_phase_listener.accept()?;
+            let session_id = generate_worker_session_id();
+            let err = receive_worker_selection_with_preweight(
+                &stream,
+                0,
+                1,
+                Some(session_id),
+                std::time::Duration::from_secs(3),
+                Some(|| Ok(PreweightMemorySample {
+                    rank: 0,
+                    world: 1,
+                    session_id,
+                    device_id: 0,
+                    device_name: "NVIDIA GB10".into(),
+                    arch: "sm_121".into(),
+                    sm_major: 12,
+                    sm_minor: 1,
+                    phase: PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: 121 << 30,
+                    free_bytes: 117 << 30,
+                    pre_media_free_bytes: None, // missing pre-media baseline!
+                    media_reserved_bytes: 2 << 30,
+                    source: "post-media missing pre-media".into(),
+                })),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+            Ok(())
+        });
+        assert!(probe_moe_spark_preweight_samples(&bad_phase_peer, std::time::Duration::from_secs(3)).is_err());
+        bad_phase_worker.join().unwrap()?;
 
         // Malformed peer address or empty peer list fails closed.
         assert!(probe_moe_spark_preweight_samples(&[], std::time::Duration::from_secs(1)).is_err());
@@ -1692,10 +2045,15 @@ impl Opened {
         } else {
             None
         };
+        let spark_sessions: Option<Vec<u64>> = spark_samples
+            .as_ref()
+            .map(|samples| samples.iter().map(|sample| sample.session_id).collect());
+        let vision_on_spark0 = plan.shape.vision && plan.shape.sparks > 0;
         budgets.extend(moe_spark_budgets(
             plan.shape.sparks,
             &peer_list,
             spark_samples.as_deref(),
+            vision_on_spark0,
             policy.spark_cap,
             cuteafd_loader::placement::reserve::spark(),
         )?);
@@ -1726,7 +2084,7 @@ impl Opened {
                 let (study, geometry) = recipe.diagnostic_load_geometry()?;
                 load_observation::observe_full_loader(devices[0], study.known(), plan.shape.mount_mode, |observe| {
                     let loaded = self.load_moe_owners(args, &plan, push_policy, Default::default(), &devices, &programs,
-                        &geometry.owners, &geometry.placement, &geometry.onboard_layers, |phase, ple|
+                        &geometry.owners, &geometry.placement, &geometry.onboard_layers, None, |phase, ple|
                             observe(phase, ple.map(|ple| ple.mapped().diagnostic_host_backing())))?;
                     ensure!(loaded.hybrid.local_layers == geometry.onboard_layers
                         && loaded.hybrid.transport.is_empty() && loaded.hybrid.mtp.is_none()
@@ -1811,7 +2169,7 @@ impl Opened {
 
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &exec.owners, &exec.placement, &exec.onboard_layers, |_, _| Ok(()))?;
+                &exec.owners, &exec.placement, &exec.onboard_layers, spark_sessions.as_deref(), |_, _| Ok(()))?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context("qwen4_moe", context, pool)?;
         let engine_ranks: Vec<_> = devices
@@ -1889,7 +2247,8 @@ impl Opened {
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
         owners: &[usize], placement: &cuteafd_loader::placement::Placement,
-        onboard_layers: &[usize], mut observe: impl FnMut(&'static str, Option<&ple::PleTable<'a>>) -> Result<()>)
+        onboard_layers: &[usize], spark_sessions: Option<&[u64]>,
+        mut observe: impl FnMut(&'static str, Option<&ple::PleTable<'a>>) -> Result<()>)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -1991,6 +2350,7 @@ impl Opened {
             placement: placement.clone(),
             candidate: None,
             moe_layers: Some(onboard_layers.to_vec()),
+            spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
             draft_budget: usize::from(plan.mtp),
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();

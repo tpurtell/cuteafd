@@ -398,6 +398,100 @@ pub fn qwen_vision_scratch_bytes(tokens: u64, output_width: usize) -> u64 {
     .sum()
 }
 
+fn spark_vision_blas_owner(vision_loc: Location) -> BlasOwners {
+    BlasOwners {
+        name: "Qwen4 MoE 2048-width Spark vision tower".into(),
+        process: "qwen4moe-media-worker-0".into(),
+        thread: "qwen4moe/blas/media".into(),
+        location: vision_loc,
+        gemm: true,
+        lt: false,
+        lifetime: Lifetime::RESIDENT,
+        activation: Activation::always(),
+    }
+}
+
+/// Exact `RESIDENT` bytes charged by `QwenMoe` on Spark 0 for the bundled
+/// 2048-width vision tower: weights arena + scratch arena + SM121 cuBLAS
+/// handle and lazy first-use allowance (`blas_components("sm_121", ...)`).
+pub fn qwen_spark_vision_resident_bytes() -> Result<u64> {
+    let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+    let scratch_bytes =
+        qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
+    let spark0 = Location { device: Device::Spark(0), domain: Domain::Managed };
+    let blas = blas_components(
+        "sm_121",
+        &[spark_vision_blas_owner(spark0)],
+        1,
+        PhaseOrder::TARGET_THEN_DRAFT,
+    )?;
+    let mut blas_bytes = 0u64;
+    for comp in &blas {
+        if let ComponentKind::Allowance(allowance) = &comp.kind {
+            if allowance.lifetime.contains(Phase::Load, PhaseOrder::TARGET_THEN_DRAFT) {
+                blas_bytes = blas_bytes
+                    .checked_add(allowance.bytes)
+                    .context("Spark vision SM121 BLAS byte overflow")?;
+            }
+        }
+    }
+    ensure!(blas_bytes > 0, "Spark vision SM121 BLAS allowance must be nonzero");
+    weights_bytes
+        .checked_add(scratch_bytes)
+        .and_then(|total| total.checked_add(blas_bytes))
+        .context("Spark vision resident byte overflow")
+}
+
+/// Reconcile a `PostMediaPreweight` Spark 0 allocatable memory sample against
+/// the exact `RESIDENT` vision owners charged by `QwenMoe` (`weights + scratch + SM121 BLAS`),
+/// yielding the exact pre-media `Phase::Load` free baseline without double-charging
+/// already-resident media bytes and without ever over-admitting past live post-media free memory.
+///
+/// Physical invariant (zero guessed margins):
+/// - `pre_media_free`: exact allocatable free bytes captured after primary CUDA context bind
+///   and BEFORE `start_encoders(...)`.
+/// - `post_media_free`: exact live allocatable free bytes measured AFTER `start_encoders(...)`
+///   and media upload transient release.
+/// - `media_reserved_bytes`: exact native media reservation returned by `start_encoders(...)`
+///   (must cover at least `weights + scratch`).
+/// - Remaining post-vision capacity (`reconciled_free - planned_vision`) satisfies BOTH:
+///   1. `<= pre_media_free - planned_vision` (so lazy SM121 cuBLAS first-use bytes not yet
+///      materialized in `post_media_free` remain reserved), AND
+///   2. `<= post_media_free` (so any extra real driver overhead or OS `MemAvailable` drop after
+///      `start_encoders(...)` is never over-admitted).
+pub fn reconcile_spark_post_media_preweight_free(
+    physical_bytes: u64,
+    pre_media_free: u64,
+    post_media_free: u64,
+    media_reserved_bytes: u64,
+) -> Result<u64> {
+    ensure!(
+        physical_bytes > 0
+            && pre_media_free > 0
+            && pre_media_free < physical_bytes
+            && post_media_free > 0
+            && post_media_free < physical_bytes,
+        "Spark rank 0 post-media sample bounds invalid (pre_media={pre_media_free}, post_media={post_media_free}, physical={physical_bytes})"
+    );
+    let weights_bytes = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+    let scratch_bytes =
+        qwen_vision_scratch_bytes(crate::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH);
+    let min_reserved = weights_bytes
+        .checked_add(scratch_bytes)
+        .context("Spark vision minimum reservation overflow")?;
+    ensure!(
+        media_reserved_bytes >= min_reserved,
+        "Spark rank 0 post-media reservation ({media_reserved_bytes} B) is smaller than Qwen4 MoE vision tower ledger ({min_reserved} B)"
+    );
+    let planned_vision = qwen_spark_vision_resident_bytes()?;
+    let reconciled = pre_media_free.min(post_media_free.saturating_add(planned_vision));
+    ensure!(
+        reconciled >= planned_vision,
+        "Spark rank 0 reconciled pre-media headroom ({reconciled} B) cannot fit resident vision owners ({planned_vision} B)"
+    );
+    Ok(reconciled)
+}
+
 /// Peak simultaneous stream handles of the single-owner graph-off path.
 fn shared_local_stream_peak(mount: MountMode, host_cache: bool) -> u64 {
     let load = match mount { MountMode::PushGroup => 1 + 1 + 4, MountMode::DirectMount => 1 + 1 };
@@ -1251,16 +1345,7 @@ impl<'a> QwenMoe<'a> {
                     activation: Activation::always(),
                 });
             } else {
-                blas_sm121.push(BlasOwners {
-                    name: "Qwen4 MoE 2048-width Spark vision tower".into(),
-                    process: "qwen4moe-media-worker-0".into(),
-                    thread: "qwen4moe/blas/media".into(),
-                    location: vision_loc,
-                    gemm: true,
-                    lt: false,
-                    lifetime: Lifetime::RESIDENT,
-                    activation: Activation::always(),
-                });
+                blas_sm121.push(spark_vision_blas_owner(vision_loc));
             }
             c.components.push(Component::allocation(
                 weight_alloc,
@@ -4109,6 +4194,184 @@ mod tests {
             .allocations
             .iter()
             .any(|a| a.id == "qwen4moe:fp8.spark.rank0.prefill.scratch" && a.bytes == 5_141_712));
+        Ok(())
+    }
+
+    #[test]
+    fn spark_vision_post_media_reconciliation_avoids_double_charge_and_enforces_exact_one_byte_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let kit = ProgramKit::beside(&manifest).unwrap();
+        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+
+        let s = Shape {
+            rtx: 1,
+            sparks: 5,
+            onboard: Some(0),
+            mtp: true,
+            mtp_on_sparks: false,
+            vision: true,
+            graphs: true,
+            prefill_rows: 4096,
+            decode_rows: DECODE_ROWS,
+            separate_prefill_slot: false,
+            context_pin: Some(32_768),
+            sequences: 8,
+            retained_marks: 4,
+            pool_pin: None,
+            resident_weight_limit: None,
+            host_cache_bytes: None,
+            mount_mode: MountMode::DirectMount,
+            media_cache_bytes: None,
+            kv_format: GqaRowServingLayout::Fp8,
+        };
+
+        // 1. Measure exact per-rank peaks on Spark 0 (vision owner) vs Spark 1 (no vision)
+        //    under the same complete PhysicalReceipts (including Spark graph working sets).
+        let generous = sampled_budgets(&s);
+        let generous_receipts = complete_receipts(&s, &generous, &expert, &core)?;
+        let baseline_study = model.study_with_receipts(&s, generous.clone(), &expert, &core, generous_receipts)?;
+        let spark0_peak = baseline_study
+            .known()
+            .phases
+            .iter()
+            .filter(|p| p.budget == "spark0")
+            .map(|p| p.owned + p.opaque)
+            .max()
+            .context("missing spark0 phases")?;
+        let spark1_peak = baseline_study
+            .known()
+            .phases
+            .iter()
+            .filter(|p| p.budget == "spark1")
+            .map(|p| p.owned + p.opaque)
+            .max()
+            .context("missing spark1 phases")?;
+        let planned_vision = qwen_spark_vision_resident_bytes()?;
+        assert_eq!(
+            spark0_peak.checked_sub(spark1_peak),
+            Some(planned_vision),
+            "Spark 0 vision delta must match qwen_spark_vision_resident_bytes() to the exact byte"
+        );
+        let non_vision_peak = spark0_peak - planned_vision;
+        let min_reserved = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH)
+            + qwen_vision_scratch_bytes(
+                crate::media::QWEN_MAX_IMAGE_TOKENS as u64,
+                QWEN4_MOE_VISION_OUTPUT_WIDTH,
+            );
+
+        // 2. Construct exact-boundary Spark 0 post-media sample: true headroom after retained
+        //    vision owners equals `non_vision_peak + headroom` to the exact single byte.
+        let physical = 121u64 << 30;
+        let headroom = 64u64 << 20;
+        let pre_media_free = spark0_peak + headroom;
+        let post_media_free = non_vision_peak + headroom;
+        assert!(pre_media_free < physical);
+
+        let build_budgets_and_receipts = |spark0_free: u64| -> Result<(Vec<Budget>, PhysicalReceipts)> {
+            let mut budgets = generous.clone();
+            let sp0 = budgets.iter_mut().find(|b| b.id == "spark0").unwrap();
+            sp0.physical_bytes = physical;
+            sp0.logical_bytes = physical;
+            sp0.headroom = headroom;
+            sp0.baseline = Baseline::Sampled {
+                free: spark0_free,
+                phase: Phase::Load,
+                source: "reconciled spark0 post-media pre-weight sample".into(),
+            };
+            let mut owners = complete_owners(&s, &expert, &core);
+            let sp0_receipt = owners.spark_attestations.get_mut(&0).unwrap();
+            sp0_receipt.physical_bytes = physical;
+            sp0_receipt.free_before_weights_bytes = spark0_free;
+            sp0_receipt.occupied_context_and_modules_bytes = physical - spark0_free;
+            let receipts = PhysicalReceipts::record_measured(
+                test_provenance(&s),
+                s.clone(),
+                &expert,
+                &core,
+                &budgets,
+                owners,
+            )?;
+            Ok((budgets, receipts))
+        };
+
+        // Negative control: feeding raw `post_media_free` directly as Phase::Load double-charges
+        // `planned_vision` and falsely refuses admission by `planned_vision` bytes!
+        let (dc_budgets, dc_receipts) = build_budgets_and_receipts(post_media_free)?;
+        let err = model.study_with_receipts(&s, dc_budgets, &expert, &core, dc_receipts).unwrap_err();
+        assert!(
+            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
+            "raw post-media sample should overflow spark0 by double-charging vision: {err:#}"
+        );
+
+        // 3. Reconciled post-media sample admits cleanly at the exact 0-byte-slack boundary
+        //    with complete PhysicalReceipts and zero unqualified gaps!
+        let reconciled = reconcile_spark_post_media_preweight_free(
+            physical,
+            pre_media_free,
+            post_media_free,
+            min_reserved,
+        )?;
+        assert_eq!(reconciled, pre_media_free);
+
+        let (exact_budgets, exact_receipts) = build_budgets_and_receipts(reconciled)?;
+        let recipe = QwenMoe::with_receipts(&model, &s, exact_budgets, &expert, &core, exact_receipts)?;
+        let admitted = recipe.admit()?.into_admission()?;
+        let peak_phase = admitted
+            .phases
+            .iter()
+            .filter(|p| p.budget == "spark0")
+            .max_by_key(|p| p.owned + p.opaque)
+            .unwrap();
+        assert_eq!(
+            peak_phase.owned + peak_phase.opaque,
+            peak_phase.available,
+            "exact boundary Spark 0 must have zero slack and zero double-charge"
+        );
+
+        // 4. 1 byte short in live `post_media_free` (e.g. extra OS/driver occupancy beyond
+        //    planned vision) tightens reconciled baseline by 1 byte and FAILS CLOSED.
+        let tight_post = reconcile_spark_post_media_preweight_free(
+            physical,
+            pre_media_free,
+            post_media_free - 1,
+            min_reserved,
+        )?;
+        assert_eq!(tight_post, pre_media_free - 1);
+        let (tight_budgets, tight_receipts) = build_budgets_and_receipts(tight_post)?;
+        let err = model.study_with_receipts(&s, tight_budgets, &expert, &core, tight_receipts).unwrap_err();
+        assert!(
+            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
+            "1 byte short post-media headroom must fail closed: {err:#}"
+        );
+
+        // 5. Lazy SM121 cuBLAS first-use not yet materialized in `post_media_free` (158,674,944 B
+        //    still appears free in `post_media_free`), while `pre_media_free` is 1 byte short:
+        //    reconciliation MUST stay bounded by `pre_media_free` and FAIL CLOSED!
+        let lazy_post_media_free = post_media_free + 158_674_944 - 1;
+        let lazy_reconciled = reconcile_spark_post_media_preweight_free(
+            physical,
+            pre_media_free - 1,
+            lazy_post_media_free,
+            min_reserved,
+        )?;
+        assert_eq!(lazy_reconciled, pre_media_free - 1);
+        let (lazy_budgets, lazy_receipts) = build_budgets_and_receipts(lazy_reconciled)?;
+        let err = model.study_with_receipts(&s, lazy_budgets, &expert, &core, lazy_receipts).unwrap_err();
+        assert!(
+            err.downcast_ref::<Refusal>().is_some() && err.to_string().contains("spark0"),
+            "1 byte short pre-media headroom with lazy cuBLAS must fail closed: {err:#}"
+        );
+
+        // 6. Under-reported `media_reserved_bytes` (< weights + scratch) fails closed.
+        assert!(reconcile_spark_post_media_preweight_free(
+            physical,
+            pre_media_free,
+            post_media_free,
+            min_reserved - 1,
+        )
+        .is_err());
         Ok(())
     }
 }

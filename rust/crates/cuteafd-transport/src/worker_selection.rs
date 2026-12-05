@@ -67,6 +67,11 @@ pub struct WorkerSelection {
     ranges: Vec<LayerRange>,
     model: Option<ModelAdmission>,
     push_weights: bool,
+    /// Optional per-rank worker process session IDs (`0..world`) captured during
+    /// pre-weight rendezvous. When present, each rank must prove its live worker
+    /// process matches `expected_worker_sessions[rank]` before loading weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_worker_sessions: Option<Vec<u64>>,
 }
 
 /// The same immutable placement seal also fixes every persistent endpoint.
@@ -165,7 +170,14 @@ impl WorkerSelection {
             if let Some(range) = ranges.last_mut().filter(|range| range.end == layer) { range.end = layer.checked_add(1).context("worker layer overflow")?; }
             else { ranges.push(LayerRange { first: layer, end: layer.checked_add(1).context("worker layer overflow")? }); }
         }
-        let selection = Self { version: VERSION, identity, ranges, model: None, push_weights: false };
+        let selection = Self {
+            version: VERSION,
+            identity,
+            ranges,
+            model: None,
+            push_weights: false,
+            expected_worker_sessions: None,
+        };
         selection.validate()?;
         Ok(selection)
     }
@@ -178,9 +190,15 @@ impl WorkerSelection {
     pub fn identity(&self) -> &WorkerIdentity { &self.identity }
     pub fn model(&self) -> Option<&ModelAdmission> { self.model.as_ref() }
     pub fn push_weights(&self) -> bool { self.push_weights }
+    pub fn expected_worker_sessions(&self) -> Option<&[u64]> { self.expected_worker_sessions.as_deref() }
     pub fn with_push_weights(mut self) -> Self { self.push_weights = true; self }
     pub fn with_model(mut self, model: ModelAdmission) -> Result<Self> {
         self.model = Some(model);
+        self.validate()?;
+        Ok(self)
+    }
+    pub fn with_expected_worker_sessions(mut self, sessions: Vec<u64>) -> Result<Self> {
+        self.expected_worker_sessions = Some(sessions);
         self.validate()?;
         Ok(self)
     }
@@ -207,6 +225,22 @@ impl WorkerSelection {
         ensure!(self.ranges.windows(2).all(|pair| pair[0].end < pair[1].first),
             "worker ranges must be sorted, disjoint and coalesced");
         if let Some(model) = &self.model { model.validate(self.geometry())?; }
+        if let Some(sessions) = &self.expected_worker_sessions {
+            ensure!(
+                sessions.len() == self.identity.world as usize,
+                "expected worker session count ({}) differs from world ({})",
+                sessions.len(),
+                self.identity.world
+            );
+            ensure!(
+                sessions.iter().all(|&id| id > 0),
+                "expected worker session IDs must be nonzero"
+            );
+            ensure!(
+                sessions.iter().collect::<std::collections::BTreeSet<_>>().len() == sessions.len(),
+                "expected worker session IDs must be distinct across ranks"
+            );
+        }
         Ok(())
     }
 
@@ -575,6 +609,31 @@ struct Ready {
     selection: WorkerSelection,
     digest: String,
     admission: Option<cuteafd_core::ModelAdmissionResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_session_id: Option<u64>,
+}
+
+/// Generate a unique nonzero per-worker-process session identifier without
+/// external RNG crates, mixing OS randomness (`/dev/urandom`), PID, wall clock,
+/// and a monotonic process-local counter via SHA-256.
+pub fn generate_worker_session_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+    let mut urandom = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut urandom);
+    }
+    hasher.update(urandom);
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let digest = hasher.finalize();
+    let id = u64::from_le_bytes(digest[..8].try_into().expect("sha256 prefix"));
+    if id == 0 { 1 } else { id }
 }
 
 fn write(stream: &mut TcpStream, value: &impl Serialize) -> Result<()> {
@@ -597,18 +656,46 @@ pub struct WorkerSelectionRejected {
 #[error("pre-weight memory probe handled")]
 pub struct PreweightProbeOnly;
 
+/// Exact worker memory lifecycle boundary at which a [`PreweightMemorySample`] was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreweightSamplePhase {
+    /// Captured after primary CUDA context bind, before any media encoders and before expert weights.
+    PreMediaPreweight,
+    /// Captured after retained media encoders started, before expert modules and weights.
+    PostMediaPreweight,
+}
+
 /// Live pre-weight memory sample reported by a Spark worker on its bootstrap
-/// listener after primary CUDA context bind + optional media encoder start and
-/// before any expert weights or worker selection load (`Phase::Load`).
+/// listener before any expert weights or worker selection load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreweightMemorySample {
     pub rank: usize,
     pub world: usize,
-    pub physical_bytes: u64,
-    pub free_bytes: u64,
+    /// Per-worker-process session identifier bound into the subsequent `WorkerSelection`.
+    pub session_id: u64,
+    /// Concrete CUDA device ordinal on the worker host.
+    pub device_id: i32,
+    /// Reported CUDA device name (non-empty).
+    pub device_name: String,
+    /// Normalized SM architecture string (e.g. `"sm_121"`).
+    pub arch: String,
     pub sm_major: u32,
     pub sm_minor: u32,
+    /// Exact sample boundary relative to retained media encoder owners.
+    pub phase: PreweightSamplePhase,
+    pub physical_bytes: u64,
+    /// Live allocatable free bytes at probe time (`pre-media` when `PreMediaPreweight`,
+    /// `post-media` when `PostMediaPreweight`).
+    pub free_bytes: u64,
+    /// Genuine pre-media allocatable free bytes captured after primary CUDA context bind
+    /// and before `start_encoders(...)`. Required (`Some`) when `phase == PostMediaPreweight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_media_free_bytes: Option<u64>,
+    /// Exact media reservation bytes returned by `start_encoders(...)` (0 when no media loaded).
+    #[serde(default)]
+    pub media_reserved_bytes: u64,
     pub source: String,
 }
 
@@ -621,6 +708,31 @@ impl PreweightMemorySample {
             self.world
         );
         ensure!(
+            self.session_id > 0,
+            "Spark rank {} pre-weight sample missing nonzero worker session_id",
+            self.rank
+        );
+        ensure!(
+            self.device_id >= 0,
+            "Spark rank {} pre-weight sample invalid device_id ({})",
+            self.rank,
+            self.device_id
+        );
+        ensure!(
+            !self.device_name.trim().is_empty(),
+            "Spark rank {} pre-weight sample missing device_name",
+            self.rank
+        );
+        ensure!(self.sm_major > 0, "Spark rank {} pre-weight sample missing compute capability", self.rank);
+        let expected_arch = format!("sm_{}{}", self.sm_major, self.sm_minor);
+        ensure!(
+            self.arch == expected_arch,
+            "Spark rank {} pre-weight sample arch {:?} disagrees with compute capability {}",
+            self.rank,
+            self.arch,
+            expected_arch
+        );
+        ensure!(
             self.physical_bytes > 0
                 && self.free_bytes > 0
                 && self.free_bytes < self.physical_bytes,
@@ -629,7 +741,42 @@ impl PreweightMemorySample {
             self.free_bytes,
             self.physical_bytes
         );
-        ensure!(self.sm_major > 0, "Spark rank {} pre-weight sample missing compute capability", self.rank);
+        match self.phase {
+            PreweightSamplePhase::PreMediaPreweight => {
+                ensure!(
+                    self.media_reserved_bytes == 0,
+                    "Spark rank {} PreMediaPreweight sample reported nonzero media_reserved_bytes ({})",
+                    self.rank,
+                    self.media_reserved_bytes
+                );
+                ensure!(
+                    self.pre_media_free_bytes.is_none_or(|pre| pre == self.free_bytes),
+                    "Spark rank {} PreMediaPreweight pre_media_free_bytes ({:?}) disagrees with free_bytes ({})",
+                    self.rank,
+                    self.pre_media_free_bytes,
+                    self.free_bytes
+                );
+            }
+            PreweightSamplePhase::PostMediaPreweight => {
+                ensure!(
+                    self.media_reserved_bytes > 0,
+                    "Spark rank {} PostMediaPreweight sample missing nonzero media_reserved_bytes",
+                    self.rank
+                );
+                let pre = self.pre_media_free_bytes.with_context(|| {
+                    format!(
+                        "Spark rank {} PostMediaPreweight sample missing genuine pre_media_free_bytes",
+                        self.rank
+                    )
+                })?;
+                ensure!(
+                    pre > 0 && pre < self.physical_bytes,
+                    "Spark rank {} PostMediaPreweight pre_media_free_bytes ({pre}) out of physical bounds ({})",
+                    self.rank,
+                    self.physical_bytes
+                );
+            }
+        }
         ensure!(!self.source.trim().is_empty(), "Spark rank {} pre-weight sample missing provenance source", self.rank);
         Ok(())
     }
@@ -672,6 +819,7 @@ pub fn receive_worker_selection(stream: &TcpStream, rank: usize, timeout: Durati
         stream,
         rank,
         0,
+        None,
         timeout,
         None::<fn() -> Result<PreweightMemorySample>>,
     )
@@ -679,10 +827,15 @@ pub fn receive_worker_selection(stream: &TcpStream, rank: usize, timeout: Durati
 
 /// Receive one worker bootstrap control frame, servicing non-destructive fabric
 /// traffic and pre-weight memory probes without leaving the worker's accept loop.
+///
+/// When `worker_session_id` is `Some(local)` and a `WorkerSelection` binds
+/// `expected_worker_sessions`, the worker fails closed if `expected[rank] != local`
+/// (rejecting restarted or swapped workers between preweight probe and load).
 pub fn receive_worker_selection_with_preweight<F>(
     stream: &TcpStream,
     rank: usize,
     world: usize,
+    worker_session_id: Option<u64>,
     timeout: Duration,
     mut sample_preweight: Option<F>,
 ) -> Result<WorkerSelection>
@@ -718,6 +871,13 @@ where
                 .context("Spark worker does not support pre-weight memory rendezvous")?;
             let sample = sampler()?;
             sample.validate(rank, world)?;
+            if let Some(local_session) = worker_session_id {
+                ensure!(
+                    sample.session_id == local_session,
+                    "Spark rank {rank} pre-weight sample session_id ({:#018x}) disagrees with worker session ({local_session:#018x})",
+                    sample.session_id
+                );
+            }
             Ok(PreweightResponse { message: "spark_preweight_sample".into(), sample })
         })();
         match reply {
@@ -730,27 +890,81 @@ where
         }
         return Err(PreweightProbeOnly.into());
     }
-    let start: Start = serde_json::from_value(value)?;
-    ensure!(start.message == "worker_selection_start", "worker requires coordinator placement handshake");
-    ensure!(start.rank == rank && rank < start.selection.identity.world as usize, "worker selection rank mismatch");
-    start.selection.validate()?;
-    ensure!(start.digest == start.selection.digest()?, "worker selection digest mismatch");
-    let admission_timeout = Duration::from_millis(start.admission_timeout_ms);
-    ensure!(!admission_timeout.is_zero()
-        && std::time::Instant::now().checked_add(admission_timeout).is_some(),
-        "invalid coordinator admission timeout");
+    let parsed = (|| -> Result<(WorkerSelection, Duration)> {
+        let start: Start = serde_json::from_value(value)?;
+        ensure!(start.message == "worker_selection_start", "worker requires coordinator placement handshake");
+        ensure!(start.rank == rank && rank < start.selection.identity.world as usize, "worker selection rank mismatch");
+        start.selection.validate()?;
+        ensure!(start.digest == start.selection.digest()?, "worker selection digest mismatch");
+        if let Some(expected_sessions) = start.selection.expected_worker_sessions() {
+            let expected = *expected_sessions
+                .get(rank)
+                .context("expected worker session missing for rank")?;
+            let actual = worker_session_id.context(
+                "coordinator bound worker selection to a pre-weight session_id, but worker lacks a session identity",
+            )?;
+            ensure!(
+                actual == expected,
+                "worker session_id mismatch for rank {rank}: coordinator probed {expected:#018x}, live worker is {actual:#018x} (restarted or swapped worker)"
+            );
+        }
+        let admission_timeout = Duration::from_millis(start.admission_timeout_ms);
+        ensure!(!admission_timeout.is_zero()
+            && std::time::Instant::now().checked_add(admission_timeout).is_some(),
+            "invalid coordinator admission timeout");
+        Ok((start.selection, admission_timeout))
+    })();
+    let (selection, admission_timeout) = match parsed {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = reject_worker_selection(&mut stream.try_clone()?, &error);
+            return Err(error);
+        }
+    };
     // Selection parsing is short; checkpoint planning/loading has the explicit
     // coordinator bound, not the inherited bootstrap read timeout.
     stream.set_read_timeout(Some(admission_timeout))?;
     stream.set_write_timeout(Some(admission_timeout))?;
-    Ok(start.selection)
+    Ok(selection)
 }
 
 pub fn acknowledge_model_admission(stream: &mut TcpStream, rank: usize, selection: &WorkerSelection,
     admission: Option<&cuteafd_core::ModelAdmissionResponse>) -> Result<()> {
+    acknowledge_model_admission_with_session(stream, rank, selection, admission, None)
+}
+
+pub fn acknowledge_model_admission_with_session(
+    stream: &mut TcpStream,
+    rank: usize,
+    selection: &WorkerSelection,
+    admission: Option<&cuteafd_core::ModelAdmissionResponse>,
+    worker_session_id: Option<u64>,
+) -> Result<()> {
     validate_admission_response(selection, rank, admission)?;
-    write(stream, &Ready { message: "worker_selection_ready".into(), rank,
-        selection: selection.clone(), digest: selection.digest()?, admission: admission.cloned() })
+    if let Some(session_id) = worker_session_id {
+        ensure!(session_id > 0, "worker_selection_ready session_id must be nonzero");
+        if let Some(expected_sessions) = selection.expected_worker_sessions() {
+            let expected = *expected_sessions
+                .get(rank)
+                .context("expected worker session missing for rank")?;
+            ensure!(
+                session_id == expected,
+                "worker_selection_ready session_id ({session_id:#018x}) differs from bound session ({expected:#018x})"
+            );
+        }
+    } else if selection.expected_worker_sessions().is_some() {
+        anyhow::bail!(
+            "worker_selection_ready requires worker_session_id when selection binds expected_worker_sessions"
+        );
+    }
+    write(stream, &Ready {
+        message: "worker_selection_ready".into(),
+        rank,
+        selection: selection.clone(),
+        digest: selection.digest()?,
+        admission: admission.cloned(),
+        worker_session_id,
+    })
 }
 
 fn validate_admission_response(selection: &WorkerSelection, rank: usize,
@@ -842,6 +1056,10 @@ pub fn probe_preweight_memory(peers: &[SocketAddr], timeout: Duration) -> Result
                 .map_err(|_| anyhow::anyhow!("Spark rank {rank} pre-weight rendezvous thread panicked"))??;
             samples.push(sample);
         }
+        ensure!(
+            samples.iter().map(|s| s.session_id).collect::<std::collections::BTreeSet<_>>().len() == samples.len(),
+            "duplicate Spark worker session_id reported across distinct ranks in pre-weight rendezvous"
+        );
         Ok(samples)
     })
 }
@@ -896,7 +1114,7 @@ pub(crate) fn reserve_peer_endpoint(peer: SocketAddr, shape: &crate::SparkSessio
         ensure!(endpoint.is_none(), "explicit endpoint requires typed ModelAdmission");
         return Ok(None);
     };
-    let installed = InstalledModelAdmission { rank: 0, endpoints: endpoints.clone(), report: None };
+    let installed = InstalledModelAdmission { rank: 0, endpoints: endpoints.clone(), report: None, session_id: None };
     if let Some(index) = endpoint {
         let spec = model.endpoints.get(index as usize)
             .context("explicit endpoint index outside ModelAdmission")?;
@@ -1011,6 +1229,16 @@ impl PendingModelAdmission {
                 let ready: Ready = read(&stream)?;
                 ensure!(ready.message == "worker_selection_ready" && ready.rank == rank && &ready.selection == selection
                     && ready.digest == selection.digest()?, "worker loaded-set acknowledgment mismatch for rank {rank}");
+                if let Some(expected_sessions) = selection.expected_worker_sessions() {
+                    let expected = *expected_sessions
+                        .get(rank)
+                        .context("expected worker session missing for rank")?;
+                    ensure!(
+                        ready.worker_session_id == Some(expected),
+                        "worker_selection_ready session_id mismatch for rank {rank}: expected {expected:#018x}, got {:?}",
+                        ready.worker_session_id
+                    );
+                }
                 validate_admission_response(selection, rank, ready.admission.as_ref())?;
                 Ok(ready.admission)
             })).collect::<Vec<_>>();
@@ -1062,6 +1290,7 @@ pub struct InstalledModelAdmission {
     rank: usize,
     endpoints: std::sync::Arc<EndpointSet>,
     report: Option<cuteafd_core::ModelAdmissionResponse>,
+    session_id: Option<u64>,
 }
 
 struct EndpointSet {
@@ -1077,12 +1306,28 @@ impl InstalledModelAdmission {
         validate_admission_response(&selection, rank, report.as_ref())?;
         Ok(Self { rank, endpoints: std::sync::Arc::new(EndpointSet {
             selection, used: std::sync::atomic::AtomicUsize::new(0),
-        }), report })
+        }), report, session_id: None })
     }
 
+    pub fn with_session_id(mut self, session_id: u64) -> Result<Self> {
+        ensure!(session_id > 0, "installed worker session_id must be nonzero");
+        if let Some(expected_sessions) = self.endpoints.selection.expected_worker_sessions() {
+            let expected = *expected_sessions
+                .get(self.rank)
+                .context("expected worker session missing for rank")?;
+            ensure!(
+                session_id == expected,
+                "installed worker session_id ({session_id:#018x}) differs from bound session ({expected:#018x})"
+            );
+        }
+        self.session_id = Some(session_id);
+        Ok(self)
+    }
+
+    pub fn session_id(&self) -> Option<u64> { self.session_id }
     pub fn selection(&self) -> &WorkerSelection { &self.endpoints.selection }
     pub fn acknowledge(&self, stream: &mut TcpStream) -> Result<()> {
-        acknowledge_model_admission(stream, self.rank, self.selection(), self.report.as_ref())
+        acknowledge_model_admission_with_session(stream, self.rank, self.selection(), self.report.as_ref(), self.session_id)
     }
     pub(crate) fn acknowledge_repeat(&self, stream: &mut TcpStream, value: serde_json::Value) -> Result<()> {
         let start: Start = serde_json::from_value(value)?;
@@ -2037,7 +2282,7 @@ mod tests {
         receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
         write(&mut stream, &Ready { message: "worker_selection_ready".into(), rank: 1,
             selection: selection.clone(), digest: selection.digest()?,
-            admission: Some(admission_report(&selection)) })?;
+            admission: Some(admission_report(&selection)), worker_session_id: None })?;
         assert!(pending.wait().is_err());
         assert!(peer_selection_digest(peer)?.is_none());
         Ok(())
@@ -2065,7 +2310,7 @@ mod tests {
                 report.mapped_ring_bytes = echoed.model().unwrap().ring_bytes(geometry)? as u64;
             } else { report.mapped_ring_bytes /= 2; }
             write(&mut stream, &Ready { message: "worker_selection_ready".into(), rank: 0,
-                digest: echoed.digest()?, selection: echoed, admission: Some(report) })?;
+                digest: echoed.digest()?, selection: echoed, admission: Some(report), worker_session_id: None })?;
             assert!(pending.wait().is_err());
             assert!(peer_selection_digest(peer)?.is_none());
         }
@@ -2394,6 +2639,25 @@ mod tests {
         assert!(reply["sample"].is_object());
     }
 
+    fn test_preweight_sample(rank: usize, world: usize, session_id: u64) -> PreweightMemorySample {
+        PreweightMemorySample {
+            rank,
+            world,
+            session_id,
+            device_id: 0,
+            device_name: "NVIDIA GB10".into(),
+            arch: "sm_121".into(),
+            sm_major: 12,
+            sm_minor: 1,
+            phase: PreweightSamplePhase::PreMediaPreweight,
+            physical_bytes: 121 << 30,
+            free_bytes: (118 - rank as u64) << 30,
+            pre_media_free_bytes: None,
+            media_reserved_bytes: 0,
+            source: format!("test spark{rank} sm_121"),
+        }
+    }
+
     #[test]
     fn preweight_memory_rendezvous_returns_rank_ordered_samples_and_keeps_bootstrap_alive() -> Result<()> {
         let listeners = [
@@ -2401,7 +2665,10 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0")?,
         ];
         let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let sessions = [generate_worker_session_id(), generate_worker_session_id()];
+        assert_ne!(sessions[0], sessions[1]);
         let handles: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+            let session_id = sessions[rank];
             std::thread::spawn(move || -> Result<()> {
                 // Service first pre-weight probe, then a second probe on the same listener
                 // to prove the worker accept loop remains intact for worker_selection_start.
@@ -2411,16 +2678,9 @@ mod tests {
                         &server,
                         rank,
                         2,
+                        Some(session_id),
                         Duration::from_secs(3),
-                        Some(|| Ok(PreweightMemorySample {
-                            rank,
-                            world: 2,
-                            physical_bytes: 121 << 30,
-                            free_bytes: (118 - rank as u64) << 30,
-                            sm_major: 12,
-                            sm_minor: 1,
-                            source: format!("test spark{rank} sm_121"),
-                        })),
+                        Some(|| Ok(test_preweight_sample(rank, 2, session_id))),
                     ).unwrap_err();
                     assert!(err.is::<PreweightProbeOnly>(), "unexpected error: {err:#}");
                 }
@@ -2431,12 +2691,135 @@ mod tests {
         for _ in 0..2 {
             let samples = probe_preweight_memory(&peers, Duration::from_secs(3))?;
             assert_eq!(samples.len(), 2);
-            assert_eq!((samples[0].rank, samples[0].free_bytes), (0, 118 << 30));
-            assert_eq!((samples[1].rank, samples[1].free_bytes), (1, 117 << 30));
+            assert_eq!((samples[0].rank, samples[0].free_bytes, samples[0].session_id), (0, 118 << 30, sessions[0]));
+            assert_eq!((samples[1].rank, samples[1].free_bytes, samples[1].session_id), (1, 117 << 30, sessions[1]));
+            assert_eq!(samples[0].arch, "sm_121");
+            assert_eq!(samples[0].phase, PreweightSamplePhase::PreMediaPreweight);
         }
         for handle in handles {
             handle.join().unwrap()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn preweight_probe_session_id_binds_subsequent_worker_selection_and_rejects_restarted_worker() -> Result<()> {
+        // 1. Valid probe -> matching session_id selection + Ready acknowledgement succeeds.
+        let owner = TestPeerOwner::bind(1)?;
+        let peer = owner.peers[0];
+        let session_id = generate_worker_session_id();
+        let base_selection = admission_selection();
+        let worker_report = admission_report(&base_selection);
+        let listener = owner.listeners[0].try_clone()?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let (probe_stream, _) = listener.accept()?;
+            let err = receive_worker_selection_with_preweight(
+                &probe_stream,
+                0,
+                1,
+                Some(session_id),
+                Duration::from_secs(3),
+                Some(|| Ok(test_preweight_sample(0, 1, session_id))),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+
+            let (mut sel_stream, _) = listener.accept()?;
+            let received = receive_worker_selection_with_preweight(
+                &sel_stream,
+                0,
+                1,
+                Some(session_id),
+                Duration::from_secs(3),
+                None::<fn() -> Result<PreweightMemorySample>>,
+            )?;
+            let installed = InstalledModelAdmission::new(0, received, Some(worker_report))?
+                .with_session_id(session_id)?;
+            installed.acknowledge(&mut sel_stream)?;
+            Ok(())
+        });
+
+        let samples = probe_preweight_memory(&[peer], Duration::from_secs(3))?;
+        assert_eq!(samples[0].session_id, session_id);
+        let bound_selection = base_selection
+            .clone()
+            .with_expected_worker_sessions(vec![samples[0].session_id])?;
+        let reports = select_model_admission(&[peer], &bound_selection, Duration::from_secs(3))?;
+        assert_eq!(reports.len(), 1);
+        worker.join().unwrap()?;
+
+        // 2. Restarted/stale worker (different session_id on selection vs probe) fails closed!
+        let stale_owner = TestPeerOwner::bind(1)?;
+        let stale_peer = stale_owner.peers[0];
+        let probed_session = generate_worker_session_id();
+        let restarted_session = generate_worker_session_id();
+        assert_ne!(probed_session, restarted_session);
+        let stale_listener = stale_owner.listeners[0].try_clone()?;
+        let stale_worker = std::thread::spawn(move || -> Result<()> {
+            // First connection: original worker answers preweight probe.
+            let (probe_stream, _) = stale_listener.accept()?;
+            let err = receive_worker_selection_with_preweight(
+                &probe_stream,
+                0,
+                1,
+                Some(probed_session),
+                Duration::from_secs(3),
+                Some(|| Ok(test_preweight_sample(0, 1, probed_session))),
+            ).unwrap_err();
+            assert!(err.is::<PreweightProbeOnly>());
+
+            // Second connection: worker restarted with a brand-new session_id!
+            let (sel_stream, _) = stale_listener.accept()?;
+            let err = receive_worker_selection_with_preweight(
+                &sel_stream,
+                0,
+                1,
+                Some(restarted_session),
+                Duration::from_secs(3),
+                None::<fn() -> Result<PreweightMemorySample>>,
+            ).unwrap_err();
+            assert!(err.to_string().contains("worker session_id mismatch"), "unexpected err: {err:#}");
+            Ok(())
+        });
+
+        let samples = probe_preweight_memory(&[stale_peer], Duration::from_secs(3))?;
+        assert_eq!(samples[0].session_id, probed_session);
+        let bound_selection = base_selection
+            .clone()
+            .with_expected_worker_sessions(vec![samples[0].session_id])?;
+        let err = select_model_admission(&[stale_peer], &bound_selection, Duration::from_secs(3)).unwrap_err();
+        assert!(err.to_string().contains("worker session_id mismatch"), "unexpected coordinator err: {err:#}");
+        assert!(peer_selection_digest(stale_peer)?.is_none(), "rejected stale worker must never publish peer seal");
+        stale_worker.join().unwrap()?;
+
+        // 3. Ready reply missing worker_session_id when selection binds expected_worker_sessions fails closed!
+        let missing_owner = TestPeerOwner::bind(1)?;
+        let missing_peer = missing_owner.peers[0];
+        let missing_session = generate_worker_session_id();
+        let bound_missing = base_selection
+            .clone()
+            .with_expected_worker_sessions(vec![missing_session])?;
+        let pending = start_model_admission(&[missing_peer], &bound_missing, Duration::from_secs(3))?;
+        let (mut stream, _) = missing_owner.listeners[0].accept()?;
+        let received = receive_worker_selection_with_preweight(
+            &stream,
+            0,
+            1,
+            Some(missing_session),
+            Duration::from_secs(3),
+            None::<fn() -> Result<PreweightMemorySample>>,
+        )?;
+        // Deliberately send a malformed Ready without worker_session_id.
+        write(&mut stream, &Ready {
+            message: "worker_selection_ready".into(),
+            rank: 0,
+            digest: received.digest()?,
+            selection: received,
+            admission: Some(admission_report(&bound_missing)),
+            worker_session_id: None,
+        })?;
+        let err = pending.wait().unwrap_err();
+        assert!(err.to_string().contains("session_id mismatch"), "unexpected err: {err:#}");
+        assert!(peer_selection_digest(missing_peer)?.is_none());
         Ok(())
     }
 
@@ -2452,20 +2835,14 @@ mod tests {
         let worker_addr = worker_listener.local_addr()?;
         let server_thread = std::thread::spawn(move || -> Result<()> {
             let (server, _) = worker_listener.accept()?;
+            let session_id = generate_worker_session_id();
             let err = receive_worker_selection_with_preweight(
                 &server,
                 1, // worker thinks it is rank 1, coordinator asks for rank 0
                 1,
+                Some(session_id),
                 Duration::from_secs(3),
-                Some(|| Ok(PreweightMemorySample {
-                    rank: 1,
-                    world: 1,
-                    physical_bytes: 121 << 30,
-                    free_bytes: 118 << 30,
-                    sm_major: 12,
-                    sm_minor: 1,
-                    source: "test".into(),
-                })),
+                Some(|| Ok(test_preweight_sample(1, 1, session_id))),
             ).unwrap_err();
             assert!(err.is::<PreweightProbeOnly>());
             Ok(())
@@ -2473,33 +2850,80 @@ mod tests {
         assert!(probe_preweight_memory(&[worker_addr], Duration::from_secs(3)).is_err());
         server_thread.join().unwrap()?;
 
-        // 3. Invalid sample (free >= physical) fails closed on both worker and coordinator.
-        let bad_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let bad_addr = bad_listener.local_addr()?;
-        let bad_thread = std::thread::spawn(move || -> Result<()> {
-            let (server, _) = bad_listener.accept()?;
-            let err = receive_worker_selection_with_preweight(
-                &server,
-                0,
-                1,
-                Duration::from_secs(3),
-                Some(|| Ok(PreweightMemorySample {
-                    rank: 0,
-                    world: 1,
-                    physical_bytes: 121 << 30,
-                    free_bytes: 121 << 30, // invalid: free == physical
-                    sm_major: 12,
-                    sm_minor: 1,
-                    source: "bad".into(),
-                })),
-            ).unwrap_err();
-            assert!(err.is::<PreweightProbeOnly>());
-            Ok(())
-        });
-        assert!(probe_preweight_memory(&[bad_addr], Duration::from_secs(3)).is_err());
-        bad_thread.join().unwrap()?;
+        // 3. Invalid samples (free >= physical, mismatched arch, missing pre_media_free_bytes on
+        //    PostMediaPreweight, nonzero media_reserved on PreMediaPreweight) fail closed.
+        let mut bad_samples = vec![
+            PreweightMemorySample { free_bytes: 121 << 30, ..test_preweight_sample(0, 1, 11) },
+            PreweightMemorySample { arch: "sm_120".into(), ..test_preweight_sample(0, 1, 12) },
+            PreweightMemorySample { session_id: 0, ..test_preweight_sample(0, 1, 13) },
+            PreweightMemorySample { device_name: "   ".into(), ..test_preweight_sample(0, 1, 14) },
+            PreweightMemorySample {
+                phase: PreweightSamplePhase::PostMediaPreweight,
+                pre_media_free_bytes: None,
+                media_reserved_bytes: 2 << 30,
+                ..test_preweight_sample(0, 1, 15)
+            },
+            PreweightMemorySample {
+                phase: PreweightSamplePhase::PostMediaPreweight,
+                pre_media_free_bytes: Some(119 << 30),
+                media_reserved_bytes: 0,
+                ..test_preweight_sample(0, 1, 16)
+            },
+            PreweightMemorySample {
+                phase: PreweightSamplePhase::PreMediaPreweight,
+                media_reserved_bytes: 1 << 20,
+                ..test_preweight_sample(0, 1, 17)
+            },
+        ];
+        for bad in bad_samples.drain(..) {
+            let bad_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let bad_addr = bad_listener.local_addr()?;
+            let session_id = bad.session_id;
+            let bad_thread = std::thread::spawn(move || -> Result<()> {
+                let (server, _) = bad_listener.accept()?;
+                let err = receive_worker_selection_with_preweight(
+                    &server,
+                    0,
+                    1,
+                    (session_id > 0).then_some(session_id),
+                    Duration::from_secs(3),
+                    Some(|| Ok(bad.clone())),
+                ).unwrap_err();
+                assert!(err.is::<PreweightProbeOnly>());
+                Ok(())
+            });
+            assert!(probe_preweight_memory(&[bad_addr], Duration::from_secs(3)).is_err());
+            bad_thread.join().unwrap()?;
+        }
 
-        // 4. Unreachable peer fails closed within timeout.
+        // 4. Duplicate session_id across two distinct Spark ranks fails closed on coordinator.
+        let dup_listeners = [
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+            std::net::TcpListener::bind("127.0.0.1:0")?,
+        ];
+        let dup_peers: Vec<SocketAddr> = dup_listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let dup_handles: Vec<_> = dup_listeners.into_iter().enumerate().map(|(rank, listener)| {
+            std::thread::spawn(move || -> Result<()> {
+                let (server, _) = listener.accept()?;
+                let err = receive_worker_selection_with_preweight(
+                    &server,
+                    rank,
+                    2,
+                    Some(0xDEAD_BEEF),
+                    Duration::from_secs(3),
+                    Some(|| Ok(test_preweight_sample(rank, 2, 0xDEAD_BEEF))),
+                ).unwrap_err();
+                assert!(err.is::<PreweightProbeOnly>());
+                Ok(())
+            })
+        }).collect();
+        let dup_err = probe_preweight_memory(&dup_peers, Duration::from_secs(3)).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate Spark worker session_id"), "unexpected err: {dup_err:#}");
+        for handle in dup_handles {
+            handle.join().unwrap()?;
+        }
+
+        // 5. Unreachable peer fails closed within timeout.
         let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
         let closed_addr = closed.local_addr()?;
         drop(closed);

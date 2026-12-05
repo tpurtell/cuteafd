@@ -192,7 +192,14 @@ fn run_empty_selection(listener: TcpListener, rank: usize,
     for accepted in listener.incoming() {
         let mut stream = accepted?;
         let result = (|| -> Result<()> {
-            let repeated = cuteafd_transport::worker_selection::receive_worker_selection(&stream, rank, Duration::from_secs(30))?;
+            let repeated = cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
+                &stream,
+                rank,
+                0,
+                installed.session_id(),
+                Duration::from_secs(30),
+                None::<fn() -> Result<cuteafd_transport::worker_selection::PreweightMemorySample>>,
+            )?;
             ensure!(&repeated == installed.selection(), "empty worker selection is immutable until restart");
             installed.acknowledge(&mut stream)
         })();
@@ -316,15 +323,41 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // Bind its runtime primary context on this execution owner before warming
     // any backend's modules, even when the optional census is disabled.
     library.cuda_set_device(library.cuda_get_device()?)?;
+    library.cuda_device_synchronize()?;
     if census.enabled() {
-        library.cuda_device_synchronize()?;
         census.sample("after_context_before_media", Some(&library))?;
     }
+    // Unique per-worker-process session identity and genuine pre-media allocatable
+    // baseline captured after primary CUDA context bind and BEFORE any retained
+    // media encoder allocates weights, scratch, or cuBLAS state.
+    let worker_session_id = cuteafd_transport::worker_selection::generate_worker_session_id();
+    let worker_device_id = library.cuda_get_device()?;
+    let worker_device_info = library.cuda_device_info(worker_device_id)?;
+    let worker_sm_major = u32::try_from(worker_device_info.compute_capability_major)?;
+    let worker_sm_minor = u32::try_from(worker_device_info.compute_capability_minor)?;
+    let worker_arch = format!("sm_{worker_sm_major}{worker_sm_minor}");
+    let worker_device_name = {
+        // SAFETY: the native info call NUL-terminates every fixed-width string field.
+        let raw = unsafe { std::ffi::CStr::from_ptr(worker_device_info.name.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if raw.is_empty() { format!("cuda:{worker_device_id}") } else { raw }
+    };
+    let pre_media_allocatable = library
+        .cuda_allocatable_memory_info()
+        .context("query Spark pre-media allocatable memory")?;
     // The vision owner loads in this process/device's primary CUDA context,
     // never beside expertd in a second process. Charge it before expert admission.
     let (_encoder, _audio_encoder, reserved) = crate::shared::vision::worker::start_encoders(
         config.encoder.as_ref(), config.audio_encoder.as_ref(), &view,
         config.library.clone(), config.device_budget as u64)?;
+    let media_loaded = _encoder.is_some() || _audio_encoder.is_some();
+    if media_loaded {
+        // Drop media upload transients before serving any post-media pre-weight
+        // rendezvous sample so live headroom reflects only retained media owners.
+        library.release_sync_h2d_staging()?;
+    }
     census.sample("after_media_owners_before_expert_bootstrap", None)?;
     config.device_budget = config.device_budget.checked_sub(usize::try_from(reserved)?)
         .context("media reservation exceeds Spark budget")?;
@@ -333,7 +366,16 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let (listener, mut stream, selection) = {
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
-        tracing::info!(rank = config.rank, world = config.world, "native worker bootstrap ready");
+        tracing::info!(
+            rank = config.rank,
+            world = config.world,
+            session_id = format_args!("{worker_session_id:#018x}"),
+            arch = %worker_arch,
+            device = worker_device_id,
+            media_loaded,
+            media_reserved_bytes = reserved,
+            "native worker bootstrap ready"
+        );
         let deadline = Instant::now() + Duration::from_secs(1200);
         let (mut stream, selection) = loop {
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
@@ -342,22 +384,48 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     &stream,
                     config.rank,
                     config.world,
+                    Some(worker_session_id),
                     deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30)),
                     Some(|| {
                         let (free, total) = library.cuda_allocatable_memory_info()
                             .context("query Spark allocatable pre-weight memory")?;
-                        let device_id = library.cuda_get_device()?;
-                        let info = library.cuda_device_info(device_id)?;
+                        let (phase, pre_media_free_bytes, media_reserved_bytes) = if media_loaded {
+                            ensure!(
+                                total == pre_media_allocatable.1,
+                                "Spark rank {} physical capacity changed across media load ({} -> {})",
+                                config.rank,
+                                pre_media_allocatable.1,
+                                total
+                            );
+                            (
+                                cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                                Some(pre_media_allocatable.0 as u64),
+                                reserved,
+                            )
+                        } else {
+                            (
+                                cuteafd_transport::worker_selection::PreweightSamplePhase::PreMediaPreweight,
+                                None,
+                                0,
+                            )
+                        };
                         Ok(cuteafd_transport::worker_selection::PreweightMemorySample {
                             rank: config.rank,
                             world: config.world,
+                            session_id: worker_session_id,
+                            device_id: worker_device_id,
+                            device_name: worker_device_name.clone(),
+                            arch: worker_arch.clone(),
+                            sm_major: worker_sm_major,
+                            sm_minor: worker_sm_minor,
+                            phase,
                             physical_bytes: total as u64,
                             free_bytes: free as u64,
-                            sm_major: u32::try_from(info.compute_capability_major)?,
-                            sm_minor: u32::try_from(info.compute_capability_minor)?,
+                            pre_media_free_bytes,
+                            media_reserved_bytes,
                             source: format!(
-                                "live spark{} pre-weight rendezvous (sm_{}{}, allocatable {free}/{total})",
-                                config.rank, info.compute_capability_major, info.compute_capability_minor
+                                "live spark{} pre-weight rendezvous ({worker_arch}, {worker_device_name}, session={worker_session_id:#018x}, phase={phase:?}, allocatable {free}/{total})",
+                                config.rank
                             ),
                         })
                     }),
@@ -398,7 +466,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None)?,
                         mapped_ring_bytes: 0, host_exchange_bytes: 0, row_indices_bytes: 0 })
                 };
-                cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)
+                cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
+                    .with_session_id(worker_session_id)
             })();
             let installed = match installed {
                 Ok(installed) => installed,
@@ -585,7 +654,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     row_indices_bytes: u64::try_from(row_indices.capacity().checked_mul(std::mem::size_of::<u32>())
                         .context("worker row index extent overflow")?)? })
             };
-            cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)
+            cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
+                .with_session_id(worker_session_id)
         })();
         let installed = match reported {
             Ok(installed) => installed,

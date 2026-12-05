@@ -336,16 +336,28 @@ impl Opened {
         let mut transport = Vec::new();
         if !remote.is_empty() {
             let peers = parse_peers(args)?;
+            let sessions = admitted
+                .spark_sessions
+                .as_ref()
+                .context("Qwen4 MoE remote Spark admission requires probed worker session IDs")?;
+            ensure!(
+                sessions.len() == peers.len(),
+                "Qwen4 MoE probed Spark session count ({}) differs from peer count ({})",
+                sessions.len(),
+                peers.len()
+            );
             let working = cuteafd_loader::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(source,
                 cuteafd_loader::plan::checkpoint::CoreView::Original)?;
             // Each rank loads its own unit-major arena (pushed on SparkNest, else mounted);
-            // admission reconciles every rank's reported arena bytes and sealed unit-map
-            // slices before any link connects.
+            // admission binds the probed worker session_ids and reconciles every rank's
+            // reported arena bytes and sealed unit-map slices before any link connects.
             crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
                 super::admission::moe_spark_model(rows, prefill.waves,
-                    decode_rows)?)?.select(&peers)?;
+                    decode_rows)?)?
+                .with_expected_worker_sessions(sessions.clone())?
+                .select(&peers)?;
             transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
         }
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
