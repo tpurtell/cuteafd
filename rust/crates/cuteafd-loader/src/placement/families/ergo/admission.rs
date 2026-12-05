@@ -1940,6 +1940,17 @@ mod tests {
                 .find(|b| b.backing == backing).map(|b| b.requests.clone()),
             _ => None,
         }).collect::<Vec<_>>();
+        // A backing is tailed exactly when its real requests leave SM120 slack;
+        // block-aligned requests (e.g. 32 MiB TP2 slots) add no tail.
+        let expect_tail = |id: &str, requests: Vec<u64>| {
+            let slack = independent_backing_slack(requests.iter().copied()).unwrap();
+            let listed = tails(id);
+            if slack == 0 {
+                assert!(listed.is_empty(), "{id} tailed with zero slack");
+            } else {
+                assert_eq!(listed, vec![requests], "{id} backing tail");
+            }
+        };
         let full_layers = cfg.attention.iter().filter(|kind| **kind == ErgoAttention::Full).count() as u64;
         for gpu in 0..2 {
             // ONE packed KV pool, no per-layer KV owners.
@@ -1958,11 +1969,9 @@ mod tests {
             let (_, rings) = owner(&format!("ergo.rings.{gpu}")).unwrap();
             for id in ["rings", "lane_planes", "step_tables", "marks"] {
                 let (_, t) = owner(&format!("ergo.{id}.{gpu}")).unwrap();
-                let listed = tails(&t.id);
-                assert!(listed.len() <= 1, "{} tailed twice", t.id);
-                assert!(t.bytes <= 1 << 20 || listed == vec![vec![t.bytes]], "{} lacks its backing tail", t.id);
+                expect_tail(&t.id, vec![t.bytes]);
             }
-            assert!(rings.bytes > 1 << 20 && tails(&rings.id).len() == 1);
+            assert!(rings.bytes > 1 << 20);
             // Exact multi-request owners: rope cos+sin, TP2 exchange slots.
             let (_, rope) = owner(&format!("ergo.rope.{gpu}")).unwrap();
             for requests in tails(&rope.id) {
@@ -1971,10 +1980,10 @@ mod tests {
                 assert_eq!(requests.iter().sum::<u64>(), rope.bytes);
             }
             let (_, exchange) = owner(&format!("ergo.tp2_exchange.{gpu}")).unwrap();
-            let requests = tails(&exchange.id);
-            assert_eq!(requests.len(), 1, "TP2 exchange lacks its backing tail");
-            assert_eq!(requests[0].iter().sum::<u64>(), exchange.bytes);
-            assert_eq!(requests[0].iter().filter(|&&b| b > 1 << 20).count(), 6, "six channel receive slots");
+            let requests = tp2_exchange_requests(&cfg, 1024).unwrap();
+            assert_eq!(requests.iter().sum::<u64>(), exchange.bytes, "TP2 exchange requests sum to the owner");
+            assert_eq!(requests.iter().filter(|&&b| b > 1 << 20).count(), 6, "six channel receive slots");
+            expect_tail(&exchange.id, requests);
         }
         // Every granularity backing is charged once per case: weight arenas keep
         // their own tail from `weight_arena_components`, never a second one here.
@@ -1988,11 +1997,14 @@ mod tests {
         }
         for count in [1usize, 12] {
             for gpu in 0..2 {
-                assert_eq!(tails(&format!("ergo.experts.{gpu}.{count}")).len(), 1, "local expert arena tail");
+                let arena = owner(&format!("ergo.experts.{gpu}.{count}")).unwrap().1;
+                expect_tail(&arena.id, vec![arena.bytes]);
                 let partial = owner(&format!("ergo.local_partials.{gpu}.{count}")).unwrap().1;
-                let requests = tails(&partial.id);
-                assert_eq!(requests.len(), 1);
-                assert_eq!(requests[0].iter().sum::<u64>(), partial.bytes);
+                let slot = local_partial_bytes(&cfg, 1024) as u64;
+                for requests in tails(&partial.id) {
+                    assert_eq!(requests.iter().sum::<u64>(), partial.bytes);
+                    assert_eq!(requests.iter().filter(|&&b| b == slot).count(), 3, "local + two TP2 partial slots");
+                }
             }
         }
         // Head owner parity: the native head program has no BLAS handle, BLAS
