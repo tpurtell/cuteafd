@@ -132,12 +132,15 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// First shared serving scope: all-local text-only FP8, independently
+    /// First shared serving scope: all-local text-only FP8 experts, independently
     /// retained decode/prefill workspaces, no unqualified graph/draft/tower owner.
+    /// Every advertised GQA KV layout is a user option here: the native exports
+    /// carry `attn_post`/`sparse_gqa` per layout and the shared Qwen cache geometry
+    /// prices each layout's records (`qwen_cache_geometry_placed_rows`).
     pub fn shared_local(&self) -> bool {
         self.rtx == 1 && self.sparks == 0 && !self.mtp && !self.mtp_on_sparks
             && !self.vision && !self.graphs && self.separate_prefill_slot
-            && self.decode_rows == DECODE_ROWS && self.kv_format == GqaRowServingLayout::Fp8
+            && self.decode_rows == DECODE_ROWS
     }
 
     fn slots(&self) -> Vec<(&'static str, usize)> {
@@ -967,7 +970,7 @@ impl<'a> QwenMoe<'a> {
         expert: &'a ExpertPrograms, core: &'a CorePrograms, pending_code: u64, blas_head: BlasHead,
     ) -> Result<Self> {
         ensure!(shape.shared_local() && blas_head.bf16(),
-            "Qwen4 MoE shared local scope requires all-local FP8 text, BF16 head and no graphs");
+            "Qwen4 MoE shared local scope requires all-local text, BF16 head and no graphs");
         ensure!(budgets.len() == 2 &&
             budgets.iter().any(|b| b.locations == [Location::HOST, Location::PINNED]) &&
             budgets.iter().any(|b| b.locations == [Location::coordinator(0)]),
@@ -3349,6 +3352,79 @@ mod tests {
         assert!(check(&s, postweight));
         expert.offline.remove_capacity_for_test(120, 128);
         assert!(QwenMoe::shared_local_admission(&model, &s, budgets, &expert, &core, 0, BlasHead::TensorLt).is_err());
+        Ok(())
+    }
+
+    /// Every advertised GQA KV layout is a user option on the 1-RTX shared local
+    /// scope. Each one admits, binds only its own native record programs, and
+    /// prices exactly the shared Qwen record bytes the engine allocates.
+    #[test]
+    fn shared_local_admits_every_gqa_kv_layout_with_shared_record_bytes() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let (expert, core) = ProgramKit::beside(&manifest).unwrap()
+            .open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let cfg = model.geometry().clone();
+        let full = cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Full).count() as u64;
+        // Native export geometry `record_bytes` per layout (qwen4moe_attn_post*).
+        let native = [(GqaRowServingLayout::Fp8, 1040), (GqaRowServingLayout::Bf16, 2048),
+            (GqaRowServingLayout::I8, 1072), (GqaRowServingLayout::I8I4, 816), (GqaRowServingLayout::I4, 560)];
+        assert_eq!(native.len(), GqaRowServingLayout::ALL.len());
+        let unit_bytes = |kv: GqaRowServingLayout| -> Result<u64> {
+            Ok(qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false, kv, DECODE_ROWS)?
+                .ranks[0].persistent_unit_bytes)
+        };
+        let fp8_unit = unit_bytes(GqaRowServingLayout::Fp8)?;
+        let mut unpinned = Vec::new();
+        for (kv, record) in native {
+            assert_eq!(kv.record_bytes(cfg.kv_heads, cfg.head_dim), record, "{kv}");
+            let unit = unit_bytes(kv)?;
+            // Only the record differs between layouts; the BF16 index keys are shared.
+            assert_eq!(unit as i128 - fp8_unit as i128,
+                (full * UNIT) as i128 * (record as i128 - 1040), "{kv}: per-token KV bytes");
+            for pool_pin in [Some(32_768), None] {
+                let s = Shape {
+                    rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
+                    vision: false, graphs: false, prefill_rows: 128, decode_rows: DECODE_ROWS,
+                    separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
+                    retained_marks: 1, pool_pin, resident_weight_limit: None,
+                    host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
+                    media_cache_bytes: None, kv_format: kv,
+                };
+                assert!(s.shared_local(), "{kv}");
+                let (solved, exec, gaps) = QwenMoe::shared_local_admission(&model, &s, sampled_budgets(&s),
+                    &expert, &core, 1 << 20, BlasHead::TensorLt)
+                    .with_context(|| format!("{kv} pool {pool_pin:?}"))?;
+                assert!(gaps.contains(&Unqualified::PhysicalSlotSchedule), "{kv}");
+                assert_eq!(exec.placement.pool_tokens, solved.pool_tokens);
+                if let Some(pin) = pool_pin {
+                    assert_eq!(solved.pool_tokens, pin, "{kv}");
+                } else {
+                    unpinned.push((unit, solved.pool_tokens));
+                }
+                let units = solved.pool_tokens / UNIT;
+                let kv_alloc = solved.facts.allocations.iter()
+                    .find(|a| a.id == "qwen4moe.rtx0.target.qsa-kv-and-index")
+                    .context("missing target KV allocation")?;
+                // One arena per full layer, each rounded to the SM120 backing granularity.
+                let raw = units * unit;
+                assert!(kv_alloc.bytes >= raw && kv_alloc.bytes - raw < full * SM120_ALLOCATION_GRANULARITY_BYTES,
+                    "{kv}: KV arena {} vs records {raw}", kv_alloc.bytes);
+                let programs = model.shared_local_programs(&s, &expert, &core)?;
+                let suffix = kv.program_suffix();
+                for name in [format!("qwen4moe_attn_post{suffix}"), format!("qwen4moe_sparse_gqa{suffix}_m64"),
+                    format!("qwen4moe_sparse_gqa{suffix}_m128")] {
+                    assert!(programs.names.iter().any(|n| *n == name), "{kv}: missing {name}");
+                }
+                assert!(programs.names.iter().all(|name| crate::families::qwen4::kv_record_operation(
+                    name.strip_prefix("qwen4moe_").unwrap()).is_none_or(|layout| layout == kv)), "{kv}");
+            }
+        }
+        // A larger record never buys a larger unpinned pool on the same budget.
+        unpinned.sort();
+        assert!(unpinned.windows(2).all(|w| w[0].1 >= w[1].1), "{unpinned:?}");
         Ok(())
     }
 
