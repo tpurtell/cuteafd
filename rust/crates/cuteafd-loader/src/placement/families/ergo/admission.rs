@@ -345,6 +345,95 @@ fn buffer(
     })
 }
 
+/// SM120 backing tail of one Ergo device owner whose runtime requests are
+/// exactly `requests` (one entry per `cudaMalloc` the engine makes for it).
+/// Requests at or below one MiB share driver blocks and add nothing; the
+/// payload owner keeps its exact bytes.
+fn backing_tail(
+    id: &str,
+    location: Location,
+    lifetime: Lifetime,
+    requests: Vec<u64>,
+    maximum: u64,
+) -> Result<Option<Component>, Refusal> {
+    if requests.iter().all(|&bytes| bytes == 0) {
+        return Ok(None);
+    }
+    exact_owner_tail(format!("{id}.tail"), id.into(), location, lifetime, requests, maximum)
+}
+
+/// A device owner the engine allocates as exactly one request of its bytes,
+/// with its SM120 backing tail.
+fn device_buffer(
+    id: String,
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Result<Vec<Component>, Refusal> {
+    let tail = backing_tail(&id, location, lifetime, vec![bytes], maximum)?;
+    Ok(buffer(id, location, bytes, lifetime, category, group, maximum).into_iter().chain(tail).collect())
+}
+
+/// The packed full-layer KV pool: one request of `stride` bytes per page.
+/// Exact below the driver's shared-block boundary, rounded to whole SM120
+/// blocks above it (the same pool form GLM uses for its paged KV).
+fn kv_pool_curve(stride: u64, maximum: u64) -> Result<ByteCurve, Refusal> {
+    let first = first_independent_pages(stride, 0)?;
+    let request = |pages: u64| pages.checked_mul(stride).ok_or(Refusal::Overflow("Ergo KV pool"));
+    let mut pieces = Vec::new();
+    let exact_last = (first - 1).min(maximum);
+    if exact_last > 0 {
+        pieces.push(BytePiece {
+            first: 1,
+            last: exact_last,
+            bytes_at_first: request(1)?,
+            bytes_per_page: stride,
+            granularity: 1,
+            backings: 1,
+        });
+    }
+    if first <= maximum {
+        pieces.push(BytePiece {
+            first,
+            last: maximum,
+            bytes_at_first: request(first)?,
+            bytes_per_page: stride,
+            granularity: SM120_ALLOCATION_GRANULARITY_BYTES,
+            backings: 1,
+        });
+    }
+    Ok(ByteCurve(pieces))
+}
+
+/// Runtime TP2 peer-exchange requests per rank, in the order the engine
+/// allocates them (`execution.rs` sizes, then control, progress and the
+/// abort word). Their sum is `tp2_exchange_bytes`.
+fn tp2_exchange_requests(cfg: &ErgoConfig, unit_rows: usize) -> Result<Vec<u64>, Refusal> {
+    use crate::families::ergo::tp2::{receive_slots, slot_bytes, Channel};
+    let fixed = [Channel::Attention, Channel::Moe, Channel::RoutedOut];
+    let mut requests = Vec::new();
+    for channel in fixed {
+        let bytes = slot_bytes(channel, cfg.hidden, cfg.topk, unit_rows).map_err(anyhow_refusal)? as u64;
+        requests.extend(std::iter::repeat_n(bytes, receive_slots(channel)));
+    }
+    let slots = fixed.iter().map(|&c| receive_slots(c)).sum();
+    let storage = crate::serving_capacity::PeerStorageLayout::new(
+        slots,
+        unit_rows * cfg.hidden * 4,
+        crate::serving_capacity::peer_wait_diagnostics(),
+    )
+    .map_err(anyhow_refusal)?;
+    requests.push(storage.control_bytes.max(256) as u64);
+    if storage.progress_bytes > 0 {
+        requests.push(storage.progress_bytes as u64);
+    }
+    requests.push(256);
+    Ok(requests)
+}
+
 fn weights(
     id: String,
     location: Location,
@@ -612,9 +701,7 @@ impl<'a> ProductionInput<'a> {
             None
         };
         let combine = combine_tables_bytes(unit_rows) as u64 * prefill.waves;
-        let rope = rope_tables(cfg, context)
-            .map_err(anyhow_refusal)?
-            .allocation_bytes;
+        let rope = rope_tables(cfg, context).map_err(anyhow_refusal)?;
         let attention_scratch =
             crate::families::ergo::lane::ATTENTION_SCRATCH_BYTES as u64;
         let (stored, trimmed) = crate::families::ergo::lane::head_planes_for_rows(
@@ -696,7 +783,8 @@ impl<'a> ProductionInput<'a> {
                 components.push(Component::allocation(owner, bytes, false, maximum_pages));
             }
 
-            components.extend(buffer(
+            // One ring backing per rank (`prefix.rs` RankCache::allocate).
+            components.extend(device_buffer(
                 format!("ergo.rings.{gpu}"),
                 location,
                 rings,
@@ -707,7 +795,7 @@ impl<'a> ProductionInput<'a> {
                     cfg.sliding_layers()
                 ),
                 maximum_pages,
-            ));
+            )?);
             if let cuteafd_core::GqaRowServingLayout::Fp8 = sliding_format {
                 let payload = cuteafd_core::GqaRowKvLayout::Fp8
                     .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
@@ -737,7 +825,7 @@ impl<'a> ProductionInput<'a> {
                 let total_marks = marks
                     .checked_mul(mark_slots)
                     .ok_or(Refusal::Overflow("Ergo prefix marks"))?;
-                components.extend(buffer(
+                components.extend(device_buffer(
                     format!("ergo.marks.{gpu}"),
                     location,
                     total_marks,
@@ -745,9 +833,9 @@ impl<'a> ProductionInput<'a> {
                     Category::Prefix,
                     &format!("Ergo exact sliding marks, {mark_slots} slots"),
                     maximum_pages,
-                ));
+                )?);
             }
-            components.extend(buffer(
+            components.extend(device_buffer(
                 format!("ergo.lane_planes.{gpu}"),
                 location,
                 lane,
@@ -755,7 +843,7 @@ impl<'a> ProductionInput<'a> {
                 Category::Workspace,
                 "Ergo lane planes",
                 maximum_pages,
-            ));
+            )?);
             components.extend(buffer(
                 format!("ergo.attention_scratch.{gpu}"),
                 location,
@@ -765,7 +853,7 @@ impl<'a> ProductionInput<'a> {
                 "Ergo attention scratch",
                 maximum_pages,
             ));
-            components.extend(buffer(
+            components.extend(device_buffer(
                 format!("ergo.step_tables.{gpu}"),
                 location,
                 tables,
@@ -773,7 +861,7 @@ impl<'a> ProductionInput<'a> {
                 Category::Workspace,
                 "Ergo step metadata",
                 maximum_pages,
-            ));
+            )?);
             components.extend(buffer(
                 format!("ergo.host.step_upload.{gpu}"),
                 Location::PINNED,
@@ -801,6 +889,11 @@ impl<'a> ProductionInput<'a> {
                     "Ergo EXL3 core projection scratch",
                     maximum_pages,
                 ));
+                // One request per storage owner (`dense_trellis.rs` allocate).
+                let requests = scratch.storage().map_err(anyhow_refusal)?
+                    .owners.values().map(|&b| b as u64).collect();
+                components.extend(backing_tail(&format!("ergo.projections.{gpu}"), location,
+                    Lifetime::RESIDENT, requests, maximum_pages)?);
             }
             let native = &projections[gpu].native_programs;
             if native.fp8_scratch_bytes > 0 {
@@ -825,6 +918,8 @@ impl<'a> ProductionInput<'a> {
                     false,
                     maximum_pages,
                 ));
+                components.extend(backing_tail(&format!("ergo.native.scratch.{gpu}"), location,
+                    Lifetime::RESIDENT, vec![native.fp8_scratch_bytes], maximum_pages)?);
             }
             if let Some(exchange) = exchange {
                 components.extend(buffer(
@@ -836,57 +931,74 @@ impl<'a> ProductionInput<'a> {
                     "Ergo TP2 exchange slots",
                     maximum_pages,
                 ));
+                components.extend(backing_tail(&format!("ergo.tp2_exchange.{gpu}"), location,
+                    Lifetime::RESIDENT, tp2_exchange_requests(cfg, unit_rows)?, maximum_pages)?);
             }
             components.extend(buffer(
                 format!("ergo.rope.{gpu}"),
                 location,
-                rope,
+                rope.allocation_bytes,
                 Lifetime::RESIDENT,
                 Category::Workspace,
                 "Ergo RoPE tables",
                 maximum_pages,
             ));
-            let slope = cache
-                .record_bytes
-                .checked_mul(PAGE_ROWS)
-                .ok_or(Refusal::Overflow("Ergo full-layer KV"))?;
-            for layer in 0..cfg.layers {
-                if cfg.attention[layer] != ErgoAttention::Full {
-                    continue;
+            // Separate cos and sin planes per recipe (`shared/rope.rs`).
+            let rope_requests = rope.recipes.iter()
+                .map(|recipe| recipe.allocation_bytes(rope.extent).map(|bytes| bytes / 2))
+                .collect::<anyhow::Result<Vec<_>>>().map_err(anyhow_refusal)?
+                .into_iter().flat_map(|plane| [plane, plane]).collect();
+            components.extend(backing_tail(&format!("ergo.rope.{gpu}"), location,
+                Lifetime::RESIDENT, rope_requests, maximum_pages)?);
+            // One packed record pool per rank holds every full layer
+            // (`prefix.rs` RankCache::allocate): one request per page count.
+            let stride = cache.geometry.ranks[gpu].persistent_unit_bytes;
+            let full_layers = cfg.attention.iter().filter(|kind| **kind == ErgoAttention::Full).count() as u64;
+            if full_layers > 0 {
+                let records = full_layers
+                    .checked_mul(PAGE_ROWS)
+                    .ok_or(Refusal::Overflow("Ergo full-layer KV"))?;
+                if records.checked_mul(cache.record_bytes) != Some(stride) {
+                    return Err(invalid("packed full-layer KV page differs from the cache layout"));
                 }
-                components.push(Component::allocation(
+                let id = format!("ergo.kv.{gpu}");
+                let curve = kv_pool_curve(stride, maximum_pages)?;
+                let mut pool = Component::allocation(
                     Allocation::buffer(
-                        format!("ergo.kv.{gpu}.{layer}"),
+                        id.clone(),
                         location,
-                        slope,
+                        stride,
                         Lifetime::TARGET,
                         Category::Kv,
-                        "full-layer KV (paged K+V records)",
+                        format!("packed full-layer KV pool ({full_layers} layers, paged K+V records)"),
                     ),
-                    ByteCurve::linear(slope, slope, maximum_pages),
+                    curve.clone(),
                     false,
                     maximum_pages,
-                ));
+                );
+                pool.byte_extent(curve)?;
+                components.push(pool);
                 if let cuteafd_core::GqaRowServingLayout::Fp8 = full_format {
                     let payload = cuteafd_core::GqaRowKvLayout::Fp8
                         .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
-                    let rank_record = cache.record_bytes;
+                    // Records are contiguous at one stride across the layer-major
+                    // pool, so one strided scale plane covers every full layer.
                     components.push(scale_alias(
-                        format!("ergo.kv.{gpu}.{layer}.scales"),
-                        format!("ergo.kv.{gpu}.{layer}"),
+                        format!("ergo.kv.{gpu}.scales"),
+                        id,
                         location,
                         Lifetime::TARGET,
                         payload,
-                        rank_record,
+                        cache.record_bytes,
                         cfg.kv_heads / gpus,
-                        ByteCurve::linear(slope - payload, slope, maximum_pages),
-                        ByteCurve::linear(PAGE_ROWS, PAGE_ROWS, maximum_pages),
+                        ByteCurve::linear(stride - payload, stride, maximum_pages),
+                        ByteCurve::linear(records, records, maximum_pages),
                         maximum_pages,
                     ));
                 }
             }
         }
-        components.extend(buffer(
+        components.extend(device_buffer(
             "ergo.combine".into(),
             Location::coordinator(0),
             combine,
@@ -894,7 +1006,7 @@ impl<'a> ProductionInput<'a> {
             Category::Workspace,
             "Ergo Spark combine tables",
             maximum_pages,
-        ));
+        )?);
         components.extend(buffer(
             "ergo.host.combine_upload".into(),
             Location::PINNED,
@@ -904,7 +1016,7 @@ impl<'a> ProductionInput<'a> {
             "Ergo ordered combine table staging",
             maximum_pages,
         ));
-        components.extend(buffer(
+        components.extend(device_buffer(
             "ergo.head_logits".into(),
             Location::coordinator(head_gpu),
             (stored + trimmed) as u64,
@@ -912,7 +1024,7 @@ impl<'a> ProductionInput<'a> {
             Category::Workspace,
             "Ergo head logits",
             maximum_pages,
-        ));
+        )?);
         if global.head.is_none() && global.head_native.is_none() && bf16_target_head != serving::BlasHead::Native {
             components.extend(buffer(
                 "ergo.head_workspace".into(),
@@ -1142,6 +1254,23 @@ impl<'a> ProductionInput<'a> {
                     .ok_or(Refusal::Overflow("Ergo expert arena and local partials"))?;
                 expert_components.extend(buffer(format!("ergo.local_partials.{gpu}.{count}"),Location::coordinator(gpu as u8),
                     partial, Lifetime::RESIDENT, Category::Transport,"Ergo local routed partial storage",maximum_pages));
+                if partial > 0 {
+                    // `local.rs` partials plus, under TP2, the two partial and
+                    // two route-ID peer slots (`execution.rs` sizes); the rest is
+                    // the shared peer control growth, below one MiB.
+                    let slot = local_partial_bytes(cfg, unit_rows) as u64;
+                    let mut requests = vec![slot];
+                    if pair {
+                        use crate::families::ergo::tp2::Channel;
+                        let route = (unit_rows * Channel::RouteIds.row_bytes(cfg.hidden, cfg.topk)) as u64;
+                        requests.extend([slot, slot, route, route]);
+                    }
+                    let listed = requests.iter().sum::<u64>();
+                    requests.push(partial.checked_sub(listed)
+                        .ok_or_else(|| invalid("local partial requests exceed their owner"))?);
+                    expert_components.extend(backing_tail(&format!("ergo.local_partials.{gpu}.{count}"),
+                        Location::coordinator(gpu as u8), Lifetime::RESIDENT, requests, maximum_pages)?);
+                }
                 let end = first_routed + count;
                 let group = if pair {
                     format!("TP2 expert layer halves {first_routed}..{end}")
@@ -1157,6 +1286,9 @@ impl<'a> ProductionInput<'a> {
                     &group,
                     maximum_pages,
                 )?);
+                // One local expert arena per rank (`local.rs` weight_layout::arena).
+                expert_components.extend(backing_tail(&format!("ergo.experts.{gpu}.{count}"),
+                    Location::coordinator(gpu as u8), Lifetime::RESIDENT, vec![expert_arena], maximum_pages)?);
                 if count>0 && exl3_pack[gpu]>0 {
                     let load = Lifetime {first:Phase::Load,last:Phase::Load};
                     expert_components.extend(buffer(format!("ergo.local_mount.pack.{gpu}.{count}"),
@@ -1182,6 +1314,16 @@ impl<'a> ProductionInput<'a> {
                         false,
                         maximum_pages,
                     ));
+                    // MXFP4 allocates a row identity map and its kernel scratch
+                    // (`local.rs`); grouped EXL3 allocates one workspace.
+                    let identity = ((unit_rows * 4).max(256)) as u64;
+                    let requests = if is_exl3 || workspace_bytes <= identity {
+                        vec![workspace_bytes]
+                    } else {
+                        vec![identity, workspace_bytes - identity]
+                    };
+                    expert_components.extend(backing_tail(&format!("ergo.experts.workspace.{gpu}.{count}"),
+                        Location::coordinator(gpu as u8), Lifetime::RESIDENT, requests, maximum_pages)?);
                 }
             }
             // Ranks and layer projections mount one at a time via the shared
@@ -1768,6 +1910,145 @@ impl PreparedErgo<'_> {
 mod tests {
     use super::*;
     use crate::plan::{testing, PlanInput};
+
+    /// Planner owners mirror the engine's device allocations: ONE packed
+    /// full-layer KV pool and ONE ring backing per rank, each Ergo device owner
+    /// tailed once at its real request list, and the weight arenas (already
+    /// tailed by `weight_arena_components`) never charged twice.
+    #[test]
+    fn device_owners_match_runtime_allocations_and_carry_sm120_backing_tails() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = PlanInput::open(dir.path()).unwrap();
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
+        let context = 262_144u64;
+        let mut pool_facts = crate::placement::PoolFacts::new(
+            Context::resolve(context, Some(context)), None, PAGE_ROWS);
+        pool_facts.memory = cache.geometry.ranks.iter().map(|r| crate::placement::PoolMemory {
+            available_bytes: 512 * GIB,
+            bytes_per_unit: r.persistent_unit_bytes,
+        }).collect();
+        let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+        let mut budgets = (0..2).map(|gpu| planned_budget(gpu, 512 * GIB, 512 * GIB,
+            crate::placement::reserve::gpu("ergo"),
+            crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES)
+                .context_bytes)).collect::<Vec<_>>();
+        budgets.extend((0..4).map(|rank| spark_budget(rank, 115 * GIB)));
+        let prefill = PrefillPlan { unit_rows: 1024, waves: 1, span_rows: 1024 };
+        let prepared = ProductionInput {
+            full_format: cache.full_format,
+            sliding_format: cache.sliding_format,
+            cfg: &cfg,
+            core: &core,
+            projections: crate::families::ergo::weight_layout::projections_with_manifest(
+                &cfg, &core, 2, 1024, None).unwrap(),
+            catalog,
+            budgets,
+            host: HostInput { total: 512 * GIB, available: 512 * GIB, reserve: 8 << 30,
+                prefix_bytes: Some(0), prefix_entries: 0, device_sampling: true },
+            prefill,
+            bf16_target_head: serving::BlasHead::Native,
+            embedding_homes: vec![EmbeddingHome::Device(0)],
+            slots: 16,
+            decode_rows: 64,
+            mark_slots: 2,
+            context,
+            pool,
+            partial_reply_formats: SparkReplyFormats::default(),
+            local: LocalPackage::Installed(134_283_968),
+            fixed: Vec::new(),
+            decode_graphs: true,
+        }
+        .prepare()
+        .unwrap();
+        let all = prepared.recipe.cases.iter().flat_map(|case| &case.value).collect::<Vec<_>>();
+        let owner = |id: &str| all.iter().find_map(|c| match &c.kind {
+            ComponentKind::Allocation { template, .. } if template.id == id => Some((*c, template.clone())),
+            _ => None,
+        });
+        let tails = |backing: &str| all.iter().filter_map(|c| match &c.kind {
+            ComponentKind::AllocationGranularity(g) => g.backings.iter()
+                .find(|b| b.backing == backing).map(|b| b.requests.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let full_layers = cfg.attention.iter().filter(|kind| **kind == ErgoAttention::Full).count() as u64;
+        for gpu in 0..2 {
+            // ONE packed KV pool, no per-layer KV owners.
+            assert!(!all.iter().any(|c| matches!(&c.kind, ComponentKind::Allocation { template, .. }
+                if template.id.strip_prefix(&format!("ergo.kv.{gpu}.")).is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit())))));
+            let (kv, template) = owner(&format!("ergo.kv.{gpu}")).expect("packed KV pool");
+            assert!(template.view.is_none());
+            let stride = cache.geometry.ranks[gpu].persistent_unit_bytes;
+            assert_eq!(stride, full_layers * PAGE_ROWS * cache.record_bytes);
+            for pages in [1u64, 7, 4096] {
+                let request = pages * stride;
+                let rounded = if request > 1 << 20 { request.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) } else { request };
+                assert_eq!(kv.bytes.at(pages).unwrap(), rounded, "KV pool at {pages} pages");
+            }
+            // ONE ring backing, tailed at its single request.
+            let (_, rings) = owner(&format!("ergo.rings.{gpu}")).unwrap();
+            for id in ["rings", "lane_planes", "step_tables", "marks"] {
+                let (_, t) = owner(&format!("ergo.{id}.{gpu}")).unwrap();
+                let listed = tails(&t.id);
+                assert!(listed.len() <= 1, "{} tailed twice", t.id);
+                assert!(t.bytes <= 1 << 20 || listed == vec![vec![t.bytes]], "{} lacks its backing tail", t.id);
+            }
+            assert!(rings.bytes > 1 << 20 && tails(&rings.id).len() == 1);
+            // Exact multi-request owners: rope cos+sin, TP2 exchange slots.
+            let (_, rope) = owner(&format!("ergo.rope.{gpu}")).unwrap();
+            for requests in tails(&rope.id) {
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0], requests[1]);
+                assert_eq!(requests.iter().sum::<u64>(), rope.bytes);
+            }
+            let (_, exchange) = owner(&format!("ergo.tp2_exchange.{gpu}")).unwrap();
+            let requests = tails(&exchange.id);
+            assert_eq!(requests.len(), 1, "TP2 exchange lacks its backing tail");
+            assert_eq!(requests[0].iter().sum::<u64>(), exchange.bytes);
+            assert_eq!(requests[0].iter().filter(|&&b| b > 1 << 20).count(), 6, "six channel receive slots");
+        }
+        // Every granularity backing is charged once per case: weight arenas keep
+        // their own tail from `weight_arena_components`, never a second one here.
+        for case in &prepared.recipe.cases {
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &case.value {
+                if let ComponentKind::AllocationGranularity(g) = &c.kind {
+                    for b in &g.backings { assert!(seen.insert(b.backing.clone()), "{} charged twice", b.backing); }
+                }
+            }
+        }
+        for count in [1usize, 12] {
+            for gpu in 0..2 {
+                assert_eq!(tails(&format!("ergo.experts.{gpu}.{count}")).len(), 1, "local expert arena tail");
+                let partial = owner(&format!("ergo.local_partials.{gpu}.{count}")).unwrap().1;
+                let requests = tails(&partial.id);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].iter().sum::<u64>(), partial.bytes);
+            }
+        }
+        // The planned tails validate and admit.
+        let admitted = prepared.admit(production_request(
+            Context::resolve(context, Some(context)), None, Onboard::Layers(12),
+            PrefillShape { rows: 1024, waves: 1 }, Operation::Serving,
+            Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).unwrap();
+        assert_eq!(admitted.placement.onboard_layers, 12);
+
+        // Runtime identities (daemon): two cache backings per rank, one lane
+        // backing, rope as separate cos/sin planes.
+        let prefix = include_str!("../../../../../cuteafd-daemon/src/families/ergo/prefix.rs");
+        let allocate = prefix.split("    pub(crate) fn allocate(").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert_eq!(allocate.matches("Allocation::new(").count(), 2);
+        assert!(allocate.contains("ergo/kv-records") && allocate.contains("ergo/kv-rings"));
+        let storage = include_str!("../../../../../cuteafd-daemon/src/families/ergo/storage.rs");
+        assert_eq!(storage.matches("Tag::workspace(\"ergo/lane\")").count(), 1);
+        let rope = include_str!("../../../../../cuteafd-daemon/src/shared/rope.rs");
+        assert!(rope.contains("for name in [\"cos\", \"sin\"]"));
+    }
 
     #[test]
     fn all_local_placement_charges_zero_spark_transport_and_partial_planes() {
