@@ -278,13 +278,56 @@ struct LandingRouteKey {
     gid_index: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LandingPreKey {
+    setting: String,
+    cuda_device: Option<i32>,
+}
+
 #[derive(Default)]
 struct LandingChoiceCache {
     explicit: Mutex<Option<IntakeChoice>>,
+    pre_key_failures: Mutex<std::collections::HashMap<LandingPreKey, Arc<Mutex<Option<IntakeChoice>>>>>,
     routes: Mutex<std::collections::HashMap<LandingRouteKey, Arc<OnceLock<IntakeChoice>>>>,
 }
 
 impl LandingChoiceCache {
+    fn pre_key_slot(&self, key: LandingPreKey) -> Arc<Mutex<Option<IntakeChoice>>> {
+        let mut pre_key = self.pre_key_failures.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(pre_key.entry(key).or_insert_with(|| Arc::new(Mutex::new(None))))
+    }
+
+    /// Resolves a pre-key step (`cuda_get_device()` or `route()`) for `key`.
+    /// Once a failure is cached for `key`, later calls return that frozen
+    /// `IntakeChoice` without re-invoking `resolve` or logging again.
+    fn resolve_pre_key_or<T>(
+        &self,
+        key: LandingPreKey,
+        setting: &str,
+        resolve: impl FnOnce() -> Result<T>,
+    ) -> std::result::Result<T, (IntakeChoice, bool)> {
+        let slot = self.pre_key_slot(key);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(choice) = guard.as_ref() {
+            return Err((choice.clone(), false));
+        }
+        match resolve() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let (mode, reason) = resolve_landing_probe(setting, &Err(error), None);
+                let choice = IntakeChoice {
+                    setting: setting.to_string(),
+                    mode,
+                    reason,
+                    probe: None,
+                    h2d_gbps: None,
+                };
+                *guard = Some(choice.clone());
+                Err((choice, true))
+            }
+        }
+    }
+
     fn get_or_init_route(&self, key: LandingRouteKey,
         probe: impl FnOnce() -> IntakeChoice) -> IntakeChoice {
         let slot = {
@@ -297,6 +340,24 @@ impl LandingChoiceCache {
 
 fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLibrary,
     route: LandingRoute<'_>) -> Result<IntakeChoice> {
+    choose_mode_with(
+        cache,
+        setting,
+        landing_probe_forced_unavailable(),
+        || library.cuda_get_device(),
+        route,
+        library,
+    )
+}
+
+fn choose_mode_with(
+    cache: &LandingChoiceCache,
+    setting: &str,
+    forced_unavailable: bool,
+    get_device: impl FnOnce() -> Result<i32>,
+    route: LandingRoute<'_>,
+    library: &NativeLibrary,
+) -> Result<IntakeChoice> {
     match setting {
         "host" | "pinned" => {
             let (choice, log) = {
@@ -323,31 +384,34 @@ fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLib
             Ok(choice)
         }
         "gpu" | "auto" => {
-            if landing_probe_forced_unavailable() {
-                let (mode, reason) = resolve_landing_probe(
-                    setting, &Err(anyhow::anyhow!("GPU landing probe forced unavailable")), None);
-                let choice = IntakeChoice { setting: setting.to_string(), mode, reason, probe: None, h2d_gbps: None };
-                tracing::info!(setting = %choice.setting, mode = choice.mode.name(), reason = %choice.reason,
-                    "Spark partial intake");
-                return Ok(choice);
-            }
-            let cuda_device = match library.cuda_get_device() {
+            let cuda_device = match cache.resolve_pre_key_or(
+                LandingPreKey { setting: setting.to_string(), cuda_device: None },
+                setting,
+                || {
+                    ensure!(!forced_unavailable, "GPU landing probe forced unavailable");
+                    get_device()
+                },
+            ) {
                 Ok(device) => device,
-                Err(error) => {
-                    let (mode, reason) = resolve_landing_probe(setting, &Err(error), None);
-                    let choice = IntakeChoice { setting: setting.to_string(), mode, reason, probe: None, h2d_gbps: None };
-                    tracing::info!(setting = %choice.setting, mode = choice.mode.name(), reason = %choice.reason,
-                        "Spark partial intake");
+                Err((choice, inserted)) => {
+                    if inserted {
+                        tracing::info!(setting = %choice.setting, mode = choice.mode.name(),
+                            reason = %choice.reason, "Spark partial intake");
+                    }
                     return Ok(choice);
                 }
             };
-            let rdma = match route() {
+            let rdma = match cache.resolve_pre_key_or(
+                LandingPreKey { setting: setting.to_string(), cuda_device: Some(cuda_device) },
+                setting,
+                route,
+            ) {
                 Ok(rdma) => rdma,
-                Err(error) => {
-                    let (mode, reason) = resolve_landing_probe(setting, &Err(error), None);
-                    let choice = IntakeChoice { setting: setting.to_string(), mode, reason, probe: None, h2d_gbps: None };
-                    tracing::info!(cuda_device, setting = %choice.setting, mode = choice.mode.name(),
-                        reason = %choice.reason, "Spark partial intake");
+                Err((choice, inserted)) => {
+                    if inserted {
+                        tracing::info!(cuda_device, setting = %choice.setting, mode = choice.mode.name(),
+                            reason = %choice.reason, "Spark partial intake");
+                    }
                     return Ok(choice);
                 }
             };
@@ -393,7 +457,8 @@ fn choose_mode_in(cache: &LandingChoiceCache, setting: &str, library: &NativeLib
 }
 
 /// Resolves `CUTEAFD_SPARK_INTAKE` (and probes dma-buf landing over `route`
-/// for `auto` and `gpu`), cached per `(setting, cuda_device, rdma_device, port, gid_index)`.
+/// for `auto` and `gpu`), cached per `(setting, cuda_device, rdma_device, port, gid_index)`
+/// (with pre-key device/route failures frozen per `(setting, cuda_device)`).
 pub(crate) fn choose_mode(library: &NativeLibrary, route: LandingRoute<'_>) -> Result<IntakeChoice> {
     static CHOICES: OnceLock<LandingChoiceCache> = OnceLock::new();
     let setting = std::env::var("CUTEAFD_SPARK_INTAKE").unwrap_or_else(|_| "auto".into());
@@ -2311,6 +2376,356 @@ mod tests {
         assert_eq!(slow.reason, "slow route probed once");
         assert_eq!(dup.reason, "slow route probed once");
         assert_eq!(duplicate_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn landing_choice_cache_pre_key_failure_does_not_block_other_keys_or_flip_flop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) { self.release(); }
+        }
+
+        let cache = Arc::new(LandingChoiceCache::default());
+        let gpu0_key = LandingPreKey { setting: "auto".into(), cuda_device: Some(0) };
+        let gpu1_key = LandingPreKey { setting: "auto".into(), cuda_device: Some(1) };
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let slow_cache = Arc::clone(&cache);
+        let slow_key = gpu0_key.clone();
+        let slow_thread = std::thread::spawn(move || {
+            slow_cache.resolve_pre_key_or(slow_key, "auto", || -> Result<i32> {
+                entered_tx.send(()).expect("signal route entry");
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release route");
+                anyhow::bail!("transient concurrent route failure")
+            })
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5))
+            .expect("slow pre-key thread must enter resolve closure");
+
+        // While GPU 0 is resolving `route()`, GPU 1 and unrelated route lookups must not block.
+        let (other_tx, other_rx) = mpsc::channel();
+        let other_cache = Arc::clone(&cache);
+        let other_thread = std::thread::spawn(move || {
+            let res = other_cache.resolve_pre_key_or(gpu1_key, "auto", || Ok(1i32));
+            let _ = other_tx.send(res);
+        });
+        assert_eq!(
+            other_rx.recv_timeout(Duration::from_secs(2))
+                .expect("distinct device pre-key lookup blocked while another device resolved route")
+                .expect("GPU 1 route resolution must succeed"),
+            1
+        );
+        other_thread.join().expect("other thread join");
+
+        // A concurrent waiter on the SAME `(setting, cuda_device)` waits for the in-flight
+        // resolution and inherits its frozen failure instead of racing ahead and flip-flopping.
+        let waiter_calls = Arc::new(AtomicUsize::new(0));
+        let waiter_calls_clone = Arc::clone(&waiter_calls);
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let waiter_cache = Arc::clone(&cache);
+        let waiter_key = gpu0_key.clone();
+        let waiter_thread = std::thread::spawn(move || {
+            let res = waiter_cache.resolve_pre_key_or(waiter_key, "auto", || {
+                waiter_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(0i32)
+            });
+            let _ = waiter_tx.send(res);
+        });
+        assert!(matches!(waiter_rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "same-key concurrent pre-key lookup must serialize to prevent flip-flop");
+
+        release_guard.release();
+        let (first_choice, first_inserted) = slow_thread.join().expect("slow thread join")
+            .expect_err("first call must fail");
+        let (second_choice, second_inserted) = waiter_rx.recv_timeout(Duration::from_secs(2))
+            .expect("waiter must complete once first call finishes")
+            .expect_err("waiter must receive frozen failure choice");
+        waiter_thread.join().expect("waiter thread join");
+
+        assert!(first_inserted, "first failure must record and log once");
+        assert!(!second_inserted, "cached failure must not re-log");
+        assert_eq!(first_choice.mode, IntakeMode::Pinned);
+        assert_eq!(second_choice.mode, IntakeMode::Pinned);
+        assert_eq!(second_choice.reason, first_choice.reason);
+        assert!(second_choice.reason.contains("transient concurrent route failure"), "{}", second_choice.reason);
+        assert_eq!(waiter_calls.load(Ordering::SeqCst), 0, "waiter must not re-run resolve closure");
+    }
+
+    #[test]
+    fn choose_mode_caches_route_failure_per_setting_and_device() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        fn copy_fixed<const N: usize>(value: &str) -> [std::ffi::c_char; N] {
+            let mut out = [0 as std::ffi::c_char; N];
+            for (dst, &src) in out.iter_mut().zip(value.as_bytes()).take(N - 1) {
+                *dst = src as std::ffi::c_char;
+            }
+            out
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+
+        let make_probe = |cuda_device: i32| cuteafd_ffi::CuteafdRdmaGpuLandingProbe {
+            cuda_device,
+            dma_buf_supported: 1,
+            gpudirect_rdma_supported: 1,
+            writes_ordering: 100,
+            registered: 1,
+            gpu_gbps: 19.6,
+            host_gbps: 35.0,
+            device_name: copy_fixed(""),
+            status: copy_fixed("dma-buf landing verified"),
+            can_flush_remote_writes: 0,
+            flush_writes_options: 0,
+            same_root_complex: 0,
+            rdma_root_bus: copy_fixed("pci0000:00"),
+            gpu_root_bus: copy_fixed("pci0000:10"),
+        };
+        fixture.configure_gpu_landing_probe(&library, 0, Some(&make_probe(0)), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+        fixture.configure_gpu_landing_probe(&library, 1, Some(&make_probe(1)), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+
+        let cache = LandingChoiceCache::default();
+        let route_calls = AtomicUsize::new(0);
+        let flaky_route = || {
+            let n = route_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                anyhow::bail!("transient route lookup failure")
+            }
+            Ok(cuteafd_transport::fabric::RdmaSelection {
+                device: "mlx5_0".into(), port: 1, gid_index: 3,
+            })
+        };
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || Writer(writer.clone())).finish();
+
+        tracing::subscriber::with_default(subscriber, || -> Result<()> {
+            // Call 1 on GPU 0 ("auto"): route() fails -> cached as Pinned and logged once.
+            library.cuda_set_device(0)?;
+            let first = choose_mode_in(&cache, "auto", &library, &flaky_route)?;
+            assert_eq!(first.setting, "auto");
+            assert_eq!(first.mode, IntakeMode::Pinned);
+            assert!(first.reason.contains("transient route lookup failure"), "{}", first.reason);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 0);
+
+            // Call 2 on GPU 0 ("auto"): even though flaky_route would now succeed, returns
+            // the cached failure without re-invoking route(), flipping to Gpu, or re-logging.
+            let second = choose_mode_in(&cache, "auto", &library, &flaky_route)?;
+            assert_eq!(second.setting, "auto");
+            assert_eq!(second.mode, IntakeMode::Pinned);
+            assert_eq!(second.reason, first.reason);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 0);
+
+            let log_after_two = String::from_utf8(captured.lock().unwrap().clone())?;
+            assert_eq!(log_after_two.matches("Spark partial intake").count(), 1,
+                "cached route failure must log only once: {log_after_two}");
+
+            // Different setting ("gpu") on GPU 0 and different GPU (GPU 1, "auto") remain isolated.
+            let gpu_setting = choose_mode_in(&cache, "gpu", &library, &flaky_route)?;
+            assert_eq!(gpu_setting.setting, "gpu");
+            assert_eq!(gpu_setting.mode, IntakeMode::Gpu);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 1);
+
+            library.cuda_set_device(1)?;
+            let gpu1_auto = choose_mode_in(&cache, "auto", &library, &flaky_route)?;
+            assert_eq!(gpu1_auto.setting, "auto");
+            assert_eq!(gpu1_auto.mode, IntakeMode::Gpu);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 2);
+
+            // GPU 0 ("auto") remains frozen at Pinned.
+            library.cuda_set_device(0)?;
+            let third = choose_mode_in(&cache, "auto", &library, &flaky_route)?;
+            assert_eq!(third.mode, IntakeMode::Pinned);
+            assert_eq!(third.reason, first.reason);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 3);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn choose_mode_caches_cuda_get_device_and_forced_unavailable_failures() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        fn copy_fixed<const N: usize>(value: &str) -> [std::ffi::c_char; N] {
+            let mut out = [0 as std::ffi::c_char; N];
+            for (dst, &src) in out.iter_mut().zip(value.as_bytes()).take(N - 1) {
+                *dst = src as std::ffi::c_char;
+            }
+            out
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        library.cuda_set_device(0)?;
+
+        let usable = cuteafd_ffi::CuteafdRdmaGpuLandingProbe {
+            cuda_device: 0,
+            dma_buf_supported: 1,
+            gpudirect_rdma_supported: 1,
+            writes_ordering: 100,
+            registered: 1,
+            gpu_gbps: 19.6,
+            host_gbps: 35.0,
+            device_name: copy_fixed(""),
+            status: copy_fixed("dma-buf landing verified"),
+            can_flush_remote_writes: 0,
+            flush_writes_options: 0,
+            same_root_complex: 0,
+            rdma_root_bus: copy_fixed("pci0000:00"),
+            gpu_root_bus: copy_fixed("pci0000:10"),
+        };
+        fixture.configure_gpu_landing_probe(&library, 0, Some(&usable), cuteafd_ffi::CUTEAFD_STATUS_OK)?;
+
+        // Part 1: cuda_get_device() fails on call 1 and would succeed on call 2.
+        let device_cache = LandingChoiceCache::default();
+        let device_calls = AtomicUsize::new(0);
+        let route_calls = AtomicUsize::new(0);
+        let route = || {
+            route_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(cuteafd_transport::fabric::RdmaSelection {
+                device: "mlx5_0".into(), port: 1, gid_index: 3,
+            })
+        };
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || Writer(writer.clone())).finish();
+
+        tracing::subscriber::with_default(subscriber, || -> Result<()> {
+            let first = choose_mode_with(
+                &device_cache,
+                "auto",
+                false,
+                || {
+                    let n = device_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 { anyhow::bail!("CUDA device query failed") } else { Ok(0) }
+                },
+                &route,
+                &library,
+            )?;
+            assert_eq!(first.mode, IntakeMode::Pinned);
+            assert!(first.reason.contains("CUDA device query failed"), "{}", first.reason);
+            assert_eq!(device_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 0);
+
+            let second = choose_mode_with(
+                &device_cache,
+                "auto",
+                false,
+                || {
+                    device_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(0)
+                },
+                &route,
+                &library,
+            )?;
+            assert_eq!(second.mode, IntakeMode::Pinned);
+            assert_eq!(second.reason, first.reason);
+            assert_eq!(device_calls.load(Ordering::SeqCst), 1, "cached device error must not re-query device");
+            assert_eq!(route_calls.load(Ordering::SeqCst), 0, "cached device error must not invoke route");
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 0);
+
+            let log = String::from_utf8(captured.lock().unwrap().clone())?;
+            assert_eq!(log.matches("Spark partial intake").count(), 1,
+                "cached cuda_get_device failure must log only once: {log}");
+
+            // Different setting ("gpu") remains isolated.
+            let gpu_setting = choose_mode_with(
+                &device_cache,
+                "gpu",
+                false,
+                || {
+                    device_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(0)
+                },
+                &route,
+                &library,
+            )?;
+            assert_eq!(gpu_setting.mode, IntakeMode::Gpu);
+            assert_eq!(device_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(route_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.gpu_landing_probe_calls(&library)?, 1);
+
+            // Part 2: forced-unavailable branch is cached and logged once per setting.
+            let forced_cache = LandingChoiceCache::default();
+            let forced_dev_calls = AtomicUsize::new(0);
+            let forced_route_calls = AtomicUsize::new(0);
+            let forced_route = || {
+                forced_route_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(cuteafd_transport::fabric::RdmaSelection {
+                    device: "mlx5_0".into(), port: 1, gid_index: 3,
+                })
+            };
+            let before_logs = String::from_utf8(captured.lock().unwrap().clone())?
+                .matches("Spark partial intake").count();
+            let f1 = choose_mode_with(
+                &forced_cache,
+                "auto",
+                true,
+                || { forced_dev_calls.fetch_add(1, Ordering::SeqCst); Ok(0) },
+                &forced_route,
+                &library,
+            )?;
+            let f2 = choose_mode_with(
+                &forced_cache,
+                "auto",
+                true,
+                || { forced_dev_calls.fetch_add(1, Ordering::SeqCst); Ok(0) },
+                &forced_route,
+                &library,
+            )?;
+            assert_eq!(f1.mode, IntakeMode::Pinned);
+            assert!(f1.reason.contains("forced unavailable"), "{}", f1.reason);
+            assert_eq!(f2.mode, IntakeMode::Pinned);
+            assert_eq!(f2.reason, f1.reason);
+            assert_eq!(forced_dev_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(forced_route_calls.load(Ordering::SeqCst), 0);
+            let after_logs = String::from_utf8(captured.lock().unwrap().clone())?
+                .matches("Spark partial intake").count();
+            assert_eq!(after_logs - before_logs, 1, "forced-unavailable branch must log only once");
+            Ok(())
+        })?;
+        Ok(())
     }
 
     #[test]

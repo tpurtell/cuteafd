@@ -12,16 +12,20 @@
 //     cache lines of every rank first, then verifies all words in the 12 KiB
 //     payload) and cuStreamWriteValue32(stream, dev_consumed[slot], seq).
 //   - Mandatory controls run BEFORE any measurement arm (exit 2 on failure):
-//       1) 16-wave data-injection positive control asserting exact per-wave
-//          outcomes: 0 errors on all 14 clean waves (1..8, 11..16), exact
-//          payload_words mismatches covering word 0..tail on wave 9 (skipped
-//          BAR1 write), and exact 1 mismatch at tail word (payload_words-1)
-//          with stale (seq-1) data on wave 10.
-//       2) 64-wave early-publish timing control publishing Counter::Landed
-//          immediately after posting TX sends (BEFORE polling RX CQs) under
-//          the same 8-QP traffic + active --bg-h2d/--bg-nic load, asserting
-//          early_publish_mismatches > 0 to prove the GPU consumer races fast
-//          enough to observe real in-flight DMA stale reads.
+//       1) 16-wave data-injection positive control (strict RO=0 data MRs so an
+//          RO=1 ordering race on a clean wave cannot be misclassified as a
+//          harness bug) asserting exact per-wave outcomes: 0 errors on all 14
+//          clean waves (1..8, 11..16), exact payload_words mismatches covering
+//          word 0..tail on wave 9 (skipped BAR1 write), and exact 1 mismatch at
+//          tail word (payload_words-1) with stale (seq-1) data on wave 10.
+//       2) Early-publish timing control (default 64 initial waves, bounded
+//          auto-retry up to 3 attempts with 4x wave escalation if 0 stale reads
+//          occur) publishing Counter::Landed immediately after posting TX sends
+//          (BEFORE polling RX CQs) under the same 8-QP traffic + active
+//          --bg-h2d/--bg-nic load, asserting early_publish_mismatches > 0
+//          (or reporting without aborting when --early-publish-advisory is set)
+//          to prove the GPU consumer races fast enough to observe real
+//          in-flight DMA stale reads.
 //   - 4 arms (default --flush-mode per-rank matching endpoint-local Phase 2
 //     design; --flush-mode single available as an exploratory option):
 //       1) ro_noflush   : RO=1 data MRs, no flush (production baseline)
@@ -91,6 +95,7 @@ struct Config {
   size_t payload_bytes = 12288;
   uint64_t iterations = 1000000;
   uint64_t early_publish_iters = 64;
+  bool early_publish_advisory = false;
   std::string arms_csv = "ro_noflush,noro_noflush,ro_flush,noro_flush";
   std::string flush_mode = "per-rank";  // "per-rank" (endpoint-local default) or "single" (exploratory)
   std::string alloc_mode = "cudamalloc";  // "cudamalloc" or "vmm"
@@ -157,6 +162,9 @@ struct PositiveControlSummary {
   bool skipped_write_ok = false;
   bool stale_tail_ok = false;
   bool early_publish_ok = false;
+  bool early_publish_passed = false;
+  bool early_publish_advisory = false;
+  uint32_t early_publish_attempts = 0;
   uint64_t mismatches = 0;
   uint64_t mismatched_words = 0;
   uint64_t early_publish_iters = 0;
@@ -253,24 +261,35 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
   uint64_t local_bad_obs = 0;
   uint32_t local_bad_count = 0;
 
+  const uint32_t tail_probe_count = (payload_words < 16u) ? payload_words : 16u;
+  const uint32_t remaining_after_tail = payload_words - tail_probe_count;
+  const uint32_t head_probe_count = (remaining_after_tail < 16u) ? remaining_after_tail : 16u;
+  const uint32_t mid_words = remaining_after_tail - head_probe_count;
+  const uint32_t mid_end = remaining_after_tail;
+
   // Immediate first-cycle probe of tail cache line (tid 0..15, reversed so
   // tid==0 loads payload_words-1 first) and head cache line (tid 16..31).
-  if (tid < 16u && tid < payload_words) {
+  // The middle sweep below covers only [head_probe_count, mid_end), so every
+  // word in [0, payload_words) is checked and counted by exactly one thread
+  // with zero double-counting in d_error_words or min/max bounds.
+  if (tid < tail_probe_count) {
     const uint32_t w = payload_words - 1u - tid;
     const uint64_t obs = base[w];
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
+      local_bad_count = 1u;
       local_bad_word = w;
       local_min_word = w;
       local_max_word = w;
       local_bad_exp = exp;
       local_bad_obs = obs;
     }
-  } else if (tid >= 16u && tid < 32u && (tid - 16u) < payload_words) {
+  } else if (tid >= 16u && (tid - 16u) < head_probe_count) {
     const uint32_t w = tid - 16u;
     const uint64_t obs = base[w];
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
+      local_bad_count = 1u;
       local_bad_word = w;
       local_min_word = w;
       local_max_word = w;
@@ -279,9 +298,9 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
     }
   }
 
-  // Full-payload verification backward from tail to head.
-  for (uint32_t idx = tid; idx < payload_words; idx += blockDim.x) {
-    const uint32_t w = payload_words - 1u - idx;
+  // Partitioned verification of remaining interior words backward from tail to head.
+  for (uint32_t idx = tid; idx < mid_words; idx += blockDim.x) {
+    const uint32_t w = mid_end - 1u - idx;
     const uint64_t obs = base[w];
     const uint64_t exp = expected_word(seq, rank, w);
     if (obs != exp) {
@@ -308,16 +327,10 @@ __global__ void verify_landing_kernel(RankSlotPtrs ptrs, uint32_t payload_words,
   }
   __syncthreads();
 
-  if (local_bad_word != UINT32_MAX) {
-    if (local_bad_count == 0u) {
-      // Transient stale load caught on first-cycle tail/head check before full sweep.
-      local_bad_count = 1u;
-    }
+  if (local_bad_count != 0u) {
     atomicMin(&s_min_bad_tid, tid);
     atomicMin(&s_min_bad_word, local_min_word);
     atomicMax(&s_max_bad_word, local_max_word);
-  }
-  if (local_bad_count != 0u) {
     atomicAdd(&s_block_bad_words, local_bad_count);
   }
   __syncthreads();
@@ -1991,12 +2004,15 @@ void print_usage(const char* argv0) {
       "  --header-bytes <bytes>      Host DRAM header SGE size (32..4096, default: 96)\n"
       "  --payload-bytes <bytes>     GPU BAR1 payload SGE size (mult of 128, 256..67108864, default: 12288)\n"
       "  --iterations <N>            Iterations per arm (default: 1000000)\n"
-      "  --early-publish-iters <N>   Waves for mandatory early-publish timing control (default: 64)\n"
+      "  --early-publish-iters <N>   Initial waves for early-publish timing control (default: 64)\n"
+      "  --early-publish-advisory    Report early-publish control without exiting 2 on 0 mismatches\n"
+      "                              (keeps deterministic data-injection control mandatory)\n"
+      "  --early-publish-strict      Require early-publish control to observe >= 1 mismatch (default)\n"
       "  --arms <csv>                Comma list of ro_noflush,noro_noflush,ro_flush,noro_flush|all\n"
       "  --flush-mode <mode>         per-rank (1/endpoint, default) or single (1/wave, exploratory)\n"
       "  --alloc-mode <mode>         cudamalloc (matches production) or vmm (cuMemCreate)\n"
       "  --positive-control          Run mandatory data-injection + early-publish controls (default)\n"
-      "  --no-positive-control       Skip positive controls (not recommended)\n"
+      "  --no-positive-control       Skip both positive controls (not recommended)\n"
       "  --only-positive-control     Run data-injection + early-publish controls only and exit\n"
       "  --bg-h2d                    Enable concurrent pinned H2D PCIe/DF saturation thread\n"
       "  --no-bg-h2d                 Disable concurrent H2D saturation (default)\n"
@@ -2018,7 +2034,7 @@ void print_usage(const char* argv0) {
       "Exit codes:\n"
       "  0  Completed cleanly (controls passed; and if --fail-on-mismatch, all arms clean)\n"
       "  1  CLI, CUDA, RDMA, or timeout error\n"
-      "  2  Mandatory positive control or early-publish timing control failed\n"
+      "  2  Mandatory data-injection control failed (or strict early-publish control saw 0 mismatches)\n"
       "  3  --fail-on-mismatch set and >= 1 measurement arm reproduced a mismatch\n",
       argv0);
 }
@@ -2054,6 +2070,10 @@ Config parse_args(int argc, char** argv) {
       cfg.iterations = std::stoull(require_val(i, "--iterations"));
     } else if (arg == "--early-publish-iters") {
       cfg.early_publish_iters = std::stoull(require_val(i, "--early-publish-iters"));
+    } else if (arg == "--early-publish-advisory") {
+      cfg.early_publish_advisory = true;
+    } else if (arg == "--early-publish-strict") {
+      cfg.early_publish_advisory = false;
     } else if (arg == "--arms") {
       cfg.arms_csv = require_val(i, "--arms");
     } else if (arg == "--flush-mode") {
@@ -2212,6 +2232,7 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
      << "    \"payload_bytes\": " << cfg.payload_bytes << ",\n"
      << "    \"iterations\": " << cfg.iterations << ",\n"
      << "    \"early_publish_iters\": " << cfg.early_publish_iters << ",\n"
+     << "    \"early_publish_advisory\": " << (cfg.early_publish_advisory ? "true" : "false") << ",\n"
      << "    \"flush_mode\": \"" << json_escape(cfg.flush_mode) << "\",\n"
      << "    \"alloc_mode\": \"" << json_escape(cfg.alloc_mode) << "\",\n"
      << "    \"bg_h2d\": " << (cfg.bg_h2d ? "true" : "false") << ",\n"
@@ -2265,6 +2286,9 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
      << "    \"skipped_write_ok\": " << (pos.skipped_write_ok ? "true" : "false") << ",\n"
      << "    \"stale_tail_ok\": " << (pos.stale_tail_ok ? "true" : "false") << ",\n"
      << "    \"early_publish_ok\": " << (pos.early_publish_ok ? "true" : "false") << ",\n"
+     << "    \"early_publish_passed\": " << (pos.early_publish_passed ? "true" : "false") << ",\n"
+     << "    \"early_publish_advisory\": " << (pos.early_publish_advisory ? "true" : "false") << ",\n"
+     << "    \"early_publish_attempts\": " << pos.early_publish_attempts << ",\n"
      << "    \"mismatches\": " << pos.mismatches << ",\n"
      << "    \"mismatched_words\": " << pos.mismatched_words << ",\n"
      << "    \"early_publish_iters\": " << pos.early_publish_iters << ",\n"
@@ -2284,8 +2308,23 @@ std::string build_json_report(const Config& cfg, const DeviceAttrs& attrs,
      << "      \"rank\": " << pos.wave10.first_mismatch.rank << ",\n"
      << "      \"slot\": " << pos.wave10.first_mismatch.slot << ",\n"
      << "      \"word_idx\": " << pos.wave10.first_mismatch.word_idx << "\n"
-     << "    }\n"
-     << "  },\n";
+     << "    }";
+  if (pos.early_publish_has_first_mismatch) {
+    os << ",\n"
+       << "    \"early_publish_first_mismatch\": {\n"
+       << "      \"seq\": " << pos.early_publish_first_mismatch.seq << ",\n"
+       << "      \"rank\": " << pos.early_publish_first_mismatch.rank << ",\n"
+       << "      \"slot\": " << pos.early_publish_first_mismatch.slot << ",\n"
+       << "      \"word_idx\": " << pos.early_publish_first_mismatch.word_idx << ",\n"
+       << "      \"min_word_idx\": " << pos.early_publish_first_mismatch.min_word_idx << ",\n"
+       << "      \"max_word_idx\": " << pos.early_publish_first_mismatch.max_word_idx << ",\n"
+       << "      \"expected\": \"" << hex_u64(pos.early_publish_first_mismatch.expected) << "\",\n"
+       << "      \"observed\": \"" << hex_u64(pos.early_publish_first_mismatch.observed) << "\"\n"
+       << "    }\n";
+  } else {
+    os << "\n";
+  }
+  os << "  },\n";
 
   os << "  \"completed_iterations\": " << total_completed_iterations << ",\n"
      << "  \"all_arms_completed\": " << (all_arms_completed ? "true" : "false") << ",\n"
@@ -2468,9 +2507,12 @@ int main(int argc, char** argv) {
 
   if (cfg.run_positive_control) {
     pos_summary.ran = true;
+    pos_summary.early_publish_advisory = cfg.early_publish_advisory;
 
     // 2a) 16-wave data-injection positive control with exact per-wave assertions.
-    ArmSpec pos_spec = {"positive_control", true, false};
+    // Run on strict RO=0 data MRs so a real RO=1 cross-RC ordering race on a clean
+    // wave is never misclassified as a harness failure.
+    ArmSpec pos_spec = {"positive_control", false, false};
     ArmResources pos_r = build_arm_resources(ib_ctx, port_attr, local_gid, cfg, pos_spec);
     ArmResult pos_res = execute_arm_loop(pos_r, cfg, pos_spec, attrs, 16ull,
                                          LoopMode::PositiveControl, nullptr, nullptr);
@@ -2553,41 +2595,78 @@ int main(int argc, char** argv) {
     bg_nic.start(ib_ctx, port_attr, local_gid, cfg);
   }
 
-  // 2b) Mandatory early-publish timing control (publishes Counter::Landed immediately after
+  // 2b) Early-publish timing control (publishes Counter::Landed immediately after
   //     posting TX sends, BEFORE polling RX CQs, under identical traffic + bg load).
+  //     Retries up to 3 total attempts with 4x wave escalation (capped at 100000)
+  //     if timing variance yields 0 stale reads on the initial attempt.
   if (cfg.run_positive_control) {
+    constexpr uint32_t kMaxEarlyPublishAttempts = 3u;
+    constexpr uint64_t kMaxEarlyPublishIters = 100000ull;
+
     ArmSpec ep_spec = {"early_publish_control", true, false};
     ArmResources ep_r = build_arm_resources(ib_ctx, port_attr, local_gid, cfg, ep_spec);
-    ArmResult ep_res = execute_arm_loop(ep_r, cfg, ep_spec, attrs, cfg.early_publish_iters,
-                                        LoopMode::EarlyPublish,
-                                        cfg.bg_h2d ? &bg_flood : nullptr,
-                                        cfg.bg_nic ? &bg_nic : nullptr);
+
+    uint64_t attempt_iters = cfg.early_publish_iters;
+    for (uint32_t attempt = 0; attempt < kMaxEarlyPublishAttempts; ++attempt) {
+      if (attempt > 0u) {
+        check_cuda(
+            cudaMemset(reinterpret_cast<void*>(ep_r.gpu.aligned_ptr), 0, ep_r.gpu.usable_bytes),
+            "clear early_publish retry gpu landing");
+        check_cuda(cudaStreamSynchronize(nullptr), "clear early_publish retry sync");
+      }
+      ArmResult ep_res = execute_arm_loop(ep_r, cfg, ep_spec, attrs, attempt_iters,
+                                          LoopMode::EarlyPublish,
+                                          cfg.bg_h2d ? &bg_flood : nullptr,
+                                          cfg.bg_nic ? &bg_nic : nullptr);
+      pos_summary.early_publish_attempts = attempt + 1u;
+      pos_summary.early_publish_iters += ep_res.iters_completed;
+      pos_summary.early_publish_mismatches += ep_res.mismatches;
+      pos_summary.early_publish_mismatched_words += ep_res.mismatched_words;
+      if (!pos_summary.early_publish_has_first_mismatch && ep_res.has_first_mismatch) {
+        pos_summary.early_publish_has_first_mismatch = true;
+        pos_summary.early_publish_first_mismatch = ep_res.first_mismatch;
+      }
+      if (pos_summary.early_publish_mismatches > 0ull) {
+        break;
+      }
+      attempt_iters = (attempt_iters >= kMaxEarlyPublishIters / 4ull)
+                          ? kMaxEarlyPublishIters
+                          : (attempt_iters * 4ull);
+    }
     ep_r.destroy();
 
-    pos_summary.early_publish_iters = ep_res.iters_completed;
-    pos_summary.early_publish_mismatches = ep_res.mismatches;
-    pos_summary.early_publish_mismatched_words = ep_res.mismatched_words;
-    pos_summary.early_publish_has_first_mismatch = ep_res.has_first_mismatch;
-    pos_summary.early_publish_first_mismatch = ep_res.first_mismatch;
-    pos_summary.early_publish_ok = (ep_res.mismatches > 0ull);
+    pos_summary.early_publish_passed = (pos_summary.early_publish_mismatches > 0ull);
+    pos_summary.early_publish_ok = pos_summary.early_publish_passed;
     pos_summary.pass = (pos_summary.clean_waves_ok && pos_summary.skipped_write_ok &&
-                        pos_summary.stale_tail_ok && pos_summary.early_publish_ok);
+                        pos_summary.stale_tail_ok &&
+                        (cfg.early_publish_advisory || pos_summary.early_publish_passed));
 
-    if (!pos_summary.early_publish_ok) {
-      if (cfg.bg_nic) bg_nic.stop();
-      if (cfg.bg_h2d) bg_flood.stop();
-      const std::string json_report = build_json_report(
-          cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw, pos_summary,
-          arm_results);
-      write_json_if_requested(json_report);
-      if (cfg.json_stdout) std::cout << json_report;
-      std::fprintf(stderr,
-                   "FATAL: early-publish timing control FAILED (0 mismatches across %llu waves; "
-                   "GPU graph consumer behind cuStreamWaitValue32 did not race fast enough to "
-                   "observe in-flight DMA stale reads)\n",
-                   static_cast<unsigned long long>(pos_summary.early_publish_iters));
-      ibv_close_device(ib_ctx);
-      return 2;
+    if (!pos_summary.early_publish_passed) {
+      if (cfg.early_publish_advisory) {
+        std::fprintf(stderr,
+                     "WARNING: early-publish timing control observed 0 mismatches across %llu "
+                     "waves (%u attempts); continuing because --early-publish-advisory is set\n",
+                     static_cast<unsigned long long>(pos_summary.early_publish_iters),
+                     pos_summary.early_publish_attempts);
+      } else {
+        if (cfg.bg_nic) bg_nic.stop();
+        if (cfg.bg_h2d) bg_flood.stop();
+        const std::string json_report = build_json_report(
+            cfg, attrs, nic_pci, gpu_pci, hca_type, fw_ver, gid_str, same_rc, bw, pos_summary,
+            arm_results);
+        write_json_if_requested(json_report);
+        if (cfg.json_stdout) std::cout << json_report;
+        std::fprintf(stderr,
+                     "FATAL: early-publish timing control FAILED (0 mismatches across %llu waves "
+                     "over %u attempts; GPU graph consumer behind cuStreamWaitValue32 did not "
+                     "race fast enough to observe in-flight DMA stale reads; pass "
+                     "--early-publish-advisory to run measurement arms while keeping "
+                     "deterministic data-injection controls mandatory)\n",
+                     static_cast<unsigned long long>(pos_summary.early_publish_iters),
+                     pos_summary.early_publish_attempts);
+        ibv_close_device(ib_ctx);
+        return 2;
+      }
     }
   }
 
@@ -2647,16 +2726,30 @@ int main(int argc, char** argv) {
                   bw.pinned_path_gbps, bw.gpu_ro1_gbps, bw.gpu_ro0_gbps);
     }
     if (pos_summary.ran) {
+      const char* ep_status = pos_summary.early_publish_passed
+                                  ? "ok"
+                                  : (pos_summary.early_publish_advisory ? "advisory_0_mismatch"
+                                                                        : "FAIL");
       std::printf("Controls: %s | clean_waves=%s skipped_write=%s stale_tail=%s "
-                  "early_publish=%s (%llu mismatches / %llu words across %llu waves)\n",
+                  "early_publish=%s (%llu mismatches / %llu words across %llu waves, %u attempt%s%s)\n",
                   pos_summary.pass ? "PASS" : "FAIL",
                   pos_summary.clean_waves_ok ? "ok" : "FAIL",
                   pos_summary.skipped_write_ok ? "ok" : "FAIL",
                   pos_summary.stale_tail_ok ? "ok" : "FAIL",
-                  pos_summary.early_publish_ok ? "ok" : "FAIL",
+                  ep_status,
                   static_cast<unsigned long long>(pos_summary.early_publish_mismatches),
                   static_cast<unsigned long long>(pos_summary.early_publish_mismatched_words),
-                  static_cast<unsigned long long>(pos_summary.early_publish_iters));
+                  static_cast<unsigned long long>(pos_summary.early_publish_iters),
+                  pos_summary.early_publish_attempts,
+                  pos_summary.early_publish_attempts == 1u ? "" : "s",
+                  pos_summary.early_publish_advisory ? ", advisory" : "");
+      if (pos_summary.early_publish_has_first_mismatch) {
+        const MismatchInfo& mm = pos_summary.early_publish_first_mismatch;
+        std::printf("  early_publish_first_mismatch: seq=%u rank=%u slot=%u word_idx=%u "
+                    "(min=%u max=%u) expected=%s observed=%s\n",
+                    mm.seq, mm.rank, mm.slot, mm.word_idx, mm.min_word_idx, mm.max_word_idx,
+                    hex_u64(mm.expected).c_str(), hex_u64(mm.observed).c_str());
+      }
     }
     if (!arm_results.empty()) {
       std::printf("\n%-14s %-19s %10s %10s %9s %9s %9s %9s %8s %8s %8s\n",
