@@ -113,13 +113,10 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         use crate::families::deepseek_v41::graph_policy;
         // Joined owners capture only rows traced on both ranks; each rank lane
         // keeps its own traced rows. The extension is every other row on both.
-        let ranks = graph_policy::ranks();
-        let joint = cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(ranks,
-            graph_policy::max_decode_rows() as usize);
         let devices = [0, 1].map(|gpu| self.resources.lanes[gpu].device.id);
-        let lane_rows = devices.map(|device| graph_policy::traced_decode_rows(device as usize));
-        let plan = graph_policy::decode_prewarm(joint);
+        let (plan, lane_rows) = graph_policy::tp2_decode_prewarm();
         self.capture_startup_rows(bank, local, &plan.traced, &lane_rows)?;
+        // Charges are read per CUDA device; rows are planned per logical rank.
         graph_policy::warm_extension(&devices, &plan, |rows| {
             self.capture_startup_rows(bank, local, rows, &[rows.to_vec(), rows.to_vec()])
         })

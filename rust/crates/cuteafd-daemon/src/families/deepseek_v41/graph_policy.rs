@@ -141,6 +141,16 @@ pub(crate) fn traced_decode_rows(rank: usize) -> Vec<usize> {
         .into_iter().map(|entry| entry.rows).collect()
 }
 
+/// TP2 startup decode plan: joined owners over the rows traced on both ranks,
+/// and each lane's own traced rows by its logical rank (lane position 0, 1).
+/// Rows are keyed by rank, never by CUDA device id: a remapped layout (devices
+/// [1, 0] or [2, 3]) keeps rank 0's and rank 1's inventories.
+pub(crate) fn tp2_decode_prewarm() -> (DecodePrewarm, [Vec<usize>; 2]) {
+    let joint = cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(ranks(),
+        max_decode_rows() as usize);
+    (decode_prewarm(joint), std::array::from_fn(traced_decode_rows))
+}
+
 /// This engine thread's startup decode plan over `traced` rows.
 pub(crate) fn decode_prewarm(traced: Vec<usize>) -> DecodePrewarm {
     decode_prewarm_plan(buckets_active(), max_decode_rows() as usize, traced)
@@ -506,6 +516,28 @@ mod tests {
             }).unwrap();
             assert_eq!(calls, expected, "reserve {reserve} B, {bytes} B per row");
         }
+    }
+
+    #[test]
+    fn tp2_startup_rows_follow_logical_ranks_not_device_ids() {
+        // The lane rows must equal each logical rank's inventory whatever CUDA
+        // devices the lanes sit on; a device-id lookup finds no inventory for 2
+        // or 3 and would silently prewarm nothing.
+        std::thread::spawn(|| {
+            set_layout(2);
+            let expected = [0, 1].map(|rank| cuteafd_loader::serving_capacity::v41_graphs::v41_prewarm_rows(
+                2, rank, max_decode_rows() as usize).into_iter().map(|entry| entry.rows).collect::<Vec<_>>());
+            assert!(expected.iter().all(|rows| !rows.is_empty()));
+            for devices in [[0i32, 1], [1, 0], [2, 3]] {
+                let (plan, lanes) = tp2_decode_prewarm();
+                assert_eq!(lanes, expected, "devices {devices:?}");
+                assert_eq!(plan.traced, cuteafd_loader::serving_capacity::v41_graphs::v41_joint_prewarm_rows(
+                    2, max_decode_rows() as usize));
+                // The pre-fix lookup keyed rows by device id.
+                let by_device = devices.map(|device| traced_decode_rows(device as usize));
+                if devices[0] > 1 { assert!(by_device.iter().all(Vec::is_empty)); }
+            }
+        }).join().unwrap();
     }
 
     #[test]
