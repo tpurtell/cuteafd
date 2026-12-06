@@ -584,8 +584,9 @@ pub use granularity::{AllocationGranularity, GranularityBacking, GranularityEvid
     ALLOCATION_GRANULARITY_GROUP, SM120_ALLOCATION_GRANULARITY_BYTES, SM120_SHARED_REQUEST_BYTES,
     allocation_granularity_forecast, allocation_granularity_component, cuda_stream_slab_bytes,
     exact_owner_tail, first_independent_pages, fixed_request_tails, independent_backing_slack,
-    independent_request, pooled_small_request_tails, sm120_request_backing, weight_arena_components,
-    weight_arena_extent_components, SUB_MIB_POOL_GROUP};
+    independent_request, pooled_small_request_selections, pooled_small_request_tails, request_list_tail,
+    sm120_request_backing, weight_arena_components, weight_arena_extent_components, MAX_POOLED_SELECTIONS,
+    SUB_MIB_POOL_GROUP};
 #[cfg(test)]
 pub(crate) use granularity::testing::assert_tails_bind;
 pub mod native_attention;

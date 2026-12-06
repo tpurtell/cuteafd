@@ -187,6 +187,30 @@ pub fn exact_owner_tail(id: String, backing: String, location: Location, lifetim
     allocation_granularity_component(owner, maximum).map(Some)
 }
 
+/// [`exact_owner_tail`] for an owner whose request list also feeds the
+/// device's pooled sub-MiB rounding ([`pooled_small_request_tails`]): a
+/// multi-request owner with sub-MiB pieces keeps its list even at zero slack
+/// (block-aligned large requests), so those pieces reach the pool. `id` is
+/// the payload owner; the tail is named `{id}.tail`.
+pub fn request_list_tail(id: &str, location: Location, lifetime: Lifetime, requests: Vec<u64>,
+    maximum: u64) -> Result<Option<Component>, Refusal> {
+    if requests.iter().all(|&bytes| bytes == 0) {
+        return Ok(None);
+    }
+    let pooled = requests.len() > 1 && requests.iter().any(|&bytes| bytes <= SMALL);
+    let owner = AllocationGranularity {
+        id: format!("{id}.tail"),
+        location,
+        lifetime,
+        backings: vec![GranularityBacking { backing: id.into(), requests }],
+        evidence: GranularityEvidence::IndependentLarge,
+    };
+    if owner.bytes()? == 0 && !pooled {
+        return Ok(None);
+    }
+    allocation_granularity_component(owner, maximum).map(Some)
+}
+
 /// Append one named tail for every fixed device owner that is exactly one
 /// driver request of its own bytes. The tail is the rounding the SM120 driver
 /// adds on top of the payload; the payload allocation keeps its exact admitted
@@ -287,6 +311,49 @@ pub fn pooled_small_request_tails(components: &[&Component], order: PhaseOrder, 
                     assumed: false,
                 }),
             });
+        }
+    }
+    Ok(tails)
+}
+
+/// Most selections [`pooled_small_request_selections`] enumerates.
+pub const MAX_POOLED_SELECTIONS: usize = 4096;
+
+/// [`pooled_small_request_tails`] for every placement selection one contract
+/// can make: each combination of options of the multi-option variables its
+/// component activations name. Each selection's allowances activate on exactly
+/// that selection, so the solve charges the rounding of the selection it picks.
+/// Refuses past [`MAX_POOLED_SELECTIONS`] selections.
+pub fn pooled_small_request_selections(components: &[Component], variables: &[Variable], order: PhaseOrder,
+    maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let mut named = BTreeSet::new();
+    for component in components {
+        for clause in &component.activation.clauses {
+            for choice in clause {
+                if choice.variable >= variables.len() {
+                    return Err(Refusal::InvalidFact(format!("activation names variable {}", choice.variable)));
+                }
+                if variables[choice.variable].len() > 1 { named.insert(choice.variable); }
+            }
+        }
+    }
+    let named = named.into_iter().collect::<Vec<_>>();
+    let count = named.iter().try_fold(1usize, |count, &variable| count.checked_mul(variables[variable].len())
+        .filter(|&count| count <= MAX_POOLED_SELECTIONS))
+        .ok_or(Refusal::Overflow("pooled sub-MiB selections"))?;
+    let mut tails = Vec::new();
+    for index in 0..count {
+        let mut selected = vec![0; variables.len()];
+        let mut rest = index;
+        for &variable in &named {
+            selected[variable] = rest % variables[variable].len();
+            rest /= variables[variable].len();
+        }
+        let selection = components.iter().filter(|component| component.activation.active(&selected))
+            .collect::<Vec<_>>();
+        let clause = named.iter().map(|&variable| Choice { variable, option: selected[variable] }).collect::<Vec<_>>();
+        for tail in pooled_small_request_tails(&selection, order, maximum)? {
+            tails.push(Component { activation: Activation { clauses: vec![clause.clone()] }, ..tail });
         }
     }
     Ok(tails)
@@ -443,6 +510,40 @@ mod tests {
         let load = (2 << 20) - 187_648;
         assert_eq!(charged, [(Phase::Load, load), (Phase::PostTargetKv, load), (Phase::DraftLoad, load),
             (Phase::Warmup, 1_177_600), (Phase::Ready, 1_177_600), (Phase::Growth, 1_177_600)]);
+        Ok(())
+    }
+
+    /// Each selection pools only the small requests it activates, and its
+    /// allowances activate on exactly that selection; a zero-slack request list
+    /// with sub-MiB pieces still reaches the pool.
+    #[test]
+    fn pooled_selections_round_each_selection_once() -> Result<(), Refusal> {
+        let gpu = Location::coordinator(0);
+        let owner = |id: &str, bytes: u64| Component::allocation(
+            Allocation::buffer(id, gpu, bytes, Lifetime::RESIDENT, Category::Workspace, "test"),
+            ByteCurve::fixed(bytes, 8), false, 8);
+        let step = [2 << 20, 1 << 19];
+        let list = request_list_tail("step", gpu, Lifetime::RESIDENT, step.into(), 8)?.expect("small pieces kept");
+        let ComponentKind::AllocationGranularity(kept) = &list.kind else { panic!("tail") };
+        assert_eq!(kept.bytes()?, 0);
+        assert!(request_list_tail("one", gpu, Lifetime::RESIDENT, vec![1 << 19], 8)?.is_none());
+        let mut optional = owner("optional", 1 << 18);
+        optional.activation = Activation::choice(1, 1);
+        let components = vec![owner("step", step.iter().sum()), list, optional];
+        let variables = [Variable::Lanes(vec![1]), Variable::Encoder(vec![false, true])];
+        let tails = pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT, 8)?;
+        assert_eq!(tails.len(), 12, "two selections x six phases");
+        for tail in &tails {
+            let [clause] = &tail.activation.clauses[..] else { panic!("one clause") };
+            let [Choice { variable: 1, option }] = clause[..] else { panic!("{clause:?}") };
+            let small = if option == 1 { (1 << 19) + (1 << 18) } else { 1 << 19 };
+            assert_eq!(tail.bytes, ByteCurve::fixed((2 << 20) - small, 8));
+        }
+        let too_many = vec![Variable::Lanes((0..65).collect()); 2];
+        let mut wide = owner("wide", 1);
+        wide.activation = Activation { clauses: vec![vec![Choice { variable: 0, option: 0 },
+            Choice { variable: 1, option: 0 }]] };
+        assert!(pooled_small_request_selections(&[wide], &too_many, PhaseOrder::TARGET_THEN_DRAFT, 8).is_err());
         Ok(())
     }
 

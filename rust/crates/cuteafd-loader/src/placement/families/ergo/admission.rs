@@ -367,36 +367,6 @@ fn buffer(
     })
 }
 
-/// SM120 backing tail of one Ergo device owner whose runtime requests are
-/// exactly `requests` (one entry per `cudaMalloc` the engine makes for it).
-/// Requests at or below one MiB add nothing here; the payload owner keeps its
-/// exact bytes. A multi-request owner with sub-MiB pieces keeps its list even
-/// at zero slack (block-aligned large requests), because the device's pooled
-/// sub-MiB rounding (`pooled_small_request_cases`) prices those pieces.
-fn backing_tail(
-    id: &str,
-    location: Location,
-    lifetime: Lifetime,
-    requests: Vec<u64>,
-    maximum: u64,
-) -> Result<Option<Component>, Refusal> {
-    if requests.iter().all(|&bytes| bytes == 0) {
-        return Ok(None);
-    }
-    let pooled = requests.len() > 1 && requests.iter().any(|&bytes| bytes <= SM120_SHARED_REQUEST_BYTES);
-    let owner = AllocationGranularity {
-        id: format!("{id}.tail"),
-        location,
-        lifetime,
-        backings: vec![GranularityBacking { backing: id.into(), requests }],
-        evidence: GranularityEvidence::IndependentLarge,
-    };
-    if owner.bytes()? == 0 && !pooled {
-        return Ok(None);
-    }
-    allocation_granularity_component(owner, maximum).map(Some)
-}
-
 /// A device owner the engine allocates as exactly one request of its bytes,
 /// with its SM120 backing tail.
 fn device_buffer(
@@ -408,7 +378,7 @@ fn device_buffer(
     group: &str,
     maximum: u64,
 ) -> Result<Vec<Component>, Refusal> {
-    let tail = backing_tail(&id, location, lifetime, vec![bytes], maximum)?;
+    let tail = request_list_tail(&id, location, lifetime, vec![bytes], maximum)?;
     Ok(buffer(id, location, bytes, lifetime, category, group, maximum).into_iter().chain(tail).collect())
 }
 
@@ -430,7 +400,7 @@ fn single_request_tails(components: &[Component], maximum: u64) -> Result<Vec<Co
         if piece.bytes_per_page != 0 {
             return Err(invalid(&format!("{} is not one fixed request", template.id)));
         }
-        if let Some(tail) = backing_tail(&template.id, template.location, template.lifetime,
+        if let Some(tail) = request_list_tail(&template.id, template.location, template.lifetime,
             vec![piece.bytes_at_first], maximum)? {
             tails.push(Component { activation: component.activation.clone(), ..tail });
         }
@@ -977,7 +947,7 @@ impl<'a> ProductionInput<'a> {
                 // One request per storage owner (`dense_trellis.rs` allocate).
                 let requests = scratch.storage().map_err(anyhow_refusal)?
                     .owners.values().map(|&b| b as u64).collect();
-                components.extend(backing_tail(&format!("ergo.projections.{gpu}"), location,
+                components.extend(request_list_tail(&format!("ergo.projections.{gpu}"), location,
                     Lifetime::RESIDENT, requests, maximum_pages)?);
             }
             let native = &projections[gpu].native_programs;
@@ -1003,7 +973,7 @@ impl<'a> ProductionInput<'a> {
                     false,
                     maximum_pages,
                 ));
-                components.extend(backing_tail(&format!("ergo.native.scratch.{gpu}"), location,
+                components.extend(request_list_tail(&format!("ergo.native.scratch.{gpu}"), location,
                     Lifetime::RESIDENT, vec![native.fp8_scratch_bytes], maximum_pages)?);
             }
             if let Some(exchange) = exchange {
@@ -1016,7 +986,7 @@ impl<'a> ProductionInput<'a> {
                     "Ergo TP2 exchange slots",
                     maximum_pages,
                 ));
-                components.extend(backing_tail(&format!("ergo.tp2_exchange.{gpu}"), location,
+                components.extend(request_list_tail(&format!("ergo.tp2_exchange.{gpu}"), location,
                     Lifetime::RESIDENT, tp2_exchange_requests(cfg, unit_rows)?, maximum_pages)?);
             }
             components.extend(buffer(
@@ -1033,7 +1003,7 @@ impl<'a> ProductionInput<'a> {
                 .map(|recipe| recipe.allocation_bytes(rope.extent).map(|bytes| bytes / 2))
                 .collect::<anyhow::Result<Vec<_>>>().map_err(anyhow_refusal)?
                 .into_iter().flat_map(|plane| [plane, plane]).collect();
-            components.extend(backing_tail(&format!("ergo.rope.{gpu}"), location,
+            components.extend(request_list_tail(&format!("ergo.rope.{gpu}"), location,
                 Lifetime::RESIDENT, rope_requests, maximum_pages)?);
             // One packed record pool per rank holds every full layer
             // (`prefix.rs` RankCache::allocate): one request per page count.
@@ -1345,7 +1315,7 @@ impl<'a> ProductionInput<'a> {
                     if extra > 0 {
                         requests.push(extra);
                     }
-                    expert_components.extend(backing_tail(&format!("ergo.local_partials.{gpu}.{count}"),
+                    expert_components.extend(request_list_tail(&format!("ergo.local_partials.{gpu}.{count}"),
                         Location::coordinator(gpu as u8), Lifetime::RESIDENT, requests, maximum_pages)?);
                 }
                 let end = first_routed + count;
@@ -1364,7 +1334,7 @@ impl<'a> ProductionInput<'a> {
                     maximum_pages,
                 )?);
                 // One local expert arena per rank (`local.rs` weight_layout::arena).
-                expert_components.extend(backing_tail(&format!("ergo.experts.{gpu}.{count}"),
+                expert_components.extend(request_list_tail(&format!("ergo.experts.{gpu}.{count}"),
                     Location::coordinator(gpu as u8), Lifetime::RESIDENT, vec![expert_arena], maximum_pages)?);
                 if count>0 && exl3_pack[gpu]>0 {
                     let load = Lifetime {first:Phase::Load,last:Phase::Load};
@@ -1400,7 +1370,7 @@ impl<'a> ProductionInput<'a> {
                     } else {
                         vec![identity, workspace_bytes - identity]
                     };
-                    expert_components.extend(backing_tail(&format!("ergo.experts.workspace.{gpu}.{count}"),
+                    expert_components.extend(request_list_tail(&format!("ergo.experts.workspace.{gpu}.{count}"),
                         Location::coordinator(gpu as u8), Lifetime::RESIDENT, requests, maximum_pages)?);
                 }
             }

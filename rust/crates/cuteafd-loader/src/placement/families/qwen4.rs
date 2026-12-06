@@ -11,7 +11,8 @@ use crate::placement::planner::{
     solve_prepared, Activation, Allocation, Allowance, Baseline as PlanBaseline, Budget, ByteCurve, BytePiece,
     Component, ComponentKind, Contract, Lifetime as PlanLifetime, Location, Operation, Phase, PhaseOrder,
     Pin, PrefillShape as PlanPrefill, Recipe, Refusal, Request, ResidentWeight, ResolvedPlan, Variable,
-    exact_owner_tail, weight_arena_components, SM120_ALLOCATION_GRANULARITY_BYTES,
+    exact_owner_tail, pooled_small_request_selections, request_list_tail, weight_arena_components,
+    SM120_ALLOCATION_GRANULARITY_BYTES,
 };
 use crate::placement::*;
 use crate::serving_capacity::qwen_graphs::{
@@ -373,9 +374,17 @@ impl Recipe for QwenSingle<'_> {
             components.push(pooled("qwen.records.metadata", gpu, tables, Category::Kv, "records",
                 self.maximum_pages)?);
         }
+        let steps = qwen_admission_step_requests(a);
         for (index, &(category, group, bytes)) in self.admission.items.iter().enumerate() {
-            components.push(owner(format!("qwen.admission.{index}"), gpu, bytes, category, group,
+            let id = format!("qwen.admission.{index}");
+            components.push(owner(id.clone(), gpu, bytes, category, group,
                 PlanLifetime::RESIDENT, self.maximum_pages));
+            // A step workspace is one cudaMalloc per buffer: its tail rounds each
+            // above 1 MiB and hands the rest to the device's sub-MiB pool below.
+            if let Some((_, step)) = steps.iter().find(|(name, _)| *name == group) {
+                components.extend(request_list_tail(&id, gpu, PlanLifetime::RESIDENT, step.requests(),
+                    self.maximum_pages)?);
+            }
         }
         if inputs.pending_code_bytes > 0 {
             components.push(owner("qwen.loaded.code", gpu, inputs.pending_code_bytes,
@@ -442,6 +451,11 @@ impl Recipe for QwenSingle<'_> {
             requires.extend(experts.requirements(inputs.spark_ranks, variable));
         }
         inputs.encoders.extend(&mut variables, &mut components, 1, inputs.blas_head, self.maximum_pages)?;
+        // Sub-MiB requests share driver blocks across owners: one rounding per
+        // selection, phase and device over every small request it keeps live.
+        let pooled = pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT,
+            self.maximum_pages)?;
+        components.extend(pooled);
         Ok(Contract { phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: (inputs.spark_ranks > 0)
                 .then(|| reply_formats(inputs.spark_reply_format, inputs.spark_ranks)),
@@ -2368,5 +2382,56 @@ mod tests {
             let bytes = crate::placement::planner::assert_tails_bind(&solved, &ids, location);
             assert!(bytes >= 1_572_864, "rank {gpu}: {bytes}");
         }
+    }
+
+    /// FlashNext on one RTX, 64-row decode at H2560: the single-owner step
+    /// workspaces are aggregate payload owners with one request-list tail each
+    /// (the decode streams add 1,572,864 B), and every sub-MiB request on the GPU
+    /// shares one pooled rounding per phase. An equal budget admits and one byte
+    /// less refuses.
+    #[test]
+    fn single_step_workspaces_charge_request_tails_and_pooled_sub_mib_rounding() {
+        use crate::placement::planner::{independent_backing_slack, GranularityBacking, GranularityEvidence,
+            SM120_SHARED_REQUEST_BYTES, SUB_MIB_POOL_GROUP};
+        let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(4)).unwrap();
+        let inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: 96 << 30 }, 0, Some(131072),
+            ResidentWeights(0), None);
+        let solved = admitted(&inputs).unwrap().1;
+        let steps = qwen_admission_step_requests(&inputs.admission);
+        let location = Location::coordinator(0);
+        let mut tails = Vec::new();
+        let mut step_small = 0u64;
+        for owner in solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("qwen.admission.")) {
+            let Some((_, step)) = steps.iter().find(|(group, _)| *group == owner.group) else { continue };
+            assert_eq!((owner.location, owner.bytes, owner.lifetime, owner.view.is_none()),
+                (location, step.bytes(), PlanLifetime::RESIDENT, true), "{}", owner.id);
+            let tail = solved.facts.allocation_granularity.iter()
+                .find(|tail| tail.id == format!("{}.tail", owner.id)).expect("every step keeps its request list");
+            assert_eq!((tail.location, tail.lifetime, &tail.evidence),
+                (location, owner.lifetime, &GranularityEvidence::IndependentLarge));
+            assert_eq!(tail.backings, [GranularityBacking { backing: owner.id.clone(), requests: step.requests() }]);
+            assert_eq!(tail.bytes().unwrap(), independent_backing_slack(step.requests()).unwrap());
+            if owner.group == "decode step" {
+                assert_eq!(step.activation[..2], [1_310_720; 2]);
+                assert_eq!(tail.bytes().unwrap(), 1_572_864, "decode streams; the rest share driver blocks");
+            }
+            step_small += step.requests().into_iter().filter(|&bytes| bytes <= SM120_SHARED_REQUEST_BYTES)
+                .sum::<u64>();
+            tails.push(tail.id.clone());
+        }
+        assert_eq!(tails.len(), 2, "decode and prefill steps");
+        // Each phase pools every live sub-MiB request on the GPU, the steps' among them.
+        let pools = solved.facts.allowances.iter().filter(|owner| owner.source.starts_with(SUB_MIB_POOL_GROUP))
+            .collect::<Vec<_>>();
+        assert!(!pools.is_empty());
+        for pool in &pools {
+            assert_eq!((pool.location, pool.lifetime.first), (location, pool.lifetime.last));
+            let requested: u64 = pool.source.split(" requests, ").nth(1).unwrap()
+                .split(" B;").next().unwrap().parse().unwrap();
+            assert!(requested >= step_small, "{}", pool.source);
+            assert_eq!(pool.bytes, requested.div_ceil(2 << 20) * (2 << 20) - requested, "{}", pool.source);
+        }
+        let ids = tails.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(crate::placement::planner::assert_tails_bind(&solved, &ids, location) >= 1_572_864);
     }
 }
