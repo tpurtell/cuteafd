@@ -421,6 +421,28 @@ impl<'a> RankCore<'a> {
         })
     }
 
+    /// Why this rank's admitted core has no zero-waste decode route, if it has none.
+    /// Only the BF16 core projections have `_live` twins: the static FP8
+    /// (fp8-compact) and static trellis (MC K6/K8) routes take no `live_rows_ptr`.
+    pub(crate) fn live_ineligible(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.fp8.program_names().chain(self.fp8_f32.program_names()).next().is_some() {
+            reasons.push(format!("rank {}: static FP8 core projections (fp8-compact view) have no *_live route", self.rank));
+        }
+        if !self.trellis.is_empty() {
+            reasons.push(format!("rank {}: static trellis core projections (MC K6/K8 view) have no *_live route", self.rank));
+        }
+        reasons
+    }
+
+    /// `*_live` programs and native entry points this rank's bucketed decode
+    /// sections launch and the package or library lacks.
+    pub(crate) fn missing_live(&self) -> Vec<String> {
+        let mut missing = self.math.missing_live();
+        missing.extend(self.attention.missing_live());
+        missing
+    }
+
     fn bound_stream(&self, stream: *mut c_void) -> Result<()> {
         ensure!(
             stream == self.stream,
@@ -501,15 +523,16 @@ impl<'a> RankCore<'a> {
             "Ergo projection activation or destination extent"
         );
         let weight = id.weight(weights, layer)?;
+        let live = super::live_rows::current();
         self.device.run(|| match weight {
             Weight::Bf16(w) if id == ProjectionId::Head => {
                 // SAFETY: typed rank buffers and lifetime supplied by scheduler.
-                unsafe { self.math.logits(x, w.buffer, out, rows, stream) }
+                unsafe { self.math.logits_live(x, w.buffer, out, rows, live, stream) }
             }
             Weight::Bf16(w) => {
                 // SAFETY: checked by selected projection and stream ordered.
                 unsafe {
-                    self.math.project_selected(
+                    self.math.project_selected_live(
                         x,
                         w.buffer,
                         out,
@@ -517,6 +540,7 @@ impl<'a> RankCore<'a> {
                         k,
                         n,
                         native_dtype(dtype),
+                        live,
                         stream,
                     )
                 }
@@ -553,8 +577,9 @@ impl<'a> RankCore<'a> {
                     &self.fp8
                 };
                 // SAFETY: resident weights and lane buffers retained by caller through stream completion.
+                // A non-null live word requires the shape's `_live` twin (never a fallback).
                 unsafe {
-                    p.launch(
+                    p.launch_live(
                         x.ptr,
                         values.buffer.ptr,
                         scales.buffer.ptr,
@@ -563,6 +588,7 @@ impl<'a> RankCore<'a> {
                         rows,
                         k,
                         n,
+                        live,
                         stream,
                     )?;
                 }
@@ -570,6 +596,7 @@ impl<'a> RankCore<'a> {
             }
             Weight::Trellis(w) => {
                 ensure!(w.shape == [n, k], "Ergo trellis weight geometry");
+                ensure!(live.is_null(), "Ergo static trellis core has no zero-waste route (refusing exact-row fallback)");
                 let (p, scratch) = self.trellis(w, dtype)?;
                 if id.partial(self.ranks) {
                     p.core_into(rows, x, w, scratch, out, stream)
@@ -631,21 +658,29 @@ impl<'a> RankCore<'a> {
                     .is_some_and(|e| e <= source_start),
             "Ergo TP2 narrow aliases source"
         );
+        let live = super::live_rows::current();
         self.device.run(|| {
             match weight {
                 Weight::Trellis(w) => {
+                    ensure!(live.is_null(), "Ergo static trellis K-split meet has no zero-waste route");
                     let (p, _) = self.trellis(w, ProjectionOutput::F32)?;
                     p.reduced_f32(&self.add, rows, rank0, rank1, reduced, w, egress, stream)?;
                 }
                 _ => {
-                    // SAFETY: checked typed ordered F32 spans, caller retains both until completion.
+                    // SAFETY: checked typed ordered F32 spans, caller retains both until completion;
+                    // a bucketed section adds and narrows only the rows below the live count.
                     unsafe {
-                        self.add.launch(rank0, rank1, reduced, count, stream)?;
+                        self.add.launch_live(rank0, rank1, reduced, rows, n, live, stream)?;
                     }
                 }
             }
-            // SAFETY: same active device, typed disjoint source/output spans checked above.
-            unsafe { self.narrow.launch(source.ptr, out.ptr, count, stream) }
+            if live.is_null() {
+                // SAFETY: same active device, typed disjoint source/output spans checked above.
+                unsafe { self.narrow.launch(source.ptr, out.ptr, count, stream) }
+            } else {
+                // SAFETY: as above; the rank's step header outlives every replay.
+                unsafe { self.narrow.launch_live(source.ptr, out.ptr, rows, n, live, stream) }
+            }
         })
     }
 
@@ -683,16 +718,18 @@ impl<'a> RankCore<'a> {
         self.bound_stream(stream)?;
         let weight = operand(layer(w, index)?, branch.pre())?;
         self.check(rows, &[residual, out])?;
+        let live = super::live_rows::current();
         self.device.run(|| {
             // SAFETY: FFI validates typed spans, retained by caller.
             unsafe {
-                self.math.pre_norm.launch(
+                self.math.pre_norm.launch_live(
                     &NormBatch {
                         rows,
                         x: residual,
                         weight,
                         out,
                     },
+                    live,
                     stream,
                 )
             }
@@ -709,16 +746,18 @@ impl<'a> RankCore<'a> {
     ) -> Result<()> {
         self.bound_stream(stream)?;
         self.check(rows, &[residual, out])?;
+        let live = super::live_rows::current();
         self.device.run(|| {
             // SAFETY: this rank's final norm weight is retained, output distinct from F32 residual.
             unsafe {
-                self.math.pre_norm.launch(
+                self.math.pre_norm.launch_live(
                     &NormBatch {
                         rows,
                         x: residual,
                         weight: w.final_norm.buffer,
                         out,
                     },
+                    live,
                     stream,
                 )
             }
@@ -769,7 +808,7 @@ impl<'a> RankCore<'a> {
         self.check(rows, &[activation])?;
         self.device.run(|| {
             // SAFETY: graph-stable lane activation, same active stream.
-            unsafe { self.math.relu_squared(rows, n, activation, stream) }
+            unsafe { self.math.relu_squared_live(rows, n, activation, super::live_rows::current(), stream) }
         })
     }
 
@@ -789,8 +828,10 @@ impl<'a> RankCore<'a> {
         let l = layer(w, index)?;
         self.device.run(|| {
             // SAFETY: validated route shape and lane-owned buffers, replicated BF16 router weight.
+            // A bucketed section routes with the live selector: padded rows get
+            // ids = UINT32_MAX and weights = 0, which every consumer skips.
             unsafe {
-                self.math.route(
+                self.math.route_live(
                     &RouteBatch {
                         rows,
                         x,
@@ -800,6 +841,7 @@ impl<'a> RankCore<'a> {
                         ids,
                         weights,
                     },
+                    super::live_rows::current(),
                     stream,
                 )
             }
@@ -824,7 +866,7 @@ impl<'a> RankCore<'a> {
         self.device.run(|| {
             // SAFETY: caller ordered both completed BF16 branches; FFI validates spans.
             unsafe {
-                self.math.add_shared(
+                self.math.add_shared_live(
                     &SharedBatch {
                         rows,
                         shared,
@@ -834,6 +876,7 @@ impl<'a> RankCore<'a> {
                         normalized_bf16,
                         out,
                     },
+                    super::live_rows::current(),
                     stream,
                 )
             }
@@ -858,7 +901,7 @@ impl<'a> RankCore<'a> {
         self.device.run(|| {
             // SAFETY: normalized scratch distinct; FFI allows in-place residual only.
             unsafe {
-                self.math.finish_branch(
+                self.math.finish_branch_live(
                     &BranchBatch {
                         rows,
                         branch,
@@ -868,6 +911,7 @@ impl<'a> RankCore<'a> {
                         residual,
                         normalized,
                     },
+                    super::live_rows::current(),
                     stream,
                 )
             }

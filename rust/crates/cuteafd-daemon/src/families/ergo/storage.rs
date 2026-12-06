@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::families::ergo::{
     cache::{PAGE_ROWS, SWA_RING_STEP},
-    lane::{ALIGN, LanePlanes, StepTables},
+    lane::{ALIGN, LanePlanes, STEP_HEADER_BYTES, STEP_HEADER_PLANE, StepTables},
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -267,6 +267,27 @@ impl<'a> StepStorage<'a> {
             self.layout.bank_offset(bank) + at,
             bytes,
         )
+    }
+    /// The decode bank's `DecodeStepHeader`: its first word is the stable
+    /// `*d_live_rows` address bucketed decode sections capture.
+    pub(crate) fn live_rows_ptr(&self) -> Result<*const u32> {
+        let plane = self.plane(self.layout.decode_bank(), STEP_HEADER_PLANE)?;
+        ensure!(plane.bytes == STEP_HEADER_BYTES && plane.ptr as usize % 16 == 0,
+            "Ergo step header plane differs from the decode step ABI");
+        Ok(plane.ptr.cast_const().cast())
+    }
+    /// Orders `header` on the rank stream before every later launch of the
+    /// step. The next step's upload is ordered after this step's kernels on
+    /// the same stream, so a replay never reads another step's live count.
+    pub(crate) fn upload_header(&self, header: &cuteafd_ffi::DecodeStepHeader, stream: *mut c_void) -> Result<()> {
+        ensure!(stream == self.stream, "Ergo step header stream differs from its metadata stream");
+        let plane = self.plane(self.layout.decode_bank(), STEP_HEADER_PLANE)?;
+        let device = self.backing.device;
+        device.run(|| {
+            // SAFETY: rank-local admitted plane reserved at allocation; the
+            // ordered upload retains its source until the stream reaches it.
+            unsafe { device.library.copy_h2d_reserved(plane, header.as_bytes(), stream) }
+        })
     }
     /// The ordered helper retains source until completion; all device readers
     /// see the table before compute. No new device backing per request.
