@@ -1236,7 +1236,7 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
             "Step-5 graph oracle rank {id} exceeded its admitted reserve");
         Ok(snapshot.cycles.get(&cycle).copied().unwrap_or_default())
     };
-    for (rows, kind, cycle) in graph_oracle_rows(execution.graph_buckets().is_some(), MAX_ROWS) {
+    for (rows, kind, cycle) in graph_oracle_rows(execution.graph_buckets(), MAX_ROWS) {
         let mut outputs: Vec<Vec<f32>> = Vec::new();
         let mut captured = Vec::new();
         let warmed_before = execution.graph_capture_ready_per_rank(rows)?;
@@ -1303,16 +1303,27 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
     Ok(())
 }
 
-/// Oracle widths: exact rows, then under zero-waste buckets every rung's
-/// first width captures it and a narrower width replays it (2 and 3 on rung
-/// 4, 5 and 7 on 8, 47 and 33 on 48), each bit-compared with eager.
-fn graph_oracle_rows(bucketed: bool, max_rows: usize)
+/// Oracle widths: exact rows 1, 2, 4 and `max_rows`; under zero-waste buckets
+/// every rung of the ladder is captured at its own width and then replayed
+/// below it at the narrowest width that keys it and one short of the rung
+/// (4 then 2 and 3, 8 then 5 and 7, 16 then 9 and 15, ... 64 then 49 and 63),
+/// each bit-compared with eager.
+fn graph_oracle_rows(bucketed: Option<usize>, max_rows: usize)
     -> Vec<(usize, ExpertV2SourceKind, crate::shared::decode_graph::device::Cycle)> {
     use crate::shared::decode_graph::device::Cycle;
     let verify = |rows| (rows, ExpertV2SourceKind::MtpVerify, Cycle::Verify);
-    let mut rows = vec![(1, ExpertV2SourceKind::Decode, Cycle::Decode), verify(2), verify(4)];
-    if bucketed { rows.extend([3, 5, 7, 47, 33].map(verify)); }
-    rows.push(verify(max_rows));
+    let mut rows = vec![(1, ExpertV2SourceKind::Decode, Cycle::Decode)];
+    let Some(width) = bucketed else {
+        rows.extend([2, 4, max_rows].map(verify));
+        return rows;
+    };
+    let mut below = 1;
+    for rung in super::live_rows::ladder(width.min(max_rows)).into_iter().filter(|&rung| rung > 1) {
+        rows.push(verify(rung));
+        rows.push(verify(below + 1));
+        if rung - 1 > below + 1 { rows.push(verify(rung - 1)); }
+        below = rung;
+    }
     rows
 }
 
@@ -1631,19 +1642,31 @@ mod tests {
 
     #[test]
     fn bucketed_graph_oracle_captures_each_rung_then_replays_below_it() {
+        use super::super::live_rows::{graph_rows, ladder};
         let widths = |bucketed| graph_oracle_rows(bucketed, 64).into_iter().map(|(rows, ..)| rows).collect::<Vec<_>>();
-        assert_eq!(widths(false), [1, 2, 4, 64]);
-        let rows = widths(true);
-        assert_eq!(rows, [1, 2, 4, 3, 5, 7, 47, 33, 64]);
-        // Each width either opens a rung or replays one opened before it.
+        assert_eq!(widths(None), [1, 2, 4, 64]);
+        let rows = widths(Some(64));
+        assert_eq!(rows, [1, 4, 2, 3, 8, 5, 7, 16, 9, 15, 32, 17, 31, 48, 33, 47, 64, 49, 63]);
+        // Each width either captures its rung at the rung's own width, or
+        // replays a rung an earlier width already opened.
         let mut opened = Vec::new();
+        let mut replayed = Vec::new();
         for &width in &rows {
-            let key = super::super::live_rows::graph_rows(Some(64), width);
-            if !opened.contains(&key) { opened.push(key); }
+            let key = graph_rows(Some(64), width);
+            if opened.contains(&key) {
+                assert!(width < key, "{width} replays rung {key} below it");
+                replayed.push(key);
+            } else {
+                assert_eq!(width, key, "rung {key} is captured at its own width");
+                opened.push(key);
+            }
         }
-        assert_eq!(opened, [1, 4, 8, 48, 64]);
-        assert!(rows.iter().filter(|&&w| super::super::live_rows::graph_rows(Some(64), w) != w).count() >= 4,
-            "replays below the rung are compared bitwise");
+        assert_eq!(opened, ladder(64));
+        for rung in ladder(64).into_iter().filter(|&rung| rung > 1) {
+            assert!(replayed.contains(&rung), "rung {rung} replays below it");
+        }
+        // A narrower decode width bounds the ladder.
+        assert_eq!(widths(Some(16)), [1, 4, 2, 3, 8, 5, 7, 16, 9, 15]);
     }
     fn diagnostic_args(flags: &[&str]) -> Result<GoldenArgs> {
         use clap::Parser;
