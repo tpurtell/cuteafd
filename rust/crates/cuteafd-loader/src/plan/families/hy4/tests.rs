@@ -1059,3 +1059,42 @@ fn hy4_integer_plans_admit_unequal_2x_rtx_gpus() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hy4_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_plan() -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4 as hy4_place;
+    use crate::placement::planner::{Operation, PrefillShape};
+    use crate::placement::sampled_baseline::testing::{assert_charged_once, sampled};
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    for (gpus, attention) in [(1usize, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
+        let planned = admission::gather(&FactsRequest {
+            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+            attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill,
+            decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
+            sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64, replies,
+            decode_graphs: true, expert_usage: false, resident_weight_limit: None,
+            vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+        })?;
+        let request = hy4_place::request(planned.context, None, crate::placement::Onboard::Auto, prefill,
+            Operation::Serving, planned.resident_weight_limit, replies);
+        let (budgets, samples) = sampled(&planned.budgets);
+        assert_eq!(samples.len(), gpus);
+        let live = hy4_place::Hy4Inputs { budgets, ..planned.clone() };
+        let forecast = planned.admit(request.clone())?;
+        let measured = live.admit(request)?;
+        assert_charged_once(&forecast.solved, &measured.solved, &samples);
+        assert_eq!(measured.onboard, forecast.onboard);
+        crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
 //! Already-held physical occupancy moved from a sampled budget into a named owner.
 //! Reserve overrides must preserve these bytes rather than treating them as headroom.
 use super::planner::{Activation, Allowance, Baseline, Budget, ByteCurve, Component, ComponentKind,
-    Contract, Device, Domain, Lifetime, Refusal};
+    Contract, Device, Domain, Lifetime, Pin, Recipe, Refusal, Request, ResolvedPlan};
 
 const SOURCE: &str = "sampled baseline: ";
 
@@ -38,6 +38,21 @@ pub fn charge_once(budgets: &mut [Budget], contract: &mut Contract, family: &str
     Ok(())
 }
 
+/// Admit `recipe` with each coordinator GPU's pre-weight sample charged once.
+/// The contract is prepared from the request `solve_prepared` itself prepares
+/// with, so the solver sees the same contract plus the named owners.
+pub fn solve_prepared(mut request: Request, mut budgets: Vec<Budget>, recipe: &impl Recipe,
+    pool: &crate::placement::PoolPolicy, family: &str) -> Result<ResolvedPlan, Refusal> {
+    request.pool = pool.requested().map_or(Pin::Auto, Pin::Exact);
+    let mut contract = recipe.prepare(&request)?;
+    charge_once(&mut budgets, &mut contract, family)?;
+    struct Prepared(Contract);
+    impl Recipe for Prepared {
+        fn prepare(&self, _: &Request) -> Result<Contract, Refusal> { Ok(self.0.clone()) }
+    }
+    super::planner::solve_prepared(request, budgets, &Prepared(contract), pool)
+}
+
 /// A named sampled-baseline owner and a still-sampled budget at the same
 /// location would subtract the same physical bytes twice.
 pub(crate) fn refuse_double_charge(contract: &Contract, budgets: &[Budget]) -> Result<(), Refusal> {
@@ -55,6 +70,73 @@ pub(crate) fn refuse_double_charge(contract: &Contract, budgets: &[Budget]) -> R
         }
     }
     Ok(())
+}
+
+/// Family tests: the same facts admitted with each coordinator's pre-weight
+/// occupancy as a budget-side forecast and as a live sample.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::placement::planner::Location;
+
+    /// `forecast`'s coordinator budgets each carry `Forecast { occupied }`;
+    /// the returned budgets hold the same bytes as a `Phase::Load` sample.
+    pub(crate) fn sampled(forecast: &[Budget]) -> (Vec<Budget>, Vec<(Location, u64)>) {
+        let mut samples = Vec::new();
+        let budgets = forecast.iter().cloned().map(|mut budget| {
+            if let ([location], Baseline::Forecast { occupied, .. }) = (budget.locations.as_slice(), &budget.baseline) {
+                if matches!(location.device, Device::Coordinator(_)) && location.domain == Domain::Device {
+                    samples.push((*location, *occupied));
+                    budget.baseline = Baseline::Sampled { free: budget.physical_bytes - occupied,
+                        phase: super::super::planner::Phase::Load, source: "fixture pre-weight sample".into() };
+                }
+            }
+            budget
+        }).collect();
+        assert!(!samples.is_empty() && samples.iter().all(|(_, bytes)| *bytes > 0), "{samples:?}");
+        (budgets, samples)
+    }
+
+    /// The sample is one named resident owner per coordinator rank, and
+    /// every admitted fact, decision and pool is identical to the forecast.
+    pub(crate) fn assert_charged_once(forecast: &ResolvedPlan, sampled: &ResolvedPlan, samples: &[(Location, u64)]) {
+        let owners = |plan: &ResolvedPlan| plan.facts.allowances.iter()
+            .filter(|owner| is_source(&owner.source)).cloned().collect::<Vec<_>>();
+        assert!(owners(forecast).is_empty());
+        let charged = owners(sampled);
+        assert_eq!(charged.len(), samples.len(), "{charged:?}");
+        for &(location, bytes) in samples {
+            let owner = charged.iter().filter(|owner| owner.location == location).collect::<Vec<_>>();
+            assert_eq!(owner.len(), 1, "{location:?}");
+            assert_eq!((owner[0].bytes, owner[0].lifetime, owner[0].assumed), (bytes, Lifetime::RESIDENT, false));
+            let budget = sampled.budgets.iter().find(|budget| budget.locations == [location]).unwrap();
+            assert!(matches!(budget.baseline, Baseline::Forecast { occupied: 0, assumed: false, .. }), "{budget:?}");
+        }
+        let mut facts = sampled.facts.clone();
+        facts.allowances.retain(|owner| !is_source(&owner.source));
+        assert_eq!(facts, forecast.facts);
+        assert_eq!((&sampled.decisions, sampled.pool_tokens, sampled.served_context(), &sampled.pool_policy),
+            (&forecast.decisions, forecast.pool_tokens, forecast.served_context(), &forecast.pool_policy));
+        // Remaining room per budget and phase is unchanged: the bytes moved, never doubled.
+        let room = |plan: &ResolvedPlan| plan.phases.iter().map(|phase|
+            (phase.budget.clone(), phase.phase, phase.available.checked_sub(phase.owned + phase.opaque)))
+            .collect::<Vec<_>>();
+        assert_eq!(room(sampled), room(forecast));
+    }
+
+    /// Per-rank placement ledgers: the sample adds exactly one named row of
+    /// its bytes to its rank, and every other row is unchanged.
+    pub(crate) fn assert_ledger_gains_owner(forecast: &[Vec<cuteafd_core::memory_layout::Item>],
+        sampled: &[Vec<cuteafd_core::memory_layout::Item>], samples: &[(Location, u64)]) {
+        assert_eq!(sampled.len(), forecast.len());
+        for (rank, (sampled, forecast)) in sampled.iter().zip(forecast).enumerate() {
+            let (owners, rest): (Vec<_>, Vec<_>) = sampled.iter().cloned().partition(|item| is_source(&item.group));
+            let bytes = samples.iter().find(|(location, _)| *location == Location::coordinator(rank as u8))
+                .map(|(_, bytes)| *bytes);
+            assert_eq!(owners.iter().map(|item| item.bytes).collect::<Vec<_>>(), Vec::from_iter(bytes), "rank {rank}");
+            assert_eq!(&rest, forecast, "rank {rank}");
+        }
+    }
 }
 
 #[cfg(test)]

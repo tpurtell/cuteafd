@@ -1465,3 +1465,61 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "reads the installed ERNIE MC headers; replays the header context and module forecast as a pre-weight sample"]
+fn installed_ernie55_pre_weight_sample_is_one_owner_per_rank() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use crate::placement::planner::{Baseline, Lifetime, Location};
+    use crate::placement::sampled_baseline;
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest: Option<std::path::PathBuf> = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+    for (rtx, sparks) in [(2usize, 0usize), (1, 2)] {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = manifest.clone();
+        layout.host_cache_bytes = Some(0);
+        layout.decode_graphs = false;
+        layout.native_mtp_layers = 0;
+        layout.rtx_bytes = vec![101_375_541_248; rtx];
+        layout.spark_bytes = 0;
+        layout.spark_rank_bytes = vec![123_651_461_120; sparks];
+        layout.concurrency = 16;
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(false, sparks), PrefillOverrides::default())?;
+        let header = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, layout.decode_rows,
+            prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
+        let solve = |request: &fit::FitRequest| fit::solve(&cfg, &input, &inventory, request, manifest.as_deref())
+            .map_err(anyhow::Error::msg);
+        let planned = solve(&header)?;
+        let samples = planned.devices.iter().filter(|device| device.kind == DeviceKind::Rtx).map(|device| {
+            let group = |name: &str| device.items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>();
+            let (context, modules) = (group("CUDA context"), group("selected program modules"));
+            assert!(context > 0 && modules > 0);
+            fit::Preweight { total: device.capacity_bytes, free: device.capacity_bytes - context - modules, modules }
+        }).collect::<Vec<_>>();
+        assert_eq!(samples.len(), rtx);
+        let request = header.clone().record_preweight(samples.clone())?;
+        let prepared = fit::prepare_fit(&cfg, &input, &inventory, &request, manifest.as_deref())?;
+        let admitted = crate::placement::families::ernie55_flash::admit(&cfg, &input, &request, &prepared)?;
+        let owners = admitted.solved.facts.allowances.iter()
+            .filter(|owner| sampled_baseline::is_source(&owner.source)).collect::<Vec<_>>();
+        assert_eq!(owners.len(), rtx, "{rtx}x{sparks}: {owners:?}");
+        for (rank, sample) in samples.iter().enumerate() {
+            let owner = owners.iter().filter(|owner| owner.location == Location::coordinator(rank as u8)).collect::<Vec<_>>();
+            assert_eq!(owner.len(), 1, "{rtx}x{sparks} rank {rank}");
+            assert_eq!((owner[0].bytes, owner[0].lifetime, owner[0].assumed),
+                (sample.total - sample.free, Lifetime::RESIDENT, false));
+            assert!(matches!(admitted.solved.budgets[rank].baseline, Baseline::Forecast { occupied: 0, assumed: false, .. }));
+        }
+        // fit::solve also proves each rank's planner charge equals its census, which names the sample once.
+        let measured = solve(&request)?;
+        assert_eq!((measured.pool_tokens, measured.onboarded, measured.served_context),
+            (planned.pool_tokens, planned.onboarded, planned.served_context), "{rtx}x{sparks}");
+        assert_eq!(measured.devices.iter().map(|device| device.used_bytes()).collect::<Vec<_>>(),
+            planned.devices.iter().map(|device| device.used_bytes()).collect::<Vec<_>>(), "{rtx}x{sparks}");
+    }
+    Ok(())
+}

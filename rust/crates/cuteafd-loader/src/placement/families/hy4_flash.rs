@@ -318,7 +318,8 @@ impl Hy4Inputs {
     }
 
     pub fn admit(&self, request: Request) -> Result<AdmittedHy4, Refusal> {
-        let solved = solve_prepared(request, self.budgets.clone(), self, &self.pool)?;
+        let solved = crate::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
+            &self.pool, "Hy4-flash")?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
         Ok(AdmittedHy4 { placement, solved, onboard })

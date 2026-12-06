@@ -761,7 +761,9 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
     let m = measured_inputs.admit(req)?;
     assert_eq!(p.solved.pool_tokens, m.solved.pool_tokens);
     assert_eq!(p.onboard, m.onboard);
-    assert_eq!(p.placement.items, m.placement.items);
+    // The measured ledger names its pre-weight sample; every other row matches.
+    crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&p.placement.items, &m.placement.items,
+        &[(crate::placement::planner::Location::coordinator(0), arch.context_bytes)]);
     Ok(())
 }
 
@@ -1460,4 +1462,45 @@ fn hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
                 "{gpus} GPUs {record:?}");
         }
     }
+}
+
+#[test]
+fn hy4_flash_pre_weight_sample_is_one_owner_per_rank_and_admits_the_forecast_plan() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4_flash as hy4_place;
+    use crate::placement::planner::{Operation, PrefillShape};
+    use crate::placement::sampled_baseline::testing::{assert_charged_once, sampled};
+    use cuteafd_core::MlaKvLayout;
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    for (gpus, attention) in [(1usize, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
+        let planned = admission::gather(&FactsRequest {
+            checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(&manifest),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+            attention, spark_ranks: 4, spark_bytes: vec![120 << 30; 4], prefill, dfly2: false, tp2_dflash: false,
+            decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0, pool_tokens: None, target_pool_tokens: None,
+            sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None, prefix_entries: 64,
+            prefix_mark_budget: 2u64 << 30, prefix_slots: None, replies, decode_graphs: true, expert_usage: false,
+            resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
+            media_cache_bytes: None,
+        })?;
+        let request = hy4_place::request(planned.context, None, crate::placement::Onboard::Auto, prefill,
+            Operation::Serving, planned.resident_weight_limit, replies);
+        let (budgets, samples) = sampled(&planned.budgets);
+        assert_eq!(samples.len(), gpus);
+        let live = hy4_place::Hy4Inputs { budgets, ..planned.clone() };
+        let forecast = planned.admit(request.clone())?;
+        let measured = live.admit(request)?;
+        assert_charged_once(&forecast.solved, &measured.solved, &samples);
+        assert_eq!(measured.onboard, forecast.onboard);
+        crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
+    }
+    Ok(())
 }

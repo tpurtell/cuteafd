@@ -238,3 +238,39 @@ fn mini_default_i8_allows_bare_header_only_plan_while_manifest_and_non_default_i
     assert!(refused.hints.iter().any(|h| h.what.contains("missing selected integer target export")),
         "{:?}", refused.hints);
 }
+
+#[test]
+fn mini_pre_weight_sample_is_one_owner_and_admits_the_forecast_plan() -> anyhow::Result<()> {
+    use crate::families::inkling2_mini::admission::{gather, Coordinator, FactsRequest};
+    use crate::placement::families::inkling2_mini as shared;
+    use crate::placement::planner::{Operation, PrefillShape};
+    use crate::placement::sampled_baseline::testing::{assert_charged_once, sampled};
+
+    let (cfg, dir, checkpoint) = mini_test_checkpoint()?;
+    let input = PlanInput::open(dir.path())?;
+    let opts = crate::plan::layout::LayoutOptions::default();
+    let prefill = PrefillShape { rows: 2048, waves: 1 };
+    let planned = gather(&FactsRequest {
+        vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+        checkpoint: &checkpoint, catalog: input.expert_catalog()?, cfg: &cfg,
+        kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv, drafter: None, dflash: None,
+        manifest_path: None, manifest: None,
+        coordinator: Coordinator::Planned { card: crate::placement::CoordinatorCard::planned(opts.rtx_bytes[0], None) },
+        prefill, decode_graphs: true, decode_rows: opts.decode_rows, context_tokens: 0, pool_tokens: None,
+        target_pool_tokens: None, sequences: opts.resolved_concurrency("inkling2_mini"),
+        host: crate::plan::testing::SimulatedHost::raptor().host_ram, host_cache_bytes: None,
+        prefix_entries: opts.prefix_entries("inkling2_mini"), prefix_mark_budget: opts.mimo_prefix_mark_bytes,
+        head: opts.bf16_target_head, expert_usage: false,
+        resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
+    }).map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+    let request = shared::request(planned.context, None, planned.routed.len(), prefill, Operation::Serving,
+        planned.resident_weight_limit);
+    let (budgets, samples) = sampled(&planned.budgets);
+    assert_eq!(samples.len(), 1);
+    let live = shared::MiniInputs { budgets, ..planned.clone() };
+    let forecast = planned.admit(request.clone())?;
+    let measured = live.admit(request)?;
+    assert_charged_once(&forecast.solved, &measured.solved, &samples);
+    crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&forecast.placement.items, &measured.placement.items, &samples);
+    Ok(())
+}

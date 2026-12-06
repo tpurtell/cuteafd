@@ -345,7 +345,8 @@ impl InklingInputs {
     pub fn counts(&self) -> Vec<usize> { (0..=self.routed.len()).collect() }
 
     pub fn admit(&self, request: Request) -> Result<AdmittedInkling, Refusal> {
-        let solved = solve_prepared(request, self.budgets.clone(), self, &self.pool)?;
+        let solved = crate::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
+            &self.pool, "Inkling 2")?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
         Ok(AdmittedInkling { placement, onboard, draft_home: solved.decisions.draft_home,

@@ -365,6 +365,9 @@ pub(crate) fn admit(
                 source: "host headroom after retained and future pinned owners".into() },
         });
     }
+    // The measured pre-weight census rows are left out of the contract above;
+    // the sample they describe becomes one named owner per rank here.
+    crate::placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "ERNIE")?;
     let solved = solve_prepared(request, budgets, &NativeContract(contract), &policy)?;
     let local = &solved.decisions.onboard_layers[0];
     let onboarded = local.len();

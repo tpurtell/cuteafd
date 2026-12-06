@@ -190,7 +190,8 @@ impl MiniInputs {
     }
 
     pub fn admit(&self, req: Request) -> Result<AdmittedMini, Refusal> {
-        let solved = solve_prepared(req, self.budgets.clone(), self, &self.pool)?;
+        let solved = crate::placement::sampled_baseline::solve_prepared(req, self.budgets.clone(), self,
+            &self.pool, "Inkling 2 Mini")?;
         let placement = self.execution(&solved)?;
         Ok(AdmittedMini {
             placement,

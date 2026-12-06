@@ -925,13 +925,13 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
         assert_eq!(small.target(), 2 << 20);
         let admitted = inputs.admit(request.clone()).unwrap();
         assert_eq!(admitted.solved.pool_policy, Some(inputs.pool));
-        let mut sampled = inputs.clone();
-        for budget in sampled.budgets.iter_mut().take(gpus) {
-            let crate::placement::planner::Baseline::Forecast { occupied, .. } = budget.baseline else { panic!("forecast baseline") };
-            budget.baseline = crate::placement::planner::Baseline::Sampled { free: budget.physical_bytes - occupied,
-                phase: crate::placement::planner::Phase::Load, source: "same preweight sample".into() };
-        }
-        assert_eq!(admitted.solved.pool_policy, sampled.admit(request.clone()).unwrap().solved.pool_policy);
+        // The same pre-weight bytes as a live sample: one named owner per rank, the same plan.
+        let (budgets, samples) = crate::placement::sampled_baseline::testing::sampled(&inputs.budgets);
+        assert_eq!(samples.len(), gpus);
+        let measured = InklingInputs { budgets, ..inputs.clone() }.admit(request.clone()).unwrap();
+        crate::placement::sampled_baseline::testing::assert_charged_once(&admitted.solved, &measured.solved, &samples);
+        assert_eq!(measured.onboard, admitted.onboard);
+        crate::placement::sampled_baseline::testing::assert_ledger_gains_owner(&admitted.placement.items, &measured.placement.items, &samples);
         use cuteafd_core::memory_policy::MemoryPolicy;
         let grow = MemoryPolicy { kv_max: Some(100_000_000), ..Default::default() };
         let grown = grow.scoped(|| {
