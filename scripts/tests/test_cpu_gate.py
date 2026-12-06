@@ -3561,3 +3561,208 @@ def test_slow_prebuild_failure_fails_phase_a_without_acquiring_cpu_gate_lease(tm
     assert by_suite['cargo']['build_log'].endswith(f'cargo-slow-build-{failing_crate}.log')
     assert by_suite['scripts']['status'] == 'skipped'
     assert by_suite['scripts']['note'] == 'skipped after Phase A compile failure'
+
+
+def test_run_build_locked_separates_lock_wait_from_post_grant_timeout(tmp_path, monkeypatch):
+    """Phase A build-locked commands give --locks build its own wait budget and pass step timeout via --max-run."""
+    (tmp_path / 'logs').mkdir()
+    listed = ''.join(f'{name}: test\n' for name in {*gate.FULL_TESTS, *gate.MERGE_INSTALLED_PLANNERS})
+    recorded = []
+
+    def fake_run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None):
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        if stderr_path is not None:
+            Path(stderr_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(stderr_path).write_text('')
+        recorded.append((list(cmd), timeout))
+        if '--no-run' in cmd:
+            Path(log_path).write_text(BUILD_OK)
+        elif '--list' in cmd:
+            Path(log_path).write_text(listed)
+        elif 'metadata' in cmd or '--list-type' in cmd:
+            Path(log_path).write_text('{}')
+        return 0, 0.5
+
+    monkeypatch.setattr(gate, 'run_logged', fake_run_logged)
+    monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+    monkeypatch.setattr(gate, 'compiler_cache_receipt', lambda *a: {'mode': 'plain', 'hits': None, 'misses': None})
+    monkeypatch.setattr(gate, 'BUILD_LOCK_WAIT', 1800)
+
+    def flag_val(cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    hard_stop = int(gate.HWLOCK.HARD_STOP_S)
+    short_args = SimpleNamespace(
+        **{**vars(ARGS), 'cargo_build_timeout': 300, 'cargo_timeout': 12},
+        cargo_filter=None, full=False, slow=True,
+    )
+    target = tmp_path / 'target-cpu-gate-plain'
+    target.mkdir()
+    prepared, failure = gate.build_cargo(
+        ROOT, tmp_path, short_args, {'HOME': str(tmp_path), 'CARGO_NET_OFFLINE': 'true'}, target, tmp_path / 'cache', [],
+    )
+    assert failure is None and prepared is not None
+
+    slow_crates = tuple(dict.fromkeys(crate for crate, _ in gate.SLOW_TESTS))
+    # Order in build_cargo: workspace build, slow crate builds, inventory (--list), cargo metadata, nextest list.
+    assert len(recorded) == 1 + len(slow_crates) + 3
+    expected_budgets = (
+        [300] * (1 + len(slow_crates))
+        + [12, 12, 300]
+    )
+    for (cmd, outer_timeout), expected_run in zip(recorded, expected_budgets):
+        assert flag_val(cmd, '--locks') == 'build'
+        assert flag_val(cmd, '--wait') == '1800'
+        assert flag_val(cmd, '--max-run') == str(expected_run)
+        assert outer_timeout == 1800 + expected_run + hard_stop
+
+    # Inventory specifically uses args.cargo_timeout for --max-run while waiting up to BUILD_LOCK_WAIT.
+    inv_cmd, inv_outer = recorded[1 + len(slow_crates)]
+    assert '--list' in inv_cmd and flag_val(inv_cmd, '--wait') == '1800' and flag_val(inv_cmd, '--max-run') == '12'
+    assert inv_outer == 1800 + 12 + hard_stop
+
+    # build_benches uses the same separation with args.cargo_build_timeout.
+    recorded.clear()
+    bench_target = tmp_path / 'target-cpu-gate-release-plain'
+    bench_target.mkdir()
+    bench_prepared, bench_failure = gate.build_benches(
+        ROOT, tmp_path, short_args, {'HOME': str(tmp_path), 'CARGO_NET_OFFLINE': 'true'},
+        bench_target, tmp_path / 'bench-cache', [],
+    )
+    assert bench_failure is None and bench_prepared is not None
+    assert len(recorded) == len(gate.BENCHES)
+    for cmd, outer_timeout in recorded:
+        assert flag_val(cmd, '--wait') == '1800'
+        assert flag_val(cmd, '--max-run') == '300'
+        assert outer_timeout == 1800 + 300 + hard_stop
+
+    # Explicit max_wait overrides BUILD_LOCK_WAIT for both --wait and outer run_logged timeout.
+    recorded.clear()
+    code, _ = gate.run_build_locked(
+        ['cargo', '--version'], tmp_path / 'logs/explicit-wait.log',
+        {'HOME': str(tmp_path)}, tmp_path, tmp_path, timeout=7, max_wait=45,
+    )
+    assert code == 0 and len(recorded) == 1
+    cmd, outer_timeout = recorded[0]
+    assert flag_val(cmd, '--wait') == '45'
+    assert flag_val(cmd, '--max-run') == '7'
+    assert outer_timeout == 45 + 7 + hard_stop
+
+
+def test_run_build_locked_waits_for_build_slot_beyond_short_command_timeout(tmp_path, monkeypatch):
+    """Real peerswarm resource exec: queuing longer than a short command timeout still succeeds, while post-grant overrun exits 124 and wait overrun exits 75."""
+    import threading
+
+    state_dir = tmp_path / 'ps-state'
+    state_dir.mkdir()
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.setattr(gate.HWLOCK, 'LOCK_DIR', state_dir)
+
+    builds = tmp_path / 'builds'
+    task_root = builds / 't'
+    (task_root / 'logs').mkdir(parents=True)
+    monkeypatch.setattr(gate, 'BUILDS', builds)
+    gate.build_folder(task_root)
+    env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], 'CUTEAFD_BUILD_ROOT': str(builds)}
+    ps_env = {**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir)}
+
+    def start_blocker(tag):
+        ready = tmp_path / f'{tag}.ready'
+        release = tmp_path / f'{tag}.release'
+        script = (
+            'import pathlib, sys, time\n'
+            'pathlib.Path(sys.argv[1]).write_text("ready")\n'
+            'deadline = time.monotonic() + 20\n'
+            'while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n'
+            '    time.sleep(0.05)\n'
+        )
+        proc = subprocess.Popen(
+            gate.HWLOCK.exec_argv(
+                ['build'], [sys.executable, '-c', script, str(ready), str(release)],
+                wait=10, owner=f'test-blocker-{tag}', exclusive=True,
+            ),
+            env=ps_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while not ready.is_file():
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                pytest.fail(f'blocker exited early ({proc.returncode}): {out} {err}')
+            assert time.monotonic() < deadline, 'blocker failed to acquire build lock'
+            time.sleep(0.05)
+        return proc, release
+
+    def stop_blocker(proc, release):
+        release.write_text('go')
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, 9)
+            proc.communicate(timeout=5)
+
+    def build_queued_owners():
+        res = subprocess.run(
+            [gate.HWLOCK.peerswarm_bin(), '--root', str(gate.HWLOCK.repo_root()), '--json', 'resource', 'status'],
+            env=ps_env, capture_output=True, text=True, check=True,
+        )
+        data = json.loads(res.stdout)
+        build_entry = next(entry for entry in data['resources'] if entry['name'] == 'build')
+        return [(q['owner'], q.get('max_run_secs')) for q in build_entry.get('queued', [])]
+
+    # 1. Holding --locks build longer than timeout=1s must NOT fail the queued command before grant.
+    proc, release = start_blocker('queue')
+    result = {}
+    ok_log = task_root / 'logs/queued-ok.log'
+    try:
+        def run_waiter():
+            result['res'] = gate.run_build_locked(
+                [sys.executable, '-c', 'print("kept::test: test")'],
+                ok_log, env, task_root, tmp_path, timeout=1, max_wait=15, owner='cpu-gate-wait-test',
+            )
+
+        waiter = threading.Thread(target=run_waiter)
+        waiter.start()
+        q_deadline = time.monotonic() + 10
+        while ('cpu-gate-wait-test', 1) not in build_queued_owners():
+            assert waiter.is_alive(), f'waiter exited before queueing: {result}'
+            assert time.monotonic() < q_deadline, f'waiter never queued: {build_queued_owners()}'
+            time.sleep(0.05)
+        # Keep the slot blocked longer than the 1s command timeout.
+        time.sleep(1.5)
+        assert waiter.is_alive(), f'waiter timed out while waiting for build lock: {result}'
+        stop_blocker(proc, release)
+        waiter.join(timeout=10)
+        assert not waiter.is_alive(), 'waiter did not finish after build slot released'
+    finally:
+        if proc.poll() is None:
+            stop_blocker(proc, release)
+
+    code, elapsed = result['res']
+    assert code == 0, f'queued build-locked command failed (exit {code}): {ok_log.read_text(errors="replace")}'
+    assert elapsed >= 1.5
+    assert 'kept::test: test' in ok_log.read_text(errors='replace')
+
+    # 2. Once granted, a command that hangs past timeout=1s is stopped via --max-run with exit 124.
+    hang_log = task_root / 'logs/post-grant-hang.log'
+    code, elapsed = gate.run_build_locked(
+        [sys.executable, '-c', 'import time; time.sleep(30)'],
+        hang_log, env, task_root, tmp_path, timeout=1, max_wait=15, owner='cpu-gate-hang-test',
+    )
+    assert code == 124 and elapsed < 10.0
+
+    # 3. Exhausting max_wait=1s while blocked exits cleanly with 75 (not outer timeout 124).
+    proc2, release2 = start_blocker('wait-expire')
+    try:
+        wait_log = task_root / 'logs/wait-expired.log'
+        code, elapsed = gate.run_build_locked(
+            [sys.executable, '-c', 'print("should-not-run")'],
+            wait_log, env, task_root, tmp_path, timeout=30, max_wait=1, owner='cpu-gate-wait-expire',
+        )
+        assert code == 75 and elapsed < 10.0
+        assert 'should-not-run' not in wait_log.read_text(errors='replace')
+    finally:
+        stop_blocker(proc2, release2)

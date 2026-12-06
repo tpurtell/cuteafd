@@ -383,6 +383,7 @@ STOPPING = threading.Event()
 TERMINATED_SIGNAL = None
 GATE_LEASE_WAIT = 7200
 GATE_LEASE_POLL = 1.0
+BUILD_LOCK_WAIT = 7200
 RUN_ID = uuid.uuid4().hex[:12]
 CLEAN_FLAG = '--restarted-with-clean-environment'
 BAD_SETTING_EXIT = 78
@@ -1899,19 +1900,29 @@ def _build_locked_error(label, path, code):
 
 
 def run_build_locked(cmd, log_path, env, root, cwd, timeout, *, owner='cpu-gate-cargo', stderr_path=None,
-                     check_folder=True):
-    """Run a Phase A Cargo/nextest command inside --locks build with keep_only and checked build-root identity."""
+                     check_folder=True, max_wait=None):
+    """Run a Phase A Cargo/nextest command inside --locks build with keep_only and checked build-root identity.
+
+    Lock acquisition gets its own wait budget (`max_wait`, defaulting to BUILD_LOCK_WAIT) and `timeout`
+    applies to the command only after grant via `--max-run`, so waiting for a build slot never consumes
+    the post-grant run budget.
+    """
     if check_folder:
         build_folder(root, env)
+    wait = max(1, int(BUILD_LOCK_WAIT if max_wait is None else max_wait))
+    run_budget = max(1, int(timeout))
     wrapped = HWLOCK.exec_argv(
         ['build'],
         privacy.keep_only(sys.executable, env, cmd, checked_identity()),
+        wait=wait,
+        max_run=run_budget,
         nice=19,
         owner=owner,
     )
+    outer_timeout = wait + run_budget + int(HWLOCK.HARD_STOP_S)
     if stderr_path is not None:
-        return run_logged(wrapped, log_path, lock_env(env), cwd, timeout, stderr_path=stderr_path)
-    return run_logged(wrapped, log_path, lock_env(env), cwd, timeout)
+        return run_logged(wrapped, log_path, lock_env(env), cwd, outer_timeout, stderr_path=stderr_path)
+    return run_logged(wrapped, log_path, lock_env(env), cwd, outer_timeout)
 
 
 def validate_full_test_ids(source, root, args, env):
