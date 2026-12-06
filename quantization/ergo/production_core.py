@@ -6,6 +6,7 @@ import queue
 import threading
 import torch
 from .hessian import FastHessianAccumulator
+from .recipe import TensorRole
 from .norm_objective import RMSWorkspace
 
 from hy4_flash.run import encode, raw
@@ -101,14 +102,54 @@ def _warmup_exl3_caches(device):
     return quant
 
 
+def _fit_widths(name, weight, widths, device):
+    """Preflight the device and host allocations of glm5_core.quantize_projection."""
+    outputs, inputs = weight.shape
+    stored = (outputs + 127) // 128 * 128
+    parallel = device.type == "cuda" and len(widths) == 2 and inputs <= 16384
+    if parallel:
+        # Per stream: FP32 working transpose and projection/error matrix,
+        # plus four FP64 input-square buffers during Hessian congruence.
+        matrix_bytes = 4 * inputs * stored
+        hessian_bytes = 8 * inputs * inputs
+        per_stream = 2 * matrix_bytes + 4 * hessian_bytes
+        free, _ = torch.cuda.mem_get_info(device)
+        parallel = free >= max(16 << 30, len(widths) * per_stream)
+
+    quant = numerical.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
+    cpu_hessian = device.type == "cpu"
+    scratch = quant.exl3_cpu_offload_scratch_bytes(
+        inputs, stored, single_use=True, cpu_hessian=cpu_hessian, return_weight_q=False)
+    # glm5_core puts the FP32 working transpose on weight.device and the
+    # per-width raw-H copy on the target. Both live through packed handoff.
+    working = 4 * inputs * stored if weight.device.type == "cpu" else 0
+    raw_hessian = 4 * inputs * inputs if cpu_hessian else 0
+    if not (scratch or working or raw_hessian):
+        return parallel
+
+    fits = numerical.fork_module("exllamav3.modules.quant.exl3_lib.host_memory").exl3_host_fits
+    role = TensorRole("core", (stored, inputs))
+    packed = [role.packed_bytes(bits) for bits in widths]
+    # A width owns its scratch during quantize_exl3, then its host result.
+    peak = [working + raw_hessian + max(scratch, size) for size in packed]
+    if parallel and fits(sum(peak)):
+        return True
+    retained = 0
+    for bits, size, transient in zip(widths, packed, peak):
+        if not fits(retained + transient):
+            raise MemoryError(f"{name} K{bits}: EXL3 serial fit requires "
+                              f"{retained + transient} additional host bytes "
+                              f"({retained} for earlier packed widths)")
+        retained += size
+    return False
+
+
 def encode_dual_width(name, weight, covariance, widths, device, metrics):
-    """Encode dual widths (e.g. K8 + K6) concurrently on two persistent CUDA streams."""
+    """Fit in width order, sharing CUDA streams only when both budgets allow."""
     dev = torch.device(device)
-    if (dev.type != "cuda" or len(widths) != 2 or weight.shape[1] > 16384):
-        return encode(name, weight, covariance, widths, device, metrics)
-    free, _ = torch.cuda.mem_get_info(dev)
-    # Require >= 16 GiB free VRAM so two concurrent 8192/10240 LDLQ streams never pressure budget.
-    if free < (16 << 30):
+    if not _fit_widths(name, weight, widths, dev):
+        # encode releases each completed projection's scratch before the next
+        # starts. The fork samples host headroom again at actual admission.
         return encode(name, weight, covariance, widths, device, metrics)
     quant = _warmup_exl3_caches(dev)
     ready = torch.cuda.Event()
