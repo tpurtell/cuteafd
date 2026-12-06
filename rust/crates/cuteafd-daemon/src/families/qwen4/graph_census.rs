@@ -227,16 +227,6 @@ pub(crate) fn validate_moe_graph_census_args(
         .clone()
         .context("Qwen4 MoE --graph-census-trial-cap requires --graph-census-jsonl <ABSOLUTE_NEW_PATH>")?;
     let jsonl_paths = rank_jsonl_paths(&jsonl_path, startup.shape.rtx)?;
-    ensure!(
-        jsonl_path.parent().is_some_and(Path::is_dir),
-        "Qwen4 MoE --graph-census-jsonl parent directory must exist: {}",
-        jsonl_path.display()
-    );
-    ensure!(
-        !jsonl_path.try_exists()?,
-        "Qwen4 MoE --graph-census-jsonl must point to a new file (refusing to overwrite {})",
-        jsonl_path.display()
-    );
     for path in &jsonl_paths {
         ensure!(
             path.parent().is_some_and(Path::is_dir),
@@ -763,7 +753,14 @@ impl CensusObserverSessions {
     /// Detach every rank's diagnostic observer once and write either the
     /// terminal `"summary"` record on every rank (on success) or the terminal
     /// `"failure"` record on every rank (on body error, summary construction/
-    /// serialization error, or writer error).
+    /// serialization error, pre-summary writer unhealthiness, or summary write
+    /// error).
+    ///
+    /// Evidence contract: a multi-rank census run is valid ONLY when every
+    /// rank's JSONL file ends with `"record_kind": "summary"` (`"status": "ok"`)
+    /// and contains no `"failure"` record. If a later rank fails while writing
+    /// its summary, every earlier rank receives an invalidating terminal
+    /// `"failure"` record so even a single-rank reader rejects the run fail-closed.
     fn finish_all<T, F>(
         mut self,
         body_result: Result<T>,
@@ -827,30 +824,65 @@ impl CensusObserverSessions {
             }
         };
 
-        let mut summaries = Vec::with_capacity(encoded.len());
-        let mut lines = Vec::with_capacity(encoded.len());
-        let mut write_err: Option<anyhow::Error> = None;
-        for (session, (summary, value, line)) in self.sessions.iter_mut().zip(encoded) {
-            if let Some(err) = &write_err {
-                session.emit_failure(format!("{err:#}"));
-                continue;
-            }
-            session.terminal_written = true;
+        // Fail closed before emitting any rank's terminal `summary` if any rank's
+        // writer has already recorded an I/O error during event logging.
+        let mut precheck_err: Option<(usize, anyhow::Error)> = None;
+        for session in &self.sessions {
             let obs = session
                 .detached
-                .as_mut()
+                .as_ref()
                 .expect("detached observer verified present above");
-            match obs.write_terminal_json("summary", value) {
+            if let Err(err) = obs.check_health() {
+                precheck_err = Some((session.rank, err));
+                break;
+            }
+        }
+        if let Some((failed_rank, err)) = precheck_err {
+            let msg = format!("rank {failed_rank} observer unhealthy before summary: {err:#}");
+            for session in &mut self.sessions {
+                session.emit_failure(msg.clone());
+            }
+            return Err(err);
+        }
+
+        let mut summaries = Vec::with_capacity(encoded.len());
+        let mut lines = Vec::with_capacity(encoded.len());
+        let mut write_err: Option<(usize, anyhow::Error)> = None;
+        for (idx, (summary, value, line)) in encoded.into_iter().enumerate() {
+            if let Some((failed_rank, err)) = &write_err {
+                self.sessions[idx].emit_failure(format!(
+                    "sibling rank {failed_rank} summary write failed: {err:#}"
+                ));
+                continue;
+            }
+            let rank = self.sessions[idx].rank;
+            self.sessions[idx].terminal_written = true;
+            let write_result = self.sessions[idx]
+                .detached
+                .as_mut()
+                .expect("detached observer verified present above")
+                .write_terminal_json("summary", value);
+            match write_result {
                 Ok(()) => {
                     summaries.push(summary);
-                    lines.push((session.rank, line));
+                    lines.push((rank, line));
                 }
                 Err(err) => {
-                    write_err = Some(err);
+                    let msg = format!("sibling rank {rank} summary write failed: {err:#}");
+                    for earlier in &mut self.sessions[..idx] {
+                        if let Some(earlier_obs) = earlier.detached.as_mut() {
+                            CensusObserverSession::write_failure(
+                                earlier_obs,
+                                earlier.trial_cap_bytes,
+                                msg.clone(),
+                            );
+                        }
+                    }
+                    write_err = Some((rank, err));
                 }
             }
         }
-        if let Some(err) = write_err {
+        if let Some((_, err)) = write_err {
             return Err(err);
         }
         if lines.len() == 1 {
@@ -1410,7 +1442,8 @@ mod tests {
         std::fs::write(&jsonl, b"existing\n")?;
         assert!(validate_moe_graph_census_args(&valid, &cfg).is_err());
 
-        // Existing derived rank0 or rank1 JSONL refuses overwrite (dual rank).
+        // Unrelated existing file at the unused 2-RTX base path does NOT block validation
+        // because 2-RTX writes only `<stem>.rank{0,1}.jsonl`.
         let valid_dual = parse_golden(&[
             "--local-experts",
             "--split-device",
@@ -1424,6 +1457,10 @@ mod tests {
             "--graph-census-jsonl",
             dual_jsonl_str,
         ])?;
+        std::fs::write(&dual_jsonl, b"unrelated-base\n")?;
+        validate_moe_graph_census_args(&valid_dual, &cfg)?;
+
+        // Existing derived rank0 or rank1 JSONL refuses overwrite (dual rank).
         let rank1_path = dir.path().join("dual.rank1.jsonl");
         std::fs::write(&rank1_path, b"existing\n")?;
         assert!(validate_moe_graph_census_args(&valid_dual, &cfg).is_err());
@@ -2036,6 +2073,45 @@ mod tests {
             assert_eq!(rows1.len(), 1);
             assert_eq!(rows1[0]["record_kind"], "failure");
             assert!(rows1[0]["error"].as_str().unwrap().contains("simulated disk full"));
+        }
+
+        // 11. Dual-rank writer failure on rank 1 fails closed, detaches BOTH, and appends an
+        //     invalidating terminal `failure` record to rank 0 so rank 0's final record is
+        //     `failure`/`failed` rather than `summary`/`ok`.
+        {
+            let (d0, d1) = (-324_040, -324_041);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            let mut b1: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            b1.attach_device_for_test(d1, 4 << 30, test_site())?;
+            let buf0 = SharedBuf::default();
+            let sessions = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(buf0.clone()))),
+                    (1, d1, DiagnosticObserver::with_writer(test_obs_config(1, d1), Box::new(FailingWriter))),
+                ],
+            )?;
+            let err = sessions
+                .finish_all(Ok(()), |(), stats| {
+                    Ok(stats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, s)| sample_summary(r, 2, s))
+                        .collect())
+                })
+                .expect_err("rank 1 summary write failure must fail closed");
+            assert!(format!("{err:#}").contains("simulated disk full"));
+            assert!(!diagnostic_isolate_captures(d0) && !diagnostic_isolate_captures(d1));
+            assert!(detach_diagnostic_observer(d0).is_none() && detach_diagnostic_observer(d1).is_none());
+            let rows0 = parse_lines(&buf0);
+            assert_eq!(rows0.len(), 2, "rank 0 must append an invalidating terminal failure record");
+            assert_eq!(rows0[0]["record_kind"], "summary");
+            assert_eq!(rows0[1]["record_kind"], "failure");
+            assert_eq!(rows0[1]["status"], "failed");
+            let err_msg = rows0[1]["error"].as_str().unwrap();
+            assert!(err_msg.contains("sibling rank 1 summary write failed"), "{err_msg}");
+            assert!(err_msg.contains("simulated disk full"), "{err_msg}");
         }
 
         Ok(())
