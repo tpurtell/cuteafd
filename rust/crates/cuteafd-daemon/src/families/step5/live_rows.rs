@@ -78,19 +78,22 @@ pub(super) fn graph_rows(bucketed: Option<usize>, rows: usize) -> usize {
     }
 }
 
-/// Startup prewarm widths: each selected width replaced by its key, every key
-/// once (pinned when any width reaching it is), in first-seen order. A warm
-/// pass at the key width captures the one graph all its widths replay.
-pub(super) fn startup_rows(bucketed: Option<usize>, selected: &[(usize, bool)]) -> Vec<(usize, bool)> {
-    let mut rows: Vec<(usize, bool)> = Vec::new();
+/// Startup prewarm widths: one selected (admitted) width per graph key, the
+/// widest reaching it, pinned when any width reaching it is, in first-seen key
+/// order. `key` is the graph banks' own row key (`Graphs::graph_rows`, the
+/// function `Graphs::graph_key` applies), so the warm pass runs a scratch
+/// transaction no wider than the trace and its prefill/context cap admitted,
+/// and `Graphs::run` captures the rung every width in it replays.
+pub(super) fn startup_rows(key: impl Fn(usize) -> usize, selected: &[(usize, bool)]) -> Vec<(usize, bool)> {
+    let mut rows: Vec<(usize, usize, bool)> = Vec::new();
     for &(width, pin) in selected {
-        let key = graph_rows(bucketed, width);
-        match rows.iter_mut().find(|(seen, _)| *seen == key) {
-            Some(entry) => entry.1 |= pin,
-            None => rows.push((key, pin)),
+        let rung = key(width);
+        match rows.iter_mut().find(|(seen, ..)| *seen == rung) {
+            Some(entry) => { entry.1 = entry.1.max(width); entry.2 |= pin; }
+            None => rows.push((rung, width, pin)),
         }
     }
-    rows
+    rows.into_iter().map(|(_, width, pin)| (width, pin)).collect()
 }
 
 /// Row-count route edges a compiled program declares in its geometry below
@@ -277,15 +280,22 @@ mod tests {
     #[test]
     fn startup_prewarm_captures_each_bucket_once() {
         let selected = [(1, false), (2, false), (3, true), (4, false), (46, true), (47, false), (64, false), (65, false)];
+        let key = |bucketed| move |rows| graph_rows(bucketed, rows);
         // Off: the trace widths unchanged.
-        assert_eq!(startup_rows(None, &selected), selected);
-        // On: 2, 3 and 4 share rung 4 (pinned through 3); 46 and 47 share 48.
-        assert_eq!(startup_rows(Some(64), &selected),
-            [(1, false), (4, true), (48, true), (64, false), (65, false)]);
-        let once = startup_rows(Some(64), &selected);
-        let mut keys: Vec<_> = once.iter().map(|(rows, _)| *rows).collect();
+        assert_eq!(startup_rows(key(None), &selected), selected);
+        // On: 2, 3 and 4 share rung 4 (pinned through 3) and warm at 4; 46 and 47
+        // share 48 and warm at the widest admitted width, 47, never at the rung.
+        let once = startup_rows(key(Some(64)), &selected);
+        assert_eq!(once, [(1, false), (4, true), (47, true), (64, false), (65, false)]);
+        let mut keys: Vec<_> = once.iter().map(|&(rows, _)| graph_rows(Some(64), rows)).collect();
+        assert_eq!(keys, [1, 4, 48, 64, 65]);
         keys.dedup();
         assert_eq!(keys.len(), once.len(), "every key warms once");
+        // A cap below the rung (trace row 3, warmup cap 3) warms at 3 and captures rung 4.
+        assert_eq!(startup_rows(key(Some(64)), &[(1, false), (3, true)]), [(1, false), (3, true)]);
+        assert_eq!(graph_rows(Some(64), 3), 4);
+        // Every warm width is a selected width.
+        assert!(once.iter().all(|width| selected.contains(&(width.0, false)) || selected.contains(&(width.0, true))));
     }
 
     #[test]

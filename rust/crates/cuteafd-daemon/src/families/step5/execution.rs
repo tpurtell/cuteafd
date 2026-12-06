@@ -1039,6 +1039,11 @@ impl<'e, 'a> Execution<'e, 'a> {
     /// The bucketed decode width, when zero-waste section graphs are active.
     pub(super) fn graph_buckets(&self) -> Option<usize> { self.main.graphs.first().and_then(|bank| bank.bucketed()) }
 
+    /// The graph row key every rank's bank derives for `rows` (`Graphs::graph_key`).
+    pub(super) fn graph_rows(&self, rows: usize) -> usize {
+        self.main.graphs.first().map_or(rows, |bank| bank.graph_rows(rows))
+    }
+
     pub(super) fn graph_capture_ready_per_rank(&self, rows: usize) -> Result<Vec<(i32, bool)>> {
         self.main.graphs.iter().enumerate()
             .map(|(rank, bank)| Ok((self.main.device(rank)?.id, bank.capture_ready(rows))))
