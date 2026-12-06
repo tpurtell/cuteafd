@@ -318,12 +318,12 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
     memory.sample("modules-context-attention")?;
     let active_decode_rows = decode_rows.min(unit);
-    let decode_buckets = crate::shared::decode_graph::zero_waste_row_buckets(active_decode_rows);
+    let decode_buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(active_decode_rows);
     let decode_buckets_active = crate::shared::decode_graph::resolve_decode_graph_buckets(
         "kimi_k3",
         options.decode_graph_buckets,
         options.graphs && options.decode_graphs,
-        decode_buckets,
+        &decode_buckets,
         || combine_rank_live_requirements(&native, &context_programs, active_decode_rows),
         |buckets| {
             let mut thresholds = Vec::new();
@@ -586,7 +586,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             let include_speculative = verify_rows > 0 || options.draft.is_some();
             super::graphs::bucketed_prewarm_keys(
                 &set.keys,
-                decode_buckets,
+                &decode_buckets,
                 include_speculative,
                 unit,
                 decode_rows,
@@ -612,6 +612,12 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             engine.warm_graphs(&prewarm, &graph_policies)?
         };
         let captured = warmup.captured;
+        if !warmup.incomplete_widths.is_empty() {
+            tracing::warn!(
+                incomplete_widths = ?warmup.incomplete_widths,
+                "Kimi bucketed startup prewarm rolled back incomplete widths; those widths will run eagerly without runtime capture"
+            );
+        }
         let capture_elapsed_ms = capture_started.elapsed().as_millis() as u64;
         let after = engine.graph_free_bytes()?;
         let census_table = if RANKS == 2 { "GRAPH_CENSUS_TP2" } else { "GRAPH_CENSUS_BYTES" };

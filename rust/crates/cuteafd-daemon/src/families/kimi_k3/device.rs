@@ -177,12 +177,16 @@ impl<'a> W8<'a> {
         Ok(())
     }
 
-    pub(crate) fn residual_live(&self, cfg: &KimiK3Config, site: MixSite, batch: KimiResidualBatch,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+    pub(crate) unsafe fn residual_live(&self, cfg: &KimiK3Config, site: MixSite, batch: KimiResidualBatch,
         live_rows_ptr: *const u32, stream: *mut std::ffi::c_void) -> Result<()> {
         let key = residual_site(cfg, site)?;
         let (_, program) = self.residuals.iter().find(|(existing, _)| *existing == key)
             .ok_or_else(|| anyhow::anyhow!("unresolved Kimi residual site"))?;
-        program.launch_live(batch, live_rows_ptr, stream)?;
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe { program.launch_live(batch, live_rows_ptr, stream)?; }
         Ok(())
     }
 
@@ -193,11 +197,17 @@ impl<'a> W8<'a> {
         Ok(())
     }
 
-    pub(crate) fn ffn_live(&self, layer: usize, batch: KimiFfnBatch,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+    pub(crate) unsafe fn ffn_live(&self, layer: usize, batch: KimiFfnBatch,
         live_rows_ptr: *const u32, stream: *mut std::ffi::c_void) -> Result<()> {
         let dense = self.cfg.dense.get(layer).ok_or_else(|| anyhow::anyhow!("Kimi FFN layer out of range"))?;
-        if *dense { self.dense.launch_live(batch, live_rows_ptr, stream)?; }
-        else { self.shared.launch_live(batch, live_rows_ptr, stream)?; }
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            if *dense { self.dense.launch_live(batch, live_rows_ptr, stream)?; }
+            else { self.shared.launch_live(batch, live_rows_ptr, stream)?; }
+        }
         Ok(())
     }
 }
@@ -448,16 +458,12 @@ impl NativePrograms<'_> {
             missing.extend(ctx.missing_live());
         }
         if let Some(core) = &self.core {
-            let (core_ineligible, core_missing, needs_narrow) =
+            let (core_ineligible, core_missing, core_abi) =
                 core.live_decode_requirements(self.ranks, self.decode_rows, max_bucket_rows);
             ineligible.extend(core_ineligible);
             missing.extend(core_missing);
-            if needs_narrow {
-                for sym in self.device.library.missing_live_decode_abi([
-                    cuteafd_ffi::LiveDecodeAbiSymbol::LoadNarrowF32Bf16,
-                ]) {
-                    missing.push(sym.to_owned());
-                }
+            for sym in self.device.library.missing_live_decode_abi(core_abi) {
+                missing.push(sym.to_owned());
             }
         }
         ineligible.sort();
@@ -1000,8 +1006,8 @@ impl<'a> LocalLane<'a> {
         if !self.decode_buckets_active || self.lane.window.is_some() || rows == 0 || rows > self.decode_rows() {
             return Ok(None);
         }
-        let max_rows = self.decode_rows().min(self.lane.rows());
-        ensure!(rows <= max_rows, "Kimi decode rows {rows} exceed lane capacity {max_rows}");
+        let max_rows = self.decode_rows().min(self.lane.layout.unit);
+        ensure!(rows <= max_rows, "Kimi decode rows {rows} exceed lane unit capacity {max_rows}");
         Ok(Some(crate::shared::decode_graph::zero_waste_row_bucket(rows, max_rows)))
     }
     fn upload_step_header(&self, live_rows: usize, bucket_rows: usize, speculative: bool) -> Result<()> {
@@ -1398,6 +1404,16 @@ impl<'a> LocalLane<'a> {
         self.graphs.as_ref().filter(|graphs| graphs.attached()).map(super::graphs::Graphs::device)
     }
 
+    pub(crate) fn incomplete_bucket_widths(&self) -> Vec<(usize, bool)> {
+        self.graphs.as_ref().map_or_else(Vec::new, |graphs| {
+            graphs.incomplete_bucket_widths().iter().copied().collect()
+        })
+    }
+
+    pub(crate) fn mark_bucket_width_incomplete(&mut self, rows: usize, speculative: bool) -> usize {
+        self.graphs.as_mut().map_or(0, |graphs| graphs.mark_bucket_width_incomplete(rows, speculative))
+    }
+
     pub(crate) fn commit_kda(&self, tables: &[i32]) -> Result<()> {
         ensure!(!tables.is_empty() && tables.len() % 3 == 0 && tables.len() / 3 <= self.kda.slots(),
             "Kimi accepted replay table outside admission");
@@ -1543,7 +1559,9 @@ impl<'a> LocalLane<'a> {
                     slots: self.lane.buffer("KDA slots")?, first: self.lane.buffer("KDA first")?,
                     normalized: self.lane.buffer("KDA normalized")?, output,
                     replay: (!wide).then_some(replay), scratch: self.lane.buffer("KDA scratch")? };
-                device.run(|| { self.programs.kda[usize::from(wide)].launch_live(weights, batch, live, self.lane.stream.raw)?; Ok(()) })?;
+                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // on `self.lane.stream.device`, disjoint from writable KDA buffers.
+                device.run(|| { unsafe { self.programs.kda[usize::from(wide)].launch_live(weights, batch, live, self.lane.stream.raw)?; } Ok(()) })?;
             }
             Some(cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla) => {
                 let programs = &self.programs.mla[usize::from(weights.attention == crate::shared::placement::layers::AttentionShare::Whole)];
@@ -1562,11 +1580,13 @@ impl<'a> LocalLane<'a> {
                     attention_scratch: self.lane.buffer("MLA attention scratch")?,
                     output_scratch: self.lane.buffer("MLA output scratch")? };
                 device.run(|| {
+                    // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                    // on `self.lane.stream.device`, disjoint from writable MLA buffers.
                     if self.programs.dsa.is_some() {
-                        program.produce_live(layer, weights, batch, live, self.lane.stream.raw)?;
+                        unsafe { program.produce_live(layer, weights, batch, live, self.lane.stream.raw)?; }
                         self.dsa_attention(layer, batch, speculative)?;
-                        program.output_live(layer, weights, batch, live, self.lane.stream.raw)
-                    } else { program.forward_live(layer, weights, batch, live, self.lane.stream.raw) }
+                        unsafe { program.output_live(layer, weights, batch, live, self.lane.stream.raw) }
+                    } else { unsafe { program.forward_live(layer, weights, batch, live, self.lane.stream.raw) } }
                 })?;
             }
             None => bail!("Kimi attention layer outside inventory"),
@@ -1616,27 +1636,31 @@ impl<'a> LocalLane<'a> {
         stream.device.run(|| {
             // Each rank owns its logical-page-parity half of the index cache:
             // peer slots are -1, which the producer skips.
-            dsa.producer[0].launch_live(weights, cuteafd_ffi::KimiIndexBatch {
-                rows, cache_pages: self.mla.local_pages(), x: batch.x, q_resid: batch.q_resid,
-                positions: self.lane.buffer("DSA positions")?,
-                slots: owner.metadata("context slots", self.lane.metadata_bank)?,
-                cos_sin: weights.norm, cache, query_fp8: query, head_weights,
-                scratch: self.lane.buffer("DSA producer scratch")?,
-            }, live, stream.raw)?;
-            // Both ranks score their own half; the shared merge joins the two
-            // disjoint runs into the global top-k.
-            let width = owner.compact_width();
-            dsa.scored[0].launch_live(cuteafd_ffi::KimiIndexSelection {
-                rows, cache_pages: self.mla.local_pages(),
-                // Context graph replay must not freeze the first request's live page count.
-                // Device shard lengths mask the admitted compact table on every step.
-                table_width: width, table_stride: width,
-                page_stride: 2, page_offset: self.rank,
-                query_fp8: query, head_weights, cache,
-                table: owner.metadata("compact page tables", self.lane.metadata_bank)?,
-                lengths: owner.metadata("shard lengths", self.lane.metadata_bank)?, indices, scores,
-                scratch: self.lane.buffer("DSA selector scratch")?,
-            }, live, stream.raw)?;
+            // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+            // on `stream.device`, disjoint from writable DSA buffers.
+            unsafe {
+                dsa.producer[0].launch_live(weights, cuteafd_ffi::KimiIndexBatch {
+                    rows, cache_pages: self.mla.local_pages(), x: batch.x, q_resid: batch.q_resid,
+                    positions: self.lane.buffer("DSA positions")?,
+                    slots: owner.metadata("context slots", self.lane.metadata_bank)?,
+                    cos_sin: weights.norm, cache, query_fp8: query, head_weights,
+                    scratch: self.lane.buffer("DSA producer scratch")?,
+                }, live, stream.raw)?;
+                // Both ranks score their own half; the shared merge joins the two
+                // disjoint runs into the global top-k.
+                let width = owner.compact_width();
+                dsa.scored[0].launch_live(cuteafd_ffi::KimiIndexSelection {
+                    rows, cache_pages: self.mla.local_pages(),
+                    // Context graph replay must not freeze the first request's live page count.
+                    // Device shard lengths mask the admitted compact table on every step.
+                    table_width: width, table_stride: width,
+                    page_stride: 2, page_offset: self.rank,
+                    query_fp8: query, head_weights, cache,
+                    table: owner.metadata("compact page tables", self.lane.metadata_bank)?,
+                    lengths: owner.metadata("shard lengths", self.lane.metadata_bank)?, indices, scores,
+                    scratch: self.lane.buffer("DSA selector scratch")?,
+                }, live, stream.raw)?;
+            }
             Ok(())
         })?;
         Ok(crate::shared::peer_split::attention::Candidates { scores: scores.ptr, indices: indices.ptr })
@@ -1739,13 +1763,15 @@ impl<'a> LocalLane<'a> {
         let stream = self.stream();
         let buffer = |ptr| CuteafdDeviceBuffer { ptr, bytes: rows * 4096 * 4,
             device_id: stream.device.id, flags: 0 };
-        stream.device.run(|| Ok(dsa.merge.launch_live(cuteafd_ffi::KimiCandidateBatch {
+        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on `stream.device`, disjoint from writable candidate-merge buffers.
+        stream.device.run(|| Ok(unsafe { dsa.merge.launch_live(cuteafd_ffi::KimiCandidateBatch {
             rows, table_stride: owner.compact_width(), rank: self.rank,
             scores: buffer(scores), indices: buffer(indices),
             output_scores: owner.buffer("DSA merged scores")?, output_indices: owner.buffer("DSA merged indices")?,
             table: owner.metadata("compact page tables", self.lane.metadata_bank)?,
             local_slots: owner.buffer("DSA local slots")?, local_lengths: owner.buffer("DSA local lengths")?,
-        }, live, stream.raw)?))
+        }, live, stream.raw)? }))
     }
 
     fn context_partial(&self, layer: usize, rows: usize, speculative: bool, heads_rank: usize) -> Result<()> {
@@ -1759,22 +1785,26 @@ impl<'a> LocalLane<'a> {
         let partial = owner.partial(heads_rank != self.rank, rows)?;
         let buffer = |ptr, bytes| CuteafdDeviceBuffer { ptr, bytes, device_id: stream.device.id, flags: 0 };
         if let Some(dsa) = &self.programs.dsa {
-            return stream.device.run(|| Ok(dsa.partial[0][heads_rank].launch_live(cuteafd_ffi::KimiSparseBatch {
+            // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+            // on `stream.device`, disjoint from writable partial outputs/scratch.
+            return stream.device.run(|| Ok(unsafe { dsa.partial[0][heads_rank].launch_live(cuteafd_ffi::KimiSparseBatch {
                 rows, cache_tokens: self.mla.local_pages() * 64,
                 query: buffer(slot.query, rows * 96 * 576 * 2), cache: batch.cache,
                 indices: owner.buffer("DSA local slots")?, lengths: owner.buffer("DSA local lengths")?,
                 query_offsets: self.lane.buffer("DSA query offsets")?,
                 output: buffer(partial.values, rows * 48 * 512 * 2), lse: buffer(partial.lse, rows * 48 * 4),
                 scratch: owner.buffer("partial scratch")?,
-            }, live, stream.raw)?));
+            }, live, stream.raw)? }));
         }
-        stream.device.run(|| Ok(programs.partial(rows, heads_rank)?.launch_live(cuteafd_ffi::KimiMlaPartialBatch {
+        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on `stream.device`, disjoint from writable partial outputs/scratch.
+        stream.device.run(|| Ok(unsafe { programs.partial(rows, heads_rank)?.launch_live(cuteafd_ffi::KimiMlaPartialBatch {
             rows, active_splits: owner.metadata("active splits", self.lane.metadata_bank)?,
             cache_pages: batch.cache_pages, page_table_width: batch.page_table_width,
             query: buffer(slot.query, rows * 96 * 576 * 2), cache: batch.cache,
             page_table: batch.page_table, lengths: batch.lengths, query_offsets: batch.query_offsets,
             attention: buffer(partial.values, rows * 48 * 512 * 2), lse: buffer(partial.lse, rows * 48 * 4),
-            scratch: owner.buffer("partial scratch")? }, live, stream.raw)?))
+            scratch: owner.buffer("partial scratch")? }, live, stream.raw)? }))
     }
 
     fn context_combine(&self, layer: usize, rows: usize, speculative: bool) -> Result<()> {
@@ -2029,7 +2059,9 @@ impl<'a> LocalLane<'a> {
         let stream = self.stream();
         stream.device.run(|| {
             if !self.native_attention(layer)? {
-                return self.mla_program(layer, batch.rows, false)?.produce_live(layer, weights.mla()?, batch, live, stream.raw);
+                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // on `stream.device`, disjoint from writable MLA producer buffers.
+                return unsafe { self.mla_program(layer, batch.rows, false)?.produce_live(layer, weights.mla()?, batch, live, stream.raw) };
             }
             self.mla_projected_produce(layer, batch)
         })
@@ -2053,22 +2085,31 @@ impl<'a> LocalLane<'a> {
         let kv_a = self.lane.buffer("K6 kv_a")?;
         self.compact_projection(layer, "mla.q_a", batch.rows, batch.x, q_a)?;
         self.compact_projection(layer, "mla.kv_a", batch.rows, batch.x, kv_a)?;
-        split.rank_norm_live(cuteafd_ffi::KimiMlaRankBatch { rows: batch.rows, cache_pages: batch.cache_pages,
-            q_a, kv_a, q_norm: weights.buffer("mla.q_norm")?, kv_norm: weights.buffer("mla.kv_norm")?,
-            slots: batch.slots, q_resid: batch.q_resid, cache: batch.cache,
-            scratch: self.lane.buffer(if self.lane.layout.operands.contains_key("K6 MLA scratch") {
-                "K6 MLA scratch" } else { "MLA producer scratch" })? }, live, stream)?;
+        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on this lane's device, disjoint from writable MLA split buffers.
+        unsafe {
+            split.rank_norm_live(cuteafd_ffi::KimiMlaRankBatch { rows: batch.rows, cache_pages: batch.cache_pages,
+                q_a, kv_a, q_norm: weights.buffer("mla.q_norm")?, kv_norm: weights.buffer("mla.kv_norm")?,
+                slots: batch.slots, q_resid: batch.q_resid, cache: batch.cache,
+                scratch: self.lane.buffer(if self.lane.layout.operands.contains_key("K6 MLA scratch") {
+                    "K6 MLA scratch" } else { "MLA producer scratch" })? }, live, stream)?;
+        }
         let q_b = self.lane.buffer("K6 q_b")?;
         self.compact_projection(layer, "mla.q_b", batch.rows, batch.q_resid, q_b)?;
-        split.query_live(batch.rows, q_b, weights.buffer("mla.uk")?, batch.query, live, stream)?;
+        // SAFETY: as above for `live` and admitted query operands.
+        unsafe { split.query_live(batch.rows, q_b, weights.buffer("mla.uk")?, batch.query, live, stream)?; }
         Ok(())
     }
 
     fn mla_projected_gate(&self, layer: usize, batch: cuteafd_ffi::KimiMlaBatch, normalized: CuteafdDeviceBuffer) -> Result<()> {
         let gates = self.lane.buffer("K6 gate")?;
         self.compact_projection(layer, "mla.gate", batch.rows, batch.x, gates)?;
-        self.mla_split(layer, batch.rows)?.gate_output_live(batch.rows, batch.attention,
-            self.layer(layer)?.buffer("mla.uv")?, gates, normalized, self.live_rows_ptr(), self.stream().raw)?;
+        // SAFETY: `self.live_rows_ptr()` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on this lane's device, disjoint from writable gate-output storage.
+        unsafe {
+            self.mla_split(layer, batch.rows)?.gate_output_live(batch.rows, batch.attention,
+                self.layer(layer)?.buffer("mla.uv")?, gates, normalized, self.live_rows_ptr(), self.stream().raw)?;
+        }
         Ok(())
     }
 
@@ -2098,24 +2139,28 @@ impl<'a> LocalLane<'a> {
         let live = self.live_rows_ptr();
         let stream = self.stream();
         stream.device.run(|| {
-            programs.producer[unit].launch_live(weights, cuteafd_ffi::KimiIndexBatch {
-                rows: batch.rows, cache_pages: self.mla.pages(), x: batch.x, q_resid: batch.q_resid,
-                positions: self.lane.buffer("DSA positions")?, slots: self.lane.buffer("DSA slots")?,
-                // NoPE retains the producer's rotary pointer ABI without reading it.
-                cos_sin: weights.norm, cache, query_fp8: query, head_weights,
-                scratch: self.lane.buffer("DSA producer scratch")?,
-            }, live, stream.raw)?;
-            let selector = &programs.selector[unit];
-            selector.launch_live(cuteafd_ffi::KimiIndexSelection {
-                rows: batch.rows, cache_pages: self.mla.pages(),
-                table_width: self.lane.layout.max_context.div_ceil(64),
-                table_stride: self.lane.layout.max_context.div_ceil(64),
-                page_stride: 1, page_offset: 0,
-                query_fp8: query, head_weights, cache, table: self.lane.buffer("DSA page table")?,
-                lengths: self.lane.buffer("DSA lengths")?, indices,
-                scores: indices,
-                scratch: self.lane.buffer("DSA selector scratch")?,
-            }, live, stream.raw)?;
+            // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+            // on `stream.device`, disjoint from writable DSA producer/selector/sparse outputs.
+            unsafe {
+                programs.producer[unit].launch_live(weights, cuteafd_ffi::KimiIndexBatch {
+                    rows: batch.rows, cache_pages: self.mla.pages(), x: batch.x, q_resid: batch.q_resid,
+                    positions: self.lane.buffer("DSA positions")?, slots: self.lane.buffer("DSA slots")?,
+                    // NoPE retains the producer's rotary pointer ABI without reading it.
+                    cos_sin: weights.norm, cache, query_fp8: query, head_weights,
+                    scratch: self.lane.buffer("DSA producer scratch")?,
+                }, live, stream.raw)?;
+                let selector = &programs.selector[unit];
+                selector.launch_live(cuteafd_ffi::KimiIndexSelection {
+                    rows: batch.rows, cache_pages: self.mla.pages(),
+                    table_width: self.lane.layout.max_context.div_ceil(64),
+                    table_stride: self.lane.layout.max_context.div_ceil(64),
+                    page_stride: 1, page_offset: 0,
+                    query_fp8: query, head_weights, cache, table: self.lane.buffer("DSA page table")?,
+                    lengths: self.lane.buffer("DSA lengths")?, indices,
+                    scores: indices,
+                    scratch: self.lane.buffer("DSA selector scratch")?,
+                }, live, stream.raw)?;
+            }
             if scores_dump.is_some() {
                 // SAFETY: writer aliases and extents checked by the selector
                 // launch; the producer scratch view, `DSA scores` and the
@@ -2134,13 +2179,16 @@ impl<'a> LocalLane<'a> {
                     scratch: self.lane.buffer("DSA selector scratch")?,
                 }, stream.raw)?;
             }
-            self.mla_program(layer, batch.rows, speculative)?.selected_live(layer, cuteafd_ffi::KimiSparseBatch {
-                rows: batch.rows, cache_tokens: batch.cache_pages * 64,
-                query: batch.query, cache: batch.cache, indices,
-                lengths: self.lane.buffer("DSA selected lengths")?,
-                query_offsets: self.lane.buffer("DSA query offsets")?, output: batch.attention,
-                lse: batch.lse, scratch: batch.attention_scratch,
-            }, live, stream.raw)
+            // SAFETY: as above for `live` and admitted sparse attention buffers.
+            unsafe {
+                self.mla_program(layer, batch.rows, speculative)?.selected_live(layer, cuteafd_ffi::KimiSparseBatch {
+                    rows: batch.rows, cache_tokens: batch.cache_pages * 64,
+                    query: batch.query, cache: batch.cache, indices,
+                    lengths: self.lane.buffer("DSA selected lengths")?,
+                    query_offsets: self.lane.buffer("DSA query offsets")?, output: batch.attention,
+                    lse: batch.lse, scratch: batch.attention_scratch,
+                }, live, stream.raw)
+            }
         })?;
         super::dsa_dump::record_selected(self.dsa_dump.as_deref(), self.rank, stream, layer, batch.rows, || {
             Ok((self.lane.buffer("DSA positions")?, self.lane.buffer("DSA selected lengths")?, indices))
@@ -2185,7 +2233,9 @@ impl<'a> LocalLane<'a> {
         let stream = self.stream();
         stream.device.run(|| {
             if !self.native_attention(layer)? {
-                return self.mla_program(layer, batch.rows, false)?.output_live(layer, weights.mla()?, batch, live, stream.raw);
+                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // on `stream.device`, disjoint from writable MLA output buffers.
+                return unsafe { self.mla_program(layer, batch.rows, false)?.output_live(layer, weights.mla()?, batch, live, stream.raw) };
             }
             let normalized = self.lane.buffer("K6 normalized")?;
             self.mla_projected_gate(layer, batch, normalized)?;
@@ -2239,9 +2289,13 @@ impl<'a> LocalLane<'a> {
     fn native_projection(&self, layer:usize, name:&str, rows:usize, input:CuteafdDeviceBuffer,
         output:CuteafdDeviceBuffer)->Result<()> {
         let weights = self.layer(layer)?.native.get(name).context("Kimi native projection absent")?;
-        self.programs.core.as_ref().context("Kimi native programs not resolved")?.native_projection_live(weights, rows,
-            input, output, if weights.layout.fp8 { Some(self.lane.buffer("native attention FP8 scratch")?) } else { None },
-            self.live_rows_ptr(), self.stream().raw)?;
+        // SAFETY: `self.live_rows_ptr()` is null or the lane's admitted persistent
+        // `DECODE_STEP_HEADER` on this lane's device, disjoint from writable outputs.
+        unsafe {
+            self.programs.core.as_ref().context("Kimi native programs not resolved")?.native_projection_live(weights, rows,
+                input, output, if weights.layout.fp8 { Some(self.lane.buffer("native attention FP8 scratch")?) } else { None },
+                self.live_rows_ptr(), self.stream().raw)?;
+        }
         if let Some(capture) = &self.capture {
             let layout = &weights.layout;
             let partial = layout.ranks == 2 && layout.split == cuteafd_loader::formats::trellis_core::CoreSplit::Input;
@@ -2306,13 +2360,19 @@ impl<'a> LocalLane<'a> {
                             ("kda.v", batch.v), ("kda.gate", batch.gate)] {
                             self.compact_projection(layer, name, rows, input, output)?;
                         }
-                        recurrence.launch_live(core_weights, batch, live, stream.raw)?;
+                        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                        // on `stream.device`, disjoint from writable KDA core buffers.
+                        unsafe { recurrence.launch_live(core_weights, batch, live, stream.raw)?; }
                     } else {
                         let scratch = self.lane.core.as_ref().context("Kimi trellis scratch not admitted")?;
                         let projected = |name| programs.projected(weights.core(name)?, scratch);
-                        super::core_runtime::live_kda_projected(recurrence,
-                            [projected("kda.q")?,projected("kda.k")?,projected("kda.v")?,projected("kda.gate")?],
-                            programs.grouped(weights.core("kda.q")?),core_weights,batch,live,stream.raw)?;
+                        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                        // on `stream.device`, disjoint from writable KDA core buffers.
+                        unsafe {
+                            super::core_runtime::live_kda_projected(recurrence,
+                                [projected("kda.q")?,projected("kda.k")?,projected("kda.v")?,projected("kda.gate")?],
+                                programs.grouped(weights.core("kda.q")?),core_weights,batch,live,stream.raw)?;
+                        }
                     }
                     "kda.output"
                 }
@@ -2332,7 +2392,9 @@ impl<'a> LocalLane<'a> {
                         attention_scratch:self.lane.buffer("MLA attention scratch")?,output_scratch:self.lane.buffer("MLA output scratch")?};
                     self.mla_projected_produce(layer, batch)?;
                     if self.programs.dsa.is_some() { self.dsa_attention(layer, batch, speculative)?; }
-                    else { attention.attention_live(layer,batch,live,stream.raw)?; }
+                    // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                    // on `stream.device`, disjoint from writable MLA attention buffers.
+                    else { unsafe { attention.attention_live(layer,batch,live,stream.raw)?; } }
                     self.mla_projected_gate(layer, batch, normalized)?;
                     "mla.output"
                 }
@@ -2363,13 +2425,21 @@ impl<'a> LocalLane<'a> {
         let live = self.live_rows_ptr();
         self.stream().device.run(|| {
             if self.kda.heads() == 96 {
-                super::core_runtime::live_ffn_projected_local(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
-                    &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
-                    self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,output,live,self.stream().raw)?;
+                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // on this lane's device, disjoint from writable FFN buffers.
+                unsafe {
+                    super::core_runtime::live_ffn_projected_local(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
+                        &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
+                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,output,live,self.stream().raw)?;
+                }
             } else {
-                let partial=super::core_runtime::live_ffn_projected(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
-                    &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
-                    self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,live,self.stream().raw)?;
+                // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+                // on this lane's device, disjoint from writable FFN buffers.
+                let partial=unsafe {
+                    super::core_runtime::live_ffn_projected(projected("ffn.gate")?,projected("ffn.up")?,projected("ffn.down")?,
+                        &programs.situ,&programs.copy,rows,self.plane("normalized",rows,7168)?,self.lane.buffer("K6 FFN gate")?,
+                        self.lane.buffer("K6 FFN up")?,self.lane.buffer("gate-up")?,self.lane.buffer("activated")?,live,self.stream().raw)?
+                };
                 retain_partial_live(&programs.narrow,partial,output,rows,7168,live,self.stream().raw)?;
             }
             Ok(output)
@@ -2391,8 +2461,13 @@ impl<'a> LocalLane<'a> {
             let activated = self.lane.buffer("activated")?;
             self.native_projection(layer, "ffn.gate", rows, input, gate)?;
             self.native_projection(layer, "ffn.up", rows, input, up)?;
-            programs.copy.interleave_bf16(gate_up, gate, up, rows, width, stream.raw)?;
-            situ.launch_live(rows, gate_up, activated, live, stream.raw)?;
+            // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+            // on `stream.device`, disjoint from `gate_up` and `activated`; all buffers are
+            // retained lane operands surviving stream drain and CUDA graph replay.
+            unsafe {
+                programs.copy.interleave_bf16_live(gate_up, gate, up, rows, width, live, stream.raw)?;
+                situ.launch_live(rows, gate_up, activated, live, stream.raw)?;
+            }
             self.native_projection(layer, "ffn.down", rows, activated, self.ffn_result(layer, rows)?)
         })
     }
@@ -2494,7 +2569,9 @@ impl<'a> LocalLane<'a> {
         let batch = KimiResidualBatch { rows, arena_rows: self.lane.rows(), arena: self.lane.buffer("residual arena")?,
             delta: self.plane("delta", rows, 7168)?, score_weight, norm_weight, output };
         let live = self.live_rows_ptr();
-        self.lane.stream.device.run(|| self.programs.w8.residual_live(&self.cfg, site, batch, live, self.lane.stream.raw))?;
+        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on `self.lane.stream.device`, disjoint from writable residual arena/output.
+        self.lane.stream.device.run(|| unsafe { self.programs.w8.residual_live(&self.cfg, site, batch, live, self.lane.stream.raw) })?;
         if let Some(capture) = &self.capture {
             if let MixSite::Ffn(layer) = site {
                 let prefix = view(self.lane.buffer("residual arena")?, 8 * self.lane.rows() * 7168 * 2, rows * 7168 * 2)?;
@@ -2534,7 +2611,9 @@ impl<'a> LocalLane<'a> {
             gate_up_weight: weights.buffer("ffn.gate_up")?, down_weight: weights.buffer("ffn.down")?,
             gate_up: self.lane.buffer("gate-up")?, activated: self.lane.buffer("activated")?, output };
         let live = self.live_rows_ptr();
-        self.lane.stream.device.run(|| self.programs.w8.ffn_live(layer, batch, live, self.lane.stream.raw))?;
+        // SAFETY: `live` is null or the lane's admitted persistent `DECODE_STEP_HEADER`
+        // on `self.lane.stream.device`, disjoint from writable FFN buffers.
+        self.lane.stream.device.run(|| unsafe { self.programs.w8.ffn_live(layer, batch, live, self.lane.stream.raw) })?;
         Ok(())
     }
 

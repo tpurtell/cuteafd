@@ -15,6 +15,13 @@ int32_t cuteafd_peer_copy_async(void* destination,const void* source,
 // rules as above; source peer access is needed only for distinct device owners.
 int32_t cuteafd_peer_copy_rows_async(void* destination,const void* source,
     uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,void* stream);
+// Zero-waste `*live_rows_ptr` variant of `cuteafd_peer_copy_rows_async`: when
+// `live_rows_ptr` is non-null (4-byte aligned readable device u32, disjoint from
+// `destination`), copies only rows `0..min(rows, *live_rows_ptr)` and leaves rows
+// `>= *live_rows_ptr` untouched. Null delegates to `cuteafd_peer_copy_rows_async`.
+int32_t cuteafd_peer_copy_rows_live_async(void* destination,const void* source,
+    uint64_t width,uint64_t rows,uint64_t destination_pitch,uint64_t source_pitch,
+    const uint32_t* live_rows_ptr,void* stream);
 #ifdef __cplusplus
 }
 #endif

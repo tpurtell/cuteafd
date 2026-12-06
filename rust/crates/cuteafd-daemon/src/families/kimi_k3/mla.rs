@@ -81,12 +81,18 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
-    pub(crate) fn produce_live(&self, layer: usize, weights: KimiMlaWeights,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the stream's device (disjoint from writable outputs/cache/scratch) valid through replay.
+    pub(crate) unsafe fn produce_live(&self, layer: usize, weights: KimiMlaWeights,
         batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
-        match &self.native {
-            MlaNative::Dense(native) => native.produce_live(weights, batch, live_rows_ptr, stream)?,
-            MlaNative::Sparse { projection, .. } => projection.produce_live(weights, batch, live_rows_ptr, stream)?,
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            match &self.native {
+                MlaNative::Dense(native) => native.produce_live(weights, batch, live_rows_ptr, stream)?,
+                MlaNative::Sparse { projection, .. } => projection.produce_live(weights, batch, live_rows_ptr, stream)?,
+            }
         }
         Ok(())
     }
@@ -101,12 +107,18 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
-    pub(crate) fn output_live(&self, layer: usize, weights: KimiMlaWeights,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the stream's device (disjoint from writable output/scratch) valid through replay.
+    pub(crate) unsafe fn output_live(&self, layer: usize, weights: KimiMlaWeights,
         batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
-        match &self.native {
-            MlaNative::Dense(native) => native.output_live(weights, batch, live_rows_ptr, stream)?,
-            MlaNative::Sparse { projection, .. } => projection.output_live(weights, batch, live_rows_ptr, stream)?,
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            match &self.native {
+                MlaNative::Dense(native) => native.output_live(weights, batch, live_rows_ptr, stream)?,
+                MlaNative::Sparse { projection, .. } => projection.output_live(weights, batch, live_rows_ptr, stream)?,
+            }
         }
         Ok(())
     }
@@ -120,12 +132,18 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
-    pub(crate) fn attention_live(&self, layer: usize, batch: KimiMlaBatch,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the stream's device (disjoint from writable outputs/scratch) valid through replay.
+    pub(crate) unsafe fn attention_live(&self, layer: usize, batch: KimiMlaBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
-        match &self.native {
-            MlaNative::Dense(native) => native.attention_live(batch, live_rows_ptr, stream)?,
-            MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires causal index selection before MLA"),
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            match &self.native {
+                MlaNative::Dense(native) => native.attention_live(batch, live_rows_ptr, stream)?,
+                MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires causal index selection before MLA"),
+            }
         }
         Ok(())
     }
@@ -140,12 +158,18 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
-    pub(crate) fn selected_live(&self, layer: usize, batch: cuteafd_ffi::KimiSparseBatch,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the stream's device (disjoint from writable outputs/scratch) valid through replay.
+    pub(crate) unsafe fn selected_live(&self, layer: usize, batch: cuteafd_ffi::KimiSparseBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
-        match &self.native {
-            MlaNative::Sparse { attention, .. } => attention.launch_live(batch, live_rows_ptr, stream)?,
-            MlaNative::Dense(_) => anyhow::bail!("Kimi K3 dense MLA cannot consume DSA token slots"),
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            match &self.native {
+                MlaNative::Sparse { attention, .. } => attention.launch_live(batch, live_rows_ptr, stream)?,
+                MlaNative::Dense(_) => anyhow::bail!("Kimi K3 dense MLA cannot consume DSA token slots"),
+            }
         }
         Ok(())
     }
@@ -162,12 +186,18 @@ impl<'a> Mla<'a> {
         Ok(())
     }
 
-    pub(crate) fn forward_live(&self, layer: usize, weights: KimiMlaWeights,
+    /// # Safety
+    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
+    /// on the stream's device (disjoint from writable outputs/cache/scratch) valid through replay.
+    pub(crate) unsafe fn forward_live(&self, layer: usize, weights: KimiMlaWeights,
         batch: KimiMlaBatch, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         ensure!(self.layers.get(layer) == Some(&KimiAttention::Mla), "layer {layer} is not Kimi MLA");
-        match &self.native {
-            MlaNative::Dense(native) => native.launch_live(weights, batch, live_rows_ptr, stream)?,
-            MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires the shared index/selected-MLA chain"),
+        // SAFETY: caller upholds device, alignment, non-aliasing, and replay lifetime for `live_rows_ptr`.
+        unsafe {
+            match &self.native {
+                MlaNative::Dense(native) => native.launch_live(weights, batch, live_rows_ptr, stream)?,
+                MlaNative::Sparse { .. } => anyhow::bail!("Kimi K3.1 requires the shared index/selected-MLA chain"),
+            }
         }
         Ok(())
     }

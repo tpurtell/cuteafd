@@ -113,12 +113,23 @@ pub(crate) fn prewarm_keys_with_limit(_cfg: &KimiK3Config, inventory: &[Key], la
     keys
 }
 
+fn bucketed_key_order(key: &Key) -> (usize, bool, usize, usize, u8, usize) {
+    let (kind, layer) = match key.op {
+        Op::Ffn(layer) => (0, layer),
+        Op::Attention { layer, .. } => (1, layer),
+        Op::Context { layer, .. } => (2, layer),
+    };
+    (key.rows, key.op.speculative(), key.lane, key.rank, kind, layer)
+}
+
 /// Expand every admitted `(lane, rank, op)` template across the active zero-waste
-/// `*d_live_rows` decode/verify bucket ladder (`buckets`), bounded by `capacity.min(decode_rows)`.
+/// `*d_live_rows` decode/verify bucket ladder (`buckets`), clamping and deduplicating
+/// rungs to `capacity.min(decode_rows)` so every reachable runtime bucket is covered.
 ///
 /// Speculative verify keys (`speculative = true`) are included for `bucket >= 2` when
 /// `include_speculative` is true, covering every legal flattened verify width `2..=decode_rows`
-/// with zero steady-state runtime captures.
+/// with zero steady-state runtime captures. Keys are returned in ascending numeric bucket
+/// order (plain before speculative) so narrower widths prewarm first.
 pub(crate) fn bucketed_prewarm_keys(
     inventory: &[Key],
     buckets: &[usize],
@@ -127,11 +138,19 @@ pub(crate) fn bucketed_prewarm_keys(
     decode_rows: usize,
 ) -> Vec<Key> {
     let limit = capacity.min(decode_rows);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut effective_buckets: Vec<usize> = buckets
+        .iter()
+        .copied()
+        .filter(|&bucket| bucket > 0)
+        .map(|bucket| bucket.min(limit))
+        .collect();
+    effective_buckets.sort_unstable();
+    effective_buckets.dedup();
     let mut keys = std::collections::HashSet::new();
-    for &bucket in buckets {
-        if !(1..=limit).contains(&bucket) {
-            continue;
-        }
+    for bucket in effective_buckets {
         for &template in inventory {
             match template.op {
                 Op::Ffn(layer) => {
@@ -153,7 +172,7 @@ pub(crate) fn bucketed_prewarm_keys(
         }
     }
     let mut keys = keys.into_iter().collect::<Vec<_>>();
-    keys.sort_by_cached_key(|key| format!("{key:?}"));
+    keys.sort_by_key(bucketed_key_order);
     keys
 }
 
@@ -316,6 +335,8 @@ pub(crate) fn check_placement_for_ranks(cfg: &KimiK3Config, placement: &cuteafd_
 pub(crate) struct Graphs<'a> {
     bank: GraphBank<Key, GraphOwner<'a, ()>>,
     context_bank: GraphBank<Key, GraphOwner<'a, ()>>,
+    warmed_bucket_widths: std::collections::BTreeSet<(usize, bool)>,
+    incomplete_bucket_widths: std::collections::BTreeSet<(usize, bool)>,
     replays: u64,
     captured: usize,
     device: i32,
@@ -326,6 +347,8 @@ impl<'a> Graphs<'a> {
     pub(crate) fn new() -> Self {
         Self { bank: GraphBank::with_family("kimi_k3"),
             context_bank: GraphBank::with_family("kimi_k3"),
+            warmed_bucket_widths: std::collections::BTreeSet::new(),
+            incomplete_bucket_widths: std::collections::BTreeSet::new(),
             replays: 0, captured: 0, device: -1, spans_devices: false }
     }
 
@@ -393,10 +416,58 @@ impl<'a> Graphs<'a> {
     pub(crate) fn clear(&mut self) {
         self.bank.cache_clear_drained();
         self.context_bank.cache_clear_drained();
+        self.warmed_bucket_widths.clear();
+        self.incomplete_bucket_widths.clear();
         self.captured = 0;
     }
 
     pub(crate) fn replays(&self) -> u64 { self.replays }
+
+    pub(crate) fn incomplete_bucket_widths(&self) -> &std::collections::BTreeSet<(usize, bool)> {
+        &self.incomplete_bucket_widths
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warmed_bucket_widths(&self) -> &std::collections::BTreeSet<(usize, bool)> {
+        &self.warmed_bucket_widths
+    }
+
+    /// Whether `(rows, op)` belongs to a bucketed decode/verify width that failed
+    /// complete startup admission and was rolled back (must run eagerly without
+    /// attempting runtime capture).
+    pub(crate) fn bucket_width_incomplete(&self, rows: usize, op: Op) -> bool {
+        let speculative = match op {
+            Op::Ffn(_) => false,
+            Op::Attention { speculative, .. } | Op::Context { speculative, .. } => speculative,
+        };
+        self.incomplete_bucket_widths.contains(&(rows, speculative))
+    }
+
+    /// Roll back any unlaunched executables for bucket width `(rows, speculative)`
+    /// and exclude that width from runtime graph capture (used both on local
+    /// refusal and for TP2 cross-rank symmetry). Returns removed executable count.
+    pub(crate) fn mark_bucket_width_incomplete(&mut self, rows: usize, speculative: bool) -> usize {
+        let matches = |key: &Key| {
+            key.rows == rows && if speculative { key.op.speculative() } else { true }
+        };
+        let bank_removed = self.bank.count(matches);
+        if bank_removed > 0 {
+            self.bank.cache_remove_drained(matches);
+        }
+        let ctx_removed = self.context_bank.count(matches);
+        if ctx_removed > 0 {
+            self.context_bank.cache_remove_drained(matches);
+        }
+        let removed = bank_removed + ctx_removed;
+        self.captured = self.captured.saturating_sub(removed);
+        self.warmed_bucket_widths.remove(&(rows, speculative));
+        self.incomplete_bucket_widths.insert((rows, speculative));
+        if !speculative {
+            self.warmed_bucket_widths.remove(&(rows, true));
+            self.incomplete_bucket_widths.insert((rows, true));
+        }
+        removed
+    }
 
     /// Best-effort startup prewarm of the checked-in pinned geometry. A geometry
     /// that can never replay inside a lane window is skipped, and a controller
@@ -413,18 +484,17 @@ impl<'a> Graphs<'a> {
         Ok(captured)
     }
 
-    /// Best-effort startup prewarm across the active zero-waste `*d_live_rows` bucket ladder.
-    /// Pins bucket `1` (C1 decode) and admits wider buckets through the bounded device reserve.
+    /// Atomic per-width startup prewarm across the active zero-waste `*d_live_rows`
+    /// bucket ladder. Pins bucket `1` (C1 decode) and admits wider buckets in ascending
+    /// numeric row order, verifying complete coverage for each `(rows, speculative)`
+    /// width before treating it as warmed. Any width whose admission or capture is
+    /// refused mid-way is rolled back completely and marked incomplete so requests at
+    /// that width run eagerly without triggering steady-state runtime captures.
     pub(crate) fn prewarm_bucketed(&mut self, stream: &Stream<'a>, keys: &[Key],
         mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
-        let mut captured = 0;
-        for &key in keys {
-            if self.cached(&key) { continue }
-            let pinned = key.rows == 1;
-            let Some(ticket) = self.bank_mut(key.op).cache_ticket(&key, pinned, None) else { continue };
-            if self.capture(stream, key, ticket, &mut || body(key))? { captured += 1; }
-        }
-        Ok(captured)
+        prewarm_bucketed_store(self, keys, |store, key, ticket| {
+            store.capture(stream, key, ticket, &mut || body(key))
+        })
     }
 
     /// Capture an explicit set of keys without consulting the checked-in prewarm list.
@@ -445,6 +515,9 @@ impl<'a> Graphs<'a> {
     /// capture it, else run the body eagerly.
     pub(crate) fn graph(&mut self, stream: &Stream<'a>, key: Key, allow_capture: bool,
         pinned: bool, mut body: impl FnMut() -> Result<()>) -> Result<()> {
+        if self.bucket_width_incomplete(key.rows, key.op) {
+            return body();
+        }
         if let Some(owner) = self.bank_mut(key.op).cached_launch(&key) {
             let (device, raw) = (owner.device(), owner.raw);
             ensure!(device == stream.device.id, "Kimi graph replay device changed");
@@ -539,6 +612,207 @@ impl<'a> Graphs<'a> {
 }
 
 fn capture_worthwhile(nodes: usize) -> bool { nodes >= 2 }
+
+trait BucketPrewarmStore {
+    fn key_cached(&self, key: &Key) -> bool;
+    fn key_deferred(&self, key: &Key) -> bool;
+    fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket>;
+    fn remove_keys_drained(&mut self, keys: &[Key]) -> usize;
+    fn record_width_warmed(&mut self, rows: usize, speculative: bool);
+    fn record_width_incomplete(&mut self, rows: usize, speculative: bool);
+    fn warmed_widths_snapshot(&self) -> Vec<(usize, bool)>;
+    fn rollback_warmed_width(&mut self, rows: usize, speculative: bool) -> usize;
+}
+
+impl BucketPrewarmStore for Graphs<'_> {
+    fn key_cached(&self, key: &Key) -> bool { self.cached(key) }
+    fn key_deferred(&self, key: &Key) -> bool {
+        let name = if matches!(key.op, Op::Context { .. }) { "kimi_k3.context" } else { "kimi_k3.step" };
+        let spans = super::graph_spanning::spans(name, self.spans_devices);
+        crate::shared::decode_graph::sites::defers(spans)
+    }
+    fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
+        self.bank_mut(key.op).cache_ticket(key, pinned, None)
+    }
+    fn remove_keys_drained(&mut self, keys: &[Key]) -> usize {
+        if keys.is_empty() { return 0; }
+        let target: std::collections::HashSet<Key> = keys.iter().copied().collect();
+        let bank_removed = self.bank.count(|k| target.contains(k));
+        if bank_removed > 0 {
+            self.bank.cache_remove_drained(|k| target.contains(k));
+        }
+        let ctx_removed = self.context_bank.count(|k| target.contains(k));
+        if ctx_removed > 0 {
+            self.context_bank.cache_remove_drained(|k| target.contains(k));
+        }
+        let removed = bank_removed + ctx_removed;
+        self.captured = self.captured.saturating_sub(removed);
+        removed
+    }
+    fn record_width_warmed(&mut self, rows: usize, speculative: bool) {
+        self.incomplete_bucket_widths.remove(&(rows, speculative));
+        self.warmed_bucket_widths.insert((rows, speculative));
+    }
+    fn record_width_incomplete(&mut self, rows: usize, speculative: bool) {
+        self.warmed_bucket_widths.remove(&(rows, speculative));
+        self.incomplete_bucket_widths.insert((rows, speculative));
+    }
+    fn warmed_widths_snapshot(&self) -> Vec<(usize, bool)> {
+        self.warmed_bucket_widths.iter().copied().collect()
+    }
+    fn rollback_warmed_width(&mut self, rows: usize, speculative: bool) -> usize {
+        self.mark_bucket_width_incomplete(rows, speculative)
+    }
+}
+
+fn prewarm_bucketed_store<S: BucketPrewarmStore>(
+    store: &mut S,
+    keys: &[Key],
+    mut capture_key: impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
+) -> Result<usize> {
+    let mut by_rows: std::collections::BTreeMap<usize, (Vec<Key>, Vec<Key>)> = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for &key in keys {
+        if !seen.insert(key) { continue; }
+        let entry = by_rows.entry(key.rows).or_default();
+        if key.op.speculative() { entry.1.push(key); } else { entry.0.push(key); }
+    }
+    for (plain, spec) in by_rows.values_mut() {
+        plain.sort_by_key(bucketed_key_order);
+        spec.sort_by_key(bucketed_key_order);
+    }
+
+    let mut total_captured = 0usize;
+    let mut reserve_refused_min_keys: Option<usize> = None;
+
+    for (&rows, (plain_keys, spec_keys)) in &by_rows {
+        let mut plain_ok = true;
+        if !plain_keys.is_empty() {
+            let (ok, added) = prewarm_width_unit(
+                store, rows, false, plain_keys, &[], &mut reserve_refused_min_keys, &mut capture_key,
+            )?;
+            plain_ok = ok;
+            total_captured += added;
+        }
+        if !spec_keys.is_empty() {
+            if !plain_ok {
+                store.record_width_incomplete(rows, true);
+                continue;
+            }
+            let shared_ffn: Vec<Key> = plain_keys.iter().copied()
+                .filter(|key| matches!(key.op, Op::Ffn(_))).collect();
+            let (_, added) = prewarm_width_unit(
+                store, rows, true, spec_keys, &shared_ffn, &mut reserve_refused_min_keys, &mut capture_key,
+            )?;
+            total_captured += added;
+        }
+    }
+
+    // Final cross-width coverage audit: ensure admitting a later wider bucket never
+    // evicted a key from an earlier warmed width, leaving it partially warmed.
+    for (rows, speculative) in store.warmed_widths_snapshot() {
+        let Some((plain_keys, spec_keys)) = by_rows.get(&rows) else { continue; };
+        let required: Vec<Key> = if speculative {
+            spec_keys.iter().copied()
+                .chain(plain_keys.iter().copied().filter(|k| matches!(k.op, Op::Ffn(_))))
+                .collect()
+        } else {
+            plain_keys.clone()
+        };
+        let still_complete = required.iter().all(|key| store.key_deferred(key) || store.key_cached(key));
+        if !still_complete {
+            let removed = store.rollback_warmed_width(rows, speculative);
+            total_captured = total_captured.saturating_sub(removed);
+            tracing::warn!(
+                rows, speculative, rolled_back = removed,
+                "Kimi bucketed prewarm width lost coverage during startup; rolled back and excluded from runtime capture"
+            );
+        }
+    }
+
+    Ok(total_captured)
+}
+
+fn prewarm_width_unit<S: BucketPrewarmStore>(
+    store: &mut S,
+    rows: usize,
+    speculative: bool,
+    width_keys: &[Key],
+    extra_required: &[Key],
+    reserve_refused_min_keys: &mut Option<usize>,
+    capture_key: &mut impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
+) -> Result<(bool, usize)> {
+    let extra_ready = extra_required.iter().all(|key| store.key_deferred(key) || store.key_cached(key));
+    if !extra_ready {
+        store.record_width_incomplete(rows, speculative);
+        tracing::warn!(
+            rows, speculative, required = width_keys.len(),
+            "Kimi bucketed prewarm width missing shared FFN coverage; excluded from runtime capture"
+        );
+        return Ok((false, 0));
+    }
+
+    let uncached_non_deferred = width_keys.iter()
+        .filter(|key| !store.key_cached(key) && !store.key_deferred(key))
+        .count();
+    if uncached_non_deferred > 0
+        && reserve_refused_min_keys.is_some_and(|min| uncached_non_deferred >= min)
+    {
+        store.record_width_incomplete(rows, speculative);
+        tracing::warn!(
+            rows, speculative, required = uncached_non_deferred,
+            "Kimi bucketed prewarm width skipped after prior reserve refusal; excluded from runtime capture"
+        );
+        return Ok((false, 0));
+    }
+
+    let mut newly_captured = Vec::new();
+    let mut deferred = 0usize;
+    let mut refused = false;
+    let mut ticket_refused = false;
+    for &key in width_keys {
+        if store.key_cached(&key) { continue; }
+        if store.key_deferred(&key) {
+            deferred += 1;
+            continue;
+        }
+        let pinned = key.rows == 1;
+        let Some(ticket) = store.take_ticket(&key, pinned) else {
+            refused = true;
+            ticket_refused = true;
+            break;
+        };
+        if capture_key(store, key, ticket)? {
+            newly_captured.push(key);
+        } else {
+            refused = true;
+            break;
+        }
+    }
+
+    let complete = !refused
+        && width_keys.iter().chain(extra_required.iter())
+            .all(|key| store.key_deferred(key) || store.key_cached(key));
+    if !complete {
+        let removed = store.remove_keys_drained(&newly_captured);
+        if ticket_refused && uncached_non_deferred > 0 {
+            *reserve_refused_min_keys = Some(
+                reserve_refused_min_keys.map_or(uncached_non_deferred, |m| m.min(uncached_non_deferred)),
+            );
+        }
+        store.record_width_incomplete(rows, speculative);
+        tracing::warn!(
+            rows, speculative, rolled_back = removed, required = width_keys.len(), ticket_refused,
+            "Kimi bucketed prewarm width incomplete; rolled back partial captures and excluded width from runtime capture"
+        );
+        return Ok((false, 0));
+    }
+
+    if deferred == 0 {
+        store.record_width_warmed(rows, speculative);
+    }
+    Ok((true, newly_captured.len()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -973,7 +1247,9 @@ mod tests {
 
     #[test]
     fn bucketed_prewarm_keys_cover_zero_waste_ladder_and_speculative_verify() {
-        use crate::shared::decode_graph::zero_waste_row_buckets;
+        use crate::shared::decode_graph::{
+            effective_zero_waste_row_buckets, zero_waste_row_bucket, zero_waste_row_buckets,
+        };
         let templates = [
             Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
             Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
@@ -989,6 +1265,9 @@ mod tests {
             assert!(plain.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Attention { layer: 0, speculative: false } }));
             assert!(plain.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Context { layer: 3, speculative: false } }));
         }
+        // Keys are ordered in ascending numeric bucket order (1, 4, 8, 16, ...), never string order.
+        let plain_rows: Vec<usize> = plain.iter().map(|k| k.rows).collect();
+        assert!(plain_rows.windows(2).all(|w| w[0] <= w[1]), "non-monotonic bucket order: {plain_rows:?}");
         // With speculation: adds speculative=true for Attention & Context on buckets >= 2 (6 buckets x 2 = +12).
         let spec = bucketed_prewarm_keys(&templates, buckets_64, true, 4096, 64);
         assert_eq!(spec.len(), 7 * 3 + 6 * 2);
@@ -998,12 +1277,233 @@ mod tests {
             assert!(spec.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Attention { layer: 0, speculative: true } }));
             assert!(spec.contains(&Key { lane: 0, rank: 0, rows: b, op: Op::Context { layer: 3, speculative: true } }));
         }
-        // Wide 128 ladder extends with 96 and 128; capacity clamp excludes buckets > capacity.
+        // Wide 128 ladder extends with 96 and 128; capacity clamp deduplicates clamped rungs.
         let buckets_128 = zero_waste_row_buckets(128);
         let wide = bucketed_prewarm_keys(&templates, buckets_128, true, 4096, 128);
         assert_eq!(wide.len(), 9 * 3 + 8 * 2);
         let clamped = bucketed_prewarm_keys(&templates, buckets_128, false, 16, 128);
         assert!(clamped.iter().all(|k| k.rows <= 16));
         assert_eq!(clamped.len(), 4 * 3);
+
+        // Non-rung decode_cap (e.g. decode_cap = 80, unit >= 80): runtime clamps 65..=80 -> 80,
+        // so the effective ladder AND bucketed_prewarm_keys MUST include width 80.
+        for (decode_cap, unit) in [(80usize, 80usize), (80, 4096), (24, 64), (100, 128)] {
+            let active = decode_cap.min(unit);
+            let effective = effective_zero_waste_row_buckets(active);
+            assert!(effective.contains(&active), "effective ladder missing clamped cap {active}: {effective:?}");
+            let warmed_effective = bucketed_prewarm_keys(&templates, &effective, true, unit, decode_cap);
+            let warmed_raw = bucketed_prewarm_keys(&templates, zero_waste_row_buckets(active), true, unit, decode_cap);
+            assert_eq!(warmed_effective, warmed_raw);
+            for rows in 1..=active {
+                let bucket = zero_waste_row_bucket(rows, active);
+                assert!(warmed_effective.contains(&Key { lane: 0, rank: 0, rows: bucket, op: Op::Ffn(0) }),
+                    "missing FFN key for rows={rows} -> bucket={bucket} (decode_cap={decode_cap}, unit={unit})");
+                assert!(warmed_effective.contains(&Key {
+                    lane: 0, rank: 0, rows: bucket, op: Op::Attention { layer: 0, speculative: false }
+                }));
+                if rows >= 2 {
+                    assert!(warmed_effective.contains(&Key {
+                        lane: 0, rank: 0, rows: bucket, op: Op::Attention { layer: 0, speculative: true }
+                    }));
+                }
+            }
+        }
+    }
+
+    struct TestBucketStore {
+        bank: GraphBank<Key, ()>,
+        context_bank: GraphBank<Key, ()>,
+        warmed: std::collections::BTreeSet<(usize, bool)>,
+        incomplete: std::collections::BTreeSet<(usize, bool)>,
+        spans_devices: bool,
+    }
+
+    impl TestBucketStore {
+        fn new(device: i32, reserve: u64, bootstrap: u64, context: bool) -> Self {
+            let mut bank = GraphBank::with_family("kimi_k3");
+            let mut context_bank = GraphBank::with_family("kimi_k3");
+            let step_site = Site {
+                name: "kimi_k3.step", cycle: Cycle::Other, preference: Preference::Adaptive,
+                bootstrap, basis: Basis::Bytes,
+                spans_devices: super::super::graph_spanning::spans("kimi_k3.step", context),
+            };
+            let ctx_site = Site {
+                name: "kimi_k3.context", cycle: Cycle::Other, preference: Preference::Adaptive,
+                bootstrap, basis: Basis::Bytes,
+                spans_devices: super::super::graph_spanning::spans("kimi_k3.context", context),
+            };
+            bank.attach_device_for_test(device, reserve, step_site).unwrap();
+            context_bank.attach_device_for_test(device, reserve, ctx_site).unwrap();
+            Self {
+                bank, context_bank,
+                warmed: std::collections::BTreeSet::new(),
+                incomplete: std::collections::BTreeSet::new(),
+                spans_devices: context,
+            }
+        }
+        fn bank_mut(&mut self, op: Op) -> &mut GraphBank<Key, ()> {
+            if matches!(op, Op::Context { .. }) { &mut self.context_bank } else { &mut self.bank }
+        }
+        fn commit(&mut self, key: Key, ticket: CaptureTicket) {
+            let spans = matches!(key.op, Op::Context { .. }) || self.spans_devices;
+            self.bank_mut(key.op).cache_commit(key, (), ticket, 2, 1, spans);
+        }
+        fn width_incomplete(&self, rows: usize, op: Op) -> bool {
+            let spec = match op {
+                Op::Ffn(_) => false,
+                Op::Attention { speculative, .. } | Op::Context { speculative, .. } => speculative,
+            };
+            self.incomplete.contains(&(rows, spec))
+        }
+    }
+
+    impl BucketPrewarmStore for TestBucketStore {
+        fn key_cached(&self, key: &Key) -> bool {
+            if matches!(key.op, Op::Context { .. }) {
+                self.context_bank.get(key).is_some()
+            } else {
+                self.bank.get(key).is_some()
+            }
+        }
+        fn key_deferred(&self, key: &Key) -> bool {
+            let name = if matches!(key.op, Op::Context { .. }) { "kimi_k3.context" } else { "kimi_k3.step" };
+            let spans = super::super::graph_spanning::spans(name, self.spans_devices);
+            crate::shared::decode_graph::sites::defers(spans)
+        }
+        fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
+            self.bank_mut(key.op).cache_ticket(key, pinned, None)
+        }
+        fn remove_keys_drained(&mut self, keys: &[Key]) -> usize {
+            let target: std::collections::HashSet<Key> = keys.iter().copied().collect();
+            let a = self.bank.count(|k| target.contains(k));
+            if a > 0 { self.bank.cache_remove_drained(|k| target.contains(k)); }
+            let b = self.context_bank.count(|k| target.contains(k));
+            if b > 0 { self.context_bank.cache_remove_drained(|k| target.contains(k)); }
+            a + b
+        }
+        fn record_width_warmed(&mut self, rows: usize, speculative: bool) {
+            self.incomplete.remove(&(rows, speculative));
+            self.warmed.insert((rows, speculative));
+        }
+        fn record_width_incomplete(&mut self, rows: usize, speculative: bool) {
+            self.warmed.remove(&(rows, speculative));
+            self.incomplete.insert((rows, speculative));
+        }
+        fn warmed_widths_snapshot(&self) -> Vec<(usize, bool)> {
+            self.warmed.iter().copied().collect()
+        }
+        fn rollback_warmed_width(&mut self, rows: usize, speculative: bool) -> usize {
+            let matches = |k: &Key| k.rows == rows && if speculative { k.op.speculative() } else { true };
+            let a = self.bank.count(matches);
+            if a > 0 { self.bank.cache_remove_drained(matches); }
+            let b = self.context_bank.count(matches);
+            if b > 0 { self.context_bank.cache_remove_drained(matches); }
+            self.warmed.remove(&(rows, speculative));
+            self.incomplete.insert((rows, speculative));
+            if !speculative {
+                self.warmed.remove(&(rows, true));
+                self.incomplete.insert((rows, true));
+            }
+            a + b
+        }
+    }
+
+    #[test]
+    fn bucketed_prewarm_rolls_back_partial_width_refusal_and_marks_width_incomplete() -> Result<()> {
+        let templates = [
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(1) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 1, speculative: false } },
+        ];
+        // Each plain width needs 4 keys; each speculative width needs 2 keys.
+        let keys = bucketed_prewarm_keys(&templates, &[1, 4, 8], true, 64, 64);
+
+        // Case 1: reserve fits 6 keys (10 bytes each -> 60 bytes):
+        // width 1 plain (4 keys) fits completely; width 4 plain needs 4 keys, hits refusal after 2,
+        // so width 4 MUST roll back completely (zero keys at rows=4 remain cached) and both (4, false)
+        // and (4, true) plus (8, false)/(8, true) are marked incomplete.
+        let mut store = TestBucketStore::new(-981, 60, 10, false);
+        let captured = prewarm_bucketed_store(&mut store, &keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(captured, 4, "only complete width 1 remains captured");
+        assert!(store.warmed.contains(&(1, false)));
+        assert!(!store.warmed.contains(&(4, false)) && !store.warmed.contains(&(4, true)));
+        for width in [(4, false), (4, true), (8, false), (8, true)] {
+            assert!(store.incomplete.contains(&width), "expected incomplete width {width:?}");
+        }
+        assert_eq!(store.bank.count(|k| k.rows == 1), 4);
+        assert_eq!(store.bank.count(|k| k.rows == 4), 0, "partial width 4 must be completely rolled back");
+        assert_eq!(store.bank.count(|k| k.rows == 8), 0);
+        assert!(store.width_incomplete(4, Op::Ffn(0)));
+        assert!(store.width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
+        assert!(!store.width_incomplete(1, Op::Ffn(0)));
+
+        // Case 2: reserve fits 9 keys (90 bytes):
+        // width 1 plain (4) + width 4 plain (4) = 8 keys fit; width 4 spec needs 2 keys -> refuses on 2nd
+        // -> rolls back width 4 spec ONLY while preserving plain width 4 completely!
+        let mut store2 = TestBucketStore::new(-982, 90, 10, false);
+        let captured2 = prewarm_bucketed_store(&mut store2, &keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(captured2, 8);
+        assert!(store2.warmed.contains(&(1, false)) && store2.warmed.contains(&(4, false)));
+        assert!(!store2.warmed.contains(&(4, true)));
+        assert!(store2.incomplete.contains(&(4, true)));
+        assert!(!store2.incomplete.contains(&(4, false)));
+        assert_eq!(store2.bank.count(|k| k.rows == 4 && !k.op.speculative()), 4);
+        assert_eq!(store2.bank.count(|k| k.rows == 4 && k.op.speculative()), 0);
+        assert!(!store2.width_incomplete(4, Op::Ffn(0)));
+        assert!(store2.width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
+
+        // Case 3: GRAPH_PREWARM=off defers rank-local keys without falsely marking them incomplete.
+        let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+        let _startup = crate::shared::decode_graph::sites::startup(true);
+        let mut store3 = TestBucketStore::new(-983, 1000, 10, false);
+        let captured3 = prewarm_bucketed_store(&mut store3, &keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(captured3, 0);
+        assert!(store3.incomplete.is_empty(), "GRAPH_PREWARM=off deferral must not mark widths incomplete");
+        assert!(store3.warmed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_bucket_width_runs_eagerly_without_runtime_capture_attempt() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let stream = Stream::new(Device { library: &library, id: 0 })?;
+        let mut graphs = Graphs::new();
+        graphs.attach_for_test(-984, 1, 0, 8 << 20, false)?;
+
+        // Marking plain width 4 incomplete excludes Ffn(4), Attention(4, false/true),
+        // and Context(4, false/true) from runtime capture even with allow_capture=true.
+        graphs.mark_bucket_width_incomplete(4, false);
+        assert!(graphs.bucket_width_incomplete(4, Op::Ffn(0)));
+        assert!(graphs.bucket_width_incomplete(4, Op::Attention { layer: 0, speculative: false }));
+        assert!(graphs.bucket_width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
+        assert!(!graphs.bucket_width_incomplete(1, Op::Ffn(0)));
+
+        // Marking speculative-only width 8 incomplete excludes only speculative=true ops at rows=8.
+        graphs.mark_bucket_width_incomplete(8, true);
+        assert!(graphs.bucket_width_incomplete(8, Op::Attention { layer: 0, speculative: true }));
+        assert!(!graphs.bucket_width_incomplete(8, Op::Attention { layer: 0, speculative: false }));
+        assert!(!graphs.bucket_width_incomplete(8, Op::Ffn(0)));
+
+        let key = Key { lane: 0, rank: 0, rows: 4, op: Op::Ffn(0) };
+        let mut eager_calls = 0usize;
+        graphs.graph(&stream, key, true, false, || {
+            eager_calls += 1;
+            Ok(())
+        })?;
+        assert_eq!(eager_calls, 1, "incomplete width must execute body eagerly");
+        assert!(graphs.is_empty() && !graphs.cached(&key), "incomplete width must never capture at runtime");
+        Ok(())
     }
 }

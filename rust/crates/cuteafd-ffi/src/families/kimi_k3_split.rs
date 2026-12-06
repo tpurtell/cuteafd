@@ -143,13 +143,21 @@ impl<'a> KimiMlaSplit<'a> {
         Ok(())
     }
 
-    pub fn rank_norm_live(&self, b: KimiMlaRankBatch, live_rows_ptr: *const u32,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::rank_norm`].
+    ///
+    /// # Safety
+    /// As [`Self::rank_norm`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable outputs/scratch) that remains valid through asynchronous execution and every CUDA
+    /// graph replay referencing this launch.
+    pub unsafe fn rank_norm_live(&self, b: KimiMlaRankBatch, live_rows_ptr: *const u32,
         stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.rank_norm(b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
         let rank = self.rank_live.as_ref().ok_or(KimiSplitError::Invalid("MLA rank_norm *_live missing"))?;
         self.validate_rank_batch(b)?;
-        // SAFETY: validated live program, aligned live_rows_ptr and disjoint writers.
+        // SAFETY: validated live program, disjoint writers, and caller-guaranteed
+        // live readable device `u32` storage for `live_rows_ptr` through replay.
         unsafe { rank.launch(&[b.q_a.ptr,b.kv_a.ptr,b.q_norm.ptr,b.kv_norm.ptr,b.slots.ptr,
             b.q_resid.ptr,b.cache.ptr,b.scratch.ptr,live_ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
         Ok(())
@@ -166,7 +174,13 @@ impl<'a> KimiMlaSplit<'a> {
         Ok(())
     }
 
-    pub fn query_live(&self, rows: usize, q_b: Buffer, uk: Buffer, query: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::query`].
+    ///
+    /// # Safety
+    /// As [`Self::query`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `query`) that remains valid through asynchronous execution and every CUDA graph replay.
+    pub unsafe fn query_live(&self, rows: usize, q_b: Buffer, uk: Buffer, query: Buffer,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.query(rows, q_b, uk, query, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -174,7 +188,8 @@ impl<'a> KimiMlaSplit<'a> {
         self.rows(rows)?;
         let h = self.heads;
         checked(&[(q_b,rows*h*192*2),(uk,h*512*128*2),(query,rows*h*576*2)], &[2])?;
-        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        // SAFETY: validated live program, disjoint extents, and caller-guaranteed
+        // live readable device `u32` storage for `live_rows_ptr` through replay.
         unsafe { prog.launch(&[q_b.ptr,uk.ptr,query.ptr,live_ptr], &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
     }
@@ -192,7 +207,13 @@ impl<'a> KimiMlaSplit<'a> {
         Ok(())
     }
 
-    pub fn gate_output_live(&self, rows: usize, attention: Buffer, uv: Buffer, gates: Buffer,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::gate_output`].
+    ///
+    /// # Safety
+    /// As [`Self::gate_output`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// `output`) that remains valid through asynchronous execution and every CUDA graph replay.
+    pub unsafe fn gate_output_live(&self, rows: usize, attention: Buffer, uv: Buffer, gates: Buffer,
         output: Buffer, live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.gate_output(rows, attention, uv, gates, output, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -201,7 +222,8 @@ impl<'a> KimiMlaSplit<'a> {
         let h = self.heads;
         checked(&[(attention,rows*h*512*2),(uv,h*128*512*2),(gates,rows*h*128*2),
             (output,rows*h*128*2)], &[3])?;
-        // SAFETY: validated live program, aligned live_rows_ptr and disjoint extents.
+        // SAFETY: validated live program, disjoint extents, and caller-guaranteed
+        // live readable device `u32` storage for `live_rows_ptr` through replay.
         unsafe { prog.launch(&[attention.ptr,uv.ptr,gates.ptr,output.ptr,live_ptr],
             &[Scalar::I32(rows as i32)], stream)?; }
         Ok(())
@@ -291,7 +313,14 @@ impl<'a> KimiKdaCore<'a> {
         Ok(())
     }
 
-    pub fn launch_live(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch,
+    /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
+    ///
+    /// # Safety
+    /// As [`Self::launch`], plus when `live_rows_ptr` is non-null it must point to a readable
+    /// 4-byte aligned device `u32` (at least 4 bytes, on the operands' CUDA device, disjoint from
+    /// writable state/output/replay/scratch buffers) that remains valid through asynchronous
+    /// execution and every CUDA graph replay referencing this launch.
+    pub unsafe fn launch_live(&self, w: KimiKdaCoreWeights, b: KimiKdaCoreBatch,
         live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
         if live_rows_ptr.is_null() { return self.launch(w, b, stream); }
         let live_ptr = check_live_rows_ptr(live_rows_ptr)?;
@@ -300,7 +329,8 @@ impl<'a> KimiKdaCore<'a> {
         }
         let live = self.live.as_ref().ok_or(KimiSplitError::Invalid("KDA core *_live program missing"))?;
         self.validate_batch(w, b)?;
-        // SAFETY: validated live program, aligned live_rows_ptr and disjoint writes.
+        // SAFETY: validated live program, disjoint writes, and caller-guaranteed
+        // live readable device `u32` storage for `live_rows_ptr` through replay.
         unsafe { live.launch(&[b.input.ptr,b.q.ptr,b.k.ptr,b.v.ptr,b.gate.ptr,w.fab.ptr,w.forget.ptr,
             w.convolution.ptr,w.a_log.ptr,w.dt_bias.ptr,w.norm.ptr,b.conv_state.ptr,b.state.ptr,
             b.slots.ptr,b.first.ptr,b.output.ptr,b.replay.ptr,b.scratch.ptr,live_ptr],
