@@ -739,7 +739,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         let mut step = super::prefill_target::V41PrefillStep { lib: self.lib, runtime: self.runtime,
             requests: &mut *self.requests, lease, tokens: prompt, chunk_rows: shape.rows, waves: shape.waves,
             prefill: &mut *self.prefill, job, draft: self.draft.as_deref_mut(), hold: &mut hold,
-            times: &mut *self.times, interleaved: true };
+            times: &mut *self.times, interleaved: true, last_inline_replay: None };
         queue::advance(&mut step, cursor, false)
     }
 

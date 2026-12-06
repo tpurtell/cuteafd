@@ -872,7 +872,8 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 let mut times = V41PrefillTimes::default();
                 let mut step = V41PrefillStep { lib, runtime, requests, prefill: &mut *prefill_slots, lease,
                     tokens: chunk, chunk_rows, waves, job,
-                    draft: draft.as_deref_mut(), hold, times: &mut times, interleaved: false };
+                    draft: draft.as_deref_mut(), hold, times: &mut times, interleaved: false,
+                    last_inline_replay: None };
                 scores = Some(crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())?);
             } else if cold_step.decode {
                 let (pass, transport) = decode_lane.as_mut()
@@ -904,7 +905,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     }
     let mut times = V41PrefillTimes::default();
     let mut step = V41PrefillStep { lib, runtime, requests, prefill: prefill_slots, lease, tokens, chunk_rows, waves,
-        job, draft, hold, times: &mut times, interleaved: false };
+        job, draft, hold, times: &mut times, interleaved: false, last_inline_replay: None };
     crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())
 }
 

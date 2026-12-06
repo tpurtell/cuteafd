@@ -99,6 +99,8 @@ pub(crate) enum V41Unit {
 }
 
 impl V41Unit {
+    const DECODER_REPLAY_KIND: usize = 3;
+
     fn uses_encoder_staging(&self) -> bool {
         matches!(self, Self::ReplayChunk(_) | Self::Single(_) | Self::Stream(_))
     }
@@ -108,10 +110,14 @@ impl V41Unit {
             Self::ReplayChunk(_) => 0,
             Self::Single(_) => 1,
             Self::Stream(_) => 2,
-            Self::DecoderReplay => 3,
+            Self::DecoderReplay => Self::DECODER_REPLAY_KIND,
             Self::Continuation(_) => 4,
         }
     }
+}
+
+fn decoder_replay_rows(tokens: usize) -> usize {
+    tokens.min(128)
 }
 
 /// Whether `rows` uncached prompt rows run as streamed units on the shared
@@ -186,11 +192,27 @@ fn plan_v41_unit<S>(
     let rows = match &work {
         V41Unit::ReplayChunk(range) | V41Unit::Single(range) | V41Unit::Continuation(range) => range.len(),
         V41Unit::Stream(chunks) => chunks.iter().map(|range| range.len()).sum(),
-        V41Unit::DecoderReplay => tokens.min(128),
+        V41Unit::DecoderReplay => decoder_replay_rows(tokens),
     };
+    let inline_replay = encoder_finalizes_inline(&work, tokens);
     let finalizes = unit_finalizes(&work, tokens);
-    let estimate = times.estimate(work.kind(), rows);
+    let estimate = times.estimate(work.kind(), rows)
+        + if inline_replay {
+            times.estimate(V41Unit::DECODER_REPLAY_KIND, decoder_replay_rows(tokens))
+        } else {
+            Duration::ZERO
+        };
     Ok(PrefillUnit { work, rows, estimate, finalizes })
+}
+
+/// Split encoder/replay durations recorded when an encoder unit runs
+/// `DecoderReplay` inline, so [`V41PrefillTimes::observe_unit`] updates the
+/// encoder kind and kind 3 (`DecoderReplay`) independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InlineReplayTiming {
+    encoder_took: Duration,
+    replay_rows: usize,
+    replay_took: Duration,
 }
 
 /// Execution hooks for [`execute_v41_unit`], implemented by [`V41PrefillStep`]
@@ -206,55 +228,79 @@ trait V41Executor {
     fn run_decoder_replay(&mut self, suffix: &Self::Suffix) -> Result<Self::Output>;
     fn run_continuation(&mut self, range: &Range<usize>) -> Result<Self::Output>;
     fn tick_inline_replay(&mut self) {}
+    fn measure<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(T, Duration)> {
+        let started = Instant::now();
+        let output = f(self)?;
+        Ok((output, started.elapsed()))
+    }
 }
 
 fn execute_v41_unit<E: V41Executor>(
     exec: &mut E,
     cursor: &mut V41Prefill<E::Suffix>,
     unit: &PrefillUnit<V41Unit>,
-) -> Result<Option<E::Output>> {
-    exec.initialize(cursor)?;
-    exec.before_unit(&unit.work)?;
+) -> Result<(Option<E::Output>, Option<InlineReplayTiming>)> {
+    let (finished, encoder_took) = exec.measure(|exec| {
+        exec.initialize(cursor)?;
+        exec.before_unit(&unit.work)?;
+        let tokens = exec.tokens_len();
+        match (&unit.work, &mut cursor.state) {
+            (V41Unit::ReplayChunk(range) | V41Unit::Single(range), PrefillState::Encoder { suffix, next, .. }) => {
+                exec.run_encoder_part(range, matches!(unit.work, V41Unit::ReplayChunk(_)), suffix)?;
+                *next = range.end;
+                Ok(None)
+            }
+            (V41Unit::Stream(ranges), PrefillState::Encoder { suffix, next, .. }) => {
+                let span = ranges.first().context("empty encoder units")?.start
+                    ..ranges.last().context("empty encoder units")?.end;
+                exec.run_encoder_stream(ranges, suffix)?;
+                *next = span.end;
+                Ok(None)
+            }
+            (V41Unit::DecoderReplay, PrefillState::Encoder { .. }) => {
+                let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) else {
+                    unreachable!();
+                };
+                Ok(Some(exec.run_decoder_replay(&suffix)?))
+            }
+            (V41Unit::Continuation(range), PrefillState::Continuation { next }) => {
+                let scores = exec.run_continuation(range)?;
+                *next = range.end;
+                if range.end == tokens {
+                    cursor.state = PrefillState::Done;
+                    return Ok(Some(scores));
+                }
+                Ok(None)
+            }
+            _ => anyhow::bail!("prefill unit does not match cursor"),
+        }
+    })?;
+    if let Some(scores) = finished {
+        return Ok((Some(scores), None));
+    }
     let tokens = exec.tokens_len();
-    match (&unit.work, &mut cursor.state) {
-        (V41Unit::ReplayChunk(range) | V41Unit::Single(range), PrefillState::Encoder { suffix, next, .. }) => {
-            exec.run_encoder_part(range, matches!(unit.work, V41Unit::ReplayChunk(_)), suffix)?;
-            *next = range.end;
-        }
-        (V41Unit::Stream(ranges), PrefillState::Encoder { suffix, next, .. }) => {
-            let span = ranges.first().context("empty encoder units")?.start
-                ..ranges.last().context("empty encoder units")?.end;
-            exec.run_encoder_stream(ranges, suffix)?;
-            *next = span.end;
-        }
-        (V41Unit::DecoderReplay, PrefillState::Encoder { .. }) => {
-            let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) else {
-                unreachable!();
-            };
-            let scores = exec.run_decoder_replay(&suffix)?;
-            return Ok(Some(scores));
-        }
-        (V41Unit::Continuation(range), PrefillState::Continuation { next }) => {
-            let scores = exec.run_continuation(range)?;
-            *next = range.end;
-            if range.end == tokens {
-                cursor.state = PrefillState::Done;
-                return Ok(Some(scores));
-            }
-        }
-        _ => anyhow::bail!("prefill unit does not match cursor"),
-    }
     if matches!(cursor.state, PrefillState::Encoder { next, .. } if next == tokens) {
-        if let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) {
-            if encoder_finalizes_inline(&unit.work, tokens) {
-                exec.tick_inline_replay();
-                let scores = exec.run_decoder_replay(&suffix)?;
-                return Ok(Some(scores));
-            }
-            cursor.state = PrefillState::Encoder { suffix, next: tokens, replay_end: tokens, streamed: false };
+        let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) else {
+            unreachable!();
+        };
+        if encoder_finalizes_inline(&unit.work, tokens) {
+            exec.tick_inline_replay();
+            let (scores, replay_took) = exec.measure(|exec| exec.run_decoder_replay(&suffix))?;
+            return Ok((
+                Some(scores),
+                Some(InlineReplayTiming {
+                    encoder_took,
+                    replay_rows: decoder_replay_rows(tokens),
+                    replay_took,
+                }),
+            ));
         }
+        anyhow::bail!(
+            "encoder reached prompt end ({tokens} tokens) for unit {:?} that does not finalize inline",
+            unit.work,
+        );
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 /// Critical-path microseconds per row, retained across requests by the scheduler.
@@ -334,6 +380,20 @@ impl V41PrefillTimes {
         let previous = self.us_per_row[kind];
         self.us_per_row[kind] = Some(previous.map_or(sample, |old| old * 0.8 + sample * 0.2));
     }
+
+    fn observe_unit(
+        &mut self,
+        unit: &PrefillUnit<V41Unit>,
+        took: Duration,
+        inline_replay: Option<InlineReplayTiming>,
+    ) {
+        if let Some(inline) = inline_replay {
+            self.observe(unit.work.kind(), unit.rows, inline.encoder_took);
+            self.observe(V41Unit::DECODER_REPLAY_KIND, inline.replay_rows, inline.replay_took);
+        } else {
+            self.observe(unit.work.kind(), unit.rows, took);
+        }
+    }
 }
 
 /// Per-call borrows; the cursor and timing estimates outlive this step.
@@ -355,6 +415,8 @@ pub(crate) struct V41PrefillStep<'s, 'w, 'a, P: PrefillTarget<'a>, C: DraftChain
     /// Other prompts' calls run between this prompt's (decode share): their
     /// held encoder prefetch waves are cancelled before this prompt's calls.
     pub(crate) interleaved: bool,
+    /// Split encoder/replay durations from the most recent inline-finalizing unit.
+    pub(super) last_inline_replay: Option<InlineReplayTiming>,
 }
 
 /// Encoder prefetch waves cancelled because another prompt's call came next
@@ -415,6 +477,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> PrefillDriver for V41PrefillSt
     }
 
     fn execute(&mut self, cursor: &mut Self::Cursor, unit: &PrefillUnit<V41Unit>) -> Result<Option<RetainedScores>> {
+        self.last_inline_replay = None;
         // Prefill-slot graphs are proven by events on the streams they launch
         // on, like lane cycles (lane 0's clocks); prefill runs between lane sets.
         let scope = crate::shared::decode_graph::device::PrefillScope::open(self.lib, |f| {
@@ -433,14 +496,19 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> PrefillDriver for V41PrefillSt
             if let Some(draft) = self.draft.as_deref_mut() { draft.visit_graph_banks(f)?; }
             Ok(())
         }) };
-        result.and_then(|output| measured.map(|()| output))
+        let result = result.and_then(|output| measured.map(|()| output));
+        if result.is_err() {
+            self.last_inline_replay = None;
+        }
+        result
     }
 
     fn observe(&mut self, unit: &PrefillUnit<V41Unit>, took: Duration) {
-        self.times.observe(unit.work.kind(), unit.rows, took);
+        self.times.observe_unit(unit, took, self.last_inline_replay.take());
     }
 
     fn abort_and_drain(&mut self, _cursor: &mut Self::Cursor) -> Result<()> {
+        self.last_inline_replay = None;
         // Batch failures discard locally; stream/commit helpers settle their lanes.
         unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
             crate::shared::decode_graph::device::observe_completed(self.lib, |f| {
@@ -453,13 +521,16 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> PrefillDriver for V41PrefillSt
 
 impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, C> {
     fn execute_unit(&mut self, cursor: &mut V41Prefill<P::Suffix>, unit: &PrefillUnit<V41Unit>) -> Result<Option<RetainedScores>> {
+        self.last_inline_replay = None;
         crate::families::deepseek_v41::graph_policy::cycle(
             crate::shared::decode_graph::device::Cycle::Prefill, |f| {
                 for (pass, _) in &mut self.prefill.slots { pass.visit_graph_banks(f)?; }
                 Ok(())
             })?;
         super::scheduler::stall::tick();
-        execute_v41_unit(self, cursor, unit)
+        let (output, inline_replay) = execute_v41_unit(self, cursor, unit)?;
+        self.last_inline_replay = inline_replay;
+        Ok(output)
     }
 
     /// The `DecoderReplay` body, shared by the standalone `DecoderReplay` arm
@@ -1006,6 +1077,10 @@ mod prefill_tests {
         closed: std::cell::Cell<bool>,
         disconnect_after_encoder: bool,
         inline_ticks: usize,
+        clock: Duration,
+        encoder_duration: Duration,
+        replay_duration: Duration,
+        last_inline_replay: Option<InlineReplayTiming>,
         ops: Vec<RecordedOp>,
     }
 
@@ -1022,6 +1097,10 @@ mod prefill_tests {
                 closed: std::cell::Cell::new(false),
                 disconnect_after_encoder: false,
                 inline_ticks: 0,
+                clock: Duration::ZERO,
+                encoder_duration: Duration::ZERO,
+                replay_duration: Duration::ZERO,
+                last_inline_replay: None,
                 ops: Vec::new(),
             }
         }
@@ -1075,6 +1154,7 @@ mod prefill_tests {
 
         fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, _suffix: &mut Self::Suffix) -> Result<()> {
             ensure!(!self.closed.get(), super::ClientGone);
+            self.clock += self.encoder_duration;
             self.ops.push(if replay_chunk { RecordedOp::ReplayChunk(range.clone()) } else { RecordedOp::Single(range.clone()) });
             if self.disconnect_after_encoder { self.closed.set(true); }
             Ok(())
@@ -1082,6 +1162,7 @@ mod prefill_tests {
 
         fn run_encoder_stream(&mut self, ranges: &[Range<usize>], _suffix: &mut Self::Suffix) -> Result<()> {
             ensure!(!self.closed.get(), super::ClientGone);
+            self.clock += self.encoder_duration;
             let span = ranges.first().unwrap().start..ranges.last().unwrap().end;
             self.ops.push(RecordedOp::Stream(span));
             if self.disconnect_after_encoder { self.closed.set(true); }
@@ -1090,6 +1171,7 @@ mod prefill_tests {
 
         fn run_decoder_replay(&mut self, _suffix: &Self::Suffix) -> Result<usize> {
             ensure!(!self.closed.get(), super::ClientGone);
+            self.clock += self.replay_duration;
             self.ops.push(RecordedOp::DecoderReplay);
             ensure!(!self.closed.get(), super::ClientGone);
             Ok(self.id)
@@ -1097,12 +1179,19 @@ mod prefill_tests {
 
         fn run_continuation(&mut self, range: &Range<usize>) -> Result<usize> {
             ensure!(!self.closed.get(), super::ClientGone);
+            self.clock += self.encoder_duration;
             self.ops.push(RecordedOp::Continuation(range.clone()));
             Ok(self.id)
         }
 
         fn tick_inline_replay(&mut self) {
             self.inline_ticks += 1;
+        }
+
+        fn measure<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(T, Duration)> {
+            let start = self.clock;
+            let output = f(self)?;
+            Ok((output, self.clock.saturating_sub(start)))
         }
     }
 
@@ -1116,7 +1205,9 @@ mod prefill_tests {
         }
 
         fn execute(&mut self, cursor: &mut Self::Cursor, unit: &PrefillUnit<V41Unit>) -> Result<Option<usize>> {
-            let out = execute_v41_unit(self, cursor, unit)?;
+            self.last_inline_replay = None;
+            let (out, inline_replay) = execute_v41_unit(self, cursor, unit)?;
+            self.last_inline_replay = inline_replay;
             assert_eq!(unit.finalizes, out.is_some(),
                 "prompt {} unit {:?} finalizes={} disagreed with execute outcome {:?}",
                 self.id, unit.work, unit.finalizes, out.is_some());
@@ -1124,10 +1215,13 @@ mod prefill_tests {
         }
 
         fn observe(&mut self, unit: &PrefillUnit<V41Unit>, took: Duration) {
-            self.times.observe(unit.work.kind(), unit.rows, took);
+            self.times.observe_unit(unit, took, self.last_inline_replay.take());
         }
 
-        fn abort_and_drain(&mut self, _cursor: &mut Self::Cursor) -> Result<()> { Ok(()) }
+        fn abort_and_drain(&mut self, _cursor: &mut Self::Cursor) -> Result<()> {
+            self.last_inline_replay = None;
+            Ok(())
+        }
     }
 
     struct QueuedTestPrompt {
@@ -1345,6 +1439,183 @@ mod prefill_tests {
         assert_eq!(driver.ops, [RecordedOp::Stream(0..20_000), RecordedOp::DecoderReplay]);
         assert_eq!(driver.inline_ticks, 1);
         assert!(!driver.suffix_held());
+    }
+
+    /// `plan_v41_unit` adds `times.estimate(3, tokens.min(128))` to `estimate`
+    /// for every inline-finalizing encoder unit (`Single`, 0-new-token
+    /// `ReplayChunk`, finishing `Stream`), while leaving non-final encoder
+    /// units, standalone `DecoderReplay`, and `Continuation` untouched.
+    #[test]
+    fn plan_v41_unit_includes_inline_replay_estimate_only_for_finishing_encoder_units() {
+        let mut times = V41PrefillTimes::default();
+        times.observe(0, 100, Duration::from_micros(2_000));   // ReplayChunk: 20 us/row
+        times.observe(1, 100, Duration::from_micros(4_000));   // Single: 40 us/row
+        times.observe(2, 100, Duration::from_micros(6_000));   // Stream: 60 us/row
+        times.observe(3, 100, Duration::from_micros(50_000));  // DecoderReplay: 500 us/row
+        times.observe(4, 100, Duration::from_micros(8_000));   // Continuation: 80 us/row
+
+        let plan = |cursor: &V41Prefill<()>, tokens, start, budget| {
+            plan_v41_unit(cursor, tokens, 2752, 3, &times, budget, || Ok(start)).unwrap()
+        };
+        let start_cursor = V41Prefill::<()>::new();
+
+        // Finishing Single (>= 128 tokens): encoder rows + 128 replay rows.
+        let unit = plan(&start_cursor, 127_139, StartPlan { cached: 126_919, stage: CacheStage::Encoder, history_end: 126_919 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Single(ref r) if *r == (126_919..127_139)));
+        assert_eq!(unit.rows, 220);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(1, 220) + times.estimate(3, 128));
+
+        // Short finishing Single (< 128 tokens): replay rows cap at `tokens`.
+        let unit = plan(&start_cursor, 50, StartPlan { cached: 0, stage: CacheStage::Full, history_end: 0 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Single(ref r) if *r == (0..50)));
+        assert_eq!(unit.rows, 50);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(1, 50) + times.estimate(3, 50));
+
+        // Finishing 0-new-token ReplayChunk: replay chunk rows + 128 decoder replay rows.
+        let unit = plan(&start_cursor, 10_000, StartPlan { cached: 10_000, stage: CacheStage::EncoderReplay, history_end: 9_872 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::ReplayChunk(ref r) if *r == (9_872..10_000)));
+        assert_eq!(unit.rows, 128);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(0, 128) + times.estimate(3, 128));
+
+        // Non-final ReplayChunk (new tokens remain): NO decoder replay estimate.
+        let unit = plan(&start_cursor, 10_220, StartPlan { cached: 10_000, stage: CacheStage::EncoderReplay, history_end: 9_872 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::ReplayChunk(ref r) if *r == (9_872..10_000)));
+        assert_eq!(unit.rows, 128);
+        assert!(!unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(0, 128));
+
+        // Non-final Stream call: NO decoder replay estimate.
+        let unit = plan(&start_cursor, 20_000, StartPlan { cached: 0, stage: CacheStage::Full, history_end: 0 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Stream(_)));
+        assert_eq!(unit.rows, 8_256);
+        assert!(!unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(2, 8_256));
+
+        // Finishing Stream call (final chunk of a multi-call stream): includes replay estimate.
+        let final_stream_cursor = V41Prefill {
+            state: PrefillState::Encoder { suffix: (), next: 16_512, replay_end: 0, streamed: true },
+        };
+        let unit = plan(&final_stream_cursor, 20_000, StartPlan { cached: 0, stage: CacheStage::Full, history_end: 0 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Stream(_)));
+        assert_eq!(unit.rows, 3_488);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(2, 3_488) + times.estimate(3, 128));
+
+        // Whole-prompt Stream: finishes inline, includes replay estimate.
+        let unit = plan(&start_cursor, 20_000, StartPlan { cached: 0, stage: CacheStage::Full, history_end: 0 }, ChunkBudget::WHOLE);
+        assert!(matches!(unit.work, V41Unit::Stream(_)));
+        assert_eq!(unit.rows, 20_000);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(2, 20_000) + times.estimate(3, 128));
+
+        // Standalone DecoderReplay (if planned directly): counted once, never doubled.
+        let replay_cursor = V41Prefill {
+            state: PrefillState::Encoder { suffix: (), next: 20_000, replay_end: 0, streamed: true },
+        };
+        let unit = plan(&replay_cursor, 20_000, StartPlan { cached: 0, stage: CacheStage::Full, history_end: 0 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::DecoderReplay));
+        assert_eq!(unit.rows, 128);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(3, 128));
+
+        // Non-final and final Continuation: NO decoder replay estimate.
+        let unit = plan(&start_cursor, 10_000, StartPlan { cached: 4_000, stage: CacheStage::Full, history_end: 4_000 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Continuation(ref r) if *r == (4_000..6_752)));
+        assert_eq!(unit.rows, 2_752);
+        assert!(!unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(4, 2_752));
+
+        let unit = plan(&start_cursor, 149_992, StartPlan { cached: 149_920, stage: CacheStage::Full, history_end: 149_920 }, ONE_CALL);
+        assert!(matches!(unit.work, V41Unit::Continuation(ref r) if *r == (149_920..149_992)));
+        assert_eq!(unit.rows, 72);
+        assert!(unit.finalizes);
+        assert_eq!(unit.estimate, times.estimate(4, 72));
+    }
+
+    /// `observe` after an inline-finalizing unit records ONLY the encoder-only
+    /// duration under the encoder kind (`Single`, `ReplayChunk`, `Stream`) and
+    /// feeds the inline `DecoderReplay` duration to kind 3, keeping encoder
+    /// EWMA rates unskewed by a slow replay and updating kind 3 accurately.
+    #[test]
+    fn inline_replay_observe_splits_encoder_and_decoder_replay_timings() {
+        use crate::shared::prefill_share::run_unit;
+
+        // 1) Finishing 220-row Single with a fast encoder (50 us/row = 11 ms)
+        //    and a slow inline DecoderReplay (74 ms across 128 rows = 578.125 us/row).
+        let mut single = TestPrompt::encoder_hit(1, 127_139, 126_919);
+        single.encoder_duration = Duration::from_micros(220 * 50);
+        single.replay_duration = Duration::from_millis(74);
+        let mut cursor = V41Prefill::new();
+        assert_eq!(run_unit(&mut single, &mut cursor, ONE_CALL).unwrap(), Some(1));
+        assert!(single.last_inline_replay.is_none(), "observe must consume and clear inline timing");
+        assert_eq!(single.times.us_per_row[1], Some(50.0),
+            "Single us/row must reflect encoder-only time, not combined encoder+replay");
+        assert_eq!(single.times.us_per_row[3], Some(74_000.0 / 128.0),
+            "DecoderReplay kind 3 must be trained from the inline replay duration");
+        // Verify subsequent planning uses the unskewed per-kind estimates.
+        let next_220 = plan_v41_unit(&V41Prefill::<()>::new(), 127_139, 2752, 3, &single.times, ONE_CALL,
+            || Ok(StartPlan { cached: 126_919, stage: CacheStage::Encoder, history_end: 126_919 })).unwrap();
+        assert_eq!(next_220.estimate, Duration::from_millis(11 + 74));
+        let next_2000 = plan_v41_unit(&V41Prefill::<()>::new(), 128_919, 2752, 3, &single.times, ONE_CALL,
+            || Ok(StartPlan { cached: 126_919, stage: CacheStage::Encoder, history_end: 126_919 })).unwrap();
+        assert_eq!(next_2000.estimate, Duration::from_millis(100 + 74));
+
+        // 2) Short finishing Single (< 128 tokens) uses `tokens.min(128)` replay rows.
+        let mut short = TestPrompt::cold(2, 64);
+        short.encoder_duration = Duration::from_micros(64 * 30);
+        short.replay_duration = Duration::from_micros(64 * 400);
+        assert_eq!(run_unit(&mut short, &mut V41Prefill::new(), ONE_CALL).unwrap(), Some(2));
+        assert_eq!(short.times.us_per_row[1], Some(30.0));
+        assert_eq!(short.times.us_per_row[3], Some(400.0));
+
+        // 3) Finishing 0-new-token ReplayChunk splits kind 0 and kind 3 independently.
+        let mut replay_hit = TestPrompt::replay_hit(3, 10_000, 10_000, 9_872);
+        replay_hit.encoder_duration = Duration::from_micros(128 * 25);
+        replay_hit.replay_duration = Duration::from_micros(128 * 600);
+        assert_eq!(run_unit(&mut replay_hit, &mut V41Prefill::new(), ONE_CALL).unwrap(), Some(3));
+        assert_eq!(replay_hit.times.us_per_row[0], Some(25.0));
+        assert_eq!(replay_hit.times.us_per_row[3], Some(600.0));
+
+        // 4) Multi-call Stream: non-final chunks observe only kind 2 and never
+        //    touch kind 3; the final chunk splits kind 2 (encoder-only) and kind 3.
+        let mut stream = TestPrompt::cold(4, 20_000);
+        let mut cursor = V41Prefill::new();
+        for _ in 0..2 {
+            let unit = stream.plan(&cursor, ONE_CALL).unwrap();
+            assert!(!unit.finalizes);
+            assert_eq!(stream.execute(&mut cursor, &unit).unwrap(), None);
+            assert!(stream.last_inline_replay.is_none());
+            stream.observe(&unit, Duration::from_micros(unit.rows as u64 * 40));
+            assert_eq!(stream.times.us_per_row[2], Some(40.0));
+            assert_eq!(stream.times.us_per_row[3], None, "non-final Stream must not sample DecoderReplay");
+        }
+        stream.encoder_duration = Duration::from_micros(3_488 * 40);
+        stream.replay_duration = Duration::from_micros(128 * 550);
+        assert_eq!(run_unit(&mut stream, &mut cursor, ONE_CALL).unwrap(), Some(4));
+        assert_eq!(stream.times.us_per_row[2], Some(40.0),
+            "finishing Stream must observe encoder-only duration, leaving EWMA unskewed");
+        assert_eq!(stream.times.us_per_row[3], Some(550.0));
+        assert!(stream.last_inline_replay.is_none());
+
+        // 5) Final Continuation never samples kind 3 and leaves no inline timing.
+        let mut cont = TestPrompt::continuation_hit(5, 149_992, 149_920);
+        assert_eq!(run_unit(&mut cont, &mut V41Prefill::new(), ONE_CALL).unwrap(), Some(5));
+        assert_eq!(cont.times.us_per_row[3], None);
+        assert!(cont.times.us_per_row[4].is_some());
+        assert!(cont.last_inline_replay.is_none());
+
+        // 6) Aborted inline replay (ClientGone) does not observe either kind or leak timing.
+        let mut cancelled = TestPrompt::encoder_hit(6, 127_139, 126_919);
+        cancelled.encoder_duration = Duration::from_millis(11);
+        cancelled.replay_duration = Duration::from_millis(74);
+        cancelled.disconnect_after_encoder = true;
+        let err = run_unit(&mut cancelled, &mut V41Prefill::new(), ONE_CALL).unwrap_err();
+        assert!(err.downcast_ref::<super::ClientGone>().is_some());
+        assert_eq!(cancelled.times.us_per_row, [None; 5]);
+        assert!(cancelled.last_inline_replay.is_none());
     }
 }
 
