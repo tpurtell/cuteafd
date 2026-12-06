@@ -111,16 +111,16 @@ impl<'a> Quantizer<'a> {
         rank.device().run(|| {
             // SAFETY: quantizer's wire-row ABI uses the interleaved scale
             // pointer H bytes into the wire and does not use scale_mma_ptr.
-            let mut pointers = vec![x.ptr, wire.ptr, unsafe { wire.ptr.cast::<u8>().add(8192).cast() }, wire.ptr];
+            let scales = unsafe { wire.ptr.cast::<u8>().add(8192).cast() };
             let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.grid.blocks(rows, 8192) as i32)];
             if live.is_null() {
                 // SAFETY: as above.
-                return unsafe { self.program.launch(&pointers, &scalars, rank.raw()) };
+                return unsafe { self.program.launch(&[x.ptr, wire.ptr, scales, wire.ptr], &scalars, rank.raw()) };
             }
             // A bucketed section quantizes only the live rows the wire ships.
             let program = self.live.as_ref().context(
                 "bucketed Ergo decode requires ergo_attention_expert_input_quant_live (refusing exact-row fallback)")?;
-            pointers.push(live.cast_mut().cast());
+            let pointers = [x.ptr, wire.ptr, scales, wire.ptr, live.cast_mut().cast()];
             // SAFETY: as above, plus the rank's step header outlives every replay.
             unsafe { program.launch(&pointers, &scalars, rank.raw()) }
         })
