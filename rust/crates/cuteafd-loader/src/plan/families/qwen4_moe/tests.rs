@@ -264,3 +264,100 @@ fn multiwave_prefill_unit_capacity_selection_matches_shared_contract() {
     }).unwrap_err();
     assert!(matches!(over, PrefillError::ReserveExceeded { unit_rows: 4096, waves: 3, .. }));
 }
+
+#[test]
+fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwise() {
+    use crate::placement::families::qwen4::moe_plan::tests::{
+        build_union_program_kit, synthetic_qwen4_moe_checkpoint,
+    };
+    use crate::plan::{layout::LayoutOptions, testing, MediaMode, PlanInput, PlanOptions};
+    use cuteafd_core::DType;
+
+    let ckpt = synthetic_qwen4_moe_checkpoint().unwrap();
+    let tensors: Vec<_> = ckpt
+        .tensors
+        .iter()
+        .map(|entry| {
+            let dtype = match &entry.meta.dtype {
+                DType::Bf16 => "BF16",
+                DType::F32 => "F32",
+                DType::F8E4M3 => "F8_E4M3",
+                DType::I64 => "I64",
+                other => panic!("unexpected Qwen4 MoE dtype {other:?}"),
+            };
+            testing::t(entry.meta.name.clone(), dtype, &entry.meta.shape)
+        })
+        .collect();
+    let snap_dir = tempfile::tempdir().unwrap();
+    testing::write_snapshot(snap_dir.path(), &ckpt.config, &tensors, None);
+
+    let kit_dir = tempfile::tempdir().unwrap();
+    let (manifest_path, _lib_path) = build_union_program_kit(kit_dir.path(), false).unwrap();
+
+    let input = PlanInput::open(snap_dir.path()).unwrap();
+
+    // 1. Inventory-only plan (no --layout) must stay un-admitted.
+    let inv = input.plan(&PlanOptions::default()).unwrap();
+    assert_eq!(inv.family.as_deref(), Some("qwen4_moe"));
+    assert_eq!(inv.runtime, Some(RuntimeStatus::Planned));
+    assert!(!inv.native_serving_admitted && !inv.wip_launchable() && !inv.executable());
+
+    let make_options = |rtx_gpus: usize, decode_graphs: bool, manifest: Option<std::path::PathBuf>, vision: MediaMode| {
+        let mut opts = PlanOptions {
+            placement: crate::plan::ExpertPlacement::Local,
+            vision,
+            audio: MediaMode::Off,
+            draft_ownership: Some(crate::plan::spec::DraftOwnership::None),
+            ..Default::default()
+        };
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; rtx_gpus];
+        layout.head_split = rtx_gpus == 2;
+        layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+        layout.native_mtp_layers = 0;
+        layout.concurrency = 16;
+        layout.prefill_rows = 128;
+        layout.decode_graphs = decode_graphs;
+        layout.workspace_manifest = manifest;
+        opts.layout = Some(layout);
+        opts
+    };
+
+    // 2. Layout plan without a sealed ProgramKit fails closed.
+    let no_kit_dir = tempfile::tempdir().unwrap();
+    let no_kit_manifest = no_kit_dir.path().join("PROGRAMS.json");
+    std::fs::write(&no_kit_manifest, b"{}").unwrap();
+    let no_kit = input.plan(&make_options(1, true, Some(no_kit_manifest), MediaMode::Off)).unwrap();
+    assert!(!no_kit.fits && !no_kit.placement_supported);
+    assert!(!no_kit.native_serving_admitted && !no_kit.wip_launchable() && !no_kit.executable());
+
+    // 3. Sealed ProgramKit + calibrated Single0Spark (graphs ON and OFF):
+    //    admits WIP serving (`wip_launchable = true`) while keeping `RuntimeStatus::Planned` (`executable = false`).
+    for decode_graphs in [true, false] {
+        let report = input
+            .plan(&make_options(1, decode_graphs, Some(manifest_path.clone()), MediaMode::Off))
+            .unwrap();
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(
+            report.fits && report.placement_supported && report.native_serving_admitted,
+            "Single0Spark graphs={decode_graphs} should admit WIP serving: {:?}",
+            report.hints
+        );
+        assert!(report.wip_launchable(), "Single0Spark graphs={decode_graphs} must be wip_launchable");
+        assert!(!report.executable(), "Planned qwen4_moe must never be release-executable yet");
+    }
+
+    // 4. Uncalibrated Dual0Spark with decode_graphs=true must fail closed even with a sealed ProgramKit.
+    let dual_uncal = input
+        .plan(&make_options(2, true, Some(manifest_path.clone()), MediaMode::Off))
+        .unwrap();
+    assert!(!dual_uncal.fits && !dual_uncal.placement_supported);
+    assert!(!dual_uncal.native_serving_admitted && !dual_uncal.wip_launchable() && !dual_uncal.executable());
+
+    // 5. Unqualified bundled vision must fail closed even on calibrated Single0Spark.
+    let vision = input
+        .plan(&make_options(1, true, Some(manifest_path), MediaMode::Auto))
+        .unwrap();
+    assert!(!vision.fits && !vision.placement_supported);
+    assert!(!vision.native_serving_admitted && !vision.wip_launchable() && !vision.executable());
+}

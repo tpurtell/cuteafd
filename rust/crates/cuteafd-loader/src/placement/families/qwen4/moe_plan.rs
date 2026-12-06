@@ -1920,7 +1920,7 @@ impl Model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use crate::plan::checkpoint::CheckpointTensor;
@@ -1956,7 +1956,7 @@ mod tests {
     /// Build a header-complete Qwen4-35B-A3B-FP8 `Checkpoint` fixture matching every tensor name,
     /// shape, dtype, byte extent, and `modules_to_not_convert` entry expected by
     /// `Qwen4MoeFp8::from_checkpoint` and `weight_layout::coordinator_arenas` (exact 64,361 tensors).
-    fn synthetic_qwen4_moe_checkpoint() -> Result<Checkpoint> {
+    pub(crate) fn synthetic_qwen4_moe_checkpoint() -> Result<Checkpoint> {
         let mut config: Value =
             serde_json::from_str(include_str!("../../../../tests/fixtures/qwen4_moe_text_config.json"))?;
         let excerpt: Value =
@@ -2130,7 +2130,7 @@ mod tests {
 
     /// Build a fresh union-role `ProgramKit` (v3 schema, non-historical SHAs!) beside `PROGRAMS.json`
     /// and a valid ELF64 `ET_DYN` `libcuteafd_native.so` on disk.
-    fn build_union_program_kit(dir: &Path, attach_spark: bool) -> Result<(PathBuf, PathBuf)> {
+    pub(crate) fn build_union_program_kit(dir: &Path, attach_spark: bool) -> Result<(PathBuf, PathBuf)> {
         let mut coord_lib = vec![0u8; 64];
         coord_lib[..6].copy_from_slice(b"\x7fELF\x02\x01");
         coord_lib[16..18].copy_from_slice(&3u16.to_le_bytes());

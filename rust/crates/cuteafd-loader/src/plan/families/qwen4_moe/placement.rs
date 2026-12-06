@@ -228,5 +228,11 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
     report.phase_ledger = Some(crate::plan::SolvedPhaseLedger::from(&known));
+    // Admit WIP serving (`wip_launchable = true`) only when a non-inventory layout
+    // solved cleanly through the sealed `ProgramKit` and `QwenMoe::forecast()`,
+    // keeping `RuntimeStatus::Planned` (`executable = false`) until §6 gates pass.
+    if !opts.inventory {
+        report.native_serving_admitted = true;
+    }
     MemoryLayout { devices, pool_tokens: known.pool_tokens, waste: Vec::new(), notes }
 }
