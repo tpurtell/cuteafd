@@ -6,6 +6,7 @@
 //! top-k, sparse MLA, wo, mHC post_pre, router, experts + shared FFN, mHC
 //! post) and each stage's buffers are sized for the prompt. Prefill fuses each
 //! FFN mHC post with the next layer's mHC pre into one post_pre ([`Close::Chain`]).
+use super::live_rows;
 use super::metadata::{self, StepTables, INDEX_PAGE_BYTES, MAIN_PAGE_BYTES};
 use super::pool::{Placement, PoolShape};
 use std::cell::{Cell, RefCell};
@@ -180,6 +181,12 @@ pub(crate) struct Engine<'a> {
     graph_eager: std::cell::Cell<usize>,
     pub(super) graph_coverage: crate::shared::decode_graph::census::LaunchCoverage,
     expert_usage: Option<cuteafd_ffi::expert_usage::ExpertUsage<'a>>,
+    /// Zero-waste `*d_live_rows` bucketed decode segments, resolved once at startup
+    /// ([`Self::configure_decode_buckets`]).
+    decode_buckets: Cell<bool>,
+    /// Per rank: the step header's `live_rows` while a bucketed segment body records
+    /// ([`LiveScope`]); null otherwise, so every other launch keeps its exact program.
+    live_rows: [Cell<*const u32>; 2],
 }
 
 /// The second GPU of a two-GPU head split (rank 1): its share of every
@@ -310,6 +317,16 @@ impl Drop for GraphExec<'_> {
         // SAFETY: the exec came from end_capture and is destroyed once.
         let _ = unsafe { self.1.cuda_graph_exec_destroy(self.0) };
     }
+}
+
+/// A bucketed segment body's `live_rows_ptr` binding on one rank.
+struct LiveScope<'e> {
+    cell: &'e Cell<*const u32>,
+    previous: *const u32,
+}
+
+impl Drop for LiveScope<'_> {
+    fn drop(&mut self) { self.cell.set(self.previous); }
 }
 
 /// Host-visible phases of a step, for profiling.
@@ -450,6 +467,8 @@ struct Workspace<'a> {
     draft_ids: Dev<'a>,
     /// A head split's sums of the two GPUs' partials ([rows, dim] BF16).
     sum: Dev<'a>,
+    /// The bucketed decode step's 16-byte `DecodeStepHeader`; its address is `live_rows_ptr`.
+    step_header: Dev<'a>,
     // Drops before its workspace below (rank 0 only).
     head: Option<cuteafd_ffi::programs::VocabularyHead<'a>>,
     _head_workspace: Dev<'a>,
@@ -504,11 +523,19 @@ impl<'a> Engine<'a> {
     fn run_on(&self, rank: usize, split: bool, name: &str, pointers: &[(&str, *mut c_void)], scalars: &[Scalar])
         -> Result<()> {
         let family = if split { self.split_family.context("no head-split programs")? } else { self.family };
-        let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let mut names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
         let full_name = format!("{family}_{name}");
         self.packed_programs.check(&full_name)?;
-        let program = self.programs.program(&format!("{family}_{name}"), &names)?;
-        let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        // Inside a bucketed segment every program runs its `*_live` twin (fail closed, no
+        // silent exact-row fallback); everywhere else the exact program.
+        let live = self.live_rows.get(rank).map_or(std::ptr::null(), Cell::get);
+        let (resolved, use_live) = crate::shared::decode_graph::resolve_live_program(self.programs, &full_name, live)?;
+        if use_live {
+            names.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+            raw.push(live.cast_mut().cast());
+        }
+        let program = self.programs.program(&resolved, &names)?;
         // SAFETY: every pointer names a live allocation of rank `rank`'s GPU sized for
         // the rows in `scalars`; that rank's stream orders all its launches.
         self.on(rank, || unsafe { program.launch(&raw, scalars, self.stream_of(rank)) })
@@ -553,6 +580,60 @@ impl<'a> Engine<'a> {
 
     fn exchange(&self) -> Result<&PeerExchange<'a>> {
         self.exchange.as_ref().context("no head-split exchange")
+    }
+
+    /// Startup: resolves `--decode-graph-buckets` once every rank, the head split, TP2
+    /// experts and context attention are attached, before any graph is configured or
+    /// captured. `on` fails closed; unqualified `auto` stays exact-row.
+    pub fn configure_decode_buckets(&self, mode: crate::shared::decode_graph::DecodeGraphBuckets,
+        decode_graphs: bool) -> Result<bool> {
+        ensure!(self.graphs.borrow().len() == 0, "decode buckets resolve before any capture");
+        let context_partials = match &self.context {
+            Some(split) => split.partial.iter().flatten().map(|name| format!("{}_{name}", self.family)).collect(),
+            None => Vec::new(),
+        };
+        let layout = live_rows::Layout { family: self.family, split_family: self.peer.as_ref().and(self.split_family),
+            decode_rows: self.decode_rows, context_partials, tp2: self.tp2.is_some(),
+            device_gather: self.embedding.device_gather(), live_gather: self.embedding.supports_live_gather() };
+        let active = live_rows::resolve(mode, live_rows::QUALIFIED, decode_graphs, self.decode_rows,
+            || live_rows::probe(&layout, |name| self.programs.spec_optional(name),
+                |symbol| self.library.has_live_decode_symbol(symbol)))?;
+        self.decode_buckets.set(active);
+        Ok(active)
+    }
+
+    /// The rows a decode segment of `rows` live rows is captured, keyed, replayed and
+    /// launched at: the single key function for capture and lookup alike.
+    fn segment_rows(&self, rows: usize) -> usize {
+        live_rows::segment_rows(self.decode_buckets.get(), rows, self.decode_rows)
+    }
+
+    /// The workspace's step header as `live_rows_ptr`, checked once for every live launch:
+    /// a non-null, 16-byte aligned device word of the header's full size.
+    fn live_rows_ptr(w: &Workspace<'_>) -> Result<*const u32> {
+        let header = w.step_header.buffer;
+        ensure!(!header.ptr.is_null() && header.ptr as usize % std::mem::align_of::<cuteafd_ffi::DecodeStepHeader>() == 0
+            && header.bytes >= std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(), "invalid V4 decode step header");
+        Ok(header.ptr.cast_const().cast())
+    }
+
+    /// Uploads this step's header to rank `rank`'s workspace, ordered before its segments.
+    fn upload_step_header(&self, rank: usize, w: &Workspace<'_>, live: usize, bucket: usize) -> Result<()> {
+        let header = cuteafd_ffi::DecodeStepHeader::new(live, bucket, false)?;
+        self.on(rank, || self.upload(w.step_header.buffer, header.as_bytes()))
+    }
+
+    /// Binds rank `rank`'s `live_rows_ptr` for a bucketed segment body (null when buckets
+    /// are off), restoring the previous binding when the scope ends.
+    fn live_scope(&self, rank: usize, w: &Workspace<'_>) -> Result<LiveScope<'_>> {
+        let ptr = if self.decode_buckets.get() { Self::live_rows_ptr(w)? } else { std::ptr::null() };
+        let cell = self.live_rows.get(rank).context("live rows rank")?;
+        Ok(LiveScope { previous: cell.replace(ptr), cell })
+    }
+
+    /// Rank `rank`'s bound `live_rows_ptr` (null outside a bucketed segment).
+    fn live_rows_of(&self, rank: usize) -> *const u32 {
+        self.live_rows.get(rank).map_or(std::ptr::null(), Cell::get)
     }
 
     /// Attaches the head split's second GPU: `device` with `stream`, holding
@@ -674,6 +755,8 @@ impl<'a> Engine<'a> {
             expert_graph_captures: std::cell::Cell::new(0),
             graph_eager: std::cell::Cell::new(0),
             graph_coverage: crate::shared::decode_graph::census::LaunchCoverage::new(),
+            decode_buckets: Cell::new(false),
+            live_rows: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
             rope_window: kv_arena.view("rope.window")?,
             rope_compressed: kv_arena.view("rope.compressed")?,
             kv_arena,
@@ -838,6 +921,11 @@ impl<'a> Engine<'a> {
             markov: self.alloc(if draft { self.library.dsv4_markov_workspace(t)? } else { 0 }, DRAFT_WORKSPACE)?,
             draft_ids: self.alloc(draft_bytes(t * 4), DRAFT_WORKSPACE)?,
             sum: self.alloc(if self.split_family.is_some() { t * h * 2 } else { 256 }, REDUCE_LANDING)?,
+            step_header: {
+                let header = self.zeroed(std::mem::size_of::<cuteafd_ffi::DecodeStepHeader>(), STEP_TABLES)?;
+                self.reserve_upload(header.buffer)?;
+                header
+            },
             // SAFETY: the workspace buffer lives in the same struct and drops
             // after the head (field order).
             head: if lead {
@@ -1168,7 +1256,11 @@ impl<'a> Engine<'a> {
             self.prepare_route_checks(&[step.tables.rows])?;
         }
         let cap = self.decode_rows;
-        let rows_of = |_: usize| Scalar::I32(step.tables.rows as i32);
+        // Segments run at `bucket` rows (the live count when buckets are off); everything
+        // outside them (Spark dispatch, expert graphs, the tail) at the live count.
+        let bucket = self.segment_rows(step.tables.rows);
+        let bucketed = self.decode_buckets.get();
+        let rows_of = |_: usize| Scalar::I32(bucket as i32);
         let peer_workspace = match &self.peer {
             Some(peer) => {
                 if peer.decode_workspace.borrow().is_none() {
@@ -1186,6 +1278,7 @@ impl<'a> Engine<'a> {
                 self.fill(&w1.slots[0].tables, step.tables)?;
                 self.upload(w1.slots[0].tokens.buffer, bytes_of(step.tokens))
             })?;
+            if bucketed { self.upload_step_header(1, w1, step.tables.rows, bucket)?; }
             if self.context.is_some() {
                 *self.context_units.borrow_mut() = vec![[
                     self.put_context_tables(0, &lane.tables, step.tables, 0, false, &[])?,
@@ -1193,6 +1286,7 @@ impl<'a> Engine<'a> {
                 ]];
             }
         }
+        if bucketed { self.upload_step_header(0, w, step.tables.rows, bucket)?; }
         {
             let (tables, lane) = (lanes[0].tables, &w.slots[0]);
             let (t, rows) = (tables.rows, rows_of(0));
@@ -1220,17 +1314,19 @@ impl<'a> Engine<'a> {
                 // this layer's attention, router and expert input quantization,
                 // replayed as a CUDA graph keyed by everything it bakes in.
                 let segment = || -> Result<()> {
+                    let _live = self.live_scope(0, w)?;
                     if layer == 0 && gather {
-                        self.gather_streams(lane, t)?;
+                        self.gather_streams(lane, bucket)?;
                     }
                     if let (0, Some(w1)) = (layer, w1) {
                         self.record_peer(0, "entry", DIRECT, true, 0, 0);
                         self.exchange()?.push_to(0, DIRECT, lane.stream_a.buffer.ptr, w1.slots[0].stream_a.buffer.ptr,
-                            t * 4 * h * 2)?;
+                            bucket * 4 * h * 2)?;
                     }
                     if previous > 0 {
                         self.post_layer(w, lane, 0, previous, decode_reduction.clone(), rows, layer - 1, Close::Post)?;
-                        self.tap(w, lane, layer - 1, t)?;
+                        // Taps stay outside bucketed graphs: they run after the replay at exact rows.
+                        if !bucketed { self.tap(w, lane, layer - 1, t)?; }
                     }
                     if w1.is_some() {
                         self.attention_split(layer, weights, tables, lane, 0, w, rows, cap, Pre::Run)?;
@@ -1241,7 +1337,7 @@ impl<'a> Engine<'a> {
                 };
                 let key = GraphKey {
                     layer,
-                    rows: t,
+                    rows: bucket,
                     chunked: tables.chunked,
                     attention: self.attention_kind(weights.ratio, tables),
                     table_width: tables.c4_table_width,
@@ -1253,6 +1349,11 @@ impl<'a> Engine<'a> {
                     self.coverage_legacy(0, key, crate::shared::decode_graph::census::Launch::Eager, "mixed-c128");
                     segment()?;
                 } else { self.replay_on(0, key, segment)?; }
+                if bucketed && previous > 0 && mode.segments_run() {
+                    // Stream a still holds the previous layer's output: the segment's
+                    // attention writes stream b. Exact rows, ordered after the replay.
+                    self.tap(w, lane, layer - 1, t)?;
+                }
                 if std::mem::take(&mut unread) {
                     // The replay's post reduced the previous layer's planes.
                     decode_link.as_deref_mut().context("decode transport")?.exchange()?.consumed(0, self.stream)?;
@@ -1261,11 +1362,11 @@ impl<'a> Engine<'a> {
                     // Rank 1's segments: layer 0 after rank 0's, then each next one before the
                     // host waits in this layer's exchange.
                     if layer == 0 {
-                        self.peer_segment(0, tables, w1, t, cap)?;
+                        self.peer_segment(0, tables, w1, bucket, cap)?;
                     }
                     self.peer_experts(layer, 0, w1, t, true)?;
                     if layer + 1 < self.weights.layers.len() {
-                        self.peer_segment(layer + 1, tables, w1, t, cap)?;
+                        self.peer_segment(layer + 1, tables, w1, bucket, cap)?;
                     }
                 }
                 let _ = runtime;
@@ -1277,9 +1378,11 @@ impl<'a> Engine<'a> {
             let last = self.weights.layers.len() - 1;
             let key = GraphKey { layer: TAIL_SEGMENT, rows: t, chunked: false, attention: "tail", table_width: 0,
                 table_stride: 0, previous: ranks, tp2_broadcast: false, exchange_f32: false };
+            // The tail is exact-row (shared tail policy): its own live count, exact programs.
+            let tail_rows = Scalar::I32(t as i32);
             let tail = || -> Result<()> {
                 if ranks > 0 {
-                    self.post_layer(w, lane, 0, ranks, decode_reduction.clone(), rows, last, Close::Post)?;
+                    self.post_layer(w, lane, 0, ranks, decode_reduction.clone(), tail_rows, last, Close::Post)?;
                     self.tap(w, lane, last, t)?;
                 }
                 self.write_draft_kv(w, lane, t, cap)?;
@@ -1307,10 +1410,17 @@ impl<'a> Engine<'a> {
 
     /// The step's token embeddings, four copies per row, into the lane's streams.
     fn gather_streams(&self, lane: &UnitSlot<'_>, rows: usize) -> Result<()> {
+        let producer = crate::shared::peer_split::RankDevice { device: self.device, stream: self.stream };
+        let live = self.live_rows_of(0);
+        if !live.is_null() {
+            // SAFETY: as below; the step header stays live through every replay of this graph.
+            return unsafe { self.embedding.gather_live(lane.tokens.buffer.ptr, std::ptr::null(), rows, 4,
+                std::ptr::null(), lane.stream_a.buffer.ptr, live, producer) };
+        }
         // SAFETY: the lane's token ids are copied in before the stream reaches
         // the gather; its streams hold [rows, 4, dim] BF16.
         unsafe { self.embedding.gather(lane.tokens.buffer.ptr, std::ptr::null(), rows, 4, std::ptr::null(),
-            lane.stream_a.buffer.ptr, None, crate::shared::peer_split::RankDevice { device: self.device, stream: self.stream }) }
+            lane.stream_a.buffer.ptr, None, producer) }
     }
 
     /// The first `rows` rows of the workspace's vocabulary logits.
@@ -1449,10 +1559,12 @@ impl<'a> Engine<'a> {
 
     /// Rank 1's decode segment of `layer`: the previous layer's FFN close, then this
     /// layer's share (see [`Self::peer_front`]), replayed as its own graph.
+    /// `t` is the segment's rows: the step's bucket ([`Self::segment_rows`]).
     fn peer_segment(&self, layer: usize, tables: &StepTables, w1: &Workspace<'_>, t: usize, cap: usize) -> Result<()> {
         let rows = Scalar::I32(t as i32);
         let lane = &w1.slots[0];
         let segment = || -> Result<()> {
+            let _live = self.live_scope(1, w1)?;
             if layer > 0 {
                 self.peer_post(layer - 1, lane, 0, w1, rows, Close::Post)?;
             }
@@ -1657,6 +1769,10 @@ impl<'a> Engine<'a> {
     /// `out = bf16(a + b)` over `t` rows on rank `rank` (a sum of two partials: the
     /// same bits whichever GPU adds them).
     fn add(&self, rank: usize, a: *mut c_void, b: *mut c_void, out: *mut c_void, t: usize) -> Result<()> {
+        let live = self.live_rows_of(rank);
+        if !live.is_null() {
+            return self.exchange()?.add_live(rank, a, b, out, t, self.cfg.dim, live);
+        }
         self.exchange()?.add(rank, a, b, out, t * self.cfg.dim)
     }
 
@@ -1815,14 +1931,25 @@ impl<'a> Engine<'a> {
         };
         // SAFETY: logits, routing tables, tokens and route outputs are live
         // device buffers sized for this step's rows.
+        // Inside a bucketed segment: padded rows route to UINT32_MAX with zero weight, and
+        // the usage tally counts the live rows only.
+        let live = self.live_rows_of(rank);
         self.on(rank, || unsafe {
-            self.library.dsv4_router_select(w.logits.buffer.ptr, bias, tid2eid, lane.tokens.buffer.ptr,
-                w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t as usize, self.cfg.n_routed_experts,
-                self.cfg.n_activated_experts, self.cfg.route_scale as f32, self.stream_of(rank))?;
+            if live.is_null() {
+                self.library.dsv4_router_select(w.logits.buffer.ptr, bias, tid2eid, lane.tokens.buffer.ptr,
+                    w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t as usize, self.cfg.n_routed_experts,
+                    self.cfg.n_activated_experts, self.cfg.route_scale as f32, self.stream_of(rank))?;
+            } else {
+                // `cuteafd_dsv4_router_select` is `cuteafd_router_select` with sqrtsoftplus scores.
+                self.library.router_select_live(w.logits.buffer.ptr, bias, tid2eid, lane.tokens.buffer.ptr,
+                    w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, t as usize, self.cfg.n_routed_experts,
+                    self.cfg.n_activated_experts, self.cfg.route_scale as f32, false, live, self.stream_of(rank))?;
+            }
             if let Some(usage) = &self.expert_usage {
                 let phase = if decode { cuteafd_ffi::expert_usage::UsagePhase::Decode }
                     else { cuteafd_ffi::expert_usage::UsagePhase::Prefill };
-                usage.routes(self.device, layer, phase)?.record(w.route_ids.buffer.ptr, t as usize, None, u32::MAX,
+                let real_rows = (!live.is_null()).then_some(live.cast::<i32>());
+                usage.routes(self.device, layer, phase)?.record(w.route_ids.buffer.ptr, t as usize, real_rows, u32::MAX,
                     rank == 0, self.stream_of(rank))?;
             }
             Ok(())
@@ -2067,7 +2194,13 @@ impl<'a> Engine<'a> {
     /// Whether the layout's checked-in prewarm list pins this capture: only a
     /// shape the trace shows is always hot.
     fn graph_pinned(&self, key: &GraphKey) -> bool {
-        pinned_geometry(&self.graph_pinned.borrow(), key)
+        let pinned = self.graph_pinned.borrow();
+        // Expert graphs stay exact-row; a bucketed segment pins the rung its traced rows key.
+        if !self.decode_buckets.get() || key.attention == "local-experts" || key.attention.starts_with("tp2-") {
+            return pinned_geometry(&pinned, key);
+        }
+        let rungs: Vec<_> = pinned.iter().map(|&(rows, width)| (self.segment_rows(rows), width)).collect();
+        pinned_geometry(&rungs, key)
     }
 
     /// Attribute work before it is queued: pinned hits flush on the boundary.
@@ -2151,6 +2284,15 @@ impl<'a> Engine<'a> {
         let entries = v4_prewarm(self.ranks(), self.graph_sparks.get()).map_err(anyhow::Error::msg)?;
         let units = self.shape.units;
         let (mut skipped, mut steps) = (0usize, Vec::new());
+        // Bucketed segments key a rung, not the traced width: capture each rung once.
+        let active = self.decode_buckets.get();
+        let mut queue = |steps: &mut Vec<(usize, usize, usize)>, rows: usize, width: usize, end: usize| {
+            if !active { steps.push((rows, width, end)); return; }
+            if let Some(key) = live_rows::startup_capture_rows(true, rows, self.decode_rows,
+                |key| steps.contains(&(key, width, end))) {
+                steps.push((key, width, end));
+            }
+        };
         for entry in entries.iter().filter(|entry| entry.table_width > 0) {
             let (rows, width) = (entry.rows, entry.table_width);
             // A geometry this pool cannot express, or one whose positions run
@@ -2160,11 +2302,11 @@ impl<'a> Engine<'a> {
                 skipped += 1;
                 continue;
             }
-            steps.push((rows, width, metadata::prewarm_last_position(width)));
+            queue(&mut steps, rows, width, metadata::prewarm_last_position(width));
             // Class 1 also runs the window path: no C128 group completes, so a
             // compressed layer sees `win`. A trace showed both at that class.
             if width == 1 && rows <= metadata::WINDOW {
-                steps.push((rows, width, metadata::prewarm_window_position()));
+                queue(&mut steps, rows, width, metadata::prewarm_window_position());
             }
         }
         if steps.is_empty() { return Ok(()); }
@@ -2676,5 +2818,81 @@ mod session_capacity_tests {
             }
         }
         Ok(())
+    }
+}
+
+/// Bucketed decode segments (#317): one key function, one capture/lookup path.
+#[cfg(test)]
+mod live_rows_tests {
+    /// engine.rs without this test module (its assertions quote the code they look for).
+    fn production() -> &'static str {
+        let source = include_str!("engine.rs");
+        &source[..source.find("#[cfg(test)]\nmod live_rows_tests").unwrap()]
+    }
+
+    fn body<'s>(source: &'s str, start: &str, end: &str) -> &'s str {
+        let from = source.find(start).unwrap_or_else(|| panic!("{start}"));
+        let to = from + source[from..].find(end).unwrap_or_else(|| panic!("{end}"));
+        &source[from..to]
+    }
+
+    #[test]
+    fn capture_and_lookup_use_the_same_segment_key() {
+        let engine = production();
+        // Every graph is looked up, ticketed and committed under the one `key` replay_on gets.
+        let replay = body(engine, "    fn replay_on(", "    fn peer_segment(");
+        assert_eq!(replay.matches("cached_launch(&key)").count(), 1);
+        assert_eq!(replay.matches("cache_ticket(&key, ").count(), 1);
+        assert_eq!(replay.matches("cache_commit(key, ").count(), 1);
+        assert!(!replay.contains("key.rows ="), "replay_on must not rekey rows");
+        // Rank 0's segments key the step's bucket; rank 1's take it from the caller.
+        let step = body(engine, "    fn step_inner(", "    fn gather_streams(");
+        assert!(step.contains("let bucket = self.segment_rows(step.tables.rows);"));
+        assert!(step.contains("rows: bucket,\n                    chunked: tables.chunked,"));
+        assert_eq!(step.matches("self.peer_segment(").count(), 2);
+        assert_eq!(step.matches(", bucket, cap)?;").count(), 2);
+        assert!(step.contains("let rows_of = |_: usize| Scalar::I32(bucket as i32);"));
+        let peer = body(engine, "    fn peer_segment(", "    fn post(");
+        assert!(peer.contains("let rows = Scalar::I32(t as i32);") && peer.contains("GraphKey { layer, rows: t,"));
+        // The segment rows are the only key function; the expert graphs stay exact-row
+        // through one constructor used by capture (warm_local_graphs) and lookup alike.
+        assert_eq!(engine.matches("fn segment_rows(").count(), 1);
+        assert!(engine.contains("let key = if self.tp2_layer(layer) { self.tp2_key(layer, t, index) } else { Self::expert_key(layer, t, index) };"));
+    }
+
+    #[test]
+    fn tail_and_taps_stay_exact_row_outside_bucketed_segments() {
+        let engine = production();
+        let step = body(engine, "    fn step_inner(", "    fn gather_streams(");
+        // The tail keys and runs at the live count with no live binding.
+        assert!(step.contains("GraphKey { layer: TAIL_SEGMENT, rows: t,"));
+        let tail = body(step, "let tail_rows = Scalar::I32(t as i32);", "if unread {");
+        assert!(!tail.contains("live_scope") && tail.contains("tail_rows, last, Close::Post"));
+        assert!(tail.contains("self.head_launch(&lane.stream_a, t, t, 0, w)"));
+        // Mid-step taps leave the bucketed body and run after the replay at exact rows.
+        assert!(step.contains("if !bucketed { self.tap(w, lane, layer - 1, t)?; }"));
+        assert!(step.contains("if bucketed && previous > 0 && mode.segments_run() {"));
+        // Only segment bodies bind live rows: one scope per rank's segment.
+        assert_eq!(engine.matches("self.live_scope(0, w)?").count(), 1);
+        assert_eq!(engine.matches("self.live_scope(1, w1)?").count(), 1);
+        assert!(super::live_rows::TAIL_CAPTURE_POLICY == crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph);
+    }
+
+    #[test]
+    fn exact_row_mode_keeps_every_program_and_key() {
+        // Buckets off (auto on an unqualified family): every key is the live count and no
+        // launch binds a live pointer, so run_on resolves the exact program.
+        for rows in 1..=64 {
+            assert_eq!(super::live_rows::segment_rows(false, rows, 64), rows);
+        }
+        let engine = production();
+        let run_on = body(engine, "    fn run_on(", "    /// GPUs this engine runs on");
+        assert!(run_on.contains("resolve_live_program(self.programs, &full_name, live)?"));
+        assert!(engine.contains("let ptr = if self.decode_buckets.get() { Self::live_rows_ptr(w)? } else { std::ptr::null() };"));
+        // Startup resolves once, through the shared switch, before any graph exists.
+        let module = include_str!("mod.rs");
+        let configure = module.find("engine.configure_decode_buckets(args.decode_graph_buckets, args.decode_graphs)?;").unwrap();
+        assert!(configure < module.find("engine.configure_graph_cache(").unwrap());
+        assert!(configure < module.find("engine.warm_local_graphs()?;").unwrap());
     }
 }
