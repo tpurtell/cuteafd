@@ -768,7 +768,17 @@ mod tests {
         let by_name: BTreeMap<&str, &serde_json::Value> = entries.iter()
             .map(|p| (p["name"].as_str().expect("program name"), p)).collect();
         assert_eq!(by_name.len(), entries.len(), "duplicate names in published PROGRAMS.json");
-        assert!(!by_name.keys().any(|name| name.starts_with("kimi_")), "literal kimi_ namespace must remain empty");
+        // The optional routed expert package owns the six coordinator names in the literal kimi_ namespace.
+        use cuteafd_ffi::pmul1x::{Role, RolePrograms};
+        let pmul_names: BTreeSet<String> = if entries.iter().any(|p| p["family"] == "kimi_pmul1x_k1p5") {
+            RolePrograms::from_manifest(&manifest, Role::Rtx)?.names().collect()
+        } else {
+            BTreeSet::new()
+        };
+        for (&name, program) in &by_name {
+            assert_eq!(name.starts_with("kimi_"), pmul_names.contains(name), "unexpected Kimi program name {name}");
+            assert_eq!(program["family"] == "kimi_pmul1x_k1p5", pmul_names.contains(name), "wrong PMUL family for {name}");
+        }
 
         let kimi_split: Vec<&str> = entries.iter()
             .filter(|p| p["family"].as_str() == Some("kimi_split"))
