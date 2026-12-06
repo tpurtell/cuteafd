@@ -86,6 +86,10 @@ pub(crate) fn validate_target_buckets(
     Ok(buckets)
 }
 
+/// The one row-key function: a decode/verify lookup ([`JoinedGraphs::bucket_rows`])
+/// and the startup prewarm (`execution::prewarm_scratch`) both key `rows` through
+/// it over the bank's ladder: the padded ladder, or the zero-waste
+/// `live_rows::ladder` once `--decode-graph-buckets` resolves active.
 pub(crate) fn bucket_rows(rows: usize, buckets: &[usize]) -> usize {
     buckets.iter().copied().find(|&b| b >= rows).unwrap_or(rows)
 }
@@ -346,6 +350,9 @@ pub(crate) struct JoinedGraphs<'a> {
     ranks: Vec<RankGraphs<'a>>,
     cycles: EventCycles<'a>,
     buckets: Vec<usize>,
+    /// Zero-waste `*d_live_rows` buckets (`live_rows::resolve`): sections launch
+    /// their `_live` twins and replay for every live count up to the rung.
+    live: bool,
     coverage: Rc<LaunchCoverage>,
 }
 
@@ -384,8 +391,32 @@ impl<'a> JoinedGraphs<'a> {
             ranks,
             cycles,
             buckets,
+            live: false,
             coverage,
         })
+    }
+
+    /// Startup only, before any section ran: switch every bank to the
+    /// zero-waste ladder `rungs` (`live_rows::ladder`).
+    pub(crate) fn use_live_ladder(&mut self, rungs: Vec<usize>) -> Result<()> {
+        ensure!(
+            !self.live && self.progress() == 0
+                && self.ranks.iter().all(|r| r.touched.borrow().is_empty() && r.eager.borrow().is_empty()),
+            "Ergo graph buckets must resolve before any section runs"
+        );
+        ensure!(
+            !rungs.is_empty() && rungs.windows(2).all(|w| w[0] < w[1])
+                && rungs.last() == self.buckets.last(),
+            "Ergo live ladder must rise to the admitted decode width"
+        );
+        self.buckets = rungs;
+        self.live = true;
+        Ok(())
+    }
+
+    /// Whether the banks capture zero-waste `*d_live_rows` buckets.
+    pub(crate) fn live(&self) -> bool {
+        self.live
     }
 
     pub(crate) fn coverage(&self) -> Rc<LaunchCoverage> {

@@ -5,6 +5,7 @@ pub(crate) mod storage;
 pub(crate) mod exchange;
 pub(crate) mod scheduler;
 pub(crate) mod graphs;
+pub(crate) mod live_rows;
 pub(crate) mod ready;
 pub(crate) mod weights;
 pub(crate) mod core;
