@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests;
 use crate::shared::memory::Tag;
-use super::NativeExpertServiceConfig;
+use super::{LoadPath, NativeExpertServiceConfig, SparkAdmissionBudget};
 use crate::shared::{experts::{exl3::Exl3Weights, layer::ExpertLoadBudget}, memory::{
     device::Device, push_consumer, push_exl3::RankPlan, push_initialize,
     weight_arena::{ExpectedCoverage, LoadingArena},
@@ -15,22 +15,21 @@ use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 
 pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig, layers: &[usize], budgets: &[ExpertLoadBudget],
-    resident: usize, stream: &mut TcpStream) -> Result<Option<Vec<Exl3Weights<'a>>>> {
+    resident: usize, admitted: &SparkAdmissionBudget, stream: &mut TcpStream)
+    -> Result<Option<Vec<Exl3Weights<'a>>>> {
     let Some(((plan, checked), (group, token))) = plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader::push_load::is_push_shard(&root.join(file))),
             "push source is not a SparkNest shard");
         let host_budget = budgets.iter().map(|b| b.read_scratch_bytes).max().unwrap_or(0);
-        let available = library.cuda_allocatable_memory_info()
-            .context("query Spark push allocatable memory for admission")?.0;
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
         let pack_scratch = plan.residencies.iter().map(|r| r.packing_scratch_bytes()).max().unwrap_or(0);
         // Startup packing finishes and frees the one projection scratch before
         // executing any runtime waves, so it shares the admitted runtime headroom.
         ensure!(pack_scratch <= headroom, "Ergo packed transform exceeds admitted startup headroom");
-        let peak = admit_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget,
-            headroom, available)?;
+        let peak = load_peak(plan.layout.bytes(), plan.validation.bytes(), host_budget, headroom)?;
+        let available = admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(rank = config.rank, resident_bytes = plan.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, validation_bytes = plan.validation.bytes(),
             headroom_bytes = headroom, load_peak_bytes = peak, available_bytes = available,
@@ -98,17 +97,24 @@ pub(super) fn required_receive<T>(received: Result<Option<T>>) -> Result<Option<
 
 // Push and mount are alternative loaders. Charge the actual push transient,
 // not the mount loader's pinned staging, against the unified host/device pool.
-pub(super) fn admit_peak(resident: usize, validation: usize, validation_budget: usize,
-    headroom: usize, available: usize) -> Result<usize> {
-    ensure!(validation <= validation_budget, "push validation exceeds admitted read scratch");
-    let peak = DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES)
+pub(super) fn load_peak(resident: usize, validation: usize, validation_budget: usize,
+    headroom: usize) -> Result<usize> {
+    ensure!(validation <= validation_budget,
+        "push validation needs {validation} bytes but only {validation_budget} bytes of read scratch are admitted");
+    DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES)
         .and_then(|ring| resident.checked_add(ring))
         .and_then(|bytes| bytes.checked_add(validation))
         .and_then(|bytes| bytes.checked_add(headroom))
-        .context("Spark push load peak overflow")?;
-    ensure!(peak <= available,
-        "Spark push needs {peak} bytes at load but only {available} bytes are available");
-    Ok(peak)
+        .context("Spark push load peak overflow")
+}
+
+/// Push-path worker admission, run while planning the offer so a refusal
+/// declines the group before any rank allocates. The serve peak is the
+/// mount path's serving owners over the arena this push lands.
+pub(super) fn admit(library: &NativeLibrary, rank: usize, admitted: &SparkAdmissionBudget,
+    resident: usize, headroom: usize, load_peak: usize) -> Result<usize> {
+    super::admit_worker_peak(library, rank, LoadPath::Push, load_peak,
+        admitted.serve_peak_for(resident, headroom)?)
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,

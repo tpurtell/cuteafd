@@ -9,12 +9,13 @@ use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 fn independent_ring_peak_rejects_short_memory_validation_and_overflow() -> Result<()> {
     let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
     let peak = 4096 + ring + 128 + 1024;
-    assert_eq!(admit_peak(4096, 128, 128, 1024, peak)?, peak);
-    assert!(admit_peak(4096, 128, 128, 1024, peak - 1).is_err());
-    assert!(admit_peak(4096, 128, 127, 1024, peak).is_err());
-    assert!(admit_peak(usize::MAX, 0, 0, 0, usize::MAX).is_err());
-    assert!(admit_peak(0, usize::MAX, usize::MAX, 0, usize::MAX).is_err());
-    assert!(admit_peak(0, 0, 0, usize::MAX, usize::MAX).is_err());
+    assert_eq!(load_peak(4096, 128, 128, 1024)?, peak);
+    super::super::check_worker_peaks(0, LoadPath::Push, peak, 0, peak)?;
+    assert!(super::super::check_worker_peaks(0, LoadPath::Push, peak, 0, peak - 1).is_err());
+    assert!(load_peak(4096, 128, 127, 1024).is_err());
+    assert!(load_peak(usize::MAX, 0, 0, 0).is_err());
+    assert!(load_peak(0, usize::MAX, usize::MAX, 0).is_err());
+    assert!(load_peak(0, 0, 0, usize::MAX).is_err());
     Ok(())
 }
 
@@ -35,8 +36,8 @@ fn installed_tp6_admission() -> Result<usize> {
         let plan = RankPlan::new(&catalog, &layers, 6, rank, resident)?;
         let headroom = usize::try_from(cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(plan.layout.bytes() as u64))?;
         let peak = plan.layout.bytes() + DEFAULT_SLOTS * DEFAULT_SLOT_BYTES + plan.validation.bytes() + headroom;
-        assert_eq!(admit_peak(plan.layout.bytes(), plan.validation.bytes(), scratch, headroom, peak)?, peak);
-        assert!(admit_peak(plan.layout.bytes(), plan.validation.bytes(), scratch, headroom, peak - 1).is_err());
+        crate::shared::experts::service::assert_push_peak(plan.layout.bytes(), plan.validation.bytes(),
+            scratch, headroom, peak)?;
         eprintln!("EXL3 TP6 rank {rank}: resident={resident}, mount_pinned={pinned}, push_ring={}, validation={}, push_peak={peak}",
             DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, plan.validation.bytes());
         largest_pinned = largest_pinned.max(pinned);

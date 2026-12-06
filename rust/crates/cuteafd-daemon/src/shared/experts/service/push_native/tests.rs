@@ -9,9 +9,9 @@ use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 fn native_admission_includes_ring_host_and_transform_scratch() {
     let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
     let expected = ring + 1000 + 200 + 300 + 400;
-    assert_eq!(admit_peak(1000, 200, 300, 400, expected).unwrap(), expected);
-    assert!(admit_peak(1000, 200, 300, 400, expected - 1).is_err());
-    assert!(admit_peak(usize::MAX, 200, 300, 400, usize::MAX).is_err());
+    assert_eq!(load_peak(1000, 200, 300, 400).unwrap(), expected);
+    assert!(load_peak(usize::MAX, 200, 300, 400).is_err());
+    assert!(load_peak(1000, usize::MAX, 300, 400).is_err());
 }
 
 fn read_control(stream: &TcpStream) -> Result<serde_json::Value> {

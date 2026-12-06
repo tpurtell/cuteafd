@@ -124,7 +124,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         peak.load_peak, peak.serve_peak, config.device_budget);
     if let Some(stream) = push {
         if let Some(weights) = super::push_exlr8::load(library, config, &plans, &budgets,
-            resident, workspace, retained_host, descriptors, stream)? {
+            resident, workspace, retained_host, descriptors, &peak, stream)? {
             return Ok((backend::Weights::Exlr8(weights), config.device_budget - resident - retained_host));
         }
     }
@@ -134,7 +134,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     let peak = spark_admission_budget(config, layout.bytes(), 0, pinned, scratch, retained)?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "physical expert arena startup peak exceeds configured device budget");
-    admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+    admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     let remaining = config.device_budget.checked_sub(layout.bytes()).context("EXLR8 mount arena exceeds budget")?;
     let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-exlr8"))?;
     let mut plans: Vec<_> = plans.into_iter().map(Some).collect();
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn exlr8_load_order_starts_after_peak_admission() {
         let source = include_str!("exlr8.rs").split("#[cfg(test)]").next().unwrap();
-        let admission = source.find("admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?").unwrap();
+        let admission = source.find("admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?").unwrap();
         let order = source.find("crate::shared::experts::load_in_rank_order(&layers, config.rank").unwrap();
         let take = source.find("plans[index].take()").unwrap();
         let upload = source.find("Exlr8Weights::load_into(library, plan,").unwrap();

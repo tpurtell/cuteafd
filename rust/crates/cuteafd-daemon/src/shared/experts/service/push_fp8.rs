@@ -3,7 +3,7 @@
 #[path = "push_fp8/tests.rs"]
 mod tests;
 use crate::shared::memory::Tag;
-use super::{modules::Fp8Group, NativeExpertServiceConfig};
+use super::{modules::Fp8Group, NativeExpertServiceConfig, SparkAdmissionBudget};
 use crate::shared::{
     experts::fp8::Fp8Layer,
     memory::{
@@ -33,23 +33,30 @@ pub(super) fn load<'a>(
     config: &NativeExpertServiceConfig,
     groups: &[Fp8Group],
     resident: usize,
+    read_scratch: usize,
+    admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
     let mut layers = groups.iter()
         .flat_map(|group| group.layers.iter().map(|&layer| (layer, group.slicing)))
         .collect::<Vec<_>>();
     layers.sort_unstable_by_key(|&(layer, _)| layer);
-    load_layers(library, catalog, config, &layers, resident, stream)
+    load_layers(library, catalog, config, &layers, resident, read_scratch, admitted, stream)
 }
 
 /// Native expert push is independent of the selected execution package.
 /// The exact layer/slice descriptors, not a code module, own the arena.
+/// `read_scratch` is the host read scratch the caller admitted for mount; the
+/// post-Done validation scratch replaces it and must fit within it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_layers<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig,
     layers: &[(usize, cuteafd_loader::formats::fp8_experts::Slicing)],
     resident: usize,
+    read_scratch: usize,
+    admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
     let Some(((plan, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
@@ -64,19 +71,15 @@ pub(super) fn load_layers<'a>(
             "native push source is not a SparkNest shard"
         );
         // Execution scratch is allocated only after the weight transaction completes.
-        let available = library.cuda_allocatable_memory_info()?.0;
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
-        let peak = super::push::admit_peak(
-            plan.layout.bytes(),
-            plan.host_scratch,
-            plan.host_scratch,
-            headroom,
-            available,
-        )?;
+        let peak = super::push::load_peak(plan.layout.bytes(), plan.host_scratch, read_scratch, headroom)?;
+        let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(
             rank = config.rank,
             resident_bytes = plan.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES,
+            validation_bytes = plan.host_scratch,
+            read_scratch_bytes = read_scratch,
             headroom_bytes = headroom,
             load_peak_bytes = peak,
             available_bytes = available,

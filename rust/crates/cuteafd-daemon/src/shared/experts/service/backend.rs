@@ -860,7 +860,7 @@ pub(super) fn load_fp8<'a>(
                 .context("native group modules already consumed")?))?);
     }
     let pushed = push.map(|stream| super::push_fp8::load(library, catalog, config, &groups,
-        totals.resident, stream)).transpose()?.flatten();
+        totals.resident, totals.host, &peak, stream)).transpose()?.flatten();
     let mut resident = totals.resident;
     if let Some(layers) = pushed {
         // Match the prepared package groups without ever allocating mount weights.
@@ -872,7 +872,7 @@ pub(super) fn load_fp8<'a>(
     } else {
         // Failed candidates have crossed the all-rank drain barrier. Reuse the
         // original modules; no second package preparation on fallback.
-        admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+        admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
         resident = layout.bytes();
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-mount"))?;
         for (owner, group) in owners.iter_mut().zip(&groups) {
@@ -954,7 +954,7 @@ pub(super) fn load_exl3<'a>(
         "physical expert arena startup peak exceeds configured device budget");
 
     if let Some(stream) = push {
-        if let Some(weights) = super::push::load(library, catalog, config, &layers, &plans, resident, stream)? {
+        if let Some(weights) = super::push::load(library, catalog, config, &layers, &plans, resident, &peak, stream)? {
             return Ok((Weights::Exl3(Rc::new(weights)), config.device_budget - resident));
         }
     }
@@ -965,7 +965,7 @@ pub(super) fn load_exl3<'a>(
     let peak = spark_admission_budget(config, layout.bytes(), staging, pinned, scratch, workspace)?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "physical expert arena startup peak exceeds configured device budget");
-    admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+    admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     let remaining = config.device_budget.checked_sub(layout.bytes()).context("EXL3 mount arena exceeds budget")?;
     let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-exl3"))?;
     let weights = crate::shared::experts::load_in_rank_order(&layers, config.rank, |index, layer| {

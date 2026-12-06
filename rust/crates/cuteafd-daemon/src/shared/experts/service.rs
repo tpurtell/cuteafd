@@ -221,15 +221,38 @@ impl Experts {
     }
 }
 
-fn admit_worker_peak(library: &NativeLibrary, rank: usize, load_peak: usize, serve_peak: usize) -> Result<()> {
+/// The loader that lands a rank's weights. Push and mount are alternatives:
+/// push charges its registered ring and validation scratch at load, mount its
+/// staging; both then serve with the identical execution owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadPath { Mount, Push }
+
+impl LoadPath {
+    fn name(self) -> &'static str {
+        match self { Self::Mount => "mount", Self::Push => "push" }
+    }
+}
+
+/// The one live worker admission every loader runs before it allocates: the
+/// load peak of the path taken and the serve peak both fit allocatable memory.
+/// Returns the sampled allocatable bytes.
+fn admit_worker_peak(library: &NativeLibrary, rank: usize, path: LoadPath, load_peak: usize,
+    serve_peak: usize) -> Result<usize> {
     let available = library.cuda_allocatable_memory_info()
         .context("query worker allocatable memory for admission")?.0;
-    tracing::info!(rank, available_bytes = available, load_peak_bytes = load_peak,
+    check_worker_peaks(rank, path, load_peak, serve_peak, available)?;
+    Ok(available)
+}
+
+fn check_worker_peaks(rank: usize, path: LoadPath, load_peak: usize, serve_peak: usize,
+    available: usize) -> Result<()> {
+    tracing::info!(rank, path = path.name(), available_bytes = available, load_peak_bytes = load_peak,
         serve_peak_bytes = serve_peak, load_margin_bytes = available as i128 - load_peak as i128,
         serve_margin_bytes = available as i128 - serve_peak as i128,
         "Spark worker live admission margins");
     ensure!(load_peak <= available && serve_peak <= available,
-        "Spark worker needs {load_peak} bytes at load / {serve_peak} at serve but only {available} bytes are available");
+        "Spark worker {} needs {load_peak} bytes at load / {serve_peak} at serve but only {available} bytes are available",
+        path.name());
     Ok(())
 }
 
@@ -315,7 +338,8 @@ fn load_weights<'a>(
     // staging, read scratch and exchange storage compete with device weights on
     // GB10.
     if let Some(stream) = push {
-        if let Some(weights) = push_native::load(library, catalog, config, resident, stream)? {
+        let planned = spark_admission_budget(config, resident, staging, pinned_host, read_scratch, workspace)?;
+        if let Some(weights) = push_native::load(library, catalog, config, resident, &planned, stream)? {
             return Ok((backend::Weights::Full(weights), config.device_budget - resident));
         }
     }
@@ -325,7 +349,7 @@ fn load_weights<'a>(
     let peak = spark_admission_budget(config, layout.bytes(), staging, pinned_host, read_scratch, workspace)?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "physical expert arena startup peak exceeds configured device budget");
-    admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+    admit_worker_peak(library, config.rank, LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     let remaining = config.device_budget.checked_sub(layout.bytes())
         .context("native mount arena exceeds device budget")?;
     let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-native"))?;
@@ -359,8 +383,19 @@ struct SparkAdmissionBudget {
     endpoint_staging: usize,
     rings: usize,
     headroom: usize,
+    /// Execution workspace plus serving I/O: everything but the arena and headroom.
+    serve_owners: usize,
     load_peak: usize,
     serve_peak: usize,
+}
+
+impl SparkAdmissionBudget {
+    /// The same serving owners over the arena a push plan actually lands,
+    /// with that arena's own driver headroom.
+    fn serve_peak_for(&self, resident: usize, headroom: usize) -> Result<usize> {
+        resident.checked_add(self.serve_owners).and_then(|bytes| bytes.checked_add(headroom))
+            .context("Spark serve peak overflow")
+    }
 }
 
 fn env_usize(name: &str, default: usize) -> Result<usize> {
@@ -525,15 +560,18 @@ fn spark_admission_budget_for_geometry(config: &NativeExpertServiceConfig,
         .and_then(|bytes| bytes.checked_add(read_scratch))
         .and_then(|bytes| bytes.checked_add(headroom))
         .context("Spark load peak overflow")?;
-    let serve_peak = resident
-        .checked_add(workspace)
-        .and_then(|bytes| bytes.checked_add(exchange))
+    let serve_owners = workspace
+        .checked_add(exchange)
         .and_then(|bytes| bytes.checked_add(row_indices))
         .and_then(|bytes| bytes.checked_add(rings))
         .and_then(|bytes| bytes.checked_add(endpoint_staging))
+        .context("Spark serve peak overflow")?;
+    let serve_peak = resident
+        .checked_add(serve_owners)
         .and_then(|bytes| bytes.checked_add(headroom))
         .context("Spark serve peak overflow")?;
-    Ok(SparkAdmissionBudget { exchange, row_indices, endpoint_staging, rings, headroom, load_peak, serve_peak })
+    Ok(SparkAdmissionBudget { exchange, row_indices, endpoint_staging, rings, headroom, serve_owners,
+        load_peak, serve_peak })
 }
 
 /// Startup/load/serve-milestone memory diagnostics: the actual CUDA free/total
@@ -1027,6 +1065,79 @@ mod tests {
         assert_eq!(HostExpertExchange::bytes_for(16).unwrap(), 16 * (48 + 10240));
     }
 
+    /// Push and mount run the same live admission on the fixture's allocatable
+    /// memory: a push whose ring transient fits still refuses when the serve
+    /// peak does not, exactly as mount always has.
+    #[test]
+    fn push_and_mount_refuse_serve_peak_over_live_allocatable() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut config = config(4, 0);
+        config.capacity = 4096;
+        set_model(&mut config, 4096, false, 2);
+        let resident = 1 << 20;
+        // Serving owners larger than the push ring keep the two peaks apart.
+        let admitted = spark_admission_budget(&config, resident, 1, 2, 3, 256 << 20)?;
+        let headroom = spark_runtime_headroom(&config, cuteafd_core::expert_geometry(), resident)?;
+        let load = push::load_peak(resident, 3, 3, headroom)?;
+        let serve = admitted.serve_peak_for(resident, headroom)?;
+        assert_eq!(serve, admitted.serve_peak);
+        assert!(load < serve, "fixture must separate the push load peak from the serve peak");
+        // Live allocatable between the two peaks: the push load fits, serving does not.
+        let total = serve * 2;
+        fixture.configure_memory_usage(&library, 0, total, total - (serve - 1))?;
+        assert_eq!(library.cuda_allocatable_memory_info()?.0, serve - 1);
+        let refused = push::admit(&library, 0, &admitted, resident, headroom, load).unwrap_err();
+        assert!(format!("{refused:#}").contains("Spark worker push needs"), "{refused:#}");
+        let refused = admit_worker_peak(&library, 0, LoadPath::Mount, admitted.load_peak, admitted.serve_peak)
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("Spark worker mount needs"), "{refused:#}");
+        // Exactly the serve peak admits both paths and reports the sample.
+        fixture.configure_memory_usage(&library, 0, total, total - serve)?;
+        assert_eq!(push::admit(&library, 0, &admitted, resident, headroom, load)?, serve);
+        assert_eq!(admit_worker_peak(&library, 0, LoadPath::Mount, admitted.load_peak, admitted.serve_peak)?,
+            serve);
+        // The load peak still binds on its own: a load above live memory refuses
+        // even when serving would fit.
+        assert!(push::admit(&library, 0, &admitted, resident, headroom, serve + 1).is_err());
+        assert!(admit_worker_peak(&library, 0, LoadPath::Mount, serve + 1, admitted.serve_peak).is_err());
+        // A push arena larger than the mount plan carries its own serve peak.
+        assert!(push::admit(&library, 0, &admitted, resident + 1, headroom, load).is_err());
+        Ok(())
+    }
+
+    /// The push validation scratch is charged against the read scratch the
+    /// caller admitted for mount, never against itself.
+    #[test]
+    fn push_validation_refuses_above_admitted_read_scratch() -> Result<()> {
+        let ring = cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES;
+        assert_eq!(push::load_peak(4096, 512, 512, 64)?, 4096 + ring + 512 + 64);
+        let refused = push::load_peak(4096, 513, 512, 64).unwrap_err();
+        assert!(format!("{refused:#}").contains("only 512 bytes of read scratch"), "{refused:#}");
+        let source = include_str!("service/push_fp8.rs");
+        assert!(source.contains("push::load_peak(plan.layout.bytes(), plan.host_scratch, read_scratch, headroom)"));
+        assert!(!source.contains("plan.host_scratch, plan.host_scratch"));
+        Ok(())
+    }
+
+    /// Every push loader admits its serve peak while planning the offer, so a
+    /// refusal declines the group before any rank allocates.
+    #[test]
+    fn every_push_loader_admits_the_serve_peak_before_its_offer() {
+        for (name, source) in [("push.rs", include_str!("service/push.rs")),
+            ("push_fp8.rs", include_str!("service/push_fp8.rs")),
+            ("push_native.rs", include_str!("service/push_native.rs")),
+            ("push_exlr8.rs", include_str!("service/push_exlr8.rs")),
+            ("qwen4_moe.rs", include_str!("service/qwen4_moe.rs"))] {
+            let admit = source.find("push::admit(library, config.rank, admitted,")
+                .or_else(|| source.find("admit(library, config.rank, admitted,"))
+                .unwrap_or_else(|| panic!("{name} skips the shared push admission"));
+            let offer = source[admit..].find("Offer {").map(|offset| admit + offset);
+            assert!(offer.is_some(), "{name} admits after its offer");
+        }
+    }
+
     #[test]
     fn kimi_min_worker_peaks_are_charged_but_zero_onboard_exceeds_110_gib() -> Result<()> {
         use cuteafd_core::ExpertGeometry;
@@ -1074,9 +1185,10 @@ mod tests {
             assert!(budget.serve_peak > config.device_budget);
             assert!(budget.load_peak as u64 <= coordinator);
             assert!(budget.serve_peak as u64 <= coordinator);
-            let push = super::push::admit_peak(resident, 989_184, 268_435_456,
-                budget.headroom, coordinator as usize)?;
+            let push = super::push::load_peak(resident, 989_184, 268_435_456, budget.headroom)?;
             assert!(push <= coordinator as usize);
+            check_worker_peaks(rank, LoadPath::Push, push,
+                budget.serve_peak_for(resident, budget.headroom)?, coordinator as usize)?;
 
         }
         Ok(())
@@ -1688,7 +1800,8 @@ impl NativeExpertServiceConfig {
 #[cfg(test)]
 pub(crate) fn assert_push_peak(resident: usize, validation: usize, scratch: usize,
     headroom: usize, peak: usize) -> Result<()> {
-    assert_eq!(push::admit_peak(resident, validation, scratch, headroom, peak)?, peak);
-    assert!(push::admit_peak(resident, validation, scratch, headroom, peak - 1).is_err());
+    assert_eq!(push::load_peak(resident, validation, scratch, headroom)?, peak);
+    check_worker_peaks(0, LoadPath::Push, peak, 0, peak)?;
+    assert!(check_worker_peaks(0, LoadPath::Push, peak, 0, peak - 1).is_err());
     Ok(())
 }

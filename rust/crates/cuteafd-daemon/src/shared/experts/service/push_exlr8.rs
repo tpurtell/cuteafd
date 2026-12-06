@@ -3,7 +3,7 @@
 #[path = "push_exlr8/tests.rs"]
 mod tests;
 use crate::shared::memory::Tag;
-use super::NativeExpertServiceConfig;
+use super::{NativeExpertServiceConfig, SparkAdmissionBudget};
 use crate::shared::{experts::{exlr8::Exlr8Weights, layer::ExpertLoadBudget}, memory::{
     device::Device, push_consumer, push_exlr8::RankPlan, push_initialize,
     weight_arena::{ExpectedCoverage, LoadingArena},
@@ -15,9 +15,11 @@ use cuteafd_transport::worker_selection::push::{self, Offer};
 use std::{net::TcpStream, os::fd::AsRawFd, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceConfig,
     residencies: &[Residency], budgets: &[ExpertLoadBudget], resident: usize,
-    workspace: usize, retained_host: usize, descriptors: usize, stream: &mut TcpStream,
+    workspace: usize, retained_host: usize, descriptors: usize, admitted: &SparkAdmissionBudget,
+    stream: &mut TcpStream,
 ) -> Result<Option<Vec<Exlr8Weights<'a>>>> {
     let Some(((plan, checked), (group, token))) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::from_residencies(&config.snapshot, residencies.to_vec(), resident)?;
@@ -31,8 +33,8 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, config: &NativeExpertServiceC
             .and_then(|n| n.checked_add(descriptors))
             .and_then(|n| n.checked_add(headroom))
             .ok_or_else(|| anyhow::anyhow!("EXLR8 push headroom overflow"))?;
-        let peak = super::push::admit_peak(plan.layout.bytes(), 0, 0, extra,
-            library.cuda_allocatable_memory_info()?.0)?;
+        let peak = super::push::load_peak(plan.layout.bytes(), 0, 0, extra)?;
+        super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(rank = config.rank, resident_bytes = plan.layout.bytes(),
             load_peak_bytes = peak, "Spark EXLR8 push admitted");
         let offer = Offer { rank: config.rank, host: host.into(), arena_bytes: plan.layout.logical_bytes() as u64,

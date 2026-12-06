@@ -152,14 +152,14 @@ pub(super) fn load<'a>(
         .collect::<Vec<_>>();
     let pushed = push
         .map(|stream| {
-            super::push_fp8::load_layers(library, catalog, config, &selections, resident, stream)
+            super::push_fp8::load_layers(library, catalog, config, &selections, resident, host, &peak, stream)
         })
         .transpose()?
         .flatten();
     let loaded = if let Some(loaded) = pushed {
         loaded
     } else {
-        admit_worker_peak(library, config.rank, peak.load_peak, peak.serve_peak)?;
+        admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(
             device,
             layout,
