@@ -132,6 +132,13 @@ impl<'w, 'a> Forward<'w, 'a> {
         })
     }
 
+    pub(super) fn missing_native_live(&self, programs: &cuteafd_ffi::programs::Programs<'a>) -> Vec<String> {
+        let mut missing = self.native.missing_live(programs);
+        missing.extend(self.mla.missing_live(programs));
+        missing.extend(self.live_block.missing_live(programs, self.ranks));
+        missing
+    }
+
     /// Bind only after the complete family live ABI and owner probe passes.
     pub(super) fn bind_native_live(&self, programs: &cuteafd_ffi::programs::Programs<'a>) -> Result<()> {
         self.device.run(|| {
