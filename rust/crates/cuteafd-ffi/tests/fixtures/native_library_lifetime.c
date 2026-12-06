@@ -1380,6 +1380,12 @@ int cuteafd_exl3_routes_launch(void *handle, void *const *ptrs,
     (void)handle; (void)ptrs; (void)bytes; (void)rows; (void)stream; return 0;
 }
 int cuteafd_exl3_wire_initialize(void **out) { return exl3_create(out, 512, 'W'); }
+/* Ergo K4 resident unit packing: allocation-only mounts reorder nothing. */
+int32_t cuteafd_ergo_exl3_pack_units(const uint8_t *input, uint64_t input_bytes, uint8_t *output,
+    uint64_t output_bytes, uint32_t width, uint32_t down, void *stream) {
+    (void)input; (void)input_bytes; (void)output; (void)output_bytes; (void)width; (void)down; (void)stream;
+    return extent_only ? 0 : 1;
+}
 void cuteafd_exl3_wire_destroy(void *handle) { exl3_destroy(handle, 'w'); }
 int cuteafd_exl3_wire_decode(void *handle, const uint8_t *input, uint64_t in_bytes,
                            uint16_t *output, uint64_t out_bytes, uint32_t rows, void *stream) {
