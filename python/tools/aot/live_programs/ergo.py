@@ -31,7 +31,7 @@ from __future__ import annotations
 from functools import partial
 
 from live_programs import LiveExportContext
-from live_programs._shared import _bootstrap_pinned_sparkinfer
+from live_programs._shared import compile_ergo_static_bf16_projection_live, compile_ergo_wire_quantizer_live
 
 # (family, op) of every Ergo program a bucketed section launches.
 LIVE_OPS = frozenset({
@@ -48,43 +48,6 @@ LIVE_OPS = frozenset({
 VOCAB = 262144
 
 
-def compile_wire_quantizer_live():
-    _bootstrap_pinned_sparkinfer()
-    from dataclasses import replace
-    from b12x.integration.cuteafd import MIMO_V2_FLASH
-    from b12x.integration.cuteafd.mimo_ffn import compile_mimo_expert_input_quant_aot
-    return compile_mimo_expert_input_quant_aot(replace(MIMO_V2_FLASH, hidden=8192), live_rows=True)
-
-
-def compile_static_bf16_projection_live(k: int, n: int, output: str):
-    """``draft_bf16_k{K}_n{N}{_f32}_static_live``: the static schedule (no decode
-    tiles, the single K16 prefill kernel) with a trailing ``live_rows_ptr``; key
-    and geometry are the exact ``_static`` program's plus the live marker."""
-    _bootstrap_pinned_sparkinfer()
-    import cutlass
-    import torch
-    from b12x.gemm.bf16_gemv._skinny import TmaBf16Projection
-    from b12x.integration.cuteafd._common import Operand, Scalar, compile_program
-    from b12x.integration.cuteafd._live_rows import with_live_rows
-    from b12x.integration.cuteafd.native_projection import _Bf16LaunchLive
-
-    if output not in ("bf16", "f32"):
-        raise ValueError("projection output is bf16 or f32")
-    dtype = torch.bfloat16 if output == "bf16" else torch.float32
-    tiles = ()
-    projection = TmaBf16Projection(n, k, out_dtype=cutlass.BFloat16 if output == "bf16" else cutlass.Float32,
-                                   tiles_by_rows=tiles)
-    launch = _Bf16LaunchLive(projection)
-    key = (output, launch.key()) if output != "bf16" else launch.key()
-    return compile_program(launch, name="draft_bf16_projection", operands=with_live_rows((
-        Operand("x", torch.bfloat16, f"[rows,{k}]"),
-        Operand("w", torch.bfloat16, f"[{n},{k}]"),
-        Operand("out", dtype, f"[rows,{n}]", "out")), True),
-        scalars=(Scalar("rows"),), key=key + ("live_rows",), geometry=dict(
-            width=k, outputs=n, output_dtype=str(dtype), reduction="ordered_k16",
-            tiles_by_rows=tiles, live_rows=True))
-
-
 def _static_core_suffixes() -> dict[str, tuple[int, int, str]]:
     from export_b12x_ergo_aot import core_projections
     shapes = core_projections(1) | core_projections(2)
@@ -94,7 +57,7 @@ def _static_core_suffixes() -> dict[str, tuple[int, int, str]]:
 
 def _twin_factory(family: str, op: str, factory):
     if (family, op) == ("ergo_attention", "expert_input_quant"):
-        return compile_wire_quantizer_live
+        return compile_ergo_wire_quantizer_live
     if isinstance(factory, partial):
         if "live_rows" in factory.keywords:
             raise ValueError(f"{family} {op}: exact factory already sets live_rows")
@@ -112,7 +75,7 @@ def ergo_live_twins(work) -> list:
         if params.get("live_rows") or suffix.endswith("_live"):
             continue
         if family == "draft_bf16" and op == "bf16_projection" and suffix in static:
-            build = partial(compile_static_bf16_projection_live, *static[suffix])
+            build = partial(compile_ergo_static_bf16_projection_live, *static[suffix])
         elif (family, op) in LIVE_OPS:
             if op == "ergo_mxfp4_partials" and params.get("input_format") != "bf16":
                 continue  # the FP8-input Spark worker programs run outside the graphs
