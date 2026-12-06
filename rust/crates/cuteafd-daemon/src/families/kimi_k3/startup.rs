@@ -561,6 +561,11 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let engine = Engine::load_admitted(library, streams, lane_streams, draft, draft_records, admitted, options.expert_usage_reader.clone(), checkpoint, native, context_programs, peer, hops,
         options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, &mut memory)?
         .with_served_context(options.max_context)?;
+    let decode_buckets_active = resolve_context_live_buckets(
+        options.decode_graph_buckets,
+        decode_buckets_active,
+        engine.check_context_live_ready(),
+    )?;
     engine.set_decode_graph_buckets(decode_buckets_active)?;
     std::mem::take(&mut media.push).commit()?;
     if let Some(dump) = options.role.golden_diagnostic(super::dsa_dump::ENV_DIR, super::dsa_dump::DsaDump::from_env)? {
@@ -683,6 +688,33 @@ fn check_attention(attention: Option<cuteafd_loader::placement::AttentionPlaceme
         ensure!(ranks == 2 && graphs, "Kimi context requires two ranks and startup decode graphs");
     }
     Ok(())
+}
+
+fn resolve_context_live_buckets(
+    mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    admitted: bool,
+    context_live_ready: Result<()>,
+) -> Result<bool> {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    if !admitted {
+        return Ok(false);
+    }
+    match context_live_ready {
+        Ok(()) => Ok(true),
+        Err(error) => match mode {
+            DecodeGraphBuckets::On => Err(error.context(
+                "kimi_k3: --decode-graph-buckets on requires initialized live Context row-copy handles on both ranks",
+            )),
+            DecodeGraphBuckets::Auto => {
+                tracing::warn!(
+                    %error,
+                    "kimi_k3: --decode-graph-buckets auto falling back to fixed-row decode graphs because Context live row-copy initialization failed"
+                );
+                Ok(false)
+            }
+            DecodeGraphBuckets::Off => Ok(false),
+        },
+    }
 }
 
 fn combine_rank_live_requirements<const RANKS: usize>(
@@ -1207,6 +1239,25 @@ mod decode_extent_tests {
         // Corrupting the selected MCG sibling must still fault MCG preflight.
         std::fs::remove_file(mcg_pkg.join("rtx-tp2/m80/libcuteafd_exl3.so"))?;
         assert!(preflight(&mcg_checkpoint, &manifest, &native_lib).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn context_live_bucket_gate_preserves_init_error_for_on_and_falls_back_for_auto() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert!(resolve_context_live_buckets(DecodeGraphBuckets::On, true, Ok(()))?);
+        assert!(resolve_context_live_buckets(DecodeGraphBuckets::Auto, true, Ok(()))?);
+        assert!(!resolve_context_live_buckets(DecodeGraphBuckets::Off, false, Err(anyhow::anyhow!("rank 1 init failed")))?);
+        assert!(!resolve_context_live_buckets(DecodeGraphBuckets::Auto, true, Err(anyhow::anyhow!("rank 1 init failed")))?);
+        let err = format!(
+            "{:#}",
+            resolve_context_live_buckets(
+                DecodeGraphBuckets::On,
+                true,
+                Err(anyhow::anyhow!("rank 1: device_row_copy initialization failed: cudaErrorNoDevice")),
+            ).unwrap_err()
+        );
+        assert!(err.contains("rank 1") && err.contains("cudaErrorNoDevice"), "{err}");
         Ok(())
     }
 }

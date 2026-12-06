@@ -57,8 +57,12 @@ pub(crate) fn kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;
 /// followed by `core.launch_live`.
 ///
 /// # Safety
-/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
-/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+/// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
+/// device `u32` on the operands' CUDA device (disjoint from writable buffers) whose allocation
+/// remains valid through async completion and every CUDA graph replay. The producer write of
+/// this step's live row count must be ordered before the consuming launch or graph replay (as
+/// the lane-stream `DECODE_STEP_HEADER` upload does) and must not be overwritten until all reads
+/// from that launch or replay complete.
 pub(crate) unsafe fn live_kda_projected(core:&KimiKdaCore<'_>,projections:[Projected<'_,'_>;4],grouped:Option<&GroupedTrellis<'_>>,
     weights:KimiKdaCoreWeights,batch:KimiKdaCoreBatch,live_rows_ptr:*const u32,stream:*mut c_void)->Result<()> {
     if live_rows_ptr.is_null() {
@@ -107,8 +111,12 @@ pub(crate) fn ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Proje
 /// Zero-waste `*live_rows_ptr` variant of [`ffn_projected`] for K-split TP2 (`side == 2`).
 ///
 /// # Safety
-/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
-/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+/// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
+/// device `u32` on the operands' CUDA device (disjoint from writable buffers) whose allocation
+/// remains valid through async completion and every CUDA graph replay. The producer write of
+/// this step's live row count must be ordered before the consuming launch or graph replay (as
+/// the lane-stream `DECODE_STEP_HEADER` upload does) and must not be overwritten until all reads
+/// from that launch or replay complete.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
@@ -136,8 +144,12 @@ pub(crate) unsafe fn live_ffn_projected(gate:Projected<'_,'_>,up:Projected<'_,'_
 /// arithmetic identical.
 ///
 /// # Safety
-/// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
-/// on the operands' CUDA device (disjoint from writable buffers) valid through replay.
+/// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
+/// device `u32` on the operands' CUDA device (disjoint from writable buffers) whose allocation
+/// remains valid through async completion and every CUDA graph replay. The producer write of
+/// this step's live row count must be ordered before the consuming launch or graph replay (as
+/// the lane-stream `DECODE_STEP_HEADER` upload does) and must not be overwritten until all reads
+/// from that launch or replay complete.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn live_ffn_projected_local(gate:Projected<'_,'_>,up:Projected<'_,'_>,down:Projected<'_,'_>,situ:&KimiSitu<'_>,
     copy:&V41PeerCopy<'_>,rows:usize,input:Buffer,gate_output:Buffer,up_output:Buffer,gate_up:Buffer,
@@ -316,8 +328,12 @@ impl<'a> CorePrograms<'a> {
     }
 
     /// # Safety
-    /// When `live_rows_ptr` is non-null, it must point to a readable 4-byte aligned device `u32`
-    /// on the operands' CUDA device (disjoint from writable output/scratch) valid through replay.
+    /// When `live_rows_ptr` is non-null, it must point to an initialized, readable 4-byte aligned
+    /// device `u32` on the operands' CUDA device (disjoint from writable output/scratch buffers)
+    /// whose allocation remains valid through async completion and every CUDA graph replay. The
+    /// producer write of this step's live row count must be ordered before the consuming launch or
+    /// graph replay (as the lane-stream `DECODE_STEP_HEADER` upload does) and must not be
+    /// overwritten until all reads from that launch or replay complete.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn native_projection_live(&self, weight:&crate::shared::native_attention::NativeAttentionWeights<'_>,
         rows:usize, input:Buffer, output:Buffer, scratch:Option<Buffer>, live_rows_ptr:*const u32,
@@ -366,7 +382,7 @@ impl<'a> CorePrograms<'a> {
     /// 1-RTX whole trellis FFN, and native BF16/FP8 body projections via `#309`.
     pub(crate) fn live_decode_requirements(&self, ranks: usize, decode_rows: usize, max_bucket_rows: usize)
         -> (Vec<String>, Vec<String>, cuteafd_ffi::LiveDecodeAbiRequirements) {
-        use cuteafd_ffi::dense_trellis::{TRELLIS_LIVE_MAX_ROWS, TrellisRoute};
+        use cuteafd_ffi::dense_trellis::TrellisRoute;
         let mut ineligible = Vec::new();
         let mut missing = Vec::new();
         let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
@@ -388,17 +404,7 @@ impl<'a> CorePrograms<'a> {
                 has_split_body_trellis = true;
             }
             let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
-            if !projection.live_covers(route, max_bucket_rows) {
-                if max_bucket_rows > TRELLIS_LIVE_MAX_ROWS
-                    && projection.live_covers(route, TRELLIS_LIVE_MAX_ROWS)
-                {
-                    ineligible.push(format!(
-                        "Kimi non-fused trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
-                    ));
-                } else {
-                    missing.extend(projection.missing_live(route, max_bucket_rows));
-                }
-            }
+            probe_trellis_live_buckets(projection, route, max_bucket_rows, &mut ineligible, &mut missing);
         }
 
         missing.extend(self.kda[0].missing_live());
@@ -456,6 +462,29 @@ impl<'a> CorePrograms<'a> {
         Ok(thresholds)
     }
 }
+fn probe_trellis_live_buckets(
+    projection: &Projection<'_>,
+    route: cuteafd_ffi::dense_trellis::TrellisRoute,
+    max_bucket_rows: usize,
+    ineligible: &mut Vec<String>,
+    missing: &mut Vec<String>,
+) {
+    use cuteafd_ffi::dense_trellis::TRELLIS_LIVE_MAX_ROWS;
+    for bucket in crate::shared::decode_graph::effective_zero_waste_row_buckets(max_bucket_rows) {
+        if !projection.live_covers(route, bucket) {
+            if bucket > TRELLIS_LIVE_MAX_ROWS
+                && projection.live_covers(route, TRELLIS_LIVE_MAX_ROWS)
+            {
+                ineligible.push(format!(
+                    "Kimi non-fused trellis live decode supports at most {TRELLIS_LIVE_MAX_ROWS} rows (requested {max_bucket_rows})"
+                ));
+            } else {
+                missing.extend(projection.missing_live(route, bucket));
+            }
+        }
+    }
+}
+
 fn projection_key(shape:[usize;2],side:cuteafd_loader::formats::dense_trellis::TrellisSide,
     book:cuteafd_loader::formats::exl3_storage::Exl3Codebook,bits:usize)->(usize,usize,usize,String,usize) {
     (shape[1],shape[0],match side {cuteafd_loader::formats::dense_trellis::TrellisSide::Output=>1,
@@ -606,6 +635,114 @@ mod runtime_layout_tests {
         assert_eq!(shared.bytes()?,512+8+1024+4096);
         let once=shared.clone();shared.merge(&other)?;assert_eq!(shared,once);
         assert!(shared.merge(&ProjectionLayout{rows:63,..other}).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn trellis_live_probe_checks_every_reachable_bucket_not_only_max_rows() -> Result<()> {
+        use cuteafd_ffi::dense_trellis::{fused_scratch_bytes, TrellisDType, TrellisRoute};
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (k, n, side, fused_cap) = (128usize, 256usize, 1usize, 32usize);
+        let ptrs = |names: &[&str], live: bool| names.iter().copied()
+            .chain(live.then_some("live_rows_ptr"))
+            .map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let geom = |mut g: serde_json::Value, live: bool| {
+            if live { g["live_rows"] = json!(true); }
+            g
+        };
+
+        let input = |live: bool| json!({
+            "name": if live { "dense_trellis_k6_trellis_input_k128_bf16_live" } else { "dense_trellis_k6_trellis_input_k128_bf16" },
+            "capacity_rows": 4096,
+            "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"], live),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": geom(json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}), live),
+        });
+        let core = |live: bool| {
+            let rows = if live { 64 } else { 4096 };
+            json!({
+                "name": if live { "dense_trellis_k6_trellis_fixture_mul1_k8_live" } else { "dense_trellis_k6_trellis_fixture_mul1_k8" },
+                "capacity_rows": rows,
+                "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"], live),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": rows * n * 4},
+                "geometry": geom(json!({
+                    "abi_version": 1, "input_features": k, "output_features": n, "bits": 8,
+                    "codebook": "mul1", "sharded_side": side, "rotation_count": 1, "max_rows": rows,
+                    "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4,
+                }), live),
+            })
+        };
+        let output = |live: bool| json!({
+            "name": if live { "dense_trellis_k6_trellis_output_n256_bf16_live" } else { "dense_trellis_k6_trellis_output_n256_bf16" },
+            "capacity_rows": 4096,
+            "pointers": ptrs(&["input", "svh", "output"], live),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": geom(json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}), live),
+        });
+        let fused_scratch = fused_scratch_bytes(fused_cap, k, n)?;
+        let fused = |live: bool| json!({
+            "name": if live { "dense_trellis_k6_trellis_fixture_mul1_k8_fused_live" } else { "dense_trellis_k6_trellis_fixture_mul1_k8_fused" },
+            "capacity_rows": fused_cap,
+            "pointers": ptrs(&["x", "payload", "suh", "svh", "scratch", "output"], live),
+            "scalars": [{"type": "int32"}, {"type": "int32"}],
+            "scratch_bytes_at_capacity": {"scratch": fused_scratch},
+            "geometry": geom(json!({
+                "abi_version": 1, "fused_transform": true, "input_features": k, "output_features": n,
+                "bits": 8, "codebook": "mul1", "sharded_side": side, "max_rows": fused_cap,
+                "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "output_dtype": "bf16",
+                "ctas_per_sm": 4, "exact_row_cap": fused_cap, "decode_route_thresholds": [],
+            }), live),
+        });
+        let family = json!({
+            "dense_trellis_k6": {
+                "abi_version": 1,
+                "row_policies": [{
+                    "shape": "fixture",
+                    "input_features": k,
+                    "output_features": n,
+                    "sharded_side": side,
+                    "bits": 8,
+                    "codebook": "mul1",
+                    "native_program": "trellis_fixture_mul1_k8",
+                    "native_input": "trellis_input_k128_bf16",
+                    "output_program": "trellis_output_n256_bf16",
+                    "fused_program": "trellis_fixture_mul1_k8_fused",
+                }],
+            }
+        });
+
+        // Largest bucket (64) uses the bound unfused live twin, while smaller buckets (<= 32)
+        // select the fused route whose `_live` twin is missing: probing the effective ladder MUST catch it!
+        let mut missing_fused = vec![
+            input(false), core(false), output(false), fused(false),
+            input(true), core(true), output(true),
+        ];
+        fixture.register_programs(&library, &missing_fused)?;
+        let programs = library.programs()?.with_manifest_value(json!({"families": family, "programs": missing_fused}))?;
+        let projection = Projection::load_geometry_bits(&programs, k, n, side, 8, "mul1", 64, TrellisDType::Bf16)?;
+        assert!(projection.live_covers(TrellisRoute::Local, 64), "largest bucket unfused twin exists");
+        assert!(!projection.live_covers(TrellisRoute::Local, 32), "smaller bucket fused twin is missing");
+        let (mut ineligible, mut missing) = (Vec::new(), Vec::new());
+        probe_trellis_live_buckets(&projection, TrellisRoute::Local, 64, &mut ineligible, &mut missing);
+        missing.sort();
+        missing.dedup();
+        assert!(ineligible.is_empty(), "{ineligible:?}");
+        assert_eq!(missing, vec!["dense_trellis_k6_trellis_fixture_mul1_k8_fused_live".to_string()]);
+
+        // Adding the fused `_live` twin covers every bucket in the 64-row ladder cleanly.
+        missing_fused.push(fused(true));
+        fixture.register_programs(&library, &missing_fused)?;
+        let programs = library.programs()?.with_manifest_value(json!({"families": family, "programs": missing_fused}))?;
+        let projection = Projection::load_geometry_bits(&programs, k, n, side, 8, "mul1", 64, TrellisDType::Bf16)?;
+        let (mut ineligible, mut missing) = (Vec::new(), Vec::new());
+        probe_trellis_live_buckets(&projection, TrellisRoute::Local, 64, &mut ineligible, &mut missing);
+        assert!(ineligible.is_empty() && missing.is_empty(), "{ineligible:?} {missing:?}");
         Ok(())
     }
 }
