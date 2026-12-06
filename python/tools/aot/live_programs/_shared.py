@@ -36,6 +36,13 @@ DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
 TRELLIS_LIVE_MAX_ROWS = 64
 SHARED_LIVE_OPS = frozenset(
     {"attention_projection", "bf16_projection", "trellis_linear", "trellis_input", "trellis_output"})
+MLA_KV_FORMATS = {
+    "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
+    "i8": (("i8", "i8:bf16"), ("i8", "i8")),
+    "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
+    "i4": (("i4", "i4:bf16"), ("i4", "i4")),
+    "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
+}
 
 WorkItem = tuple
 
@@ -46,6 +53,36 @@ def _bootstrap_pinned_sparkinfer() -> None:
     if tools_lib not in sys.path:
         sys.path.insert(0, tools_lib)
     import _pinned_sparkinfer  # noqa: F401
+
+
+def mla_kv_live_variants(entries, kv_caches, *, rope: bool):
+    """Clone KV-dependent ``*_live`` entries per non-FP8 K2 record.
+
+    Follows ``cuteafd-core::coordinator_programs::mla_record`` naming:
+    ``_kv{tag}`` is inserted immediately before ``_m{rows}`` (or before ``_live``
+    if unshaped) and trailing ``_live`` is preserved. NoPE records sharing one
+    kernel (``i8`` / ``i8:i8``, ``i4`` / ``i4:i8``) deduplicate cleanly.
+    """
+    out, seen = [], set()
+    for kv in kv_caches:
+        if kv == "fp8":
+            continue
+        tag, kernel = MLA_KV_FORMATS[kv][0 if rope else 1]
+        for stem, op, params, compile_ in entries:
+            if not stem.endswith("_live"):
+                raise ValueError(f"expected *_live stem, got {stem!r}")
+            core = stem[:-5]
+            base, capacity = re.fullmatch(r"(.*?)(_m\d+)?", core).groups()
+            name = f"{base}_kv{tag}{capacity or ''}_live"
+            if name not in seen:
+                seen.add(name)
+                out.append((
+                    name,
+                    op,
+                    {**params, "kv_cache": kernel},
+                    partial(compile_, kv_cache=kernel),
+                ))
+    return out
 
 
 def compile_native_fp8_projection_live(n: int, k: int, rows: int, output: str):

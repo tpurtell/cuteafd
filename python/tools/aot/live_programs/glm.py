@@ -4,21 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
-from pathlib import Path
-import re
-import sys
 
 from live_programs import LiveExportContext, _shared
+from live_programs._shared import _bootstrap_pinned_sparkinfer, mla_kv_live_variants
 
 GLM_LIVE_DECODE_ROWS = 64
-
-_MLA_KV_FORMATS = {
-    "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
-    "i8": (("i8", "i8:bf16"), ("i8", "i8")),
-    "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
-    "i4": (("i4", "i4:bf16"), ("i4", "i4")),
-    "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
-}
 
 
 def _require_glm_decode_rows(decode_rows: int) -> int:
@@ -34,43 +24,6 @@ def _require_glm_decode_rows(decode_rows: int) -> int:
             f"(fixed *_m64_live runtime contract), got {decode_rows!r}"
         )
     return GLM_LIVE_DECODE_ROWS
-
-
-def _bootstrap_pinned_sparkinfer() -> None:
-    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
-    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
-    if tools_lib not in sys.path:
-        sys.path.insert(0, tools_lib)
-    import _pinned_sparkinfer  # noqa: F401
-
-
-def _mla_kv_live_variants(entries, kv_caches, *, rope: bool):
-    """Clone KV-dependent ``*_live`` entries per non-FP8 K2 record.
-
-    Follows ``cuteafd-core::coordinator_programs::mla_record`` naming:
-    ``_kv{tag}`` is inserted immediately before ``_m{rows}`` (or before ``_live``
-    if unshaped) and trailing ``_live`` is preserved.
-    """
-    out, seen = [], set()
-    for kv in kv_caches:
-        if kv == "fp8":
-            continue
-        tag, kernel = _MLA_KV_FORMATS[kv][0 if rope else 1]
-        for stem, op, params, compile_ in entries:
-            if not stem.endswith("_live"):
-                raise ValueError(f"expected *_live stem, got {stem!r}")
-            core = stem[:-5]
-            base, capacity = re.fullmatch(r"(.*?)(_m\d+)?", core).groups()
-            name = f"{base}_kv{tag}{capacity or ''}_live"
-            if name not in seen:
-                seen.add(name)
-                out.append((
-                    name,
-                    op,
-                    {**params, "kv_cache": kernel},
-                    partial(compile_, kv_cache=kernel),
-                ))
-    return out
 
 
 def glm_live_decode_programs(
@@ -172,7 +125,7 @@ def glm_live_decode_programs(
         for stem, op, params, _ in out
         if op in compilers and "attention_precision" not in params
     ]
-    return out + _mla_kv_live_variants(kv_base, kv_caches, rope=True)
+    return out + mla_kv_live_variants(kv_base, kv_caches, rope=True)
 
 
 def glm_head_split_live_programs(
@@ -251,7 +204,7 @@ def glm_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
             partial(compile_swiglu_split_aot, **params),
         ))
     rank_packs = [item for item in out if item[2].get("stage") == "rank_pack"]
-    return out + _mla_kv_live_variants(rank_packs, kv_caches, rope=True)
+    return out + mla_kv_live_variants(rank_packs, kv_caches, rope=True)
 
 
 def glm_context_split_live_programs(
@@ -327,7 +280,7 @@ def glm_context_split_live_programs(
                 {**params, "attention_precision": "bf16"},
                 partial(base_compile, precision="bf16"),
             ))
-    return out + _mla_kv_live_variants(partials, kv_caches, rope=True)
+    return out + mla_kv_live_variants(partials, kv_caches, rope=True)
 
 
 def glm_fused_k8_live_programs(*, families=("glm",), max_rows=4096):

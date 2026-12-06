@@ -3,21 +3,11 @@
 from __future__ import annotations
 
 from functools import partial
-from pathlib import Path
-import re
-import sys
 
 from live_programs import LiveExportContext, _shared
+from live_programs._shared import _bootstrap_pinned_sparkinfer, mla_kv_live_variants
 
 ML4_LIVE_DECODE_ROWS = 64
-
-_MLA_KV_FORMATS = {
-    "bf16": (("bf16", "bf16"), ("bf16", "bf16")),
-    "i8": (("i8", "i8:bf16"), ("i8", "i8")),
-    "i8:i8": (("i8_i8", "i8:i8"), ("i8", "i8")),
-    "i4": (("i4", "i4:bf16"), ("i4", "i4")),
-    "i4:i8": (("i4_i8", "i4:i8"), ("i4", "i4")),
-}
 
 
 def _require_ml4_decode_rows(decode_rows: int) -> int:
@@ -33,44 +23,6 @@ def _require_ml4_decode_rows(decode_rows: int) -> int:
             f"(fixed *_m64_live runtime contract), got {decode_rows!r}"
         )
     return ML4_LIVE_DECODE_ROWS
-
-
-def _bootstrap_pinned_sparkinfer() -> None:
-    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
-    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
-    if tools_lib not in sys.path:
-        sys.path.insert(0, tools_lib)
-    import _pinned_sparkinfer  # noqa: F401
-
-
-def _mla_kv_live_variants(entries, kv_caches, *, rope: bool):
-    """Clone KV-dependent ``*_live`` entries per non-FP8 K2 record.
-
-    Follows ``cuteafd-core::coordinator_programs::mla_record`` naming:
-    ``_kv{tag}`` is inserted immediately before ``_m{rows}`` and trailing
-    ``_live`` is preserved. NoPE records sharing one kernel (``i8`` / ``i8:i8``)
-    deduplicate cleanly.
-    """
-    out, seen = [], set()
-    for kv in kv_caches:
-        if kv == "fp8":
-            continue
-        tag, kernel = _MLA_KV_FORMATS[kv][0 if rope else 1]
-        for stem, op, params, compile_ in entries:
-            if not stem.endswith("_live"):
-                raise ValueError(f"expected *_live stem, got {stem!r}")
-            core = stem[:-5]
-            base, capacity = re.fullmatch(r"(.*?)(_m\d+)?", core).groups()
-            name = f"{base}_kv{tag}{capacity or ''}_live"
-            if name not in seen:
-                seen.add(name)
-                out.append((
-                    name,
-                    op,
-                    {**params, "kv_cache": kernel},
-                    partial(compile_, kv_cache=kernel),
-                ))
-    return out
 
 
 def ml4_live_decode_programs(
@@ -169,7 +121,7 @@ def ml4_live_decode_programs(
     ]
     variants = []
     for rope in (True, False):
-        variants += _mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
+        variants += mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
     return out + variants
 
 
@@ -220,7 +172,7 @@ def ml4_head_split_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     ))
     variants = []
     for rope in (True, False):
-        variants += _mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
+        variants += mla_kv_live_variants(kv_entries[rope], kv_caches, rope=rope)
     return out + variants
 
 
@@ -303,7 +255,7 @@ def ml4_context_split_live_programs(
                 ))
     variants = []
     for rope in (True, False):
-        variants += _mla_kv_live_variants(kv_partials[rope], kv_caches, rope=rope)
+        variants += mla_kv_live_variants(kv_partials[rope], kv_caches, rope=rope)
     return out + variants
 
 

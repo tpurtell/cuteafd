@@ -1297,7 +1297,7 @@ impl<'a> GlmEngine<'a> {
         let is_ml4 = self.cfg.variant.ml4().is_some();
         let specs: Vec<GlmLayerLiveSpec> = self.weights.layers.iter().enumerate()
             .chain(self.peer.iter().flat_map(|p| p.layers.iter().enumerate()))
-            .map(|(index, layer)| GlmLayerLiveSpec::from_layer(layer, self.cfg.rope(index)))
+            .map(|(index, layer)| GlmLayerLiveSpec::from_layer(layer, self.cfg.rope(index), self.cfg.owns_kv(index)))
             .collect();
         let has_moe = specs.iter().any(|l| !l.dense);
         let has_core_split = specs.iter().any(|l| l.core_split_o || (l.dense && l.core_split_down));
@@ -3776,10 +3776,12 @@ struct GlmLayerLiveSpec {
     dense: bool,
     full_indexer: bool,
     rope: bool,
+    owns_kv: bool,
     split: bool,
     attention_split: bool,
     w8a8_mlp: bool,
     core_qa: bool,
+    core_qb: bool,
     core_kva: bool,
     core_index_q: bool,
     core_o: bool,
@@ -3794,7 +3796,7 @@ struct GlmLayerLiveSpec {
 }
 
 impl GlmLayerLiveSpec {
-    fn from_layer(layer: &GlmLayer<'_>, rope: bool) -> Self {
+    fn from_layer(layer: &GlmLayer<'_>, rope: bool, owns_kv: bool) -> Self {
         let core_gate = layer.core.contains_key("gate") || layer.attention_native.contains_key("gate");
         let core_gate_inter = layer.core.get("gate").map(|w| w.shape[0])
             .or_else(|| layer.attention_native.get("gate").map(|w| w.layout.shape[0]));
@@ -3802,10 +3804,12 @@ impl GlmLayerLiveSpec {
             dense: layer.dense,
             full_indexer: layer.full_indexer,
             rope,
+            owns_kv,
             split: layer.split,
             attention_split: layer.attention_split,
             w8a8_mlp: layer.mlp_numerics == cuteafd_loader::plan::checkpoint::ModuleNumerics::W8A8,
             core_qa: layer.core.contains_key("q_a") || layer.attention_native.contains_key("q_a"),
+            core_qb: layer.core.contains_key("q_b") || layer.attention_native.contains_key("q_b"),
             core_kva: layer.core.contains_key("kv_a") || layer.attention_native.contains_key("kv_a"),
             core_index_q: layer.core.contains_key("index_q"),
             core_o: layer.core.contains_key("o") || layer.attention_native.contains_key("o"),
@@ -3853,9 +3857,31 @@ fn collect_glm_layer_live_decode_requirements(
     ineligible: &mut std::collections::BTreeSet<String>,
     required: &mut std::collections::BTreeSet<String>,
 ) {
+    let ffn_prefix = if layer.split { "glm2" } else { "glm" };
     if caps.is_ml4 {
         let tag = if layer.rope { "" } else { "_nope" };
         let attn_family = if layer.attention_split { "ml42" } else { "ml4" };
+        // ML4 attention (`ml4_attention_over` / `ml4_core_producer` / `ml4_core_o_proj`) has
+        // no non-core attention producer: `q_b` and `o` are always dispatched through
+        // `core_linear`, and latent-owning layers (`owns_kv`) require staged `kv_a` +
+        // `ml4_rank_pack`. Fail closed at admission if any required staged projection is absent.
+        if !layer.core_qb {
+            ineligible.insert(
+                "ML4 layer without core/attention_native q_b has no bucketed live attention producer"
+                    .to_string(),
+            );
+        }
+        if layer.owns_kv && !layer.core_kva {
+            ineligible.insert(
+                "ML4 latent-owning layer without core/attention_native kv_a has no bucketed live attention producer"
+                    .to_string(),
+            );
+        }
+        if !layer.core_o {
+            ineligible.insert(
+                "ML4 layer without core/attention_native o has no bucketed live o_proj".to_string(),
+            );
+        }
         required.insert(format!("{attn_family}_query_scale{tag}_m64_live"));
         required.insert(format!("{attn_family}_absorb{tag}_m64_live"));
         if layer.core_kva {
@@ -3877,51 +3903,56 @@ fn collect_glm_layer_live_decode_requirements(
             required.insert(format!("{attn_family}_sparse_mla{tag}_decode_m64_live"));
         }
         required.insert(format!("{attn_family}_values_m64_live"));
-        if layer.core_gate {
-            if let Some(intermediate) = layer.core_gate_inter {
-                required.insert(format!("ml4_swiglu_i{intermediate}_live"));
+    } else {
+        let attn_prefix = if layer.attention_split { "glm2" } else { "glm" };
+        if layer.core_qa {
+            required.insert(format!("{attn_prefix}_stage_rank_pack_m64_live"));
+            required.insert(format!("{attn_prefix}_stage_absorb_bf16_m64_live"));
+            required.insert(format!("{attn_prefix}_stage_query_rope_m64_live"));
+        } else if layer.bf16_q_b {
+            required.insert(format!("{attn_prefix}_producer_bf16_m64_live"));
+        } else {
+            required.insert(format!("{attn_prefix}_producer_m64_live"));
+        }
+        if layer.full_indexer {
+            if layer.bf16_iq {
+                required.insert("glm_index_producer_bf16_m64_live".to_string());
+            } else {
+                required.insert("glm_index_producer_m64_live".to_string());
+            }
+            if !caps.context_split {
+                required.insert("glm_index_topk_decode_m64_live".to_string());
             }
         }
-        return;
+        if !caps.context_split {
+            required.insert(format!("{attn_prefix}_sparse_mla_decode_m64_live"));
+        }
+        if layer.core_o {
+            required.insert(format!("{attn_prefix}_stage_values_bf16_m64_live"));
+        } else if layer.bf16_o {
+            required.insert(format!("{attn_prefix}_o_bf16_m64_live"));
+        } else {
+            required.insert(format!("{attn_prefix}_o_m64_live"));
+        }
     }
 
-    let attn_prefix = if layer.attention_split { "glm2" } else { "glm" };
-    let ffn_prefix = if layer.split { "glm2" } else { "glm" };
-    if layer.core_qa {
-        required.insert(format!("{attn_prefix}_stage_rank_pack_m64_live"));
-        required.insert(format!("{attn_prefix}_stage_absorb_bf16_m64_live"));
-        required.insert(format!("{attn_prefix}_stage_query_rope_m64_live"));
-    } else if layer.bf16_q_b {
-        required.insert(format!("{attn_prefix}_producer_bf16_m64_live"));
-    } else {
-        required.insert(format!("{attn_prefix}_producer_m64_live"));
-    }
-    if layer.full_indexer {
-        if layer.bf16_iq {
-            required.insert("glm_index_producer_bf16_m64_live".to_string());
-        } else {
-            required.insert("glm_index_producer_m64_live".to_string());
-        }
-        if !caps.context_split {
-            required.insert("glm_index_topk_decode_m64_live".to_string());
-        }
-    }
-    if !caps.context_split {
-        required.insert(format!("{attn_prefix}_sparse_mla_decode_m64_live"));
-    }
-    if layer.core_o {
-        required.insert(format!("{attn_prefix}_stage_values_bf16_m64_live"));
-    } else if layer.bf16_o {
-        required.insert(format!("{attn_prefix}_o_bf16_m64_live"));
-    } else {
-        required.insert(format!("{attn_prefix}_o_m64_live"));
-    }
+    // Shared FFN dispatch (`ffn_on`): staged `core_ffn` (`ml4_swiglu_i*` / `glm[2]_stage_swiglu_i*`),
+    // ModelOpt static W8A8 per-tensor FFN (ineligible: no `*_live` dispatcher), or fused
+    // `glm[2]_ffn_i*[_bf16]_m64`.
     if layer.core_gate {
-        if let Some(inter) = layer.core_gate_inter {
+        let inter = layer.core_gate_inter.unwrap_or_else(|| {
+            (if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate })
+                / if layer.split { 2 } else { 1 }
+        });
+        if caps.is_ml4 {
+            required.insert(format!("ml4_swiglu_i{inter}_live"));
+        } else {
             required.insert(format!("{ffn_prefix}_stage_swiglu_i{inter}_live"));
         }
     } else if layer.w8a8_mlp {
-        ineligible.insert("W8A8 per-tensor dense FFN (glm_ffn_*_pt_m64) has no *_live dispatcher".to_string());
+        ineligible.insert(
+            "W8A8 per-tensor dense FFN (glm_ffn_*_pt_m64) has no *_live dispatcher".to_string(),
+        );
     } else {
         let inter = if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate }
             / if layer.split { 2 } else { 1 };
@@ -4489,10 +4520,12 @@ mod live_bucket_tests {
             dense,
             full_indexer,
             rope,
+            owns_kv: true,
             split,
             attention_split: split,
             w8a8_mlp: false,
             core_qa: false,
+            core_qb: false,
             core_kva: false,
             core_index_q: false,
             core_o: false,
@@ -4791,12 +4824,16 @@ mod live_bucket_tests {
             needs_fp8_expert_input: true,
         };
         let mut ml4_rope = base_layer(true, true, true, true);
+        ml4_rope.owns_kv = true;
+        ml4_rope.core_qb = true;
         ml4_rope.core_kva = true;
         ml4_rope.core_o = true;
         ml4_rope.core_gate = true;
         ml4_rope.core_gate_inter = Some(12288);
         let mut ml4_nope_shared = base_layer(false, false, false, true);
-        ml4_nope_shared.core_kva = false; // borrows latent
+        ml4_nope_shared.owns_kv = false; // borrows latent
+        ml4_nope_shared.core_qb = true;
+        ml4_nope_shared.core_kva = false;
         ml4_nope_shared.core_o = true;
         ml4_nope_shared.core_gate = true;
         ml4_nope_shared.core_gate_inter = Some(3072);
@@ -5487,6 +5524,154 @@ mod live_bucket_tests {
             )?;
             assert!(on_active, "{family} explicit on must activate when ready");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ml4_live_requirements_check_w8a8_non_core_ffn_and_non_core_attention_fail_closed() -> Result<()> {
+        let buckets = zero_waste_row_buckets(DECODE_ROWS);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &super::super::core_runtime::glm_projection_thresholds());
+        let none_present = |n: &str| Err(n.to_owned());
+
+        let ml4_caps = |ranks: usize| GlmLiveDecodeCaps {
+            missing_live_decode_abi: Vec::new(),
+            is_ml4: true,
+            ranks,
+            dense_intermediate: 24576,
+            moe_intermediate: 6144,
+            context_split: false,
+            context_partials: Vec::new(),
+            needs_fp8_expert_input: true,
+        };
+        let ml4_layer = |dense: bool, split: bool, owns_kv: bool| {
+            let mut layer = base_layer(dense, owns_kv, owns_kv, split);
+            layer.owns_kv = owns_kv;
+            layer.core_qb = true;
+            layer.core_kva = owns_kv;
+            layer.core_o = true;
+            layer.core_gate = true;
+            layer.core_gate_inter = Some(
+                (if dense { 24576 } else { 6144 }) / if split { 2 } else { 1 },
+            );
+            layer
+        };
+
+        // 1. ML4 with static W8A8 FFN (`!core_gate && w8a8_mlp`) is ineligible fail-closed:
+        //    neither live program loading nor typed CorePrograms live binding runs.
+        let mut ml4_w8a8 = ml4_layer(true, false, true);
+        ml4_w8a8.core_gate = false;
+        ml4_w8a8.core_gate_inter = None;
+        ml4_w8a8.w8a8_mlp = true;
+        let eval_w8a8 = || {
+            evaluate_glm_live_decode_requirements(
+                &ml4_caps(1),
+                &[ml4_w8a8.clone()],
+                |name| panic!("ineligible ML4 W8A8 launch must not probe/load {name}"),
+                || panic!("ineligible ML4 W8A8 launch must not bind CorePrograms"),
+            )
+        };
+        let w8a8_req = eval_w8a8();
+        assert!(
+            w8a8_req.ineligible.iter().any(|r| r.contains("W8A8")),
+            "expected W8A8 ineligibility, got {w8a8_req:?}"
+        );
+        assert!(!resolve_decode_graph_buckets(
+            "mistral_large4", DecodeGraphBuckets::Auto, true, buckets, eval_w8a8, aligned,
+        )?);
+        let err = resolve_decode_graph_buckets(
+            "mistral_large4", DecodeGraphBuckets::On, true, buckets, eval_w8a8, aligned,
+        ).unwrap_err();
+        assert!(err.to_string().contains("W8A8"), "{err:#}");
+
+        // 2. ML4 without core gate falls through in `ffn_on` to `glm[2]_ffn_i{inter}[_bf16]_m64`,
+        //    so admission must require the matching `*_live` program (not `ml4_swiglu_*_live`)
+        //    and fail closed in `On` / fall back in `Auto` when absent.
+        for (dense, split, bf16, expected_ffn) in [
+            (true, false, false, "glm_ffn_i24576_m64_live"),
+            (true, false, true, "glm_ffn_i24576_bf16_m64_live"),
+            (true, true, false, "glm2_ffn_i12288_m64_live"),
+            (true, true, true, "glm2_ffn_i12288_bf16_m64_live"),
+            (false, false, false, "glm_ffn_i6144_m64_live"),
+            (false, false, true, "glm_ffn_i6144_bf16_m64_live"),
+            (false, true, false, "glm2_ffn_i3072_m64_live"),
+            (false, true, true, "glm2_ffn_i3072_bf16_m64_live"),
+        ] {
+            let caps = ml4_caps(if split { 2 } else { 1 });
+            let mut layer = ml4_layer(dense, split, true);
+            layer.core_gate = false;
+            layer.core_gate_inter = None;
+            layer.bf16_gate_up = bf16;
+            let req = evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], none_present, Vec::new);
+            assert!(req.ineligible.is_empty(), "{expected_ffn}: {:?}", req.ineligible);
+            let missing: BTreeSet<&str> = req.missing.iter().map(String::as_str).collect();
+            assert!(
+                missing.contains(expected_ffn),
+                "expected {expected_ffn} in {missing:?}"
+            );
+            assert!(
+                !missing.iter().any(|n| n.starts_with("ml4_swiglu_")),
+                "non-core ML4 FFN must not require ml4_swiglu: {missing:?}"
+            );
+            // If only that non-core FFN live twin is missing, Auto falls back and On fails closed.
+            let missing_only_ffn = |n: &str| {
+                if n == expected_ffn { Err(n.to_owned()) } else { Ok(()) }
+            };
+            assert!(!resolve_decode_graph_buckets(
+                "mistral_large4", DecodeGraphBuckets::Auto, true, buckets,
+                || evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], missing_only_ffn, Vec::new),
+                aligned,
+            )?);
+            let err = resolve_decode_graph_buckets(
+                "mistral_large4", DecodeGraphBuckets::On, true, buckets,
+                || evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], missing_only_ffn, Vec::new),
+                aligned,
+            ).unwrap_err();
+            assert!(err.to_string().contains(expected_ffn), "{err:#}");
+        }
+
+        // 3. ML4 non-core attention producers (`q_b`, latent-owning `kv_a`, or `o` missing from
+        //    `core`/`attention_native`) must fail closed as ineligible at admission rather than
+        //    failing inside `replay_on` during first bucketed capture.
+        for (label, mutate, expected_substr) in [
+            ("missing core q_b", (|l: &mut GlmLayerLiveSpec| l.core_qb = false) as fn(&mut GlmLayerLiveSpec), "q_b"),
+            ("missing core kv_a on latent owner", (|l: &mut GlmLayerLiveSpec| { l.owns_kv = true; l.core_kva = false; }) as fn(&mut GlmLayerLiveSpec), "kv_a"),
+            ("missing core o", (|l: &mut GlmLayerLiveSpec| l.core_o = false) as fn(&mut GlmLayerLiveSpec), "o_proj"),
+        ] {
+            let mut layer = ml4_layer(true, false, true);
+            mutate(&mut layer);
+            let eval = || {
+                evaluate_glm_live_decode_requirements(
+                    &ml4_caps(1),
+                    &[layer.clone()],
+                    |name| panic!("{label}: ineligible ML4 launch must not probe/load {name}"),
+                    || panic!("{label}: ineligible ML4 launch must not bind CorePrograms"),
+                )
+            };
+            let req = eval();
+            assert!(
+                req.ineligible.iter().any(|r| r.contains(expected_substr)),
+                "{label}: expected {expected_substr:?} in {:?}", req.ineligible
+            );
+            assert!(!resolve_decode_graph_buckets(
+                "mistral_large4", DecodeGraphBuckets::Auto, true, buckets, eval, aligned,
+            )?);
+            let err = resolve_decode_graph_buckets(
+                "mistral_large4", DecodeGraphBuckets::On, true, buckets, eval, aligned,
+            ).unwrap_err();
+            assert!(err.to_string().contains(expected_substr), "{label}: {err:#}");
+        }
+
+        // Contrast: a latent-borrowing ML4 layer (`owns_kv = false, core_kva = false`) with
+        // staged `q_b` and `o` stays eligible and does not require `ml4_rank_pack*_live`.
+        let borrower = ml4_layer(false, false, false);
+        let borrower_req = evaluate_glm_live_decode_requirements(
+            &ml4_caps(1), &[borrower], none_present, Vec::new,
+        );
+        assert!(borrower_req.ineligible.is_empty(), "{borrower_req:?}");
+        assert!(
+            !borrower_req.missing.iter().any(|n| n.starts_with("ml4_rank_pack")),
+            "latent-borrowing ML4 layer must not require ml4_rank_pack: {:?}", borrower_req.missing
+        );
         Ok(())
     }
 }
