@@ -1,12 +1,12 @@
 //! Golden-only deterministic ordered decode-graph census for `qwen4_moe`.
 //!
-//! Operates strictly on the sealed 1-RTX / 0-Spark / all-local / FP8-GQA-KV /
-//! original-core / no-MTP / no-vision / single-wave / 64-decode-row trial route
-//! (`<= 4 GiB` explicit trial cap charged once pre-KV via the shared `#335`
-//! `QwenMoe` solver). Never reachable from `serve-qwen4` or `cuteafd plan`,
-//! never populates `qwen4_moe_working_set`, and fails closed on any eager
-//! fallback, donor rekey/eviction, unmeasured/pending capture, hard stop,
-//! measurement failure, or logits/state parity drift.
+//! Operates strictly on the sealed 1- or 2-RTX / 0-Spark / all-local whole-layer /
+//! FP8-GQA-KV / original-core / no-MTP / no-vision / single-wave / 64-decode-row
+//! trial route (`<= 4 GiB` explicit trial cap per rank charged once pre-KV via the
+//! shared `#335` `QwenMoe` solver). Never reachable from `serve-qwen4` or
+//! `cuteafd plan`, never populates `qwen4_moe_working_set`, and fails closed on
+//! any eager fallback, donor rekey/eviction, unmeasured/pending capture, hard
+//! stop, measurement failure, or logits/state parity drift.
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowServingLayout;
@@ -15,7 +15,8 @@ use cuteafd_loader::placement::families::qwen4::moe_plan::{MountMode, DECODE_ROW
 use cuteafd_loader::placement::Onboard;
 use cuteafd_loader::plan::checkpoint::CoreView;
 use cuteafd_loader::serving_capacity::qwen_graphs::{
-    QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX, QWEN_MIN_PAGE_STRIDE,
+    qwen_graph_segments, QwenGraphShapeKey, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
+    QWEN_MIN_PAGE_STRIDE,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -40,11 +41,59 @@ pub(crate) const MAX_CENSUS_ROWS: usize = 16;
 /// Validated golden-only `qwen4_moe` graph-census trial request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoeGraphCensusRequest {
+    pub rtx: usize,
     pub trial_cap_bytes: u64,
     pub jsonl_path: PathBuf,
+    pub jsonl_paths: Vec<PathBuf>,
     pub max_rows: usize,
     pub verify_rows: Vec<usize>,
     pub isolate_captures: bool,
+}
+
+/// Derive per-rank JSONL evidence paths from `--graph-census-jsonl`:
+/// - 1-RTX (`ranks == 1`): keeps `<path>` unchanged (byte-identical to Phase 1).
+/// - 2-RTX (`ranks == 2`): writes `<stem>.rank0.jsonl` and `<stem>.rank1.jsonl`
+///   beside `<path>` so each physical GPU maintains its own strictly ordered
+///   `cuteafd.graph_census_observer/1` stream without colliding.
+pub(crate) fn rank_jsonl_paths(base: &Path, ranks: usize) -> Result<Vec<PathBuf>> {
+    ensure!(
+        matches!(ranks, 1 | 2),
+        "Qwen4 MoE graph census expects 1 or 2 coordinator ranks (got {ranks})"
+    );
+    ensure!(
+        base.is_absolute(),
+        "Qwen4 MoE --graph-census-jsonl must be an absolute path: {}",
+        base.display()
+    );
+    let parent = base
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .with_context(|| {
+            format!(
+                "Qwen4 MoE --graph-census-jsonl must have a parent directory: {}",
+                base.display()
+            )
+        })?;
+    let file_name = base
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .with_context(|| {
+            format!(
+                "Qwen4 MoE --graph-census-jsonl must end with a valid UTF-8 filename: {}",
+                base.display()
+            )
+        })?;
+    if ranks == 1 {
+        return Ok(vec![base.to_path_buf()]);
+    }
+    let stem = file_name
+        .strip_suffix(".jsonl")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_name);
+    Ok((0..ranks)
+        .map(|rank| parent.join(format!("{stem}.rank{rank}.jsonl")))
+        .collect())
 }
 
 /// Validate golden-only CLI arguments and shape invariants for the `qwen4_moe`
@@ -74,10 +123,6 @@ pub(crate) fn validate_moe_graph_census_args(
     ensure!(
         args.engine.decode_graphs,
         "Qwen4 MoE graph-census trial mode requires --decode-graphs true"
-    );
-    ensure!(
-        args.engine.split_device.is_none(),
-        "Qwen4 MoE graph-census trial mode is restricted to 1 RTX (--split-device is forbidden)"
     );
     ensure!(
         args.engine.peers.is_none(),
@@ -161,10 +206,11 @@ pub(crate) fn validate_moe_graph_census_args(
     }
     let verify_rows: Vec<usize> = verify_seen.into_iter().collect();
 
-    // Validate the complete MoE startup contract (whole-layer, BF16 core, 64 decode rows, etc.).
+    // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
+    // BF16 core, 64 decode rows, etc.).
     let startup = super::validate_moe_startup_args(&args.engine, cfg, false, MountMode::DirectMount)?;
     ensure!(
-        startup.shape.rtx == 1
+        matches!(startup.shape.rtx, 1 | 2)
             && startup.shape.sparks == 0
             && !startup.shape.mtp
             && !startup.shape.vision
@@ -180,11 +226,7 @@ pub(crate) fn validate_moe_graph_census_args(
         .graph_census_jsonl
         .clone()
         .context("Qwen4 MoE --graph-census-trial-cap requires --graph-census-jsonl <ABSOLUTE_NEW_PATH>")?;
-    ensure!(
-        jsonl_path.is_absolute(),
-        "Qwen4 MoE --graph-census-jsonl must be an absolute path: {}",
-        jsonl_path.display()
-    );
+    let jsonl_paths = rank_jsonl_paths(&jsonl_path, startup.shape.rtx)?;
     ensure!(
         jsonl_path.parent().is_some_and(Path::is_dir),
         "Qwen4 MoE --graph-census-jsonl parent directory must exist: {}",
@@ -195,10 +237,24 @@ pub(crate) fn validate_moe_graph_census_args(
         "Qwen4 MoE --graph-census-jsonl must point to a new file (refusing to overwrite {})",
         jsonl_path.display()
     );
+    for path in &jsonl_paths {
+        ensure!(
+            path.parent().is_some_and(Path::is_dir),
+            "Qwen4 MoE --graph-census-jsonl parent directory must exist: {}",
+            path.display()
+        );
+        ensure!(
+            !path.try_exists()?,
+            "Qwen4 MoE --graph-census-jsonl target already exists (refusing to overwrite {})",
+            path.display()
+        );
+    }
 
     Ok(MoeGraphCensusRequest {
+        rtx: startup.shape.rtx,
         trial_cap_bytes,
         jsonl_path,
+        jsonl_paths,
         max_rows: args.graph_census_max_rows,
         verify_rows,
         isolate_captures: args.graph_census_isolate_captures,
@@ -243,6 +299,8 @@ pub(crate) struct GraphCensusCase {
     pub expected_pool_stride: usize,
     pub expected_new_captures: u64,
     pub expected_capture_pass_hits: u64,
+    pub expected_new_captures_per_rank: Vec<u64>,
+    pub expected_capture_pass_hits_per_rank: Vec<u64>,
 }
 
 impl GraphCensusCase {
@@ -252,11 +310,13 @@ impl GraphCensusCase {
 }
 
 /// Deterministic ordered census schedule derived purely from model geometry,
-/// admitted pool/context/slots, and the bounded request.
+/// whole-layer attention owners, admitted pool/context/slots, and the bounded request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GraphCensusPlan {
     pub total_segments: u64,
+    pub total_segments_per_rank: Vec<u64>,
     pub total_expected_captures: u64,
+    pub total_expected_captures_per_rank: Vec<u64>,
     pub cases: Vec<GraphCensusCase>,
 }
 
@@ -277,8 +337,12 @@ struct PlannedSegmentKey {
 /// Covers `rows 1..=4` short (`< 2051`) and long (`> 2051`), QSA table stride
 /// geometry variants fitting the admitted `(pool, max_context)` without inflating
 /// the requested pool, optional bounded `5..=max_rows`, and optional target verify rows.
+/// Accounts for exact per-rank capture and hit counts from whole-layer `owners`
+/// (with the head segment `cfg.layers` always owned by rank 0).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_plan(
     cfg: &Qwen4Config,
+    owners: &[usize],
     pages: usize,
     pool_pages: usize,
     max_context: usize,
@@ -289,6 +353,20 @@ pub(crate) fn build_plan(
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
         "graph census plan requires Qwen4Architecture::Moe"
+    );
+    ensure!(
+        owners.len() == cfg.layers,
+        "Qwen4 MoE graph census owners length ({}) differs from layers ({})",
+        owners.len(),
+        cfg.layers
+    );
+    let total_segments_per_rank = qwen_graph_segments(owners)
+        .context("Qwen4 MoE graph census requires valid contiguous whole-layer owners")?;
+    let ranks = total_segments_per_rank.len();
+    ensure!(
+        ranks == request.rtx,
+        "Qwen4 MoE graph census owners rank count ({ranks}) differs from request rtx ({})",
+        request.rtx
     );
     ensure!(
         token_count >= MIN_CENSUS_TOKENS,
@@ -311,8 +389,13 @@ pub(crate) fn build_plan(
             && LONG_PREFILL_TOKENS + 1 > dense_context,
         "Qwen4 MoE census prefill bounds disagree with dense_context={dense_context}"
     );
-    let total_segments = (cfg.layers + 1) as u64;
-    let mut seen: BTreeSet<PlannedSegmentKey> = BTreeSet::new();
+    let total_segments: u64 = total_segments_per_rank.iter().sum();
+    ensure!(
+        total_segments == (cfg.layers + 1) as u64,
+        "Qwen4 MoE graph census segment total ({total_segments}) differs from layers + 1 ({})",
+        cfg.layers + 1
+    );
+    let mut seen: Vec<BTreeSet<PlannedSegmentKey>> = vec![BTreeSet::new(); ranks];
     let mut cases = Vec::new();
 
     let mut push_case = |group: GraphCensusPhaseGroup,
@@ -346,8 +429,9 @@ pub(crate) fn build_plan(
             .next_power_of_two()
             .min(pool_pages);
 
-        let mut new_captures = 0u64;
+        let mut new_captures_per_rank = vec![0u64; ranks];
         for segment in 0..=cfg.layers {
+            let owner = if segment < cfg.layers { owners[segment] } else { 0 };
             let attn = cfg.attention.get(segment).copied();
             let full = attn == Some(Qwen4Attention::Full);
             let key = PlannedSegmentKey {
@@ -360,13 +444,19 @@ pub(crate) fn build_plan(
                 page_stride: if full { page_stride } else { 0 },
                 pool_stride: if full && expected_long { pool_stride } else { 0 },
             };
-            if seen.insert(key) {
-                new_captures += 1;
+            if seen[owner].insert(key) {
+                new_captures_per_rank[owner] += 1;
             }
         }
+        let new_captures: u64 = new_captures_per_rank.iter().sum();
         if new_captures == 0 {
             return Ok(false);
         }
+        let capture_pass_hits_per_rank: Vec<u64> = total_segments_per_rank
+            .iter()
+            .zip(&new_captures_per_rank)
+            .map(|(&rank_total, &rank_new)| rank_total - rank_new)
+            .collect();
         let ctx_tag = if expected_long { "long" } else { "short" };
         let kind_tag = if spec { "verify" } else { "decode" };
         let effective_pool_stride = if expected_long { pool_stride } else { 0 };
@@ -384,6 +474,8 @@ pub(crate) fn build_plan(
             expected_pool_stride: effective_pool_stride,
             expected_new_captures: new_captures,
             expected_capture_pass_hits: total_segments - new_captures,
+            expected_new_captures_per_rank: new_captures_per_rank,
+            expected_capture_pass_hits_per_rank: capture_pass_hits_per_rank,
         });
         Ok(true)
     };
@@ -497,14 +589,28 @@ pub(crate) fn build_plan(
         ensure!(added, "expected novel captures for long verify width={w}");
     }
 
-    let total_expected_captures = seen.len() as u64;
-    Ok(GraphCensusPlan { total_segments, total_expected_captures, cases })
+    let total_expected_captures_per_rank: Vec<u64> = seen.iter().map(|s| s.len() as u64).collect();
+    let total_expected_captures: u64 = total_expected_captures_per_rank.iter().sum();
+    Ok(GraphCensusPlan {
+        total_segments,
+        total_segments_per_rank,
+        total_expected_captures,
+        total_expected_captures_per_rank,
+        cases,
+    })
 }
 
-/// Summary emitted on completion of a golden-only `qwen4_moe` graph census.
+/// Summary emitted per rank on completion of a golden-only `qwen4_moe` graph census.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct GraphCensusSummary {
     pub status: &'static str,
+    pub shape: QwenGraphShapeKey,
+    pub rank: usize,
+    pub owners_count: usize,
+    pub owned_layers: usize,
+    pub owned_full_layers: usize,
+    pub owned_segments: u64,
+    pub layer_owners: Vec<usize>,
     pub trial_cap_bytes: u64,
     pub admitted_reserve_bytes: u64,
     pub pool_tokens: usize,
@@ -540,12 +646,14 @@ fn new_session_id() -> String {
     format!("qwen4-moe-census-pid{}-{millis}", std::process::id())
 }
 
-/// Guard owning an attached `DiagnosticObserver` for one census session.
+/// Guard owning an attached `DiagnosticObserver` for one physical rank.
 /// Guarantees that the observer is detached once on every exit path (normal
-/// completion, body error, summary serialization/write failure, or stack unwind
-/// after a panic) and that a single terminal JSONL record (`"summary"` or
-/// `"failure"`) is emitted whenever the underlying writer is still writable.
+/// completion, body error, summary serialization/write failure, partial sibling
+/// attach failure, or stack unwind after a panic) and that a single terminal
+/// JSONL record (`"summary"` or `"failure"`) is emitted whenever the underlying
+/// writer is still writable.
 struct CensusObserverSession {
+    rank: usize,
     device_id: i32,
     trial_cap_bytes: u64,
     detached: Option<DiagnosticObserver>,
@@ -553,14 +661,26 @@ struct CensusObserverSession {
 }
 
 impl CensusObserverSession {
-    fn attach(device_id: i32, trial_cap_bytes: u64, observer: DiagnosticObserver) -> Result<Self> {
+    fn attach(
+        rank: usize,
+        device_id: i32,
+        trial_cap_bytes: u64,
+        observer: DiagnosticObserver,
+    ) -> Result<Self> {
         attach_diagnostic_observer(device_id, observer)?;
         Ok(Self {
+            rank,
             device_id,
             trial_cap_bytes,
             detached: None,
             terminal_written: false,
         })
+    }
+
+    fn detach_now(&mut self) {
+        if self.detached.is_none() {
+            self.detached = detach_diagnostic_observer(self.device_id);
+        }
     }
 
     fn write_failure(detached: &mut DiagnosticObserver, trial_cap_bytes: u64, error_msg: String) {
@@ -585,48 +705,6 @@ impl CensusObserverSession {
             Self::write_failure(obs, self.trial_cap_bytes, error_msg);
         }
     }
-
-    /// Detach the diagnostic observer once and write either the terminal
-    /// `"summary"` record (on success) or the terminal `"failure"` record (on
-    /// body error or summary construction/serialization error).
-    fn finish<T, F>(mut self, body_result: Result<T>, build_summary: F) -> Result<GraphCensusSummary>
-    where
-        F: FnOnce(T, ObserverStats) -> Result<GraphCensusSummary>,
-    {
-        self.detached = detach_diagnostic_observer(self.device_id);
-        match body_result {
-            Ok(body) => {
-                let Some(stats) = self.detached.as_ref().map(DiagnosticObserver::stats) else {
-                    self.terminal_written = true;
-                    anyhow::bail!("Qwen4 MoE diagnostic observer disappeared before summary");
-                };
-                match build_summary(body, stats).and_then(|summary| {
-                    let value = serde_json::to_value(&summary)?;
-                    let line = serde_json::to_string(&summary)?;
-                    Ok((summary, value, line))
-                }) {
-                    Ok((summary, value, line)) => {
-                        self.terminal_written = true;
-                        let obs = self
-                            .detached
-                            .as_mut()
-                            .expect("detached observer verified present above");
-                        obs.write_terminal_json("summary", value)?;
-                        println!("qwen4_moe graph census summary: {line}");
-                        Ok(summary)
-                    }
-                    Err(error) => {
-                        self.emit_failure(format!("{error:#}"));
-                        Err(error)
-                    }
-                }
-            }
-            Err(error) => {
-                self.emit_failure(format!("{error:#}"));
-                Err(error)
-            }
-        }
-    }
 }
 
 impl Drop for CensusObserverSession {
@@ -649,34 +727,180 @@ impl Drop for CensusObserverSession {
     }
 }
 
+/// Ordered collection of per-rank Drop-guarded `CensusObserverSession`s.
+/// Attaching all ranks fails closed: if rank 1 attachment fails, rank 0 is
+/// immediately detached and receives a terminal `"failure"` record.
+struct CensusObserverSessions {
+    sessions: Vec<CensusObserverSession>,
+}
+
+impl CensusObserverSessions {
+    fn attach_all(
+        trial_cap_bytes: u64,
+        observers: Vec<(usize, i32, DiagnosticObserver)>,
+    ) -> Result<Self> {
+        ensure!(
+            !observers.is_empty(),
+            "Qwen4 MoE graph census requires at least one observer session"
+        );
+        let mut sessions = Vec::with_capacity(observers.len());
+        for (rank, device_id, observer) in observers {
+            match CensusObserverSession::attach(rank, device_id, trial_cap_bytes, observer) {
+                Ok(session) => sessions.push(session),
+                Err(error) => {
+                    let msg = format!("{error:#}");
+                    for mut existing in sessions {
+                        existing.detach_now();
+                        existing.emit_failure(msg.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self { sessions })
+    }
+
+    /// Detach every rank's diagnostic observer once and write either the
+    /// terminal `"summary"` record on every rank (on success) or the terminal
+    /// `"failure"` record on every rank (on body error, summary construction/
+    /// serialization error, or writer error).
+    fn finish_all<T, F>(
+        mut self,
+        body_result: Result<T>,
+        build_summaries: F,
+    ) -> Result<Vec<GraphCensusSummary>>
+    where
+        F: FnOnce(T, Vec<ObserverStats>) -> Result<Vec<GraphCensusSummary>>,
+    {
+        for session in &mut self.sessions {
+            session.detach_now();
+        }
+        let body = match body_result {
+            Ok(body) => body,
+            Err(error) => {
+                let msg = format!("{error:#}");
+                for session in &mut self.sessions {
+                    session.emit_failure(msg.clone());
+                }
+                return Err(error);
+            }
+        };
+        let mut stats = Vec::with_capacity(self.sessions.len());
+        for session in &self.sessions {
+            let Some(obs) = session.detached.as_ref() else {
+                let error = anyhow::anyhow!(
+                    "Qwen4 MoE diagnostic observer rank {} (device {}) disappeared before summary",
+                    session.rank,
+                    session.device_id
+                );
+                let msg = format!("{error:#}");
+                for s in &mut self.sessions {
+                    s.emit_failure(msg.clone());
+                }
+                return Err(error);
+            };
+            stats.push(obs.stats());
+        }
+        let built = build_summaries(body, stats).and_then(|summaries| {
+            ensure!(
+                summaries.len() == self.sessions.len(),
+                "Qwen4 MoE graph census built {} summaries for {} observer sessions",
+                summaries.len(),
+                self.sessions.len()
+            );
+            let mut encoded = Vec::with_capacity(summaries.len());
+            for summary in summaries {
+                let value = serde_json::to_value(&summary)?;
+                let line = serde_json::to_string(&summary)?;
+                encoded.push((summary, value, line));
+            }
+            Ok(encoded)
+        });
+        let encoded = match built {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let msg = format!("{error:#}");
+                for session in &mut self.sessions {
+                    session.emit_failure(msg.clone());
+                }
+                return Err(error);
+            }
+        };
+
+        let mut summaries = Vec::with_capacity(encoded.len());
+        let mut lines = Vec::with_capacity(encoded.len());
+        let mut write_err: Option<anyhow::Error> = None;
+        for (session, (summary, value, line)) in self.sessions.iter_mut().zip(encoded) {
+            if let Some(err) = &write_err {
+                session.emit_failure(format!("{err:#}"));
+                continue;
+            }
+            session.terminal_written = true;
+            let obs = session
+                .detached
+                .as_mut()
+                .expect("detached observer verified present above");
+            match obs.write_terminal_json("summary", value) {
+                Ok(()) => {
+                    summaries.push(summary);
+                    lines.push((session.rank, line));
+                }
+                Err(err) => {
+                    write_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        if lines.len() == 1 {
+            println!("qwen4_moe graph census summary: {}", lines[0].1);
+        } else {
+            for (rank, line) in &lines {
+                println!("qwen4_moe graph census summary (rank {rank}): {line}");
+            }
+        }
+        Ok(summaries)
+    }
+}
+
 struct CensusRunMetrics {
-    w1_base_hw: u64,
-    w1_full_hw: u64,
-    w1_max_step: u64,
+    w1_base_hw: Vec<u64>,
+    w1_full_hw: Vec<u64>,
+    w1_max_step: Vec<u64>,
     cases_completed: usize,
-    last_obs: CompletedCycleObservation,
+    last_obs: Vec<CompletedCycleObservation>,
 }
 
 /// Execute the deterministic ordered graph-census golden diagnostic on a live
-/// 1-RTX `Qwen4Engine` admitted through `QwenMoe::with_golden_graph_census_trial_cap`.
+/// 1- or 2-RTX `Qwen4Engine` admitted through `QwenMoe::with_golden_graph_census_trial_cap`.
 pub(crate) fn run(
     engine: &Qwen4Engine<'_>,
     tokens: &[u32],
     fixture_sha256: &str,
     request: &MoeGraphCensusRequest,
-) -> Result<GraphCensusSummary> {
+) -> Result<Vec<GraphCensusSummary>> {
+    let device_ids = engine.owner_device_ids();
+    let owners = engine.layer_owners();
+    let ranks = device_ids.len();
     ensure!(
         engine.cfg.architecture == Qwen4Architecture::Moe
             && engine.use_graphs
+            && matches!(ranks, 1 | 2)
+            && (ranks == 1 || device_ids[0] != device_ids[1])
+            && ranks == request.rtx
+            && request.jsonl_paths.len() == ranks
+            && owners.len() == engine.cfg.layers
             && engine.weights.layers.len() == engine.cfg.layers
             && engine.weights.mtp.is_none()
             && !engine.has_sparks()
             && engine.kv_format == GqaRowServingLayout::Fp8,
-        "Qwen4 MoE graph census requires 1-RTX all-local FP8-KV no-MTP MoE engine with graphs enabled"
+        "Qwen4 MoE graph census requires 1- or 2-RTX all-local FP8-KV no-MTP MoE engine with graphs enabled"
     );
-    let device_id = engine.primary_device_id()?;
+    let shape = QwenGraphShapeKey::resolve(ranks, false);
     let plan = build_plan(
         &engine.cfg,
+        &owners,
         engine.pages,
         engine.pool_pages,
         engine.max_context,
@@ -687,46 +911,69 @@ pub(crate) fn run(
 
     engine.prepare_serving_workspaces()?;
     let reserves = engine.configure_graph_cache()?;
+    let expected_reserves = vec![request.trial_cap_bytes; ranks];
     ensure!(
-        reserves == [request.trial_cap_bytes],
-        "Qwen4 MoE graph census expected exact admitted trial reserve [{}], got {reserves:?}",
-        request.trial_cap_bytes
+        reserves == expected_reserves,
+        "Qwen4 MoE graph census expected exact admitted trial reserves {expected_reserves:?}, got {reserves:?}"
     );
 
-    let info = engine.library.cuda_device_info(device_id)?;
-    ensure!(
-        info.compute_capability_major == 12 && info.compute_capability_minor == 0,
-        "Qwen4 MoE graph census requires SM120 (got sm_{}{})",
-        info.compute_capability_major,
-        info.compute_capability_minor
-    );
-    let sm = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
-    let device_uuid = resolve_cuda_device_uuid(device_id)?;
-    let observer = DiagnosticObserver::to_file(
-        ObserverConfig {
-            session_id: new_session_id(),
-            family: "qwen4_moe".into(),
-            site: "qwen4_moe.segment".into(),
-            rank: 0,
-            device: device_id,
-            device_uuid,
-            sm,
-            isolate_captures: request.isolate_captures,
-        },
-        &request.jsonl_path,
-    )?;
-    let session = CensusObserverSession::attach(device_id, request.trial_cap_bytes, observer)?;
+    let session_id = new_session_id();
+    let mut created_paths: Vec<&Path> = Vec::with_capacity(ranks);
+    let mut pending_observers = Vec::with_capacity(ranks);
+    let open_result: Result<()> = (|| {
+        for (rank, (&device_id, jsonl_path)) in device_ids.iter().zip(&request.jsonl_paths).enumerate() {
+            let info = engine.library.cuda_device_info(device_id)?;
+            ensure!(
+                info.compute_capability_major == 12 && info.compute_capability_minor == 0,
+                "Qwen4 MoE graph census rank {rank} requires SM120 (got sm_{}{})",
+                info.compute_capability_major,
+                info.compute_capability_minor
+            );
+            let sm = format!("sm_{}{}", info.compute_capability_major, info.compute_capability_minor);
+            let device_uuid = resolve_cuda_device_uuid(device_id)?;
+            let observer = DiagnosticObserver::to_file(
+                ObserverConfig {
+                    session_id: session_id.clone(),
+                    family: "qwen4_moe".into(),
+                    site: "qwen4_moe.segment".into(),
+                    rank,
+                    device: device_id,
+                    device_uuid,
+                    sm,
+                    isolate_captures: request.isolate_captures,
+                },
+                jsonl_path,
+            )?;
+            created_paths.push(jsonl_path);
+            pending_observers.push((rank, device_id, observer));
+        }
+        Ok(())
+    })();
+    if let Err(error) = open_result {
+        drop(pending_observers);
+        for path in created_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    let sessions = CensusObserverSessions::attach_all(request.trial_cap_bytes, pending_observers)?;
 
     let body_result: Result<CensusRunMetrics> = (|| {
         engine.warm_decode_graphs(engine.slots, false)?;
-        let seed_obs = observe_seed_diagnostic(engine.library, device_id)?;
-        seed_obs.validate_census_step(0, 0, true)?;
+        let mut last_obs = Vec::with_capacity(ranks);
+        for (rank, &device_id) in device_ids.iter().enumerate() {
+            let seed_obs = observe_seed_diagnostic(engine.library, device_id)
+                .with_context(|| format!("rank {rank} (device {device_id}) diagnostic seed"))?;
+            seed_obs
+                .validate_census_step(0, 0, true)
+                .with_context(|| format!("rank {rank} (device {device_id}) seed validation"))?;
+            last_obs.push(seed_obs);
+        }
 
-        let mut w1_base_hw = 0u64;
-        let mut w1_full_hw = 0u64;
-        let mut w1_max_step = 0u64;
+        let mut w1_base_hw = vec![0u64; ranks];
+        let mut w1_full_hw = vec![0u64; ranks];
+        let mut w1_max_step = vec![0u64; ranks];
         let mut cases_completed = 0usize;
-        let mut last_obs = seed_obs;
 
         for case in &plan.cases {
             let mut allocator = Allocator::new(engine.pages, engine.slots, &engine.cfg);
@@ -764,7 +1011,13 @@ pub(crate) fn run(
                 );
                 engine.drain_state()?;
                 engine.poll_graph_cycles()?;
-                let step_start = diagnostic_step_begin(engine.library, device_id, &phase)?;
+                let mut step_starts = Vec::with_capacity(ranks);
+                for (rank, &device_id) in device_ids.iter().enumerate() {
+                    step_starts.push(
+                        diagnostic_step_begin(engine.library, device_id, &phase)
+                            .with_context(|| format!("{phase}: rank {rank} step begin"))?,
+                    );
+                }
                 let mut groups: Vec<_> = placements.iter_mut().map(|p| (p, input)).collect();
                 let logits = engine
                     .verify_device(&mut groups, case.spec)?
@@ -773,18 +1026,35 @@ pub(crate) fn run(
                 engine.verify_graphed_greedy(&logits, &graphed_logits, case.rows())?;
                 engine.drain_state()?;
                 engine.poll_graph_cycles()?;
-                let obs = observe_completed_cycle_diagnostic(
-                    engine.library,
-                    device_id,
-                    "completed_cycle",
-                    &step_start,
-                )?;
-                let (exp_caps, exp_hits) = if is_replay {
-                    (0, plan.total_segments)
-                } else {
-                    (case.expected_new_captures, case.expected_capture_pass_hits)
-                };
-                obs.validate_census_step(exp_caps, exp_hits, is_replay)?;
+                for (rank, &device_id) in device_ids.iter().enumerate() {
+                    let obs = observe_completed_cycle_diagnostic(
+                        engine.library,
+                        device_id,
+                        "completed_cycle",
+                        &step_starts[rank],
+                    )
+                    .with_context(|| format!("{phase}: rank {rank} completed-cycle observation"))?;
+                    let (exp_caps, exp_hits) = if is_replay {
+                        (0, plan.total_segments_per_rank[rank])
+                    } else {
+                        (
+                            case.expected_new_captures_per_rank[rank],
+                            case.expected_capture_pass_hits_per_rank[rank],
+                        )
+                    };
+                    obs.validate_census_step(exp_caps, exp_hits, is_replay)
+                        .with_context(|| format!("{phase}: rank {rank} (device {device_id})"))?;
+
+                    if matches!(case.group, GraphCensusPhaseGroup::W1Base) {
+                        w1_base_hw[rank] = w1_base_hw[rank].max(obs.charged_after_bytes);
+                        w1_full_hw[rank] = w1_full_hw[rank].max(obs.charged_after_bytes);
+                        w1_max_step[rank] = w1_max_step[rank].max(obs.step_arena_growth_bytes);
+                    } else if matches!(case.group, GraphCensusPhaseGroup::W1QsaStrides) {
+                        w1_full_hw[rank] = w1_full_hw[rank].max(obs.charged_after_bytes);
+                        w1_max_step[rank] = w1_max_step[rank].max(obs.step_arena_growth_bytes);
+                    }
+                    last_obs[rank] = obs;
+                }
 
                 ensure!(
                     eager_logits.len() == graphed_logits.len()
@@ -798,36 +1068,47 @@ pub(crate) fn run(
                     engine.snapshot_device_buffers(&buffers)? == eager_state,
                     "{phase}: graphed persistent cache/state bytes diverged from eager control"
                 );
-
-                if matches!(case.group, GraphCensusPhaseGroup::W1Base) {
-                    w1_base_hw = w1_base_hw.max(obs.charged_after_bytes);
-                    w1_full_hw = w1_full_hw.max(obs.charged_after_bytes);
-                    w1_max_step = w1_max_step.max(obs.step_arena_growth_bytes);
-                } else if matches!(case.group, GraphCensusPhaseGroup::W1QsaStrides) {
-                    w1_full_hw = w1_full_hw.max(obs.charged_after_bytes);
-                    w1_max_step = w1_max_step.max(obs.step_arena_growth_bytes);
-                }
-                last_obs = obs;
             }
             cases_completed += 1;
-            println!(
-                "qwen4_moe graph census [{}/{}] {}: 0 state bytes differ, logits bit-identical, charged={} B, step_growth={} B, graphs={}",
-                cases_completed,
-                plan.cases.len(),
-                case.label,
-                last_obs.charged_after_bytes,
-                last_obs.step_arena_growth_bytes,
-                engine.captured_graphs(),
-            );
+            if ranks == 1 {
+                println!(
+                    "qwen4_moe graph census [{}/{}] {}: 0 state bytes differ, logits bit-identical, charged={} B, step_growth={} B, graphs={}",
+                    cases_completed,
+                    plan.cases.len(),
+                    case.label,
+                    last_obs[0].charged_after_bytes,
+                    last_obs[0].step_arena_growth_bytes,
+                    engine.captured_graphs(),
+                );
+            } else {
+                let charged: Vec<u64> = last_obs.iter().map(|o| o.charged_after_bytes).collect();
+                let graphs_per_rank = engine.captured_graphs_per_rank();
+                println!(
+                    "qwen4_moe graph census [{}/{}] {}: 0 state bytes differ, logits bit-identical, charged={charged:?} B, graphs={graphs_per_rank:?} (total={})",
+                    cases_completed,
+                    plan.cases.len(),
+                    case.label,
+                    engine.captured_graphs(),
+                );
+            }
         }
 
         engine.drain_state()?;
-        ensure!(
-            last_obs.counters_total.captures == plan.total_expected_captures,
-            "Qwen4 MoE graph census settled {} total captures, expected {}",
-            last_obs.counters_total.captures,
-            plan.total_expected_captures
-        );
+        let captured_per_rank = engine.captured_graphs_per_rank();
+        for rank in 0..ranks {
+            ensure!(
+                last_obs[rank].counters_total.captures == plan.total_expected_captures_per_rank[rank],
+                "Qwen4 MoE graph census rank {rank} settled {} total captures, expected {}",
+                last_obs[rank].counters_total.captures,
+                plan.total_expected_captures_per_rank[rank]
+            );
+            ensure!(
+                captured_per_rank[rank] as u64 == plan.total_expected_captures_per_rank[rank],
+                "Qwen4 MoE graph census rank {rank} retains {} captured graphs, expected {}",
+                captured_per_rank[rank],
+                plan.total_expected_captures_per_rank[rank]
+            );
+        }
         Ok(CensusRunMetrics {
             w1_base_hw,
             w1_full_hw,
@@ -837,36 +1118,53 @@ pub(crate) fn run(
         })
     })();
 
-    session.finish(body_result, |metrics, stats| {
-        Ok(GraphCensusSummary {
-            status: "ok",
-            trial_cap_bytes: request.trial_cap_bytes,
-            admitted_reserve_bytes: reserves[0],
-            pool_tokens: engine.pages * PAGE_ROWS,
-            max_context: engine.max_context,
-            slots: engine.slots,
-            prefill_rows: engine.prefill_rows,
-            decode_rows: engine.decode_rows,
-            fixture_token_count: tokens.len(),
-            fixture_sha256: fixture_sha256.to_owned(),
-            isolate_captures: request.isolate_captures,
-            w1_base_high_water_charged_bytes: metrics.w1_base_hw,
-            w1_full_high_water_charged_bytes: metrics.w1_full_hw,
-            w1_max_observed_complete_step_growth_bytes: metrics.w1_max_step,
-            overall_high_water_charged_bytes: stats.high_water_charged_bytes,
-            final_raw_level_bytes: metrics.last_obs.raw_level_after_bytes,
-            observer: stats,
-            cases_planned: plan.cases.len(),
-            cases_completed: metrics.cases_completed,
-            total_expected_captures: plan.total_expected_captures,
-            total_captures: metrics.last_obs.counters_total.captures,
-            total_hits: metrics.last_obs.counters_total.hits,
-            total_eager_runs: metrics.last_obs.counters_total.eager_runs,
-            total_evictions: metrics.last_obs.counters_total.evictions,
-            total_donor_rekeys: metrics.last_obs.counters_total.donor_rekeys,
-            parity_all_bit_identical: true,
-            note: "diagnostic trial census evidence only; not a production calibration receipt",
-        })
+    sessions.finish_all(body_result, |metrics, stats_per_rank| {
+        let mut summaries = Vec::with_capacity(ranks);
+        for (rank, stats) in stats_per_rank.into_iter().enumerate() {
+            let owned_layers = owners.iter().filter(|&&o| o == rank).count();
+            let owned_full_layers = owners
+                .iter()
+                .zip(&engine.cfg.attention)
+                .filter(|(&o, &attn)| o == rank && attn == Qwen4Attention::Full)
+                .count();
+            summaries.push(GraphCensusSummary {
+                status: "ok",
+                shape,
+                rank,
+                owners_count: ranks,
+                owned_layers,
+                owned_full_layers,
+                owned_segments: plan.total_segments_per_rank[rank],
+                layer_owners: owners.clone(),
+                trial_cap_bytes: request.trial_cap_bytes,
+                admitted_reserve_bytes: reserves[rank],
+                pool_tokens: engine.pages * PAGE_ROWS,
+                max_context: engine.max_context,
+                slots: engine.slots,
+                prefill_rows: engine.prefill_rows,
+                decode_rows: engine.decode_rows,
+                fixture_token_count: tokens.len(),
+                fixture_sha256: fixture_sha256.to_owned(),
+                isolate_captures: request.isolate_captures,
+                w1_base_high_water_charged_bytes: metrics.w1_base_hw[rank],
+                w1_full_high_water_charged_bytes: metrics.w1_full_hw[rank],
+                w1_max_observed_complete_step_growth_bytes: metrics.w1_max_step[rank],
+                overall_high_water_charged_bytes: stats.high_water_charged_bytes,
+                final_raw_level_bytes: metrics.last_obs[rank].raw_level_after_bytes,
+                observer: stats,
+                cases_planned: plan.cases.len(),
+                cases_completed: metrics.cases_completed,
+                total_expected_captures: plan.total_expected_captures_per_rank[rank],
+                total_captures: metrics.last_obs[rank].counters_total.captures,
+                total_hits: metrics.last_obs[rank].counters_total.hits,
+                total_eager_runs: metrics.last_obs[rank].counters_total.eager_runs,
+                total_evictions: metrics.last_obs[rank].counters_total.evictions,
+                total_donor_rekeys: metrics.last_obs[rank].counters_total.donor_rekeys,
+                parity_all_bit_identical: true,
+                note: "diagnostic trial census evidence only; not a production calibration receipt",
+            });
+        }
+        Ok(summaries)
     })
 }
 
@@ -959,7 +1257,34 @@ mod tests {
     }
 
     #[test]
-    fn golden_census_validation_accepts_strict_1rtx_fp8_shape_and_fails_closed_on_violations() -> Result<()> {
+    fn rank_jsonl_path_derivation_preserves_single_rank_and_splits_dual_rank() -> Result<()> {
+        assert_eq!(
+            rank_jsonl_paths(Path::new("/tmp/census.jsonl"), 1)?,
+            vec![PathBuf::from("/tmp/census.jsonl")]
+        );
+        assert_eq!(
+            rank_jsonl_paths(Path::new("/tmp/census.jsonl"), 2)?,
+            vec![
+                PathBuf::from("/tmp/census.rank0.jsonl"),
+                PathBuf::from("/tmp/census.rank1.jsonl"),
+            ]
+        );
+        assert_eq!(
+            rank_jsonl_paths(Path::new("/tmp/run1.dual"), 2)?,
+            vec![
+                PathBuf::from("/tmp/run1.dual.rank0.jsonl"),
+                PathBuf::from("/tmp/run1.dual.rank1.jsonl"),
+            ]
+        );
+        assert!(rank_jsonl_paths(Path::new("relative.jsonl"), 1).is_err());
+        assert!(rank_jsonl_paths(Path::new("relative.jsonl"), 2).is_err());
+        assert!(rank_jsonl_paths(Path::new("/tmp/census.jsonl"), 0).is_err());
+        assert!(rank_jsonl_paths(Path::new("/tmp/census.jsonl"), 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn golden_census_validation_accepts_strict_1rtx_and_2rtx_fp8_shapes_and_fails_closed_on_violations() -> Result<()> {
         let cfg = moe_cfg();
         let dir = tempfile::tempdir()?;
         let jsonl = dir.path().join("census.jsonl");
@@ -982,12 +1307,56 @@ mod tests {
             jsonl_str,
         ])?;
         let req = validate_moe_graph_census_args(&valid, &cfg)?;
+        assert_eq!(req.rtx, 1);
         assert_eq!(req.trial_cap_bytes, 4 << 30);
+        assert_eq!(req.jsonl_paths, vec![jsonl.clone()]);
         assert_eq!(req.max_rows, 4);
         assert!(req.verify_rows.is_empty());
         assert!(req.isolate_captures);
 
-        // FlashNext must fail closed.
+        // Valid strict 2-RTX Dual0Spark whole-layer local (`--attention-placement layers` and `auto`).
+        let dual_jsonl = dir.path().join("dual.jsonl");
+        let dual_jsonl_str = dual_jsonl.to_str().unwrap();
+        for placement in ["layers", "auto"] {
+            let valid_dual = parse_golden(&[
+                "--local-experts",
+                "--device",
+                "0",
+                "--split-device",
+                "1",
+                "--attention-placement",
+                placement,
+                "--prefill-rows",
+                "128",
+                "--pool-tokens",
+                "32768",
+                "--max-context-tokens",
+                "8192",
+                "--slots",
+                "8",
+                "--graph-census-trial-cap",
+                "4GiB",
+                "--graph-census-jsonl",
+                dual_jsonl_str,
+            ])?;
+            let dual_req = validate_moe_graph_census_args(&valid_dual, &cfg)?;
+            assert_eq!(dual_req.rtx, 2);
+            assert_eq!(dual_req.trial_cap_bytes, 4 << 30);
+            assert_eq!(
+                dual_req.jsonl_paths,
+                vec![
+                    dir.path().join("dual.rank0.jsonl"),
+                    dir.path().join("dual.rank1.jsonl"),
+                ]
+            );
+            assert_eq!(dual_req.max_rows, 4);
+            assert!(dual_req.verify_rows.is_empty());
+            assert!(dual_req.isolate_captures);
+            // FlashNext must fail closed on 2-RTX too.
+            assert!(validate_moe_graph_census_args(&valid_dual, &flash_cfg()).is_err());
+        }
+
+        // FlashNext must fail closed on 1-RTX.
         assert!(validate_moe_graph_census_args(&valid, &flash_cfg()).is_err());
 
         // Out-of-bounds caps, disallowed shapes, and conflicting modes all fail closed.
@@ -995,16 +1364,24 @@ mod tests {
             ("zero_cap", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "0", "--graph-census-jsonl", jsonl_str]),
             ("over_4gib_cap", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "4294967297B", "--graph-census-jsonl", jsonl_str]),
             ("5gib_cap", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "5GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_over_4gib_cap", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--prefill-rows", "128", "--graph-census-trial-cap", "5GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("graphs_off", &["--local-experts", "--prefill-rows", "128", "--decode-graphs", "false", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
-            ("dual_rtx", &["--local-experts", "--split-device", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_graphs_off", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--prefill-rows", "128", "--decode-graphs", "false", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
+            ("dual_same_device", &["--local-experts", "--device", "0", "--split-device", "0", "--attention-placement", "layers", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
+            ("dual_heads_placement", &["--local-experts", "--split-device", "1", "--attention-placement", "heads", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
+            ("dual_context_placement", &["--local-experts", "--split-device", "1", "--attention-placement", "context", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("sparks", &["--peers", "10.0.0.1:9870", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_sparks", &["--split-device", "1", "--attention-placement", "layers", "--peers", "10.0.0.1:9870", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("mtp_on", &["--local-experts", "--mtp", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_mtp_on", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--mtp", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("kv_bf16", &["--local-experts", "--gqa-kv-cache", "bf16", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_kv_bf16", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--gqa-kv-cache", "bf16", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("kv_i8", &["--local-experts", "--gqa-kv-cache", "i8", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("kv_i8_i4", &["--local-experts", "--gqa-kv-cache", "i8:i4", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("kv_i4", &["--local-experts", "--gqa-kv-cache", "i4", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("compact_core", &["--local-experts", "--core-view", "k8-compact", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("partial_onboard", &["--local-experts", "--rtx-expert-layers", "20", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_partial_onboard", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--rtx-expert-layers", "20", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("multi_wave", &["--local-experts", "--prefill-rows", "128", "--prefill-waves", "2", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("shared_only", &["--shared-only", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("missing_jsonl", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB"]),
@@ -1029,35 +1406,60 @@ mod tests {
         with_media.engine.planner_media_cache_bytes = 64 << 20;
         assert!(validate_moe_graph_census_args(&with_media, &cfg).is_err());
 
-        // Existing JSONL path refuses overwrite.
+        // Existing JSONL path refuses overwrite (single rank).
         std::fs::write(&jsonl, b"existing\n")?;
         assert!(validate_moe_graph_census_args(&valid, &cfg).is_err());
+
+        // Existing derived rank0 or rank1 JSONL refuses overwrite (dual rank).
+        let valid_dual = parse_golden(&[
+            "--local-experts",
+            "--split-device",
+            "1",
+            "--attention-placement",
+            "layers",
+            "--prefill-rows",
+            "128",
+            "--graph-census-trial-cap",
+            "2GiB",
+            "--graph-census-jsonl",
+            dual_jsonl_str,
+        ])?;
+        let rank1_path = dir.path().join("dual.rank1.jsonl");
+        std::fs::write(&rank1_path, b"existing\n")?;
+        assert!(validate_moe_graph_census_args(&valid_dual, &cfg).is_err());
         Ok(())
     }
 
     #[test]
     fn ordered_census_plan_covers_w1_short_long_qsa_strides_and_optional_extensions() -> Result<()> {
         let cfg = moe_cfg();
+        let owners = vec![0usize; cfg.layers];
         // Phase 2 default target: 32768 pool (512 record pages, 128 units), context 8192, slots 8, 2881 tokens.
         let req = MoeGraphCensusRequest {
+            rtx: 1,
             trial_cap_bytes: 4 << 30,
             jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
+            jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
             max_rows: 4,
             verify_rows: vec![],
             isolate_captures: true,
         };
-        let plan = build_plan(&cfg, 512, 128, 8192, 8, 2881, &req)?;
+        let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req)?;
         assert_eq!(plan.total_segments, 41);
+        assert_eq!(plan.total_segments_per_rank, vec![41]);
         // 4 short W1 base (41 each = 164) + 4 long W1 base (10 each = 40)
         // + 4 short ps128 (10 each = 40) + 4 long ps128/pl32 (10 each = 40) = 284 total unique execs!
         assert_eq!(plan.cases.len(), 16);
         assert_eq!(plan.total_expected_captures, 284);
+        assert_eq!(plan.total_expected_captures_per_rank, vec![284]);
         let base_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1Base).collect();
         assert_eq!(base_cases.len(), 8);
         assert_eq!(base_cases[0].rows(), 1);
         assert!(!base_cases[0].expected_long);
         assert_eq!(base_cases[0].expected_new_captures, 41);
         assert_eq!(base_cases[0].expected_capture_pass_hits, 0);
+        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![41]);
+        assert_eq!(base_cases[0].expected_capture_pass_hits_per_rank, vec![0]);
         assert_eq!(base_cases[4].rows(), 1);
         assert!(base_cases[4].expected_long);
         assert_eq!(base_cases[4].expected_page_stride, 64);
@@ -1074,7 +1476,7 @@ mod tests {
         assert!(plan.cases.iter().all(|c| c.expected_new_captures + c.expected_capture_pass_hits == 41));
 
         // Context 4096 admits only base page_stride=64 without inflating pool.
-        let narrow = build_plan(&cfg, 512, 128, 4096, 8, 2881, &req)?;
+        let narrow = build_plan(&cfg, &owners, 512, 128, 4096, 8, 2881, &req)?;
         assert_eq!(narrow.cases.len(), 8);
         assert_eq!(narrow.total_expected_captures, 204);
 
@@ -1084,7 +1486,7 @@ mod tests {
             verify_rows: vec![2, 4],
             ..req.clone()
         };
-        let ext = build_plan(&cfg, 512, 128, 8192, 8, 2881, &ext_req)?;
+        let ext = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &ext_req)?;
         assert_eq!(
             ext.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::ExtendedDecode).count(),
             8
@@ -1097,10 +1499,101 @@ mod tests {
 
         // Insufficient pool for requested max_rows=16 long cases (needs 16*9=144 > 128 units) fails closed!
         let over_pool = MoeGraphCensusRequest { max_rows: 16, ..req.clone() };
-        assert!(build_plan(&cfg, 512, 128, 8192, 16, 2881, &over_pool).is_err());
+        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &over_pool).is_err());
 
         // Short fixture (< 2140 tokens) fails closed.
-        assert!(build_plan(&cfg, 512, 128, 8192, 8, 2000, &req).is_err());
+        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 8, 2000, &req).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dual_rtx_ordered_census_plan_partitions_segments_and_captures_per_rank() -> Result<()> {
+        let cfg = moe_cfg();
+        let req = MoeGraphCensusRequest {
+            rtx: 2,
+            trial_cap_bytes: 4 << 30,
+            jsonl_path: PathBuf::from("/tmp/dual.jsonl"),
+            jsonl_paths: vec![
+                PathBuf::from("/tmp/dual.rank0.jsonl"),
+                PathBuf::from("/tmp/dual.rank1.jsonl"),
+            ],
+            max_rows: 4,
+            verify_rows: vec![],
+            isolate_captures: true,
+        };
+
+        // 1. Symmetric 20/20 split: rank 0 owns layers 0..20 (5 full) + head = 21 segments;
+        //    rank 1 owns layers 20..40 (5 full) = 20 segments.
+        let sym_owners: Vec<usize> = (0..cfg.layers).map(|l| usize::from(l >= 20)).collect();
+        let plan = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &req)?;
+        assert_eq!(plan.total_segments, 41);
+        assert_eq!(plan.total_segments_per_rank, vec![21, 20]);
+        assert_eq!(plan.cases.len(), 16);
+        // W1Base: rank 0 = 4*21 + 4*5 = 104, rank 1 = 4*20 + 4*5 = 100 (sum 204).
+        // W1QsaStrides: rank 0 = 8*5 = 40, rank 1 = 8*5 = 40 (sum 80).
+        // W1Full total: [144, 140], sum 284.
+        assert_eq!(plan.total_expected_captures, 284);
+        assert_eq!(plan.total_expected_captures_per_rank, vec![144, 140]);
+        let base_cases: Vec<_> = plan.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1Base).collect();
+        assert_eq!(base_cases[0].expected_new_captures_per_rank, vec![21, 20]);
+        assert_eq!(base_cases[0].expected_capture_pass_hits_per_rank, vec![0, 0]);
+        assert_eq!(base_cases[4].expected_new_captures_per_rank, vec![5, 5]);
+        assert_eq!(base_cases[4].expected_capture_pass_hits_per_rank, vec![16, 15]);
+        for case in &plan.cases {
+            for rank in 0..2 {
+                assert_eq!(
+                    case.expected_new_captures_per_rank[rank] + case.expected_capture_pass_hits_per_rank[rank],
+                    plan.total_segments_per_rank[rank],
+                    "case {} rank {rank}",
+                    case.label
+                );
+            }
+            assert_eq!(
+                case.expected_new_captures_per_rank.iter().sum::<u64>(),
+                case.expected_new_captures
+            );
+        }
+
+        // Extended rows (5..=8) + target-only verify widths [2, 4]:
+        // Rank 0 owns the head segment (spec=false), so short verify reuses 1 hit on rank 0
+        // and 0 hits on rank 1! Total: [298, 290], sum 588.
+        let ext_req = MoeGraphCensusRequest {
+            max_rows: 8,
+            verify_rows: vec![2, 4],
+            ..req.clone()
+        };
+        let ext = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &ext_req)?;
+        assert_eq!(ext.total_expected_captures, 588);
+        assert_eq!(ext.total_expected_captures_per_rank, vec![298, 290]);
+        let verify_cases: Vec<_> = ext
+            .cases
+            .iter()
+            .filter(|c| c.group == GraphCensusPhaseGroup::VerifyTargetOnly)
+            .collect();
+        assert_eq!(verify_cases.len(), 4);
+        assert_eq!(verify_cases[0].expected_new_captures_per_rank, vec![20, 20]);
+        assert_eq!(verify_cases[0].expected_capture_pass_hits_per_rank, vec![1, 0]);
+        assert_eq!(verify_cases[2].expected_new_captures_per_rank, vec![5, 5]);
+        assert_eq!(verify_cases[2].expected_capture_pass_hits_per_rank, vec![16, 15]);
+
+        // 2. Asymmetric cut with 0 full-attention layers on rank 0 (cut = 3 -> layers 0,1,2 are GDN;
+        //    first Full layer is layer 3 on rank 1): rank 0 gets 0 new captures / 4 hits on long &
+        //    stride cases while rank 1 gets all 10 full-layer captures.
+        let asym_owners: Vec<usize> = (0..cfg.layers).map(|l| usize::from(l >= 3)).collect();
+        let asym = build_plan(&cfg, &asym_owners, 512, 128, 8192, 8, 2881, &req)?;
+        assert_eq!(asym.total_segments_per_rank, vec![4, 37]);
+        assert_eq!(asym.total_expected_captures, 284);
+        assert_eq!(asym.total_expected_captures_per_rank, vec![16, 268]);
+        let asym_base: Vec<_> = asym.cases.iter().filter(|c| c.group == GraphCensusPhaseGroup::W1Base).collect();
+        assert_eq!(asym_base[0].expected_new_captures_per_rank, vec![4, 37]);
+        assert_eq!(asym_base[4].expected_new_captures_per_rank, vec![0, 10]);
+        assert_eq!(asym_base[4].expected_capture_pass_hits_per_rank, vec![4, 27]);
+
+        // 3. Mismatched or invalid owner vectors fail closed.
+        assert!(build_plan(&cfg, &vec![0; cfg.layers], 512, 128, 8192, 8, 2881, &req).is_err());
+        assert!(build_plan(&cfg, &[0, 1], 512, 128, 8192, 8, 2881, &req).is_err());
+        let non_contiguous: Vec<usize> = (0..cfg.layers).map(|l| l % 2).collect();
+        assert!(build_plan(&cfg, &non_contiguous, 512, 128, 8192, 8, 2881, &req).is_err());
         Ok(())
     }
 
@@ -1187,22 +1680,35 @@ mod tests {
             }
         }
 
-        fn test_obs_config(device: i32) -> ObserverConfig {
+        fn test_obs_config(rank: usize, device: i32) -> ObserverConfig {
             ObserverConfig {
                 session_id: format!("census-session-test-{device}"),
                 family: "qwen4_moe".into(),
                 site: "qwen4_moe.segment".into(),
-                rank: 0,
+                rank,
                 device,
-                device_uuid: "GPU-11111111-2222-3333-4444-555555555555".into(),
+                device_uuid: format!("GPU-11111111-2222-3333-4444-55555555555{rank}"),
                 sm: "sm_120".into(),
                 isolate_captures: true,
             }
         }
 
-        fn sample_summary(stats: ObserverStats) -> GraphCensusSummary {
+        fn sample_summary(rank: usize, owners_count: usize, stats: ObserverStats) -> GraphCensusSummary {
+            let shape = QwenGraphShapeKey::resolve(owners_count, false);
+            let layer_owners = if owners_count == 1 {
+                vec![0; 40]
+            } else {
+                (0..40).map(|l| usize::from(l >= 20)).collect()
+            };
             GraphCensusSummary {
                 status: "ok",
+                shape,
+                rank,
+                owners_count,
+                owned_layers: if owners_count == 1 { 40 } else { 20 },
+                owned_full_layers: if owners_count == 1 { 10 } else { 5 },
+                owned_segments: if owners_count == 1 { 41 } else if rank == 0 { 21 } else { 20 },
+                layer_owners,
                 trial_cap_bytes: 4 << 30,
                 admitted_reserve_bytes: 4 << 30,
                 pool_tokens: 32768,
@@ -1221,8 +1727,8 @@ mod tests {
                 observer: stats,
                 cases_planned: 16,
                 cases_completed: 16,
-                total_expected_captures: 284,
-                total_captures: 284,
+                total_expected_captures: if owners_count == 1 { 284 } else if rank == 0 { 144 } else { 140 },
+                total_captures: if owners_count == 1 { 284 } else if rank == 0 { 144 } else { 140 },
                 total_hits: 0,
                 total_eager_runs: 0,
                 total_evictions: 0,
@@ -1232,20 +1738,26 @@ mod tests {
             }
         }
 
-        // 1. Success path writes exactly one terminal `summary` record and detaches.
+        // 1. Single-rank success path writes one terminal `summary` record and detaches.
         {
             let dev = -324_020;
             let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
             bank.attach_device_for_test(dev, 4 << 30, test_site())?;
             let buf = SharedBuf::default();
-            let session = CensusObserverSession::attach(
-                dev,
+            let sessions = CensusObserverSessions::attach_all(
                 4 << 30,
-                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+                vec![(
+                    0,
+                    dev,
+                    DiagnosticObserver::with_writer(test_obs_config(0, dev), Box::new(buf.clone())),
+                )],
             )?;
             assert!(diagnostic_isolate_captures(dev));
-            let summary = session.finish(Ok(()), |(), stats| Ok(sample_summary(stats)))?;
-            assert_eq!(summary.status, "ok");
+            let summaries = sessions.finish_all(Ok(()), |(), stats| {
+                Ok(vec![sample_summary(0, 1, stats.into_iter().next().unwrap())])
+            })?;
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].status, "ok");
             assert!(!diagnostic_isolate_captures(dev));
             assert!(detach_diagnostic_observer(dev).is_none());
             let rows = parse_lines(&buf);
@@ -1254,20 +1766,23 @@ mod tests {
             assert_eq!(rows[0]["status"], "ok");
         }
 
-        // 2. Body `Err` path detaches once and emits terminal `failure` record.
+        // 2. Single-rank body `Err` path detaches once and emits terminal `failure` record.
         {
             let dev = -324_021;
             let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
             bank.attach_device_for_test(dev, 4 << 30, test_site())?;
             let buf = SharedBuf::default();
-            let session = CensusObserverSession::attach(
-                dev,
+            let sessions = CensusObserverSessions::attach_all(
                 4 << 30,
-                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+                vec![(
+                    0,
+                    dev,
+                    DiagnosticObserver::with_writer(test_obs_config(0, dev), Box::new(buf.clone())),
+                )],
             )?;
-            let err = session
-                .finish(Err::<(), _>(anyhow::anyhow!("body parity mismatch")), |(), stats| {
-                    Ok(sample_summary(stats))
+            let err = sessions
+                .finish_all(Err::<(), _>(anyhow::anyhow!("body parity mismatch")), |(), stats| {
+                    Ok(vec![sample_summary(0, 1, stats.into_iter().next().unwrap())])
                 })
                 .expect_err("body error must propagate");
             assert!(format!("{err:#}").contains("body parity mismatch"));
@@ -1280,19 +1795,22 @@ mod tests {
             assert!(rows[0]["error"].as_str().unwrap().contains("body parity mismatch"));
         }
 
-        // 3. Summary build/serialization error still emits terminal `failure` while file is writable and detaches.
+        // 3. Single-rank summary build/serialization error emits terminal `failure` and detaches.
         {
             let dev = -324_022;
             let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
             bank.attach_device_for_test(dev, 4 << 30, test_site())?;
             let buf = SharedBuf::default();
-            let session = CensusObserverSession::attach(
-                dev,
+            let sessions = CensusObserverSessions::attach_all(
                 4 << 30,
-                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+                vec![(
+                    0,
+                    dev,
+                    DiagnosticObserver::with_writer(test_obs_config(0, dev), Box::new(buf.clone())),
+                )],
             )?;
-            let err = session
-                .finish(Ok(()), |(), _stats| {
+            let err = sessions
+                .finish_all(Ok(()), |(), _stats| {
                     anyhow::bail!("summary serialization failure")
                 })
                 .expect_err("summary error must propagate");
@@ -1305,20 +1823,23 @@ mod tests {
             assert!(rows[0]["error"].as_str().unwrap().contains("summary serialization failure"));
         }
 
-        // 4. Panic inside body triggers Drop guard: observer is detached and terminal `failure` record is written.
+        // 4. Single-rank panic triggers Drop guard: detached and terminal `failure` written.
         {
             let dev = -324_023;
             let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
             bank.attach_device_for_test(dev, 4 << 30, test_site())?;
             let buf = SharedBuf::default();
-            let session = CensusObserverSession::attach(
-                dev,
+            let sessions = CensusObserverSessions::attach_all(
                 4 << 30,
-                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(buf.clone())),
+                vec![(
+                    0,
+                    dev,
+                    DiagnosticObserver::with_writer(test_obs_config(0, dev), Box::new(buf.clone())),
+                )],
             )?;
             assert!(diagnostic_isolate_captures(dev));
             let panicked = catch_unwind(AssertUnwindSafe(move || {
-                let _guard = session;
+                let _guard = sessions;
                 panic!("simulated census panic");
             }));
             assert!(panicked.is_err());
@@ -1331,23 +1852,190 @@ mod tests {
             assert!(rows[0]["error"].as_str().unwrap().contains("panicked"));
         }
 
-        // 5. Unwritable JSONL writer on terminal summary write returns `Err` and still detaches cleanly.
+        // 5. Single-rank unwritable JSONL writer fails closed and still detaches cleanly.
         {
             let dev = -324_024;
             let mut bank: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
             bank.attach_device_for_test(dev, 4 << 30, test_site())?;
-            let session = CensusObserverSession::attach(
-                dev,
+            let sessions = CensusObserverSessions::attach_all(
                 4 << 30,
-                DiagnosticObserver::with_writer(test_obs_config(dev), Box::new(FailingWriter)),
+                vec![(
+                    0,
+                    dev,
+                    DiagnosticObserver::with_writer(test_obs_config(0, dev), Box::new(FailingWriter)),
+                )],
             )?;
             assert!(diagnostic_isolate_captures(dev));
-            let err = session
-                .finish(Ok(()), |(), stats| Ok(sample_summary(stats)))
+            let err = sessions
+                .finish_all(Ok(()), |(), stats| {
+                    Ok(vec![sample_summary(0, 1, stats.into_iter().next().unwrap())])
+                })
                 .expect_err("disk full on summary write must fail closed");
             assert!(format!("{err:#}").contains("simulated disk full"));
             assert!(!diagnostic_isolate_captures(dev));
             assert!(detach_diagnostic_observer(dev).is_none());
+        }
+
+        // 6. Dual-rank success: both devices attach, detach cleanly, and each writes its own summary.
+        {
+            let (d0, d1) = (-324_030, -324_031);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            let mut b1: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            b1.attach_device_for_test(d1, 4 << 30, test_site())?;
+            let (buf0, buf1) = (SharedBuf::default(), SharedBuf::default());
+            let sessions = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(buf0.clone()))),
+                    (1, d1, DiagnosticObserver::with_writer(test_obs_config(1, d1), Box::new(buf1.clone()))),
+                ],
+            )?;
+            assert!(diagnostic_isolate_captures(d0) && diagnostic_isolate_captures(d1));
+            let summaries = sessions.finish_all(Ok(()), |(), stats| {
+                Ok(stats
+                    .into_iter()
+                    .enumerate()
+                    .map(|(r, s)| sample_summary(r, 2, s))
+                    .collect())
+            })?;
+            assert_eq!(summaries.len(), 2);
+            assert_eq!((summaries[0].rank, summaries[1].rank), (0, 1));
+            assert!(!diagnostic_isolate_captures(d0) && !diagnostic_isolate_captures(d1));
+            assert!(detach_diagnostic_observer(d0).is_none() && detach_diagnostic_observer(d1).is_none());
+            for (rank, dev, buf) in [(0, d0, &buf0), (1, d1, &buf1)] {
+                let rows = parse_lines(buf);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["record_kind"], "summary");
+                assert_eq!(rows[0]["status"], "ok");
+                assert_eq!(rows[0]["rank"], rank);
+                assert_eq!(rows[0]["device"], dev);
+                assert_eq!(rows[0]["shape"], "dual_0spark");
+            }
+        }
+
+        // 7. Dual-rank body error detaches BOTH devices and writes terminal `failure` to BOTH.
+        {
+            let (d0, d1) = (-324_032, -324_033);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            let mut b1: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            b1.attach_device_for_test(d1, 4 << 30, test_site())?;
+            let (buf0, buf1) = (SharedBuf::default(), SharedBuf::default());
+            let sessions = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(buf0.clone()))),
+                    (1, d1, DiagnosticObserver::with_writer(test_obs_config(1, d1), Box::new(buf1.clone()))),
+                ],
+            )?;
+            let err = sessions
+                .finish_all(Err::<(), _>(anyhow::anyhow!("rank1 parity drift")), |(), stats| {
+                    Ok(stats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, s)| sample_summary(r, 2, s))
+                        .collect())
+                })
+                .expect_err("dual body error must propagate");
+            assert!(format!("{err:#}").contains("rank1 parity drift"));
+            assert!(!diagnostic_isolate_captures(d0) && !diagnostic_isolate_captures(d1));
+            assert!(detach_diagnostic_observer(d0).is_none() && detach_diagnostic_observer(d1).is_none());
+            for buf in [&buf0, &buf1] {
+                let rows = parse_lines(buf);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["record_kind"], "failure");
+                assert!(rows[0]["error"].as_str().unwrap().contains("rank1 parity drift"));
+            }
+        }
+
+        // 8. Dual-rank panic triggers Drop guard on BOTH ranks.
+        {
+            let (d0, d1) = (-324_034, -324_035);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            let mut b1: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            b1.attach_device_for_test(d1, 4 << 30, test_site())?;
+            let (buf0, buf1) = (SharedBuf::default(), SharedBuf::default());
+            let sessions = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(buf0.clone()))),
+                    (1, d1, DiagnosticObserver::with_writer(test_obs_config(1, d1), Box::new(buf1.clone()))),
+                ],
+            )?;
+            assert!(diagnostic_isolate_captures(d0) && diagnostic_isolate_captures(d1));
+            let panicked = catch_unwind(AssertUnwindSafe(move || {
+                let _guard = sessions;
+                panic!("simulated dual census panic");
+            }));
+            assert!(panicked.is_err());
+            assert!(!diagnostic_isolate_captures(d0) && !diagnostic_isolate_captures(d1));
+            assert!(detach_diagnostic_observer(d0).is_none() && detach_diagnostic_observer(d1).is_none());
+            for buf in [&buf0, &buf1] {
+                let rows = parse_lines(buf);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["record_kind"], "failure");
+                assert!(rows[0]["error"].as_str().unwrap().contains("panicked"));
+            }
+        }
+
+        // 9. Partial attach failure (rank 0 attaches, rank 1 has no graph cache):
+        //    rank 0 is rolled back, detached, and receives a terminal `failure` record.
+        {
+            let (d0, d1_missing) = (-324_036, -324_037);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            let (buf0, buf1) = (SharedBuf::default(), SharedBuf::default());
+            let err = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(buf0.clone()))),
+                    (1, d1_missing, DiagnosticObserver::with_writer(test_obs_config(1, d1_missing), Box::new(buf1))),
+                ],
+            )
+            .err()
+            .expect("missing rank 1 graph cache must fail attach_all");
+            assert!(format!("{err:#}").contains(&format!("device {d1_missing}")));
+            assert!(!diagnostic_isolate_captures(d0));
+            assert!(detach_diagnostic_observer(d0).is_none());
+            let rows = parse_lines(&buf0);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["record_kind"], "failure");
+            assert!(rows[0]["error"].as_str().unwrap().contains(&format!("device {d1_missing}")));
+        }
+
+        // 10. Dual-rank writer failure on rank 0 fails closed, detaches BOTH, and emits `failure` on rank 1.
+        {
+            let (d0, d1) = (-324_038, -324_039);
+            let mut b0: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            let mut b1: GraphBank<String, u64> = GraphBank::with_family("qwen4_moe");
+            b0.attach_device_for_test(d0, 4 << 30, test_site())?;
+            b1.attach_device_for_test(d1, 4 << 30, test_site())?;
+            let buf1 = SharedBuf::default();
+            let sessions = CensusObserverSessions::attach_all(
+                4 << 30,
+                vec![
+                    (0, d0, DiagnosticObserver::with_writer(test_obs_config(0, d0), Box::new(FailingWriter))),
+                    (1, d1, DiagnosticObserver::with_writer(test_obs_config(1, d1), Box::new(buf1.clone()))),
+                ],
+            )?;
+            let err = sessions
+                .finish_all(Ok(()), |(), stats| {
+                    Ok(stats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, s)| sample_summary(r, 2, s))
+                        .collect())
+                })
+                .expect_err("rank 0 summary write failure must fail closed");
+            assert!(format!("{err:#}").contains("simulated disk full"));
+            assert!(!diagnostic_isolate_captures(d0) && !diagnostic_isolate_captures(d1));
+            assert!(detach_diagnostic_observer(d0).is_none() && detach_diagnostic_observer(d1).is_none());
+            let rows1 = parse_lines(&buf1);
+            assert_eq!(rows1.len(), 1);
+            assert_eq!(rows1[0]["record_kind"], "failure");
+            assert!(rows1[0]["error"].as_str().unwrap().contains("simulated disk full"));
         }
 
         Ok(())

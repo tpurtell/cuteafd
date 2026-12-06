@@ -1562,14 +1562,19 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
-    /// Physical CUDA ordinal of rank 0 (sole attention owner for 1-RTX shapes).
-    pub(super) fn primary_device_id(&self) -> Result<i32> {
-        ensure!(
-            self.gdn_banks.len() == 1,
-            "Qwen4 MoE graph census requires a single attention owner (got {})",
-            self.gdn_banks.len()
-        );
-        Ok(self.gdn_banks[0].device.id)
+    /// Physical CUDA ordinals of every attention owner rank (`[d0]` for 1-RTX, `[d0, d1]` for 2-RTX).
+    pub(super) fn owner_device_ids(&self) -> Vec<i32> {
+        self.gdn_banks.iter().map(|bank| bank.device.id).collect()
+    }
+
+    /// Whole-layer attention owner rank (`0` or `1`) of every loaded target layer.
+    pub(super) fn layer_owners(&self) -> Vec<usize> {
+        self.state_map.layers.iter().map(|home| home.owner).collect()
+    }
+
+    /// Count of currently retained graph executables per attention owner rank.
+    pub(super) fn captured_graphs_per_rank(&self) -> Vec<usize> {
+        self.graphs.borrow().iter().map(|bank| bank.len()).collect()
     }
 
     pub(super) fn census_state_buffers(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
@@ -1607,11 +1612,11 @@ impl<'a> Qwen4Engine<'a> {
 
     pub(super) fn verify_graphed_greedy(&self, logits: &DeviceLogits, graphed: &[f32], rows: usize) -> Result<()> {
         let (ids, statuses) = logits.greedy.context("Qwen graphed greedy selection missing")?;
-        let device = self.library.cuda_get_device()?;
+        let device = self.gdn_banks[0].device.id;
         let mut selected = vec![0u8; rows * 4];
         let mut status = vec![0u8; rows * 4];
         for (ptr, bytes) in [(ids, &mut selected), (statuses, &mut status)] {
-            self.rank_streams[self.active_owner.get()].copy_d2h(bytes, cuteafd_ffi::CuteafdDeviceBuffer {
+            self.rank_streams[0].copy_d2h(bytes, cuteafd_ffi::CuteafdDeviceBuffer {
                 ptr: ptr.cast_mut(), bytes: rows * 4, device_id: device, ..Default::default()
             })?;
         }
