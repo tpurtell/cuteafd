@@ -1449,6 +1449,35 @@ def test_expanded_channel_siblings_keep_explicit_contract_and_row128_fallback(ex
     assert 'layer.kda_channel && !self.precise_attention(layer)' in engine
 
 
+def test_qwen4_live_exports_match_exact_layer_abis(exporter, monkeypatch):
+    from live_programs import append_live_programs
+
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "QWEN38_FLASH_NEXT", GEOMETRY, raising=False)
+    ctx = types.SimpleNamespace(geometries=("qwen4",), decode_rows=64, prefill_rows=4096,
+                                args=types.SimpleNamespace(context_split_only=False), max_context=262144,
+                                geometry_context=lambda family, maximum: maximum)
+    base = {stem: thunk for stem, _, _, thunk in exporter.qwen4_programs(GEOMETRY, 64, 4096, 262144)}
+    work = []
+    append_live_programs(work, ("qwen4",), ctx)
+    assert len(work) == len({item[1] for item in work}) == 26
+    for family, stem, op, params, thunk in work:
+        assert family == "qwen4" and stem.endswith("_live")
+        assert op in {"hc_pre", "hc_post_pre", "hc_post", "ple", "attn_post", "gdn", "index_topk",
+                      "attn_projection", "attn_o", "index_expand", "sparse_gqa"}
+        module, fn, args, kw = thunk()
+        exact_module, exact_fn, exact_args, exact_kw = base[stem.removesuffix("_live")]()
+        assert (module, fn, args) == (exact_module, exact_fn, exact_args)
+        assert params["live_rows"] and kw.pop("live_rows") is True
+        if op == "sparse_gqa" and "kv_format" not in exact_kw:
+            assert kw.pop("kv_format") == "bf16"
+        assert kw == exact_kw
+    ctx.args.context_split_only = True
+    untouched = []
+    append_live_programs(untouched, ("qwen4",), ctx)
+    assert untouched == []
+
+
 def test_glmf_live_rows_export_lists_stay_additive_and_set_live_rows(exporter):
     import live_programs
     import live_programs.glmf as glmf_live

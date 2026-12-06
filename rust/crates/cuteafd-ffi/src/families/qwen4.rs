@@ -18,7 +18,7 @@ pub fn integer_record_name(name: &str) -> Result<Option<(GqaRowIntKvLayout, Opti
     } else {
         return Ok(None);
     };
-    if tag == "fp8" { return Ok(None); }
+    if matches!(tag, "fp8" | "fp8_live") { return Ok(None); }
     let layout = GqaRowIntKvLayout::ALL.into_iter().find(|layout| layout.program_tag() == tag)
         .with_context(|| format!("{name}: unknown sparse KV record tag {tag}"))?;
     Ok(Some((layout, capacity)))

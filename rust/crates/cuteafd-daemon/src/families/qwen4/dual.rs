@@ -18,7 +18,8 @@ impl Opened {
         let devices = [args.device, peer].map(|id| Device { library: &self.library, id });
         let _entry = devices[0].enter()?;
         for rank in 0..2 { devices[rank].run(|| self.library.cuda_enable_peer(devices[1-rank].id))?; }
-        let selected = |name: &str| super::programs::selected(self.cfg.architecture, name, args.kv_format);
+        let selected = |name: &str| super::programs::selected(self.cfg.architecture, name, args.kv_format)
+            && (!name.ends_with("_live") || args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On);
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {
@@ -180,6 +181,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(&self.library, self.cfg.clone(), model, ple, &owners,
             &engine_ranks, context, args.prefill_rows, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
+        engine.configure_buckets(args.decode_graph_buckets)?;
         engine.prefill_shape = args.prefill_shape()?;
         engine.attention_plan = plan;
         engine.spark_bf16 = self.spark_bf16();

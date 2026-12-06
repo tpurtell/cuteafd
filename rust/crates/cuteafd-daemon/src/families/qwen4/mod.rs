@@ -35,6 +35,9 @@ pub(crate) struct EngineArgs {
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Bucket target graph rows on builds with matching live kernels. Auto awaits qualification.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Checkpoint snapshot (coordinator weights, PLE table, config, tokenizer).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -261,6 +264,8 @@ impl EngineArgs {
 
     pub(super) fn resolved_prefill_for(&self, arch: Qwen4Architecture)
         -> Result<cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan> {
+        ensure!(arch != Qwen4Architecture::Moe || self.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
+            "Qwen4 MoE bucketed decode requires the live core program inventory");
         use cuteafd_loader::plan::family::Family;
         use cuteafd_loader::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
         let ranks = self.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
@@ -1125,7 +1130,8 @@ impl Opened {
         }
         // The family's own programs (`qwen4_*`), sampled as the runtime inventory: the image also carries
         // every other family's modules, which Qwen never launches.
-        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format);
+        let selected = |name: &str| programs::selected(self.cfg.architecture, name, args.kv_format)
+            && (!name.ends_with("_live") || args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On);
         let device = self.library.cuda_get_device()?;
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &[device], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
             let (loaded, skipped) = programs.load_matching(|name| selected(name))?;
@@ -1137,7 +1143,7 @@ impl Opened {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let with_mtp = args.mtp > 0 && layers == self.cfg.layers;
         let attention_plan = attention_plan(args, with_mtp)?;
-        let programs = programs.with_attention_plan(attention_plan, |name| selected(name))?;
+        let programs = programs.with_attention_plan(attention_plan, |name| programs::selected(self.cfg.architecture, name, args.kv_format))?;
         if let Some(manifest) = &mut manifest_json {
             cuteafd_loader::families::qwen4::select_record_manifest(manifest, args.kv_format);
             if let Some(entries) = manifest["programs"].as_array_mut() {
@@ -1247,6 +1253,7 @@ impl Opened {
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, pages, args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
+        engine.configure_buckets(args.decode_graph_buckets)?;
         engine.prefill_shape = prefill_shape;
         engine.attention_plan = attention_plan;
         engine.spark_bf16 = self.spark_bf16();

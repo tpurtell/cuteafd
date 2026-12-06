@@ -243,6 +243,12 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `SPARK_DECODE_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per decode wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
 | `ENGRAM_WARM` | V4.1 | `ENGRAM_WARM=on` (unset = off) | After readiness, reads both Engram tables into page cache on a background thread so per-token table reads hit RAM on stores with slow random reads. Unmeasured. | Host page cache equal to the table bytes (about 203 GB for the official checkpoint), reclaimable; skipped when free memory is below the tables plus 16 GiB. |
 
+Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
+qualification with the `qwen4` live AOT exports. The selected weights and KV layout
+must have matching live programs on each attention owner. Target layer graphs use the
+shared bucket ladder. Embedding and PLE gathers, experts, MTP and logits use live token
+counts. Both `auto` and `off` select exact rows while Qwen qualification is pending.
+
 For ERNIE 5.5 Flash qualification, the six MLA-DSA layers accept
 `MLA_KV_CACHE=fp8`, `bf16`, `i8:i8`, `i4` or `i4:i8` in addition to the
 `i8` default. The ERNIE section lists record sizes and layer ownership.
