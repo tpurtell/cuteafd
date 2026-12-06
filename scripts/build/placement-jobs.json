@@ -18,7 +18,7 @@
     "--dense-trellis-families",
     "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f",
     "--live-rows",
-    "ernie55f",
+    "glmf,ernie55f",
     "--exlr8-family",
     "glm,glmf",
     "--exlr8-role",
