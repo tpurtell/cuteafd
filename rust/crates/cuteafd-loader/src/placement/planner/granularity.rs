@@ -229,6 +229,72 @@ pub fn fixed_request_tails(components: &mut Vec<Component>, maximum: u64, skip: 
     Ok(())
 }
 
+/// The sub-MiB request group's shared-block rounding on every coordinator GPU.
+///
+/// Requests at or below one MiB share driver blocks across owners, so a
+/// device's live small requests `S` commit one rounding, `round(S) - S`: the
+/// allocation ledger's `Granularity::pooled_small_tail`, which the Ready check
+/// measures. [`GranularityEvidence::IndependentLarge`] owners leave their small
+/// requests to this charge; a [`GranularityEvidence::Forecast`] owner already
+/// rounds its own. An owner no tail backs counts when it is one fixed request
+/// at or below one MiB. `components` must be one complete placement selection
+/// (every component that selection activates), because the rounding is not
+/// additive across owner groups. Returns one allowance per device and phase,
+/// each live in exactly that phase.
+pub fn pooled_small_request_tails(components: &[&Component], order: PhaseOrder, maximum: u64)
+    -> Result<Vec<Component>, Refusal> {
+    let mut backed = BTreeSet::new();
+    let mut small = Vec::<(Location, Lifetime, u64)>::new();
+    for component in components {
+        let ComponentKind::AllocationGranularity(owner) = &component.kind else { continue };
+        backed.extend(owner.backings.iter().map(|backing| backing.backing.clone()));
+        if owner.evidence == GranularityEvidence::IndependentLarge {
+            small.extend(owner.requests().into_iter().filter(|&bytes| bytes <= SMALL)
+                .map(|bytes| (owner.location, owner.lifetime, bytes)));
+        }
+    }
+    for component in components {
+        let ComponentKind::Allocation { template, offset: None, deferred: false, .. } = &component.kind
+            else { continue };
+        if template.view.is_some() || backed.contains(&template.id)
+            || !matches!(template.location, Location { device: Device::Coordinator(_), domain: Domain::Device }) {
+            continue;
+        }
+        let [piece] = &component.bytes.0[..] else { continue };
+        if piece.bytes_per_page == 0 && piece.granularity == 1 && (1..=SMALL).contains(&piece.bytes_at_first) {
+            small.push((template.location, template.lifetime, piece.bytes_at_first));
+        }
+    }
+    let locations = small.iter().map(|&(location, ..)| location).collect::<BTreeSet<_>>();
+    let mut tails = Vec::new();
+    for location in locations {
+        for &phase in order.phases() {
+            let live = small.iter().filter(|&&(at, lifetime, _)| at == location && lifetime.contains(phase, order))
+                .map(|&(.., bytes)| bytes).collect::<Vec<_>>();
+            let requested = sum_requests(live.iter().copied())?;
+            let bytes = round(requested)? - requested;
+            if bytes == 0 { continue; }
+            let Device::Coordinator(gpu) = location.device else { unreachable!("filtered to coordinator devices") };
+            tails.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(bytes, maximum),
+                kind: ComponentKind::Allowance(Allowance {
+                    location,
+                    bytes,
+                    lifetime: Lifetime { first: phase, last: phase },
+                    source: format!("{SUB_MIB_POOL_GROUP}/gpu{gpu} ({} requests, {requested} B; \
+                        SM120 driver/runtime13020 LAZY, #1454 2026-11-08)", live.len()),
+                    assumed: false,
+                }),
+            });
+        }
+    }
+    Ok(tails)
+}
+
+/// Source prefix of [`pooled_small_request_tails`] allowances.
+pub const SUB_MIB_POOL_GROUP: &str = "sub-MiB request pool rounding";
+
 /// One immutable SM120 arena request, its resident-weight claim and its single
 /// separately named backing tail. Replaces payload/padding/old request forecasts;
 /// callers must not retain those charges or apply this model to Spark storage.
@@ -284,6 +350,55 @@ mod tests {
         // Dense load plus four copies coexist with cache/lane streams.
         assert_eq!(cuda_stream_slab_bytes(7)?, 2 * PAGE);
         assert!(cuda_stream_slab_bytes(u64::MAX).is_err());
+        Ok(())
+    }
+
+    /// Ergo witness r8 rtx1 at Ready (2026-12-06): IndependentLarge owners
+    /// leave 187,648 B of sub-MiB requests (MXFP4 row identity 11,008 + TP2
+    /// control 176,640), and the head GPU's selector and sampler add 731,904 B
+    /// of sub-MiB planes (their two 2 MiB masks are block-exact). The ledger
+    /// measured exactly round(919,552) - 919,552 = 1,177,600 B beyond the
+    /// tracked owners, large tails, stream slabs and sampled baseline.
+    #[test]
+    fn pooled_small_tail_rounds_each_phase_live_group_once() -> Result<(), Refusal> {
+        let gpu = Location::coordinator(1);
+        let serving = Lifetime { first: Phase::Warmup, last: Phase::Growth };
+        let owner = |id: &str, bytes: u64, lifetime: Lifetime| Component::allocation(
+            Allocation::buffer(id, gpu, bytes, lifetime, Category::Workspace, "test"),
+            ByteCurve::fixed(bytes, 8), false, 8);
+        let tailed = |id: &str, requests: Vec<u64>| exact_owner_tail(format!("{id}.tail"), id.into(), gpu,
+            Lifetime::RESIDENT, requests, 8).map(Option::unwrap);
+        let workspace = [11_008, 36_115_792];
+        let exchange = [32 << 20, 176_640 - 256, 256, 3 << 19];
+        let components = vec![
+            owner("workspace", workspace.iter().sum(), Lifetime::RESIDENT), tailed("workspace", workspace.into())?,
+            owner("exchange", exchange.iter().sum(), Lifetime::RESIDENT), tailed("exchange", exchange.into())?,
+            owner("selector.output", 768, serving),
+            owner("selector.sampler.mask_device", 2 << 20, serving),
+            owner("selector.sampler.planes", 731_136, serving),
+            // A forecast owner rounds its own small requests; never pooled again.
+            owner("arena", 4096, Lifetime::RESIDENT),
+            allocation_granularity_component(AllocationGranularity { id: "arena.tail".into(), location: gpu,
+                lifetime: Lifetime::RESIDENT, evidence: GranularityEvidence::Forecast,
+                backings: vec![GranularityBacking { backing: "arena".into(), requests: vec![4096] }] }, 8)?,
+            // Other devices and pinned staging never enter this device's pool.
+            Component::allocation(Allocation::buffer("pinned", Location::PINNED, 4096, Lifetime::RESIDENT,
+                Category::Staging, "test"), ByteCurve::fixed(4096, 8), false, 8),
+        ];
+        let tails = pooled_small_request_tails(&components.iter().collect::<Vec<_>>(),
+            PhaseOrder::TARGET_THEN_DRAFT, 8)?;
+        let charged = tails.iter().map(|tail| match &tail.kind {
+            ComponentKind::Allowance(a) => {
+                assert_eq!((a.location, a.lifetime.first), (gpu, a.lifetime.last));
+                assert!(a.source.starts_with(SUB_MIB_POOL_GROUP) && a.source.contains("/gpu1 ("), "{}", a.source);
+                assert_eq!(tail.bytes, ByteCurve::fixed(a.bytes, 8));
+                (a.lifetime.first, a.bytes)
+            }
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>();
+        let load = (2 << 20) - 187_648;
+        assert_eq!(charged, [(Phase::Load, load), (Phase::PostTargetKv, load), (Phase::DraftLoad, load),
+            (Phase::Warmup, 1_177_600), (Phase::Ready, 1_177_600), (Phase::Growth, 1_177_600)]);
         Ok(())
     }
 

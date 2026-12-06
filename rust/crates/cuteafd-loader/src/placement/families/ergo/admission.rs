@@ -369,8 +369,10 @@ fn buffer(
 
 /// SM120 backing tail of one Ergo device owner whose runtime requests are
 /// exactly `requests` (one entry per `cudaMalloc` the engine makes for it).
-/// Requests at or below one MiB share driver blocks and add nothing; the
-/// payload owner keeps its exact bytes.
+/// Requests at or below one MiB add nothing here; the payload owner keeps its
+/// exact bytes. A multi-request owner with sub-MiB pieces keeps its list even
+/// at zero slack (block-aligned large requests), because the device's pooled
+/// sub-MiB rounding (`pooled_small_request_cases`) prices those pieces.
 fn backing_tail(
     id: &str,
     location: Location,
@@ -381,7 +383,18 @@ fn backing_tail(
     if requests.iter().all(|&bytes| bytes == 0) {
         return Ok(None);
     }
-    exact_owner_tail(format!("{id}.tail"), id.into(), location, lifetime, requests, maximum)
+    let pooled = requests.len() > 1 && requests.iter().any(|&bytes| bytes <= SM120_SHARED_REQUEST_BYTES);
+    let owner = AllocationGranularity {
+        id: format!("{id}.tail"),
+        location,
+        lifetime,
+        backings: vec![GranularityBacking { backing: id.into(), requests }],
+        evidence: GranularityEvidence::IndependentLarge,
+    };
+    if owner.bytes()? == 0 && !pooled {
+        return Ok(None);
+    }
+    allocation_granularity_component(owner, maximum).map(Some)
 }
 
 /// A device owner the engine allocates as exactly one request of its bytes,
@@ -423,6 +436,28 @@ fn single_request_tails(components: &[Component], maximum: u64) -> Result<Vec<Co
         }
     }
     Ok(tails)
+}
+
+/// Each Ergo selection (one embedding home and one onboard count) is the
+/// unconditional case plus that home's and that count's cases. Its sub-MiB
+/// requests share driver blocks, so the shared rounding is priced over the
+/// whole selection, never per case (`pooled_small_request_tails`).
+fn pooled_small_request_cases(cases: &[Case<Vec<Component>>], maximum: u64)
+    -> Result<Vec<Case<Vec<Component>>>, Refusal> {
+    let of = |pick: fn(&When) -> bool| cases.iter()
+        .filter(move |case| matches!(case.when.as_slice(), [when] if pick(when)));
+    let base = cases.iter().filter(|case| case.when.is_empty()).flat_map(|case| &case.value);
+    let mut pooled = Vec::new();
+    for home in of(|when| matches!(when, When::Embedding(_))) {
+        for count in of(|when| matches!(when, When::Onboard(_))) {
+            let selection = base.clone().chain(&home.value).chain(&count.value).collect::<Vec<_>>();
+            let value = pooled_small_request_tails(&selection, PhaseOrder::TARGET_THEN_DRAFT, maximum)?;
+            if !value.is_empty() {
+                pooled.push(Case { when: [home.when.as_slice(), count.when.as_slice()].concat(), value });
+            }
+        }
+    }
+    Ok(pooled)
 }
 
 /// The packed full-layer KV pool: one request of `stride` bytes per page.
@@ -1460,6 +1495,8 @@ impl<'a> ProductionInput<'a> {
             });
         }
 
+        cases.extend(pooled_small_request_cases(&cases, maximum_pages)?);
+
         let recipe = ErgoRecipe {
             cfg,
             first_routed,
@@ -1977,7 +2014,8 @@ mod tests {
         let expect_tail = |id: &str, requests: Vec<u64>| {
             let slack = independent_backing_slack(requests.iter().copied()).unwrap();
             let listed = tails(id);
-            if slack == 0 {
+            // Zero-slack lists stay only to carry sub-MiB pieces to the pool.
+            if slack == 0 && !(requests.len() > 1 && requests.iter().any(|&b| b <= 1 << 20)) {
                 assert!(listed.is_empty(), "{id} tailed with zero slack");
             } else {
                 assert_eq!(listed, vec![requests], "{id} backing tail");
@@ -2033,6 +2071,9 @@ mod tests {
                 expect_tail(&arena.id, vec![arena.bytes]);
                 let partial = owner(&format!("ergo.local_partials.{gpu}.{count}")).unwrap().1;
                 let slot = local_partial_bytes(&cfg, 1024) as u64;
+                // Listed even when the slots are block-aligned: the two sub-MiB
+                // route-ID peer slots belong to the device's pooled rounding.
+                assert_eq!(tails(&partial.id).len(), 1, "{} request list", partial.id);
                 for requests in tails(&partial.id) {
                     assert_eq!(requests.iter().sum::<u64>(), partial.bytes);
                     assert_eq!(requests.iter().filter(|&&b| b == slot).count(), 3, "local + two TP2 partial slots");
@@ -2083,9 +2124,39 @@ mod tests {
             PrefillShape { rows: 1024, waves: 1 }, Operation::Serving,
             Some(ResidentWeights(512 * GIB)), SparkReplyFormats::default())).err().expect("checkpoint-limit domain");
         assert_eq!(refused, invalid("invalid extent or empty domain"));
+        // Witness r8: every sub-MiB request of one selection (embedding home x
+        // onboard count) shares SM120 driver blocks, so each selection carries
+        // one pooled rounding per device and phase. From Warmup the head GPU's
+        // pool also holds the selector and sampler planes at or below one MiB.
+        let single_when = |pick: fn(&When) -> bool| prepared.recipe.cases.iter()
+            .filter(|c| matches!(c.when.as_slice(), [when] if pick(when))).count();
+        let pooled = prepared.recipe.cases.iter()
+            .filter(|c| matches!(c.when.as_slice(), [When::Embedding(_), When::Onboard(_)])).collect::<Vec<_>>();
+        assert_eq!(pooled.len(), single_when(|w| matches!(w, When::Embedding(_)))
+            * single_when(|w| matches!(w, When::Onboard(_))));
+        let head_small = all.iter().filter_map(|c| match &c.kind {
+            ComponentKind::Allocation { template, .. } if template.id.starts_with("selector.")
+                && template.location == Location::coordinator(1) && template.bytes <= 1 << 20 => Some(template.bytes),
+            _ => None,
+        }).sum::<u64>();
+        assert!(head_small > 0);
+        for case in &pooled {
+            let pool = |gpu: u8, phase: Phase| case.value.iter().find_map(|c| match &c.kind {
+                ComponentKind::Allowance(a) if a.location == Location::coordinator(gpu) && a.lifetime.first == phase => {
+                    let requested: u64 = a.source.split("requests, ").nth(1)?.split(" B;").next()?.parse().ok()?;
+                    assert_eq!(a.bytes, requested.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) - requested);
+                    Some(requested)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("gpu{gpu} {phase:?} pooled rounding in {:?}", case.when));
+            assert_eq!(pool(1, Phase::Ready) - pool(1, Phase::Load), head_small, "{:?}", case.when);
+            assert_eq!(pool(0, Phase::Ready), pool(0, Phase::Load), "{:?}", case.when);
+        }
         // The planned tails validate and admit.
         let admitted = admit(prepared, 1024);
         assert_eq!(admitted.placement.onboard_layers, 12);
+        assert!(admitted.solved.items(Location::coordinator(1)).unwrap().iter()
+            .any(|item| item.group.starts_with(SUB_MIB_POOL_GROUP)), "Ready charges the head GPU's pooled rounding");
         for gpu in 0..2u8 {
             assert!(!admitted.solved.items(Location::coordinator(gpu)).unwrap().iter()
                 .any(|item| item.group.contains("Ergo target head") || item.group.contains("ergo/blas")),
