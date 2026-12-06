@@ -869,6 +869,20 @@ fn query_cycle(requests: &[ServingRequest<'_>]) -> crate::shared::decode_graph::
     } else { crate::shared::decode_graph::device::Cycle::Decode }
 }
 
+/// Bucketed decode orders each rank's live count (`DecodeStepHeader`) on its
+/// decode stream before the step's first launch, eager or replayed; the bucket
+/// is the same `row_key` the sections look up.
+fn upload_step_headers<P>(storage: &Storage<'_>, graphs: &[Graphs<'_, P>], rows: usize, captured: bool,
+    requests: &[ServingRequest<'_>]) -> Result<()> {
+    if !graphs.iter().any(Graphs::buckets) { return Ok(()); }
+    ensure!(graphs.iter().all(Graphs::buckets), "MiniMax bucketed decode graphs differ between ranks");
+    let bucket = if captured { graphs[0].row_key(rows)? } else { rows };
+    let spec = matches!(query_cycle(requests), crate::shared::decode_graph::device::Cycle::Verify);
+    let state = storage.requests.borrow();
+    for rank in &state.ranks { rank.step_header.upload(rows, bucket, spec)?; }
+    Ok(())
+}
+
 fn decode_section(captured: bool, bucket: usize, live: usize,
     graph: impl FnOnce(usize) -> Result<()>, eager: impl FnOnce(usize) -> Result<()>) -> Result<()> {
     if captured { graph(bucket) } else { eager(live) }
@@ -973,6 +987,7 @@ impl<'a> ServingPrefill<'a> {
         validate_execution_streams(storage)?;
         let rows = validate_native_queries(schedule, requests)?;
         ensure!(graphs.len() == storage.ranks.len(), "MiniMax decode graph rank count differs");
+        upload_step_headers(storage, graphs, rows, captured, requests)?;
         if storage.heads.is_some() { return self.decode_heads(storage, cfg, schedule, requests, rows, graphs, captured); }
         if storage.split.is_some() { return self.decode_split(storage, cfg, schedule, requests, rows, graphs, captured); }
         let graphs = &mut graphs[0];

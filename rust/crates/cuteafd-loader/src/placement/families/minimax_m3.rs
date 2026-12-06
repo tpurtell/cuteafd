@@ -109,6 +109,8 @@ pub enum Owner {
     Cache { gpu: usize },
     DecodeTable { gpu: usize },
     DecodeTokenIds { gpu: usize },
+    /// Per-rank 16-byte `DecodeStepHeader` (`*d_live_rows`) for bucketed decode graphs.
+    DecodeStepHeader { gpu: usize },
     Rope { gpu: usize },
     Decode { gpu: usize },
     Unit { gpu: usize, slot: u64 },
@@ -130,6 +132,7 @@ impl Owner {
             Self::Cache { gpu } => format!("minimax.cache.{gpu}"),
             Self::DecodeTable { gpu } => format!("minimax.cache.{gpu}.decode_table"),
             Self::DecodeTokenIds { gpu } => format!("minimax.decode.token_ids.{gpu}"),
+            Self::DecodeStepHeader { gpu } => format!("minimax.decode.step_header.{gpu}"),
             Self::Rope { gpu } => format!("minimax.rope.{gpu}"),
             Self::Decode { gpu } => format!("minimax.decode.{gpu}"),
             Self::Unit { gpu, slot } => format!("minimax.unit.{gpu}.{slot}"),
@@ -472,6 +475,9 @@ pub fn layer_owners(layers: usize, gpus: usize) -> Vec<u8> {
 }
 
 /// One allocation; zero bytes charge nothing.
+/// `cuteafd_decode_step.h`: one 16-byte header per rank, `live_rows` at offset 0.
+pub const STEP_HEADER_BYTES: u64 = 16;
+
 fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category,
     group: &str, maximum: u64) -> Option<Component> {
     (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
@@ -673,6 +679,14 @@ impl MiniMaxInputs {
             Category::Workspace, "decode token IDs", maximum));
         out.extend(buffer(format!("{token_ids}.upload"), Location::PINNED, token_bytes, Lifetime::TARGET,
             Category::Staging, "decode token IDs ordered H2D staging", maximum));
+        // Each rank's decode stream reads its own live row count (`DecodeStepHeader`) on device.
+        for gpu in 0..self.gpus {
+            let header = Owner::DecodeStepHeader { gpu }.id();
+            out.extend(buffer(header.clone(), Location::coordinator(gpu as u8), STEP_HEADER_BYTES,
+                Lifetime::TARGET, Category::Workspace, "decode step header", maximum));
+            out.extend(buffer(format!("{header}.upload"), Location::PINNED, STEP_HEADER_BYTES,
+                Lifetime::TARGET, Category::Staging, "decode step header ordered H2D staging", maximum));
+        }
         for gpu in 0..self.gpus { out.extend(self.rank_execution_components(gpu, maximum)?); }
         for owner in self.host_prefix.allocations("host.prefix", serving::ServingOwners::LIFETIME)? {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);

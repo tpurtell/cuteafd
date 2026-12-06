@@ -53,6 +53,8 @@ pub(crate) struct Graphs<'a, P> {
     eager: HashSet<Key>,
     first_touch_pending: bool,
     spans_devices: bool,
+    /// Startup-resolved `--decode-graph-buckets` (`live_rows::resolve`).
+    buckets: bool,
 }
 
 impl<P> Drop for Graphs<'_, P> {
@@ -62,23 +64,46 @@ impl<P> Drop for Graphs<'_, P> {
     }
 }
 
-const MINIMAX_ROW_BUCKETS: [usize; 5] = [1, 4, 16, 64, 128];
+/// The one row-key function: decode lookups ([`Graphs::row_key`]) and startup
+/// capture ([`bootstrap_keys`]) both key through it, so a captured rung is the
+/// rung every live count in its range replays.
+///
+/// `buckets` (`--decode-graph-buckets` resolved active): the shared zero-waste
+/// ladder clamped at the admitted width (`zero_waste_row_bucket`), whose padded
+/// rows the `*_live` kernels skip. Otherwise the padded ladder MiniMax shipped
+/// before #321: the shared `decode_graph::ROW_BUCKETS` `[1, 4, 16, 64]`, then
+/// the admitted width. It stays the default until MiniMax qualifies because
+/// the measured graph reserve (loader `minimax_m3/admission.rs` `measured_graph_base`)
+/// was taken on these rungs, and it straddles the MXFP8 32-row route edge
+/// (`live_rows::route_thresholds`), which only the live twins route by live count.
+pub(crate) fn row_key_for(buckets: bool, live: usize, capacity: usize) -> usize {
+    debug_assert!((1..=capacity).contains(&live));
+    if buckets { return decode_graph::zero_waste_row_bucket(live, capacity); }
+    decode_graph::ROW_BUCKETS.into_iter().find(|&bucket| bucket >= live).unwrap_or(capacity).min(capacity)
+}
+
+/// Every distinct key [`row_key_for`] reaches for live counts `1..=capacity`,
+/// ascending: capture each once, and nothing a lookup cannot reach.
+pub(crate) fn ladder(buckets: bool, capacity: usize) -> Vec<usize> {
+    let mut rungs = (1..=capacity).map(|live| row_key_for(buckets, live, capacity)).collect::<Vec<_>>();
+    rungs.dedup();
+    rungs
+}
 
 /// Project the admitted sites onto ordinary decode rows without inventing sites
 /// for a particular placement. The admitted endpoint itself is always included.
-pub(crate) fn bootstrap_keys(rank: usize, capacity: usize, sites: &[(usize, Op)]) -> Result<Vec<Key>> {
+pub(crate) fn bootstrap_keys(rank: usize, capacity: usize, sites: &[(usize, Op)], buckets: bool) -> Result<Vec<Key>> {
     ensure!(rank < 2 && (1..=128).contains(&capacity), "MiniMax graph bootstrap geometry");
     let unique = sites.iter().copied().collect::<HashSet<_>>();
     ensure!(unique.len() == sites.len(), "MiniMax duplicate graph site");
-    let mut rows = MINIMAX_ROW_BUCKETS.into_iter().filter(|&rows| rows <= capacity).collect::<Vec<_>>();
-    if rows.last() != Some(&capacity) { rows.push(capacity); }
+    let rows = ladder(buckets, capacity);
     Ok(sites.iter().flat_map(|&(layer, op)| rows.iter().map(move |&rows|
         Key { rank, layer, rows, op })).collect())
 }
 
 impl<'a, P> Graphs<'a, P> {
     pub(crate) fn new(stream: Rc<Stream<'a>>, pins: Rc<P>, rank: usize, layers: usize,
-        capacity: usize, sites: &[(usize, Op)], config: Config) -> Result<Self> {
+        capacity: usize, sites: &[(usize, Op)], config: Config, buckets: bool) -> Result<Self> {
         ensure!(rank < 2 && layers > 0 && (1..=128).contains(&capacity)
             && sites.iter().all(|&(layer, _)| layer < layers), "MiniMax graph admitted geometry");
         let unique = sites.iter().copied().collect::<HashSet<_>>();
@@ -87,7 +112,7 @@ impl<'a, P> Graphs<'a, P> {
         bank.attach_device(stream.device.library, stream.device.id, config.reserve, config.site())?;
         Ok(Self { bank, stream, pins, rank, layers, capacity, sites: unique,
             touched: HashSet::new(), eager: HashSet::new(), first_touch_pending: false,
-            spans_devices: config.spans_devices })
+            spans_devices: config.spans_devices, buckets })
     }
 
     fn validate(&self, key: Key) -> Result<()> {
@@ -99,13 +124,22 @@ impl<'a, P> Graphs<'a, P> {
 
     pub(crate) fn row_key(&self, live: usize) -> Result<usize> {
         ensure!((1..=self.capacity).contains(&live), "MiniMax graph rows exceed admitted decode owner");
-        Ok(MINIMAX_ROW_BUCKETS.into_iter().find(|&bucket| bucket >= live).unwrap_or(live).min(self.capacity))
+        Ok(row_key_for(self.buckets, live, self.capacity))
+    }
+    /// Whether this bank captures zero-waste `*d_live_rows` buckets.
+    pub(crate) fn buckets(&self) -> bool { self.buckets }
+    /// Startup only: switch an untouched bank to the shared bucketed ladder.
+    pub(crate) fn set_buckets(&mut self) -> Result<()> {
+        ensure!(self.bank.len() == 0 && self.touched.is_empty() && self.eager.is_empty(),
+            "MiniMax graph buckets must resolve before any section runs");
+        self.buckets = true;
+        Ok(())
     }
     pub(crate) fn bootstrap(&self) -> Result<Vec<Key>> {
         let mut sites = self.sites.iter().copied().collect::<Vec<_>>();
         sites.sort_by_key(|&(layer, op)| (layer, match op {
             Op::Attention => 0, Op::Projection => 4, Op::OutputProjection => 5, Op::Router => 1, Op::Ffn => 2, Op::JoinRouted => 3 }));
-        bootstrap_keys(self.rank, self.capacity, &sites)
+        bootstrap_keys(self.rank, self.capacity, &sites, self.buckets)
     }
     pub(crate) fn cycle(&mut self, cycle: Cycle) { self.bank.cache_cycle(cycle); }
     pub(crate) fn first_touch_pending(&self) -> bool { self.first_touch_pending }
@@ -233,17 +267,17 @@ mod tests {
         let sites = [(0, Op::Attention), (3, Op::Ffn), (3, Op::Router), (3, Op::JoinRouted)];
         for capacity in [1, 3, 16, 64, 128] {
             for rank in [0, 1] {
-                let keys = bootstrap_keys(rank, capacity, &sites)?;
+                let keys = bootstrap_keys(rank, capacity, &sites, false)?;
                 assert!(keys.iter().all(|key| key.rank == rank && key.rows <= capacity
                     && sites.contains(&(key.layer, key.op))));
                 assert_eq!(keys.iter().map(|key| (key.layer, key.op)).collect::<HashSet<_>>().len(), sites.len());
                 assert_eq!(keys.iter().filter(|key| key.rows == capacity).count(), sites.len());
             }
         }
-        assert!(bootstrap_keys(2, 64, &sites).is_err());
-        assert!(bootstrap_keys(0, 0, &sites).is_err());
-        assert!(bootstrap_keys(0, 129, &sites).is_err());
-        assert!(bootstrap_keys(0, 64, &[(0, Op::Ffn), (0, Op::Ffn)]).is_err());
+        assert!(bootstrap_keys(2, 64, &sites, false).is_err());
+        assert!(bootstrap_keys(0, 0, &sites, true).is_err());
+        assert!(bootstrap_keys(0, 129, &sites, false).is_err());
+        assert!(bootstrap_keys(0, 64, &[(0, Op::Ffn), (0, Op::Ffn)], true).is_err());
         Ok(())
     }
 
@@ -266,7 +300,7 @@ mod tests {
         bank.attach_device_for_test(synthetic, config.reserve, config.site())?;
         Ok(Graphs { bank, stream, pins, rank: 1, layers: 2, capacity: 16,
             sites: [(1, Op::Attention), (1, Op::Ffn)].into_iter().collect(), touched: HashSet::new(),
-            eager: HashSet::new(), first_touch_pending: false, spans_devices: false })
+            eager: HashSet::new(), first_touch_pending: false, spans_devices: false, buckets: false })
     }
 
     #[test]
@@ -380,7 +414,7 @@ mod tests {
         let config = Config { reserve: 0, bootstrap: 2 << 20, basis: Basis::Bytes, spans_devices: false };
         let mut bank = GraphBank::<Key, ()>::with_family("minimax_m3");
         bank.attach_device_for_test(-1945, config.reserve, config.site())?;
-        let keys = bootstrap_keys(0, 64, &[(0, Op::Attention), (0, Op::Ffn)])?;
+        let keys = bootstrap_keys(0, 64, &[(0, Op::Attention), (0, Op::Ffn)], false)?;
         for cycle in [Cycle::Other, Cycle::Decode, Cycle::Prefill] {
             bank.cache_cycle(cycle);
             for key in &keys { assert!(bank.cache_ticket(key, false, None).is_none()); }
@@ -410,7 +444,7 @@ mod tests {
                 let mut bank = GraphBank::<Key, ()>::with_family("minimax_m3");
                 let device = -1960 - (gpus as i32) * 10 - (wire.is_some() as i32) * 4 - rank as i32;
                 bank.attach_device_for_test(device, config.reserve, config.site())?;
-                let keys = bootstrap_keys(rank, 64, &[(0, Op::Attention), (0, Op::Ffn), (0, Op::Router), (0, Op::JoinRouted)])?;
+                let keys = bootstrap_keys(rank, 64, &[(0, Op::Attention), (0, Op::Ffn), (0, Op::Router), (0, Op::JoinRouted)], false)?;
                 for cycle in [Cycle::Decode, Cycle::Verify] {
                     bank.cache_cycle(cycle);
                     for key in &keys { assert!(bank.cache_ticket(key, false, None).is_none()); }

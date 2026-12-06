@@ -144,6 +144,55 @@ pub(crate) struct RequestRank<'a> {
     pub decode: Metadata<'a>,
     pub prefill: Vec<Metadata<'a>>,
     pub bank: Rc<PageBank<'a>>,
+    pub step_header: Rc<StepHeader<'a>>,
+}
+
+/// One rank's `DecodeStepHeader` (`cuteafd_decode_step.h`): `live_rows` at byte 0
+/// is the `*d_live_rows` every zero-waste kernel of a bucketed decode graph reads.
+/// The ordered upload runs on the rank's decode stream before any section of the
+/// step, so a replay never observes another step's count. `host` shadows the last
+/// uploaded count so a live launch can refuse rows narrower than the device count.
+pub(crate) struct StepHeader<'a> {
+    stream: Rc<Stream<'a>>,
+    header: Allocation<'a>,
+    host: std::cell::Cell<u32>,
+}
+impl Drop for StepHeader<'_> {
+    fn drop(&mut self) { self.stream.drain_or_abort("MiniMax decode step header retirement"); }
+}
+impl<'a> StepHeader<'a> {
+    fn new(stream: Rc<Stream<'a>>) -> Result<Self> {
+        let header = Allocation::new(stream.device,
+            usize::try_from(cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES)?,
+            Tag::workspace("minimax/decode-step-header"))?;
+        stream.device.run(|| {
+            // SAFETY: private admitted destination on its retained decode stream,
+            // reserved before readiness like the decode token upload.
+            unsafe { stream.device.library.reserve_h2d_ordered(header.buffer, stream.raw) }
+        })?;
+        Ok(Self { stream, header, host: std::cell::Cell::new(0) })
+    }
+    /// Orders `live` of `bucket` rows before every later launch on the decode stream.
+    pub fn upload(&self, live: usize, bucket: usize, spec: bool) -> Result<()> {
+        let step = cuteafd_ffi::DecodeStepHeader::new(live, bucket, spec)?;
+        self.stream.device.run(|| {
+            // SAFETY: the retained 16-byte destination and its reserved staging
+            // outlive every consumer on this same ordered stream and graph replay.
+            unsafe { self.stream.device.library.copy_h2d_ordered(self.header.buffer, step.as_bytes(), self.stream.raw) }
+        })?;
+        self.host.set(step.live_rows);
+        Ok(())
+    }
+    /// The stable `*d_live_rows` address captured by bucketed sections.
+    pub fn live_rows_ptr(&self) -> *const u32 { self.header.buffer.ptr.cast_const().cast() }
+    /// The count last ordered on the decode stream (0 before the first upload).
+    pub fn uploaded(&self) -> usize { self.host.get() as usize }
+    fn inventory(&self, inventory: &mut Inventory<'_>, gpu: usize) -> Result<()> {
+        let name = Owner::DecodeStepHeader { gpu }.inventory_name().context("MiniMax step header owner")?;
+        self.header.inventory(inventory, &name)?;
+        upload_inventory(inventory, &format!("{name}.upload"), self.stream.device.library,
+            self.header.buffer, self.stream.raw)
+    }
 }
 
 /// Entry-rank token ids never alias prefill or routing scratch. The retained
@@ -261,6 +310,18 @@ impl<'a> RequestState<'a> {
                 && owners[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
                 "MiniMax decode token owner differs from admission: {id}");
         }
+        for gpu in 0..streams.len() {
+            let id = Owner::DecodeStepHeader { gpu }.id();
+            for (id, location) in [(id.clone(), cuteafd_loader::placement::planner::Location::coordinator(gpu as u8)),
+                (format!("{id}.upload"), cuteafd_loader::placement::planner::Location::PINNED)] {
+                let owners = solved.facts.allocations.iter().filter(|owner| owner.id == id).collect::<Vec<_>>();
+                ensure!(owners.len() == 1 && owners[0].view.is_none()
+                    && owners[0].bytes == cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES
+                    && owners[0].location == location
+                    && owners[0].lifetime == cuteafd_loader::placement::planner::Lifetime::TARGET,
+                    "MiniMax decode step header owner differs from admission: {id}");
+            }
+        }
         // Validate every rank before the first allocation: a later malformed
         // reader or split mode cannot leave a partially constructed request set.
         let tokens = DecodeTokens::new(Rc::clone(&streams[0].decode), capacity.decode.rows)?;
@@ -275,10 +336,11 @@ impl<'a> RequestState<'a> {
             let all = std::iter::once(Rc::clone(&readers.decode))
                 .chain(readers.prefill.iter().cloned()).collect();
             let bank = Rc::new(PageBank::new(all, cfg, capacity, layout, rope, range)?);
+            let step_header = Rc::new(StepHeader::new(Rc::clone(&readers.decode))?);
             let decode = Metadata::new_decode(readers.decode, capacity)?;
             let prefill = readers.prefill.into_iter().map(|stream| Metadata::new_prefill(stream, capacity))
                 .collect::<Result<Vec<_>>>()?;
-            ranks.push(RequestRank { decode, prefill, bank });
+            ranks.push(RequestRank { decode, prefill, bank, step_header });
         }
         Ok(Self { capacity, tokens, ranks })
     }
@@ -300,6 +362,9 @@ impl<'a> RequestState<'a> {
         self.tokens.inventory(inventory)?;
         for (gpu, rank) in self.ranks.iter().enumerate() {
             rank.bank.inventory(inventory, u8::try_from(gpu)?)?;
+            ensure!(Rc::ptr_eq(&rank.step_header.stream, &rank.decode.stream),
+                "MiniMax step header differs from its rank decode stream");
+            rank.step_header.inventory(inventory, gpu)?;
             rank.decode.inventory(inventory,
                 &format!("{}.metadata", Owner::Decode { gpu }.inventory_name().unwrap()))?;
             for (slot, metadata) in rank.prefill.iter().enumerate() {
@@ -935,6 +1000,15 @@ mod tests {
             allocations.push(cuteafd_loader::placement::planner::Allocation::buffer(id, location,
                 u64::from(capacity.decode.rows) * 4, Lifetime::TARGET, category, "decode token ids"));
         }
+        for rank in 0..ranks {
+            let id = Owner::DecodeStepHeader { gpu: rank }.id();
+            for (id, location, category) in [(id.clone(), Location::coordinator(rank as u8), Category::Workspace),
+                (format!("{id}.upload"), Location::PINNED, Category::Staging)] {
+                allocations.push(cuteafd_loader::placement::planner::Allocation::buffer(id, location,
+                    cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES, Lifetime::TARGET,
+                    category, "decode step header"));
+            }
+        }
         let solved = ResolvedPlan { pool_policy: None, encoder_diagnostics: vec![],
             request: cuteafd_loader::placement::families::minimax_m3::request(Context::automatic(257),
                 Some(pool_tokens), cuteafd_loader::placement::Onboard::Layers(0), shape,
@@ -1097,6 +1171,10 @@ mod tests {
                     for (name, bytes) in MsaRope::new(&cfg, 257)?.buffers() {
                         expected.push((format!("{}.{name}", Owner::Rope { gpu }.id()), bytes, location));
                     }
+                    let header = Owner::DecodeStepHeader { gpu }.id();
+                    let header_bytes = cuteafd_loader::placement::families::minimax_m3::STEP_HEADER_BYTES;
+                    expected.push((header.clone(), header_bytes, location));
+                    expected.push((format!("{header}.upload"), header_bytes, Location::PINNED));
                     for mode in 0..4 {
                         let prefill = mode > 0;
                         let owner = if prefill { Owner::Unit { gpu, slot: mode - 1 } } else { Owner::Decode { gpu } };

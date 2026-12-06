@@ -10,6 +10,7 @@ pub(crate) mod prefix;
 pub(crate) mod prefill;
 pub(crate) mod head;
 mod graphs;
+mod live_rows;
 mod engine;
 mod heads;
 mod owners;

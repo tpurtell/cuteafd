@@ -256,6 +256,9 @@ pub(crate) struct UnitOwner<'a> {
     target_taps: Option<TargetTapWriter<'a>>,
     /// `CUTEAFD_DIAG_SELECTION_DUMP` (diagnostic, decode owners only).
     selection_dump: Option<std::sync::Arc<crate::shared::selection_dump::SelectionDump>>,
+    /// Armed on bucketed decode units only (`live_rows::resolve`): router select,
+    /// MXFP8 projections and the add/narrow/fold kernels run their `*_live` twins.
+    live_rows: Option<super::live_rows::LiveRows<'a>>,
 }
 impl Drop for UnitOwner<'_> {
     fn drop(&mut self) { self.stream.drain_or_abort("MiniMax unit arithmetic owners"); }
@@ -284,7 +287,8 @@ impl<'a> UnitOwner<'a> {
             attention: kernels.attention.as_ref().map(|attention| if prefill { attention::Workspace::new(attention) }
                 else { attention::Workspace::new_decode(attention) }).transpose()?,
             split: None, stream, rows: layout.rows, planes, target_taps: None,
-            selection_dump: if prefill { None } else { crate::shared::selection_dump::shared("minimax_m3")? } })
+            selection_dump: if prefill { None } else { crate::shared::selection_dump::shared("minimax_m3")? },
+            live_rows: None })
     }
     pub fn new_split(kernels: &Kernels<'a>, stream: Rc<Stream<'a>>, cfg: &MiniMaxM3Config,
         weights: &CoordinatorWeights, rows: u32, wire: WirePrecision, prefill: bool,
@@ -316,7 +320,8 @@ impl<'a> UnitOwner<'a> {
             routed_boundary: Rc::new(super::experts::Boundary::new(kernels.device)?),
             attention: kernels.attention.as_ref().map(|attention| if prefill { attention::Workspace::new(attention) }
                 else { attention::Workspace::new_decode(attention) }).transpose()?,
-            split: Some(split), stream, rows, planes, target_taps: None, selection_dump: None })
+            split: Some(split), stream, rows, planes, target_taps: None, selection_dump: None,
+            live_rows: None })
     }
     pub fn new_heads(kernels: &Kernels<'a>, stream: Rc<Stream<'a>>, cfg: &MiniMaxM3Config,
         weights: &CoordinatorWeights, rows: u32, prefill: bool) -> Result<Self> {
@@ -331,9 +336,22 @@ impl<'a> UnitOwner<'a> {
             routed_boundary: Rc::new(super::experts::Boundary::new(kernels.device)?),
             attention: kernels.attention.as_ref().map(|attention| if prefill { attention::Workspace::new(attention) }
                 else { attention::Workspace::new_decode(attention) }).transpose()?,
-            split: None, stream, rows, planes, target_taps: None, selection_dump: None })
+            split: None, stream, rows, planes, target_taps: None, selection_dump: None,
+            live_rows: None })
     }
     fn heads(&self) -> bool { self.planes.contains_key("reduction") }
+    /// Startup, before any graph prewarm: route this decode unit's bucketed
+    /// sections through the `*_live` kernels reading its rank's step header.
+    pub fn arm_live_rows(&mut self, live: super::live_rows::LiveRows<'a>) -> Result<()> {
+        ensure!(self.live_rows.is_none() && self.dense.live_rows.is_none(), "MiniMax unit live rows armed twice");
+        self.dense.live_rows = Some(live.clone());
+        self.live_rows = Some(live);
+        Ok(())
+    }
+    /// The `*d_live_rows` for a launch over `rows`, when this unit is armed.
+    fn live(&self, rows: usize) -> Result<Option<*const u32>> {
+        self.live_rows.as_ref().map(|live| live.ptr(rows)).transpose()
+    }
     pub fn is_split(&self) -> bool { self.split.is_some() }
     /// Install exactly once during admitted construction, before any graph prewarm.
     pub fn install_target_taps(&mut self, writer: TargetTapWriter<'a>) -> Result<()> {
@@ -554,15 +572,22 @@ impl<'a> UnitOwner<'a> {
         let device = self.stream.device;
         let weight = Self::weight(weights, layer, "block_sparse_moe.gate.weight")?;
         let bias = Self::weight(weights, layer, "block_sparse_moe.e_score_correction_bias")?;
+        let live = self.live(rows)?;
         device.run(|| {
             // SAFETY: all disjoint input/logit/route planes and arena operands
             // remain live; selector receives E128/K4 and sigmoid/noaux_tc math.
             unsafe {
                 kernels.router.as_ref().context("MiniMax rank has no router role")?.router(forward::RouterBatch { rows, input: self.dense.producer_destination(),
                     weight, output: self.plane("logits")? }, self.stream.raw)?;
-                device.library.router_select(self.plane("logits")?.ptr, bias.ptr, std::ptr::null(),
-                    std::ptr::null(), self.plane("route_ids")?.ptr, self.plane("route_weights")?.ptr,
-                    rows, 128, 4, 2.0, true, self.stream.raw)
+                match live {
+                    // Padded rows get ids = UINT32_MAX and routing = 0 before any read.
+                    Some(live) => device.library.router_select_live(self.plane("logits")?.ptr, bias.ptr,
+                        std::ptr::null(), std::ptr::null(), self.plane("route_ids")?.ptr,
+                        self.plane("route_weights")?.ptr, rows, 128, 4, 2.0, true, live, self.stream.raw),
+                    None => device.library.router_select(self.plane("logits")?.ptr, bias.ptr, std::ptr::null(),
+                        std::ptr::null(), self.plane("route_ids")?.ptr, self.plane("route_weights")?.ptr,
+                        rows, 128, 4, 2.0, true, self.stream.raw),
+                }
             }
         })
     }
@@ -669,17 +694,25 @@ impl<'a> UnitOwner<'a> {
         validate_fold_exclusions(buffers, self.planes.values().map(|owner| owner.buffer).chain([
             self.dense.activation.buffer, self.dense.workspace.inputs.buffer,
             self.dense.workspace.records.buffer, self.dense.workspace.output.buffer]))?;
+        let live = self.live(rows)?;
         self.stream.device.run(|| {
             // SAFETY: caller orders landed rank slots; checked typed disjoint
             // retained planes survive this stream and every captured replay.
             unsafe {
-                match fold.precision {
-                    dense::PartialPrecision::F32 => fold.f32_add.launch(fold.rank0.buffer,
+                match (fold.precision, live) {
+                    // No native `*_live` F32 add: padded rows fold private zero tails.
+                    (dense::PartialPrecision::F32, _) => fold.f32_add.launch(fold.rank0.buffer,
                         fold.rank1.buffer, fold.meeting.buffer, count, self.stream.raw)?,
-                    dense::PartialPrecision::Bf16 => fold.bf16_add.launch(fold.rank0.buffer,
+                    (dense::PartialPrecision::Bf16, Some(live)) => fold.bf16_add.launch_live(fold.rank0.buffer,
+                        fold.rank1.buffer, fold.meeting.buffer, rows, 6144, live, self.stream.raw)?,
+                    (dense::PartialPrecision::Bf16, None) => fold.bf16_add.launch(fold.rank0.buffer,
                         fold.rank1.buffer, fold.meeting.buffer, count, self.stream.raw)?,
                 }
-                fold.narrow.launch(fold.meeting.buffer.ptr, whole.ptr, count, self.stream.raw)?;
+                match live {
+                    Some(live) => fold.narrow.launch_live(fold.meeting.buffer.ptr, whole.ptr, rows, 6144,
+                        live, self.stream.raw)?,
+                    None => fold.narrow.launch(fold.meeting.buffer.ptr, whole.ptr, count, self.stream.raw)?,
+                }
             }
             Ok(())
         })?;
@@ -708,25 +741,36 @@ impl<'a> UnitOwner<'a> {
     /// CUDA-only routed addition; the host boundary remains outside captures.
     pub fn join_routed_enqueue(&self, kernels: &Kernels<'_>, rows: usize) -> Result<()> {
         self.check(kernels, rows)?;
+        let live = self.live(rows)?;
         self.stream.device.run(|| {
             // SAFETY: all planes are distinct retained owners on this stream.
             // The split meeting is free after fold narrowing; narrowing the
             // exactly representable BF16 sum preserves the whole join boundary.
             unsafe {
-                if let Some(split) = &self.split {
-                    let meeting = split.planes["meeting"].buffer;
-                    kernels.split_add.as_ref().context("MiniMax split join kernel missing")?.launch(self.plane("routed")?, self.plane("ffn")?,
-                        meeting, rows * 6144, self.stream.raw)?;
-                    kernels.narrow.as_ref().context("MiniMax split narrow kernel missing")?.launch(
-                        meeting.ptr, self.plane("ffn")?.ptr, rows * 6144, self.stream.raw)
-                } else if kernels.heads {
-                    let meeting = self.plane("reduction")?;
-                    kernels.split_add.as_ref().context("MiniMax Heads join kernel missing")?.launch(
-                        self.plane("routed")?, self.plane("ffn")?, meeting, rows * 6144, self.stream.raw)?;
-                    kernels.narrow.as_ref().context("MiniMax Heads narrow kernel missing")?.launch(
-                        meeting.ptr, self.plane("ffn")?.ptr, rows * 6144, self.stream.raw)
-                } else { kernels.add.launch(self.plane("routed")?, self.plane("ffn")?,
-                    self.plane("combined")?, rows * 6144, self.stream.raw) }
+                let meeting = if let Some(split) = &self.split { Some(split.planes["meeting"].buffer) }
+                    else if kernels.heads { Some(self.plane("reduction")?) } else { None };
+                if let Some(meeting) = meeting {
+                    let add = kernels.split_add.as_ref().context("MiniMax split/Heads join kernel missing")?;
+                    let narrow = kernels.narrow.as_ref().context("MiniMax split/Heads narrow kernel missing")?;
+                    match live {
+                        Some(live) => {
+                            add.launch_live(self.plane("routed")?, self.plane("ffn")?, meeting, rows, 6144,
+                                live, self.stream.raw)?;
+                            narrow.launch_live(meeting.ptr, self.plane("ffn")?.ptr, rows, 6144, live, self.stream.raw)
+                        }
+                        None => {
+                            add.launch(self.plane("routed")?, self.plane("ffn")?, meeting, rows * 6144, self.stream.raw)?;
+                            narrow.launch(meeting.ptr, self.plane("ffn")?.ptr, rows * 6144, self.stream.raw)
+                        }
+                    }
+                } else {
+                    match live {
+                        Some(live) => kernels.add.launch_live(self.plane("routed")?, self.plane("ffn")?,
+                            self.plane("combined")?, rows, 6144, live, self.stream.raw),
+                        None => kernels.add.launch(self.plane("routed")?, self.plane("ffn")?,
+                            self.plane("combined")?, rows * 6144, self.stream.raw),
+                    }
+                }
             }
         })?;
         self.accumulate_from(if self.split.is_some() || kernels.heads { "ffn" } else { "combined" }, rows)
@@ -743,14 +787,23 @@ impl<'a> UnitOwner<'a> {
         let buffer = |ptr: *const std::ffi::c_void| Buffer { ptr: ptr.cast_mut(),
             bytes: count * 2, device_id: self.stream.device.id, flags: 0 };
         let meeting = self.dense.workspace.output.buffer;
+        let live = self.live(rows)?;
         self.stream.device.run(|| {
             // SAFETY: ordered live BF16 wire partial views and disjoint serial F32
             // temporary; no subsequent projection reuses it before narrowing completes.
             unsafe {
-                kernels.split_add.as_ref().context("MiniMax Heads BF16 add missing")?.launch(
-                    buffer(values[0]), buffer(values[1]), meeting, count, self.stream.raw)?;
-                kernels.narrow.as_ref().context("MiniMax Heads narrow missing")?.launch(
-                    meeting.ptr, self.plane("ffn")?.ptr, count, self.stream.raw)
+                let add = kernels.split_add.as_ref().context("MiniMax Heads BF16 add missing")?;
+                let narrow = kernels.narrow.as_ref().context("MiniMax Heads narrow missing")?;
+                match live {
+                    Some(live) => {
+                        add.launch_live(buffer(values[0]), buffer(values[1]), meeting, rows, 6144, live, self.stream.raw)?;
+                        narrow.launch_live(meeting.ptr, self.plane("ffn")?.ptr, rows, 6144, live, self.stream.raw)
+                    }
+                    None => {
+                        add.launch(buffer(values[0]), buffer(values[1]), meeting, count, self.stream.raw)?;
+                        narrow.launch(meeting.ptr, self.plane("ffn")?.ptr, count, self.stream.raw)
+                    }
+                }
             }
         })?;
         if attention || !shared { self.accumulate(rows) } else { self.join_routed_enqueue(kernels, rows) }
