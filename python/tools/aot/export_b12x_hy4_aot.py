@@ -96,9 +96,9 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         from b12x.integration.cuteafd import hy4_ihc as ihc
 
         return {
-            "ihc_pre": lambda: ihc.compile_hy4_ihc_pre_aot(ihc.HY4_FLASH_IHC),
-            "ihc_post": lambda: ihc.compile_hy4_ihc_post_aot(ihc.HY4_FLASH_IHC),
-            "ihc_post_pre": lambda: ihc.compile_hy4_ihc_post_pre_aot(ihc.HY4_FLASH_IHC),
+            "ihc_pre": lambda **options: ihc.compile_hy4_ihc_pre_aot(ihc.HY4_FLASH_IHC, **options),
+            "ihc_post": lambda **options: ihc.compile_hy4_ihc_post_aot(ihc.HY4_FLASH_IHC, **options),
+            "ihc_post_pre": lambda **options: ihc.compile_hy4_ihc_post_pre_aot(ihc.HY4_FLASH_IHC, **options),
             "hc_head": lambda: ihc.compile_hy4_hc_head_aot(ihc.HY4_FLASH_IHC),
         }
 
@@ -106,8 +106,8 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         from b12x.integration.cuteafd import hy4_engram as eg
 
         return {
-            "engram_head_norm": lambda: eg.compile_hy4_engram_head_norm_aot(eg.HY4_FLASH_ENGRAM),
-            "engram_gate_add": lambda: eg.compile_hy4_engram_gate_add_aot(eg.HY4_FLASH_ENGRAM),
+            "engram_head_norm": lambda **options: eg.compile_hy4_engram_head_norm_aot(eg.HY4_FLASH_ENGRAM, **options),
+            "engram_gate_add": lambda **options: eg.compile_hy4_engram_gate_add_aot(eg.HY4_FLASH_ENGRAM, **options),
         }
 
     if group == "attention":
@@ -118,23 +118,23 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         swa_bf16 = mla.Hy4MlaGeometry(heads=swa_heads, window_size=512, kv_cache="bf16")
         swa_fp8 = mla.Hy4MlaGeometry(heads=swa_heads, window_size=512, kv_cache="fp8")
         entries = {
-            "mla_rank_norm_pack_bf16": lambda: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_bf16),
-            "mla_rank_norm_pack_fp8": lambda: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_fp8),
-            "mla_q_absorb_dsa": lambda: mla.compile_hy4_mla_q_absorb_aot(dsa_bf16),
-            "mla_q_absorb_swa": lambda: mla.compile_hy4_mla_q_absorb_aot(swa_bf16),
-            "mla_sink_gate_uv_dsa": lambda: mla.compile_hy4_mla_sink_gate_uv_aot(dsa_bf16),
-            "mla_sink_gate_uv_swa": lambda: mla.compile_hy4_mla_sink_gate_uv_aot(swa_bf16),
-            "mla_dsa_decode_bf16": lambda: mla.compile_hy4_mla_attention_aot(
-                dsa_bf16, max_rows=max_rows, max_context=2048, mode="decode", page_size=1
+            "mla_rank_norm_pack_bf16": lambda **options: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_bf16, **options),
+            "mla_rank_norm_pack_fp8": lambda **options: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_fp8, **options),
+            "mla_q_absorb_dsa": lambda **options: mla.compile_hy4_mla_q_absorb_aot(dsa_bf16, **options),
+            "mla_q_absorb_swa": lambda **options: mla.compile_hy4_mla_q_absorb_aot(swa_bf16, **options),
+            "mla_sink_gate_uv_dsa": lambda **options: mla.compile_hy4_mla_sink_gate_uv_aot(dsa_bf16, **options),
+            "mla_sink_gate_uv_swa": lambda **options: mla.compile_hy4_mla_sink_gate_uv_aot(swa_bf16, **options),
+            "mla_dsa_decode_bf16": lambda **options: mla.compile_hy4_mla_attention_aot(
+                dsa_bf16, max_rows=max_rows, max_context=2048, mode="decode", page_size=1, **options
             ),
-            "mla_dsa_decode_fp8": lambda: mla.compile_hy4_mla_attention_aot(
-                dsa_fp8, max_rows=max_rows, max_context=2048, mode="decode", page_size=1
+            "mla_dsa_decode_fp8": lambda **options: mla.compile_hy4_mla_attention_aot(
+                dsa_fp8, max_rows=max_rows, max_context=2048, mode="decode", page_size=1, **options
             ),
-            "mla_swa_decode_bf16": lambda: mla.compile_hy4_mla_attention_aot(
-                swa_bf16, max_rows=decode_rows, max_context=512, mode="decode", page_size=64
+            "mla_swa_decode_bf16": lambda **options: mla.compile_hy4_mla_attention_aot(
+                swa_bf16, max_rows=decode_rows, max_context=512, mode="decode", page_size=64, **options
             ),
-            "mla_swa_decode_fp8": lambda: mla.compile_hy4_mla_attention_aot(
-                swa_fp8, max_rows=decode_rows, max_context=512, mode="decode", page_size=64
+            "mla_swa_decode_fp8": lambda **options: mla.compile_hy4_mla_attention_aot(
+                swa_fp8, max_rows=decode_rows, max_context=512, mode="decode", page_size=64, **options
             ),
             "mla_swa_extend_bf16": lambda: mla.compile_hy4_mla_attention_aot(
                 swa_bf16, max_rows=max_rows, max_context=max_context, mode="extend", page_size=64
@@ -149,20 +149,20 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
             dsa32_bf16 = mla.Hy4MlaGeometry(heads=32, window_size=None, kv_cache="bf16")
             dsa32_fp8 = mla.Hy4MlaGeometry(heads=32, window_size=None, kv_cache="fp8")
             entries.update({
-                "mla_dsa_partial_bf16_h0": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa32_bf16, max_rows=max_rows, head_begin=0, head_count=16, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_bf16_h0": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa32_bf16, max_rows=max_rows, head_begin=0, head_count=16, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_bf16_h16": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa32_bf16, max_rows=max_rows, head_begin=16, head_count=16, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_bf16_h16": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa32_bf16, max_rows=max_rows, head_begin=16, head_count=16, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_fp8_h0": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa32_fp8, max_rows=max_rows, head_begin=0, head_count=16, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_fp8_h0": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa32_fp8, max_rows=max_rows, head_begin=0, head_count=16, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_fp8_h16": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa32_fp8, max_rows=max_rows, head_begin=16, head_count=16, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_fp8_h16": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa32_fp8, max_rows=max_rows, head_begin=16, head_count=16, num_splits=16, row_chunk_size=64, **options
                 ),
-                "lse_combine2": lambda: cs.compile_lse_combine2_aot(heads=16, has_sink=True),
-                "mla_gate_uv_dsa": lambda: mla.compile_hy4_mla_gate_uv_aot(dsa_bf16),
+                "lse_combine2": lambda **options: cs.compile_lse_combine2_aot(heads=16, has_sink=True, **options),
+                "mla_gate_uv_dsa": lambda **options: mla.compile_hy4_mla_gate_uv_aot(dsa_bf16, **options),
                 "paged_staging_gather_kv_bf16": lambda: cs.compile_paged_staging_gather_aot(
                     row_bytes=dsa32_bf16.record_bytes, page_rows=64
                 ),
@@ -176,17 +176,17 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         from b12x.integration.cuteafd import hy4_indexer as idx
 
         entries = {
-            "indexer_query_rope": lambda: idx.compile_hy4_indexer_query_rope_aot(idx.HY4_FLASH_INDEXER),
-            "indexer_pool_group": lambda: idx.compile_hy4_indexer_pool_group_aot(idx.HY4_FLASH_INDEXER),
-            "indexer_score_groups": lambda: idx.compile_hy4_indexer_score_groups_aot(idx.HY4_FLASH_INDEXER),
-            "indexer_topk_expand": lambda: idx.compile_hy4_indexer_topk_expand_aot(idx.HY4_FLASH_INDEXER),
+            "indexer_query_rope": lambda **options: idx.compile_hy4_indexer_query_rope_aot(idx.HY4_FLASH_INDEXER, **options),
+            "indexer_pool_group": lambda **options: idx.compile_hy4_indexer_pool_group_aot(idx.HY4_FLASH_INDEXER, **options),
+            "indexer_score_groups": lambda **options: idx.compile_hy4_indexer_score_groups_aot(idx.HY4_FLASH_INDEXER, **options),
+            "indexer_topk_expand": lambda **options: idx.compile_hy4_indexer_topk_expand_aot(idx.HY4_FLASH_INDEXER, **options),
         }
         if tp == 2:
             from b12x.integration.cuteafd import context_split as cs
 
             entries.update({
-                "indexer_scored_topk": lambda: idx.compile_hy4_indexer_scored_topk_aot(idx.HY4_FLASH_INDEXER),
-                "indexer_merge_expand_owned": lambda: idx.compile_hy4_indexer_merge_expand_owned_aot(idx.HY4_FLASH_INDEXER),
+                "indexer_scored_topk": lambda **options: idx.compile_hy4_indexer_scored_topk_aot(idx.HY4_FLASH_INDEXER, **options),
+                "indexer_merge_expand_owned": lambda **options: idx.compile_hy4_indexer_merge_expand_owned_aot(idx.HY4_FLASH_INDEXER, **options),
                 "paged_staging_gather_index": lambda: cs.compile_paged_staging_gather_aot(
                     row_bytes=132, page_rows=16
                 ),
@@ -200,18 +200,18 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         from b12x.integration.cuteafd.dsv4_ffn import compile_dsv4_expert_input_quant_aot
 
         return {
-            "rms_norm_3072": lambda: p.compile_affine_norm_aot(
-                width=3072, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16
+            "rms_norm_3072": lambda **options: p.compile_affine_norm_aot(
+                width=3072, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, **options
             ),
-            "rms_norm_128": lambda: p.compile_affine_norm_aot(
-                width=128, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16
+            "rms_norm_128": lambda **options: p.compile_affine_norm_aot(
+                width=128, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, **options
             ),
-            "route_weights": lambda: p.compile_route_weights_aot(
-                experts=512, topk=16, epsilon=1e-20, factor=3.998
+            "route_weights": lambda **options: p.compile_route_weights_aot(
+                experts=512, topk=16, epsilon=1e-20, factor=3.998, **options
             ),
             "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=1536)),
-            "post_silu_split_dense": lambda: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30),
-            "post_silu_split_shared": lambda: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30),
+            "post_silu_split_dense": lambda **options: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30, **options),
+            "post_silu_split_shared": lambda **options: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30, **options),
         }
 
     if group == "projections":
@@ -239,8 +239,8 @@ def builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 4096
         }
         entries = {
             name: (
-                lambda width=width, outputs=outputs, dtype=dtype: p.compile_bf16_projection_aot(
-                    width=width, outputs=outputs, output_dtype=dtype
+                lambda width=width, outputs=outputs, dtype=dtype, **options: p.compile_bf16_projection_aot(
+                    width=width, outputs=outputs, output_dtype=dtype, **options
                 )
             )
             for name, (width, outputs, dtype) in shapes.items()
@@ -310,14 +310,14 @@ def kv_builders(family: str, tp: int, records, *, decode_rows: int, max_rows: in
         from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_attention_aot
         return compile_hy4_mla_attention_aot(geometry(kv_cache, heads, window), **kwargs)
 
-    def rank_norm_pack(kv_cache):
+    def rank_norm_pack(kv_cache, **options):
         from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_rank_norm_pack_aot
-        return compile_hy4_mla_rank_norm_pack_aot(geometry(kv_cache))
+        return compile_hy4_mla_rank_norm_pack_aot(geometry(kv_cache), **options)
 
-    def dsa_partial(kv_cache, begin):
+    def dsa_partial(kv_cache, begin, **options):
         from b12x.integration.cuteafd.hy4_mla import compile_hy4_mla_dsa_partial_aot
         return compile_hy4_mla_dsa_partial_aot(geometry(kv_cache, heads=2 * half), max_rows=max_rows,
-                                               head_begin=begin, head_count=half, num_splits=16, row_chunk_size=64)
+                                               head_begin=begin, head_count=half, num_splits=16, row_chunk_size=64, **options)
 
     def record_gather(kv_cache):
         from b12x.integration.cuteafd.context_split import compile_mla_paged_staging_gather_aot
@@ -383,9 +383,9 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
         from b12x.integration.cuteafd import hy4_ihc as ihc
 
         return {
-            "ihc_pre": lambda: ihc.compile_hy4_ihc_pre_aot(ihc.HY4_IHC),
-            "ihc_post": lambda: ihc.compile_hy4_ihc_post_aot(ihc.HY4_IHC),
-            "ihc_post_pre": lambda: ihc.compile_hy4_ihc_post_pre_aot(ihc.HY4_IHC),
+            "ihc_pre": lambda **options: ihc.compile_hy4_ihc_pre_aot(ihc.HY4_IHC, **options),
+            "ihc_post": lambda **options: ihc.compile_hy4_ihc_post_aot(ihc.HY4_IHC, **options),
+            "ihc_post_pre": lambda **options: ihc.compile_hy4_ihc_post_pre_aot(ihc.HY4_IHC, **options),
             "hc_head": lambda: ihc.compile_hy4_hc_head_aot(ihc.HY4_IHC),
         }
 
@@ -399,15 +399,15 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
             heads=dsa_heads, q_lora_rank=2048, norm_eps=1e-6, window_size=None, kv_cache="fp8"
         )
         entries = {
-            "mla_rank_norm_pack_bf16": lambda: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_bf16),
-            "mla_rank_norm_pack_fp8": lambda: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_fp8),
-            "mla_q_absorb_dsa": lambda: mla.compile_hy4_mla_q_absorb_aot(dsa_bf16),
-            "mla_sink_gate_uv_dsa": lambda: mla.compile_hy4_mla_sink_gate_uv_aot(dsa_bf16),
-            "mla_dsa_decode_bf16": lambda: mla.compile_hy4_mla_attention_aot(
-                dsa_bf16, max_rows=max_rows, max_context=2048, mode="decode", page_size=1
+            "mla_rank_norm_pack_bf16": lambda **options: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_bf16, **options),
+            "mla_rank_norm_pack_fp8": lambda **options: mla.compile_hy4_mla_rank_norm_pack_aot(dsa_fp8, **options),
+            "mla_q_absorb_dsa": lambda **options: mla.compile_hy4_mla_q_absorb_aot(dsa_bf16, **options),
+            "mla_sink_gate_uv_dsa": lambda **options: mla.compile_hy4_mla_sink_gate_uv_aot(dsa_bf16, **options),
+            "mla_dsa_decode_bf16": lambda **options: mla.compile_hy4_mla_attention_aot(
+                dsa_bf16, max_rows=max_rows, max_context=2048, mode="decode", page_size=1, **options
             ),
-            "mla_dsa_decode_fp8": lambda: mla.compile_hy4_mla_attention_aot(
-                dsa_fp8, max_rows=max_rows, max_context=2048, mode="decode", page_size=1
+            "mla_dsa_decode_fp8": lambda **options: mla.compile_hy4_mla_attention_aot(
+                dsa_fp8, max_rows=max_rows, max_context=2048, mode="decode", page_size=1, **options
             ),
         }
         if tp == 2:
@@ -420,20 +420,20 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
                 heads=64, q_lora_rank=2048, norm_eps=1e-6, window_size=None, kv_cache="fp8"
             )
             entries.update({
-                "mla_dsa_partial_bf16_h0": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa64_bf16, max_rows=max_rows, head_begin=0, head_count=32, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_bf16_h0": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa64_bf16, max_rows=max_rows, head_begin=0, head_count=32, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_bf16_h32": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa64_bf16, max_rows=max_rows, head_begin=32, head_count=32, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_bf16_h32": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa64_bf16, max_rows=max_rows, head_begin=32, head_count=32, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_fp8_h0": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa64_fp8, max_rows=max_rows, head_begin=0, head_count=32, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_fp8_h0": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa64_fp8, max_rows=max_rows, head_begin=0, head_count=32, num_splits=16, row_chunk_size=64, **options
                 ),
-                "mla_dsa_partial_fp8_h32": lambda: mla.compile_hy4_mla_dsa_partial_aot(
-                    dsa64_fp8, max_rows=max_rows, head_begin=32, head_count=32, num_splits=16, row_chunk_size=64
+                "mla_dsa_partial_fp8_h32": lambda **options: mla.compile_hy4_mla_dsa_partial_aot(
+                    dsa64_fp8, max_rows=max_rows, head_begin=32, head_count=32, num_splits=16, row_chunk_size=64, **options
                 ),
-                "lse_combine2": lambda: cs.compile_lse_combine2_aot(heads=32, has_sink=True),
-                "mla_gate_uv_dsa": lambda: mla.compile_hy4_mla_gate_uv_aot(dsa_bf16),
+                "lse_combine2": lambda **options: cs.compile_lse_combine2_aot(heads=32, has_sink=True, **options),
+                "mla_gate_uv_dsa": lambda **options: mla.compile_hy4_mla_gate_uv_aot(dsa_bf16, **options),
                 "paged_staging_gather_kv_bf16": lambda: cs.compile_paged_staging_gather_aot(
                     row_bytes=dsa64_bf16.record_bytes, page_rows=64
                 ),
@@ -447,9 +447,9 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
         from b12x.integration.cuteafd import GLM53, glm_indexer as glm_idx, hy4_indexer as idx
 
         entries = {
-            "index_post": lambda: idx.compile_hy4_index_post_aot(idx.HY4_INDEXER),
-            "index_topk_decode": lambda: glm_idx.compile_glm_index_topk_aot(
-                GLM53, max_rows=decode_rows, max_pages=pages, mode="decode"
+            "index_post": lambda **options: idx.compile_hy4_index_post_aot(idx.HY4_INDEXER, **options),
+            "index_topk_decode": lambda **options: glm_idx.compile_glm_index_topk_aot(
+                GLM53, max_rows=decode_rows, max_pages=pages, mode="decode", **options
             ),
             "index_topk_prefill": lambda: glm_idx.compile_glm_index_topk_aot(
                 GLM53, max_rows=max_rows, max_pages=pages, mode="prefill"
@@ -459,13 +459,13 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
             from b12x.integration.cuteafd import context_split as cs
 
             entries.update({
-                "scored_index_topk_decode": lambda: cs.compile_scored_index_topk_aot(
-                    GLM53, max_rows=decode_rows, max_pages=pages, mode="decode"
+                "scored_index_topk_decode": lambda **options: cs.compile_scored_index_topk_aot(
+                    GLM53, max_rows=decode_rows, max_pages=pages, mode="decode", **options
                 ),
                 "scored_index_topk_prefill": lambda: cs.compile_scored_index_topk_aot(
                     GLM53, max_rows=max_rows, max_pages=pages, mode="prefill"
                 ),
-                "dsa_candidate_merge": lambda: cs.compile_dsa_candidate_merge_aot(topk=2048, unit_rows=64),
+                "dsa_candidate_merge": lambda **options: cs.compile_dsa_candidate_merge_aot(topk=2048, unit_rows=64, **options),
                 "paged_staging_gather_index": lambda: cs.compile_paged_staging_gather_aot(
                     row_bytes=128, page_rows=64, page_bytes=8448
                 ),
@@ -479,15 +479,15 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
         from b12x.integration.cuteafd.dsv4_ffn import compile_dsv4_expert_input_quant_aot
 
         return {
-            "rms_norm_6144": lambda: p.compile_affine_norm_aot(
-                width=6144, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16
+            "rms_norm_6144": lambda **options: p.compile_affine_norm_aot(
+                width=6144, eps=1e-5, input_dtype=torch.bfloat16, parameter_dtype=torch.bfloat16, **options
             ),
-            "route_weights": lambda: p.compile_route_weights_aot(
-                experts=256, topk=8, epsilon=1e-20, factor=2.827
+            "route_weights": lambda **options: p.compile_route_weights_aot(
+                experts=256, topk=8, epsilon=1e-20, factor=2.827, **options
             ),
             "expert_input_quant": lambda: compile_dsv4_expert_input_quant_aot(SimpleNamespace(hidden=6144)),
-            "post_silu_split_dense": lambda: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30),
-            "post_silu_split_shared": lambda: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30),
+            "post_silu_split_dense": lambda **options: p.compile_post_silu_split_aot(width=dense_inter, limit=1e30, **options),
+            "post_silu_split_shared": lambda **options: p.compile_post_silu_split_aot(width=shared_inter, limit=1e30, **options),
         }
 
     if group == "projections":
@@ -508,8 +508,8 @@ def hy4_builders(tp: int, group: str, *, decode_rows: int = 64, max_rows: int = 
         }
         entries = {
             name: (
-                lambda width=width, outputs=outputs, dtype=dtype: p.compile_bf16_projection_aot(
-                    width=width, outputs=outputs, output_dtype=dtype
+                lambda width=width, outputs=outputs, dtype=dtype, **options: p.compile_bf16_projection_aot(
+                    width=width, outputs=outputs, output_dtype=dtype, **options
                 )
             )
             for name, (width, outputs, dtype) in shapes.items()
