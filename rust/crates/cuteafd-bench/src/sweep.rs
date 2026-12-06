@@ -998,7 +998,7 @@ fn measure_with_policy(
         Ok(results)
     };
     // Prime each width once: graphs, workspaces and mapped tables.
-    uncached(batch(&prompts_r0.warm, c1.is_some()), repeat.is_some() || c1.is_some(), None)?
+    uncached(batch(&prompts_r0.warm, false), repeat.is_some() || c1.is_some(), None)?
         .into_iter().collect::<Result<Vec<_>>>().with_context(|| format!("C{c} warm-up"))?;
     timed(on_timed)?;
 
@@ -1030,15 +1030,19 @@ fn measure_with_policy(
             let timed_mark = client.thermal_mark();
             let psi_before = psi_sampler();
             let wall_start = std::time::Instant::now();
-            // Retries re-send the exact same deterministic prompts for `(pass, phase, c, repeat_idx)`
-            // through `wave_cold` (same `/v1/chat/completions` streaming path, with `COLD_HEADER`)
-            // so attempt > 0 never reuses attempt 0's cached KV prefix at any concurrency.
-            let cold = c1.is_some() || attempt > 0 || (repeat.is_some() && repeat_idx > 0);
+            // Retries (and repeats of `post_load_repeat`) re-send the exact same
+            // deterministic prompts for `(pass, phase, c, repeat_idx)` through `wave_cold`
+            // (same `/v1/chat/completions` streaming path, with `COLD_HEADER`) so attempt > 0
+            // never reuses attempt 0's cached KV prefix at any concurrency. Attempt 0 stays on
+            // plain `wave` (including `c1_context`, whose fresh prompts are still checked by
+            // `uncached`) so keyless servers remain compatible when `dirty_retries == 0` or
+            // attempt 0 is clean.
+            let cold = attempt > 0 || (repeat.is_some() && repeat_idx > 0);
             let timed_results = batch(&timed_prompts, cold);
             let wall_s = wall_start.elapsed().as_secs_f64();
             let psi_after = psi_sampler();
             let timed_thermal = client.thermal_since(timed_mark);
-            let results = uncached(timed_results, cold || repeat.is_some(), (attempt > 0).then_some(attempt))?;
+            let results = uncached(timed_results, cold || repeat.is_some() || c1.is_some(), (attempt > 0).then_some(attempt))?;
             let draft_counters = draft_delta(before.as_ref(), c1.and_then(|_| client.decode_counters()).as_ref());
             let after = phase_counters(client);
             let mapped_tables = mapped_interval(&counters.mapped_tables, &after.mapped_tables);
@@ -2501,8 +2505,10 @@ mod tests {
     /// Stateful mock server simulating real prefix caching: any prompt sent to
     /// `/v1/chat/completions` without `COLD_HEADER: 1` is cached; subsequent
     /// requests for the same prompt report `cached_tokens = 72` unless
-    /// `honour_cold_header && COLD_HEADER == "1"`. Any `/v1/bench/probe` call
-    /// panics to prove decode retries never switch measurement paths.
+    /// `cold_mode == ColdHeaderMode::Honour && COLD_HEADER == "1"`. In
+    /// `ColdHeaderMode::Reject403`, any `COLD_HEADER: 1` request returns HTTP 403
+    /// (keyless server lockout). Any `/v1/bench/probe` call panics to prove
+    /// decode retries never switch measurement paths.
     #[derive(Debug, Clone)]
     struct RecordedChat {
         prompt: String,
@@ -2510,8 +2516,15 @@ mod tests {
         cached_tokens: u64,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ColdHeaderMode {
+        Honour,
+        Ignore,
+        Reject403,
+    }
+
     fn spawn_prefix_caching_sweep_server(
-        honour_cold_header: bool,
+        cold_mode: ColdHeaderMode,
         stats_captures: Vec<u64>,
         chat_delay_ms: u64,
     ) -> (
@@ -2574,9 +2587,15 @@ mod tests {
                     reader.read_exact(&mut bytes).unwrap();
                     let (status, kind, reply) = match path.as_str() {
                         "/v1/chat/completions" => {
+                            if cold_mode == ColdHeaderMode::Reject403 && cold_header {
+                                let reply = json!({"error":{"message":"benchmark control requires authorisation"}}).to_string();
+                                write!(socket, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                                    reply.len()).unwrap();
+                                return;
+                            }
                             let body: Value = serde_json::from_slice(&bytes).unwrap();
                             let prompt = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
-                            let bypass = honour_cold_header && cold_header;
+                            let bypass = cold_mode == ColdHeaderMode::Honour && cold_header;
                             let cached_tokens = {
                                 let mut cached = cache.lock().unwrap();
                                 if bypass {
@@ -2639,7 +2658,7 @@ mod tests {
     #[test]
     fn wave_cold_records_send_offset_before_request_completion_for_concurrent_waves() {
         use std::sync::atomic::Ordering;
-        let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![], 40);
+        let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![], 40);
         let client = Client::new(&format!("http://{addr}"), None, Default::default());
         let bodies = vec![plain(&client, "prompt-a", 8), plain(&client, "prompt-b", 8)];
         let results: Vec<Timed> = wave_cold(&client, bodies).into_iter().collect::<Result<Vec<_>>>().unwrap();
@@ -2658,14 +2677,77 @@ mod tests {
     }
 
     #[test]
+    fn c1_context_warmup_and_attempt0_omit_cold_header_for_keyless_servers_and_enforce_uncached() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Keyless server (rejects COLD_HEADER with 403) + default dirty_retries=0:
+        //    warm-up and attempt 0 stay on plain `wave` (no COLD_HEADER) and succeed.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 5);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let policy = WindowPolicy::default();
+            assert_eq!(policy.dirty_retries, 0);
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let (pt, _) = measure_with_policy(&client, 1, 1, "c1_context", None, 8, &mut hook, Some((64, 4242)), &policy, &mut psi).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            let seen = log.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "c1_context default: 1 warm + 1 timed attempt");
+            assert!(seen.iter().all(|r| !r.cold_header && r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(pt.selected_attempt, Some(0));
+            assert_eq!(pt.cached_tokens, Some(0));
+            assert!(!pt.contaminated);
+        }
+
+        // 2. Keyless server + dirty_retries=2 with clean attempt 0: still omits COLD_HEADER and succeeds.
+        {
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 5);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let (pt, _) = measure_with_policy(&client, 1, 1, "c1_context", None, 8, &mut hook, Some((64, 4242)), &policy, &mut psi).unwrap();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+
+            let seen = log.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2);
+            assert!(seen.iter().all(|r| !r.cold_header && r.cached_tokens == 0), "{seen:?}");
+            assert_eq!(pt.selected_attempt, Some(0));
+            assert!(!pt.contaminated);
+        }
+
+        // 3. Even though attempt 0 uses plain `wave`, `uncached` still fails closed if
+        //    the server reports cached_tokens > 0 for c1_context attempt 0.
+        {
+            let (addr, done, _log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Reject403, vec![0, 0], 2);
+            let client = Client::new(&format!("http://{addr}"), None, Default::default());
+            let prompts = context_prompts(&scope(1, "c1_context"), 64, 4242);
+            // Pre-populate only the timed prompt in the server's prefix cache.
+            client.chat(plain(&client, &prompts.timed[0], 8), None).unwrap();
+            let policy = WindowPolicy::default();
+            let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
+            let mut hook: OnTimed = None;
+            let err = measure_with_policy(&client, 1, 1, "c1_context", None, 8, &mut hook, Some((64, 4242)), &policy, &mut psi)
+                .unwrap_err().to_string();
+            done.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            assert!(err.contains("reported 72 cached tokens"), "{err}");
+        }
+    }
+
+    #[test]
     fn dirty_retries_stay_cold_on_streaming_path_across_c1_levels_post_load_and_post_load_repeat() {
         use std::sync::atomic::Ordering;
         let policy = WindowPolicy { cpu_psi_max_pct: Some(5.0), captures_max: Some(20), dirty_retries: 2, level_repeats: 1 };
 
-        // 1. c1_context: warm-up, attempt 0 (dirty), and attempt 1 (clean) ALL use streaming wave_cold
-        //    on /v1/chat/completions (never /v1/bench/probe) and stay cold (cached_tokens == 0).
+        // 1. c1_context: warm-up and attempt 0 (dirty) use plain streaming `wave` (no COLD_HEADER);
+        //    attempt 1 (dirty retry) uses streaming `wave_cold` (COLD_HEADER: 1) on /v1/chat/completions
+        //    (never /v1/bench/probe) and enforces cached_tokens == 0.
         {
-            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![0, 25, 25, 25], 5);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
             let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
             let mut hook: OnTimed = None;
@@ -2675,7 +2757,9 @@ mod tests {
 
             let seen = log.lock().unwrap().clone();
             assert_eq!(seen.len(), 3, "c1_context: 1 warm + 2 timed attempts");
-            assert!(seen.iter().all(|r| r.cold_header && r.cached_tokens == 0), "{seen:?}");
+            assert!(!seen[0].cold_header && seen[0].cached_tokens == 0, "c1 warm-up omits COLD_HEADER: {seen:?}");
+            assert!(!seen[1].cold_header && seen[1].cached_tokens == 0, "c1 attempt 0 omits COLD_HEADER: {seen:?}");
+            assert!(seen[2].cold_header && seen[2].cached_tokens == 0, "c1 dirty retry sends COLD_HEADER: {seen:?}");
             assert_eq!(seen[1].prompt, seen[2].prompt);
             assert_eq!(pt.selected_attempt, Some(1));
             assert_eq!(pt.cached_tokens, Some(0));
@@ -2685,7 +2769,7 @@ mod tests {
         // 2. Non-C1 levels C4: attempt 0 caches all 4 prompts on the server and is dirty;
         //    attempt 1 re-sends the exact same 4 prompts concurrently with COLD_HEADER -> 0 cached tokens.
         {
-            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![0, 25, 25, 25], 5);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
             let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
             let mut hook: OnTimed = None;
@@ -2712,7 +2796,7 @@ mod tests {
         // 3. post_load AND post_load_repeat: attempt 0 caches the prompt and is dirty;
         //    attempt 1 sends COLD_HEADER, reports cached_tokens == 0, and passes `uncached`.
         for (phase, with_repeat) in [("post_load", false), ("post_load_repeat", true)] {
-            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(true, vec![0, 25, 25, 25], 5);
+            let (addr, done, log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Honour, vec![0, 25, 25, 25], 5);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
             let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
             let mut hook: OnTimed = None;
@@ -2724,6 +2808,7 @@ mod tests {
 
             let seen = log.lock().unwrap().clone();
             assert_eq!(seen.len(), 3, "{phase}: 1 warm + 2 timed attempts");
+            assert!(!seen[0].cold_header && seen[0].cached_tokens == 0);
             assert!(!seen[1].cold_header && seen[1].cached_tokens == 0);
             assert!(seen[2].cold_header && seen[2].cached_tokens == 0);
             assert_eq!(seen[1].prompt, seen[2].prompt);
@@ -2744,7 +2829,7 @@ mod tests {
             (1usize, "post_load_repeat", Some(&rep_prompts), None),
             (1usize, "c1_context", None, Some((64u64, 4242u64))),
         ] {
-            let (addr, done, _log, server) = spawn_prefix_caching_sweep_server(false, vec![0, 25, 25, 25], 2);
+            let (addr, done, _log, server) = spawn_prefix_caching_sweep_server(ColdHeaderMode::Ignore, vec![0, 25, 25, 25], 2);
             let client = Client::new(&format!("http://{addr}"), None, Default::default());
             let mut psi = || CpuPsiReading { total_us: Some(1_000_000), avg10: Some(0.5) };
             let mut hook: OnTimed = None;

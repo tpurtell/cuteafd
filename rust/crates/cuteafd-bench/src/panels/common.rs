@@ -82,18 +82,7 @@ pub fn wave(client: &Client, bodies: Vec<Value>) -> Vec<Result<Timed>> {
 /// path with [`crate::client::COLD_HEADER`] (no prefix-cache lookup or retention),
 /// preserving exact measurement-path, `sent`-offset, and concurrency parity with [`wave`].
 pub fn wave_cold(client: &Client, bodies: Vec<Value>) -> Vec<Result<Timed>> {
-    let start = Instant::now();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = bodies.into_iter().map(|body| {
-            let client = client.clone();
-            scope.spawn(move || {
-                let sent = start.elapsed().as_secs_f64();
-                client.chat_cold(body).map(|chat| Timed { chat, sent })
-            })
-        }).collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("request thread panicked"))))
-            .collect()
-    })
+    spawn_wave(client, bodies, |client, body| client.chat_cold(body))
 }
 
 /// [`wave`] of prompts that re-render model output (a retained base or a
@@ -103,13 +92,22 @@ pub fn wave_output_dependent(client: &Client, bodies: Vec<Value>) -> Vec<Result<
 }
 
 fn send(client: &Client, bodies: Vec<(Value, Option<ProbeSpec>)>) -> Vec<Result<Timed>> {
+    spawn_wave(client, bodies, |client, (body, probe)| client.chat(body, probe))
+}
+
+fn spawn_wave<T: Send>(
+    client: &Client,
+    items: Vec<T>,
+    call: impl Fn(&Client, T) -> Result<Chat> + Sync,
+) -> Vec<Result<Timed>> {
     let start = Instant::now();
     std::thread::scope(|scope| {
-        let handles: Vec<_> = bodies.into_iter().map(|(body, probe)| {
+        let call = &call;
+        let handles: Vec<_> = items.into_iter().map(|item| {
             let client = client.clone();
             scope.spawn(move || {
                 let sent = start.elapsed().as_secs_f64();
-                client.chat(body, probe).map(|chat| Timed { chat, sent })
+                call(&client, item).map(|chat| Timed { chat, sent })
             })
         }).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("request thread panicked"))))

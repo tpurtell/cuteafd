@@ -170,12 +170,14 @@ def _compact_attempt(attempt, value_key='aggregate_tok_s'):
     )
 
 
-def record_window_health(row, metric, point):
-    """Store per-metric timed-window health, retry, and repeat provenance on a summary row."""
-    if not isinstance(point, dict):
-        return
-    if not any(k in point for k in ('window_health', 'attempts', 'windows', 'level_summary', 'contaminated')):
-        return
+_WINDOW_HEALTH_KEYS = ('window_health', 'attempts', 'windows', 'level_summary', 'contaminated')
+
+
+def _point_window_health(point):
+    """Derive shared window-health counts and metrics from a decode or prefill point,
+    or None if the point carries no window-health provenance."""
+    if not isinstance(point, dict) or not any(k in point for k in _WINDOW_HEALTH_KEYS):
+        return None
     health = point.get('window_health') or {}
     windows = point.get('windows') or []
     summary = point.get('level_summary') or {}
@@ -190,7 +192,7 @@ def record_window_health(row, metric, point):
         clean_windows = 0 if contaminated else 1
         dirty_windows = 1 if contaminated else 0
         attempts_total = max(1, len(attempts))
-    entry = dict(
+    return dict(
         window_cpu_psi_pct=health.get('window_cpu_psi_pct'),
         cpu_psi_avg10=health.get('cpu_psi_avg10'),
         effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
@@ -205,6 +207,13 @@ def record_window_health(row, metric, point):
         clean_windows=clean_windows,
         dirty_windows=dirty_windows,
     )
+
+
+def record_window_health(row, metric, point):
+    """Store per-metric timed-window health, retry, and repeat provenance on a summary row."""
+    entry = _point_window_health(point)
+    if entry is None:
+        return
     if point.get('level_repeats'):
         entry['level_repeats'] = point['level_repeats']
     row.setdefault('window_health', {})[metric] = entry
@@ -219,46 +228,23 @@ def sweep_window_rows(sweep):
     for index, one in enumerate(passes):
         pass_num = one.get('pass') or (index + 1)
         for point in one.get('points', []):
-            if not any(k in point for k in ('window_health', 'attempts', 'windows', 'level_summary', 'contaminated')):
+            summary_fields = _point_window_health(point)
+            if summary_fields is None:
                 continue
             phase = point.get('phase', 'levels')
             c = point.get('c')
             metric = (f'sustained C{c}' if phase == 'sustained' else
                       'post-load C1' if phase == 'post_load' else f'sweep C{c}')
             band = f'{phase} C{c}'
-            health = point.get('window_health') or {}
             windows = point.get('windows') or []
-            summary = point.get('level_summary') or {}
             attempts = point.get('attempts') or []
-            total_windows = summary.get('total_windows', len(windows) if windows else 1)
-            contaminated = bool(point.get('contaminated'))
-            if summary:
-                clean_windows = summary.get('clean_windows', 0)
-                dirty_windows = summary.get('dirty_windows', total_windows - clean_windows)
-                attempts_total = summary.get('total_attempts', sum(max(1, len(w.get('attempts') or [])) for w in windows))
-            else:
-                clean_windows = 0 if contaminated else 1
-                dirty_windows = 1 if contaminated else 0
-                attempts_total = max(1, len(attempts))
             item = {
                 'pass': pass_num,
                 'band': band,
                 'metric': metric,
                 'value': point.get('aggregate_tok_s'),
                 'level_repeats': point.get('level_repeats') or 1,
-                'total_windows': total_windows,
-                'clean_windows': clean_windows,
-                'dirty_windows': dirty_windows,
-                'attempts_total': attempts_total,
-                'retries_used': max(0, attempts_total - total_windows),
-                'selected_attempt': point.get('selected_attempt', 0),
-                'window_cpu_psi_pct': health.get('window_cpu_psi_pct'),
-                'cpu_psi_avg10': health.get('cpu_psi_avg10'),
-                'effective_cpu_psi_pct': health.get('effective_cpu_psi_pct'),
-                'graph_captures_delta': health.get('graph_captures_delta'),
-                'dirty': bool(health.get('dirty')),
-                'contaminated': contaminated,
-                'dirty_reasons': list(health.get('dirty_reasons') or []),
+                **summary_fields,
                 'prompt_sha256': point.get('prompt_sha256'),
                 'output_sha256': point.get('output_sha256'),
             }
@@ -277,33 +263,19 @@ def sweep_window_rows(sweep):
                 ) for wi, w in enumerate(windows)]
             rows.append(item)
         for point in one.get('prefill', []):
-            if not any(k in point for k in ('window_health', 'attempts', 'contaminated')):
+            summary_fields = _point_window_health(point)
+            if summary_fields is None:
                 continue
             length = point.get('length')
             metric = f'prefill {length}'
-            health = point.get('window_health') or {}
             attempts = point.get('attempts') or []
-            contaminated = bool(point.get('contaminated'))
-            attempts_total = max(1, len(attempts))
             item = {
                 'pass': pass_num,
                 'band': metric,
                 'metric': metric,
                 'value': point.get('tok_s'),
                 'level_repeats': 1,
-                'total_windows': 1,
-                'clean_windows': 0 if contaminated else 1,
-                'dirty_windows': 1 if contaminated else 0,
-                'attempts_total': attempts_total,
-                'retries_used': max(0, attempts_total - 1),
-                'selected_attempt': point.get('selected_attempt', 0),
-                'window_cpu_psi_pct': health.get('window_cpu_psi_pct'),
-                'cpu_psi_avg10': health.get('cpu_psi_avg10'),
-                'effective_cpu_psi_pct': health.get('effective_cpu_psi_pct'),
-                'graph_captures_delta': health.get('graph_captures_delta'),
-                'dirty': bool(health.get('dirty')),
-                'contaminated': contaminated,
-                'dirty_reasons': list(health.get('dirty_reasons') or []),
+                **summary_fields,
                 'prompt_sha256': point.get('prompt_sha256'),
                 'output_sha256': None,
             }
@@ -1019,12 +991,10 @@ def job_max_run(job):
     (timeout_s + run_timeout_s + 120 s, the observer's bound), every hook's own
     timeout, smoke's teardown and the driver's checks around it."""
     entry = job['entry']
-    window = entry.get('sweep_window') or {}
-    level_repeats = int(window.get('level_repeats') or 1)
-    dirty_retries = int(window.get('dirty_retries') or 0)
+    dirty_retries = int((entry.get('sweep_window') or {}).get('dirty_retries') or 0)
     # run_timeout_s bounds each same-server pass (smoke scales the panel deadline);
     # dirty retries and per-level repeats scale the sweep run bound accordingly.
-    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * level_repeats * (1 + dirty_retries)
+    run = int(entry.get('run_timeout_s', 900)) * entry_passes(entry) * entry_window_scale(entry)
     bound = int(entry.get('timeout_s', 900)) + run + 120
     if sweeping(entry) and entry.get('profile') != 'panels:':
         bound += run  # panels and a sweep: smoke bounds only the panels by run_timeout_s
