@@ -243,7 +243,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     ];
     for (i, rank) in ranks.iter().enumerate() {
         rank.configure_decode_buckets(&programs[i], bucket_mode, !request.graph_reserve.is_empty(),
-            request.attention == crate::placement::AttentionPlacement::Context)?;
+            request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
     }
     if request.drafter {
         ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
@@ -624,7 +624,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let mut rank = diagnostics.observe(&[gpu], Site::TargetExecution { rank: 0 }, ||
         RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &diagnostics))?;
     rank.configure_decode_buckets(&programs, bucket_mode, !request.graph_reserve.is_empty(),
-        request.attention == crate::placement::AttentionPlacement::Context)?;
+        request.attention == cuteafd_loader::placement::AttentionPlacement::Context)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
         let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };
