@@ -229,6 +229,14 @@ fn shard_name(value: &str) -> bool {
     safe_text(value) && value.ends_with(".safetensors") && !value.starts_with('.') && !value.contains(['/', '\\'])
 }
 
+/// Canonical fingerprint binding one MC view to its shared inventory and metadata files.
+pub fn variant_fingerprint(view: CoreView, shared: &str, metadata: &BTreeMap<String, String>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(format!("cuteafd-mc-view-v1\0{view}\0{shared}\0"));
+    for (name, digest) in metadata { hash.update(format!("{name}\0{digest}\n")); }
+    format!("{:x}", hash.finalize())
+}
+
 impl Variant {
     fn validate(&self, shared: &str) -> Result<()> {
         ensure!(self.name != CoreView::Fp8Compact, "fp8-compact is derived at load, not a stored MC variant");
@@ -247,10 +255,7 @@ impl Variant {
         Ok(())
     }
     fn expected_fingerprint(&self, shared: &str) -> String {
-        let mut hash = Sha256::new();
-        hash.update(format!("cuteafd-mc-view-v1\0{}\0{shared}\0", self.name));
-        for (name, digest) in &self.metadata_sha256 { hash.update(format!("{name}\0{digest}\n")); }
-        format!("{:x}", hash.finalize())
+        variant_fingerprint(self.name, shared, &self.metadata_sha256)
     }
     pub(super) fn check_metadata(&self, name: &str, bytes: &[u8]) -> Result<()> {
         ensure!(self.metadata_sha256.get(name).is_some_and(|digest| *digest == format!("{:x}", Sha256::digest(bytes))),

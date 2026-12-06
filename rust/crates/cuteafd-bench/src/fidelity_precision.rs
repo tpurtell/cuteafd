@@ -1,4 +1,5 @@
 //! Fidelity bars follow routed-expert precision, not dense/head storage.
+use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView, Exlr8Codec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -398,6 +399,21 @@ pub fn resolve(
     )
 }
 
+fn requested_core_view(settings: &Value) -> Result<CoreView> {
+    let mut selected = None;
+    for entry in settings.as_array().into_iter().flatten().filter(|s| {
+        matches!(s["name"].as_str(), Some("core-view" | "CUTEAFD_CORE_VIEW"))
+    }) {
+        let value = entry["value"].as_str()
+            .ok_or_else(|| Error::Invalid("core view setting requires a string".into()))?;
+        let view = value.parse().map_err(|e: anyhow::Error| Error::Invalid(e.to_string()))?;
+        if selected.replace(view).is_some_and(|previous| previous != view) {
+            return Err(Error::Invalid("conflicting core view settings".into()));
+        }
+    }
+    Ok(selected.unwrap_or_default())
+}
+
 fn resolve_in(
     model: &str,
     snapshot: Option<&Path>,
@@ -410,21 +426,15 @@ fn resolve_in(
         .map(Path::to_path_buf)
         .or_else(|| crate::fidelity_match::local_snapshot(hub, model))
         .ok_or_else(|| Error::Invalid(format!("no checkpoint config available for {model}")))?;
-    use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView, Exlr8Codec, mc::MC_MANIFEST};
-    let mut view = CoreView::Original;
-    if path.join(MC_MANIFEST).is_file() {
-        if let Some(value) = settings.as_array().into_iter().flatten()
-            .find(|s| s["name"] == "core-view").and_then(|s| s["value"].as_str()) {
-            view = value.parse().map_err(|e: anyhow::Error| Error::Invalid(e.to_string()))?;
-        }
-    }
+    let view = requested_core_view(settings)?;
     let (selected_config, codec) = CheckpointView::select_config_with_codec(&path, view)
         .map_err(|e| Error::Invalid(format!("{e:#}")))?;
     let config = if view == CoreView::Original || codec.is_some() {
         selected_config
     } else {
         // Legacy MC compact metadata describes the core. Its routed storage is in the original config.
-        serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?
+        CheckpointView::select_config(&path, CoreView::Original)
+            .map_err(|e| Error::Invalid(format!("{e:#}")))?
     };
     let mut p = if codec == Some(Exlr8Codec::Pmul1xF16K1p5) {
         if selected_manifest(settings).is_some() {
@@ -486,11 +496,13 @@ mod tests {
         let precision = score(&settings).unwrap();
         assert_eq!(precision.format, "exlr8-v4/k1p5/pmul1x-f16");
         assert_eq!(precision.expert_bpw, 1.5);
+        let alias = json!([{"name":"CUTEAFD_CORE_VIEW","value":"k8-compact"}]);
+        assert_eq!(score(&alias).unwrap().format, precision.format);
         assert_eq!(precision.tier, Tier::Low);
         assert_eq!(precision.tier.bars(), (0.90, 0.08));
         let mut legacy = settings.clone();
         legacy.as_array_mut().unwrap().push(json!({"name":"exlr8-manifest","value":"home"}));
-        assert!(score(&legacy).unwrap_err().to_string().contains("v2 manifest"));
+        assert!(matches!(score(&legacy), Err(Error::Invalid(reason)) if reason.contains("v2 manifest")));
 
         // Rebind the altered bytes in the MC metadata to exercise codec validation.
         for (pointer, wrong) in [
@@ -507,15 +519,37 @@ mod tests {
             let v = mc["variants"].as_array_mut().unwrap().iter_mut()
                 .find(|v| v["name"] == "k8-compact").unwrap();
             v["metadata_sha256"]["config.k8.json"] = format!("{:x}", Sha256::digest(bytes)).into();
-            let mut h = Sha256::new();
-            h.update(format!("cuteafd-mc-view-v1\0k8-compact\0{shared}\0"));
-            for (name, digest) in v["metadata_sha256"].as_object().unwrap() {
-                h.update(format!("{name}\0{}\n", digest.as_str().unwrap()));
-            }
-            v["fingerprint"] = format!("{:x}", h.finalize()).into();
+            let metadata = serde_json::from_value(v["metadata_sha256"].clone()).unwrap();
+            v["fingerprint"] = cuteafd_loader::plan::checkpoint::mc::variant_fingerprint(
+                CoreView::K8Compact, &shared, &metadata).into();
             std::fs::write(path.join("cuteafd-mc.json"), serde_json::to_vec(&mc).unwrap()).unwrap();
-            assert!(score(&settings).unwrap_err().to_string().contains("unsupported EXLR8-v4 routed codec"));
+            assert!(matches!(score(&settings), Err(Error::Invalid(reason)) if reason.contains("unsupported EXLR8-v4 routed codec")));
         }
+    }
+
+    #[test]
+    fn score_requires_valid_consistent_core_view_settings_and_a_bound_original() {
+        use cuteafd_loader::plan::testing::{t, write_mc_snapshot};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let config = json!({"quantization_config":{"quant_method":"exl3","bits":2}});
+        let path_config = path.join("config.json");
+        std::fs::write(&path_config, serde_json::to_vec(&config).unwrap()).unwrap();
+        let score = |settings: &Value| resolve_in("candidate", Some(path), settings, "root", None, path);
+        let both = json!([{"name":"core-view","value":"k8-compact"},{"name":"CUTEAFD_CORE_VIEW","value":"k8-compact"}]);
+        assert!(matches!(score(&both), Err(Error::Invalid(reason)) if reason.contains("requires cuteafd-mc.json")));
+        for value in [json!(null), json!(8), json!("k8")] {
+            assert!(matches!(score(&json!([{"name":"CUTEAFD_CORE_VIEW","value":value}])), Err(Error::Invalid(_))));
+        }
+        let conflict = json!([{"name":"core-view","value":"original"},{"name":"CUTEAFD_CORE_VIEW","value":"k8-compact"}]);
+        assert!(matches!(score(&conflict), Err(Error::Invalid(reason)) if reason.contains("conflicting")));
+        write_mc_snapshot(path, &config, &[t("lm_head.weight", "BF16", &[128, 128])],
+            &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]));
+        assert_eq!(score(&both).unwrap().expert_bpw, 2.0);
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path_config).unwrap()).unwrap();
+        config["quantization_config"]["bits"] = json!(6);
+        std::fs::write(path_config, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(matches!(score(&both), Err(Error::Invalid(reason)) if reason.contains("metadata digest mismatch")));
     }
 
     #[test]
