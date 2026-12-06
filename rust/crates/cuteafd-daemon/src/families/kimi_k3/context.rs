@@ -536,7 +536,7 @@ mod tests {
         let warm = device.split("pub(crate) fn warm_graphs(").nth(1).unwrap().split("pub(crate) fn graph_cycle").next().unwrap();
         assert!(warm.find("if self.eager_context_dsa_diagnostic() { return Ok(0); }").unwrap()
             < warm.find("graphs.prewarm").unwrap());
-        assert!(graph.contains("graphs.graph(&stream, key, allow_capture, pinned, || body(self))"),
+        assert!(graph.contains("graphs.graph(&stream, key, step_speculative, allow_capture, pinned, || body(self))"),
             "diagnostic-off dispatch remains the ordinary graph path");
     }
 

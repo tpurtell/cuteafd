@@ -916,7 +916,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                 Some(self.routed.begin(&self.local[0], layer, self.rows, kind, routes, wire)?)
             }
         };
-        self.local[0].ffn(layer, self.rows)?;
+        self.local[0].ffn(layer, self.rows, self.speculative)?;
         let ticket = FfnTicket { layer, spark, rtx: rtx.then_some(0) };
         self.pending = Some(ticket);
         Ok(ticket)
@@ -1235,7 +1235,7 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
             expert.as_ref().is_some_and(|e| e.layers().contains(&layer)));
         let spark = if dense || self.execution.skip_routed_experts {
             if !dense { self.local[owner].route(layer, self.rows, None)?; }
-            for local in self.local.iter_mut() { local.ffn(layer, self.rows)?; }
+            for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
             None
         } else {
             let tally = self.execution.expert_usage.as_ref().map(|usage|
@@ -1273,7 +1273,7 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                     self.scope, self.protocol.peer()?, owner, self.rows, partials,
                     self.local[owner].buffer("expert combined")?, experts[0].partial(),
                     experts[0].partial_layout(self.rows)?)?; }
-                for local in self.local.iter_mut() { local.ffn(layer, self.rows)?; }
+                for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
                 None
             } else {
                 let kind = self.source_kind();
@@ -1281,8 +1281,8 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                     ids: self.local[1].buffer("route ids")?, weights: self.local[1].buffer("route weights")? };
                 let wire = self.local[1].buffer("expert wire")?;
                 let spark = self.routed.begin(&self.local[1], layer, self.rows, kind, routes, wire)?;
-                self.local[1].ffn(layer, self.rows)?;
-                self.local[0].ffn(layer, self.rows)?;
+                self.local[1].ffn(layer, self.rows, self.speculative)?;
+                self.local[0].ffn(layer, self.rows, self.speculative)?;
                 Some(spark)
             }
         };

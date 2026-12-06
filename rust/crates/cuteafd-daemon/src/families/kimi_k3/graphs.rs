@@ -432,15 +432,12 @@ impl<'a> Graphs<'a> {
         &self.warmed_bucket_widths
     }
 
-    /// Whether `(rows, op)` belongs to a bucketed decode/verify width that failed
-    /// complete startup admission and was rolled back (must run eagerly without
-    /// attempting runtime capture).
-    pub(crate) fn bucket_width_incomplete(&self, rows: usize, op: Op) -> bool {
-        let speculative = match op {
-            Op::Ffn(_) => false,
-            Op::Attention { speculative, .. } | Op::Context { speculative, .. } => speculative,
-        };
-        self.incomplete_bucket_widths.contains(&(rows, speculative))
+    /// Whether `(rows, step_speculative)` belongs to a bucketed decode/verify width that
+    /// failed complete startup admission and was rolled back (must run eagerly without
+    /// replaying or attempting runtime capture for any op in that step, including `Op::Ffn`).
+    pub(crate) fn bucket_width_incomplete(&self, rows: usize, step_speculative: bool) -> bool {
+        self.incomplete_bucket_widths.contains(&(rows, step_speculative))
+            || self.incomplete_bucket_widths.contains(&(rows, false))
     }
 
     /// Roll back any unlaunched executables for bucket width `(rows, speculative)`
@@ -498,8 +495,8 @@ impl<'a> Graphs<'a> {
     }
 
     /// Capture an explicit set of keys without consulting the checked-in prewarm list.
-    /// Used by golden wide-batch verification so cross-device Context graphs capture
-    /// sequentially per rank without launching (#1878).
+    /// Used by non-bucketed golden wide-batch verification so cross-device Context graphs
+    /// capture sequentially per rank without launching (#1878).
     pub(crate) fn prewarm_explicit(&mut self, stream: &Stream<'a>, keys: &[Key],
         mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
         let mut captured = 0;
@@ -511,11 +508,27 @@ impl<'a> Graphs<'a> {
         Ok(captured)
     }
 
+    /// Atomic explicit verify warmup for one bucket width (`speculative = true`).
+    ///
+    /// Enforces the bucketed all-or-nothing admission contract and stays synchronized with
+    /// `warmed_bucket_widths` and `incomplete_bucket_widths`: rejects widths already marked
+    /// incomplete, skips cleanly when already completely warmed (returning the resident count),
+    /// and otherwise admits the complete verify set atomically via `prewarm_width_unit`,
+    /// rolling back partial captures and failing closed on any refusal so golden verify
+    /// qualification cannot silently run eager.
+    pub(crate) fn prewarm_bucketed_explicit_verify(&mut self, stream: &Stream<'a>, rows: usize,
+        keys: &[Key], mut body: impl FnMut(Key) -> Result<()>) -> Result<usize> {
+        prewarm_bucketed_explicit_verify_store(self, rows, keys, |store, key, ticket| {
+            store.capture(stream, key, ticket, &mut || body(key))
+        })
+    }
+
     /// Run one step body through the cache: replay a resident executable, else
     /// capture it, else run the body eagerly.
-    pub(crate) fn graph(&mut self, stream: &Stream<'a>, key: Key, allow_capture: bool,
-        pinned: bool, mut body: impl FnMut() -> Result<()>) -> Result<()> {
-        if self.bucket_width_incomplete(key.rows, key.op) {
+    pub(crate) fn graph(&mut self, stream: &Stream<'a>, key: Key, step_speculative: bool,
+        allow_capture: bool, pinned: bool, mut body: impl FnMut() -> Result<()>) -> Result<()> {
+        let speculative = step_speculative || key.op.speculative();
+        if self.bucket_width_incomplete(key.rows, speculative) {
             return body();
         }
         if let Some(owner) = self.bank_mut(key.op).cached_launch(&key) {
@@ -616,6 +629,8 @@ fn capture_worthwhile(nodes: usize) -> bool { nodes >= 2 }
 trait BucketPrewarmStore {
     fn key_cached(&self, key: &Key) -> bool;
     fn key_deferred(&self, key: &Key) -> bool;
+    fn width_is_incomplete(&self, rows: usize, speculative: bool) -> bool;
+    fn device_hard_stopped(&self) -> bool;
     fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket>;
     fn remove_keys_drained(&mut self, keys: &[Key]) -> usize;
     fn record_width_warmed(&mut self, rows: usize, speculative: bool);
@@ -630,6 +645,12 @@ impl BucketPrewarmStore for Graphs<'_> {
         let name = if matches!(key.op, Op::Context { .. }) { "kimi_k3.context" } else { "kimi_k3.step" };
         let spans = super::graph_spanning::spans(name, self.spans_devices);
         crate::shared::decode_graph::sites::defers(spans)
+    }
+    fn width_is_incomplete(&self, rows: usize, speculative: bool) -> bool {
+        self.bucket_width_incomplete(rows, speculative)
+    }
+    fn device_hard_stopped(&self) -> bool {
+        self.bank.cache_hard_stopped() || self.context_bank.cache_hard_stopped()
     }
     fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
         self.bank_mut(key.op).cache_ticket(key, pinned, None)
@@ -683,13 +704,12 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
     }
 
     let mut total_captured = 0usize;
-    let mut reserve_refused_min_keys: Option<usize> = None;
 
     for (&rows, (plain_keys, spec_keys)) in &by_rows {
         let mut plain_ok = true;
         if !plain_keys.is_empty() {
             let (ok, added) = prewarm_width_unit(
-                store, rows, false, plain_keys, &[], &mut reserve_refused_min_keys, &mut capture_key,
+                store, rows, false, plain_keys, &[], &mut capture_key,
             )?;
             plain_ok = ok;
             total_captured += added;
@@ -702,7 +722,7 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
             let shared_ffn: Vec<Key> = plain_keys.iter().copied()
                 .filter(|key| matches!(key.op, Op::Ffn(_))).collect();
             let (_, added) = prewarm_width_unit(
-                store, rows, true, spec_keys, &shared_ffn, &mut reserve_refused_min_keys, &mut capture_key,
+                store, rows, true, spec_keys, &shared_ffn, &mut capture_key,
             )?;
             total_captured += added;
         }
@@ -733,13 +753,45 @@ fn prewarm_bucketed_store<S: BucketPrewarmStore>(
     Ok(total_captured)
 }
 
+fn prewarm_bucketed_explicit_verify_store<S: BucketPrewarmStore>(
+    store: &mut S,
+    rows: usize,
+    keys: &[Key],
+    mut capture_key: impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
+) -> Result<usize> {
+    ensure!(!keys.is_empty() && keys.iter().all(|key| key.rows == rows),
+        "Kimi bucketed explicit verify keys must be non-empty at bucket width {rows}");
+    ensure!(!store.width_is_incomplete(rows, true),
+        "Kimi bucketed explicit verify width {rows} was marked incomplete during startup; \
+         refusing partial capture or silent eager fallback");
+
+    let mut ordered = Vec::with_capacity(keys.len());
+    let mut seen = std::collections::HashSet::new();
+    for &key in keys {
+        if seen.insert(key) {
+            ordered.push(key);
+        }
+    }
+    ordered.sort_by_key(bucketed_key_order);
+
+    if ordered.iter().all(|key| store.key_cached(key)) {
+        store.record_width_warmed(rows, true);
+        return Ok(ordered.len());
+    }
+
+    let (ok, _added) = prewarm_width_unit(store, rows, true, &ordered, &[], &mut capture_key)?;
+    ensure!(ok,
+        "Kimi bucketed explicit verify width {rows} could not admit complete graph set; \
+         rolled back partial captures to prevent silent eager fallback");
+    Ok(ordered.iter().filter(|key| store.key_cached(key)).count())
+}
+
 fn prewarm_width_unit<S: BucketPrewarmStore>(
     store: &mut S,
     rows: usize,
     speculative: bool,
     width_keys: &[Key],
     extra_required: &[Key],
-    reserve_refused_min_keys: &mut Option<usize>,
     capture_key: &mut impl FnMut(&mut S, Key, CaptureTicket) -> Result<bool>,
 ) -> Result<(bool, usize)> {
     let extra_ready = extra_required.iter().all(|key| store.key_deferred(key) || store.key_cached(key));
@@ -755,13 +807,11 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
     let uncached_non_deferred = width_keys.iter()
         .filter(|key| !store.key_cached(key) && !store.key_deferred(key))
         .count();
-    if uncached_non_deferred > 0
-        && reserve_refused_min_keys.is_some_and(|min| uncached_non_deferred >= min)
-    {
+    if uncached_non_deferred > 0 && store.device_hard_stopped() {
         store.record_width_incomplete(rows, speculative);
         tracing::warn!(
             rows, speculative, required = uncached_non_deferred,
-            "Kimi bucketed prewarm width skipped after prior reserve refusal; excluded from runtime capture"
+            "Kimi bucketed prewarm width skipped after device-wide hard stop; excluded from runtime capture"
         );
         return Ok((false, 0));
     }
@@ -795,11 +845,6 @@ fn prewarm_width_unit<S: BucketPrewarmStore>(
             .all(|key| store.key_deferred(key) || store.key_cached(key));
     if !complete {
         let removed = store.remove_keys_drained(&newly_captured);
-        if ticket_refused && uncached_non_deferred > 0 {
-            *reserve_refused_min_keys = Some(
-                reserve_refused_min_keys.map_or(uncached_non_deferred, |m| m.min(uncached_non_deferred)),
-            );
-        }
         store.record_width_incomplete(rows, speculative);
         tracing::warn!(
             rows, speculative, rolled_back = removed, required = width_keys.len(), ticket_refused,
@@ -1036,11 +1081,21 @@ mod tests {
             .split("    pub(crate) fn context_decode(").next().unwrap();
         assert!(!step.contains("self.graphs"));
         assert!(step.contains("crate::shared::peer_split::attention::context_decode("));
+        assert!(step.contains("crate::shared::peer_split::attention::context_decode_live("));
         let decode = source.split("    pub(crate) fn context_decode(").nth(1).unwrap()
             .split("    pub(crate) fn context_attention(").next().unwrap();
         assert!(decode.contains("self.graph_step(rows, super::graphs::Op::Context { layer, speculative },\n                |lane| lane.context_step(layer, rows, speculative))"));
         assert!(decode.contains("self.graph_step(bucket, super::graphs::Op::Context { layer, speculative },\n            |lane| lane.context_step(layer, bucket, speculative))?;"));
         assert!(!decode.contains("cuda_graph_begin_capture"));
+
+        // Bucketed Context-split admission must gate on `LiveDecodeAbiSymbol::PeerCopyRows`
+        // even when `self.core` is absent.
+        let reqs = source.split("pub(crate) fn live_decode_requirements(").nth(1).unwrap()
+            .split("pub(crate) fn projection_thresholds(").next().unwrap();
+        let ctx_branch = reqs.split("if let Some(ctx) = context {").nth(1).unwrap()
+            .split("if let Some(core) = &self.core").next().unwrap();
+        assert!(ctx_branch.contains("LiveDecodeAbiSymbol::PeerCopyRows"),
+            "Context-split bucketed admission must gate on PeerCopyRows ABI symbol");
     }
 
     #[test]
@@ -1348,12 +1403,9 @@ mod tests {
             let spans = matches!(key.op, Op::Context { .. }) || self.spans_devices;
             self.bank_mut(key.op).cache_commit(key, (), ticket, 2, 1, spans);
         }
-        fn width_incomplete(&self, rows: usize, op: Op) -> bool {
-            let spec = match op {
-                Op::Ffn(_) => false,
-                Op::Attention { speculative, .. } | Op::Context { speculative, .. } => speculative,
-            };
-            self.incomplete.contains(&(rows, spec))
+        fn width_incomplete(&self, rows: usize, step_speculative: bool) -> bool {
+            self.incomplete.contains(&(rows, step_speculative))
+                || self.incomplete.contains(&(rows, false))
         }
     }
 
@@ -1369,6 +1421,12 @@ mod tests {
             let name = if matches!(key.op, Op::Context { .. }) { "kimi_k3.context" } else { "kimi_k3.step" };
             let spans = super::super::graph_spanning::spans(name, self.spans_devices);
             crate::shared::decode_graph::sites::defers(spans)
+        }
+        fn width_is_incomplete(&self, rows: usize, speculative: bool) -> bool {
+            self.width_incomplete(rows, speculative)
+        }
+        fn device_hard_stopped(&self) -> bool {
+            self.bank.cache_hard_stopped() || self.context_bank.cache_hard_stopped()
         }
         fn take_ticket(&mut self, key: &Key, pinned: bool) -> Option<CaptureTicket> {
             self.bank_mut(key.op).cache_ticket(key, pinned, None)
@@ -1437,9 +1495,9 @@ mod tests {
         assert_eq!(store.bank.count(|k| k.rows == 1), 4);
         assert_eq!(store.bank.count(|k| k.rows == 4), 0, "partial width 4 must be completely rolled back");
         assert_eq!(store.bank.count(|k| k.rows == 8), 0);
-        assert!(store.width_incomplete(4, Op::Ffn(0)));
-        assert!(store.width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
-        assert!(!store.width_incomplete(1, Op::Ffn(0)));
+        assert!(store.width_incomplete(4, false));
+        assert!(store.width_incomplete(4, true));
+        assert!(!store.width_incomplete(1, false));
 
         // Case 2: reserve fits 9 keys (90 bytes):
         // width 1 plain (4) + width 4 plain (4) = 8 keys fit; width 4 spec needs 2 keys -> refuses on 2nd
@@ -1456,8 +1514,8 @@ mod tests {
         assert!(!store2.incomplete.contains(&(4, false)));
         assert_eq!(store2.bank.count(|k| k.rows == 4 && !k.op.speculative()), 4);
         assert_eq!(store2.bank.count(|k| k.rows == 4 && k.op.speculative()), 0);
-        assert!(!store2.width_incomplete(4, Op::Ffn(0)));
-        assert!(store2.width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
+        assert!(!store2.width_incomplete(4, false));
+        assert!(store2.width_incomplete(4, true));
 
         // Case 3: GRAPH_PREWARM=off defers rank-local keys without falsely marking them incomplete.
         let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
@@ -1474,6 +1532,159 @@ mod tests {
     }
 
     #[test]
+    fn single_width_ticket_refusal_does_not_skip_later_fitting_widths() -> Result<()> {
+        let templates = [
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(1) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 1, speculative: false } },
+        ];
+        let keys = bucketed_prewarm_keys(&templates, &[1, 4, 8], true, 64, 64);
+
+        // Plenty of reserve (not hard-stopped), but one key at width 4 is in per-key OOM backoff
+        // so `GraphBank::cache_ticket` returns `None` for that key alone. Width 4 must roll back
+        // completely while width 8 (same key count, fits easily) MUST still be evaluated & admitted.
+        let mut store = TestBucketStore::new(-985, 500, 10, false);
+        let backed_off = Key { lane: 0, rank: 0, rows: 4, op: Op::Attention { layer: 0, speculative: false } };
+        let ticket = store.take_ticket(&backed_off, false).expect("initial ticket");
+        let oom_err = anyhow::Error::new(cuteafd_ffi::NativeStatusError {
+            context: "synthetic OOM backoff".into(),
+            status: cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED,
+            detail: String::new(),
+        });
+        store.bank_mut(backed_off.op).cache_ticket_failed(ticket, &oom_err);
+        assert!(!store.device_hard_stopped(), "per-key OOM backoff is not a device-wide hard stop");
+
+        let captured = prewarm_bucketed_store(&mut store, &keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        // Width 1 plain (4) + width 8 plain (4) + width 8 spec (2) = 10 keys admitted;
+        // width 4 plain & spec rolled back to 0 keys.
+        assert_eq!(captured, 10, "width 8 must be admitted despite width 4 ticket refusal");
+        assert!(store.warmed.contains(&(1, false)));
+        assert!(store.warmed.contains(&(8, false)) && store.warmed.contains(&(8, true)));
+        assert!(store.incomplete.contains(&(4, false)) && store.incomplete.contains(&(4, true)));
+        assert_eq!(store.bank.count(|k| k.rows == 4), 0, "width 4 partial captures must roll back");
+        assert_eq!(store.bank.count(|k| k.rows == 8), 6, "width 8 plain+spec must be completely cached");
+
+        // Explicit device-wide hard stop (zero reserve) skips cleanly with zero captures.
+        let mut stopped = TestBucketStore::new(-986, 0, 10, false);
+        assert!(stopped.device_hard_stopped());
+        let mut capture_calls = 0usize;
+        let captured_stopped = prewarm_bucketed_store(&mut stopped, &keys, |s, key, ticket| {
+            capture_calls += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!((captured_stopped, capture_calls), (0, 0));
+        for width in [(1, false), (4, false), (4, true), (8, false), (8, true)] {
+            assert!(stopped.incomplete.contains(&width), "hard-stopped width {width:?} must be incomplete");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bucketed_explicit_verify_warmup_rejects_incomplete_and_skips_warmed_without_partial_graphs() -> Result<()> {
+        let templates = [
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Ffn(1) },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 0, speculative: false } },
+            Key { lane: 0, rank: 0, rows: 1, op: Op::Attention { layer: 1, speculative: false } },
+        ];
+        let verify_keys_for = |rows: usize| vec![
+            Key { lane: 0, rank: 0, rows, op: Op::Ffn(0) },
+            Key { lane: 0, rank: 0, rows, op: Op::Ffn(1) },
+            Key { lane: 0, rank: 0, rows, op: Op::Attention { layer: 0, speculative: true } },
+            Key { lane: 0, rank: 0, rows, op: Op::Attention { layer: 1, speculative: true } },
+        ];
+
+        // (a) Startup fits width 1 (4) + width 4 plain (4) = 8, rolls back width 4 spec (needs 2, reserve=90).
+        // Explicit verify warmup on incomplete width 4 MUST fail closed without recreating partial graphs!
+        let startup_keys = bucketed_prewarm_keys(&templates, &[1, 4], true, 64, 64);
+        let mut store = TestBucketStore::new(-987, 90, 10, false);
+        assert_eq!(prewarm_bucketed_store(&mut store, &startup_keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 8);
+        assert!(store.width_is_incomplete(4, true) && !store.width_is_incomplete(4, false));
+        let mut explicit_captures = 0usize;
+        let err = prewarm_bucketed_explicit_verify_store(&mut store, 4, &verify_keys_for(4), |s, key, ticket| {
+            explicit_captures += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        }).unwrap_err().to_string();
+        assert!(err.contains("incomplete"), "{err}");
+        assert_eq!(explicit_captures, 0, "incomplete width must never capture partial graphs");
+        assert_eq!(store.bank.count(|k| k.rows == 4 && k.op.speculative()), 0);
+        assert_eq!(store.bank.count(|k| k.rows == 4 && !k.op.speculative()), 4, "plain width 4 stays intact");
+
+        // Plain-incomplete width (both plain and spec rolled back): explicit verify also rejects cleanly.
+        let mut plain_incomplete = TestBucketStore::new(-988, 60, 10, false);
+        assert_eq!(prewarm_bucketed_store(&mut plain_incomplete, &startup_keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 4);
+        assert!(plain_incomplete.width_is_incomplete(4, false));
+        let mut plain_inc_captures = 0usize;
+        assert!(prewarm_bucketed_explicit_verify_store(&mut plain_incomplete, 4, &verify_keys_for(4), |s, key, ticket| {
+            plain_inc_captures += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        }).is_err());
+        assert_eq!(plain_inc_captures, 0);
+        assert_eq!(plain_incomplete.bank.count(|k| k.rows == 4), 0);
+
+        // (b) Already-warmed bucket width skips cleanly with zero new captures and returns cached count.
+        let mut warmed = TestBucketStore::new(-989, 200, 10, false);
+        assert_eq!(prewarm_bucketed_store(&mut warmed, &startup_keys, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 10);
+        let mut rewarm_captures = 0usize;
+        let ready = prewarm_bucketed_explicit_verify_store(&mut warmed, 4, &verify_keys_for(4), |s, key, ticket| {
+            rewarm_captures += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(rewarm_captures, 0, "already-warmed bucket must skip capture cleanly");
+        assert_eq!(ready, 4, "returns full resident verify executable count");
+
+        // (c) Startup warmed plain only (`include_speculative = false`):
+        // - With enough reserve, explicit verify admits the complete speculative width atomically.
+        // - With tight reserve, explicit verify rolls back partial spec keys, preserves plain FFN, and errors.
+        let plain_only = bucketed_prewarm_keys(&templates, &[1, 4], false, 64, 64);
+        let mut admit_ok = TestBucketStore::new(-990, 200, 10, false);
+        assert_eq!(prewarm_bucketed_store(&mut admit_ok, &plain_only, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 8);
+        let mut new_caps = 0usize;
+        let admitted = prewarm_bucketed_explicit_verify_store(&mut admit_ok, 4, &verify_keys_for(4), |s, key, ticket| {
+            new_caps += 1;
+            s.commit(key, ticket);
+            Ok(true)
+        })?;
+        assert_eq!(new_caps, 2, "only the two uncached speculative attention keys capture");
+        assert_eq!(admitted, 4);
+        assert!(admit_ok.warmed.contains(&(4, true)) && !admit_ok.width_is_incomplete(4, true));
+
+        let mut admit_fail = TestBucketStore::new(-991, 90, 10, false);
+        assert_eq!(prewarm_bucketed_store(&mut admit_fail, &plain_only, |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        })?, 8);
+        assert!(prewarm_bucketed_explicit_verify_store(&mut admit_fail, 4, &verify_keys_for(4), |s, key, ticket| {
+            s.commit(key, ticket);
+            Ok(true)
+        }).is_err(), "partial refusal must fail closed instead of allowing silent eager fallback");
+        assert!(admit_fail.width_is_incomplete(4, true) && !admit_fail.width_is_incomplete(4, false));
+        assert_eq!(admit_fail.bank.count(|k| k.rows == 4 && k.op.speculative()), 0, "partial spec keys rolled back");
+        assert_eq!(admit_fail.bank.count(|k| k.rows == 4 && !k.op.speculative()), 4, "plain width 4 preserved");
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_bucket_width_runs_eagerly_without_runtime_capture_attempt() -> Result<()> {
         use crate::shared::memory::device::Device;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -1482,28 +1693,125 @@ mod tests {
         let mut graphs = Graphs::new();
         graphs.attach_for_test(-984, 1, 0, 8 << 20, false)?;
 
-        // Marking plain width 4 incomplete excludes Ffn(4), Attention(4, false/true),
-        // and Context(4, false/true) from runtime capture even with allow_capture=true.
+        // Marking plain width 4 incomplete excludes both plain and verify steps at rows=4.
         graphs.mark_bucket_width_incomplete(4, false);
-        assert!(graphs.bucket_width_incomplete(4, Op::Ffn(0)));
-        assert!(graphs.bucket_width_incomplete(4, Op::Attention { layer: 0, speculative: false }));
-        assert!(graphs.bucket_width_incomplete(4, Op::Attention { layer: 0, speculative: true }));
-        assert!(!graphs.bucket_width_incomplete(1, Op::Ffn(0)));
+        assert!(graphs.bucket_width_incomplete(4, false));
+        assert!(graphs.bucket_width_incomplete(4, true));
+        assert!(!graphs.bucket_width_incomplete(1, false));
 
-        // Marking speculative-only width 8 incomplete excludes only speculative=true ops at rows=8.
+        // Marking speculative-only width 8 incomplete excludes verify steps (`speculative = true`)
+        // at rows=8 (including shared `Op::Ffn`) while leaving plain decode (`speculative = false`) enabled.
         graphs.mark_bucket_width_incomplete(8, true);
-        assert!(graphs.bucket_width_incomplete(8, Op::Attention { layer: 0, speculative: true }));
-        assert!(!graphs.bucket_width_incomplete(8, Op::Attention { layer: 0, speculative: false }));
-        assert!(!graphs.bucket_width_incomplete(8, Op::Ffn(0)));
+        assert!(graphs.bucket_width_incomplete(8, true));
+        assert!(!graphs.bucket_width_incomplete(8, false));
 
-        let key = Key { lane: 0, rank: 0, rows: 4, op: Op::Ffn(0) };
+        let key4 = Key { lane: 0, rank: 0, rows: 4, op: Op::Ffn(0) };
         let mut eager_calls = 0usize;
-        graphs.graph(&stream, key, true, false, || {
+        graphs.graph(&stream, key4, false, true, false, || {
             eager_calls += 1;
             Ok(())
         })?;
-        assert_eq!(eager_calls, 1, "incomplete width must execute body eagerly");
-        assert!(graphs.is_empty() && !graphs.cached(&key), "incomplete width must never capture at runtime");
+        assert_eq!(eager_calls, 1, "incomplete plain width must execute body eagerly");
+        assert!(graphs.is_empty() && !graphs.cached(&key4), "incomplete width must never capture at runtime");
+
+        // Finding #4 (lazy capture case, e.g. GRAPH_PREWARM=off where FFN was deferred while
+        // speculative Context rolled back): verify step (`step_speculative = true`) on uncached
+        // `Op::Ffn(0)` at rows=8 MUST bypass lazy capture even with `allow_capture = true`!
+        let ffn8 = Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(0) };
+        let mut verify_eager = 0usize;
+        graphs.graph(&stream, ffn8, true, true, false, || {
+            verify_eager += 1;
+            Ok(())
+        })?;
+        assert_eq!(verify_eager, 1, "speculative-only rollback must run verify FFN eagerly");
+        assert!(!graphs.cached(&ffn8), "verify step must NOT lazily capture FFN on an incomplete verify width");
+
+        // Plain decode (`step_speculative = false`) at the same width=8 IS allowed to capture/replay:
+        // attempt capture on the fake fixture (whose 1-node capture hits the >=2 node guard), proving
+        // plain decode entered the capture path instead of bypassing it.
+        let plain_err = graphs.graph(&stream, ffn8, false, true, false, || Ok(()))
+            .unwrap_err().to_string();
+        assert!(plain_err.contains("expected at least two"),
+            "plain decode at rows=8 must still attempt graph capture: {plain_err}");
+
+        // Finding #4 (resident replay case): commit a resident `Op::Ffn(0)` executable at rows=8
+        // (as when plain decode width 8 is warmed while speculative verify width 8 was rolled back).
+        let ticket = graphs.bank.cache_ticket(&ffn8, false, None).expect("ticket for resident FFN");
+        // SAFETY: CPU lifetime fixture creates a synthetic graph exec handle on device 0.
+        let raw = unsafe {
+            library.cuda_graph_begin_capture(stream.raw)?;
+            library.cuda_graph_end_capture_for_test(stream.raw)?
+        };
+        let owner = unsafe { GraphOwner::new(&library, 0, raw, ())? };
+        graphs.bank.cache_commit(ffn8, owner, ticket, 2, 1, false);
+        graphs.captured += 1;
+        assert!(graphs.cached(&ffn8));
+
+        // Verify step (`step_speculative = true`) MUST bypass the cached FFN executable and run eagerly!
+        let replays_before = graphs.replays();
+        let mut verify_bypass = 0usize;
+        graphs.graph(&stream, ffn8, true, true, false, || {
+            verify_bypass += 1;
+            Ok(())
+        })?;
+        assert_eq!(verify_bypass, 1, "verify step must bypass resident FFN replay when (8, true) is incomplete");
+        assert_eq!(graphs.replays(), replays_before, "verify step must not launch cached FFN graph");
+
+        // Plain decode (`step_speculative = false`) at the exact same width=8 STILL replays the cached FFN!
+        let mut plain_eager = 0usize;
+        graphs.graph(&stream, ffn8, false, true, false, || {
+            plain_eager += 1;
+            Ok(())
+        })?;
+        assert_eq!(plain_eager, 0, "plain decode must replay resident FFN graph without running eager body");
+        assert_eq!(graphs.replays(), replays_before + 1, "plain decode must replay the intact shared FFN cache");
+
+        // Explicit GRAPH_PREWARM=off end-to-end scenario: FFN is deferred at startup while a
+        // speculative Context prewarm fails and marks `(8, true)` incomplete; at runtime, the
+        // verify step skips lazy FFN capture while plain decode still attempts lazy FFN capture.
+        let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+        let mut off_graphs = Graphs::new();
+        off_graphs.attach_for_test(-992, 2, 0, 8 << 20, false)?;
+        {
+            let _startup = crate::shared::decode_graph::sites::startup(true);
+            let ctx_keys = [
+                Key { lane: 0, rank: 0, rows: 8, op: Op::Ffn(0) },
+                Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: false } },
+                Key { lane: 0, rank: 0, rows: 8, op: Op::Context { layer: 1, speculative: true } },
+            ];
+            let captured = prewarm_bucketed_store(&mut off_graphs, &ctx_keys, |store, key, ticket| {
+                if matches!(key.op, Op::Context { speculative: true, .. }) {
+                    // Simulate refusal of speculative Context key during startup.
+                    let _ = ticket;
+                    return Ok(false);
+                }
+                // SAFETY: CPU lifetime fixture creates a synthetic graph exec handle on device 0.
+                let raw = unsafe {
+                    library.cuda_graph_begin_capture(stream.raw)?;
+                    library.cuda_graph_end_capture_for_test(stream.raw)?
+                };
+                let owner = unsafe { GraphOwner::new(&library, 0, raw, ())? };
+                store.bank_mut(key.op).cache_commit(key, owner, ticket, 2, 1, true);
+                store.captured += 1;
+                Ok(true)
+            })?;
+            assert_eq!(captured, 1, "only plain Context captured; FFN deferred, spec Context refused");
+            assert!(off_graphs.bucket_width_incomplete(8, true));
+            assert!(!off_graphs.bucket_width_incomplete(8, false));
+            assert!(!off_graphs.cached(&ffn8));
+        }
+        // Now at runtime (startup guard dropped, GRAPH_PREWARM=off still active):
+        let mut off_verify_eager = 0usize;
+        off_graphs.graph(&stream, ffn8, true, true, false, || {
+            off_verify_eager += 1;
+            Ok(())
+        })?;
+        assert_eq!(off_verify_eager, 1, "GRAPH_PREWARM=off verify step must skip lazy FFN capture");
+        assert!(!off_graphs.cached(&ffn8));
+        let off_plain_err = off_graphs.graph(&stream, ffn8, false, true, false, || Ok(()))
+            .unwrap_err().to_string();
+        assert!(off_plain_err.contains("expected at least two"),
+            "GRAPH_PREWARM=off plain decode must still lazily capture FFN: {off_plain_err}");
         Ok(())
     }
 }

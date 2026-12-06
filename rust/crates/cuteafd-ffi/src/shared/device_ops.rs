@@ -359,8 +359,10 @@ impl DeviceRowCopy<'_> {
     /// # Safety
     /// All device buffers must belong to `stream`'s device, remain live and disjoint through
     /// async completion and every CUDA graph replay, and when `live_rows_ptr` is non-null it
-    /// must point to a readable 4-byte aligned device `u32` (at least 4 bytes, not aliasing
-    /// `destination`) that remains valid through completion and graph replay.
+    /// must point to an initialized, readable 4-byte aligned device `u32` (at least 4 bytes,
+    /// not aliasing `destination`) whose allocation remains valid through completion and every
+    /// graph replay, with its producer ordered before both launches and no concurrent writes
+    /// until both launches finish on each execution or replay.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn interleave_bf16_live(&self, destination: CuteafdDeviceBuffer, gate: CuteafdDeviceBuffer,
         up: CuteafdDeviceBuffer, rows: usize, width: usize, live_rows_ptr: *const u32,
@@ -421,9 +423,11 @@ impl DeviceRowCopy<'_> {
     /// Zero-waste `*live_rows_ptr` variant of [`Self::launch_rows`].
     ///
     /// # Safety
-    /// As [`Self::launch_rows`], plus when `live_rows_ptr` is non-null it points to a readable
-    /// 4-byte aligned device `u32` (at least 4 bytes, disjoint from `destination`) on the stream's
-    /// device that remains valid through async completion and every CUDA graph replay.
+    /// As [`Self::launch_rows`], plus when `live_rows_ptr` is non-null it must point to an
+    /// initialized, readable 4-byte aligned device `u32` (at least 4 bytes, disjoint from
+    /// `destination`) on the stream's device whose allocation remains valid through async
+    /// completion and every CUDA graph replay, with its producer ordered before the launch
+    /// and no concurrent writes until execution or replay finishes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch_rows_live(&self, destination: CuteafdDeviceBuffer, source: CuteafdDeviceBuffer,
         width: usize, rows: usize, destination_pitch: usize, source_pitch: usize,

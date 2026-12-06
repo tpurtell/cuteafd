@@ -473,6 +473,9 @@ impl NativePrograms<'_> {
         }
         if let Some(ctx) = context {
             missing.extend(ctx.missing_live());
+            for sym in self.device.library.missing_live_decode_abi([cuteafd_ffi::LiveDecodeAbiSymbol::PeerCopyRows]) {
+                missing.push(sym.to_owned());
+            }
         }
         if let Some(core) = &self.core {
             let (core_ineligible, core_missing, core_abi) =
@@ -1031,7 +1034,7 @@ impl<'a> LocalLane<'a> {
             "Kimi decode step header pointer/extent invalid");
         Ok(header.ptr.cast_const().cast::<u32>())
     }
-    fn decode_bucket_for(&self, rows: usize) -> Result<Option<usize>> {
+    pub(crate) fn decode_bucket_for(&self, rows: usize) -> Result<Option<usize>> {
         if !self.decode_buckets_active || self.lane.window.is_some() || rows == 0 || rows > self.decode_rows() {
             return Ok(None);
         }
@@ -1268,7 +1271,7 @@ impl<'a> LocalLane<'a> {
     fn submit_startup_graph(&mut self, key: super::graphs::Key) -> Result<()> {
         use super::graphs::Op;
         match key.op {
-            Op::Ffn(layer) => { self.ffn(layer, key.rows)?; }
+            Op::Ffn(layer) => { self.ffn(layer, key.rows, false)?; }
             Op::Context { layer, speculative } => {
                 if self.decode_bucket_for(key.rows)?.is_some() {
                     let live_ptr = self.step_header_ptr()?;
@@ -1367,25 +1370,16 @@ impl<'a> LocalLane<'a> {
 
     /// Capture one explicit speculative row width (FFN, resident KDA/MLA Attention,
     /// and Context) sequentially without launching, for golden wide-batch verification.
+    ///
+    /// In zero-waste bucketed mode, routes through the atomic all-or-nothing bucketed
+    /// verifier (`prewarm_bucketed_explicit_verify`): rejects widths already marked
+    /// incomplete at startup, skips cleanly when already warmed (returning the resident
+    /// executable count), and rolls back + errors on any partial refusal so golden
+    /// verification cannot silently run eager.
     pub(crate) fn warm_explicit_verify_graphs(&mut self, rows: usize) -> Result<usize> {
         ensure!(rows >= 2 && rows <= self.decode_rows(),
             "Kimi explicit verify graph rows {rows} outside decode capacity {}", self.decode_rows());
         let rows = self.decode_bucket_for(rows)?.unwrap_or(rows);
-        if self.decode_buckets_active {
-            self.upload_step_header(rows, rows, true)?;
-        }
-        let mut graphs = self.graphs.take().context("Kimi graphs must be attached before explicit prewarm")?;
-        let stream = self.stream().clone();
-        let metadata = super::state::startup_metadata_with_limit(rows, 1, self.kda.slots(), self.decode_rows())?;
-        let upload = stream.device.run(|| {
-            for (name, words) in ["KDA slots", "KDA first"].into_iter().zip(&metadata) {
-                let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-                // SAFETY: ordered upload retains its source through the copy;
-                // fixed metadata destinations outlive work.
-                unsafe { stream.device.library.copy_h2d_ordered(self.lane.buffer(name)?, &bytes, stream.raw)?; }
-            }
-            Ok(())
-        });
         let mut keys = Vec::new();
         for layer in 0..self.cfg.layers {
             keys.push(super::graphs::Key { lane: self.lane_index, rank: self.rank, rows, op: super::graphs::Op::Ffn(layer) });
@@ -1405,8 +1399,48 @@ impl<'a> LocalLane<'a> {
                 KimiAttention::Mla => {}
             }
         }
+        let mut graphs = self.graphs.take().context("Kimi graphs must be attached before explicit prewarm")?;
+        if self.decode_buckets_active {
+            if graphs.bucket_width_incomplete(rows, true) {
+                self.graphs = Some(graphs);
+                anyhow::bail!(
+                    "Kimi bucketed explicit verify width {rows} was marked incomplete during startup; \
+                     refusing partial capture or silent eager fallback"
+                );
+            }
+            if keys.iter().all(|key| graphs.cached(key)) {
+                let stream = self.stream().clone();
+                let result = graphs.prewarm_bucketed_explicit_verify(&stream, rows, &keys, |_| {
+                    unreachable!("all bucketed verify keys are already cached")
+                });
+                self.graphs = Some(graphs);
+                return result;
+            }
+        }
+        let stream = self.stream().clone();
+        let upload = (|| -> Result<()> {
+            if self.decode_buckets_active {
+                self.upload_step_header(rows, rows, true)?;
+            }
+            let metadata = super::state::startup_metadata_with_limit(rows, 1, self.kda.slots(), self.decode_rows())?;
+            stream.device.run(|| {
+                for (name, words) in ["KDA slots", "KDA first"].into_iter().zip(&metadata) {
+                    let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
+                    // SAFETY: ordered upload retains its source through the copy;
+                    // fixed metadata destinations outlive work.
+                    unsafe { stream.device.library.copy_h2d_ordered(self.lane.buffer(name)?, &bytes, stream.raw)?; }
+                }
+                Ok(())
+            })
+        })();
         let staged = self.attention.take();
-        let result = upload.and_then(|()| graphs.prewarm_explicit(&stream, &keys, |key| self.submit_startup_graph(key)));
+        let result = upload.and_then(|()| {
+            if self.decode_buckets_active {
+                graphs.prewarm_bucketed_explicit_verify(&stream, rows, &keys, |key| self.submit_startup_graph(key))
+            } else {
+                graphs.prewarm_explicit(&stream, &keys, |key| self.submit_startup_graph(key))
+            }
+        });
         self.attention = staged;
         self.graphs = Some(graphs);
         result
@@ -1511,6 +1545,11 @@ impl<'a> LocalLane<'a> {
     /// executable, capture and launch a miss, or run the body eagerly. The
     /// body owns the whole recorded segment, so nested sites run eagerly.
     fn graph_step(&mut self, rows: usize, op: super::graphs::Op,
+        body: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        self.graph_step_mode(rows, op, op.speculative(), body)
+    }
+
+    fn graph_step_mode(&mut self, rows: usize, op: super::graphs::Op, step_speculative: bool,
         mut body: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
         if self.eager_context_dsa_diagnostic() {
             ensure!(self.graph_untouched(), "Kimi context DSA diagnostic requires an empty eager graph bank");
@@ -1534,7 +1573,7 @@ impl<'a> LocalLane<'a> {
         // A golden capture records its own sites inside the body; a recorded
         // stream cannot contain those reads.
         let allow_capture = self.capture.is_none() && !self.diagnostics_active();
-        let result = graphs.graph(&stream, key, allow_capture, pinned, || body(self));
+        let result = graphs.graph(&stream, key, step_speculative, allow_capture, pinned, || body(self));
         self.graphs = Some(graphs);
         result
     }
@@ -1902,8 +1941,21 @@ impl<'a> LocalLane<'a> {
         let lane = self.lane_index;
         let ordinal = self.cfg.attention[..layer].iter().filter(|&&kind|
             kind == cuteafd_loader::families::kimi_k3::config::KimiAttention::Mla).count();
-        crate::shared::peer_split::attention::context_decode(&context.exchange, rank, ordinal, lane, rows,
-            &mut Bindings { local: self, layer, rows, speculative })
+        let live = self.live_rows_ptr();
+        if !live.is_null() {
+            // SAFETY: `live` is the lane's admitted persistent `DECODE_STEP_HEADER` on this
+            // rank's device, initialized/updated strictly ordered before this step and disjoint
+            // from ContextExchange destinations through completion and every CUDA graph replay.
+            unsafe {
+                crate::shared::peer_split::attention::context_decode_live(
+                    &context.exchange, rank, ordinal, lane, rows, Some(live),
+                    &mut Bindings { local: self, layer, rows, speculative },
+                )
+            }
+        } else {
+            crate::shared::peer_split::attention::context_decode(&context.exchange, rank, ordinal, lane, rows,
+                &mut Bindings { local: self, layer, rows, speculative })
+        }
     }
 
     pub(crate) fn context_decode(&mut self, layer: usize, rows: usize, speculative: bool) -> Result<()> {
@@ -2662,18 +2714,18 @@ impl<'a> LocalLane<'a> {
 
     /// Returns a TP2 partial. The shared executor meets both ranks before this
     /// partial can become the next fused residual's delta.
-    pub(crate) fn ffn(&mut self, layer: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
+    pub(crate) fn ffn(&mut self, layer: usize, rows: usize, speculative: bool) -> Result<CuteafdDeviceBuffer> {
         if let Some(bucket) = self.decode_bucket_for(rows)? {
             let live_ptr = self.step_header_ptr()?;
             self.with_live_rows_ptr(live_ptr, |lane| {
-                lane.graph_step(bucket, super::graphs::Op::Ffn(layer), |lane| {
+                lane.graph_step_mode(bucket, super::graphs::Op::Ffn(layer), speculative, |lane| {
                     if lane.cfg.dense[layer] { lane.residual_body(MixSite::Ffn(layer), bucket)?; }
                     lane.ffn_body(layer, bucket)
                 })
             })?;
             return self.ffn_result(layer, rows);
         }
-        self.graph_step(rows, super::graphs::Op::Ffn(layer), |lane| {
+        self.graph_step_mode(rows, super::graphs::Op::Ffn(layer), speculative, |lane| {
             if lane.cfg.dense[layer] { lane.residual_body(MixSite::Ffn(layer), rows)?; }
             lane.ffn_body(layer, rows)
         })?;
