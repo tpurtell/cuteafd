@@ -100,9 +100,6 @@ extern "C" int32_t cuteafd_ml4_dspark_markov_norms(const void* source, void* out
   return markov_norms(source, output, rows, cols, true);
 }
 
-// A synthetic device count keeps owner construction CPU-only.
-extern "C" int32_t cuteafd_sm_count() { return 1; }
-
 extern "C" int32_t cuteafd_fp8_load_quant(const void* jobs, int32_t count, void* stream) {
   (void)stream;
   if (count < 0) return 1;

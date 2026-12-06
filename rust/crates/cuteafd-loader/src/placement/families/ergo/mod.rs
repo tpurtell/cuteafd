@@ -586,7 +586,6 @@ pub fn owner_bytes(
 ) -> Result<cuteafd_core::OwnerBytes> {
     ensure!((1..=8).contains(&world), "Ergo Spark world {world} outside 1..=8");
     let geometry = cuteafd_core::ExpertGeometry::ERGO;
-    let hidden = u64::from(geometry.hidden);
     let topk = u64::from(geometry.topk);
     let capacity = u64::from(extent.capacity);
 
@@ -604,9 +603,10 @@ pub fn owner_bytes(
     } else {
         let widest = (geometry.intermediate as usize / 32).div_ceil(world) * 32;
         let scratch = cuteafd_ffi::ergo::mxfp4_partials_scratch_bytes(widest, usize::try_from(capacity)?)? as u64;
-        // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map.
-        let wire_routes = hidden * 33 / 32 + topk * 4;
-        (scratch, capacity * (wire_routes + 4))
+        // FP8 input landing (for unaligned mapped payloads), IDs, and immutable identity map:
+        // the same intake the coordinator checks the worker's measured workspace against.
+        let request = cuteafd_core::SparkIngress::Fp8K32.request_row_bytes(geometry.hidden as usize) as u64;
+        (scratch, capacity * cuteafd_core::spark_worker_intake_row_bytes(geometry, request, true))
     };
     Ok(cuteafd_core::OwnerBytes {
         scratch,
@@ -650,6 +650,23 @@ mod runtime_geometry_tests {
                 assert_eq!(&max,prepared.envelope());
             }
         }
+        Ok(())
+    }
+
+    /// The coordinator checks each Spark report's measured workspace against the
+    /// endpoint intake; an MXFP4 rank's owner I/O is exactly that intake.
+    #[test]
+    fn coordinator_intake_is_the_mxfp4_worker_owner_io() -> Result<()> {
+        let cfg=ErgoConfig::from_hf(&crate::plan::testing::ergo_config())?;
+        let prefill=PrefillPlan {unit_rows:2752,waves:3,span_rows:8256};
+        let (endpoint,rings)=spark_endpoint(&cfg,prefill,ErgoPartialPolicy::default(),64)?;
+        let working=crate::placement::SparkWorkingSet {rtx_layers:(1..14).collect(),spark_layers:(14..64).collect(),
+            spark_ranks:4,prefill_lanes:1};
+        let io=working.rank_endpoints_io(0,cuteafd_core::ExpertGeometry::ERGO,&[endpoint],rings)?;
+        let extent=cuteafd_core::OwnerExtent {owner:cuteafd_core::ExecutionOwner::Prefill,capacity:2752,
+            compiled:2752,staging_rows:2752,buffered_units:1};
+        assert_eq!(io.intake,owner_bytes(false,4,extent)?.io);
+        assert_eq!(io.intake,2752*(8192*33/32+8*4+4));
         Ok(())
     }
 }
