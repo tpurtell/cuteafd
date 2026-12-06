@@ -70,6 +70,13 @@ pub(crate) struct Args {
     /// Bounded rank-local decode/verify CUDA graph replay; false runs eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode graph buckets (`auto`, `on`, `off`). `on`
+    /// pads graphed decode steps to the shared ladder `[1, 4, 8, 16, 32, 48, 64]`
+    /// (clamped at the decode width) and runs every program through its `*_live`
+    /// twin, failing closed on a missing twin, a split full-attention group or a
+    /// straddled route; `auto` and `off` keep the padded ladder until LFM3 qualifies.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     #[arg(long, default_value = "bf16")]
     pub(crate) attention_precision: cuteafd_core::attention::AttentionPrecision,
     #[arg(long, default_value = "fp8")]
@@ -406,19 +413,32 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     devices[1]
                 );
             }
+            // Resolved before the pre-weight measure, which then also loads the twins.
+            let live = super::live_rows::resolve_launch(
+                boot.decode_graph_buckets,
+                boot.decode_graphs,
+                &programs,
+                devices.len(),
+                formats,
+                unit_rows,
+                decode_rows,
+            )?;
             let mut scratch = 0;
             let pre = RuntimeInventory::measure(
                 &library,
                 &devices,
                 InventoryPhase::PreWeight,
                 |_id| {
-                    let (_, bytes) = programs::RankPrograms::load(
+                    let (rank, bytes) = programs::RankPrograms::load(
                         &programs,
                         devices.len(),
                         formats,
                         unit_rows,
                         ceiling,
                     )?;
+                    if live {
+                        rank.bind_live(&programs, devices.len(), formats)?;
+                    }
                     scratch = scratch.max(bytes);
                     if devices.len() == 2 {
                         library.peer_exchange_initialize()?;
@@ -474,6 +494,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                 &devices,
                 formats,
                 &admitted.capacity,
+                live,
             )?;
             reconcile_runtime_inventory(
                 &admitted.plan.facts.allocations,
@@ -494,6 +515,7 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
             cuteafd_bench::context::ResolvedSettings::prefill(prefill)
                 .value("decode-rows", decode_rows)
                 .value("decode-graphs", boot.decode_graphs)
+                .value("decode-graph-buckets", if live { "on" } else { "off" })
                 .value("gpu-graph-reserve", graph_reserve_str)
                 .value("max-sequences", lanes)
                 .value("gqa-kv-cache", formats.full.label())

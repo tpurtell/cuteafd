@@ -9,7 +9,7 @@ use cuteafd_core::memory_layout::{arena_class::ReadWrite, ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer as B;
 use cuteafd_loader::families::lfm3::{
     cache::KvFormats,
-    workspace::{workspace_id, workspace_layout, ORDERED_UPLOADS},
+    workspace::{workspace_id, workspace_layout, ORDERED_UPLOADS, STEP_HEADER_BYTES, STEP_HEADER_PLANE},
 };
 
 pub struct Workspace<'a> {
@@ -42,6 +42,9 @@ pub struct Workspace<'a> {
     pub pages: B,
     pub step_slots: B,
     pub logits: B,
+    /// This rank's `DecodeStepHeader`; its first word is the `*d_live_rows`
+    /// a bucketed decode step's `*_live` twins read (#322).
+    pub step_header: B,
 }
 
 impl<'a> Workspace<'a> {
@@ -135,6 +138,7 @@ impl<'a> Workspace<'a> {
             pages: plane("pages")?,
             step_slots: plane("step_slots")?,
             logits: plane("logits")?,
+            step_header: plane(STEP_HEADER_PLANE)?,
             _arena: arena,
         })
     }
@@ -178,6 +182,28 @@ impl<'a> Workspace<'a> {
                 };
             }
             Ok(())
+        })
+    }
+
+    /// Orders `header` on `stream` before every later launch of the step. The
+    /// next step's upload follows this step's kernels on the same stream, so a
+    /// replay never reads another step's live count.
+    pub fn upload_header(&self, stream: &Stream<'a>, header: &cuteafd_ffi::DecodeStepHeader) -> Result<()> {
+        ensure!(
+            self.step_header.device_id == stream.device.id
+                && self.step_header.bytes == STEP_HEADER_BYTES
+                && self.step_header.ptr as usize % 16 == 0,
+            "LFM3 step header plane differs from the decode step ABI"
+        );
+        stream.device.run(|| {
+            // SAFETY: rank-local admitted plane reserved at allocation; the
+            // ordered upload retains its source until the stream reaches it.
+            unsafe {
+                stream
+                    .device
+                    .library
+                    .copy_h2d_reserved(self.step_header, header.as_bytes(), stream.raw)
+            }
         })
     }
 
