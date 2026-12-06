@@ -831,7 +831,10 @@ impl<'a> SwaLayer<'a> {
     /// (with an embedded dense FFN), and their route edges.
     pub(super) fn live_audit(&self, rows: usize, missing: &mut Vec<String>, edges: &mut Vec<usize>) {
         let weights = &self.immutable;
-        super::live_rows::audit(&weights.programs, rows, missing, edges);
+        let native_qkv = weights.native.as_ref().is_some_and(|native| native.qkv.is_some());
+        let native_o = weights.native.as_ref().is_some_and(|native| native.o.is_some()) || weights.native_output.is_some();
+        let captured = (0..weights.programs.len()).filter(|&slot| captured_slot(slot, native_qkv, native_o));
+        super::live_rows::audit(captured.map(|slot| &weights.programs[slot]), rows, missing, edges);
         if let Some(native) = &weights.native { missing.extend(native.missing_live(rows)); }
         if let Some(output) = &weights.native_output {
             missing.extend(output.missing_live());
@@ -1013,8 +1016,39 @@ impl<'a> SwaLayer<'a> {
     }
 }
 
+/// Whether a captured projection, attention or finish section launches SWA
+/// program `slot`: BF16 Q/K/V (1, 2) only without native QKV, the BF16 O
+/// projection (9) only when `finish_on` selects neither native output path,
+/// and never the F32 residual (11), which no SWA path launches.
+fn captured_slot(slot: usize, native_qkv: bool, native_o: bool) -> bool {
+    match slot {
+        1 | 2 => !native_qkv,
+        9 => !native_o,
+        11 => false,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_audit_covers_only_programs_captured_sections_launch() {
+        use super::captured_slot;
+        let slots = |qkv, o| (0..12).filter(|&slot| captured_slot(slot, qkv, o)).collect::<Vec<_>>();
+        assert_eq!(slots(false, false), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(slots(true, true), [0, 3, 4, 5, 6, 7, 8, 10]);
+        assert_eq!(slots(false, true), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
+        // The slot-9 BF16 O launch is the last branch after both native output paths.
+        let source = include_str!("swa.rs");
+        let finish = &source[source.find("pub(super) fn finish_on(").unwrap()..];
+        let finish = &finish[..finish.find("\n    }\n").unwrap()];
+        let native = finish.find("native.as_ref().and_then(|n| n.o.as_ref())").unwrap();
+        let typed = finish.find("else if let Some(output) = &self.immutable.native_output").unwrap();
+        let bf16 = finish.find("self.launch_on(stream, 9,").unwrap();
+        assert!(native < typed && typed < bf16 && finish[typed..bf16].contains("} else {"));
+        assert!(!source.split("#[cfg(test)]").next().unwrap().contains("stream, 11,"));
+    }
+
     use super::*;
     #[test]
     fn exact_head_workspace_charges_the_f32_partial_at_every_row_capacity() -> Result<()> {
