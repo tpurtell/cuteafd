@@ -167,8 +167,9 @@ impl FirstTouchGate {
     }
 }
 
+/// LFM3 has no drafter (`Drafts::None`): decode is its only graphed cycle.
 fn capture_cycle(cycle: Cycle) -> bool {
-    matches!(cycle, Cycle::Decode | Cycle::Verify)
+    matches!(cycle, Cycle::Decode)
 }
 
 pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>> {
@@ -500,10 +501,8 @@ mod tests {
 
     #[test]
     fn graph_key_and_geometry_validate_cleanly_without_run_schedules() -> Result<()> {
-        for cycle in [Cycle::Decode, Cycle::Verify] {
-            assert!(capture_cycle(cycle));
-        }
-        for cycle in [Cycle::Other, Cycle::Prefill, Cycle::Wave] {
+        assert!(capture_cycle(Cycle::Decode));
+        for cycle in [Cycle::Verify, Cycle::Other, Cycle::Prefill, Cycle::Wave] {
             assert!(!capture_cycle(cycle));
         }
         let limits = Limits {

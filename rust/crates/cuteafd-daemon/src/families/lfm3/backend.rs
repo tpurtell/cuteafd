@@ -3,14 +3,12 @@ use super::{
     batch::{Placement as Address, Tables},
     engine::Engine,
     prefix::{Placement, Prefix},
-    storage::Plane,
 };
 use crate::shared::{
     decode_graph::device::Cycle,
-    memory::device::Allocation,
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
-    prefix::{view, CudaCopyEngine, PrefixArgs, Toggle},
+    prefix::{CudaCopyEngine, PrefixArgs, Toggle},
     probe,
     qwen::{
         scheduler::{self, Backend},
@@ -21,7 +19,6 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
-use cuteafd_core::memory_layout::Tag;
 use cuteafd_engine::{
     media::{EmbeddingCache, EncodeJob, MediaKeys, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
@@ -38,29 +35,20 @@ impl scheduler::DraftState for TargetOnly {
     fn close(&mut self, _: u32) {}
 }
 
-struct RecurrentBackup<'a> {
-    memory: Allocation<'a>,
-    bytes_per_slot: usize,
-}
 pub struct Runtime<'a> {
     pub engine: Engine<'a>,
     decode_rows: usize,
     served_context: usize,
     host: Option<cuteafd_hostcache::config::Config>,
     profile: RefCell<[f64; 2]>,
-    backups: Vec<RecurrentBackup<'a>>,
-    pending: RefCell<Vec<Placement>>,
     packing: PackingMode,
 }
 impl<'a> Runtime<'a> {
-    /// History proposals use only target tokens. Prior conv bytes are saved;
-    /// ring slack already protects the committed window against one append.
     pub fn new(
         engine: Engine<'a>,
         decode_rows: usize,
         served_context: usize,
         host: Option<cuteafd_hostcache::config::Config>,
-        history: bool,
         packing: PackingMode,
     ) -> Result<Self> {
         ensure!(
@@ -75,85 +63,16 @@ impl<'a> Runtime<'a> {
             served_context > 0 && served_context <= engine.ranks[0].work.context,
             "LFM3 served context differs from admission"
         );
-        let mut backups = Vec::new();
-        if history {
-            for rank in &engine.ranks {
-                let per = rank
-                    .cache
-                    .layout
-                    .layers
-                    .iter()
-                    .filter_map(|p| match p {
-                        Plane::Conv { bytes, .. } => Some(*bytes),
-                        _ => None,
-                    })
-                    .sum::<usize>();
-                let bytes = per
-                    .checked_mul(rank.cache.layout.slots)
-                    .context("LFM3 verify-state capacity overflow")?;
-                backups.push(RecurrentBackup {
-                    memory: Allocation::new(
-                        rank.stream.device,
-                        bytes,
-                        Tag::workspace("lfm3/verify-conv"),
-                    )?,
-                    bytes_per_slot: per,
-                });
-            }
-        }
         Ok(Self {
             engine,
             decode_rows,
             served_context,
             host,
             profile: RefCell::new([0.0; 2]),
-            backups,
-            pending: RefCell::default(),
             packing,
         })
     }
 
-    fn recurrent(&self, placements: &[Placement], capture: bool) -> Result<()> {
-        ensure!(
-            self.backups.len() == self.engine.ranks.len(),
-            "LFM3 history verification lacks a retained convolution workspace"
-        );
-        for (rank, backup) in self.engine.ranks.iter().zip(&self.backups) {
-            rank.stream.device.run(|| {
-                for seq in placements {
-                    ensure!(
-                        seq.slot < rank.cache.layout.slots,
-                        "invalid LFM3 proposal slot"
-                    );
-                    let mut to = seq.slot * backup.bytes_per_slot;
-                    for plane in &rank.cache.layout.layers {
-                        if let Plane::Conv { start, bytes, .. } = *plane {
-                            let live =
-                                view(rank.cache.live.buffer, start + seq.slot * bytes, bytes)?;
-                            let saved = view(backup.memory.buffer, to, bytes)?;
-                            let (dst, src) = if capture {
-                                (saved, live)
-                            } else {
-                                (live, saved)
-                            };
-                            // SAFETY: distinct admitted backings on the stream's own GPU survive every proposal.
-                            unsafe {
-                                rank.stream.device.library.copy_d2d_async(
-                                    dst,
-                                    src,
-                                    bytes,
-                                    rank.stream.raw,
-                                )?
-                            };
-                            to += bytes;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
     fn packed(
         &self,
         members: &[(&Placement, &[u32])],
@@ -240,28 +159,16 @@ impl<'a> Runtime<'a> {
             greedy: None,
         })
     }
+    /// One target row per sequence: LFM3 has no drafter (`Drafts::None`).
     fn verify(
         &self,
         members: &mut [(&mut Placement, &[u32])],
-        speculative: bool,
         pool: &RefPagePool,
         cycle: Option<Cycle>,
     ) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            self.pending.borrow().is_empty(),
-            "LFM3 verify must retire its previous proposal"
-        );
-        if speculative {
-            let snapshots = members
-                .iter()
-                .map(|(p, _)| (**p).clone())
-                .collect::<Vec<_>>();
-            self.recurrent(&snapshots, true)?;
-            *self.pending.borrow_mut() = snapshots;
-        }
         let raw_count: usize = members.iter().map(|(_, i)| i.len()).sum();
         let padded_rows = if cycle.is_some() {
-            self.verify_bucket_rows(raw_count, speculative)
+            self.verify_bucket_rows(raw_count, false)
         } else {
             raw_count
         };
@@ -272,7 +179,6 @@ impl<'a> Runtime<'a> {
             padded_rows,
             cycle,
         )?;
-        let phase = if speculative { "verify" } else { "decode" };
         let buffer = self.engine.verify_and_head(
             &tables,
             &tokens,
@@ -280,7 +186,7 @@ impl<'a> Runtime<'a> {
             0..padded_rows,
             padded_rows,
             cycle,
-            phase,
+            "decode",
             members.len(),
             count,
         )?;
@@ -292,10 +198,8 @@ impl<'a> Runtime<'a> {
             stream: self.engine.ranks[0].stream.raw,
             greedy: None,
         };
-        if !speculative {
-            for (p, tokens) in members {
-                p.len += tokens.len()
-            }
+        for (p, tokens) in members {
+            p.len += tokens.len()
         }
         Ok(Some(logits))
     }
@@ -407,13 +311,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
     }
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> {
-        self.engine.require_live()?;
-        let mut pending = self.pending.borrow_mut();
-        if !pending.is_empty() {
-            self.recurrent(&pending, false)?;
-            pending.clear();
-        }
-        Ok(())
+        self.engine.require_live()
     }
     fn log_table_stats(&self, _: &str) {}
     fn prefill_device(
@@ -530,23 +428,15 @@ impl<'a> Backend<'a> for Runtime<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.verify(
-            s,
-            speculative,
-            pool,
-            Some(if speculative {
-                Cycle::Verify
-            } else {
-                Cycle::Decode
-            }),
-        )
+        ensure!(!speculative, "LFM3 has no drafter to verify");
+        self.verify(s, pool, Some(Cycle::Decode))
     }
     fn score_device(
         &self,
         s: &mut [(&mut Placement, &[u32])],
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.verify(s, false, pool, None)
+        self.verify(s, pool, None)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         bucket_rows(rows, self.decode_rows)
@@ -578,54 +468,12 @@ impl<'a> Backend<'a> for Runtime<'a> {
     ) -> Result<Vec<Vec<u32>>> {
         bail!("the LFM3 target checkpoint contains no neural drafter")
     }
+    /// Decode commits in `verify`; there is no proposal to roll back or replay.
     fn accept(
         &self,
-        v: &mut [scheduler::Verified<'_, Placement, TargetOnly, ()>],
-        speculative: bool,
+        _: &mut [scheduler::Verified<'_, Placement, TargetOnly, ()>],
+        _: bool,
     ) -> Result<()> {
-        if !speculative {
-            return Ok(());
-        }
-        let mut saved = self.pending.borrow_mut();
-        ensure!(v.len() == saved.len(), "unmatched LFM3 proposal count");
-        let mut rollback = Vec::new();
-        let mut replay = Vec::new();
-        for (s, p) in v.iter().zip(saved.iter()) {
-            let keep = s.kept.map_or(0, |(n, _)| n);
-            ensure!(
-                s.placement.slot == p.slot && s.start == p.len && keep <= s.rows.len(),
-                "LFM3 proposal frontier mismatch"
-            );
-            if keep < s.rows.len() {
-                rollback.push(p.clone());
-                if keep > 0 {
-                    replay.push((p, &s.rows[..keep]));
-                }
-            }
-        }
-        if !rollback.is_empty() {
-            self.recurrent(&rollback, false)?;
-        }
-        if !replay.is_empty() {
-            let replay_rows: usize = replay.iter().map(|(_, t)| t.len()).sum();
-            let (_, segments, tables, padded_tokens) =
-                self.packed(&replay, None, true, replay_rows, None)?;
-            self.engine
-                .forward_mode(&tables, &padded_tokens, &segments, None)?;
-        }
-        for (s, p) in v.iter_mut().zip(saved.iter()) {
-            s.placement.len = p.len + s.kept.map_or(0, |(n, _)| n);
-        }
-        saved.clear();
-        Ok(())
-    }
-
-    fn cancel(&self, placement: &Placement) -> Result<()> {
-        let mut pending = self.pending.borrow_mut();
-        if let Some(index) = pending.iter().position(|p| p.slot == placement.slot) {
-            self.recurrent(std::slice::from_ref(&pending[index]), false)?;
-            pending.swap_remove(index);
-        }
         Ok(())
     }
 }

@@ -509,7 +509,6 @@ pub(crate) async fn run(mut args: Args) -> Result<()> {
                     decode_rows,
                     admitted.served_context,
                     admitted.host,
-                    false,
                     boot.prefill_packing,
                 )?;
             let _coverage_session = backend.engine.graph_coverage.session();
