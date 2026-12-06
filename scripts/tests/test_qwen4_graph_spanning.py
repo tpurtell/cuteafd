@@ -24,10 +24,10 @@ def test_qwen4_site_flags_match_checked_in_classification():
 def test_qwen4_peer_operations_stay_outside_replay():
     engine = (FAMILY / "engine.rs").read_text()
     placed = engine.split("fn decode_placed(", 1)[1].split("fn mix_head(", 1)[0]
-    attention = placed.split("self.replay(key(index), || {", 1)[1].split("})?;", 1)[0]
+    attention = placed.split("self.replay_layer(w, layer_key, || {", 1)[1].split("})?;", 1)[0]
     assert not any(peer in attention for peer in ("hops.", "moe_experts", "wave_send", "wave_land"))
-    assert placed.index("hops.send(0,") < placed.index("hops.land(ticket)") < placed.index("self.replay(key(index)")
-    assert placed.index("self.replay(key(index)") < placed.index("self.moe_experts(")
+    assert placed.index("hops.send(0,") < placed.index("hops.land(ticket)") < placed.index("self.replay_layer(w, layer_key")
+    assert placed.index("self.replay_layer(w, layer_key") < placed.index("self.moe_experts(")
     assert placed.index("hops.send(1,") < placed.rindex("hops.land(ticket)") < placed.index("self.replay(key(n)")
     hop = (FAMILY.parents[1] / "shared/peer_split/hop.rs").read_text()
     send = hop.split("pub fn send_into(", 1)[1].split("pub fn land(", 1)[0]
@@ -36,3 +36,17 @@ def test_qwen4_peer_operations_stay_outside_replay():
     enqueue = experts.split("unsafe fn enqueue_live(", 1)[1].split("impl Drop", 1)[0]
     assert enqueue.index("self.exchange.push(owner, 0") < enqueue.index("self.exchange.wait(peer, 0")
     assert enqueue.index("self.experts[peer].enqueue(") < enqueue.index("self.exchange.push(peer, 1") < enqueue.index("self.exchange.wait(owner, 1")
+
+
+
+def test_only_bucketed_decode_writes_the_rank_header():
+    engine = (FAMILY / "engine.rs").read_text()
+    stage = engine.split("fn stage_step_tables(", 1)[1].split("fn step_placed(", 1)[0]
+    assert "if let Some(header) = &tables.header" in stage
+    assert "self.stage(w, w.index_metadata.buffer, header.as_bytes())?" in stage
+    assert "else if !tables.decode" in stage
+    mtp = engine.split("fn mtp_step_with_tables(", 1)[1].split("fn inject_media(", 1)[0]
+    assert "if !decode { self.stage_table(w, &w.index_metadata," in mtp
+    refs = [line for line in engine.splitlines() if "w.index_metadata" in line]
+    assert len(refs) == 4
+    assert any("if key.live { w.index_metadata.buffer.ptr }" in line for line in refs)

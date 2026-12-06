@@ -213,6 +213,7 @@ fn extend_padded(table: &mut Vec<i32>, pages: &[i32], stride: usize) {
 #[derive(Default, Clone)]
 struct StepTables {
     decode: bool,
+    header: Option<cuteafd_ffi::DecodeStepHeader>,
     /// A speculative verify: GDN and PLE record replay inputs instead of
     /// advancing their state (`commit` applies the accepted rows).
     spec: bool,
@@ -254,6 +255,28 @@ impl crate::shared::mapped_table::RowSource for Vec<StepTables> {
 }
 
 impl StepTables {
+    /// Keep the mapped PLE gather and embedding upload at their real token counts.
+    /// Only device metadata read by bucketed layer programs needs sentinel rows.
+    fn pad_decode(&mut self, bucket: usize) -> Result<()> {
+        let live = self.positions.len();
+        ensure!(self.decode && live > 0 && live <= bucket, "invalid Qwen decode extent {live}/{bucket}");
+        self.header = Some(cuteafd_ffi::DecodeStepHeader::new(live, bucket, self.spec)?);
+        for row in live..bucket {
+            let mask = crate::shared::decode_graph::masked_row(row);
+            self.positions.push(mask.position);
+            self.rope_positions.push([0; 3]);
+            self.block_rope_positions.push([0; 3]);
+            self.kv_slots.push(mask.kv_slot);
+            self.slots.push(mask.state_slot);
+            self.seq_first.push(mask.seq_first);
+            self.pool_slots.push(mask.pool_slot);
+            self.cache_lengths.push(mask.cache_length);
+            self.page_table.extend(std::iter::repeat_n(0, self.page_stride));
+            self.pool_table.extend(std::iter::repeat_n(0, self.pool_stride));
+        }
+        Ok(())
+    }
+
     fn unit(&self, rows: std::ops::Range<usize>, ple_rows: usize, dense_context: usize) -> Self {
         let n = rows.len();
         let positions = self.positions[rows.clone()].to_vec();
@@ -525,6 +548,41 @@ mod tests {
     }
 
     #[test]
+    fn bucketed_step_masks_state_and_keeps_real_ple_rows() -> anyhow::Result<()> {
+        use super::*;
+        let mut tables = StepTables {
+            decode: true, spec: true, positions: vec![6, 7], kv_slots: vec![70, 71],
+            rope_positions: vec![[6; 3], [7; 3]], block_rope_positions: vec![[4; 3]; 2],
+            pool_slots: vec![-1, 12], slots: vec![3; 2], seq_first: vec![0; 2],
+            cache_lengths: vec![1, 2], page_stride: 2, pool_stride: 1,
+            page_table: vec![8, 9, 8, 9], pool_table: vec![4, 4],
+            ple_ids: vec![80, 81, 90, 91], ..Default::default()
+        };
+        let exact = tables.clone();
+        assert!(tables.pad_decode(1).is_err());
+        tables.pad_decode(4)?;
+        let h = tables.header.unwrap();
+        assert_eq!((h.live_rows, h.bucket_rows, h.flags), (2, 4, cuteafd_ffi::DECODE_STEP_FLAG_SPEC));
+        assert_eq!(tables.positions, [6, 7, -1, -1]);
+        assert_eq!(tables.kv_slots, [70, 71, -1, -1]);
+        assert_eq!(tables.pool_slots, [-1, 12, -1, -1]);
+        assert_eq!(tables.slots, [3, 3, -1, -1]);
+        assert_eq!(tables.seq_first, [0, 0, 2, 3]);
+        assert_eq!(tables.cache_lengths, [1, 2, 0, 0]);
+        assert_eq!(tables.rope_positions[2..], [[0; 3]; 2]);
+        assert_eq!(tables.block_rope_positions[2..], [[0; 3]; 2]);
+        assert_eq!(tables.page_table, [8, 9, 8, 9, 0, 0, 0, 0]);
+        assert_eq!(tables.pool_table, [4, 4, 0, 0]);
+        assert_eq!(tables.ple_ids, exact.ple_ids);
+        let key = |t: &StepTables, n| GraphKey::new(2, n, Some(Qwen4Attention::Full), t);
+        assert_ne!(key(&exact, 4), key(&tables, 2));
+        let mut next = tables.clone();
+        next.header = Some(cuteafd_ffi::DecodeStepHeader::new(3, 4, true)?);
+        assert_eq!(key(&tables, 2), key(&next, 3));
+        Ok(())
+    }
+
+    #[test]
     fn graph_keys_retain_only_baked_attention_scalars() {
         use super::*;
         let tables = StepTables { spec: true, long: true, page_width: 64, page_stride: 64,
@@ -708,7 +766,9 @@ struct Workspace<'a> {
     local_seq_first: Option<Dev<'a>>,
     table_view: Cell<Option<usize>>,
     pool_slots: Dev<'a>,
-    cache_lengths: Dev<'a>,
+    /// Decode owners use the admitted cache-length plane only for the step header.
+    /// Prefill owners retain their own allocation and upload ordinary cache lengths.
+    index_metadata: Dev<'a>,
     page_table: Dev<'a>,
     pool_table: Dev<'a>,
     ple_ids: Dev<'a>,
@@ -884,7 +944,7 @@ impl<'a> WorkspaceFactory<'a, '_> {
             },
             table_view: Cell::new(None),
             pool_slots: self.alloc(tables.pool_slots)?,
-            cache_lengths: self.alloc(tables.cache_lengths)?,
+            index_metadata: self.alloc(tables.cache_lengths)?,
             page_table: self.alloc(tables.page_table)?,
             pool_table: self.alloc(tables.pool_table)?,
             ple_ids: self.alloc(tables.ple_ids)?,
@@ -994,7 +1054,7 @@ impl Workspace<'_> {
             activation_and_auxiliary: sum(&[&self.streams[0], &self.streams[1], &self.inject, &self.x,
                 &self.delta, &self.shared, &self.routed, &self.positions, &self.rope_positions,
                 &self.block_rope_positions, &self.kv_slots, &self.slots, &self.seq_first,
-                &self.pool_slots, &self.cache_lengths, &self.ple_ids, &self.query, &self.gate,
+                &self.pool_slots, &self.index_metadata, &self.ple_ids, &self.query, &self.gate,
                 &self.index_q, &self.attn, &self.blocks, &self.indices, &self.lengths])
                 + self.local_seq_first.as_ref().map_or(0, |p| sum(&[p]))
                 + self.ple_rows.as_ref().map_or(0, |(rows, ids)| sum(&[rows, ids]))
@@ -1346,6 +1406,10 @@ pub(crate) struct Qwen4Engine<'a> {
     pub profile: RefCell<[f64; 2]>,
     graphs: RefCell<Vec<GraphBank<GraphKey, GraphExec<'a>>>>,
     pub(super) use_graphs: bool,
+    bucketed: bool,
+    last_verify_bucket: Cell<usize>,
+    /// Non-null only while issuing the body of a live graph segment.
+    live_rows_ptr: Cell<*mut c_void>,
     /// Per-rank graph reserves admitted by `QwenMoe` for `Qwen4Architecture::Moe`.
     pub(super) moe_graph_reserves: Option<Vec<cuteafd_loader::placement::graph_reserve::Resolved>>,
     /// The bounded graph cache is configured for this launch: lazy exact-row
@@ -1371,6 +1435,7 @@ pub(crate) struct Qwen4Engine<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
+    live: bool,
     segment: usize,
     rows: usize,
     spec: bool,
@@ -1384,7 +1449,7 @@ struct GraphKey {
 impl GraphKey {
     fn new(segment: usize, rows: usize, attention: Option<Qwen4Attention>, tables: &StepTables) -> Self {
         let full = attention == Some(Qwen4Attention::Full);
-        Self { segment, rows, spec: attention.is_some() && tables.spec, head: attention.is_none(),
+        Self { segment, rows: tables.header.map_or(rows, |header| header.bucket_rows as usize), live: tables.header.is_some(), spec: attention.is_some() && tables.spec, head: attention.is_none(),
             long: full && tables.long,
             page_width: if full { tables.page_width } else { 0 },
             page_stride: if full { tables.page_stride } else { 0 },
@@ -1414,6 +1479,54 @@ type Forced<'h> = Option<&'h dyn Fn(usize) -> Option<Vec<u8>>>;
 impl<'a> Qwen4Engine<'a> {
     pub(crate) fn decode_cap(&self) -> &'static str {
         if self.decode_rows <= DECODE_ROWS { "m64" } else { "m128" }
+    }
+
+    pub(super) fn configure_buckets(&mut self, mode: crate::shared::decode_graph::DecodeGraphBuckets) -> Result<()> {
+        use crate::shared::decode_graph::{self, DecodeGraphBuckets, LiveDecodeRequirements, ProjectionThreshold};
+        // Exact-row arithmetic remains the default until the family ABBA gate clears.
+        self.bucketed = decode_graph::resolve_decode_graph_buckets(self.cfg.family_id(), mode, self.use_graphs,
+            decode_graph::zero_waste_row_buckets(self.decode_rows), || {
+                if mode == DecodeGraphBuckets::Auto {
+                    return LiveDecodeRequirements::ineligible("Qwen bucket qualification pending");
+                }
+                let mut missing = std::collections::BTreeSet::new();
+                for (index, layer) in self.weights.layers.iter().enumerate() {
+                    let owner = self.state_map.layers[index].owner;
+                    let programs = self.gdn_banks[owner].programs;
+                    let mut check = |name: &str| {
+                        let live = format!("{name}_live");
+                        if !programs.contains(&live) { missing.insert(format!("rank {owner} {live}")); }
+                    };
+                    for op in [FixedProgram::HcPre, FixedProgram::HcPostPre, FixedProgram::HcPost] {
+                        check(op.name(self.cfg.architecture));
+                    }
+                    if self.cfg.ple_layers.contains(&index) {
+                        check(if self.ple.as_ref().is_some_and(|p| p.fp8) {
+                            FixedProgram::PleFp8.name(self.cfg.architecture)
+                        } else { "qwen4_ple_bf16" });
+                    }
+                    let cap = self.decode_cap();
+                    match layer.attention {
+                        Qwen4Attention::Gdn => check(&self.program(layer, "gdn", cap)),
+                        Qwen4Attention::Full => {
+                            check(&self.program(layer, "attn_projection", cap));
+                            check(&self.kv_program("attn_post"));
+                            check(&format!("{}index_topk_{cap}", prefix(self.cfg.architecture)));
+                            check(FixedProgram::IndexExpand.name(self.cfg.architecture));
+                            check(&format!("{}_{cap}", self.kv_program("sparse_gqa")));
+                            check(&self.program(layer, "attn_o", cap));
+                        }
+                    }
+                }
+                LiveDecodeRequirements::checked(Vec::new(), missing.into_iter().collect())
+            }, |buckets| decode_graph::check_bucket_thresholds(buckets, &[ProjectionThreshold {
+                name: "Qwen FP8 projection", skinny_rows: FP8_PROJECTION_SKINNY_ROWS,
+            }]))?;
+        Ok(())
+    }
+
+    pub(super) fn last_verify_rows(&self, rows: usize) -> usize {
+        if self.bucketed { self.last_verify_bucket.get() } else { rows }
     }
 
     fn is_decode_cap(cap: &str) -> bool {
@@ -1561,7 +1674,7 @@ impl<'a> Qwen4Engine<'a> {
             decode_workspace: RefCell::new(None), peer_workspace: RefCell::new(None),
             peer_decode_workspace: RefCell::new(None), workspaces_prepared: Cell::new(false), experts: None, hops: None, profile: RefCell::new([0.0; 2]),
             graphs: RefCell::new(graphs),
-            use_graphs: true,
+            use_graphs: true, bucketed: false, last_verify_bucket: Cell::new(0), live_rows_ptr: Cell::new(std::ptr::null_mut()),
             moe_graph_reserves: None,
             graph_capture: Cell::new(false),
             graph_cycles: RefCell::new(None),
@@ -1867,7 +1980,7 @@ impl<'a> Qwen4Engine<'a> {
             crate::shared::decode_graph::device::observe_device(self.library, bank.device.id)?;
         }
         self.graph_warmed.set(true);
-        tracing::info!(shape = ?self.graph_shape(), "Qwen exact-row decode graphs ready (0 startup prewarm shapes; lazy capture)");
+        tracing::info!(shape = ?self.graph_shape(), bucketed = self.bucketed, "Qwen decode graphs ready (0 startup prewarm shapes; lazy capture)");
         Ok(0)
     }
 
@@ -2327,9 +2440,17 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn run(&self, name: &str, pointers: &[(&str, *mut c_void)], scalars: &[Scalar]) -> Result<()> {
-        let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let live = self.live_rows_ptr.get();
+        let active;
+        let mut names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
+        let mut raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
+        let name = if live.is_null() { name } else {
+            let (resolved, append) = crate::shared::decode_graph::resolve_live_program(self.execution_programs(), name, live.cast())?;
+            active = resolved;
+            if append { names.push("live_rows_ptr"); raw.push(live); }
+            &active
+        };
         let program = self.execution_programs().program(name, &names)?;
-        let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
         // SAFETY: every pointer names a live allocation sized for the rows in
         // `scalars`; the stream orders all launches of this engine.
         unsafe { program.launch(&raw, scalars, self.execution_stream()) }.with_context(|| format!("{name} with {scalars:?}"))
@@ -2654,7 +2775,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn coordinator_packed_cap(&self, rows: usize) -> Result<usize> {
         let inventory = super::programs::packed_inventory(self.cfg.architecture,
-            self.programs.names().filter(|name| super::programs::selected(self.cfg.architecture, name, self.kv_format)))?;
+            self.programs.names().filter(|name| !name.ends_with("_live") && super::programs::selected(self.cfg.architecture, name, self.kv_format)))?;
         let cap = crate::shared::prefill_packing::coordinator_row_cap(self.programs, inventory, rows)?;
         Ok(super::programs::ple_packed_cap(cap, self.ple.is_some()))
     }
@@ -2866,6 +2987,10 @@ impl<'a> Qwen4Engine<'a> {
             let media_rows: Vec<_> = sequences.iter().map(|(p, t)| (&**p, p.len, t.len())).collect();
             embedding_media(&media_rows)?
         } else { Default::default() };
+        if self.bucketed && graphs && self.graph_capture.get() && on_layer.is_none() && media.indices.is_empty() {
+            tables.pad_decode(crate::shared::decode_graph::zero_waste_row_bucket(rows, self.decode_rows))?;
+        }
+        self.last_verify_bucket.set(tables.positions.len());
         let logits = self.step(&Arc::new(tables), &tokens, rows, on_layer, None, &media, graphs)?;
         for (placement, tokens) in sequences.iter_mut() {
             placement.len += tokens.len();
@@ -3074,7 +3199,7 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_table(w, &w.slots, &tables.slots)?;
         self.stage_table(w, &w.seq_first, &tables.seq_first)?;
         self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
-        self.stage_table(w, &w.cache_lengths, &tables.cache_lengths)?;
+        if !decode { self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?; }
         self.stage_table(w, &w.page_table, &tables.page_table)?;
         self.stage_table(w, &w.pool_table, &tables.pool_table)?;
         self.stage_table(w, &w.hidden_rows, &hidden_rows)?;
@@ -3212,7 +3337,7 @@ impl<'a> Qwen4Engine<'a> {
         if self.gdn_banks.len() == 2 {
             return self.step_placed(tables, tokens, logit_rows, on_layer, forced, media, graphs);
         }
-        let (h, t) = (self.cfg.hidden, tables.kv_slots.len());
+        let (h, t) = (self.cfg.hidden, tables.header.map_or(tables.kv_slots.len(), |h| h.live_rows as usize));
         let (slot, capacity) = if tables.decode { (&self.decode_workspace, self.decode_rows) } else { (&self.workspace, self.prefill_rows) };
         if slot.borrow().as_ref().is_some_and(|w| w.logit_rows < logit_rows || w.rows < capacity) {
             self.allow_workspace_creation()?;
@@ -3226,31 +3351,18 @@ impl<'a> Qwen4Engine<'a> {
         let w = workspace.as_ref().context("workspace")?;
         w.position.set(tables.positions.first().copied().unwrap_or(0) as usize);
         ensure!(t <= w.rows && logit_rows <= t, "step exceeds the workspace");
-        self.stage_table(w, &w.positions, &tables.positions)?;
-        self.stage_table(w, &w.rope_positions, &tables.rope_positions)?;
-        self.stage_table(w, &w.block_rope_positions, &tables.block_rope_positions)?;
-        self.stage_table(w, &w.kv_slots, &tables.kv_slots)?;
-        self.stage_table(w, &w.slots, &tables.slots)?;
-        self.stage_table(w, &w.seq_first, &tables.seq_first)?;
-        self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
-        self.stage_table(w, &w.cache_lengths, &tables.cache_lengths)?;
-        self.stage_table(w, &w.page_table, &tables.page_table)?;
-        self.stage_table(w, &w.pool_table, &tables.pool_table)?;
-        match self.ple.as_ref().map(|p| p.mapped()) {
-            // Gathers while the layers before the PLE layer are enqueued (`finish_ple`).
-            Some(mapped) => {
-                // Cancel unsubmitted rows without waiting on page faults.
-                drop(self.ple_pending.borrow_mut().take());
-                *self.ple_pending.borrow_mut() = Some(mapped.begin(Arc::clone(tables) as Arc<dyn crate::shared::mapped_table::RowSource>, tables.decode)?);
-            }
-            None => self.stage_table(w, &w.ple_ids, &tables.ple_ids)?,
+        self.stage_step_tables(w, tables)?;
+        if let Some(mapped) = self.ple.as_ref().map(|p| p.mapped()) {
+            // Gather real PLE rows while the layers before its consumer are queued.
+            drop(self.ple_pending.borrow_mut().take());
+            *self.ple_pending.borrow_mut() = Some(mapped.begin(Arc::clone(tables) as Arc<dyn crate::shared::mapped_table::RowSource>, tables.decode)?);
         }
         // Streams start as four copies of the embedding.
         let row = h * 2;
         ensure!(tokens.len() == t, "{} tokens for a {t}-row step", tokens.len());
         let graphed = graphs && self.use_graphs && self.graph_capture.get() && tables.decode
             && on_layer.is_none() && forced.is_none() && media.indices.is_empty();
-        self.stage_embedding(w, tokens, HC, &w.streams[0], graphed)?;
+        self.stage_embedding(w, tokens, HC, &w.streams[0], graphed && tables.header.is_none())?;
         self.inject_media(w, media, &tables.seq_first, &w.streams[0], t, HC)?;
         let rows = Scalar::I32(t as i32);
         if graphed {
@@ -3322,7 +3434,13 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_table(w, &w.slots, &tables.slots)?;
         self.stage_table(w, &w.seq_first, &tables.seq_first)?;
         self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
-        self.stage_table(w, &w.cache_lengths, &tables.cache_lengths)?;
+        if let Some(header) = &tables.header {
+            // Index top-k derives lengths from positions. In a decode workspace its
+            // otherwise unused cache-length plane can hold the stream-ordered header.
+            self.stage(w, w.index_metadata.buffer, header.as_bytes())?;
+        } else if !tables.decode {
+            self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?;
+        }
         self.stage_table(w, &w.page_table, &tables.page_table)?;
         self.stage_table(w, &w.pool_table, &tables.pool_table)?;
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
@@ -3339,7 +3457,7 @@ impl<'a> Qwen4Engine<'a> {
         let graphed = graphs && self.use_graphs && tables.decode
             && on_layer.is_none() && forced.is_none() && media.indices.is_empty();
         let hops = self.hops.as_ref().context("Qwen dual residual hops")?;
-        let (t, h) = (tables.kv_slots.len(), self.cfg.hidden);
+        let (t, h) = (tables.header.map_or(tables.kv_slots.len(), |h| h.live_rows as usize), self.cfg.hidden);
         ensure!(tokens.len() == t && logit_rows <= t, "invalid Qwen owner step rows");
         let capacity = if tables.decode { self.decode_rows } else { self.prefill_rows };
         for owner in 0..2 {
@@ -3368,7 +3486,7 @@ impl<'a> Qwen4Engine<'a> {
             *self.ple_pending.borrow_mut() = Some(mapped.begin(Arc::clone(tables) as Arc<dyn crate::shared::mapped_table::RowSource>, tables.decode)?);
         }
         self.on_owner(0, || {
-            self.stage_embedding(work[0], tokens, HC, &work[0].streams[0], graphed)?;
+            self.stage_embedding(work[0], tokens, HC, &work[0].streams[0], graphed && tables.header.is_none())?;
             self.inject_media(work[0], media, &tables.seq_first, &work[0].streams[0], t, HC)
         })?;
         let rows = Scalar::I32(i32::try_from(t)?);
@@ -3473,9 +3591,11 @@ impl<'a> Qwen4Engine<'a> {
             self.on_owner(owner, || {
                 if self.cfg.ple_layers.contains(&index) { self.finish_ple(w)?; }
                 let start = cur[owner];
-                self.replay(key(index), || {
+                let layer_key = key(index);
+                self.replay_layer(w, layer_key, || {
+                    let rows = Scalar::I32(layer_key.rows as i32);
                     let mut c = start;
-                    if index == 0 && self.embedding.device_gather() {
+                    if index == 0 && !layer_key.live && self.embedding.device_gather() {
                         // SAFETY: staged token ids and persistent root streams cover this graph bucket.
                         unsafe { self.embedding.gather(w.ids.buffer.ptr, std::ptr::null(), t, HC,
                             std::ptr::null(), w.live(&w.streams[0], HC * self.cfg.hidden * 2), None, crate::shared::peer_split::RankDevice {
@@ -3516,7 +3636,7 @@ impl<'a> Qwen4Engine<'a> {
             let src = cuteafd_ffi::CuteafdDeviceBuffer { ptr: landed, ..dst };
             // SAFETY: exit land precedes persistent root stream copy/head graph.
             unsafe { crate::shared::memory::device::copy_device_ordered(self.library, dst, src, t * HC * self.cfg.hidden * 2, self.execution_stream())?; }
-            if head {
+            if head && tables.header.is_none() {
                 self.replay(key(n), || {
                     self.head(work[0], &work[0].streams[cur[0]], t, rows, t)?;
                     self.select_greedy(work[0], t)
@@ -3524,7 +3644,8 @@ impl<'a> Qwen4Engine<'a> {
             }
             self.last_streams.set((true, cur[0]));
             if n < self.cfg.layers { self.drain_partial_step()?; return Ok(None); }
-            if !head { self.head(work[0], &work[0].streams[cur[0]], t, rows, logit_rows)?; }
+            if !head || tables.header.is_some() { self.head(work[0], &work[0].streams[cur[0]], t, rows, logit_rows)?; }
+            if head && tables.header.is_some() { self.select_greedy(work[0], t)?; }
             Ok(Some(self.device_logits(work[0], logit_rows, head)))
         })
     }
@@ -3634,7 +3755,7 @@ impl<'a> Qwen4Engine<'a> {
         let layers = &self.weights.layers;
         // Every layer resident: the last segment ends in the head and the greedy selection.
         let head = layers.len() == self.cfg.layers && logit_rows == t;
-        let gather = self.embedding.device_gather();
+        let gather = self.embedding.device_gather() && tables.header.is_none();
         let mut cur = 0usize;
         for index in 0..=layers.len() {
             let key = GraphKey::new(index, t, layers.get(index).map(|layer| layer.attention), tables);
@@ -3643,10 +3764,11 @@ impl<'a> Qwen4Engine<'a> {
                 self.finish_ple(w)?;
             }
             let segment = || -> Result<()> {
+                let rows = if index == layers.len() && (!head || key.live) { rows } else { Scalar::I32(key.rows as i32) };
                 let mut c = start;
                 let Some(layer) = layers.get(index) else {
                     self.post(w, &mut c, rows)?;
-                    if head {
+                    if head && !key.live {
                         self.head(w, &w.streams[c], t, rows, t)?;
                         self.select_greedy(w, t)?;
                     }
@@ -3675,7 +3797,7 @@ impl<'a> Qwen4Engine<'a> {
                 // Routed experts run between segments (and outside capture).
                 Ok(())
             };
-            if index == layers.len() && !head { segment()?; } else { self.replay(key, segment)?; }
+            if index == layers.len() && (!head || key.live) { segment()?; } else { self.replay_layer(w, key, segment)?; }
             cur ^= if index == 0 || index == layers.len() { 1 } else { 0 };
             if index < layers.len() {
                 self.moe_front(w, index, &layers[index], t, rows)?;
@@ -3688,10 +3810,21 @@ impl<'a> Qwen4Engine<'a> {
             self.drain_partial_step()?;
             return Ok(None);
         }
-        if !head {
+        if !head || tables.header.is_some() {
             self.head(w, &w.streams[cur], t, rows, logit_rows)?;
         }
+        if head && tables.header.is_some() { self.select_greedy(w, t)?; }
         Ok(Some(self.device_logits(w, logit_rows, head)))
+    }
+
+    /// A cached launch retains the owner-local header address, while eager capture
+    /// fallback issues the identical live program against the current upload.
+    fn replay_layer(&self, w: &Workspace<'_>, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {
+        let ptr = if key.live { w.index_metadata.buffer.ptr } else { std::ptr::null_mut() };
+        let previous = self.live_rows_ptr.replace(ptr);
+        let result = self.replay(key, segment);
+        self.live_rows_ptr.set(previous);
+        result
     }
 
     fn replay(&self, key: GraphKey, segment: impl Fn() -> Result<()>) -> Result<()> {

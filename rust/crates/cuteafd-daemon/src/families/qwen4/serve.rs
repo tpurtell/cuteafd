@@ -399,7 +399,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         self.engine.verify_device_ungraphed(sequences, false)
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize {
-        rows
+        self.engine.last_verify_rows(rows)
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         self.engine.verify_attention_trace(contexts, rows)

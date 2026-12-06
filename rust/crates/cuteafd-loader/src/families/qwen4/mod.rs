@@ -13,7 +13,8 @@ pub use ngram::{NgramHasher, NgramHistory};
 /// Exact exported writer/reader names identify their physical record layout.
 /// No suffix aliasing: other Qwen programs, and unknown names, are not records.
 pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
-    kv_record_operation(name.strip_prefix("qwen4_")?)
+    let op = name.strip_prefix("qwen4_")?;
+    kv_record_operation(op.strip_suffix("_live").unwrap_or(op))
 }
 
 /// Record writer/reader ABI for a previously family-qualified operation.

@@ -59,7 +59,20 @@ fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd
     } else {
         for name in moe::required(layout) { spec(&name)?; }
     }
-    for name in selected_names { validate(cfg, context, spec(name)?)?; }
+    for name in selected_names {
+        if let Some(base) = name.strip_suffix("_live") {
+            ensure!(cfg.architecture == Qwen4Architecture::FlashNext, "{name}: unexpected Qwen live namespace");
+            let exact = spec(base)?;
+            let live = spec(name)?;
+            ensure!(live.geometry["live_rows"] == true && live.pointers.last().is_some_and(|p| p == "live_rows_ptr")
+                && live.pointers[..live.pointers.len() - 1] == exact.pointers
+                && live.scalar_kinds == exact.scalar_kinds && live.capacity_rows == exact.capacity_rows,
+                "{name}: live ABI differs from {base} plus live_rows_ptr");
+            ensure!(live.scratch.iter().all(|(key, bytes)| exact.scratch.get(key).is_some_and(|cap| bytes <= cap)),
+                "{name}: live scratch exceeds the admitted {base} workspace");
+        }
+        validate(cfg, context, spec(name)?)?;
+    }
     Ok(())
 }
 
@@ -191,7 +204,8 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
 }
 
 fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()> {
-    let expected = expected(cfg, &spec.name)?;
+    let base = spec.name.strip_suffix("_live").unwrap_or(&spec.name);
+    let expected = expected(cfg, base)?;
     if cfg.architecture == Qwen4Architecture::Moe {
         moe::validate_abi(spec.name.strip_prefix(prefix(cfg.architecture)).expect("validated program namespace"), spec)?;
     }
@@ -203,7 +217,7 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
         ensure!(equal, "{}: geometry.{key} must be {value}, got {actual:?}", spec.name);
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
-        if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
+        if base.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
             || spec.name.contains("_attn_post") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
@@ -232,6 +246,32 @@ mod tests {
         assert_eq!(ple_packed_cap(64, true), 24);
         assert_eq!(ple_packed_cap(16, true), 16);
         assert_eq!(ple_packed_cap(64, false), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn live_program_preserves_base_operands_and_scratch_contract() -> Result<()> {
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        let name = "qwen4_hc_pre";
+        let exact = ProgramSpec { name: name.into(), pointers: vec!["residual".into(), "scratch".into()],
+            scalar_kinds: vec![b'i'], scratch: [("scratch".into(), 128)].into_iter().collect(),
+            capacity_rows: 4096, geometry: expected(&cfg, name)? };
+        let mut live = exact.clone();
+        live.name.push_str("_live");
+        live.geometry["live_rows"] = json!(true);
+        live.pointers.push("live_rows_ptr".into());
+        let check = |live: &ProgramSpec| {
+            validate_inventory(&cfg, 1024, cuteafd_core::GqaRowServingLayout::Fp8,
+                [live.name.as_str()], |n| if n == name { Ok(&exact) } else { Ok(live) })
+        };
+        check(&live)?;
+        live.scratch.insert("scratch".into(), 129);
+        assert!(check(&live).is_err());
+        live.scratch.insert("scratch".into(), 128);
+        live.pointers.swap(0, 1);
+        assert!(check(&live).is_err());
+        live.pointers.clear();
+        assert!(check(&live).is_err());
         Ok(())
     }
 
