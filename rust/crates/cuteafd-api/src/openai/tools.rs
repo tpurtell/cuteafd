@@ -61,6 +61,32 @@ pub(super) enum ToolSyntax {
     ErnieXml,
 }
 
+/// Per-tool grammar enforcement outcome decided during constraint construction.
+/// Drives shared [`CompletionValidator`] atomic emission across every family
+/// instead of syntax-specific checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolGrammarOutcome {
+    /// Declared tool grammar enforces the call envelope and argument schema
+    /// without falling back to unconstrained text. Streamed requests may emit
+    /// incremental argument deltas.
+    Constrained,
+    /// No tool grammar was generated for this request (`format: None`).
+    Unconstrained,
+    /// A request constraint or strict schema was requested, but this tool's
+    /// argument decoding fell back to unconstrained or non-schema decoding
+    /// (for example Qwen4 MoE `any_text`, MiniMax optional schema fallback, or
+    /// Hy4 regex-only syntax).
+    Fallback,
+}
+
+impl ToolGrammarOutcome {
+    /// Whether calls with this grammar outcome must be held and validated
+    /// atomically before any tool-call delta leaves the API.
+    pub fn is_atomic(self) -> bool {
+        !matches!(self, Self::Constrained)
+    }
+}
+
 pub(super) struct ToolConstraints {
     pub required: bool,
     /// At least one tool call: the required branch, or the tool alternative
@@ -69,7 +95,7 @@ pub(super) struct ToolConstraints {
     /// Free text until a call trigger, then tool calls only.
     pub triggered: Option<Value>,
     parallel: bool,
-    atomic_calls: bool,
+    outcomes: BTreeMap<String, ToolGrammarOutcome>,
     validators: BTreeMap<String, Option<jsonschema::JSONSchema>>,
 }
 
@@ -214,7 +240,7 @@ impl ToolConstraints {
     pub fn new(tools: &[ToolDefinition], choice: ToolChoice, required: bool, parallel: bool, assistance: bool,
         syntax: ToolSyntax) -> Result<Option<Self>> {
         if tools.is_empty() || choice == ToolChoice::None { return Ok(None); }
-        let atomic_calls = syntax == ToolSyntax::Qwen4Moe;
+        let mut outcomes = BTreeMap::new();
         let mut validators = BTreeMap::new();
         let mut tags = Vec::new();
         let mut strict_requested = false;
@@ -242,6 +268,13 @@ impl ToolConstraints {
             let validator = if strict { Some(super::constraints::compile_schema(&tool.parameters)
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
             validators.insert(tool.name.clone(), validator);
+            let mut outcome = if optional_minimax_fallback {
+                ToolGrammarOutcome::Fallback
+            } else if constrained {
+                ToolGrammarOutcome::Constrained
+            } else {
+                ToolGrammarOutcome::Unconstrained
+            };
             tags.push(match syntax {
                 ToolSyntax::ErgoJson => {
                     let args = if schema.get("type").is_none() && schema.as_object().is_some_and(|s| s.is_empty()) {
@@ -294,6 +327,10 @@ impl ToolConstraints {
                     "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
                     "end":"</invoke>"}),
                 ToolSyntax::Hy4Xml => {
+                    // Hy4 uses a tag regex rather than a JSON-schema argument grammar.
+                    if constrained {
+                        outcome = ToolGrammarOutcome::Fallback;
+                    }
                     json!({"type":"tag", "begin":format!("<tool_call:opensource>{}", tool.name),
                         "content":{"type":"regex", "pattern":"(<arg_key:opensource>[^<]+</arg_key:opensource><arg_value:opensource>[^<]*</arg_value:opensource>)*"},
                         "end":"</tool_call:opensource>"})
@@ -301,7 +338,13 @@ impl ToolConstraints {
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
                     "content":{"type":"ds41_json_schema", "strict":strict, "json_schema":schema}, "end":""}),
-                ToolSyntax::Qwen4Moe if constrained => super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?,
+                ToolSyntax::Qwen4Moe if constrained => {
+                    let built = super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?;
+                    if !built.constrained {
+                        outcome = ToolGrammarOutcome::Fallback;
+                    }
+                    built.format
+                }
                 ToolSyntax::Qwen4Moe => Value::Null,
                 ToolSyntax::QwenXml => json!({"type":"tag", "begin":format!("<tool_call>\n<function={}>\n", tool.name),
                     "content":{"type":"json_schema", "json_schema":schema, "style":"qwen_xml", "any_order":false},
@@ -313,9 +356,10 @@ impl ToolConstraints {
                     "content":{"type":"muse_tool_schema", "strict":strict, "json_schema":schema},
                     "end":"</atem:invoke>\n</atem:function_calls>"}),
             });
+            outcomes.insert(tool.name.clone(), outcome);
         }
         if optional_minimax_fallback || !(assistance || strict_requested || required) {
-            return Ok(Some(Self { required, format: None, triggered: None, parallel, atomic_calls, validators }));
+            return Ok(Some(Self { required, format: None, triggered: None, parallel, outcomes, validators }));
         }
         let (format, triggered) = match syntax {
             ToolSyntax::ErgoJson => (
@@ -404,7 +448,20 @@ impl ToolConstraints {
                     "at_least_one":false, "stop_after_first":!parallel}),
             ),
         };
-        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, atomic_calls, validators }))
+        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, outcomes, validators }))
+    }
+
+    /// Grammar outcome for a declared tool, or `None` if undeclared.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn grammar_outcome(&self, name: &str) -> Option<ToolGrammarOutcome> {
+        self.outcomes.get(name).copied()
+    }
+
+    /// Whether a call to `name` must be held and validated atomically before
+    /// leaving the API. Only declared constrained non-fallback tools may stream
+    /// incremental argument deltas.
+    pub fn is_atomic(&self, name: &str) -> bool {
+        self.outcomes.get(name).copied().map_or(true, ToolGrammarOutcome::is_atomic)
     }
 
     fn validate(&self, calls: &BTreeMap<u64, Call>, reason: &str) -> Result<()> {
@@ -456,19 +513,204 @@ impl ToolConstraints {
 #[derive(Default)]
 struct Call { name: String, arguments: String }
 
-/// Accumulate only constrained answers and tool arguments, never reasoning.
-/// Validation precedes successful finish chunks in both buffered and SSE paths.
+struct HeldCall {
+    index: u64,
+    chunk: super::ChatChunk,
+}
+
+fn finish_reason_str(reason: deepseek_recipe::openai::chat_completion::response::ChatCompletionFinishReason) -> &'static str {
+    use deepseek_recipe::openai::chat_completion::response::ChatCompletionFinishReason as Reason;
+    match reason {
+        Reason::Stop => "stop",
+        Reason::Length => "length",
+        Reason::ContentFilter => "content_filter",
+        Reason::InsufficientSystemResource => "insufficient_system_resource",
+        Reason::ToolCalls => "tool_calls",
+        Reason::Aborted => "aborted",
+    }
+}
+
+fn append_held_arguments(held: &mut super::ChatChunk, index: u64, arguments: &str) -> Result<()> {
+    use deepseek_recipe::openai::chat_completion::response::ChatCompletionToolCallDelta as Delta;
+    for choice in &mut held.choices {
+        if let Some(deltas) = choice.delta.tool_calls.as_mut() {
+            for delta in deltas {
+                if let Delta::Start { index: start_index, call } = delta {
+                    if u64::from(*start_index) == index {
+                        call.function.arguments.push_str(arguments);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("held atomic tool call {index} missing start delta");
+}
+
+/// Accumulate constrained answers and tool arguments (never reasoning), and
+/// hold buffered, unconstrained, strict-fallback, or undeclared tool calls
+/// atomically until complete and validated before any tool-call delta leaves
+/// the API. Validation precedes successful finish chunks in both buffered and
+/// SSE paths.
 pub(super) struct CompletionValidator {
     response: Option<jsonschema::JSONSchema>,
     tools: Option<ToolConstraints>,
+    streaming: bool,
     content: String,
     calls: BTreeMap<u64, Call>,
+    held: Option<HeldCall>,
 }
 impl CompletionValidator {
-    pub fn new(response: Option<jsonschema::JSONSchema>, tools: Option<ToolConstraints>) -> Self {
-        Self { response, tools, content: String::new(), calls: BTreeMap::new() }
+    pub fn new(response: Option<jsonschema::JSONSchema>, tools: Option<ToolConstraints>, streaming: bool) -> Self {
+        Self { response, tools, streaming, content: String::new(), calls: BTreeMap::new(), held: None }
     }
     pub fn enabled(&self) -> bool { self.response.is_some() || self.tools.is_some() }
+
+    fn should_hold_atomic(&self, name: &str) -> bool {
+        let Some(tools) = &self.tools else { return false; };
+        !self.streaming || tools.is_atomic(name)
+    }
+
+    fn flush_held(&mut self, out: &mut Vec<super::ChatChunk>) -> Result<()> {
+        let Some(held) = self.held.take() else { return Ok(()); };
+        if let Some(tools) = &self.tools {
+            let call = self.calls.get(&held.index).context("held tool call missing state")?;
+            tools.validate_call(call)?;
+        }
+        out.push(held.chunk);
+        Ok(())
+    }
+
+    /// Process one protocol chunk and return the validated chunk(s) ready to
+    /// leave the API. Declared constrained non-fallback calls stream
+    /// incrementally; buffered, unconstrained, fallback, and undeclared calls
+    /// are coalesced and validated atomically before emission.
+    pub fn step(&mut self, chunk: super::ChatChunk) -> Result<Vec<super::ChatChunk>> {
+        use deepseek_recipe::openai::chat_completion::response::ChatCompletionToolCallDelta as Delta;
+        let mut out = Vec::new();
+        let single_tool_delta = chunk.choices.len() == 1
+            && chunk.choices[0].finish_reason.is_none()
+            && chunk.choices[0].delta.role.is_none()
+            && chunk.choices[0].delta.content.as_ref().and_then(|v| v.as_deref()).is_none_or(str::is_empty)
+            && chunk.choices[0].delta.reasoning_content.as_ref().and_then(|v| v.as_deref()).is_none_or(str::is_empty)
+            && chunk.choices[0].delta.tool_calls.as_ref().is_some_and(|deltas| deltas.len() == 1);
+
+        if single_tool_delta && self.tools.is_some() {
+            match &chunk.choices[0].delta.tool_calls.as_ref().unwrap()[0] {
+                Delta::Start { index, call } => {
+                    let idx = u64::from(*index);
+                    if let Some(tools) = &self.tools {
+                        ensure!(tools.parallel || self.calls.is_empty() || self.calls.contains_key(&idx),
+                            "native response violated parallel_tool_calls=false");
+                    }
+                    if self.held.as_ref().is_some_and(|held| held.index != idx) {
+                        self.flush_held(&mut out)?;
+                    }
+                    let entry = self.calls.entry(idx).or_default();
+                    entry.name.push_str(&call.function.name);
+                    entry.arguments.push_str(&call.function.arguments);
+                    let name = entry.name.clone();
+                    if self.should_hold_atomic(&name) {
+                        if let Some(held) = self.held.as_mut().filter(|held| held.index == idx) {
+                            append_held_arguments(&mut held.chunk, idx, &call.function.arguments)?;
+                        } else {
+                            self.held = Some(HeldCall { index: idx, chunk });
+                        }
+                    } else {
+                        out.push(chunk);
+                    }
+                    return Ok(out);
+                }
+                Delta::Arguments { index, function } => {
+                    let idx = u64::from(*index);
+                    if self.held.as_ref().is_some_and(|held| held.index != idx) {
+                        self.flush_held(&mut out)?;
+                    }
+                    let entry = self.calls.entry(idx).or_default();
+                    entry.arguments.push_str(&function.arguments);
+                    let name = entry.name.clone();
+                    if let Some(held) = self.held.as_mut().filter(|held| held.index == idx) {
+                        append_held_arguments(&mut held.chunk, idx, &function.arguments)?;
+                    } else if self.should_hold_atomic(&name) {
+                        if let Some(tools) = &self.tools {
+                            tools.validate_call(self.calls.get(&idx).expect("call inserted"))?;
+                        }
+                        out.push(chunk);
+                    } else {
+                        out.push(chunk);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+
+        let has_finish = chunk.choices.iter().any(|choice| choice.finish_reason.is_some());
+        let has_visible_text = chunk.choices.iter().any(|choice| {
+            choice.delta.content.as_ref().and_then(|v| v.as_deref()).is_some_and(|s| !s.is_empty())
+                || choice.delta.reasoning_content.as_ref().and_then(|v| v.as_deref()).is_some_and(|s| !s.is_empty())
+        });
+        let has_tool_calls = chunk.choices.iter().any(|choice| {
+            choice.delta.tool_calls.as_ref().is_some_and(|deltas| !deltas.is_empty())
+        });
+        if !has_finish && (has_visible_text || has_tool_calls) {
+            self.flush_held(&mut out)?;
+        }
+
+        for choice in &chunk.choices {
+            if self.response.is_some() {
+                if let Some(Some(text)) = &choice.delta.content {
+                    self.content.push_str(text);
+                }
+            }
+            if let Some(tools) = &self.tools {
+                for delta in choice.delta.tool_calls.iter().flatten() {
+                    let (idx, name_part, args_part) = match delta {
+                        Delta::Start { index, call } => (u64::from(*index), Some(call.function.name.as_str()), call.function.arguments.as_str()),
+                        Delta::Arguments { index, function } => (u64::from(*index), None, function.arguments.as_str()),
+                    };
+                    let call = self.calls.entry(idx).or_default();
+                    if let Some(name) = name_part { call.name.push_str(name); }
+                    call.arguments.push_str(args_part);
+                    if !has_finish && (!self.streaming || tools.is_atomic(&call.name)) {
+                        tools.validate_call(call)?;
+                    }
+                }
+            }
+            if let Some(reason) = choice.finish_reason {
+                let reason_str = finish_reason_str(reason);
+                if let Some(tools) = &self.tools {
+                    if !matches!(reason_str, "stop" | "tool_calls") {
+                        // A held atomic call cut off by length/content_filter/abort never
+                        // reached the client; drop the incomplete tail so buffered
+                        // truncation semantics are preserved without partial JSON leakage.
+                        let drop_incomplete = self.held.as_ref().is_some_and(|held| {
+                            self.calls.get(&held.index)
+                                .is_some_and(|call| unique_json(&call.arguments).is_err())
+                        });
+                        if drop_incomplete {
+                            if let Some(held) = self.held.take() {
+                                self.calls.remove(&held.index);
+                            }
+                        }
+                    }
+                    tools.validate(&self.calls, reason_str)?;
+                }
+                if reason_str == "stop" {
+                    if let Some(validator) = &self.response {
+                        super::constraints::validate_complete(validator, &self.content)?;
+                    }
+                }
+            }
+        }
+        if has_finish {
+            if let Some(held) = self.held.take() {
+                out.push(held.chunk);
+            }
+        }
+        out.push(chunk);
+        Ok(out)
+    }
+
     pub fn observe(&mut self, chunk: &Value) -> Result<()> {
         for choice in chunk["choices"].as_array().into_iter().flatten() {
             if self.response.is_some() {
@@ -480,7 +722,7 @@ impl CompletionValidator {
                     let call = self.calls.entry(index).or_default();
                     if let Some(name) = delta["function"]["name"].as_str() { call.name.push_str(name); }
                     if let Some(arguments) = delta["function"]["arguments"].as_str() { call.arguments.push_str(arguments); }
-                    if tools.atomic_calls { tools.validate_call(call)?; }
+                    if !self.streaming || tools.is_atomic(&call.name) { tools.validate_call(call)?; }
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
@@ -535,6 +777,10 @@ pub(super) fn unique_json(text: &str) -> Result<Value> {
     }
     Ok(serde_json::from_str::<Unique>(text)?.0)
 }
+
+#[cfg(test)]
+#[path = "tools_atomicity_tests.rs"]
+mod atomicity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -715,7 +961,8 @@ mod tests {
         let tool = ToolDefinition { name: "lookup".into(), description: None,
             parameters: json!({"type":"object"}), strict: None };
         let mut validator = CompletionValidator::new(None,
-            ToolConstraints::new(&[tool], ToolChoice::Auto, false, true, false, ToolSyntax::Dsml).unwrap());
+            ToolConstraints::new(&[tool], ToolChoice::Auto, false, true, false, ToolSyntax::Dsml).unwrap(),
+            true);
         use deepseek_recipe::stream::{ChunkGenerator, OutputChunk, CompletionUsage};
         use deepseek_recipe::openai::chat_completion::response::ChatCompletionChunkGenerator;
         let mut generator = ChatCompletionChunkGenerator::new("test".into(), MODEL.into(), false, false);
@@ -730,11 +977,17 @@ mod tests {
         chunks.extend(generator.generate(OutputChunk::Finish {
             reason, stop_sequence: None, usage: CompletionUsage::default(),
         }).await);
-        let chunks = chunks.into_iter().map(move |chunk| {
-            validator.observe(&serde_json::to_value(&chunk).unwrap())?;
-            Ok(chunk)
-        }).collect::<Vec<_>>();
-        let response = respond(Running { chunks: Box::pin(futures::stream::iter(chunks)),
+        let mut validated = Vec::new();
+        for chunk in chunks {
+            match validator.step(chunk) {
+                Ok(ready) => validated.extend(ready.into_iter().map(Ok)),
+                Err(error) => {
+                    validated.push(Err(error));
+                    break;
+                }
+            }
+        }
+        let response = respond(Running { chunks: Box::pin(futures::stream::iter(validated)),
             failure: Default::default(), image_tokens: 0, audio_tokens: 0,
             prefix_cache_source: Default::default(), finish_detail: Default::default(), usage: None,
             tap: Default::default(), streaming: true, include_usage: false, id: "test".into(), model: MODEL.into(),

@@ -77,7 +77,14 @@ fn check_property(schema: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn function(name: &str, schema: &Value) -> Result<Value> {
+pub(crate) struct FunctionGrammar {
+    pub format: Value,
+    /// `true` when `declared_parameters` built an ordered parameter grammar;
+    /// `false` when it fell back to unconstrained `any_text`.
+    pub constrained: bool,
+}
+
+pub(crate) fn function(name: &str, schema: &Value) -> Result<FunctionGrammar> {
     ensure!(
         !name.is_empty() && !name.contains(['>', '\r', '\n']),
         "unsupported Qwen4 function name"
@@ -90,14 +97,18 @@ pub(crate) fn function(name: &str, schema: &Value) -> Result<Value> {
         "Qwen4 tool parameters must describe an object"
     );
     match declared_parameters(name, schema) {
-        Ok(format) => Ok(format),
+        Ok(format) => Ok(FunctionGrammar {
+            format,
+            constrained: true,
+        }),
         Err(reason) => {
             // Keep this function's native envelope and leave its argument text
             // unconstrained. The API validates strict calls before emitting them.
             tracing::warn!(tool = name, %reason, "Qwen4 tool argument decoding is unconstrained for this schema");
-            Ok(
-                json!({"type":"tag","begin":format!("\n<function={name}>\n"),"content":{"type":"any_text"},"end":"</function>\n"}),
-            )
+            Ok(FunctionGrammar {
+                format: json!({"type":"tag","begin":format!("\n<function={name}>\n"),"content":{"type":"any_text"},"end":"</function>\n"}),
+                constrained: false,
+            })
         }
     }
 }

@@ -683,15 +683,37 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                 body["stream"] = json!(true);
                 let response = app.oneshot(Request::post(path).header("content-type", "application/json")
                     .body(Body::from(body.to_string())).unwrap()).await.unwrap();
-                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let status = response.status();
                 let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
                 let text = std::str::from_utf8(&bytes).unwrap();
+                if !valid && path == "/v1/messages" && status == StatusCode::INTERNAL_SERVER_ERROR {
+                    // With atomic unconstrained emission, zero premature tool_use
+                    // deltas leak before failure, so `/v1/messages` may catch an
+                    // immediately available error before opening HTTP 200 SSE.
+                    let payload: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(payload["type"], "error", "{path}/{characterwise}/{suffix}: {text}");
+                    worker.await.unwrap();
+                    continue;
+                }
+                assert_eq!(status, StatusCode::OK, "{path}/{characterwise}/{suffix}: {text}");
                 let events: Vec<Value> = text.split("\n\n").filter_map(|frame| frame.lines()
                     .find_map(|line| line.strip_prefix("data: ")))
                     .filter(|data| *data != "[DONE]").map(|data| serde_json::from_str(data).unwrap()).collect();
                 let failed = events.iter().any(|event| event.get("error").is_some()
                     || event["type"] == "response.failed");
                 assert_eq!(failed, !valid, "{path}/{characterwise}/{suffix}: {text}");
+                if !valid {
+                    let leaked = events.iter().any(|event| match path {
+                        "/v1/messages" => event["content_block"]["type"] == "tool_use"
+                            || event["delta"]["type"] == "input_json_delta",
+                        "/v1/responses" => event["item"]["type"] == "function_call"
+                            || event["type"] == "response.function_call_arguments.delta",
+                        "/v1/chat/completions" => event["choices"][0]["delta"]["tool_calls"]
+                            .as_array().is_some_and(|deltas| !deltas.is_empty()),
+                        _ => false,
+                    });
+                    assert!(!leaked, "malformed unconstrained call leaked partial tool deltas on {path}/{characterwise}/{suffix}: {text}");
+                }
                 if !valid && path == "/v1/chat/completions" {
                     crate::openai::tests::terminal_sse_error(&bytes);
                 }

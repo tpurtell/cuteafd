@@ -303,8 +303,12 @@ impl ErgoOutputParser {
             let emit = closed.unwrap_or(self.pending.len());
             let fragment: String = self.pending.drain(..emit).collect();
             streaming.assembled.push_str(&fragment);
-            self.stream_args.delta(&fragment, out);
             if closed.is_some() {
+                // Hold the closing `}` until the outer `}<ctrl4>` envelope closes,
+                // matching Kimi/GLM/Qwen/Muse/DeepSeek so a truncated or malformed
+                // outer envelope remains incomplete for CompletionValidator.
+                let prefix = &fragment[..fragment.len().saturating_sub(1)];
+                self.stream_args.delta(prefix, out);
                 if !serde_json::from_str::<Value>(&streaming.assembled).is_ok_and(|v| v.is_object()) {
                     self.calls += 1;
                     self.fail("invalid Ergo tool call JSON");
@@ -314,6 +318,7 @@ impl ErgoOutputParser {
                 self.call = CallState::Streaming(streaming);
                 return true;
             }
+            self.stream_args.delta(&fragment, out);
             if finishing {
                 self.calls += 1;
                 self.fail("truncated or invalid Ergo tool call");
@@ -349,6 +354,7 @@ impl ErgoOutputParser {
         }
         let consumed = self.pending.len() - after_brace.len() + CALL_CLOSE.len();
         self.pending.drain(..consumed);
+        self.stream_args.delta("}", out);
         self.calls += 1;
         self.call = CallState::Prefix;
         self.mode = Mode::Content;
@@ -444,6 +450,19 @@ impl TextParser for ErgoOutputParser {
     fn finish(&mut self) -> Vec<OutputChunk> {
         let mut out = Vec::new();
         while self.step(true, &mut out) {}
+        self.mode = Mode::Done;
+        out
+    }
+    fn finish_length(&mut self) -> Vec<OutputChunk> {
+        let mut out = Vec::new();
+        while self.mode != Mode::Done && self.mode != Mode::Call && self.step(true, &mut out) {}
+        if self.mode == Mode::Call {
+            if matches!(self.call, CallState::Streaming(_)) {
+                self.calls += 1;
+            }
+            self.call = CallState::Prefix;
+            self.pending.clear();
+        }
         self.mode = Mode::Done;
         out
     }

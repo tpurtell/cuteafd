@@ -950,36 +950,46 @@ mod router {
     async fn tool_calls_stream_and_aggregate_with_tool_calls_finish() {
         let tools = json!([{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object",
             "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]);
-        for streaming in [false, true] {
-            let body = json!({"model": MODEL, "stream": streaming, "tools": tools,
-                "messages": [{"role": "user", "content": "Weather in Taipei for 2 days?"}]});
-            let (status, bytes) = serve(body,
-                "Use lookup.</think>\n<tool_call>lookup<arg_key>city</arg_key><arg_value>Taipei</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
-                |job| {
-                    assert!(job.prompt.contains("<tools>\n{\"name\": \"lookup\", \"parameters\": {\"type\": \"object\""));
-                    // Auto choice without strict tools is unconstrained (glmrt default).
-                    assert!(job.constraint.is_none());
-                    assert!(!job.stop_token_ids.contains(&154_843));
-                }).await;
-            assert_eq!(status, StatusCode::OK);
-            let (name, arguments, finish) = if streaming {
-                let events = sse_events(&bytes);
-                let deltas: Vec<&Value> = events.iter()
-                    .flat_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten()).collect();
-                assert!(deltas.len() > 2, "arguments stream incrementally");
-                let name = deltas[0]["function"]["name"].as_str().unwrap().to_owned();
-                let arguments: String = deltas.iter().filter_map(|d| d["function"]["arguments"].as_str()).collect();
-                (name, arguments, events.last().unwrap()["choices"][0]["finish_reason"].clone())
-            } else {
-                let value: Value = serde_json::from_slice(&bytes).unwrap();
-                let call = &value["choices"][0]["message"]["tool_calls"][0];
-                assert_eq!(call["type"], "function");
-                (call["function"]["name"].as_str().unwrap().to_owned(),
-                    call["function"]["arguments"].as_str().unwrap().to_owned(), value["choices"][0]["finish_reason"].clone())
-            };
-            assert_eq!(name, "lookup");
-            assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), json!({"city": "Taipei", "days": 2}));
-            assert_eq!(finish, "tool_calls");
+        for assistance in [false, true] {
+            for streaming in [false, true] {
+                let mut body = json!({"model": MODEL, "stream": streaming, "tools": tools,
+                    "messages": [{"role": "user", "content": "Weather in Taipei for 2 days?"}]});
+                if assistance {
+                    body["tool_decoding_assistance"] = json!(true);
+                }
+                let (status, bytes) = serve(body,
+                    "Use lookup.</think>\n<tool_call>lookup<arg_key>city</arg_key><arg_value>Taipei</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
+                    move |job| {
+                        assert!(job.prompt.contains("<tools>\n{\"name\": \"lookup\", \"parameters\": {\"type\": \"object\""));
+                        // Auto choice without strict tools is unconstrained by default;
+                        // opting into tool_decoding_assistance enables the GLM XML grammar.
+                        assert_eq!(job.constraint.is_some(), assistance);
+                        assert!(!job.stop_token_ids.contains(&154_843));
+                    }).await;
+                assert_eq!(status, StatusCode::OK);
+                let (name, arguments, finish) = if streaming {
+                    let events = sse_events(&bytes);
+                    let deltas: Vec<&Value> = events.iter()
+                        .flat_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten()).collect();
+                    if assistance {
+                        assert!(deltas.len() > 2, "constrained arguments stream incrementally");
+                    } else {
+                        assert_eq!(deltas.len(), 1, "unconstrained tool calls emit atomically once validated");
+                    }
+                    let name = deltas[0]["function"]["name"].as_str().unwrap().to_owned();
+                    let arguments: String = deltas.iter().filter_map(|d| d["function"]["arguments"].as_str()).collect();
+                    (name, arguments, events.last().unwrap()["choices"][0]["finish_reason"].clone())
+                } else {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    let call = &value["choices"][0]["message"]["tool_calls"][0];
+                    assert_eq!(call["type"], "function");
+                    (call["function"]["name"].as_str().unwrap().to_owned(),
+                        call["function"]["arguments"].as_str().unwrap().to_owned(), value["choices"][0]["finish_reason"].clone())
+                };
+                assert_eq!(name, "lookup");
+                assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), json!({"city": "Taipei", "days": 2}));
+                assert_eq!(finish, "tool_calls");
+            }
         }
     }
 
@@ -1142,43 +1152,65 @@ mod router {
                 "a failed stream must not finish successfully: {text}");
             let frames: Vec<Value> = text.split("\n\n").filter_map(|frame| frame.strip_prefix("data: "))
                 .map(|data| serde_json::from_str(data).unwrap()).collect();
+            let leaked_calls: usize = frames.iter()
+                .filter_map(|frame| frame["choices"][0]["delta"]["tool_calls"].as_array())
+                .map(Vec::len)
+                .sum();
+            assert_eq!(leaked_calls, 0, "unconstrained malformed call must not leak partial tool_calls deltas: {text}");
             assert_eq!(frames.iter().filter(|frame| frame.get("error").is_some()).count(), 1, "{text}");
             assert_eq!(frames.last().unwrap()["error"]["type"], "native_v41_error", "{text}");
         }
     }
 
-    /// A streamed call emits its argument deltas as they arrive, and the
-    /// stream's keepalive comment covers the gap before the call closes.
+    /// Constrained calls stream argument deltas before closing while keepalives
+    /// cover pauses; unconstrained calls stay held behind keepalives and emit
+    /// atomically only after the call closes and validates.
     #[tokio::test]
     async fn a_streamed_call_keeps_the_stream_alive() {
-        let (queue, mut receive) = mpsc::channel::<NativeRequest>(1);
-        let worker = tokio::spawn(async move {
-            let job = receive.recv().await.unwrap();
-            let text = |content: &str| Ok(InferenceChunk::Text { content: content.into(), content_tokens: 1 });
-            job.events.send(Ok(InferenceChunk::Ready { system_fingerprint: None,
-                prompt_usage: PromptUsage { prompt_tokens: 9, prompt_cache_hit_tokens: 0 } })).unwrap();
-            job.events.send(text("Look it up.</think><tool_call>lookup<arg_key>city</arg_key><arg_value>Tai")).unwrap();
-            tokio::time::sleep(crate::openai::SSE_KEEPALIVE * 4).await;
-            job.events.send(text("pei</arg_value></tool_call>")).unwrap();
-            job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop })).unwrap();
-        });
-        let body = json!({"model": MODEL, "stream": true, "messages": [{"role": "user", "content": "Weather?"}],
-            "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object",
-                "properties": {"city": {"type": "string"}}}}}]});
-        let request = Request::post("/v1/chat/completions").header("content-type", "application/json")
-            .body(Body::from(body.to_string())).unwrap();
-        let response = app(queue, encoding()).oneshot(request).await.unwrap();
-        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        worker.await.unwrap();
-        let text = std::str::from_utf8(&bytes).unwrap();
-        // The first argument bytes stream before the call closes, and the
-        // keepalive covers the gap before the rest arrives.
-        let first_delta = text.find("\"Tai\"").expect("a delta before the call closes");
-        let keepalive = text.find(": keepalive\n\n").expect("a keepalive while the call is open");
-        assert!(first_delta < keepalive, "{text}");
-        let arguments: String = sse_events(&bytes).iter()
-            .flat_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array().cloned().unwrap_or_default())
-            .filter_map(|delta| delta["function"]["arguments"].as_str().map(str::to_owned)).collect();
-        assert_eq!(arguments, r#"{"city":"Taipei"}"#);
+        for assistance in [true, false] {
+            let (queue, mut receive) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = receive.recv().await.unwrap();
+                assert_eq!(job.constraint.is_some(), assistance);
+                let text = |content: &str| Ok(InferenceChunk::Text { content: content.into(), content_tokens: 1 });
+                job.events.send(Ok(InferenceChunk::Ready { system_fingerprint: None,
+                    prompt_usage: PromptUsage { prompt_tokens: 9, prompt_cache_hit_tokens: 0 } })).unwrap();
+                job.events.send(text("Look it up.</think><tool_call>lookup<arg_key>city</arg_key><arg_value>Tai")).unwrap();
+                tokio::time::sleep(crate::openai::SSE_KEEPALIVE * 4).await;
+                job.events.send(text("pei</arg_value></tool_call>")).unwrap();
+                job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop })).unwrap();
+            });
+            let mut body = json!({"model": MODEL, "stream": true, "messages": [{"role": "user", "content": "Weather?"}],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object",
+                    "properties": {"city": {"type": "string"}}}}}]});
+            if assistance {
+                body["tool_decoding_assistance"] = json!(true);
+            }
+            let request = Request::post("/v1/chat/completions").header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            let response = app(queue, encoding()).oneshot(request).await.unwrap();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            worker.await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let keepalive = text.find(": keepalive\n\n").expect("a keepalive while the call is open");
+            if assistance {
+                // Constrained non-fallback calls stream argument bytes before closing.
+                let first_delta = text.find("\"Tai\"").expect("a delta before the call closes");
+                assert!(first_delta < keepalive, "{text}");
+            } else {
+                // Unconstrained calls hold until close; keepalives cover the gap.
+                let atomic_call = text.find("Taipei").expect("atomic call emitted after close");
+                assert!(keepalive < atomic_call, "{text}");
+            }
+            let deltas: Vec<Value> = sse_events(&bytes).into_iter()
+                .flat_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array().cloned().unwrap_or_default())
+                .collect();
+            if !assistance {
+                assert_eq!(deltas.len(), 1, "unconstrained call must emit as one atomic delta: {text}");
+            }
+            let arguments: String = deltas.iter()
+                .filter_map(|delta| delta["function"]["arguments"].as_str().map(str::to_owned)).collect();
+            assert_eq!(arguments, r#"{"city":"Taipei"}"#);
+        }
     }
 }

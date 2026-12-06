@@ -1133,13 +1133,14 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         (_, None) => constraints::kimi_response_constraint(response_format.clone(), converted.conversation.thinking_mode,
             tool_constraints.as_ref()),
     }.map_err(Rejection::bad)?;
-    let validator = tools::CompletionValidator::new(response_validator, tool_constraints);
+    let streaming = converted.stream;
+    let validator = tools::CompletionValidator::new(response_validator, tool_constraints, streaming);
     let tools_declared = !converted.conversation.tools.is_empty();
     let stop_token_ids = profile.stop_token_ids(tools_declared);
-    let streaming = converted.stream;
-    // Streamed requests may emit argument deltas as they arrive; a non-streamed
-    // request always buffers, so a call cut at `max_tokens` never returns
-    // partial JSON in `arguments`.
+    // Streamed requests let parsers produce incremental deltas; the shared
+    // CompletionValidator passes them through only for declared constrained
+    // non-fallback tools and holds buffered/unconstrained/fallback calls
+    // atomically until complete and validated.
     let stream_args = streaming;
     let stop_sequences = converted.parsing_options.stop_sequences.clone();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
@@ -1592,16 +1593,26 @@ impl Submitter {
             while let Some(chunk) = chunks.next().await {
                 match chunk {
                     Ok(chunk) => {
-                        if let Some(scope) = &output_usage {
-                            account_output(scope, &chunk);
-                        }
                         if validator.enabled() {
-                            if let Err(e) = validator.observe(&serde_json::to_value(&chunk).unwrap()) {
-                                if let Some(scope) = &output_usage { scope.engine_error("output_validation"); }
-                                yield Err(e); return;
+                            let ready = match validator.step(chunk) {
+                                Ok(ready) => ready,
+                                Err(e) => {
+                                    if let Some(scope) = &output_usage { scope.engine_error("output_validation"); }
+                                    yield Err(e); return;
+                                }
+                            };
+                            for chunk in ready {
+                                if let Some(scope) = &output_usage {
+                                    account_output(scope, &chunk);
+                                }
+                                yield Ok(chunk);
                             }
+                        } else {
+                            if let Some(scope) = &output_usage {
+                                account_output(scope, &chunk);
+                            }
+                            yield Ok(chunk);
                         }
-                        yield Ok(chunk);
                     }
                     Err(e) => { if let Some(scope) = &output_usage { scope.engine_error("output_parser"); } yield Err(anyhow::anyhow!(e.to_string())); return; }
                 }

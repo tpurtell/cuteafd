@@ -246,11 +246,30 @@ fn stream_args_handles_undeclared_names_and_truncated_calls_safely() {
     assert!(p_tr.error().is_some());
     assert_eq!(p_tr.tool_calls(), 1);
 
-    // Extra outer keys after arguments close are rejected.
+    // Extra outer keys after arguments close are rejected and never receive a closing brace.
     let extra = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{},\"extra\":1}<ctrl4>";
-    let mut p_ex = ErgoOutputParser::with_stream_args(opts, true);
-    let _ = p_ex.push(extra);
-    let _ = p_ex.finish();
+    let mut p_ex = ErgoOutputParser::with_stream_args(opts.clone(), true);
+    let mut ex_chunks = p_ex.push(extra);
+    ex_chunks.extend(p_ex.finish());
     assert!(p_ex.error().is_some());
     assert_eq!(p_ex.tool_calls(), 1);
+    let assembled = assembled_tool_args(&ex_chunks);
+    assert_eq!(assembled.len(), 1);
+    assert!(serde_json::from_str::<Value>(&assembled[0].1).is_err(),
+        "outer envelope error must leave streamed arguments incomplete: {:?}", assembled);
+
+    // Length truncation mid-call clears pending call state without protocol error in both modes.
+    for stream_args in [false, true] {
+        let mut p_len = ErgoOutputParser::with_stream_args(opts.clone(), stream_args);
+        let mut len_chunks = p_len.push(truncated);
+        len_chunks.extend(p_len.finish_length());
+        assert!(p_len.error().is_none(), "stream_args={stream_args} {:?}", p_len.error());
+        if !stream_args {
+            assert!(assembled_tool_args(&len_chunks).is_empty());
+        } else {
+            let args = assembled_tool_args(&len_chunks);
+            assert_eq!(args.len(), 1);
+            assert!(serde_json::from_str::<Value>(&args[0].1).is_err());
+        }
+    }
 }
