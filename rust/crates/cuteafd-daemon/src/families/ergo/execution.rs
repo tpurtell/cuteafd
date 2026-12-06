@@ -455,33 +455,36 @@ impl<'r, 'a> Mounted<'r, 'a> {
         mut run: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         // A segment is rank-local work: it enqueues on its rank's device. The
-        // scheduler thread runs under the head GPU, so an eager segment that
-        // inherited the caller's device would launch rank 0's kernels on GPU 1.
-        // Captured segments enter the same scope in `graphs.run`.
-        let device = self.ranks.get(rank).context("Ergo segment rank outside owners")?.device();
-        if !self.graph_active {
-            return device.run(run);
-        }
-        let work = self.work(wave)?;
-        // Decode and verify share a persistent bank and always use slot zero.
-        // Prefill/scoring pointers or page-table pitch cannot alias this key.
-        ensure!(
-            wave == 0 && work.bank == self.step.decode_bank() && !work.shared_table,
-            "Ergo decode graph segment outside stable metadata bank"
-        );
-        let key = Key {
-            layer,
-            rows: work.rows,
-            table_stride: self.step.stride,
-            section,
-        };
-        let graphs = self
-            .graphs
-            .as_ref()
-            .context("Ergo graph cycle lacks owner")?;
-        // SAFETY: only rank-local kernels over the stable bank and owned
-        // planes; all peer waits, transport and host uploads stay outside.
-        unsafe { graphs.run(rank, key, self.ranks[rank].raw(), run) }
+        // scheduler thread runs under the head GPU, so a segment that inherited
+        // the caller's device would launch rank 0's kernels on GPU 1. Every
+        // segment, eager or captured, prefill or decode, enters the rank's
+        // device scope here, once, through the shared `Device::run`.
+        let owner = self.ranks.get(rank).context("Ergo segment rank outside owners")?;
+        owner.device().run(|| {
+            if !self.graph_active {
+                return run();
+            }
+            let work = self.work(wave)?;
+            // Decode and verify share a persistent bank and always use slot zero.
+            // Prefill/scoring pointers or page-table pitch cannot alias this key.
+            ensure!(
+                wave == 0 && work.bank == self.step.decode_bank() && !work.shared_table,
+                "Ergo decode graph segment outside stable metadata bank"
+            );
+            let key = Key {
+                layer,
+                rows: work.rows,
+                table_stride: self.step.stride,
+                section,
+            };
+            let graphs = self
+                .graphs
+                .as_ref()
+                .context("Ergo graph cycle lacks owner")?;
+            // SAFETY: only rank-local kernels over the stable bank and owned
+            // planes; all peer waits, transport and host uploads stay outside.
+            unsafe { graphs.run(rank, key, owner.raw(), &mut run) }
+        })
     }
     fn work(&self, wave: usize) -> Result<&Work> {
         self.works
@@ -1995,8 +1998,9 @@ mod tests {
 
     /// Witness #6529: rank 0's TP2 local combine launched with the scheduler
     /// thread's head GPU (device 1) current. Every rank segment, eager or
-    /// captured, enters its own rank's device scope, and each combine launch is
-    /// inside a rank segment or that same device scope.
+    /// captured, enters its own rank's device scope once, before it branches,
+    /// through the shared `Device::run`; each combine launch is inside a rank
+    /// segment or that same device scope; and no Ergo code sets a device itself.
     #[test]
     fn every_rank_segment_and_combine_runs_on_its_rank_device() {
         let source = include_str!("execution.rs")
@@ -2004,10 +2008,25 @@ mod tests {
             .next()
             .unwrap();
         let segment = source.split("    fn segment(").nth(1).unwrap().split("\n    fn ").next().unwrap();
-        assert!(!segment.contains("return run();"), "eager segments must not inherit the caller's device");
-        let eager = segment.split("if !self.graph_active {").nth(1).unwrap().split('}').next().unwrap();
-        assert!(eager.contains("device.run(run)"), "eager segment: {eager}");
-        assert!(segment.contains("let device = self.ranks.get(rank)"), "segment scopes the rank it names");
+        let scope = segment
+            .find("let owner = self.ranks.get(rank).context(\"Ergo segment rank outside owners\")?;\n        owner.device().run(|| {")
+            .expect("segment scopes the rank it names");
+        let branch = segment.find("if !self.graph_active {").unwrap();
+        assert!(scope < branch, "eager and captured segments share one rank device scope");
+        assert_eq!(segment.matches("run()").count(), 1, "the only eager call is inside the scope");
+        assert!(segment.contains("graphs.run(rank, key, owner.raw(), &mut run)"));
+        for (name, file) in [
+            ("core.rs", include_str!("core.rs")), ("exchange.rs", include_str!("exchange.rs")),
+            ("execution.rs", source), ("graphs.rs", include_str!("graphs.rs")),
+            ("golden.rs", include_str!("golden.rs")), ("local.rs", include_str!("local.rs")),
+            ("operators.rs", include_str!("operators.rs")), ("prefix.rs", include_str!("prefix.rs")),
+            ("ready.rs", include_str!("ready.rs")),
+            ("scheduler.rs", include_str!("scheduler.rs")), ("serve.rs", include_str!("serve.rs")),
+            ("storage.rs", include_str!("storage.rs")), ("weights.rs", include_str!("weights.rs")),
+        ] {
+            let body = file.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            assert!(!body.contains("cuda_set_device"), "{name} sets a CUDA device outside Device::run");
+        }
         let graphs = include_str!("graphs.rs");
         assert!(graphs.contains(".device\n            .run(|| unsafe { owner.run(key, stream, segment) })"));
         let launches: Vec<_> = source.match_indices("combine.launch(").map(|(at, _)| at).collect();
