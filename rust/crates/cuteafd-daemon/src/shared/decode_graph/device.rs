@@ -711,6 +711,12 @@ pub(crate) fn set_reserve_policy(device: i32, policy: cuteafd_loader::placement:
     Ok(())
 }
 
+/// One cache's snapshot, independent of which test thread created it.
+#[cfg(test)]
+pub(super) fn snapshot_of(cache: &SharedCache) -> Snapshot {
+    cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
+}
+
 pub(crate) fn snapshots() -> Vec<Snapshot> {
     let caches: Vec<_> = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
         .values().filter(|cache| {

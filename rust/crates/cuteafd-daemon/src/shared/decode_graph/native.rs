@@ -70,6 +70,10 @@ impl<'w, 'a, W> LayerGraphs<'w, 'a, W> {
         Self { library, bank: GraphBank::with_family(family),
             current: [None; 40] }
     }
+    #[cfg(test)]
+    pub(crate) fn device_snapshot_for_test(&self) -> Option<super::device::Snapshot> {
+        self.bank.device_snapshot_for_test()
+    }
     pub fn get(&self, layer: usize, weights: &W) -> Option<(*mut c_void, u32)> {
         self.get_shape(layer, weights, self.current.get(layer).copied().flatten()?)
     }

@@ -247,6 +247,12 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
         Ok(())
     }
 
+    /// The attached device cache's snapshot; shared with every bank on it.
+    #[cfg(test)]
+    pub(crate) fn device_snapshot_for_test(&self) -> Option<super::device::Snapshot> {
+        self.device.as_ref().map(|binding| super::device::snapshot_of(&binding.cache))
+    }
+
     pub fn launch_tally(&self) -> Option<&super::device::BankLaunches> {
         self.device.as_ref().map(|binding| binding.launches.as_ref())
     }

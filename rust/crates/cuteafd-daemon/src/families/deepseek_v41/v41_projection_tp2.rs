@@ -488,13 +488,14 @@ mod tests {
             assert!(Wave::new(banks,capacity,0,[0,0]).is_err());
             let mut lanes=[Wave::new(banks,capacity,0,Wave::device_bytes(&lib,kind,capacity,0)?)?,
                 Wave::new(banks,capacity,1,Wave::device_bytes(&lib,kind,capacity,1)?)?];
+            let mut sites=std::collections::BTreeSet::new();
             for lane in &mut lanes {
-                lane.visit_graph_banks(&mut |device, name, spans, bank| bank.attach(&lib, device, 8 << 30,
+                lane.visit_graph_banks(&mut |device, name, spans, bank| { sites.insert((device,name)); bank.attach(&lib, device, 8 << 30,
                     crate::shared::decode_graph::device::Site { name,
                         cycle: crate::shared::decode_graph::device::Cycle::Other,
                         preference: crate::shared::decode_graph::device::Preference::Capture,
                         bootstrap: 2 << 20, basis: crate::shared::decode_graph::device::Basis::Bytes,
-                        spans_devices: spans }))?;
+                        spans_devices: spans }) })?;
             }
             let inputs=[Allocation::new(devices[0],capacity as usize*k*2, crate::shared::memory::TEST)?,
                 Allocation::new(devices[1],capacity as usize*k*2, crate::shared::memory::TEST)?];
@@ -505,6 +506,34 @@ mod tests {
             let output=Allocation::new(devices[0],capacity as usize*n*2, crate::shared::memory::TEST)?;
             devices[0].run(||unsafe { plan.initialize_scratch(scratch.buffer,alpha.buffer,stream.raw) })?;
             stream.drain()?;
+            // Rank graphs of both lanes, then each lane's gather, at one key.
+            let graph_handles=|lanes:&[Wave;2],layer:usize,key:u32| -> Vec<Option<*mut std::ffi::c_void>> {
+                lanes.iter().flat_map(|lane| lane.ranks.iter().map(move |rank| {
+                    let weights=rank.weights.iter().find(|w|w.layer==layer).unwrap();
+                    rank.graphs.get_shape(layer,weights,key).map(|graph|graph.0)
+                }).chain(std::iter::once(lane.gather_graphs.get_shape(0,
+                    &lane.ranks[lane.owner].weights[0],key).map(|graph|graph.0)))).collect()
+            };
+            // This test's site counters (Cycle::Other) and resident graphs per device.
+            let site_stats=|lanes:&[Wave;2]| -> Vec<(i32,&'static str,crate::shared::decode_graph::device::Counters,usize)> {
+                let snapshots:Vec<_>=lanes[0].ranks.iter().filter_map(|rank|rank.graphs.device_snapshot_for_test()).collect();
+                sites.iter().map(|&(device,site)| {
+                    let counters=snapshots.iter().find(|s|s.device==device)
+                        .and_then(|s|s.update_sites.get(site)).and_then(|cycles|cycles.get(&crate::shared::decode_graph::device::Cycle::Other))
+                        .copied().unwrap_or_default();
+                    let gather=site.ends_with(".gather");
+                    let graphs=lanes.iter().map(|lane| if gather {
+                        if lane.storage.output.buffer.device_id!=device { return 0 }
+                        [1,6,8,16].iter().filter(|&&key|lane.gather_graphs.get_shape(0,&lane.ranks[lane.owner].weights[0],key).is_some()).count()
+                    } else {
+                        lane.ranks.iter().filter(|rank|rank.storage.input.buffer.device_id==device).map(|rank| {
+                            rank.weights.iter().flat_map(|w|[1,6,8,16].map(|key|rank.graphs.get_shape(w.layer,w,key).is_some()))
+                                .filter(|&present|present).count()
+                        }).sum()
+                    }).sum();
+                    (device,site,counters,graphs)
+                }).collect()
+            };
             for layer in [2,20] {
                 let names=[format!("layers.{layer}.attn.{}.weight",kind.name()),
                     format!("layers.{layer}.attn.{}.scale",kind.name())];
@@ -514,12 +543,19 @@ mod tests {
                 devices[0].run(||unsafe { lib.v41_fp8_matrix_kernel(1,k as u32,n as u32)?
                     .pack_scales(full.get().get(&names[1])?,scales.buffer,stream.raw) })?;
                 stream.drain()?;
-                // Exact-row graphs, then bucketed graphs (rows 6 replays the rung-8
-                // graph): both must match the full projection on the live rows.
-                for buckets in [false,true] {
+                // Buckets on first, on banks holding no exact-row graph yet, then
+                // exact rows; both must match the full projection on live rows.
+                // Graph presence is cache policy, not a guarantee here: after a
+                // completed execute, capture_ready asks the device cache, which
+                // may run a key eagerly (two-node small-graph floor, physical
+                // free-memory floor, reserve projection). So assert consistency:
+                // graphs sit at the key execute replays, a resident graph is
+                // replayed rather than recaptured, and with buckets on no graph
+                // is keyed by the raw non-rung row count 6.
+                for buckets in [true,false] {
                 let _buckets=super::super::graph_policy::buckets_for_test(buckets);
-                let mut first_graphs=None;
-                for (rows,seed) in [(1,0),(6,7),(16,3),(1,5)] {
+                let mut resident:std::collections::HashMap<u32,Vec<Option<*mut std::ffi::c_void>>>=Default::default();
+                for (rows,seed) in [(1,0),(6,7),(16,3),(1,5),(8,9)] {
                     let host:Vec<u8>=(0..capacity as usize*k).flat_map(|i| {
                         let value=((i+seed)%31) as f32/32.0-0.5;
                         ((value.to_bits()>>16) as u16).to_ne_bytes()
@@ -546,20 +582,20 @@ mod tests {
                     // Look up with the key execute captured and replays at.
                     let key=super::super::graph_policy::graph_rows(rows,capacity);
                     assert_eq!(key, if buckets && rows==6 { 8 } else { rows });
-                    let graph_handles:Vec<_>=lanes.iter().flat_map(|lane| {
-                        lane.ranks.iter().map(|rank| {
-                            let weights=rank.weights.iter().find(|w|w.layer==layer).unwrap();
-                            Some(rank.graphs.get_shape(layer,weights,key).expect("rank projection graph").0)
-                        // The gather is two pitched copies: at or below the native
-                        // two-node floor (CUTEAFD_STATUS_GRAPH_TOO_SMALL) it stays
-                        // eager, so it may have no graph.
-                        }).chain(std::iter::once(lane.gather_graphs.get_shape(0,
-                            &lane.ranks[lane.owner].weights[0],key).map(|graph|graph.0)))
-                    }).collect();
-                    if rows==1 {
-                        if let Some(first)=&first_graphs { assert_eq!(first,&graph_handles); }
-                        else { first_graphs=Some(graph_handles); }
+                    let handles=graph_handles(&lanes,layer,key);
+                    let evicted=site_stats(&lanes).iter().any(|(_,_,c,_)|c.evictions>0);
+                    if let Some(before)=resident.get(&key).filter(|_|!evicted) {
+                        for (before,after) in before.iter().zip(&handles) {
+                            if before.is_some() { assert_eq!(before,after,"{kind:?} layer={layer} key={key} graph recaptured on replay"); }
+                        }
                     }
+                    resident.insert(key,handles.clone());
+                    if buckets {
+                        assert!(graph_handles(&lanes,layer,6).iter().all(Option::is_none),
+                            "{kind:?} layer={layer} rows={rows}: bucketed execute captured raw rows=6");
+                    }
+                    eprintln!("projection graphs {kind:?} layer={layer} rows={rows} key={key} buckets={buckets} present={:?}",
+                        handles.iter().map(Option::is_some).collect::<Vec<_>>());
                     for (device,result) in devices.into_iter().zip([a?,b?]) {
                         let mut actual=vec![0;expected.len()];device.run(||lib.copy_d2h_quiescent(&mut actual,result))?;
                         let mut max_error=0f32;
@@ -572,6 +608,17 @@ mod tests {
                         }
                         eprintln!("projection owner {kind:?} layer={layer} rows={rows} buckets={buckets} gpu={} max_error={max_error}",device.id);
                     }
+                }
+                for (device,site,c,graphs) in site_stats(&lanes) {
+                    eprintln!("projection cache {kind:?} layer={layer} buckets={buckets} gpu={device} site={site} misses={} captures={} eager_runs={} rejected_at_capture={} eager_other={} hard_stop={} projected_hard_stop={} soft_room={} physical_floor_skips={} evictions={} updates={} hits={} resident={graphs}",
+                        c.misses,c.captures,c.eager_runs,c.misses.saturating_sub(c.captures+c.eager_runs),c.eager_other,c.eager_hard_stop,
+                        c.eager_projected_hard_stop,c.eager_soft_room,c.physical_floor_skips,c.evictions,c.updates_soft+c.updates_hard,c.hits);
+                    // Each miss settles as one capture, one eager run, or a
+                    // capture the native floor or a failure rejected; each
+                    // resident graph was one settled capture or donor update.
+                    assert!(c.captures+c.eager_runs<=c.misses,"{site} on gpu {device}: more outcomes than misses");
+                    assert!(graphs as u64<=c.captures+c.updates_soft+c.updates_hard,
+                        "{site} on gpu {device}: resident graphs exceed captures");
                 }
                 }
             }
