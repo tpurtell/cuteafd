@@ -92,14 +92,10 @@ impl<'a> DraftProjections<'a> {
             let name = schedule.name(output, k, n);
             let shape_error = |e: anyhow::Error| ProjectionError::Shape { k, n, reason: e.to_string() };
             let program = programs.program(&name, &["x", "w", "out"]).map_err(shape_error)?;
-            // Static schedules have no live route; a row-tiled twin must keep the exact ABI.
+            // A twin of either schedule keeps the exact ABI, geometry and route: a static
+            // twin (Ergo, `_static_live`) launches the same single K16 schedule as its base.
             let live_name = crate::live_program_name(&name);
-            let live_spec = if schedule == ProjectionSchedule::RowTiled {
-                programs.spec_optional(&live_name).map_err(shape_error)?
-            } else {
-                None
-            };
-            if let Some(live_spec) = live_spec {
+            if let Some(live_spec) = programs.spec_optional(&live_name).map_err(shape_error)? {
                 crate::validate_live_twin(program.spec(), live_spec, &[]).map_err(shape_error)?;
                 live.insert((k, n), programs.program(&live_name, &["x", "w", "out", crate::LIVE_ROWS_POINTER])
                     .map_err(shape_error)?);
