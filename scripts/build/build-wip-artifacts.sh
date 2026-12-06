@@ -117,6 +117,15 @@ ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
 case "$ergo_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_ERGO_AOT must be ON or OFF, got: $ergo_aot" >&2; exit 2 ;; esac
 qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
 case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
+qwen4_moe_spark_role_receipt="${CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT:-}"
+if [[ -n "$qwen4_moe_spark_role_receipt" ]]; then
+  [[ "$role" == coordinator ]] ||
+    { echo "CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT is only valid for the coordinator role" >&2; exit 2; }
+  [[ "$qwen4_moe_aot" == ON ]] ||
+    { echo "CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT requires CUTEAFD_WIP_QWEN4_MOE_AOT=ON" >&2; exit 2; }
+  [[ "${phase:-all}" == rust || "${phase:-all}" == export || -f "$qwen4_moe_spark_role_receipt" ]] ||
+    { echo "CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT does not exist: $qwen4_moe_spark_role_receipt" >&2; exit 2; }
+fi
 [[ "$cuda_arch" =~ ^[0-9]+$ ]] || {
   echo "CUDA_ARCH must be numeric" >&2
   exit 2
@@ -249,7 +258,7 @@ wip_native_key() {
     # Every scope switch that reaches CMake or an exporter.
     env | grep -E '^CUTEAFD_WIP_[A-Z0-9_]+=' |
       grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE)_AOT=OFF$' |
-      grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID)=' |
+      grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID|QWEN4_MOE_SPARK_ROLE_RECEIPT)=' |
       LC_ALL=C sort
     printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
       "$coordinator_aot" "$xgrammar" "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot"
@@ -582,6 +591,24 @@ fi
   wip_phase_mark native $((SECONDS - native_started)) "$([[ ${native_hit:-0} == 1 ]] && echo reused || echo built)${export_cache_summary:+; exports $export_cache_summary}"
 
 [[ "${phase:-all}" != export ]] || exit 0
+# Attach the verified SM121 Spark role receipt after native-store restore/publish
+# so the coordinator native cache stays pure SM120 and shared across 0-Spark and
+# Spark-connected slots while every Spark-connected slot seals with roles/spark/.
+if [[ "${qwen4_moe_aot:-OFF}" == ON && "$role" == coordinator ]]; then
+  qwen4_moe_spark_receipt="${qwen4_moe_spark_role_receipt:-${CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT:-}}"
+  if [[ -n "$qwen4_moe_spark_receipt" ]]; then
+    python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" attach-spark \
+      --kit "$output_dir/qwen4moe" \
+      --spark-receipt "$qwen4_moe_spark_receipt"
+    python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
+      --role coordinator \
+      --manifest "$output_dir/PROGRAMS.json" \
+      --native-lib "$output_dir/libcuteafd_native.so" \
+      --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+      --kit "$output_dir/qwen4moe" \
+      --require-spark
+  fi
+fi
 (
   cd "$output_dir"
   qwen4_moe_kit_files=()

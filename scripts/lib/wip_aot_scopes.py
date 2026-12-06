@@ -962,6 +962,7 @@ def qwen4_moe_manifest_ok(manifest, role='coordinator', contract=None, *,
 
 def check_programs(family, path, role='coordinator', *,
                    require_kit: bool = False,
+                   require_spark: bool = False,
                    native_lib: Path | None = None,
                    sparkinfer_lock: Path | None = None):
     require_mapping(family)
@@ -1003,6 +1004,7 @@ def check_programs(family, path, role='coordinator', *,
                     kit_dir=kit_dir,
                     native_lib=native_lib,
                     sparkinfer_lock=sparkinfer_lock,
+                    require_spark=require_spark,
                 )
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
                 raise ValueError(
@@ -1026,6 +1028,7 @@ def main():
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)
     parser.add_argument('--require-kit', action='store_true')
+    parser.add_argument('--require-spark', action='store_true')
     parser.add_argument('--native-lib', type=Path)
     parser.add_argument('--sparkinfer-lock', type=Path)
     parser.add_argument('--print-hf-home', action='store_true')
@@ -1052,6 +1055,7 @@ def main():
                 args.check_programs,
                 role=args.role,
                 require_kit=args.require_kit,
+                require_spark=args.require_spark,
                 native_lib=args.native_lib,
                 sparkinfer_lock=args.sparkinfer_lock,
             )

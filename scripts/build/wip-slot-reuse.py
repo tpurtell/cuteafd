@@ -16,6 +16,7 @@ import argparse
 import ctypes
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -166,6 +167,125 @@ def copy_slot(args, clone=False):
     return 0
 
 
+def load_qwen4moe_kit_helper(helper_path: Path | None):
+    path = helper_path if helper_path is not None else Path(__file__).resolve().with_name('package-qwen4moe-program-kit.py')
+    if not path.is_file():
+        raise ValueError(f'missing Qwen4 MoE ProgramKit helper at {path}')
+    spec = importlib.util.spec_from_file_location('wip_qwen4moe_program_kit', path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'cannot load Qwen4 MoE ProgramKit helper at {path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def attach_qwen4moe_spark(args) -> int:
+    root = Path(args.root)
+    source = (root / 'slots' / args.slot / 'coordinator').resolve()
+    if not (source / 'META.json').is_file() or not (source / 'FINGERPRINT').is_file():
+        raise ValueError(f'missing sealed coordinator slot at {source}')
+    meta_bytes = (source / 'META.json').read_bytes()
+    if hashlib.sha256(meta_bytes).hexdigest() != (source / 'FINGERPRINT').read_text(encoding='utf-8').strip():
+        raise ValueError('coordinator META seal mismatch')
+    meta = json.loads(meta_bytes)
+    if meta.get('role') != 'coordinator':
+        raise ValueError(f'expected coordinator slot, got {meta.get("role")!r}')
+    artifacts = source / 'workspace/.cuteafd-wip'
+    for relative, field in (('SOURCE_SHA256SUMS', 'source_manifest_sha256'),
+                            ('workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS', 'artifact_manifest_sha256')):
+        if sha256(source / relative) != meta[field]:
+            raise ValueError(relative + ' seal mismatch')
+    artifact_lines: list[tuple[str, str]] = []
+    listed: dict[str, str] = {}
+    for line in (artifacts / 'ARTIFACT_SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        expected, raw_name = line.split(None, 1)
+        name = raw_name.lstrip('*')
+        if sha256(artifacts / name) != expected:
+            raise ValueError('artifact mismatch: ' + name)
+        artifact_lines.append((expected, name))
+        listed[name] = expected
+    if not (artifacts / 'qwen4moe/kit.json').is_file():
+        raise ValueError(f'coordinator slot lacks Qwen4 MoE ProgramKit: {artifacts / "qwen4moe/kit.json"}')
+    if not args.spark_receipt.is_file():
+        raise ValueError(f'missing Spark role receipt: {args.spark_receipt}')
+    kit_mod = load_qwen4moe_kit_helper(args.kit_helper)
+    spark_bytes = args.spark_receipt.read_bytes()
+    source_lock = args.sparkinfer_lock if args.sparkinfer_lock is not None else (
+        source / 'workspace/third_party/sparkinfer.lock.json'
+        if (source / 'workspace/third_party/sparkinfer.lock.json').is_file() else None
+    )
+    existing_spark = artifacts / 'qwen4moe/roles/spark/role-receipt.json'
+    if (existing_spark.is_file()
+            and existing_spark.read_bytes() == spark_bytes
+            and 'qwen4moe/roles/spark/role-receipt.json' in listed):
+        try:
+            kit_mod.verify_kit(
+                role='coordinator',
+                manifest_path=artifacts / 'PROGRAMS.json',
+                kit_dir=artifacts / 'qwen4moe',
+                native_lib_path=artifacts / 'libcuteafd_native.so',
+                sparkinfer_lock_path=source_lock,
+                require_spark=True,
+            )
+            print(f'WIP slot already has verified Qwen4 MoE Spark receipt: slot={args.slot} role=coordinator')
+            return 0
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            pass
+
+    incoming = root / 'incoming' / f'{args.slot}.coordinator.{args.generation}.{os.getpid()}'
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            subprocess.run(['cp', '-al', str(source), str(incoming)], check=True, capture_output=True)
+        except subprocess.CalledProcessError:
+            shutil.rmtree(incoming, ignore_errors=True)
+            subprocess.run(['cp', '-a', str(source), str(incoming)], check=True)
+        for rel in ('META.json', 'FINGERPRINT', 'workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS'):
+            (incoming / rel).unlink()
+        inc_artifacts = incoming / 'workspace/.cuteafd-wip'
+        inc_kit = inc_artifacts / 'qwen4moe'
+        # Break hardlinks across qwen4moe/ so cloned or reused ancestor slots stay untouched.
+        shutil.rmtree(inc_kit)
+        shutil.copytree(artifacts / 'qwen4moe', inc_kit)
+        kit_mod.attach_spark_role(kit_dir=inc_kit, spark_receipt_path=args.spark_receipt)
+        inc_lock = args.sparkinfer_lock if args.sparkinfer_lock is not None else (
+            incoming / 'workspace/third_party/sparkinfer.lock.json'
+            if (incoming / 'workspace/third_party/sparkinfer.lock.json').is_file() else None
+        )
+        kit_mod.verify_kit(
+            role='coordinator',
+            manifest_path=inc_artifacts / 'PROGRAMS.json',
+            kit_dir=inc_kit,
+            native_lib_path=inc_artifacts / 'libcuteafd_native.so',
+            sparkinfer_lock_path=inc_lock,
+            require_spark=True,
+        )
+        kept = [(digest, name) for digest, name in artifact_lines if not name.startswith('qwen4moe/')]
+        kit_files = sorted(
+            path.relative_to(inc_artifacts).as_posix()
+            for path in inc_kit.rglob('*') if path.is_file()
+        )
+        new_sums = ''.join(f'{digest}  {name}\n' for digest, name in kept)
+        new_sums += ''.join(f'{sha256(inc_artifacts / rel)}  {rel}\n' for rel in kit_files)
+        sums_path = inc_artifacts / 'ARTIFACT_SHA256SUMS'
+        sums_path.write_text(new_sums, encoding='utf-8')
+        meta['artifact_manifest_sha256'] = sha256(sums_path)
+        if args.expected_build_key is not None:
+            if not args.expected_build_key or meta.get('build_key') != args.expected_build_key:
+                meta.pop('build_key', None)
+        meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + '\n').encode('utf-8')
+        (incoming / 'META.json').write_bytes(meta_bytes)
+        fingerprint = hashlib.sha256(meta_bytes).hexdigest()
+        (incoming / 'FINGERPRINT').write_text(fingerprint + '\n', encoding='utf-8')
+        publish(root, args.slot, 'coordinator', args.generation, incoming)
+    finally:
+        shutil.rmtree(incoming, ignore_errors=True)
+    print(f'WIP slot Qwen4 MoE Spark receipt attached: slot={args.slot} role=coordinator fingerprint={fingerprint}')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -191,6 +311,14 @@ def main() -> int:
             writer.add_argument('--wip-root', default='')
         if operation == 'publish':
             writer.add_argument('--incoming', type=Path, required=True)
+    attach = sub.add_parser('attach-qwen4moe-spark')
+    attach.add_argument('--root', type=Path, required=True)
+    attach.add_argument('--slot', required=True)
+    attach.add_argument('--generation', required=True)
+    attach.add_argument('--spark-receipt', type=Path, required=True)
+    attach.add_argument('--sparkinfer-lock', type=Path)
+    attach.add_argument('--kit-helper', type=Path)
+    attach.add_argument('--expected-build-key', default=None)
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', args.slot):
         parser.error('invalid slot name')
@@ -198,6 +326,9 @@ def main() -> int:
         parser.error('invalid build generation')
     if hasattr(args, 'key') and (len(args.key) != 64 or any(c not in '0123456789abcdef' for c in args.key)):
         parser.error('--key must be a sha256 hex digest')
+    if getattr(args, 'expected_build_key', None):
+        if len(args.expected_build_key) != 64 or any(c not in '0123456789abcdef' for c in args.expected_build_key):
+            parser.error('--expected-build-key must be a sha256 hex digest')
     try:
         if args.command == 'find':
             return find(args)
@@ -205,9 +336,11 @@ def main() -> int:
             claim(args.root, args.slot, args.generation)
         elif args.command == 'publish':
             publish(args.root, args.slot, args.role, args.generation, args.incoming)
+        elif args.command == 'attach-qwen4moe-spark':
+            return attach_qwen4moe_spark(args)
         else:
             return copy_slot(args, clone=args.command == 'clone')
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError) as error:
         sys.exit(f'wip slot: {error}')
     return 0
 

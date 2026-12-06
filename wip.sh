@@ -359,6 +359,10 @@ if release_is_lan_seed "$seed_host" && [[ "$role" != coordinator ]] && ((seed_ex
 fi
 
 wip_build_resource_release() {
+  if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
+    rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
+    wip_qwen4_spark_receipt_tmp=""
+  fi
   if [[ -n "${wip_transport_image:-}" ]]; then
     local host
     for host in "${wip_transport_hosts[@]}"; do
@@ -1473,6 +1477,20 @@ wip_exec() {
   wip_pipe -- "$docker_cli" "$verb" -i "$@"
 }
 
+# Fetch the verified SM121 Spark role receipt from the sealed spark-expert slot on the seed host.
+wip_fetch_qwen4_moe_spark_receipt() {
+  local dest="$1" seed_root remote_path
+  seed_root="$(wip_spark_mount "$seed_host")"
+  remote_path="$seed_root/slots/$slot/spark-expert/workspace/.cuteafd-wip/qwen4moe/roles/spark/role-receipt.json"
+  mkdir -p "$(dirname "$dest")"
+  rm -f "$dest" "$dest.tmp"
+  if ! ssh -o BatchMode=yes "$seed_host" "test -s $(printf '%q' "$remote_path") && cat $(printf '%q' "$remote_path")" >"$dest.tmp" || [[ ! -s "$dest.tmp" ]]; then
+    rm -f "$dest.tmp"
+    release_die "$seed_host: missing or empty Spark Qwen4 MoE role receipt at $remote_path"
+  fi
+  mv "$dest.tmp" "$dest"
+}
+
 build_coordinator() {
   echo "== incrementally building coordinator slot $slot =="
   local phase="${1:-all}"
@@ -1566,6 +1584,19 @@ build_coordinator() {
     ((rust_status == 0)) || release_die "coordinator WIP Rust phase failed (exit $rust_status)"
   fi
   [[ "$phase" != rust ]] || return 0
+  local -a qwen4_spark_finalize_env=()
+  local qwen4_spark_receipt_host=""
+  if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+    qwen4_spark_finalize_env=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
+    if [[ "${wip_spark_leg:-0}" == 1 ]]; then
+      local qwen4_spark_receipt_rel="incoming/qwen4moe-spark-role-receipt.${slot}.${wip_generation:-$$}.json"
+      qwen4_spark_receipt_host="$state_dir/$qwen4_spark_receipt_rel"
+      wip_qwen4_spark_receipt_tmp="$qwen4_spark_receipt_host"
+      wip_fetch_qwen4_moe_spark_receipt "$qwen4_spark_receipt_host"
+      coordinator_build=("${coordinator_build[@]:0:2}" -e "CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT=/wip/$qwen4_spark_receipt_rel" "${coordinator_build[@]:2}")
+      qwen4_spark_finalize_env+=(-e CUTEAFD_WIP_QWEN4_MOE_REQUIRE_SPARK=ON)
+    fi
+  fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator import
   if native_store_has "" "${state_dir:-/nonexistent}" coordinator; then
     echo "WIP coordinator export: native cache hit"
@@ -1583,11 +1614,16 @@ build_coordinator() {
   fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator publish
   wip_exec docker exec -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_coordinator_key:-}" ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
+    ${qwen4_spark_finalize_env[@]+"${qwen4_spark_finalize_env[@]}"} \
     -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$coordinator_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source coordinator "$slot" /wip/output/coordinator \
     "$COORDINATOR_DOCKER_DEV" "$image_id" "$image_layers"
+  if [[ -n "$qwen4_spark_receipt_host" ]]; then
+    rm -f "$qwen4_spark_receipt_host"
+    wip_qwen4_spark_receipt_tmp=""
+  fi
 }
 
 build_expert() (
@@ -1637,10 +1673,11 @@ build_expert() (
   native_store_nest "$seed_host" aarch64 "$seed_root" expert publish
   # ssh joins argv into one remote shell string: quote values such as
   # CUTEAFD_WIP_EXLR8_FAMILIES=glm;glmf so the remote shell keeps them whole.
-  local exlr8_remote=()
+  local exlr8_remote=() qwen4_remote=()
   local arg
   for arg in ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"}; do exlr8_remote+=("$(printf '%q' "$arg")"); done
-  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${exlr8_remote[@]+"${exlr8_remote[@]}"} -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
+  [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != ON ]] || qwen4_remote=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${exlr8_remote[@]+"${exlr8_remote[@]}"} ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source spark-expert "$slot" /wip/output/expert \
@@ -1655,6 +1692,31 @@ wip_retain_counterpart() {
       wip_clone_role "$seed_host" spark-expert
     fi
   fi
+}
+
+# Attach the sealed Spark SM121 role receipt into an existing/reused/cloned
+# coordinator slot when build_coordinator did not run (e.g. --role expert into
+# an existing coordinator slot, --from-slot --role expert, or coordinator slot reuse).
+wip_sync_qwen4_moe_spark_receipt() {
+  local coord_slot="$state_dir/slots/$slot/coordinator"
+  if [[ ! -s "$coord_slot/FINGERPRINT" ]]; then
+    return 0
+  fi
+  if [[ "$role" == expert && -z "${from_slot:-}" && ! -f "$coord_slot/workspace/.cuteafd-wip/qwen4moe/kit.json" ]]; then
+    return 0
+  fi
+  local receipt_rel="incoming/qwen4moe-spark-role-receipt.${slot}.${wip_generation:-$$}.json"
+  local receipt_host="$state_dir/$receipt_rel"
+  wip_qwen4_spark_receipt_tmp="$receipt_host"
+  wip_fetch_qwen4_moe_spark_receipt "$receipt_host"
+  wip_slot_writer '' attach-qwen4moe-spark \
+    --root "$state_dir" --slot "$slot" --generation "$wip_generation" \
+    --spark-receipt "$receipt_host" \
+    --sparkinfer-lock "$staging_dir/third_party/sparkinfer.lock.json" \
+    --kit-helper "$staging_dir/scripts/build/package-qwen4moe-program-kit.py" \
+    --expected-build-key "${wip_coordinator_key:-}"
+  rm -f "$receipt_host"
+  wip_qwen4_spark_receipt_tmp=""
 }
 
 # How a sealed Spark slot reaches the serving Sparks. A seed on the RoCE fabric
@@ -1917,7 +1979,11 @@ wip_build_selected_roles() {
   wip_build_resource_release
   echo "WIP build resources released before Spark distribution and coordinator export"
   wip_distribute_sealed_expert
-  ((wip_build_coordinator == 0)) || build_coordinator native "$staging_dir"
+  if ((wip_build_coordinator)); then
+    build_coordinator native "$staging_dir"
+  elif [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON && "${wip_spark_leg:-0}" == 1 ]]; then
+    wip_sync_qwen4_moe_spark_receipt
+  fi
 }
 
 wip_build_selected_roles

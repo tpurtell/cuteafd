@@ -118,6 +118,21 @@ def canonical_json_text(payload: object) -> str:
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes via temp file + replace so hardlinked slot files are never mutated in place."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp-")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def validate_sha256(value: object, label: str) -> str:
     require(isinstance(value, str) and bool(SHA256_RE.fullmatch(value)), f"{label}: expected 64-hex SHA-256")
     require(value != "0" * 64, f"{label}: all-zero SHA-256 is invalid")
@@ -570,6 +585,7 @@ def package_kit(
     spark_bytes: bytes | None = None
     if spark_role_receipt_path is not None:
         require(role_key == "coordinator", "--spark-role-receipt is only valid when packaging the coordinator kit")
+        require(spark_role_receipt_path.is_file(), f"missing Spark role receipt {spark_role_receipt_path}")
         spark_bytes = spark_role_receipt_path.read_bytes()
         spark_doc = validate_role_receipt_doc(
             json.loads(spark_bytes.decode("utf-8")),
@@ -632,8 +648,11 @@ def attach_spark_role(
     kit_path = kit_dir / "kit.json"
     require(kit_path.is_file(), f"missing coordinator kit.json in {kit_dir}")
     kit = json.loads(kit_path.read_text(encoding="utf-8"))
-    require(kit.get("schema") == KIT_SCHEMA and kit.get("role") == "coordinator",
+    require(isinstance(kit, dict) and kit.get("schema") == KIT_SCHEMA and kit.get("role") == "coordinator",
             f"{kit_path}: attach-spark requires a coordinator {KIT_SCHEMA} kit")
+    require(isinstance(kit.get("roles"), dict) and "coordinator" in kit["roles"],
+            f"{kit_path}: coordinator kit missing roles.coordinator")
+    require(spark_receipt_path.is_file(), f"missing Spark role receipt {spark_receipt_path}")
 
     expected_lock = None
     if "sparkinfer_revision" in kit or "sparkinfer_source_tree_sha256" in kit:
@@ -659,8 +678,7 @@ def attach_spark_role(
         manifest_routed=manifest_routed,
     )
     spark_dest = kit_dir / "roles/spark/role-receipt.json"
-    spark_dest.parent.mkdir(parents=True, exist_ok=True)
-    spark_dest.write_bytes(spark_bytes)
+    atomic_write_bytes(spark_dest, spark_bytes)
     kit["roles"]["spark"] = {
         "receipt": "roles/spark/role-receipt.json",
         "receipt_sha256": sha256_bytes(spark_bytes),
@@ -671,7 +689,7 @@ def attach_spark_role(
         "library_sha256": spark_doc["library_sha256"],
         "program_count": EXPECTED_ROUTED_PROGRAMS,
     }
-    kit_path.write_text(canonical_json_text(kit), encoding="utf-8")
+    atomic_write_bytes(kit_path, canonical_json_text(kit).encode("utf-8"))
     return kit
 
 

@@ -31,13 +31,22 @@ wip_build_key="${CUTEAFD_WIP_BUILD_KEY:-}"
   exit 2
 }
 # Direct WIP builds must not seal a coordinator (or dual-role Spark slot) that cannot serve its config.
+qwen4_moe_require_spark="${CUTEAFD_WIP_QWEN4_MOE_REQUIRE_SPARK:-OFF}"
+case "$qwen4_moe_require_spark" in ON|OFF) ;; *)
+  echo "CUTEAFD_WIP_QWEN4_MOE_REQUIRE_SPARK must be ON or OFF, got: $qwen4_moe_require_spark" >&2
+  exit 2
+  ;;
+esac
 if [[ "$role" == coordinator && -n "${CUTEAFD_WIP_PROGRAM_FAMILY:-}" ]]; then
   qwen4_moe_kit_args=()
-  [[ "$CUTEAFD_WIP_PROGRAM_FAMILY" != qwen4_moe ]] || qwen4_moe_kit_args=(
-    --require-kit
-    --native-lib "$build_output/libcuteafd_native.so"
-    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json"
-  )
+  if [[ "$CUTEAFD_WIP_PROGRAM_FAMILY" == qwen4_moe ]]; then
+    qwen4_moe_kit_args=(
+      --require-kit
+      --native-lib "$build_output/libcuteafd_native.so"
+      --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json"
+    )
+    [[ "$qwen4_moe_require_spark" != ON ]] || qwen4_moe_kit_args+=(--require-spark)
+  fi
   python3 "$source_dir/scripts/lib/wip_aot_scopes.py" \
     --family "$CUTEAFD_WIP_PROGRAM_FAMILY" --role coordinator \
     ${qwen4_moe_kit_args[@]+"${qwen4_moe_kit_args[@]}"} \
@@ -55,12 +64,15 @@ fi
   sha256sum -c ARTIFACT_SHA256SUMS
 )
 if [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
+  qwen4_moe_verify_args=()
+  [[ "$role" != coordinator || "$qwen4_moe_require_spark" != ON ]] || qwen4_moe_verify_args+=(--require-spark)
   python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
     --role "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)" \
     --manifest "$build_output/PROGRAMS.json" \
     --native-lib "$build_output/libcuteafd_native.so" \
     --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
-    --kit "$build_output/qwen4moe"
+    --kit "$build_output/qwen4moe" \
+    ${qwen4_moe_verify_args[@]+"${qwen4_moe_verify_args[@]}"}
 fi
 # EXLR8 slots: the engine's own fail-closed loader opens the built table with its
 # manifest (pointer/scalar ABI, scratch, geometry) and requires the role's programs.
