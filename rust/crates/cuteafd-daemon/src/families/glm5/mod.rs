@@ -83,6 +83,10 @@ pub(crate) struct EngineArgs {
     /// Enable GLM/ML4 decode graphs; false reserves no graph memory.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto` default, `on`, `off`):
+    /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` for GLM 5.3 and Mistral Large 4.
+    #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed expert routes; --expert-usage=false disables telemetry.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -327,6 +331,28 @@ mod draft_cli_tests {
         assert!(tap.find("if self.width_taps.borrow().is_none()").unwrap() < tap.find("self.download(").unwrap());
         assert!(tap.contains("self.download(&w.route_ids,") && tap.contains("self.download(&w.route_weights,"));
         assert!(!tap.contains("router_host"));
+    }
+
+    #[test]
+    fn decode_graph_buckets_defaults_to_auto_and_rejects_on_without_graphs() {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["test", "--snapshot", "/tmp/snap", "--native-lib", "/tmp/lib.so"];
+            argv.extend_from_slice(extra);
+            Parse::try_parse_from(argv).unwrap().engine
+        };
+        assert_eq!(parse(&[]).decode_graph_buckets, DecodeGraphBuckets::Auto);
+        for (flag, expected) in [
+            ("auto", DecodeGraphBuckets::Auto),
+            ("on", DecodeGraphBuckets::On),
+            ("off", DecodeGraphBuckets::Off),
+        ] {
+            assert_eq!(parse(&["--decode-graph-buckets", flag]).decode_graph_buckets, expected);
+        }
+        let on_without_graphs = parse(&["--decode-graphs", "false", "--decode-graph-buckets", "on"]);
+        let err = ResolvedEngineArgs::new(&on_without_graphs).err()
+            .expect("--decode-graph-buckets on without --decode-graphs must fail");
+        assert!(err.to_string().contains("--decode-graph-buckets on requires --decode-graphs true"), "{err:#}");
     }
 
     #[derive(Parser)]
@@ -1093,6 +1119,11 @@ struct ResolvedEngineArgs {
 
 impl ResolvedEngineArgs {
     fn new(args: &EngineArgs) -> Result<Self> {
+        ensure!(
+            args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On
+                || args.decode_graphs,
+            "glm5: --decode-graph-buckets on requires --decode-graphs true"
+        );
         let fp8_prefill = cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?;
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
         let mut resolved = args.clone();
@@ -2075,10 +2106,18 @@ impl Opened {
         self.startup_probe(&devices, "glm/transport-before-graphs", None, false)?;
         let graph_reserves = admitted.graphs.reserves().map_err(|e| anyhow::anyhow!("{e}"))?;
         let graph_bootstraps = admitted.graphs.bootstraps().to_vec();
-        if engine.selection_dump.is_none() && engine.weights.layers.len() == self.cfg.layers
-            && graph_reserves.iter().any(|&bytes| bytes > 0) {
+        let graphs_enabled = engine.selection_dump.is_none()
+            && engine.weights.layers.len() == self.cfg.layers
+            && graph_reserves.iter().any(|&bytes| bytes > 0);
+        engine.set_decode_graphs(args.decode_graphs && graphs_enabled);
+        if graphs_enabled {
             engine.configure_graph_cache(&admitted.graphs, &graph_reserves, &graph_bootstraps)?;
         }
+        let buckets_active = engine.set_decode_graph_buckets(args.decode_graph_buckets)?;
+        cuteafd_bench::context::set_resolved(
+            "decode-graph-buckets",
+            if buckets_active { "on" } else { "off" },
+        );
         for rank in 0..admitted.graphs.ranks().len() {
             let reserve = admitted.graphs.reserve_policy(rank)?;
             tracing::info!(rank, reserve = reserve.bytes, source = reserve.source,

@@ -251,6 +251,7 @@ impl Census<'_> {
             ]
             .into_iter()
             .chain(w._head_workspace.as_ref().map(|b| ("head", b)))
+            .chain(w.step_header.as_ref().map(|b| ("step_header", b)))
             {
                 let id = format!("{kind}.{field}");
                 let buffer = buf._owner.buffer;
@@ -309,7 +310,10 @@ impl Census<'_> {
                 ("cache_lengths", &w.cache_lengths),
                 ("lengths", &w.lengths),
                 ("ids", &w.ids),
-            ] {
+            ]
+            .into_iter()
+            .chain(w.step_header.as_ref().map(|b| ("step_header", b)))
+            {
                 uploads
                     .entry((buf.buffer.device_id, buf.buffer.ptr as usize))
                     .or_insert((format!("{kind}.upload.{slot}.{field}"), buf.buffer));

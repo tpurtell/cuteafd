@@ -121,6 +121,15 @@ impl<'a> CorePrograms<'a> {
     pub(crate) fn projection(&self, weights: &CoreWeights<'_>) -> Result<&Projection<'a>> {
         self.projections.get(&projection_key(weights)).context("GLM K6 geometry not bound before capture")
     }
+
+    pub(crate) fn projections_thresholds(&self, max_rows: usize)
+        -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+        core_projections_thresholds(&self.projections, &self.native_bf16, max_rows)
+    }
+
+    pub(crate) fn live_decode_requirements(&self) -> crate::shared::decode_graph::LiveDecodeRequirements {
+        core_live_decode_requirements(&self.projections, &self.native_fp8[0], &self.native_bf16)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn native(&self, weights: &crate::shared::native_attention::NativeAttentionWeights<'_>,
         scratch: &CoreScratch<'_>, input: Buffer, output: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
@@ -140,6 +149,33 @@ impl<'a> CorePrograms<'a> {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_live(&self, weights: &crate::shared::native_attention::NativeAttentionWeights<'_>,
+        scratch: &CoreScratch<'_>, input: Buffer, output: Buffer, rows: usize,
+        live_rows_ptr: *const u32, stream: *mut c_void) -> Result<()> {
+        if live_rows_ptr.is_null() {
+            return self.native(weights, scratch, input, output, rows, stream);
+        }
+        ensure!(!scratch.prefill, "GLM live native projection requires decode scratch");
+        let [n, k] = weights.layout.shape;
+        let f32 = usize::from(cuteafd_loader::families::glm5::core::native_output(&weights.layout)
+            == cuteafd_ffi::draft_projection::ProjectionOutput::F32);
+        // SAFETY: rank-local admitted owners and scratch outlive the ordered stream;
+        // `live_rows_ptr` points to this rank's persistent `DecodeStepHeader.live_rows`;
+        // typed projection wrappers validate output extents and alignment before launch.
+        unsafe {
+            if weights.layout.fp8 {
+                self.native_fp8[0][f32].launch_live(input.ptr,
+                    weights.values.buffer.ptr, weights.scales.as_ref().context("GLM native scales")?.buffer.ptr,
+                    output, scratch.native.as_ref().context("GLM native FP8 scratch")?.buffer,
+                    rows, k, n, live_rows_ptr, stream)?;
+            } else {
+                self.native_bf16[f32].launch_live(input.ptr, weights.values.buffer.ptr,
+                    output, rows, k, n, live_rows_ptr, stream)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn allocate(&self, device: Device<'a>, rows: usize, decode: bool) -> Result<CoreScratch<'a>> {
         let index = usize::from(!decode);
         let layout = &self.layouts[index];
@@ -153,6 +189,78 @@ impl<'a> CorePrograms<'a> {
             .then(|| Allocation::new(device, self.native_scratch[index], Tag::workspace("glm/core-scratch"))).transpose()?;
         Ok(CoreScratch { projection, stages, native, prefill: !decode })
     }
+}
+
+fn core_projections_thresholds(
+    projections: &BTreeMap<(usize, usize, usize, &'static str, usize), Projection<'_>>,
+    native_bf16: &[cuteafd_ffi::draft_projection::DraftProjections<'_>],
+    max_rows: usize,
+) -> Result<Vec<crate::shared::decode_graph::ProjectionThreshold>> {
+    use cuteafd_ffi::dense_trellis::TrellisRoute;
+    let mut out = Vec::new();
+    for (&(_, _, side, _, _), projection) in projections {
+        let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+        for edge in projection.program.decode_route_thresholds(route, max_rows)? {
+            out.push(crate::shared::decode_graph::ProjectionThreshold {
+                name: "dense_trellis",
+                skinny_rows: edge,
+            });
+        }
+    }
+    for registry in native_bf16 {
+        for edge in registry.decode_route_thresholds(max_rows) {
+            out.push(crate::shared::decode_graph::ProjectionThreshold {
+                name: "draft_bf16",
+                skinny_rows: edge,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn core_live_decode_requirements(
+    projections: &BTreeMap<(usize, usize, usize, &'static str, usize), Projection<'_>>,
+    native_fp8: &[cuteafd_ffi::native_attention::Fp8Projections<'_>],
+    native_bf16: &[cuteafd_ffi::draft_projection::DraftProjections<'_>],
+) -> crate::shared::decode_graph::LiveDecodeRequirements {
+    use cuteafd_ffi::dense_trellis::TrellisRoute;
+    let buckets = crate::shared::decode_graph::zero_waste_row_buckets(super::engine::DECODE_ROWS);
+    let mut missing = std::collections::BTreeSet::new();
+    for (&(_, _, side, _, _), projection) in projections {
+        let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+        for &bucket in buckets {
+            missing.extend(projection.missing_live(route, bucket));
+        }
+        if side == 2 {
+            // K-split egress (`reduced_live` and `local_partial_live`) needs the live output twin
+            // on both non-fused K6 and fused K8 cores so padded bucket rows do zero wasted work.
+            missing.extend(projection.program.missing_output_live());
+        }
+    }
+    for registry in native_fp8 {
+        missing.extend(registry.missing_live());
+    }
+    for registry in native_bf16 {
+        missing.extend(registry.missing_live());
+    }
+    crate::shared::decode_graph::LiveDecodeRequirements::checked(
+        Vec::new(),
+        missing.into_iter().collect(),
+    )
+}
+
+/// GLM 5.3 / Mistral Large 4 projection and trellis decode skinny-row thresholds
+/// validated against the active zero-waste bucket ladder (`check_bucket_thresholds`).
+pub(super) fn glm_projection_thresholds() -> Vec<crate::shared::decode_graph::ProjectionThreshold> {
+    use crate::shared::decode_graph::ProjectionThreshold;
+    vec![
+        ProjectionThreshold { name: "trellis.m8", skinny_rows: 8 },
+        ProjectionThreshold { name: "trellis.m16", skinny_rows: 16 },
+        ProjectionThreshold { name: "trellis.m32", skinny_rows: 32 },
+        ProjectionThreshold { name: "trellis.m48", skinny_rows: 48 },
+        ProjectionThreshold { name: "bf16.decode_gemv", skinny_rows: 8 },
+        ProjectionThreshold { name: "fp8.decode_gemv", skinny_rows: 16 },
+    ]
 }
 
 pub(crate) struct CoreScratch<'a> {
@@ -415,6 +523,233 @@ mod tests {
             assert!(pack_layout(args.0, args.1, args.2, args.3, args.4).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn core_programs_live_requirements_cover_k6_fused_k8_output_egress_fp8_and_bf16() -> Result<()> {
+        use cuteafd_ffi::dense_trellis::{DenseTrellisGeometry, fused_scratch_bytes};
+        use cuteafd_ffi::draft_projection::{DraftProjections, ProjectionOutput};
+        use cuteafd_ffi::native_attention::Fp8Projections;
+        use serde_json::json;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let (k, n) = (128usize, 256usize);
+        let mk_input = |name: &str, live: bool| {
+            let mut ptrs = vec!["input", "suh", "rotated", "input_block_scales"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": 4096,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": geom})
+        };
+        let mk_core = |name: &str, side: usize, bits: usize, live: bool| {
+            let mut ptrs = vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let cap = if live { 64 } else { 4096 };
+            let mut geom = json!({"abi_version": 1, "input_features": k, "output_features": n,
+                "bits": bits, "codebook": "mcg", "sharded_side": side, "rotation_count": 1,
+                "max_rows": cap, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16",
+                "ctas_per_sm": 4, "decode_route_thresholds": [8, 16, 32]});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": cap,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"partial": cap * n * 4},
+                "geometry": geom})
+        };
+        let mk_output = |name: &str, live: bool| {
+            let mut ptrs = vec!["input", "svh", "output"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"features": n, "output_dtype": "bf16", "max_rows": 4096});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": 4096,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": geom})
+        };
+        let mk_fused = |name: &str, side: usize, live: bool| {
+            let mut ptrs: Vec<&str> = if side == 2 {
+                vec!["x", "payload", "suh", "scratch", "output"]
+            } else {
+                vec!["x", "payload", "suh", "svh", "scratch", "output"]
+            };
+            if live { ptrs.push("live_rows_ptr"); }
+            let cap = 64usize;
+            let mut geom = json!({"abi_version": 1, "fused_transform": true,
+                "input_features": k, "output_features": n, "bits": 8, "codebook": "mcg",
+                "sharded_side": side, "max_rows": cap, "split_k_blocks": 8, "splits": 1,
+                "input_dtype": "bf16", "output_dtype": if side == 2 { "raw_f32" } else { "bf16" },
+                "ctas_per_sm": 4, "exact_row_cap": cap, "decode_route_thresholds": [8, 16, 32]});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": cap,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": fused_scratch_bytes(cap, k, n).unwrap()},
+                "geometry": geom})
+        };
+        let mk_fp8 = |output: ProjectionOutput, live: bool| {
+            let base = format!("native_attention_n{n}_k{k}_m64{}",
+                if output == ProjectionOutput::F32 { "_f32" } else { "" });
+            let name = if live { format!("{base}_live") } else { base };
+            let mut ptrs = vec!["x", "weight", "scales", "out", "scratch"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"input_features": k, "output_features": n,
+                "output_dtype": output.torch_dtype(), "max_rows": 64, "decode_rows": 64,
+                "scale_block": 128, "storage": "row_major_e4m3",
+                "reduction": "canonical_fp8_gemv64_w8a16"});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": 64,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {"scratch": 256},
+                "geometry": geom})
+        };
+        let mk_bf16 = |output: ProjectionOutput, live: bool| {
+            let base = output.program_name(k, n);
+            let name = if live { format!("{base}_live") } else { base };
+            let mut ptrs = vec!["x", "w", "out"];
+            if live { ptrs.push("live_rows_ptr"); }
+            let mut geom = json!({"width": k, "outputs": n, "output_dtype": output.torch_dtype(),
+                "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]});
+            if live { geom["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": 4096,
+                "pointers": ptrs.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {},
+                "geometry": geom})
+        };
+
+        let run = |with_k6_live: bool, with_k8_live: bool, with_output_live: bool,
+                   with_fp8_live: bool, with_bf16_live: bool| -> Result<(crate::shared::decode_graph::LiveDecodeRequirements, Vec<usize>)> {
+            let mut entries = vec![
+                mk_input("dense_trellis_k6_in", false),
+                mk_core("dense_trellis_k6_k6_local", 1, 6, false),
+                mk_core("dense_trellis_k6_k6_split", 2, 6, false),
+                mk_core("dense_trellis_k6_k8_split", 2, 8, false),
+                mk_fused("dense_trellis_k6_k8_split_fused", 2, false),
+                mk_output("dense_trellis_k6_out", false),
+                mk_fp8(ProjectionOutput::Bf16, false),
+                mk_fp8(ProjectionOutput::F32, false),
+                mk_bf16(ProjectionOutput::Bf16, false),
+                mk_bf16(ProjectionOutput::F32, false),
+            ];
+            if with_k6_live {
+                entries.push(mk_input("dense_trellis_k6_in_live", true));
+                entries.push(mk_core("dense_trellis_k6_k6_local_live", 1, 6, true));
+                entries.push(mk_core("dense_trellis_k6_k6_split_live", 2, 6, true));
+            }
+            if with_k8_live {
+                entries.push(mk_fused("dense_trellis_k6_k8_split_fused_live", 2, true));
+            }
+            if with_output_live {
+                entries.push(mk_output("dense_trellis_k6_out_live", true));
+            }
+            if with_fp8_live {
+                entries.push(mk_fp8(ProjectionOutput::Bf16, true));
+                entries.push(mk_fp8(ProjectionOutput::F32, true));
+            }
+            if with_bf16_live {
+                entries.push(mk_bf16(ProjectionOutput::Bf16, true));
+                entries.push(mk_bf16(ProjectionOutput::F32, true));
+            }
+            let manifest = json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [
+                    {"shape": "k6_local", "input_features": k, "output_features": n, "sharded_side": 1,
+                     "codebook": "mcg", "native_input": "in", "native_program": "k6_local", "output_program": "out"},
+                    {"shape": "k6_split", "input_features": k, "output_features": n, "sharded_side": 2,
+                     "codebook": "mcg", "native_input": "in", "native_program": "k6_split", "output_program": "out"},
+                    {"shape": "k8_split", "input_features": k, "output_features": n, "sharded_side": 2,
+                     "bits": 8, "codebook": "mcg", "native_input": "in", "native_program": "k8_split",
+                     "output_program": "out", "fused_program": "k8_split_fused"},
+                ]}},
+                "programs": entries,
+            });
+            fixture.register_programs(&library, &entries)?;
+            let programs = library.programs()?.with_manifest_value(manifest)?;
+            let mut projections = BTreeMap::new();
+            for (side, bits) in [(1usize, 6usize), (2, 6), (2, 8)] {
+                let _ = DenseTrellisGeometry { input: k, output: n, bits, side, rows: 64,
+                    input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::Bf16 }.workspace()?;
+                projections.insert((k, n, side, "mcg", bits),
+                    Projection::load_geometry_bits(&programs, k, n, side, bits, "mcg", 64, TrellisDType::Bf16)?);
+            }
+            let native_bf16 = [
+                DraftProjections::load_with_output(&programs, &[(k, n)], 64, ProjectionOutput::Bf16)?,
+                DraftProjections::load_with_output(&programs, &[(k, n)], 64, ProjectionOutput::F32)?,
+            ];
+            let native_fp8 = [
+                Fp8Projections::load(&programs, &[(k, n)], 64, ProjectionOutput::Bf16)?,
+                Fp8Projections::load(&programs, &[(k, n)], 64, ProjectionOutput::F32)?,
+            ];
+            let req = core_live_decode_requirements(&projections, &native_fp8, &native_bf16);
+            let thresholds = core_projections_thresholds(&projections, &native_bf16, 64)?
+                .into_iter().map(|t| t.skinny_rows).collect();
+            Ok((req, thresholds))
+        };
+
+        // All live twins present -> ready (zero ineligible, zero missing) and thresholds stay in ladder.
+        let (all_ok, thresholds) = run(true, true, true, true, true)?;
+        assert!(all_ok.ineligible.is_empty() && all_ok.missing.is_empty(), "{all_ok:?}");
+        assert!(thresholds.contains(&8) && thresholds.contains(&16) && thresholds.contains(&32), "{thresholds:?}");
+
+        // Missing output twin alone must surface even when fused K8 live is present (side == 2 egress).
+        let (no_out, _) = run(true, true, false, true, true)?;
+        assert!(no_out.ineligible.is_empty());
+        assert_eq!(no_out.missing, vec!["dense_trellis_k6_out_live".to_string()]);
+
+        // Missing K6 live twins surface non-fused input + core twins (never ineligible).
+        let (no_k6, _) = run(false, true, true, true, true)?;
+        assert!(no_k6.ineligible.is_empty());
+        assert_eq!(no_k6.missing, vec![
+            "dense_trellis_k6_in_live".to_string(),
+            "dense_trellis_k6_k6_local_live".to_string(),
+            "dense_trellis_k6_k6_split_live".to_string(),
+        ]);
+
+        // Missing fused K8 live twin surfaces fused live program (never non-fused K8).
+        let (no_k8, _) = run(true, false, true, true, true)?;
+        assert!(no_k8.ineligible.is_empty());
+        assert_eq!(no_k8.missing, vec!["dense_trellis_k6_k8_split_fused_live".to_string()]);
+
+        // Missing native FP8 / BF16 live twins surface exact missing twin names.
+        let (no_fp8, _) = run(true, true, true, false, true)?;
+        assert!(no_fp8.ineligible.is_empty());
+        assert_eq!(no_fp8.missing, vec![
+            format!("native_attention_n{n}_k{k}_m64_f32_live"),
+            format!("native_attention_n{n}_k{k}_m64_live"),
+        ]);
+        let (no_bf16, _) = run(true, true, true, true, false)?;
+        assert!(no_bf16.ineligible.is_empty());
+        assert_eq!(no_bf16.missing, vec![
+            format!("draft_bf16_k{k}_n{n}_f32_live"),
+            format!("draft_bf16_k{k}_n{n}_live"),
+        ]);
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_live_paths_use_shared_309_apis_without_placeholder_blockers() {
+        let native_dense = include_str!("engine/native_dense.rs");
+        let tp2 = include_str!("engine/tp2.rs");
+        let core_rt = include_str!("core_runtime.rs");
+        let engine = include_str!("engine.rs");
+        assert!(tp2.contains("pair.combine.sum_live("));
+        assert!(native_dense.contains("self.exchange()?.reduce_partial_narrow_on_live("));
+        assert!(native_dense.contains("self.core_programs(rank)?.native_live("));
+        assert!(native_dense.contains("projection.local_partial_live("));
+        assert!(core_rt.contains("self.native_fp8[0][f32].launch_live("));
+        assert!(core_rt.contains("self.native_bf16[f32].launch_live("));
+        assert!(!engine.contains("rtx_combine:"));
+        for (name, src) in [
+            ("native_dense.rs", native_dense),
+            ("tp2.rs", tp2),
+            ("core_runtime.rs", core_rt),
+            ("engine.rs", engine),
+        ] {
+            let body = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(!body.contains("awaits #309"), "{name} still has a #309 placeholder blocker");
+        }
     }
 }
 

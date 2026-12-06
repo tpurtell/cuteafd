@@ -195,6 +195,14 @@ fn named_target_buffers_match_independent_pool_geometry_and_aliases() {
                 .any(|a| a.id == format!("{prefix}.index.1")));
             assert!(!facts.allocations.iter().any(|a| a.id == format!("{prefix}.rope")));
             assert_eq!(get("decode.page_table.0").bytes, 64 * pages * 2 * 4);
+            assert_eq!(get("decode.step_header").bytes, FLOOR);
+            assert_eq!(get("decode.step_header").location, Location::coordinator(device));
+            assert_eq!(get("decode.step_header").category, Category::Workspace);
+            assert_eq!(get("decode.upload.0.step_header").bytes, FLOOR);
+            assert_eq!(get("decode.upload.0.step_header").location, Location::PINNED);
+            assert_eq!(get("decode.upload.0.step_header").category, Category::Staging);
+            assert!(!facts.allocations.iter().any(|a| a.id == format!("{prefix}.prefill.step_header")));
+            assert!(!facts.allocations.iter().any(|a| a.id == format!("{prefix}.prefill.upload.0.step_header")));
             assert_eq!(get("prefill.page_table.2").bytes, (pages * 2 * 4).max(256));
             assert_eq!(
                 get("prefill.upload.2.page_table").bytes,
