@@ -23,6 +23,7 @@ import tempfile
 KIT_SCHEMA = "qwen4moe.program-kit.v3"
 ROLE_RECEIPT_SCHEMA = "qwen4moe.union-role-receipt.v3"
 CORE_RECEIPT_SCHEMA = "qwen4moe.union-core-receipt.v2"
+LIVE_CORE_RECEIPT_SCHEMA = "qwen4moe.union-core-receipt.v3"
 PACKAGE = "qwen4moe:fp8"
 ROUTED_PREFIX = "qwen4moe_fp8_"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -99,6 +100,18 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_sparse_gqa_m64",
 )
 EXPECTED_CORE_SET = frozenset(EXPECTED_CORE_NAMES)
+LIVE_KV_SUFFIXES = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
+LIVE_CORE_BASES = frozenset(
+    f"qwen4moe_{op}" for op in (
+        "hc_pre", "hc_post_pre", "hc_post", "ple_fp8", "index_expand",
+        *(f"attn_post{suffix}" for suffix in LIVE_KV_SUFFIXES),
+        *(f"{op}_m{cap}" for cap in (64, 128) for op in ("gdn", "attn_projection", "index_topk", "attn_o")),
+        *(f"sparse_gqa{suffix}_m{cap}" for cap in (64, 128) for suffix in LIVE_KV_SUFFIXES),
+    )
+)
+LIVE_CORE_SET = EXPECTED_CORE_SET | {f"{name}_live" for name in LIVE_CORE_BASES}
+LIVE_ROWS_OPERAND = {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
+
 
 
 def require(condition: bool, message: str) -> None:
@@ -304,7 +317,7 @@ def validate_routed_program(program: dict, expected_sm: int) -> dict:
 def validate_core_program(program: dict) -> dict:
     require(isinstance(program, dict), "core program entry must be a JSON object")
     name = program.get("name")
-    require(isinstance(name, str) and name in EXPECTED_CORE_SET,
+    require(isinstance(name, str) and name in LIVE_CORE_SET,
             f"unexpected Qwen4 MoE core program {name!r}")
     require(program.get("family") == "qwen4moe", f"{name}: unexpected family {program.get('family')!r}")
     expected_op = name.removeprefix("qwen4moe_")
@@ -335,6 +348,31 @@ def validate_core_program(program: dict) -> dict:
         "geometry": geometry,
         "record_sha256": sha256_bytes(canonical_json_bytes(program)),
     }
+
+
+def bind_live_core(core_by_name: dict[str, dict], entries: list[dict]) -> None:
+    """Verify the 28 decode twins against their exact programs and bind all 74 objects."""
+    records = {entry["name"]: entry for entry in entries if entry["name"] in core_by_name}
+    for name, core in core_by_name.items():
+        record = records[name]
+        entry = record.get("entry")
+        require(isinstance(entry, str) and entry.startswith(f"_mlir_cuteafd_{name}__"),
+                f"{name}: wrong core object entry")
+        core["entry"] = entry
+        core["object_sha256"] = validate_sha256(record.get("object_sha256"), f"{name}: object_sha256")
+    for base_name in LIVE_CORE_BASES:
+        name = f"{base_name}_live"
+        base, live = core_by_name[base_name], core_by_name[name]
+        require(live["capacity_rows"] == base["capacity_rows"]
+                and "live_rows" not in base["geometry"]
+                and live["geometry"] == {**base["geometry"], "live_rows": True}
+                and live["geometry"]["live_rows"] is True
+                and isinstance(records[base_name].get("params"), dict)
+                and records[name].get("params") == {**records[base_name]["params"], "live_rows": True}
+                and live["pointers"] == [*base["pointers"], LIVE_ROWS_OPERAND]
+                and live["scalars"] == base["scalars"]
+                and live["scratch_bytes"] <= base["scratch_bytes"],
+                f"{name}: incompatible live core ABI, geometry, capacity or scratch")
 
 
 def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], list[dict]]:
@@ -379,13 +417,14 @@ def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], li
             raise ValueError(
                 f"coordinator: missing {len(missing_core)} SM120 core templates (first: {missing_core[0]})"
             )
-        require(len(core_by_name) == len(EXPECTED_CORE_NAMES) == 46,
-                f"coordinator: expected 46 SM120 core templates, got {len(core_by_name)}")
+        if core_by_name.keys() != EXPECTED_CORE_SET:
+            require(core_by_name.keys() == LIVE_CORE_SET, "coordinator: incomplete live SM120 core inventory")
+            bind_live_core(core_by_name, qwen_entries)
     else:
         require(not core_by_name, "spark role must carry 0 coordinator core templates")
 
     routed = [routed_by_geom[k] for k in WIDENED_GEOMETRIES]
-    core = [core_by_name[k] for k in EXPECTED_CORE_NAMES] if role_key == "coordinator" else []
+    core = [core_by_name[k] for k in sorted(core_by_name)]
     return routed, core
 
 
@@ -514,6 +553,15 @@ def package_kit(
     if objects_dir is not None:
         verify_objects_dir(objects_dir, routed, spec["elf_machine"])
 
+    live_core = len(core) == len(LIVE_CORE_SET)
+    if live_core:
+        require(lock_info is not None and objects_dir is not None,
+                "live coordinator kit requires its SparkInfer lock and compiled objects")
+        for row in core:
+            obj = objects_dir / (row["name"] + ".o")
+            data = obj.read_bytes()
+            verify_elf(data, expected_type=1, expected_machine=spec["elf_machine"], label=str(obj))
+            require(sha256_bytes(data) == row["object_sha256"], f"{obj.name}: core object_sha256 mismatch")
     role_receipt = {
         "schema": ROLE_RECEIPT_SCHEMA,
         "package": PACKAGE,
@@ -536,7 +584,7 @@ def package_kit(
     core_meta: dict | None = None
     if role_key == "coordinator":
         core_receipt = {
-            "schema": CORE_RECEIPT_SCHEMA,
+            "schema": LIVE_CORE_RECEIPT_SCHEMA if live_core else CORE_RECEIPT_SCHEMA,
             "role": "coordinator",
             "sm": 120,
             "manifest_sha256": manifest_sha,
@@ -764,7 +812,7 @@ def verify_kit(
         core_meta = kit.get("core")
         require(isinstance(core_meta, dict), f"{kit_path}: coordinator kit missing core receipt metadata")
         require(core_meta.get("receipt") == "core/core-receipt.json"
-                and core_meta.get("program_count") == 46,
+                and core_meta.get("program_count") == len(core),
                 f"{kit_path}: invalid coordinator core receipt summary")
         core_path = kit_dir / "core/core-receipt.json"
         require(core_path.is_file(), f"missing {core_path}")
@@ -772,13 +820,15 @@ def verify_kit(
         require(sha256_bytes(core_bytes) == core_meta.get("receipt_sha256"),
                 f"{core_path}: core receipt_sha256 mismatch with kit.json")
         core_doc = json.loads(core_bytes.decode("utf-8"))
+        live_core = len(core) == len(LIVE_CORE_SET)
+        require(not live_core or expected_lock is not None, f"{core_path}: missing live kit SparkInfer identity")
         require(isinstance(core_doc, dict)
-                and core_doc.get("schema") == CORE_RECEIPT_SCHEMA
+                and core_doc.get("schema") == (LIVE_CORE_RECEIPT_SCHEMA if live_core else CORE_RECEIPT_SCHEMA)
                 and core_doc.get("role") == "coordinator"
                 and core_doc.get("sm") == 120
                 and core_doc.get("manifest_sha256") == manifest_sha
                 and core_doc.get("library_sha256") == library_sha
-                and core_doc.get("expected_core_programs") == 46
+                and core_doc.get("expected_core_programs") == len(core)
                 and core_doc.get("programs") == core,
                 f"{core_path}: core receipt does not match sibling PROGRAMS.json")
         if expected_lock is not None:
